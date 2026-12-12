@@ -53,10 +53,8 @@ describe('the "worktree only when necessary" owner rule', () => {
     expect(contract.indexOf(TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY)).toBeLessThan(contract.indexOf('A code task in a git project'));
   });
 
-  it('is in the pair_create tool description and its workspace parameter description', () => {
+  it('is in the pair_create workspace parameter description', () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE];
-    expect(contract.description).toContain(TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY);
-    expect(contract.description).toContain(TASK_PAIR_WORKSPACE_PICK_GUIDANCE);
     const parameter = (contract.inputSchema as { properties: Record<string, { description?: string; enum?: string[] }> }).properties.workspace!;
     expect(parameter.description).toBe(TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION);
     expect(parameter.description).toContain(TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY);

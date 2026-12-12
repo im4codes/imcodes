@@ -120,7 +120,7 @@ describe('FilePreviewPane Markdown references', () => {
       />,
     );
 
-    expect(container.querySelector('img')?.getAttribute('src')).toBe('//cdn.example.com/logo.png');
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example.com/logo.png');
     expect(onImagePreview).not.toHaveBeenCalled();
   });
 

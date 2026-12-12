@@ -4,7 +4,8 @@ import { REMOTE_DESKTOP_TRAFFIC } from '../../shared/remote-desktop-traffic.js';
 import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_RUNTIME_ABI_PROFILE } from '../../shared/controlled-node-abi.js';
 import { CONTROLLED_NODE_INSTALL_SUBCOMMAND } from '../../shared/controlled-node-install.js';
 import type { EnrollmentBlob } from '../../shared/remote-exec.js';
-import { parseInstallSubcommandArgs, readEnrollmentBlobFromStdin } from './install-cli.js';
+import { parseInstallSubcommandArgs, parseInstallTrustPeers, readEnrollmentBlobFromStdin } from './install-cli.js';
+import { controlledNodePortForwardStateDir, runPortForwardCliCommand } from '../daemon/port-forward-trust-cli.js';
 import { AIDESK_UI_LOG } from '../../shared/aidesk-ui-log.js';
 import { execFileSync } from 'node:child_process';
 import { bootstrapControlledNodeWithDisposition, defaultBootstrapDeps, journalPathFor, markServiceHealthy } from './bootstrap.js';
@@ -35,12 +36,18 @@ import {
 } from './health-lease.js';
 import { CONTROLLED_NODE_SERVICE, isProcessElevated } from './installer.js';
 import {
-  ControlledNodeEndpointSelector,
   controlledNodeEndpointsPath,
-  readEndpointState,
-  writeEndpointState,
+  createRuntimeEndpointSelector,
 } from './server-endpoints.js';
-import { type ControlledNodeCredential, defaultCredentialPath, defaultStagedExecutablePath, persistCredential, readEnrollmentBlob } from './enrollment.js';
+import {
+  type ControlledNodeCredential,
+  defaultCredentialPath,
+  defaultStagedExecutablePath,
+  hasPendingPublicIdentitySync,
+  persistCredential,
+  readEnrollmentBlob,
+  syncPublicIdentityProjection,
+} from './enrollment.js';
 import { createControlledNodeIdAdopter } from './controlled-node-id-adoption.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
@@ -242,6 +249,17 @@ async function main(): Promise<void> {
     });
     return;
   }
+  if (process.argv[2] === 'port-forward') {
+    const credentialPath = defaultCredentialPath();
+    process.exitCode = await runPortForwardCliCommand(process.argv.slice(3), {
+      role: 'controlled',
+      stateDir: controlledNodePortForwardStateDir(credentialPath),
+      credentialPath,
+      stdout: (text) => { process.stdout.write(text); },
+      stderr: (text) => { process.stderr.write(text); },
+    });
+    return;
+  }
   if (process.argv[2] === LOCAL_PANEL_TIMING.CLI_FLAG) {
     process.stdout.write(`${describeLocalPanelTiming()}\n`);
     return;
@@ -262,6 +280,7 @@ async function main(): Promise<void> {
     process.platform, process.execPath, defaultStagedExecutablePath(),
   );
   const isInstallCommand = parseInstallSubcommandArgs(process.argv);
+  const trustedPeers = isInstallCommand ? parseInstallTrustPeers(process.argv) : [];
   const stdinEnrollmentBlob = isInstallCommand ? await readEnrollmentBlobFromStdin() : null;
   if (installerLaunch && (stdinEnrollmentBlob || await readEnrollmentBlob()) && !await warnBeforeInstall(stdinEnrollmentBlob)) {
     process.stdout.write(`${controlledNodeInstallDeclined(installerLocale())}\n`);
@@ -272,6 +291,7 @@ async function main(): Promise<void> {
   const deps = {
     ...defaultBootstrapDeps(now),
     ...(stdinEnrollmentBlob ? { enrollmentBlob: stdinEnrollmentBlob } : {}),
+    ...(trustedPeers.length > 0 ? { trustedPeers } : {}),
   };
   if (installerLaunch) {
     process.stdout.write(`${controlledNodeInstallStatus(installerLocale())}\n`);
@@ -293,6 +313,11 @@ async function main(): Promise<void> {
       serverUrl: bootstrap.credential.serverUrl,
       publisherTrustError: bootstrap.publisherTrustError,
     })}\n`);
+    if (bootstrap.portForwardIdentityPublicKey) {
+      process.stdout.write(
+        `Port-forward identity key (${bootstrap.credential.serverId}): ${bootstrap.portForwardIdentityPublicKey}${bootstrap.portForwardIdentityFingerprint ? ` (${bootstrap.portForwardIdentityFingerprint})` : ''}\n`,
+      );
+    }
   }
   if (bootstrap.disposition === 'handoff_complete' || stdinEnrollmentBlob !== null) {
     await holdConsoleForReader();
@@ -387,6 +412,23 @@ async function main(): Promise<void> {
     credential = bootstrap.credential;
   }
 
+  let latestCredential = credential;
+  let publicIdentitySyncInFlight = false;
+  const syncPublicIdentityBestEffort = async (reason: 'startup' | 'heartbeat') => {
+    if (publicIdentitySyncInFlight) return;
+    publicIdentitySyncInFlight = true;
+    try {
+      await syncPublicIdentityProjection(latestCredential, defaultCredentialPath(), {
+        onProjectionError: (err, targetPath) => {
+          logger.warn({ err, targetPath, reason }, 'failed to sync controlled-node public identity');
+        },
+      });
+    } finally {
+      publicIdentitySyncInFlight = false;
+    }
+  };
+  await syncPublicIdentityBestEffort('startup');
+
   // A failing health-signal write repeats every 15 s for as long as it fails: report it once an hour, not 5,760 times a day.
   const reportHealthError = (err: unknown): void => {
     const message = err instanceof Error ? err.message : String(err);
@@ -427,23 +469,14 @@ async function main(): Promise<void> {
     })
     : undefined;
   liveness?.start();
-  // The addresses the node may dial: its enrolled one, plus root-pinned and server-advertised alternates (a damaged file = none).
+  // The addresses the node may dial: its enrolled one, plus root-pinned and server-advertised alternates scoped to this credential.
   const endpointsPath = controlledNodeEndpointsPath(deps.journalPath);
-  const endpoints = new ControlledNodeEndpointSelector(
-    credential.serverUrl,
-    await readEndpointState(endpointsPath),
-    {
-      reload: () => readEndpointState(endpointsPath),
-      // The node owns advertised/lastGood/dropped; the root's pinned list is re-read from disk so a concurrent edit is never lost.
-      persist: async (state) => {
-        const onDisk = await readEndpointState(endpointsPath);
-        await writeEndpointState(endpointsPath, { ...state, pinned: onDisk.pinned });
-      },
-      onRotate: ({ from, to, reason }) => {
-        logger.warn({ from, to, reason }, 'controlled node switches to another server address');
-      },
+  const endpoints = await createRuntimeEndpointSelector(endpointsPath, credential, {
+    normalizeOptions: { allowLoopbackHttp: process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL === '1' },
+    onRotate: ({ from, to, reason }) => {
+      logger.warn({ from, to, reason }, 'controlled node switches to another server address');
     },
-  );
+  });
   const signedShellArtifact = resolveRemoteDesktopAccountShellArtifact();
   const macosRemoteDesktopWorker = process.platform === 'darwin'
     && (process.arch === 'arm64' || process.arch === 'x64')
@@ -463,7 +496,14 @@ async function main(): Promise<void> {
     ? undefined
     : createControlledNodeIdAdopter({
       credential,
-      persist: (updated) => persistCredential(updated, defaultCredentialPath()),
+      persist: async (updated) => {
+        latestCredential = updated;
+        await persistCredential(updated, defaultCredentialPath(), {
+          onProjectionError: (err, targetPath) => {
+            logger.warn({ err, targetPath, reason: 'adoption' }, 'failed to sync controlled-node public identity after adoption');
+          },
+        });
+      },
       start: (nodeId) => startLocalManagement(nodeId),
       log: logger,
     });
@@ -486,6 +526,9 @@ async function main(): Promise<void> {
     onHeartbeatAck: () => {
       liveness?.recordAuthenticatedHeartbeat();
       healthLease?.recordAuthenticatedHeartbeat();
+      if (hasPendingPublicIdentitySync(defaultCredentialPath())) {
+        void syncPublicIdentityBestEffort('heartbeat');
+      }
     },
     onConnectionActivity: liveness?.recordConnectionActivity,
     endpoints,

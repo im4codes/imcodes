@@ -91,6 +91,28 @@ describe('WsBridge memory management routing', () => {
     expect(forwarded?.actorId).toBe('attacker');
   });
 
+  it('identifies the authenticated daemon owner separately from another authenticated user', async () => {
+    const db = makeDb(async (sql) => sql.includes('token_hash')
+      ? { token_hash: 'valid-hash', owner_status: 'active', user_id: 'user-a' } : null);
+    const { daemon, browserA, browserB } = await setup(db);
+    browserA.emit('message', JSON.stringify({ type: MEMORY_WS.PREF_QUERY, requestId: 'owner-pref-query' }));
+    browserB.emit('message', JSON.stringify({ type: MEMORY_WS.PREF_QUERY, requestId: 'member-pref-query' }));
+    await flush();
+
+    const forwarded = daemon.sentJson().filter((msg) => msg.type === MEMORY_WS.PREF_QUERY);
+    expect(forwarded).toHaveLength(2);
+    expect(forwarded.find((msg) => msg.requestId === 'owner-pref-query')?.[MEMORY_MANAGEMENT_CONTEXT_FIELD])
+      .toMatchObject({ userId: 'user-a', isServerOwner: true });
+    expect(forwarded.find((msg) => msg.requestId === 'member-pref-query')?.[MEMORY_MANAGEMENT_CONTEXT_FIELD])
+      .toMatchObject({ userId: 'user-b', isServerOwner: false });
+
+    // Regular and shared browser sends carry the authenticated actor's identity.
+    browserB.emit('message', JSON.stringify({ type: 'session.send', session: 'test-session', commandId: 'member-pref-send', text: 'hello' }));
+    await flush();
+    expect(daemon.sentJson().find((msg) => msg.commandId === 'member-pref-send'))
+      .toMatchObject({ userId: 'user-b' });
+  });
+
   it('derives elevated memory management role from server membership instead of browser input', async () => {
     const db = makeDb(async (sql: string, params?: unknown[]) => {
       if (sql.includes('token_hash')) return { token_hash: 'valid-hash', owner_status: 'active' };

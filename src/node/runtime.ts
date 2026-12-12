@@ -87,6 +87,14 @@ import {
   validateMachineDirectUploadRequest,
 } from '../../shared/machine-direct-file-transfer.js';
 import { receiveMachineDirectUpload, sendMachineDirectFetch } from '../daemon/machine-direct-transfer.js';
+import { isPortForwardMessageType } from '../../shared/port-forward.js';
+import { PortForwardEngine } from '../daemon/port-forward-engine.js';
+import {
+  controlledNodePortForwardStateDir,
+  PORT_FORWARD_IDENTITY_BASENAME,
+  PORT_FORWARD_TRUSTED_PEERS_BASENAME,
+} from '../daemon/port-forward-trust-cli.js';
+import { defaultCredentialPath } from './enrollment.js';
 import {
   REMOTE_DESKTOP_CAPABILITY,
   REMOTE_DESKTOP_MSG,
@@ -124,6 +132,7 @@ import {
   REMOTE_DESKTOP_PLATFORM_CAPABILITY,
 } from '../../shared/remote-desktop-platform.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
@@ -463,6 +472,8 @@ export interface ControlledNodeRuntimeOptions {
   fetchImpl?: typeof fetch;
   /** Persisted before construction; the runtime owns enforcement, not storage. */
   remoteDesktopAccessPaused?: boolean;
+  credentialPath?: string;
+  portForwardStateDir?: string;
 }
 
 export interface ControlledNodeRuntimeClient extends AuthenticatedWebSocketClient {
@@ -617,19 +628,29 @@ export function createControlledNodeRuntime(
   let linuxDesktopMissing = false;
   let linuxDesktopProvisionInFlight = false;
   let linuxSudoRequired = false;
+  let linuxSudoKnown = false;
+  let linuxDesktopAutoProvisionNextAttemptAt = 0;
+  let autoProvisionLinuxDesktopIfReady = (): boolean => false;
   const refreshLinuxElevationState = async (): Promise<void> => {
     if (platform !== 'linux') return;
     try {
       const canElevate = await (linuxDesktop.checkElevation?.()
         ?? (isLinuxRootUser() || await checkLinuxPasswordlessSudo()));
       const nextRequired = !canElevate;
+      linuxSudoKnown = true;
       if (linuxSudoRequired !== nextRequired) {
         linuxSudoRequired = nextRequired;
         refreshRemoteDesktopCapabilityState();
         republishCapabilitiesIfChanged();
       }
+      autoProvisionLinuxDesktopIfReady();
     } catch {
-      linuxSudoRequired = true;
+      linuxSudoKnown = true;
+      if (!linuxSudoRequired) {
+        linuxSudoRequired = true;
+        refreshRemoteDesktopCapabilityState();
+        republishCapabilitiesIfChanged();
+      }
     }
   };
   /**
@@ -869,11 +890,19 @@ export function createControlledNodeRuntime(
   };
   const remoteDesktopWorkerBusy = (): boolean => remoteDesktopPrepareInFlight > 0
     || remoteDesktopWorkerHasActiveConnections();
+  const nodeUpgradeBlockedByRdOrCommit = (): boolean => remoteDesktopWorkerBusy()
+    || remoteDesktopWorkerCommitFenceHeld;
   const remoteDesktopCommitFence: ControlledNodeRemoteDesktopWorkerCommitFence = {
     acquire: () => {
       if (remoteDesktopWorkerCommitFenceHeld || upgradeInFlight || remoteDesktopWorkerBusy()) return null;
       remoteDesktopWorkerCommitFenceHeld = true;
-      return () => { remoteDesktopWorkerCommitFenceHeld = false; };
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        remoteDesktopWorkerCommitFenceHeld = false;
+        queueMicrotask(() => checkDeferredDaemonUpgrade());
+      };
     },
   };
   // macOS advertises the same intent under its own name and installs by a
@@ -904,13 +933,20 @@ export function createControlledNodeRuntime(
     && (arch === 'arm64' || arch === 'x64')
     && remoteDesktopFeatureEnabled;
   let macosRemoteDesktopInstallInFlight = false;
+  let macosRemoteDesktopConfiguring = false;
   let macosRemoteDesktopInstallNextAttemptAt = 0;
   let macosRemoteDesktopStartNextAttemptAt = 0;
+  let pendingMacosRemoteDesktopRefresh = false;
+  let pendingMacosRemoteDesktopRefreshForce = false;
   // macosRemoteDesktopEverAvailable now declared above, alongside
   // refreshRemoteDesktopCapabilityState, which reads it on its first call.
   let upgradeInFlight = false;
+  let missingWorkerRepairInFlight = false;
   let pendingDaemonUpgradeTarget: string | undefined;
   let upgradeHandoffDeadlineAt: number | null = null;
+  const isRemoteDesktopConfiguring = (): boolean => !remoteDesktopEnabled
+    && !remoteDesktopAccessPaused
+    && (linuxDesktopProvisionInFlight || macosRemoteDesktopConfiguring || missingWorkerRepairInFlight);
   const armUpgradeHandoffWatchdog = (): void => {
     if (platform !== 'win32') return;
     upgradeHandoffDeadlineAt = (options.now?.() ?? Date.now())
@@ -918,6 +954,8 @@ export function createControlledNodeRuntime(
   };
   const clearUpgradeGate = (): void => {
     upgradeInFlight = false;
+    missingWorkerRepairInFlight = false;
+    clearConfiguringRepublishTimer();
     upgradeHandoffDeadlineAt = null;
   };
   const reportStalledUpgradeHandoff = (): void => {
@@ -1021,6 +1059,14 @@ export function createControlledNodeRuntime(
   let legacyUpgradeRescueCleanupStarted = false;
   let previousUpgradeFailureReported = false;
   const activeMachineDirectTransfers = new Set<string>();
+  const portForwardStateDir = options.portForwardStateDir
+    ?? controlledNodePortForwardStateDir(options.credentialPath ?? defaultCredentialPath());
+  const portForwardEngine = new PortForwardEngine({
+    sendWs: (msg) => client.send(msg),
+    getWsBufferedAmount: () => client.getBufferedAmount(),
+    identityFilePath: join(portForwardStateDir, PORT_FORWARD_IDENTITY_BASENAME),
+    trustedPeersFilePath: join(portForwardStateDir, PORT_FORWARD_TRUSTED_PEERS_BASENAME),
+  });
   const reportAuthenticationError = (error: unknown) => {
     try {
       options.onAuthenticationError?.(error);
@@ -1106,7 +1152,31 @@ export function createControlledNodeRuntime(
    * release.
    */
   const installMacosRemoteDesktopComponents = async (force = false): Promise<boolean> => {
-    if (macosRemoteDesktopInstallInFlight || !macosRemoteDesktopUpdateCheckEligible()) return false;
+    if (macosRemoteDesktopInstallInFlight || upgradeInFlight || !macosRemoteDesktopUpdateCheckEligible()) return false;
+    const refreshAttemptId = randomUUID();
+    const emitMacRefreshStatus = (
+      phase: typeof CONTROLLED_NODE_WORKER_REFRESH_PHASE[keyof typeof CONTROLLED_NODE_WORKER_REFRESH_PHASE],
+      fields: Record<string, string> = {},
+    ): void => {
+      client.send({
+        type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+        attemptId: refreshAttemptId,
+        phase,
+        recordedAt: Date.now(),
+        ...fields,
+      });
+    };
+    const markMacosRefreshDeferred = (): void => {
+      pendingMacosRemoteDesktopRefresh = true;
+      pendingMacosRemoteDesktopRefreshForce = pendingMacosRemoteDesktopRefreshForce || force;
+      macosRemoteDesktopStartNextAttemptAt = 0;
+      macosRemoteDesktopInstallNextAttemptAt = 0;
+    };
+    if (remoteDesktopWorkerBusy()) {
+      markMacosRefreshDeferred();
+      emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED, { reason: 'worker_busy' });
+      return false;
+    }
     // A failed automatic attempt waits before trying again. Without this every
     // reconnect re-downloads, and a server that cannot serve the set turns a
     // flapping link into a request loop. An explicit click ignores the delay:
@@ -1137,17 +1207,29 @@ export function createControlledNodeRuntime(
           // start-up failure, and forcing it back up every retry window would
           // only be an endless respawn -- see macosRemoteDesktopEverAvailable.
           if (force || !macosRemoteDesktopEverAvailable) {
-            try {
-              await remoteDesktopWorkerStartup?.();
-            } catch (error) {
-              logger.warn({ err: error }, 'installed macOS remote-desktop components did not start');
+            const releaseStartupFence = remoteDesktopCommitFence.acquire();
+            if (!releaseStartupFence) {
+              if (remoteDesktopWorkerBusy()) {
+                markMacosRefreshDeferred();
+                emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED, { reason: 'worker_busy' });
+              }
+              return false;
             }
             try {
-              macosRemoteDesktopEverAvailable = macosRemoteDesktopEverAvailable
-                || remoteDesktopWorker.available();
-            } catch {
-              // Leave the flag as-is; a broken availability probe is not proof
-              // of either state.
+              try {
+                await remoteDesktopWorkerStartup?.();
+              } catch (error) {
+                logger.warn({ err: error }, 'installed macOS remote-desktop components did not start');
+              }
+              try {
+                macosRemoteDesktopEverAvailable = macosRemoteDesktopEverAvailable
+                  || remoteDesktopWorker.available();
+              } catch {
+                // Leave the flag as-is; a broken availability probe is not proof
+                // of either state.
+              }
+            } finally {
+              releaseStartupFence();
             }
           }
           republishCapabilitiesIfChanged();
@@ -1206,20 +1288,26 @@ export function createControlledNodeRuntime(
     const tryStartInstalledMacosWorkerFallback = async (allowWhenEverAvailable: boolean): Promise<void> => {
       if (!canAttemptInstalledMacosWorkerFallback(allowWhenEverAvailable)) return;
       if (!await hasVerifiedInstalledMacosComponents()) return;
+      const releaseFallbackFence = remoteDesktopCommitFence.acquire();
+      if (!releaseFallbackFence) return;
       try {
-        await remoteDesktopWorkerStartup!();
-        await remoteDesktopWorker.setAccessPaused?.(remoteDesktopAccessPaused);
-      } catch (error) {
-        logger.warn({ err: error }, 'installed macOS remote-desktop fallback components did not start');
+        try {
+          await remoteDesktopWorkerStartup!();
+          await remoteDesktopWorker.setAccessPaused?.(remoteDesktopAccessPaused);
+        } catch (error) {
+          logger.warn({ err: error }, 'installed macOS remote-desktop fallback components did not start');
+        }
+        try {
+          macosRemoteDesktopEverAvailable = macosRemoteDesktopEverAvailable
+            || remoteDesktopWorker.available();
+        } catch {
+          // Leave the flag as-is; a broken availability probe is not proof
+          // of either state.
+        }
+        republishCapabilitiesIfChanged();
+      } finally {
+        releaseFallbackFence();
       }
-      try {
-        macosRemoteDesktopEverAvailable = macosRemoteDesktopEverAvailable
-          || remoteDesktopWorker.available();
-      } catch {
-        // Leave the flag as-is; a broken availability probe is not proof
-        // of either state.
-      }
-      republishCapabilitiesIfChanged();
     };
     if (!force && now < macosRemoteDesktopInstallNextAttemptAt) {
       if (canAttemptInstalledMacosWorkerFallback(false)) {
@@ -1234,24 +1322,18 @@ export function createControlledNodeRuntime(
     }
     macosRemoteDesktopInstallNextAttemptAt = now + MACOS_REMOTE_DESKTOP_INSTALL_RETRY_MS;
     macosRemoteDesktopInstallInFlight = true;
-    const refreshAttemptId = randomUUID();
-    const emitMacRefreshStatus = (
-      phase: typeof CONTROLLED_NODE_WORKER_REFRESH_PHASE[keyof typeof CONTROLLED_NODE_WORKER_REFRESH_PHASE],
-      fields: Record<string, string> = {},
-    ): void => {
-      client.send({
-        type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
-        attemptId: refreshAttemptId,
-        phase,
-        recordedAt: Date.now(),
-        ...fields,
-      });
-    };
+    macosRemoteDesktopConfiguring = true;
+    republishConfiguringAfterMicrotask();
     emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED);
     let installedCurrentVersion: string | undefined;
     let installedTargetVersion: string | undefined;
     let installFailureReason: string | undefined;
     let installedArtifactSha256: string | undefined;
+    let macosCommitRelease: (() => void) | null = null;
+    const releaseMacosCommitFence = (): void => {
+      macosCommitRelease?.();
+      macosCommitRelease = null;
+    };
     const install = options.installMacosRemoteDesktopComponents ?? (async () => {
       const fetchImpl = options.fetchImpl ?? fetch;
       const current = await resolveCurrentArtifactOnce();
@@ -1261,6 +1343,7 @@ export function createControlledNodeRuntime(
           credential,
           target: { os: CONTROLLED_NODE_OS_MAC, arch: componentArch },
           asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_MACOS_COMPONENT_SET,
+          runtimeArch: componentArch,
           fetchImpl,
         });
         if (probe.status === 'ok' && probe.version) {
@@ -1333,6 +1416,11 @@ export function createControlledNodeRuntime(
             return false;
           }
         }
+        macosCommitRelease = remoteDesktopCommitFence.acquire();
+        if (!macosCommitRelease) {
+          installFailureReason = 'worker_busy';
+          return false;
+        }
         const promoted = await promoteMacosRemoteDesktopArtifact({
           artifactDirectory: downloaded.componentDirectory,
           manifestPath: downloaded.manifestPath,
@@ -1354,6 +1442,23 @@ export function createControlledNodeRuntime(
         installFailureReason = installResult.reason ?? installFailureReason;
       }
       if (installed) {
+        if (!macosCommitRelease) {
+          macosCommitRelease = remoteDesktopCommitFence.acquire();
+          if (!macosCommitRelease) {
+            if (remoteDesktopWorkerBusy()) {
+              markMacosRefreshDeferred();
+            }
+            macosRemoteDesktopInstallNextAttemptAt = 0;
+            macosRemoteDesktopInstallInFlight = false;
+            emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED, {
+              ...(installedCurrentVersion ? { installedVersion: installedCurrentVersion } : {}),
+              ...(installedTargetVersion ? { targetVersion: installedTargetVersion } : {}),
+              ...(installedArtifactSha256 ? { artifactSha256: installedArtifactSha256 } : {}),
+              reason: 'worker_busy',
+            });
+            return false;
+          }
+        }
         macosRemoteDesktopInstallNextAttemptAt = (options.now?.() ?? Date.now()) + MACOS_REMOTE_DESKTOP_CURRENT_CHECK_INTERVAL_MS;
         logger.info('installed the macOS remote-desktop component set');
         macosRemoteDesktopInstalledForRelease = true;
@@ -1370,6 +1475,7 @@ export function createControlledNodeRuntime(
         } catch (error) {
           logger.warn({ err: error }, 'installed macOS remote-desktop components did not start');
         }
+        releaseMacosCommitFence();
         try {
           macosRemoteDesktopEverAvailable = macosRemoteDesktopEverAvailable
             || remoteDesktopWorker.available();
@@ -1378,13 +1484,28 @@ export function createControlledNodeRuntime(
           // either state.
         }
         // Re-read rather than assume: starting does not imply readiness, and
-        // screen recording may not be granted yet.
-        republishCapabilitiesIfChanged();
+        // screen recording may not be granted yet. Emit telemetry before
+        // reconnecting so the status frame goes out on the live socket.
+        macosRemoteDesktopConfiguring = false;
         macosRemoteDesktopInstallInFlight = false;
+        clearConfiguringRepublishTimer();
         emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED, {
           installedVersion: installedTargetVersion ?? DAEMON_VERSION,
           targetVersion: installedTargetVersion ?? DAEMON_VERSION,
           ...(installedArtifactSha256 ? { artifactSha256: installedArtifactSha256 } : {}),
+        });
+        republishCapabilitiesIfChanged();
+      } else if (installFailureReason === 'worker_busy') {
+        if (remoteDesktopWorkerBusy()) {
+          markMacosRefreshDeferred();
+        }
+        macosRemoteDesktopInstallNextAttemptAt = 0;
+        macosRemoteDesktopInstallInFlight = false;
+        emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED, {
+          ...(installedCurrentVersion ? { installedVersion: installedCurrentVersion } : {}),
+          ...(installedTargetVersion ? { targetVersion: installedTargetVersion } : {}),
+          ...(installedArtifactSha256 ? { artifactSha256: installedArtifactSha256 } : {}),
+          reason: 'worker_busy',
         });
       } else if (installFailureReason === 'worker_current') {
         macosRemoteDesktopInstallNextAttemptAt = (options.now?.() ?? Date.now()) + MACOS_REMOTE_DESKTOP_CURRENT_CHECK_INTERVAL_MS;
@@ -1397,6 +1518,7 @@ export function createControlledNodeRuntime(
           reason: installFailureReason,
         });
         if (shouldFallback) {
+          releaseMacosCommitFence();
           await tryStartInstalledMacosWorkerFallback(force);
           macosRemoteDesktopInstallInFlight = false;
         }
@@ -1411,12 +1533,14 @@ export function createControlledNodeRuntime(
           reason: installFailureReason ?? 'worker_not_available',
         });
         if (shouldFallback) {
+          releaseMacosCommitFence();
           await tryStartInstalledMacosWorkerFallback(force);
           macosRemoteDesktopInstallInFlight = false;
         }
       }
       return installed;
     } catch (error) {
+      releaseMacosCommitFence();
       const shouldFallback = canAttemptInstalledMacosWorkerFallback(force);
       if (!shouldFallback) macosRemoteDesktopInstallInFlight = false;
       logger.warn({ err: error }, 'macOS remote-desktop component install failed');
@@ -1429,35 +1553,50 @@ export function createControlledNodeRuntime(
       }
       return false;
     } finally {
+      releaseMacosCommitFence();
+      macosRemoteDesktopConfiguring = false;
       macosRemoteDesktopInstallInFlight = false;
+      clearConfiguringRepublishTimer();
+      republishCapabilitiesIfChanged();
     }
   };
   const linuxDesktopInstallable = (): boolean => linuxDesktopMissing && linuxDesktop.provisionSupported();
   const provisionLinuxDesktop = async (): Promise<void> => {
-    if (headlessProfile || linuxDesktopProvisionInFlight) return;
+    if (headlessProfile || linuxDesktopProvisionInFlight || upgradeInFlight || remoteDesktopWorkerBusy()) return;
     linuxDesktopProvisionInFlight = true;
+    republishConfiguringAfterMicrotask();
+    let needsPostProvisionWorkerRepair = false;
     logger.info('installing a basic desktop environment for remote desktop on this headless Linux box');
     try {
       const result = await linuxDesktop.provision();
       if (result.ok) {
         logger.info({ user: result.user }, 'basic desktop environment installed');
-        remoteDesktopWorker.reloadFromDisk?.();
-        if (linuxDisplayProbeEnabled) {
+        const releaseCommit = remoteDesktopCommitFence.acquire();
+        if (!releaseCommit) {
+          logger.info('remote desktop became busy or upgrade started during linux desktop provision; skipping worker reload/start');
+        } else {
           try {
-            await refreshX11DisplayProbe(undefined, undefined, undefined, { force: true });
-          } catch (error) {
-            logger.warn({ err: error }, 'linux X11 display probe failed after desktop provision');
+            remoteDesktopWorker.reloadFromDisk?.();
+            if (linuxDisplayProbeEnabled) {
+              try {
+                await refreshX11DisplayProbe(undefined, undefined, undefined, { force: true });
+              } catch (error) {
+                logger.warn({ err: error }, 'linux X11 display probe failed after desktop provision');
+              }
+            }
+            if (remoteDesktopWorker.available() && linuxDesktop.displayAvailable() && (remoteDesktopWorker.librariesAvailable?.() ?? true)) {
+              try {
+                await remoteDesktopWorkerStartup?.();
+                await remoteDesktopWorker.setAccessPaused?.(remoteDesktopAccessPaused);
+              } catch (error) {
+                logger.warn({ err: error }, 'failed to start worker after desktop provision');
+              }
+            } else if (!remoteDesktopWorker.available()) {
+              needsPostProvisionWorkerRepair = true;
+            }
+          } finally {
+            releaseCommit();
           }
-        }
-        if (remoteDesktopWorker.available() && linuxDesktop.displayAvailable() && (remoteDesktopWorker.librariesAvailable?.() ?? true)) {
-          try {
-            await remoteDesktopWorkerStartup?.();
-            await remoteDesktopWorker.setAccessPaused?.(remoteDesktopAccessPaused);
-          } catch (error) {
-            logger.warn({ err: error }, 'failed to start worker after desktop provision');
-          }
-        } else if (!remoteDesktopWorker.available()) {
-          repairMissingRemoteDesktopWorker(true);
         }
       } else {
         logger.warn({ reason: result.reason, detail: result.detail }, 'basic desktop environment install failed');
@@ -1466,15 +1605,38 @@ export function createControlledNodeRuntime(
       logger.warn({ err: error }, 'basic desktop environment install failed');
     } finally {
       linuxDesktopProvisionInFlight = false;
+      clearConfiguringRepublishTimer();
       void refreshLinuxElevationState();
       // A display that came up turns this into an ordinary enabled remote
       // desktop; one that did not keeps offering the (idempotent) install.
       refreshRemoteDesktopCapabilityState();
       republishCapabilitiesIfChanged();
+      // Replay any daemon upgrade deferred while desktop install held the gate
+      // BEFORE attempting same-version worker repair, so we do not launch two
+      // overlapping self-upgrade tasks after provisioning completes.
+      checkDeferredDaemonUpgrade();
+      if (needsPostProvisionWorkerRepair) {
+        repairMissingRemoteDesktopWorker(true);
+      }
     }
   };
+  autoProvisionLinuxDesktopIfReady = (): boolean => {
+    if (platform !== 'linux' || headlessProfile) return false;
+    if (!linuxDesktopInstallable()) return false;
+    if (!linuxSudoKnown || linuxSudoRequired) return false;
+    if (upgradeInFlight || linuxDesktopProvisionInFlight || remoteDesktopWorkerBusy()) return false;
+    const now = options.now?.() ?? Date.now();
+    if (remoteDesktopWorkerRepairEligibleAt === null
+      || now < remoteDesktopWorkerRepairEligibleAt
+      || now < linuxDesktopAutoProvisionNextAttemptAt) {
+      return false;
+    }
+    linuxDesktopAutoProvisionNextAttemptAt = now + REMOTE_DESKTOP_WORKER_REPAIR_RETRY_MS;
+    void provisionLinuxDesktop();
+    return true;
+  };
   const repairMissingRemoteDesktopWorker = (force = false) => {
-    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || remoteDesktopWorkerBusy()) return false;
+    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || linuxDesktopProvisionInFlight || nodeUpgradeBlockedByRdOrCommit()) return false;
     const now = options.now?.() ?? Date.now();
     if (!force && (remoteDesktopWorkerRepairEligibleAt === null
       || now < remoteDesktopWorkerRepairEligibleAt)) return false;
@@ -1482,15 +1644,25 @@ export function createControlledNodeRuntime(
     // Claim the shared upgrade gate synchronously so a simultaneous Server
     // version upgrade and this same-version repair cannot stage two tasks.
     upgradeInFlight = true;
+    missingWorkerRepairInFlight = true;
+    republishConfiguringAfterMicrotask();
     remoteDesktopWorkerRepairNextAttemptAt = now + REMOTE_DESKTOP_WORKER_REPAIR_RETRY_MS;
     const repair = options.repairMissingRemoteDesktopWorker
-      ?? ((targetVersion: string) => startControlledNodeSelfUpgrade(credential, targetVersion));
+      ?? ((targetVersion: string) => startControlledNodeSelfUpgrade(credential, targetVersion, {
+        canHandoff: () => !nodeUpgradeBlockedByRdOrCommit(),
+      }));
     void repair(DAEMON_VERSION).then((result) => {
       if (result.alreadyCurrent) {
         clearUpgradeGate();
         refreshRemoteDesktopCapabilityState();
         republishCapabilitiesIfChanged();
         logger.info({ targetVersion: result.targetVersion }, 'controlled node release artifacts already match disk; skipping repair handoff');
+        return;
+      }
+      if (result.deferred || result.reason === DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY) {
+        clearUpgradeGate();
+        republishCapabilitiesIfChanged();
+        logger.info({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY }, 'missing remote desktop worker repair deferred because remote desktop became busy');
         return;
       }
       if (result.ok) {
@@ -1507,9 +1679,11 @@ export function createControlledNodeRuntime(
         return;
       }
       clearUpgradeGate();
+      republishCapabilitiesIfChanged();
       logger.warn({ reason: result.reason }, 'could not stage missing remote desktop worker repair');
     }, (error) => {
       clearUpgradeGate();
+      republishCapabilitiesIfChanged();
       logger.warn({ err: error }, 'missing remote desktop worker repair failed; will retry');
     });
     return true;
@@ -1517,7 +1691,7 @@ export function createControlledNodeRuntime(
   const refreshRemoteDesktopWorkerIfDue = (force = false): boolean => {
     if (platform !== 'win32' && platform !== 'linux') return false;
     if (arch !== 'x64' || !remoteDesktopFeatureEnabled || !remoteDesktopWorkerAvailable) return false;
-    if (remoteDesktopWorkerRefreshInFlight || upgradeInFlight) return false;
+    if (remoteDesktopWorkerRefreshInFlight || upgradeInFlight || linuxDesktopProvisionInFlight) return false;
     const now = options.now?.() ?? Date.now();
     if (!force && (remoteDesktopWorkerRepairEligibleAt === null
       || now < remoteDesktopWorkerRepairEligibleAt
@@ -1658,16 +1832,29 @@ export function createControlledNodeRuntime(
     return true;
   };
   const startDeferredDaemonUpgrade = (targetVersion: string): boolean => {
-    if (upgradeInFlight || remoteDesktopWorkerBusy()) return false;
+    if (upgradeInFlight || linuxDesktopProvisionInFlight || nodeUpgradeBlockedByRdOrCommit()) return false;
     upgradeInFlight = true;
     pendingDaemonUpgradeTarget = undefined;
     const startSelfUpgrade = options.startSelfUpgrade ?? startControlledNodeSelfUpgrade;
-    void startSelfUpgrade(credential, targetVersion).then((result) => {
+    void startSelfUpgrade(credential, targetVersion, {
+      canHandoff: () => !nodeUpgradeBlockedByRdOrCommit(),
+    }).then((result) => {
       if (result.alreadyCurrent) {
         clearUpgradeGate();
         refreshRemoteDesktopCapabilityState();
         republishCapabilitiesIfChanged();
         logger.info({ targetVersion: result.targetVersion, artifactSha256: result.artifactSha256 }, 'controlled node release artifacts already match disk; skipping self-upgrade handoff');
+        return;
+      }
+      if (result.deferred || result.reason === DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY) {
+        clearUpgradeGate();
+        if (!pendingDaemonUpgradeTarget) pendingDaemonUpgradeTarget = targetVersion;
+        logger.info({ targetVersion, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY }, 'controlled node self-upgrade deferred before handoff because remote desktop is busy');
+        client.send({
+          type: DAEMON_MSG.UPGRADE_BLOCKED,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+          targetVersion,
+        });
         return;
       }
       if (result.ok) {
@@ -1691,8 +1878,17 @@ export function createControlledNodeRuntime(
     return true;
   };
   checkDeferredDaemonUpgrade = (): void => {
-    if (pendingDaemonUpgradeTarget && !upgradeInFlight) {
+    if (pendingDaemonUpgradeTarget && !upgradeInFlight && !linuxDesktopProvisionInFlight && !nodeUpgradeBlockedByRdOrCommit()) {
       startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
+    }
+    if (pendingMacosRemoteDesktopRefresh
+      && !macosRemoteDesktopInstallInFlight
+      && !upgradeInFlight
+      && !remoteDesktopWorkerBusy()) {
+      const savedForce = pendingMacosRemoteDesktopRefreshForce;
+      pendingMacosRemoteDesktopRefresh = false;
+      pendingMacosRemoteDesktopRefreshForce = false;
+      void installMacosRemoteDesktopComponents(savedForce);
     }
   };
   const activeRemoteDesktopRoutesForAuth = (): RemoteDesktopActiveRouteSummary[] => {
@@ -1768,17 +1964,21 @@ export function createControlledNodeRuntime(
       ...(remoteDesktopAccessPaused
         ? [REMOTE_DESKTOP_LOCAL_MANAGEMENT.PAUSED_CAPABILITY]
         : []),
-      ...(remoteDesktopWorkerNeedsRepair() || linuxDesktopInstallable()
-        ? [
-          REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
-          ...(linuxDesktopInstallable() && linuxSudoRequired
-            ? [REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY]
+      ...(isRemoteDesktopConfiguring()
+        ? [REMOTE_DESKTOP_CONFIGURING_CAPABILITY]
+        : [
+          ...(remoteDesktopWorkerNeedsRepair() || linuxDesktopInstallable()
+            ? [
+              REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+              ...(linuxDesktopInstallable() && linuxSudoRequired
+                ? [REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY]
+                : []),
+            ]
             : []),
-        ]
-        : []),
-      ...(macosRemoteDesktopComponentsInstallable()
-        ? [REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY]
-        : []),
+          ...(macosRemoteDesktopComponentsInstallable()
+            ? [REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY]
+            : []),
+        ]),
       ...advertisedAdapterCapabilities,
       ...(defaultShieldedRouteAvailable
         ? [REMOTE_DESKTOP_DEFAULT_SHIELDED_ROUTE_CAPABILITY]
@@ -1809,6 +2009,22 @@ export function createControlledNodeRuntime(
     }, 'remote-desktop capabilities changed; reconnecting to publish them');
     client.reconnect();
   };
+  const CONFIGURING_REPUBLISH_DEBOUNCE_MS = 200;
+  let configuringRepublishTimer: ReturnType<typeof setTimeout> | null = null;
+  function clearConfiguringRepublishTimer(): void {
+    if (configuringRepublishTimer !== null) {
+      clearTimeout(configuringRepublishTimer);
+      configuringRepublishTimer = null;
+    }
+  }
+  function republishConfiguringAfterMicrotask(): void {
+    clearConfiguringRepublishTimer();
+    configuringRepublishTimer = setTimeout(() => {
+      configuringRepublishTimer = null;
+      if (isRemoteDesktopConfiguring()) republishCapabilitiesIfChanged();
+    }, CONFIGURING_REPUBLISH_DEBOUNCE_MS);
+    configuringRepublishTimer.unref?.();
+  }
   onMacosRemoteDesktopProfileChanged = () => {
     // A permission granted at the machine surfaces here, through the
     // adapter's readiness poll. Refreshing only the local frame meant the grant
@@ -1824,7 +2040,7 @@ export function createControlledNodeRuntime(
   let localDaemonsScannedAt = Number.NEGATIVE_INFINITY;
   let localDaemonsScanInFlight = false;
   const reportLocalDaemonsIfDue = (): void => {
-    const now = Date.now();
+    const now = options.now?.() ?? Date.now();
     if (localDaemonsScanInFlight
       || now - localDaemonsScannedAt < CONTROLLED_NODE_LOCAL_DAEMONS_RESCAN_MS) return;
     localDaemonsScannedAt = now;
@@ -1929,7 +2145,9 @@ export function createControlledNodeRuntime(
       localDaemonsScannedAt = Number.NEGATIVE_INFINITY;
     },
     onClose: () => {
+      clearConfiguringRepublishTimer();
       worker.abortAll();
+      portForwardEngine.closeAll('daemon_disconnected');
       pruneLegacyRemoteDesktopSessions(options.now?.() ?? Date.now());
       // Keep live P2P Remote Desktop peers alive across transient Relay WS
       // reconnects within each host's bounded grace/lease window.
@@ -2003,9 +2221,8 @@ export function createControlledNodeRuntime(
         }
         repairMissingRemoteDesktopWorker();
         refreshRemoteDesktopWorkerIfDue();
-        if (pendingDaemonUpgradeTarget && !upgradeInFlight) {
-          startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
-        }
+        autoProvisionLinuxDesktopIfReady();
+        checkDeferredDaemonUpgrade();
         // macOS installs itself. The components are part of this release, the
         // node already knows it has none, and making a human click a button to
         // fetch them is asking them to do what the node can do unprompted. The
@@ -2081,7 +2298,7 @@ export function createControlledNodeRuntime(
           pendingDaemonUpgradeTarget = targetVersion;
           client.send({
             type: DAEMON_MSG.UPGRADE_BLOCKED,
-            reason: remoteDesktopWorkerBusy()
+            reason: nodeUpgradeBlockedByRdOrCommit()
               ? DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY
               : DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS,
             targetVersion,
@@ -2092,6 +2309,10 @@ export function createControlledNodeRuntime(
       if (message.type === DAEMON_COMMAND_TYPES.COMPUTER_USE) {
         const reply = await computerUseWorker.handle(message);
         if (reply) client.send({ type: DAEMON_MSG.COMPUTER_USE_RESULT, ...reply });
+        return;
+      }
+      if (isPortForwardMessageType(message.type)) {
+        await portForwardEngine.handleMessage(message);
         return;
       }
       if (message.type === REMOTE_DESKTOP_PERMISSION_MSG.REQUEST) {
@@ -2125,6 +2346,10 @@ export function createControlledNodeRuntime(
         // The request deliberately has no caller-controlled fields. Exactness
         // prevents this from becoming a generic upgrade endpoint.
         if (Object.keys(message).length !== 1) return;
+        if (isRemoteDesktopConfiguring()) {
+          republishCapabilitiesIfChanged();
+          return;
+        }
         if (macosRemoteDesktopComponentsInstallable()) {
           void installMacosRemoteDesktopComponents(true);
           return;
@@ -2311,7 +2536,7 @@ export function createControlledNodeRuntime(
                 client.send(reply);
               },
             });
-            if (pendingDaemonUpgradeTarget && !upgradeInFlight && !remoteDesktopWorkerBusy()) {
+            if (pendingDaemonUpgradeTarget && !upgradeInFlight && !nodeUpgradeBlockedByRdOrCommit()) {
               startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
             }
             } finally {

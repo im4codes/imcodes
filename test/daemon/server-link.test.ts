@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetConfigCache, setDaemonAutoUpgrade } from '../../src/config.js';
 
 const upgradeBlockedOutboxMock = vi.hoisted(() => ({
   flushOnReconnect: vi.fn(async () => false),
@@ -1019,5 +1023,325 @@ describe('ServerLink', () => {
     closeHandler!({ code: 1001, reason: 'going away' });
     vi.advanceTimersByTime(2_000);
     expect(link.__backoffMsForTests()).toBe(INITIAL * 2); // doubled for next attempt
+  });
+
+  it('closes the open socket via forceReconnect when TURN_AUTHORITY_REVOKE fails to send (e.g. socket throws/queue full)', () => {
+    vi.useFakeTimers();
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+      | (() => void)
+      | undefined;
+    openHandler?.();
+    const initialGen = link.getConnectionGeneration();
+    mockWsInstance.send.mockImplementationOnce(() => {
+      throw new Error('core lane priority queue is full');
+    });
+
+    const ok = link.trySend({
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: 'deck_rev_brain',
+      tokenHash: 'hash-123',
+    });
+
+    expect(ok).toBe(false);
+    expect(mockWsInstance.close).toHaveBeenCalledTimes(1);
+    expect(link.isConnected()).toBe(false);
+
+    vi.advanceTimersByTime(2_000);
+    expect(link.getConnectionGeneration()).toBeGreaterThan(initialGen);
+  });
+
+  it('cleans up leased staged temp files owned by this ServerLink on socket close and disconnect()', async () => {
+    const fsPromises = await import('node:fs/promises');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const { registerStagedTempFileLease, __resetStagedTempFileLeasesForTests } = await import('../../src/daemon/file-transfer-handler.js');
+
+    const tempDir = await fsPromises.mkdtemp(nodePath.join(os.tmpdir(), 'imcodes-sl-stage-'));
+    try {
+      const targetPath = nodePath.join(tempDir, 'keep.docx');
+      const closeStagePath = nodePath.join(tempDir, '.oo-stage-close-keep.docx');
+      const discStagePath = nodePath.join(tempDir, '.oo-stage-disc-keep.docx');
+      await fsPromises.writeFile(targetPath, 'keep-bytes');
+      await fsPromises.writeFile(closeStagePath, 'close-stage-bytes');
+      await fsPromises.writeFile(discStagePath, 'disc-stage-bytes');
+
+      link.connect();
+      const closeSt = await fsPromises.lstat(closeStagePath);
+      registerStagedTempFileLease({
+        paths: [closeStagePath],
+        owner: link,
+        dev: closeSt.dev,
+        ino: closeSt.ino,
+        leaseMs: 60_000,
+      });
+
+      const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+        | ((e: { code: number; reason: string }) => void)
+        | undefined;
+      closeHandler?.({ code: 1006, reason: 'connection_dropped' });
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(closeStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(closeStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+
+      const discSt = await fsPromises.lstat(discStagePath);
+      registerStagedTempFileLease({
+        paths: [discStagePath],
+        owner: link,
+        dev: discSt.dev,
+        ino: discSt.ino,
+        leaseMs: 60_000,
+      });
+      link.disconnect();
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(discStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(discStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+    } finally {
+      __resetStagedTempFileLeasesForTests();
+      await fsPromises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sendIfSameConnection delivers on matching OPEN generation and drops stale-generation responses across close/reconnect', () => {
+    mockWsInstance.readyState = 1;
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as (() => void) | undefined;
+    const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+      | ((e: { code: number; reason: string }) => void)
+      | undefined;
+    openHandler?.();
+    const gen1 = link.getConnectionGeneration();
+    mockWsInstance.send.mockClear();
+
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-ok', ok: true })).toBe(true);
+    expect(mockWsInstance.send).toHaveBeenCalledTimes(1);
+
+    // Socket closes (e.g. reconnecting to another/older server): gen advances immediately and send is refused.
+    mockWsInstance.send.mockClear();
+    closeHandler?.({ code: 1006, reason: 'reconnect' });
+    const genAfterClose = link.getConnectionGeneration();
+    expect(genAfterClose).toBeGreaterThan(gen1);
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-stale-close', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+
+    // New socket opens on gen2: old gen1 reply is STILL rejected instead of sent over the new connection.
+    link.connect();
+    const openHandler2 = mockWsInstance.addEventListener.mock.calls
+      .filter(([type]) => type === 'open')
+      .pop()?.[1] as (() => void) | undefined;
+    mockWsInstance.readyState = 1;
+    openHandler2?.();
+    const gen2 = link.getConnectionGeneration();
+    expect(gen2).toBeGreaterThan(gen1);
+    mockWsInstance.send.mockClear();
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.consume_response', requestId: 'r-stale-reopen', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+  });
+
+  it('reports live autoUpgradeEnabled changes in heartbeat and daemon.stats frames without restarting', async () => {
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const prevDisableEnv = process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-server-link-autoupgrade-'));
+    process.env.IMCODES_HOME = isolatedHome;
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    resetConfigCache();
+    vi.useFakeTimers();
+    try {
+      link.connect();
+      const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+        | (() => void)
+        | undefined;
+      openHandler?.();
+      mockWsInstance.send.mockClear();
+
+      setDaemonAutoUpgrade(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOff = sentOff.find((frame) => frame.type === 'heartbeat');
+      const statsOff = sentOff.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOff?.autoUpgradeEnabled).toBe(false);
+      expect(statsOff?.autoUpgradeEnabled).toBe(false);
+
+      mockWsInstance.send.mockClear();
+      setDaemonAutoUpgrade(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOn = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOn = sentOn.find((frame) => frame.type === 'heartbeat');
+      const statsOn = sentOn.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOn?.autoUpgradeEnabled).toBe(true);
+      expect(statsOn?.autoUpgradeEnabled).toBe(true);
+
+      mockWsInstance.send.mockClear();
+      process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentEnvOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(sentEnvOff.find((frame) => frame.type === 'daemon.stats')?.autoUpgradeEnabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      if (prevDisableEnv === undefined) delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+      else process.env.IMCODES_DISABLE_AUTO_UPGRADE = prevDisableEnv;
+      resetConfigCache();
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('triggers CLI-control recovery refresh on heartbeat_ack when unconfirmed and skips once healthy', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const cliControlState = await import('../../src/daemon/cli-control-state.js');
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-server-link-clictrl-'));
+    writeFileSync(
+      join(isolatedHome, 'server.json'),
+      JSON.stringify({ serverId: 'srv-123', token: 'tok', workerUrl: 'https://test.workers.dev', serverName: 'h', boundAt: 1 }),
+    );
+    process.env.IMCODES_HOME = isolatedHome;
+    const origFetch = globalThis.fetch;
+    const cliControlFetch = vi.fn(async () => {
+      if (cliControlFetch.mock.calls.length === 1) return new Response('bad gateway', { status: 502 });
+      return new Response(JSON.stringify({ ok: true, serverId: 'srv-123', enabled: true, sharedHost: false }), { status: 200 });
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (String(input).includes('/cli-control/daemon')) return cliControlFetch(input, init);
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      cliControlState.resetDaemonCliControlState();
+      link.connect();
+      const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+        | (() => void)
+        | undefined;
+      const messageHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'message')?.[1] as
+        | ((event: { data: string }) => void)
+        | undefined;
+      expect(openHandler).toBeDefined();
+      expect(messageHandler).toBeDefined();
+
+      // Reconnect open triggers initial refresh; 502 keeps policy disabled/needs-recovery
+      openHandler?.();
+      await vi.waitFor(() => expect(cliControlFetch).toHaveBeenCalledTimes(1));
+      expect(cliControlState.isDaemonCliControlEnabled()).toBe(false);
+      expect(cliControlState.isDaemonCliControlNeedsRecovery()).toBe(true);
+
+      // Next heartbeat_ack retries refresh, recovers active + unshared host, and clears recovery flag
+      messageHandler?.({ data: JSON.stringify({ type: 'heartbeat_ack', [CLOCK_SYNC_FIELD.SENT_AT]: Date.now() }) });
+      await vi.waitFor(() => expect(cliControlFetch).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(cliControlState.isDaemonCliControlEnabled()).toBe(true));
+      expect(cliControlState.isUnsharedHostCliBypassActive()).toBe(true);
+      expect(cliControlState.isDaemonCliControlNeedsRecovery()).toBe(false);
+
+      // Healthy heartbeat_ack no longer issues extra refreshes
+      messageHandler?.({ data: JSON.stringify({ type: 'heartbeat_ack', [CLOCK_SYNC_FIELD.SENT_AT]: Date.now() }) });
+      await Promise.resolve();
+      expect(cliControlFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = origFetch;
+      cliControlState.resetDaemonCliControlState();
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('handles requestOwnerTurnAuthorityRefresh ACK, legacy unavailable, disconnect cleanup, and timeout cleanup', async () => {
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+      | (() => void)
+      | undefined;
+    const messageHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'message')?.[1] as
+      | ((event: { data: string }) => void)
+      | undefined;
+    const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+      | ((event: { code: number; reason: string }) => void)
+      | undefined;
+    expect(openHandler).toBeDefined();
+    expect(messageHandler).toBeDefined();
+    openHandler?.();
+
+    // Authenticate link so send() transmits over open WS
+    messageHandler?.({ data: JSON.stringify({ type: 'auth_ok' }) });
+    mockWsInstance.send.mockClear();
+
+    // 1. Live ACK resolves cleanly (absent_owner mode)
+    const okPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'a'.repeat(64),
+    });
+    const sentReq = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as {
+      type: string;
+      requestId: string;
+      sessionName: string;
+    };
+    expect(sentReq.type).toBe(DAEMON_MSG.TURN_AUTHORITY_REFRESH);
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentReq.requestId,
+        ok: true,
+        mode: 'absent_owner',
+      }),
+    });
+    await expect(okPromise).resolves.toMatchObject({ ok: true, mode: 'absent_owner' });
+
+    // 2. Legacy/refusal ACK resolves with server reason
+    mockWsInstance.send.mockClear();
+    const deniedPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'b'.repeat(64),
+    });
+    const sentDenied = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as { requestId: string };
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentDenied.requestId,
+        ok: false,
+        reason: 'unavailable',
+      }),
+    });
+    await expect(deniedPromise).resolves.toMatchObject({ ok: false, reason: 'unavailable' });
+
+    // 3. Timeout rejects/resolves pending waiter cleanly and drops map entry (late ACK ignored)
+    mockWsInstance.send.mockClear();
+    const timedOutPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'c'.repeat(64),
+      timeoutMs: 25,
+    });
+    const sentTimedOut = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as { requestId: string };
+    await expect(timedOutPromise).resolves.toMatchObject({ ok: false, reason: 'ws_timeout' });
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentTimedOut.requestId,
+        ok: true,
+        mode: 'absent_owner',
+      }),
+    });
+
+    // 4. Socket close rejects/resolves pending RPC immediately with ws_disconnected
+    mockWsInstance.send.mockClear();
+    const disconnectPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'd'.repeat(64),
+      timeoutMs: 10_000,
+    });
+    closeHandler?.({ code: 1006, reason: 'network_drop' });
+    await expect(disconnectPromise).resolves.toMatchObject({ ok: false, reason: 'ws_disconnected' });
   });
 });

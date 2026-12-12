@@ -4,15 +4,24 @@ import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MachineListItem } from '../api/machines.js';
-import { useMachines } from '../hooks/useMachines.js';
+import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import {
+  canOpenMachineTerminal,
+  resolveMachineTerminalDisabledReason,
+} from '../controlled-node-terminal.js';
+import {
+  countScopedMachineStatuses,
+  formatOtherGroupBadge,
   machineGroupsOf,
-  machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
+import { isControlledNodeId } from '@shared/controlled-node-identity.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
+import { tryBuildControlledNodeDirectLink } from '../util/direct-link.js';
+import { copyToClipboard } from '../util/clipboard.js';
 
 export interface ControlledNodeMachineMenuProps {
   /** Element the menu hangs from. Clicks inside it do not count as "outside". */
@@ -33,6 +42,12 @@ export interface ControlledNodeMachineMenuProps {
    * asked to close by the time it is called.
    */
   onOpenInWindow?(machine: MachineListItem): void;
+  /** Optional quick-launch callback for interactive node terminal (`machine.terminal.v1`). */
+  onOpenTerminal?(machine: MachineListItem): void;
+  /** Optional quick-cite callback inserting `^^(nodeId)-(displayName)` into an active composer. */
+  onCiteMachine?(machine: MachineListItem): void;
+  /** Optional copy-direct-link callback (e.g. `https://app.im.codes/open?action=remote-desktop&target=<nodeId>`). */
+  onCopyDirectLink?(machine: MachineListItem, url: string): void;
   /** Optional primary action centered in the menu title bar. */
   titleAction?: ComponentChildren;
   /** A status line shown above the list (e.g. a host limit). */
@@ -51,6 +66,7 @@ interface MenuPosition {
 }
 
 const MENU_ITEM_SELECTOR = '[role="menuitem"]:not([aria-disabled="true"])';
+type MachineStatusFilter = 'online' | 'offline' | 'all';
 
 /**
  * The controlled-node machine dropdown, shared by the sidebar launcher and the
@@ -77,6 +93,9 @@ function MachineMenuBody({
   onClose,
   onSelect,
   onOpenInWindow,
+  onOpenTerminal,
+  onCiteMachine,
+  onCopyDirectLink,
   isSelectable = canOpenRemoteDesktopMachine,
   disabledReason,
   titleAction,
@@ -90,10 +109,30 @@ function MachineMenuBody({
   const [rememberedGroup, setGroup] = useRememberedMachineGroup();
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const [container, setContainer] = useState<Element>(() => portalTarget(anchorRef.current));
+  const [copiedLinkServerId, setCopiedLinkServerId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<MachineStatusFilter>('online');
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
-  const visible = machinesInGroup(machines, group);
+  const trimmedSearch = searchQuery.trim();
+  const scopedMatches = searchMachinesAcrossGroups(
+    machines,
+    group,
+    searchQuery,
+    filterMachines,
+    t('controlled_nodes.group_direct'),
+  );
+  const statusCounts = countScopedMachineStatuses(scopedMatches);
+  const visible = scopedMatches.filter(({ machine }) => (
+    statusFilter === 'online'
+      ? machine.online
+      : statusFilter === 'offline'
+        ? !machine.online
+        : true
+  ));
+  const hasFilterNoMatch = machines.length > 0 && visible.length === 0 && (Boolean(trimmedSearch) || statusFilter !== 'all');
   const title = label ?? t('controlled_nodes.machines_title');
 
   const updatePosition = useCallback(() => {
@@ -155,6 +194,15 @@ function MachineMenuBody({
     const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR) ?? []);
     if (items.length === 0) return;
     event.preventDefault();
+    if (document.activeElement === searchInputRef.current) {
+      if (event.key === 'ArrowDown') {
+        const firstListItem = menuRef.current?.querySelector<HTMLElement>(`.controlled-node-quick-list ${MENU_ITEM_SELECTOR}`);
+        (firstListItem ?? items[0])?.focus();
+      } else {
+        items[items.length - 1]?.focus();
+      }
+      return;
+    }
     const index = items.indexOf(document.activeElement as HTMLElement);
     const step = event.key === 'ArrowDown' ? 1 : -1;
     const next = index < 0 ? (step > 0 ? 0 : items.length - 1) : (index + step + items.length) % items.length;
@@ -192,24 +240,75 @@ function MachineMenuBody({
           <MachineGroupTabs machines={machines} group={group} onSelect={setGroup} testIdPrefix="controlled-node-quick-group" menu />
         </div>
       )}
+      <div class="controlled-node-quick-search" role="none">
+        <span class="controlled-node-quick-search-icon" aria-hidden="true">⌕</span>
+        <input
+          ref={searchInputRef}
+          type="search"
+          class="controlled-node-quick-search-input"
+          value={searchQuery}
+          placeholder={t('controlled_nodes.search_placeholder')}
+          aria-label={t('controlled_nodes.search_placeholder')}
+          onInput={(event) => setSearchQuery((event.target as HTMLInputElement).value)}
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            class="controlled-node-quick-search-clear"
+            aria-label={t('controlled_nodes.search_clear')}
+            title={t('controlled_nodes.search_clear')}
+            onClick={() => {
+              setSearchQuery('');
+              searchInputRef.current?.focus();
+            }}
+          >×</button>
+        )}
+      </div>
+      <div
+        class="controlled-nodes-online-filter controlled-node-quick-status-filter"
+        role="group"
+        aria-label={t('controlled_nodes.filter_online')}
+      >
+        {([
+          ['online', 'controlled_nodes.online', statusCounts.online],
+          ['offline', 'controlled_nodes.offline', statusCounts.offline],
+          ['all', 'controlled_nodes.filter_all', statusCounts.all],
+        ] as const).map(([value, labelKey, count]) => (
+          <button
+            key={value}
+            type="button"
+            data-testid={`controlled-node-quick-status-${value}`}
+            class={`controlled-nodes-filter-pill${statusFilter === value ? ' is-active' : ''}`}
+            aria-pressed={statusFilter === value}
+            onClick={() => setStatusFilter(value)}
+          >
+            <span class="controlled-nodes-filter-pill-label">{t(labelKey)}</span>
+            <span class="controlled-nodes-filter-pill-count">{count}</span>
+          </button>
+        ))}
+      </div>
       {notice && <div class="controlled-node-quick-notice" role="status">{notice}</div>}
       {!loaded && !error && <div class="controlled-node-quick-state">{t('common.loading')}</div>}
       {error != null && machines.length === 0 && (
         <div class="controlled-node-quick-state is-error" role="alert">{errorText ?? t('controlled_nodes.refresh_error')}</div>
       )}
-      {loaded && visible.length === 0 && error == null && (
+      {loaded && visible.length === 0 && hasFilterNoMatch && (
+        <div class="controlled-node-quick-state">{t('controlled_nodes.no_matching_machines')}</div>
+      )}
+      {loaded && visible.length === 0 && error == null && !hasFilterNoMatch && (
         <div class="controlled-node-quick-state">{emptyText ?? t('controlled_nodes.empty')}</div>
       )}
       {visible.length > 0 && (
         <ul class="controlled-node-quick-list" role="none">
-          {visible.map((machine) => {
+          {visible.map(({ machine, isOtherGroup, groupLabels }) => {
             const selectable = isSelectable(machine);
+            const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
             return (
               <li key={machine.serverId} role="none" class="controlled-node-quick-item">
                 <button
                   type="button"
                   role="menuitem"
-                  class={`controlled-node-quick-row${selectable ? '' : ' is-disabled'}`}
+                  class={`controlled-node-quick-row${selectable ? '' : ' is-disabled'}${isOtherGroup ? ' is-other-group' : ''}`}
                   aria-disabled={selectable ? undefined : 'true'}
                   title={selectable ? undefined : reasonFor(machine)}
                   onClick={() => {
@@ -223,10 +322,46 @@ function MachineMenuBody({
                     aria-hidden="true"
                   />
                   <span class="controlled-node-quick-identity">
-                    <strong>{machine.displayName}</strong>
+                    <span class="controlled-node-quick-title-row">
+                      <strong>{machine.displayName}</strong>
+                      {otherGroupLabel && (
+                        <span
+                          class="controlled-node-quick-other-group"
+                          data-testid={`controlled-node-quick-other-group-${machine.serverId}`}
+                          title={otherGroupLabel}
+                        >
+                          {otherGroupLabel}
+                        </span>
+                      )}
+                    </span>
+                    {machine.remark && (
+                      <span class="controlled-node-quick-remark server-remark-subtitle" title={machine.remark}>
+                        {machine.remark}
+                      </span>
+                    )}
                     <code>{machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   </span>
                 </button>
+                {onOpenTerminal && (() => {
+                  const terminalAllowed = canOpenMachineTerminal(machine);
+                  const terminalReason = resolveMachineTerminalDisabledReason(machine, t);
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`controlled-node-quick-terminal-${machine.serverId}`}
+                      class={`controlled-node-quick-terminal${terminalAllowed ? '' : ' is-disabled'}`}
+                      aria-disabled={terminalAllowed ? undefined : 'true'}
+                      aria-label={t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                      title={terminalAllowed ? t('machine_terminal.open', { defaultValue: 'Terminal' }) : terminalReason}
+                      onClick={() => {
+                        if (!terminalAllowed) return;
+                        onClose();
+                        onOpenTerminal(machine);
+                      }}
+                    >&gt;_</button>
+                  );
+                })()}
                 {onOpenInWindow && (
                   <button
                     type="button"
@@ -242,6 +377,47 @@ function MachineMenuBody({
                     }}
                   >↗</button>
                 )}
+                {onCiteMachine && (() => {
+                  const canCite = Boolean(machine.nodeId && isControlledNodeId(machine.nodeId));
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={`controlled-node-quick-cite${canCite ? '' : ' is-disabled'}`}
+                      aria-disabled={canCite ? undefined : 'true'}
+                      aria-label={t('controlled_nodes.cite_action', 'Cite node')}
+                      title={canCite ? t('controlled_nodes.cite_action', 'Cite node') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable')}
+                      onClick={() => {
+                        if (!canCite) return;
+                        onClose();
+                        onCiteMachine(machine);
+                      }}
+                    >^^</button>
+                  );
+                })()}
+                {onCopyDirectLink && (() => {
+                  const directUrl = tryBuildControlledNodeDirectLink(machine.nodeId, 'remote-desktop');
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={`controlled-node-quick-copy-link${directUrl ? '' : ' is-disabled'}${copiedLinkServerId === machine.serverId ? ' is-copied' : ''}`}
+                      aria-disabled={directUrl ? undefined : 'true'}
+                      aria-label={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
+                      title={copiedLinkServerId === machine.serverId ? t('common.copied') : (directUrl ? t('controlled_nodes.copy_link_action', 'Copy direct link') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable'))}
+                      onClick={() => {
+                        if (!directUrl) return;
+                        copyToClipboard(directUrl, () => {
+                          setCopiedLinkServerId(machine.serverId);
+                          setTimeout(() => {
+                            setCopiedLinkServerId((cur) => (cur === machine.serverId ? null : cur));
+                          }, 1500);
+                          onCopyDirectLink(machine, directUrl);
+                        });
+                      }}
+                    >{copiedLinkServerId === machine.serverId ? '✓' : '🔗'}</button>
+                  );
+                })()}
               </li>
             );
           })}

@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@shared': path.join(rootDir, 'shared'),
+      '@enterprise': path.join(webDir, 'src/enterprise/noop.ts'),
       'react-i18next': path.join(__dirname, 'react-i18next-stub.ts'),
       react: path.join(webDir, 'node_modules/preact/compat'),
       'react-dom': path.join(webDir, 'node_modules/preact/compat'),

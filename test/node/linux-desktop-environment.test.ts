@@ -18,13 +18,13 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function resolveAndLaunchXfceHelper(root: string, url: string) {
+async function resolveAndLaunchXfceHelper(root: string, url: string, xdgDataHome = join(root, 'home/.local/share')) {
   const helpersRc = await readFile(join(root, 'home/.config/xfce4/helpers.rc'), 'utf8');
   const match = /^WebBrowser=(.+)$/m.exec(helpersRc);
   expect(match?.[1]).toBeTruthy();
   const id = match![1].trim();
   const searchDirs = [
-    join(root, 'home/.local/share/xfce4/helpers'),
+    join(xdgDataHome, 'xfce4/helpers'),
     join(root, 'usr/local/share/xfce4/helpers'),
     join(root, 'usr/share/xfce4/helpers'),
   ];
@@ -54,7 +54,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     ['optional VNC', ['--no-firefox', '--with-vnc', '--vnc-port', '5999'], true],
     ['existing Firefox', [], false],
   ] as const)('exits zero after %s success', async (_, args, vnc) => {
-    const fixture = await desktopShellFixture(dirs, { firefox: true });
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
     const result = await fixture.run(script, args);
     expect(result.code).toBe(0);
     expect(result.output).toContain('== done ==');
@@ -62,7 +62,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(result.output.includes('x11vnc listening on 127.0.0.1:5999')).toBe(vnc);
     const calls = await fixture.calls();
     expect(calls).toContain('apt-get install -y -qq xvfb x11-utils x11-xserver-utils xauth dbus-x11 libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4');
-    expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji -o DPkg::Lock::Timeout=180');
+    expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji librsvg2-common -o DPkg::Lock::Timeout=180');
     expect(calls).toContain('apt-get install -y -qq pulseaudio -o DPkg::Lock::Timeout=180');
     expect(calls.includes('x11vnc')).toBe(vnc);
     expect(calls).not.toContain('curl -fsSL');
@@ -73,6 +73,10 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(service).not.toContain('Whisker Menu + firefox');
     const session = await readFile(join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
     expect(session).toContain('export XDG_SESSION_TYPE="x11"');
+    expect(session).toMatch(/export XDG_DATA_DIRS="\$\{XDG_DATA_DIRS:-.*?usr\/local\/share:\/usr\/share\}"/);
+    expect(session).toContain('/var/lib/snapd/desktop');
+    expect(session).toContain('/var/lib/flatpak/exports/share');
+    expect(session).toContain('/snap/bin');
     expect(session).not.toContain('xfce4-panel --add');
     expect(session).not.toContain('firefox &');
     expect(session).toContain('exec startxfce4');
@@ -80,9 +84,50 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     if (args.length === 0) expect(result.output).toContain('firefox already installed');
   });
 
+  it('configures XDG_DATA_DIRS and PATH in imcodes-desktop-session.sh for snap and flatpak apps', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true });
+    const result = await fixture.run(script, ['--no-firefox']);
+    expect(result.code).toBe(0);
+
+    const sessionPath = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+    const session = await readFile(sessionPath, 'utf8');
+
+    expect(session).toMatch(/export XDG_DATA_DIRS="\$\{XDG_DATA_DIRS:-.*?usr\/local\/share:\/usr\/share\}"/);
+    expect(session).toContain('/var/lib/snapd/desktop');
+    expect(session).toContain('/var/lib/flatpak/exports/share');
+    expect(session).toContain('/snap/bin');
+
+    // Run the environment setup logic extracted from the session script in bash to verify runtime behavior
+    const envSetup = session.split('exec dbus-launch')[0];
+
+    // 1. Default (unset) environment
+    const testDefault = spawnSync('bash', ['-euo', 'pipefail', '-c', `
+unset PATH
+unset XDG_DATA_DIRS
+${envSetup}
+echo "PATH=$PATH"
+echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
+`], { encoding: 'utf8' });
+    expect(testDefault.status).toBe(0);
+    expect(testDefault.stdout).toContain('PATH=/snap/bin');
+    expect(testDefault.stdout).toMatch(/XDG_DATA_DIRS=.*?usr\/local\/share:\/usr\/share:\/var\/lib\/snapd\/desktop:\/var\/lib\/flatpak\/exports\/share/);
+
+    // 2. Existing environment preserving custom dirs without duplicating snap/flatpak entries
+    const testExisting = spawnSync('bash', ['-euo', 'pipefail', '-c', `
+export PATH="/custom/bin:/snap/bin"
+export XDG_DATA_DIRS="/custom/share:/var/lib/snapd/desktop"
+${envSetup}
+echo "PATH=$PATH"
+echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
+`], { encoding: 'utf8' });
+    expect(testExisting.status).toBe(0);
+    expect(testExisting.stdout).toContain('PATH=/custom/bin:/snap/bin\n');
+    expect(testExisting.stdout).toContain('XDG_DATA_DIRS=/custom/share:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share\n');
+  });
+
   it('installs Firefox via Mozilla APT repo with bounded curl timeouts and seeds helpers.rc as target user', async () => {
     const fixture = await desktopShellFixture(dirs, { curlOk: true, primaryGroup: 'users' });
-    const result = await fixture.run(script, ['--user', 'ai']);
+    const result = await fixture.run(script, ['--user', 'ai', '--no-chrome']);
     expect(result.code).toBe(0);
     const calls = await fixture.calls();
     expect(calls).toContain('curl -fsSL --connect-timeout 15 --max-time 60 https://packages.mozilla.org/apt/repo-signing-key.gpg');
@@ -102,7 +147,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
 
     // Second run with Mozilla broken afterwards must still update base repos strictly and exit 0.
     await writeFile(join(fixture.root, 'mozilla-down'), '1');
-    const second = await fixture.run(script, ['--user', 'ai']);
+    const second = await fixture.run(script, ['--user', 'ai', '--no-chrome']);
     expect(second.code).toBe(0);
     expect(second.output).toContain('firefox already installed');
     expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
@@ -234,6 +279,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
   it('leaves no broken Mozilla files on apt firefox failure and survives missing optional tools', async () => {
     const fixture = await desktopShellFixture(dirs, {
       curlOk: true,
+      chromeDownloadOk: false,
       failPackages: ['firefox', 'firefox-esr', 'ristretto'],
     });
     const result = await fixture.run(script, ['--user', 'ai']);
@@ -384,6 +430,396 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
         ? { ok: false, reason: LINUX_DESKTOP_PROVISION_FAILURE.INSTALL_FAILED }
         : { ok: true, user: 'ai' });
     });
+
+  it('installs non-Snap Google Chrome .deb automatically on apt amd64, skips snap, and registers XFCE helper', async () => {
+    const fixture = await desktopShellFixture(dirs, { curlOk: false, chromeDownloadOk: true });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).toContain('curl -fsSL --connect-timeout 15 --max-time 180 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb');
+    expect(calls).toContain('google-chrome-stable_current_amd64.deb');
+    expect(calls).not.toContain('snap ');
+    expect(existsSync(join(fixture.root, 'bin/google-chrome'))).toBe(true);
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolved = await resolveAndLaunchXfceHelper(fixture.root, 'https://chrome-check.example');
+    expect(resolved.id).toBe('google-chrome');
+    expect(resolved.binary).toBe('google-chrome-stable');
+    expect(await readFile(join(fixture.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://chrome-check.example');
+  });
+
+  it('skips Chrome install idempotently when non-Snap Chrome already exists', async () => {
+    const fixture = await desktopShellFixture(dirs, { chrome: true, firefox: true });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    expect(result.output).toContain('chrome/chromium already installed');
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('dl.google.com');
+    expect(calls).not.toContain('snap ');
+  });
+
+  it('rejects Ubuntu Snap Firefox and Snap-transitional Chromium fallback, prefers non-Snap Chrome/Firefox', async () => {
+    const fixture = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      snapChromium: true,
+      snapChromiumPkg: true,
+      chromeDownloadOk: true,
+      curlOk: false,
+    });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('snap ');
+    expect(calls).toContain('google-chrome-stable_current_amd64.deb');
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+
+    // When Chrome download fails and apt chromium is Ubuntu Snap-transitional, do NOT install chromium/chromium-browser via apt!
+    const snapOnlyFixture = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      snapChromiumPkg: true,
+      chromeDownloadOk: false,
+      curlOk: false,
+    });
+    const snapOnlyResult = await snapOnlyFixture.run(script, ['--user', 'ai']);
+    expect(snapOnlyResult.code).toBe(0);
+    expect(snapOnlyResult.output).toContain('refusing Ubuntu Snap-transitional Chromium package');
+    const snapOnlyCalls = await snapOnlyFixture.calls();
+    expect(snapOnlyCalls).not.toContain('install -y -qq chromium');
+    expect(snapOnlyCalls).not.toContain('install -y -qq chromium-browser');
+    expect(snapOnlyCalls).not.toContain('snap ');
+  });
+
+  it('falls back to native non-Snap Debian chromium on arm64 and registers WebBrowser=chromium', async () => {
+    const fixture = await desktopShellFixture(dirs, {
+      arch: 'arm64',
+      debianChromiumPkg: true,
+      curlOk: false,
+    });
+    const result = await fixture.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('dl.google.com');
+    expect(calls).toContain('apt-get install -y -qq chromium');
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+    const resolved = await resolveAndLaunchXfceHelper(fixture.root, 'https://debian-arm64.example');
+    expect(resolved.id).toBe('chromium');
+    expect(resolved.binary).toBe('chromium');
+    expect(await readFile(join(fixture.root, 'launched-browsers'), 'utf8')).toContain('launched chromium https://debian-arm64.example');
+  });
+
+  it('degrades gracefully when Chrome download fails on apt and attempts native chromium + RPM fallback on dnf', async () => {
+    const netDown = await desktopShellFixture(dirs, { chromeDownloadOk: false, curlOk: false });
+    const netRes = await netDown.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(netRes.code).toBe(0);
+    expect(netRes.output).toContain('WARN: Google Chrome .deb download/install failed');
+    expect(netRes.output).toContain('== done ==');
+
+    const dnfChromium = await desktopShellFixture(dirs, { pkgMgr: 'dnf' });
+    const dnfRes = await dnfChromium.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(dnfRes.code).toBe(0);
+    expect(await dnfChromium.calls()).toContain('dnf install -y -q chromium');
+    expect(await readFile(join(dnfChromium.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+
+    const dnfRpmFallback = await desktopShellFixture(dirs, {
+      pkgMgr: 'dnf',
+      failPackages: ['chromium'],
+      chromeDownloadOk: true,
+    });
+    const rpmRes = await dnfRpmFallback.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(rpmRes.code).toBe(0);
+    expect(await dnfRpmFallback.calls()).toContain('google-chrome-stable_current_x86_64.rpm');
+    expect(await readFile(join(dnfRpmFallback.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+  });
+
+  it('migrates existing Snap-only WebBrowser=firefox preference to installed non-Snap Chrome while preserving healthy/custom prefs', async () => {
+    // 1. Existing WebBrowser=firefox where firefox is a Snap wrapper -> migrate to google-chrome while keeping other settings.
+    const snapExisting = await desktopShellFixture(dirs, { snapFirefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(snapExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(
+      join(snapExisting.root, 'home/.config/xfce4/helpers.rc'),
+      'TerminalEmulator=xfce4-terminal\nWebBrowser=firefox\nFileManager=thunar\n',
+    );
+    const snapMigRes = await snapExisting.run(script, ['--user', 'ai']);
+    expect(snapMigRes.code).toBe(0);
+    expect(await readFile(join(snapExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8'))
+      .toBe('TerminalEmulator=xfce4-terminal\nWebBrowser=google-chrome\nFileManager=thunar\n');
+    const resolvedMig = await resolveAndLaunchXfceHelper(snapExisting.root, 'https://migrated.example');
+    expect(resolvedMig.id).toBe('google-chrome');
+    expect(await readFile(join(snapExisting.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://migrated.example');
+
+    // 2. Existing healthy non-Snap firefox or unrecognized custom WebBrowser preference must be kept untouched.
+    const healthyExisting = await desktopShellFixture(dirs, { firefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(healthyExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(healthyExisting.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=firefox\n');
+    expect((await healthyExisting.run(script, ['--user', 'ai'])).code).toBe(0);
+    expect(await readFile(join(healthyExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
+
+    const customExisting = await desktopShellFixture(dirs, { snapFirefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(customExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(customExisting.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=custom-browser\n');
+    expect((await customExisting.run(script, ['--user', 'ai'])).code).toBe(0);
+    expect(await readFile(join(customExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=custom-browser\n');
+  });
+
+  it('rejects mixed X-XFCE-Binaries helpers whose first launchable binary is Snap and writes non-Snap binary only', async () => {
+    const mixed = await desktopShellFixture(dirs, { snapChromium: true });
+    await writeFile(
+      join(mixed.root, 'bin/chromium-browser'),
+      '#!/bin/sh\necho "launched chromium-browser $*" >> "$FIXTURE_ROOT/launched-browsers"\nexit 0\n',
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(mixed.root, 'usr/share/xfce4/helpers/chromium.desktop'),
+      '[Desktop Entry]\nType=X-XFCE-Helper\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries=chromium;chromium-browser;\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n',
+    );
+    const res = await mixed.run(script, ['--user', 'ai', '--no-firefox', '--no-chrome']);
+    expect(res.code).toBe(0);
+    expect(await readFile(join(mixed.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+    const userDesktop = await readFile(join(mixed.root, 'home/.local/share/xfce4/helpers/chromium.desktop'), 'utf8');
+    expect(userDesktop).toContain('X-XFCE-Binaries=chromium-browser;\n');
+    const resolved = await resolveAndLaunchXfceHelper(mixed.root, 'https://mixed-binaries.example');
+    expect(resolved.id).toBe('chromium');
+    expect(resolved.binary).toBe('chromium-browser');
+    expect(await readFile(join(mixed.root, 'launched-browsers'), 'utf8')).toContain('launched chromium-browser https://mixed-binaries.example');
+  });
+
+  it('writes generated XFCE helpers under custom XDG_DATA_HOME inside HOME and skips unsafe outside XDG_DATA_HOME', async () => {
+    // 1. Custom XDG_DATA_HOME inside $TARGET_HOME writes, verifies, resolves, and launches from that XDG dir.
+    const customXdg = await desktopShellFixture(dirs, {
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'home/.xdg-custom/data',
+    });
+    const resCustom = await customXdg.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(resCustom.code).toBe(0);
+    expect(existsSync(join(customXdg.root, 'home/.local/share/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(existsSync(join(customXdg.root, 'home/.xdg-custom/data/xfce4/helpers/google-chrome.desktop'))).toBe(true);
+    expect(await readFile(join(customXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolvedCustom = await resolveAndLaunchXfceHelper(
+      customXdg.root,
+      'https://custom-xdg.example',
+      join(customXdg.root, 'home/.xdg-custom/data'),
+    );
+    expect(resolvedCustom.id).toBe('google-chrome');
+    expect(await readFile(join(customXdg.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://custom-xdg.example');
+
+    // 2. XDG_DATA_HOME with duplicate slashes ($TARGET_HOME/cache//data/) normalizes cleanly, binds helpers.rc, and launches.
+    const dupSlashXdg = await desktopShellFixture(dirs, {
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'home/cache//data/',
+    });
+    expect((await dupSlashXdg.run(script, ['--user', 'ai', '--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(dupSlashXdg.root, 'home/cache/data/xfce4/helpers/google-chrome.desktop'))).toBe(true);
+    expect(await readFile(join(dupSlashXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolvedDup = await resolveAndLaunchXfceHelper(
+      dupSlashXdg.root,
+      'https://dup-slash-xdg.example',
+      join(dupSlashXdg.root, 'home/cache/data'),
+    );
+    expect(resolvedDup.id).toBe('google-chrome');
+    expect(await readFile(join(dupSlashXdg.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://dup-slash-xdg.example');
+
+    // 3. XDG_DATA_HOME outside $TARGET_HOME with no visible system helper skips writing outside and keeps existing helpers.rc.
+    const outsideXdg = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'outside-xdg',
+    });
+    await mkdir(join(outsideXdg.root, 'outside-xdg'), { recursive: true });
+    await mkdir(join(outsideXdg.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(outsideXdg.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=firefox\n');
+    expect((await outsideXdg.run(script, ['--user', 'ai', '--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(outsideXdg.root, 'outside-xdg/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(existsSync(join(outsideXdg.root, 'home/.local/share/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(await readFile(join(outsideXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
+  });
+
+  it('installs IM.codes centered SVG wallpaper, librsvg support, and pre-seeds xfce4-desktop.xml only when absent', async () => {
+    const fresh = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const res = await fresh.run(script, ['--no-firefox']);
+    expect(res.code).toBe(0);
+
+    const svgPath = join(fresh.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg');
+    expect(existsSync(svgPath)).toBe(true);
+    const svg = await readFile(svgPath, 'utf8');
+    expect(svg).toContain('viewBox="0 0 1920 1080"');
+    expect(svg).toContain('#070b12');
+    expect(svg).toContain('IM');
+    expect(svg).toContain('.codes');
+    expect(svg).toContain('POWERED BY IM.codes');
+    expect(svg).not.toContain('aiDesk.to');
+
+    const desktopXmlPath = join(fresh.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml');
+    expect(existsSync(desktopXmlPath)).toBe(true);
+    const xml = await readFile(desktopXmlPath, 'utf8');
+    expect(xml).toContain('name="monitorscreen"');
+    expect(xml).toContain('name="monitor0"');
+    expect(xml).toContain('name="monitorVNC-0"');
+    expect(xml).toContain('name="image-style" type="int" value="5"');
+    expect(xml).toContain('name="color-style" type="int" value="0"');
+    expect(xml).toContain('imcodes-wallpaper.svg');
+
+    // Generated session script must parse cleanly under bash -n.
+    const sessionPath = join(fresh.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+    const syntax = spawnSync('bash', ['-n', sessionPath], { encoding: 'utf8' });
+    expect(syntax.status).toBe(0);
+
+    // Optional PNG rasterization fallback takes precedence when rsvg-convert produces a non-empty PNG.
+    const pngFixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    await writeFile(
+      join(pngFixture.root, 'bin/rsvg-convert'),
+      '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done\nprintf "PNGDATA" > "$out"\n',
+      { mode: 0o755 },
+    );
+    expect((await pngFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(pngFixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.png'))).toBe(true);
+    expect(await readFile(join(pngFixture.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'), 'utf8'))
+      .toContain('imcodes-wallpaper.png');
+
+    // dnf/yum builds include librsvg2 cleanly.
+    const dnfFixture = await desktopShellFixture(dirs, { pkgMgr: 'dnf', firefox: true, chrome: true });
+    expect((await dnfFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(await dnfFixture.calls()).toContain('dnf install -y -q mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget librsvg2');
+
+    // Pre-existing user xfce4-desktop.xml must NEVER be overwritten.
+    const existing = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const existingXmlDir = join(existing.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml');
+    await mkdir(existingXmlDir, { recursive: true });
+    const customXml = '<channel name="xfce4-desktop" version="1.0"><property name="last-image" type="string" value="/home/ai/custom.jpg"/></channel>\n';
+    await writeFile(join(existingXmlDir, 'xfce4-desktop.xml'), customXml);
+    expect((await existing.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(await readFile(join(existingXmlDir, 'xfce4-desktop.xml'), 'utf8')).toBe(customXml);
+
+    // Symlinked ~/.config must be refused safely without traversing into outside target
+    // and must NOT leave runtime wallpaper updates authorized when session starts.
+    const symFixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const outsideTarget = join(symFixture.root, 'outside-config');
+    await mkdir(outsideTarget, { recursive: true });
+    await symlink(outsideTarget, join(symFixture.root, 'home/.config'));
+    expect((await symFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(outsideTarget, 'xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'))).toBe(false);
+    expect(existsSync(join(outsideTarget, 'imcodes/managed-wallpaper'))).toBe(false);
+
+    const symSession = await readFile(join(symFixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
+    const symMatch = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(symSession);
+    expect(symMatch?.[1]).toBeTruthy();
+    const symInner = symMatch![1].replaceAll('  sleep 2', '  sleep 0').replaceAll('  exec startxfce4', '  wait');
+    const symBin = join(symFixture.root, 'sym-mock-bin');
+    const symXfLog = join(symFixture.root, 'sym-xfconf-set.log');
+    await mkdir(symBin, { recursive: true });
+    await writeFile(join(symBin, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xfconf-query'), '#!/bin/sh\necho "$*" >> "$XF_LOG"\nexit 0\n', { mode: 0o755 });
+    const symRuntimeRes = spawnSync('bash', ['-c', symInner], {
+      encoding: 'utf8',
+      env: { PATH: `${symBin}:/usr/bin:/bin`, HOME: join(symFixture.root, 'home'), XF_LOG: symXfLog },
+    });
+    expect(symRuntimeRes.status).toBe(0);
+    expect(existsSync(symXfLog)).toBe(false);
+  });
+
+  it('applies session runtime wallpaper only to unset or stock monitors and leaves user configs untouched', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const session = await readFile(join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
+    // Extract the inner bash -c body between `exec dbus-launch --exit-with-session bash -c '` and closing `'`
+    const match = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(session);
+    expect(match?.[1]).toBeTruthy();
+    const innerBody = match![1]
+      .replaceAll('  sleep 2', '  sleep 0')
+      .replaceAll('  exec startxfce4', '  wait');
+
+    const runSessionSnippet = async (
+      homeDir: string,
+      opts: { failReadCustom?: boolean; failList?: boolean; xdgConfigHome?: string } = {},
+    ) => {
+      const binDir = join(homeDir, 'mock-bin');
+      const xfLog = join(homeDir, `xfconf-set-${Math.random().toString(36).slice(2)}.log`);
+      await mkdir(binDir, { recursive: true });
+      await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xfconf-query'), `#!/usr/bin/env bash
+if [[ "$*" == *" -l"* ]]; then
+  if [[ "${opts.failList ? '1' : '0'}" -eq 1 ]]; then
+    exit 1
+  fi
+  echo "/backdrop/screen0/monitorscreen/workspace0/last-image"
+  echo "/backdrop/screen0/monitorscreen/workspace0/image-style"
+  echo "/backdrop/screen0/monitorCustom/workspace0/last-image"
+  echo "/backdrop/screen0/monitorDisabledNone/workspace0/last-image"
+  echo "/backdrop/screen0/monitorDisabledNone/workspace0/image-style"
+  echo "/backdrop/screen0/monitorStyleReadFail/workspace0/last-image"
+  echo "/backdrop/screen0/monitorStyleReadFail/workspace0/image-style"
+  exit 0
+fi
+if [[ "$*" == *" -s "* ]]; then
+  echo "$*" >> "$XF_LOG"
+  exit 0
+fi
+case "$*" in
+  *"/monitorscreen/workspace0/last-image"*) echo "${join(fixture.root, 'usr/share/backgrounds/xfce/xfce-stripes.jpg')}" ;;
+  *"/monitorscreen/workspace0/image-style"*) echo "5" ;;
+  *"/monitorCustom/workspace0/last-image"*)
+    if [[ "${opts.failReadCustom ? '1' : '0'}" -eq 1 ]]; then
+      exit 1
+    fi
+    echo "/home/ai/Pictures/mine.png"
+    ;;
+  *"/monitorDisabledNone/workspace0/last-image"*) echo "${join(fixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg')}" ;;
+  *"/monitorDisabledNone/workspace0/image-style"*) echo "0" ;;
+  *"/monitorStyleReadFail/workspace0/last-image"*) echo "${join(fixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg')}" ;;
+  *"/monitorStyleReadFail/workspace0/image-style"*) exit 1 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+      const env: Record<string, string> = {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        XF_LOG: xfLog,
+      };
+      if (opts.xdgConfigHome !== undefined) env.XDG_CONFIG_HOME = opts.xdgConfigHome;
+      const res = spawnSync('bash', ['-c', innerBody], { encoding: 'utf8', env });
+      expect(res.status).toBe(0);
+      return existsSync(xfLog) ? await readFile(xfLog, 'utf8') : '';
+    };
+
+    // 1. Pre-seeded IM.codes config updates stock / discovered monitors, never touches monitorCustom,
+    // monitorDisabledNone (image-style=0 even with branded last-image), or monitorStyleReadFail (style read failure)
+    const managedLog = await runSessionSnippet(join(fixture.root, 'home'));
+    expect(managedLog).toContain('/backdrop/screen0/monitorscreen/workspace0/last-image');
+    expect(managedLog).toContain('/backdrop/screen0/monitorVirtual-1/workspace0/last-image');
+    expect(managedLog).not.toContain('monitorCustom');
+    expect(managedLog).not.toContain('monitorDisabledNone');
+    expect(managedLog).not.toContain('monitorStyleReadFail');
+
+    // 2. Counterexample: read failure on an existing property (while writes succeed) MUST NOT treat failure as unset
+    const readFailLog = await runSessionSnippet(join(fixture.root, 'home'), { failReadCustom: true });
+    expect(readFailLog).toContain('/backdrop/screen0/monitorscreen/workspace0/last-image');
+    expect(readFailLog).not.toContain('monitorCustom');
+
+    // 3. Counterexample: xfconf-query -l failure skips all writes rather than creating fallback monitor properties
+    const listFailLog = await runSessionSnippet(join(fixture.root, 'home'), { failList: true });
+    expect(listFailLog).toBe('');
+
+    // 4. Counterexample: outside XDG_CONFIG_HOME is rejected
+    const outsideCfgLog = await runSessionSnippet(join(fixture.root, 'home'), {
+      xdgConfigHome: join(fixture.root, 'outside-xdg'),
+    });
+    expect(outsideCfgLog).toBe('');
+
+    // 5. Pre-existing user xfce4-desktop.xml without managed-wallpaper marker (even containing imcodes-wallpaper text) is untouched
+    const userHome = join(fixture.root, 'custom-user-home');
+    await mkdir(join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml'), { recursive: true });
+    await writeFile(
+      join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'),
+      '<channel name="xfce4-desktop" version="1.0"><!-- imcodes-wallpaper.svg --><property name="last-image" type="string" value="/home/ai/bg.png"/></channel>\n',
+    );
+    const customLog = await runSessionSnippet(userHome);
+    expect(customLog).toBe('');
+  });
 });
 
 const PASSWD = [

@@ -1,10 +1,9 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, rm, writeFile, mkdir } from 'fs/promises';
 import { existsSync as existsSyncFs, readFileSync as readFileSyncFs, realpathSync as realpathSyncFs } from 'fs';
 import { dirname, join } from 'path';
 import { homedir, hostname } from 'os';
 import { execSync } from 'child_process';
 import logger from '../util/logger.js';
-import { BACKEND } from '../agent/tmux.js';
 import { restartWindowsDaemon } from '../util/windows-daemon.js';
 import { resolveDaemonLaunchTarget, renderSystemdExecStart } from '../util/launch-target.js';
 import { planMacosPlistProgramArguments, renderMacosLaunchAgentPlist, resolveMacosDaemonLaunchFacts } from '../util/macos-launch-agent.js';
@@ -15,6 +14,16 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
 import { daemonFatalReportNodeOptions } from '../../shared/daemon-memory-guard.js';
 import { reportExcludeEnvFlagUsable } from '../util/report-privacy.js';
+import {
+  computePortForwardIdentityFingerprint,
+  loadOrCreatePortForwardIdentity,
+} from '../daemon/port-forward-crypto.js';
+import { PORT_FORWARD_IDENTITY_BASENAME } from '../daemon/port-forward-trust-cli.js';
+import { WELCOME_SENTINEL_FILENAME } from '../../shared/welcome-sdk-order.js';
+import {
+  installLocalControlledNodeOnBind,
+  type InstallLocalControlledNodeDeps,
+} from './bind-controlled-node.js';
 
 /** Resolve the instance state directory lazily so scoped daemons never read or
  * write the default user's credentials when IMCODES_HOME is overridden. */
@@ -29,11 +38,34 @@ interface ServerCredentials {
   boundAt: number;
 }
 
+/** Remove an old or unscoped Welcome sentinel when binding creates a different serverId. */
+export async function clearStaleWelcomeSentinel(sentinelPath: string, serverId: string): Promise<boolean> {
+  if (!existsSyncFs(sentinelPath)) return false;
+  try {
+    const raw = readFileSyncFs(sentinelPath, 'utf8');
+    const parsed = JSON.parse(raw) as { serverId?: unknown } | null;
+    if (parsed && typeof parsed === 'object' && typeof parsed.serverId === 'string' && parsed.serverId.trim() === serverId) {
+      return false;
+    }
+  } catch {
+    // Unparseable sentinel should not suppress Welcome bootstrap for a newly bound server.
+  }
+  await rm(sentinelPath, { force: true }).catch(() => {});
+  return true;
+}
+
+export interface BindFlowOptions {
+  force?: boolean;
+  skipControlledNode?: boolean;
+  withRemoteDesktop?: boolean;
+  controlledNodeDeps?: InstallLocalControlledNodeDeps;
+}
+
 /**
  * Main entry point.
  * Usage: imcodes bind https://app.im.codes/bind/<apiKey> [device-name]
  */
-export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { force?: boolean }): Promise<void> {
+export async function bindFlow(bindUrl: string, deviceName?: string, opts?: BindFlowOptions): Promise<void> {
   // Parse the bind URL
   let url: URL;
   try {
@@ -83,6 +115,18 @@ export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { f
       console.log(`\nRe-bound! Device "${serverName}" updated.`);
       await ensureServiceInstalled();
       restartDaemon();
+      await installLocalControlledNodeOnBind(
+        {
+          workerUrl,
+          apiKey,
+          serverId: existing.serverId,
+          isRebind: true,
+          force: opts?.force,
+          skipControlledNode: opts?.skipControlledNode,
+          withRemoteDesktop: opts?.withRemoteDesktop,
+        },
+        opts?.controlledNodeDeps,
+      );
       return;
     }
     // Token invalid (server deleted) — fall through to normal bind but keep same serverId not possible,
@@ -114,11 +158,29 @@ export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { f
   const creds: ServerCredentials = { serverId, token, workerUrl, serverName, boundAt: Date.now() };
   await mkdir(credentialsDir(), { recursive: true });
   await writeFile(credentialsPath(), JSON.stringify(creds, null, 2), { encoding: 'utf8', mode: 0o600 });
+  if (!existing || existing.serverId !== serverId) {
+    await clearStaleWelcomeSentinel(join(credentialsDir(), WELCOME_SENTINEL_FILENAME), serverId);
+  }
+  const pfIdentity = loadOrCreatePortForwardIdentity(join(credentialsDir(), PORT_FORWARD_IDENTITY_BASENAME));
+  const pfFingerprint = computePortForwardIdentityFingerprint(pfIdentity.publicKeyB64);
   logger.info({ serverId, serverName }, 'Daemon bound');
 
   await ensureServiceInstalled();
+  await installLocalControlledNodeOnBind(
+    {
+      workerUrl,
+      apiKey,
+      serverId,
+      isRebind: false,
+      force: opts?.force,
+      skipControlledNode: opts?.skipControlledNode,
+      withRemoteDesktop: opts?.withRemoteDesktop,
+    },
+    opts?.controlledNodeDeps,
+  );
 
-  console.log(`\nBound! Device "${serverName}" is ready.`);
+  console.log(`\nBound! Device "${serverName}" (${serverId}) is ready.`);
+  console.log(`Port-forward identity key: ${pfIdentity.publicKeyB64} (${pfFingerprint})`);
   console.log(`Open ${workerUrl} to see it online.`);
 }
 
@@ -198,6 +260,7 @@ async function installWindowsStartup(): Promise<void> {
 /** Ensure terminal backend + system service are installed. Shared by bind and re-bind. */
 async function ensureServiceInstalled(): Promise<void> {
   if (process.platform === 'win32') {
+    const { BACKEND } = await import('../agent/tmux.js');
     if ((BACKEND as string) !== 'conpty') {
       await ensureWezTerm();
     }

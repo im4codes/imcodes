@@ -16,7 +16,7 @@ afterEach(cleanup);
 
 const NOW = Date.now();
 const server = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, name, status: 'online', lastHeartbeatAt: NOW, createdAt: NOW, ...extra });
-const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'workstation.example.com', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
+const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'pro.example.com', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
 
 const labelOf = (button: Element) => [...button.querySelectorAll('.server-icon-line')].map((line) => line.textContent).join('/');
 
@@ -27,8 +27,47 @@ describe('ServerIconBar labels', () => {
     );
     const buttons = NAMES.map((name) => container.querySelector(`button[aria-label="${name}"]`)!);
     const labels = buttons.map(labelOf);
-    expect(labels).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/WIN', '山东/老孙', '投屏/电视', 'MAC/STUDI', 'MAC/MINI', 'PROD']);
+    expect(labels).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/COM', '山东/老孙', '投屏/电视', 'MAC/STUDI', 'MAC/MINI', 'PROD']);
     expect(new Set(labels).size).toBe(NAMES.length);
+  });
+
+  it('keeps a collapsed active server reachable and preserves icon labels across the groups', () => {
+    const onToggleFolded = vi.fn();
+    const onSelectServer = vi.fn();
+    const props = {
+      servers: [server('a', 'vm-124'), server('b', 'vm-125')],
+      activeServerId: 'b',
+      pinnedServerIds: new Set(['b']),
+      onSelectServer,
+      onToggleFolded,
+    };
+    const { container, rerender } = render(<ServerIconBar {...props} />);
+    const icon = (name: string) => container.querySelector(`button[aria-label="${name}"]`);
+    const toggle = () => container.querySelector('.server-icon-folded-toggle')!;
+    expect(toggle()).toBeNull();
+    const originalLabels = [labelOf(icon('vm-124')!), labelOf(icon('vm-125')!)];
+
+    const foldedServerIds = new Set(['b', 'absent']);
+    rerender(<ServerIconBar {...props} foldedServerIds={foldedServerIds} />);
+    expect(icon('vm-125')).toBeNull();
+    expect(labelOf(icon('vm-124')!)).toBe(originalLabels[0]);
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+    expect(toggle().classList.contains('server-folded-toggle-active')).toBe(true);
+    expect(toggle().querySelector('.server-folded-count')?.textContent).toBe('1');
+    fireEvent.click(toggle());
+    expect(onToggleFolded).toHaveBeenCalledOnce();
+
+    rerender(<ServerIconBar {...props} foldedServerIds={foldedServerIds} foldedOpen />);
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(toggle().classList.contains('server-folded-toggle-active')).toBe(false);
+    expect(labelOf(icon('vm-125')!)).toBe(originalLabels[1]);
+    expect(icon('vm-125')?.querySelector('.server-icon-pin')).toBeNull();
+    fireEvent.click(icon('vm-125')!);
+    expect(onSelectServer).toHaveBeenCalledWith('b', 'vm-125');
+
+    rerender(<ServerIconBar {...props} foldedServerIds={new Set(['a', 'b'])} />);
+    expect(container.querySelectorAll('.server-icon-server')).toHaveLength(0);
+    expect(toggle().querySelector('.server-folded-count')?.textContent).toBe('2');
   });
 
   it('keeps the name as tooltip and aria-label, and the label itself is not read out twice', () => {

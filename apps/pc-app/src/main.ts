@@ -17,6 +17,11 @@ import {
 } from 'electron';
 import electronUpdater from 'electron-updater';
 import { createPcAppAutoUpdater } from './auto-updater.js';
+import {
+  registerPcAppProtocolClient,
+  replayPreReadyDeepLinkEvents,
+  type PcAppDeepLinkPreReadyEvent,
+} from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
@@ -38,7 +43,52 @@ function resolveRuntimePreloadPath(): string | undefined {
 }
 
 export async function startPcApp(): Promise<void> {
+  const gotSingleInstanceLock = typeof app.requestSingleInstanceLock === 'function'
+    ? app.requestSingleInstanceLock()
+    : true;
+  if (!gotSingleInstanceLock) {
+    app.quit();
+    return;
+  }
+
+  let shellInstance: PcAppShellInstance | null = null;
+  const preReadyEvents: PcAppDeepLinkPreReadyEvent[] = [];
+
+  // Register open-url and second-instance before whenReady so macOS cold-launch URLs
+  // and concurrent secondary-instance launches stay in exact arrival order.
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (shellInstance) {
+      void shellInstance.handleExternalDeepLink(url, 'open').catch((err) => {
+        console.error('[pc-app deep-link] open-url failed:', err);
+      });
+    } else if (typeof url === 'string' && url.trim()) {
+      preReadyEvents.push({ kind: 'open-url', url });
+    }
+  });
+
+  app.on('second-instance', (_event, argv) => {
+    if (shellInstance) {
+      void shellInstance
+        .handleExternalArgv(argv, 'open')
+        .then((handled) => {
+          if (!handled) {
+            return shellInstance?.focusWindow();
+          }
+          return undefined;
+        })
+        .catch((err) => {
+          console.error('[pc-app deep-link] second-instance failed:', err);
+        });
+      return;
+    }
+    if (Array.isArray(argv) && argv.length > 0) {
+      preReadyEvents.push({ kind: 'second-instance', argv });
+    }
+  });
+
   await app.whenReady();
+  registerPcAppProtocolClient(app, Boolean(process.defaultApp), process.argv, process.execPath);
 
   const appVersion = app.getVersion();
   if (appVersion) {
@@ -50,11 +100,13 @@ export async function startPcApp(): Promise<void> {
     app.dock?.setIcon(runtimeIconPath);
   }
 
-  let shellInstance: PcAppShellInstance | null = null;
   let globalVoice: PcAppGlobalVoiceController | null = null;
   const voiceHud = createPcAppVoiceHud({
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
-    getWebContents: () => shellInstance?.getMainWindow()?.webContents ?? null,
+    getWebContents: () => {
+      const win = shellInstance?.getMainWindow();
+      return win && !win.isDestroyed() ? win.webContents : null;
+    },
   });
   const autoUpdaterController = createPcAppAutoUpdater({
     isPackaged: app.isPackaged,
@@ -86,6 +138,8 @@ export async function startPcApp(): Promise<void> {
     preloadPath: resolveRuntimePreloadPath(),
     ipcMain,
     autoUpdater: autoUpdaterController,
+    writeClipboardText: (text) => clipboard.writeText(text),
+    readClipboardText: () => clipboard.readText(),
     onLocaleChanged: (locale) => voiceHud.setLocale(locale),
     onCheckForUpdates: () => {
       void autoUpdaterController.checkForUpdatesManual();
@@ -214,6 +268,7 @@ export async function startPcApp(): Promise<void> {
     createOverlayWindow: (opts) => new BrowserWindow(opts),
     getOverlayWorkArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     onStateChanged: () => pcShell.rebuildMenu(),
+    log: (message) => pcShell.voice.appendLog(message),
     onAccessibilityDenied: (text) => {
       if (text) {
         clipboard.writeText(text);
@@ -233,10 +288,20 @@ export async function startPcApp(): Promise<void> {
       }
     },
   });
+  replayPreReadyDeepLinkEvents(pcShell.deepLink, process.argv, preReadyEvents);
+  preReadyEvents.length = 0;
+
   pcShell.rebuildMenu();
   globalVoice.start();
 
-  await pcShell.ensureWindow();
+  try {
+    await pcShell.ensureWindow();
+    if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
+      await pcShell.focusWindow();
+    }
+  } catch (err) {
+    console.error('[pc-app startup] window initialization failed:', err);
+  }
   await pcShell.checkLaunchAgent();
   autoUpdaterController.start();
 
@@ -249,9 +314,13 @@ export async function startPcApp(): Promise<void> {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void pcShell.ensureWindow();
+      void pcShell.ensureWindow().catch((err) => {
+        console.error('[pc-app activate] ensureWindow failed:', err);
+      });
     } else {
-      void pcShell.focusWindow();
+      void pcShell.focusWindow().catch((err) => {
+        console.error('[pc-app activate] focusWindow failed:', err);
+      });
     }
   });
 

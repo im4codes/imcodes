@@ -41,6 +41,49 @@ const UPDATER_CHANNELS = {
   event: 'imcodes:pc-updater:event',
 } as const;
 
+const CLIPBOARD_CHANNELS = {
+  writeText: 'imcodes:pc-clipboard:write-text',
+  readText: 'imcodes:pc-clipboard:read-text',
+} as const;
+
+const AUTH_CHANNELS = {
+  startPasskey: 'imcodes:pc-auth:start-passkey',
+  cancelPasskey: 'imcodes:pc-auth:cancel-passkey',
+} as const;
+
+const TCP_TUNNEL_CHANNELS = {
+  open: 'imcodes:pc-tcp-tunnel:open',
+  close: 'imcodes:pc-tcp-tunnel:close',
+  closeAll: 'imcodes:pc-tcp-tunnel:close-all',
+  navigate: 'imcodes:pc-tcp-tunnel:navigate',
+  closedEvent: 'imcodes:pc-tcp-tunnel:closed',
+} as const;
+
+const LOCAL_NODE_CHANNELS = {
+  getStatus: 'imcodes:pc-local-node:get-status',
+  installThisComputer: 'imcodes:pc-local-node:install-this-computer',
+  changed: 'imcodes:pc-local-node:changed',
+} as const;
+
+const WEB_BUNDLE_CHANNELS = {
+  getStatus: 'imcodes:pc-web-bundle:get-status',
+  check: 'imcodes:pc-web-bundle:check',
+  applyAndReload: 'imcodes:pc-web-bundle:apply-and-reload',
+  event: 'imcodes:pc-web-bundle:event',
+} as const;
+
+const DEEP_LINK_CHANNELS = {
+  consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
+  setReady: 'imcodes:pc-deep-link:set-ready',
+  ackOpen: 'imcodes:pc-deep-link:ack',
+  openEvent: 'imcodes:pc-deep-link:open',
+} as const;
+
+const SHORTCUTS_CHANNELS = {
+  setRecording: 'imcodes:pc-shortcuts:set-recording',
+  setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -51,10 +94,10 @@ if (isHttpContext) {
     requestPermissions: () => ipcRenderer.invoke(VOICE_CHANNELS.requestPermissions),
     openPrivacySettings: (target: 'microphone' | 'speech') =>
       ipcRenderer.invoke(VOICE_CHANNELS.openPrivacySettings, target),
-    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean }) =>
+    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
-    finalizePcmListening: (options: { locale?: string; pcmBase64: string }) =>
+    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.stopListening, options ?? {}),
@@ -77,7 +120,7 @@ if (isHttpContext) {
       };
     },
     getRemoteProviderInfo: () => ipcRenderer.invoke(VOICE_CHANNELS.getRemoteProviderInfo),
-    startRemoteSession: (options: { sessionId: string; locale?: string }) =>
+    startRemoteSession: (options: { sessionId: string; locale?: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startRemoteSession, options ?? {}),
     pushRemotePcm: (options: { sessionId: string; pcmBase64: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.pushRemotePcm, options ?? {}),
@@ -133,10 +176,172 @@ if (isHttpContext) {
     },
   });
 
+  const clipboardBridge = Object.freeze({
+    writeText: (text: string) => {
+      if (typeof text !== 'string' || text.length === 0) {
+        return Promise.resolve(false);
+      }
+      return ipcRenderer.invoke(CLIPBOARD_CHANNELS.writeText, text);
+    },
+    readText: () => ipcRenderer.invoke(CLIPBOARD_CHANNELS.readText),
+  });
+
+  const authBridge = Object.freeze({
+    startPasskeyAuth: (options?: { action?: 'login' | 'register'; displayName?: string; deviceName?: string }) =>
+      ipcRenderer.invoke(AUTH_CHANNELS.startPasskey, options ?? {}),
+    cancelPasskeyAuth: () =>
+      ipcRenderer.invoke(AUTH_CHANNELS.cancelPasskey),
+  });
+
+  const localTunnelBridge = Object.freeze({
+    open: (options: { wsUrl: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.open, options ?? {}),
+    close: (options: { tunnelId: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.close, options ?? {}),
+    closeAll: () =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.closeAll),
+    navigate: (options: { tunnelId: string; delta: -1 | 1 }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.navigate, options ?? {}),
+    subscribeClosed: (listener: (event: { tunnelId: string; reason?: string }) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        if (payload && typeof payload === 'object') {
+          listener(payload as { tunnelId: string; reason?: string });
+        }
+      };
+      ipcRenderer.on(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      };
+    },
+  });
+
+  const localNodeBridge = Object.freeze({
+    getStatus: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.getStatus),
+    installThisComputer: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.installThisComputer),
+    onChanged: (listener: (status: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(LOCAL_NODE_CHANNELS.changed, handler);
+      return () => {
+        ipcRenderer.removeListener(LOCAL_NODE_CHANNELS.changed, handler);
+      };
+    },
+  });
+
+  const webBundleBridge = Object.freeze({
+    getStatus: () => ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.getStatus),
+    check: () => ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.check),
+    applyAndReload: (options?: { bypassActiveIfNoPending?: boolean }) =>
+      ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.applyAndReload, options ?? {}),
+    subscribe: (listener: (status: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(WEB_BUNDLE_CHANNELS.event, handler);
+      return () => {
+        ipcRenderer.removeListener(WEB_BUNDLE_CHANNELS.event, handler);
+      };
+    },
+  });
+
+  const deepLinkListeners = new Set<(rawUrl: string) => void>();
+  const pendingAckSeqsByUrl = new Map<string, number[]>();
+  let deepLinkIpcAttached = false;
+  const handleDeepLinkIpcEvent = (_ipcEvent: unknown, payload: unknown) => {
+    let rawUrl = '';
+    let seq: number | null = null;
+    if (typeof payload === 'string') {
+      rawUrl = payload;
+    } else if (payload && typeof payload === 'object') {
+      const candidate = payload as { url?: unknown; seq?: unknown };
+      if (typeof candidate.url === 'string') rawUrl = candidate.url;
+      if (typeof candidate.seq === 'number' && Number.isSafeInteger(candidate.seq)) seq = candidate.seq;
+    }
+    if (!rawUrl) return;
+    if (seq !== null) {
+      const queue = pendingAckSeqsByUrl.get(rawUrl) ?? [];
+      queue.push(seq);
+      pendingAckSeqsByUrl.set(rawUrl, queue);
+    }
+    for (const listener of [...deepLinkListeners]) {
+      try {
+        listener(rawUrl);
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive events.
+      }
+    }
+  };
+  const notifyDeepLinkReady = (ready: boolean) => {
+    void ipcRenderer.invoke(DEEP_LINK_CHANNELS.setReady, ready).catch(() => {});
+  };
+  const teardownDeepLinkListeners = () => {
+    pendingAckSeqsByUrl.clear();
+    void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, false).catch(() => {});
+    void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, false).catch(() => {});
+    if (!deepLinkIpcAttached) return;
+    deepLinkIpcAttached = false;
+    deepLinkListeners.clear();
+    ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+    notifyDeepLinkReady(false);
+  };
+  const globalListenerTarget = globalThis as unknown as {
+    addEventListener?: (ev: string, fn: () => void) => void;
+  };
+  if (typeof globalListenerTarget.addEventListener === 'function') {
+    globalListenerTarget.addEventListener('pagehide', teardownDeepLinkListeners);
+  }
+
+  const deepLinkBridge = Object.freeze({
+    consumeLaunchUrl: () => ipcRenderer.invoke(DEEP_LINK_CHANNELS.consumeLaunchUrl),
+    ack: (rawUrl: string) => {
+      if (typeof rawUrl !== 'string' || rawUrl.length === 0) return Promise.resolve({ ok: false });
+      const queue = pendingAckSeqsByUrl.get(rawUrl);
+      const seq = queue && queue.length > 0 ? queue.shift() : undefined;
+      if (queue && queue.length === 0) pendingAckSeqsByUrl.delete(rawUrl);
+      return ipcRenderer
+        .invoke(DEEP_LINK_CHANNELS.ackOpen, seq !== undefined ? { url: rawUrl, seq } : { url: rawUrl })
+        .catch(() => ({ ok: false }));
+    },
+    subscribe: (listener: (rawUrl: string) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const wasEmpty = deepLinkListeners.size === 0;
+      deepLinkListeners.add(listener);
+      if (wasEmpty && !deepLinkIpcAttached) {
+        deepLinkIpcAttached = true;
+        ipcRenderer.on(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+        notifyDeepLinkReady(true);
+      }
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        deepLinkListeners.delete(listener);
+        if (deepLinkListeners.size === 0 && deepLinkIpcAttached) {
+          deepLinkIpcAttached = false;
+          pendingAckSeqsByUrl.clear();
+          ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+          notifyDeepLinkReady(false);
+        }
+      };
+    },
+  });
+
+  const shortcutsBridge = Object.freeze({
+    setRecording: (recording: boolean) =>
+      ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, Boolean(recording)).catch(() => false),
+    setRemoteDesktopCapture: (active: boolean) =>
+      ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, Boolean(active)).catch(() => false),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
 
+  contextBridge.exposeInMainWorld('imcodesPcDeepLink', deepLinkBridge);
   contextBridge.exposeInMainWorld('__IMCODES_PC_APP__', Object.freeze({
     platform: process.platform,
     isElectron: true,
@@ -144,5 +349,12 @@ if (isHttpContext) {
     voice: voiceBridge,
     downloads: downloadsBridge,
     updater: updaterBridge,
+    clipboard: clipboardBridge,
+    auth: authBridge,
+    localTunnel: localTunnelBridge,
+    localNode: localNodeBridge,
+    webBundle: webBundleBridge,
+    deepLink: deepLinkBridge,
+    shortcuts: shortcutsBridge,
   }));
 }

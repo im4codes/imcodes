@@ -16,6 +16,7 @@ vi.mock('../src/security/authorization.js', () => ({
     c.set('userId', 'test-user');
     return next();
   },
+  resolveAuthOutcomeFresh: vi.fn().mockResolvedValue({ auth: { userId: 'test-user', role: 'owner' } }),
   resolveServerRole: vi.fn().mockResolvedValue('owner'),
 }));
 

@@ -24,7 +24,7 @@ export function runMacosLaunchAgentCli(argv: readonly string[], write: (line: st
     write(JSON.stringify({ error: 'usage: ensure --plist <file> --entry <index.js> [--node <node>] [--mode startup|regenerate]' }));
     return 2;
   }
-  write(JSON.stringify(ensureMacosLaunchAgentTarget({ plistPath: plist, entry, node: option('node'), mode: mode as MacosLaunchMigrationMode })));
+  write(JSON.stringify(ensureMacosLaunchAgentTarget({ plistPath: plist, entry, node: option('node'), mode: mode as MacosLaunchMigrationMode, preserveHealthy: rest.includes('--preserve-healthy') })));
   return 0;
 }
 

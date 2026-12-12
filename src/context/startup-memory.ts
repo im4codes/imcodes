@@ -5,9 +5,11 @@ import type { ContextNamespace } from '../../shared/context-types.js';
 import type { MemorySearchResultItem } from './memory-recall-core.js';
 import { searchLocalMemory } from './memory-recall-core.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
+import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { normalizeSummaryForFingerprint } from '../../shared/memory-fingerprint.js';
 import { MEMORY_DEFAULTS } from '../../shared/memory-defaults.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import { isReplicableSharedProjectionScope } from '../../shared/memory-scope.js';
 import type { ContextNamespaceRow, ContextObservationRow } from '../store/context-store.js';
 
 export const STARTUP_MEMORY_DURABLE_LIMIT = 20;
@@ -202,17 +204,22 @@ export function selectStartupMemoryItems(
   // the resulting summary is part of the project's history. Template-prompt
   // filtering is applied only on the recall/search paths.
 
-  const localDurable = searchLocalMemory({
-    namespace,
-    projectionClass: 'durable_memory_candidate',
-    limit: durableLimit,
-  }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed');
+  const allowLocalProcessed = !isReplicableSharedProjectionScope(namespace.scope);
+  const localDurable = allowLocalProcessed
+    ? searchLocalMemory({
+        namespace,
+        projectionClass: 'durable_memory_candidate',
+        limit: durableLimit,
+      }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed')
+    : [];
 
-  const localRecent = searchLocalMemory({
-    namespace,
-    projectionClass: 'recent_summary',
-    limit: recentLimit,
-  }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed');
+  const localRecent = allowLocalProcessed
+    ? searchLocalMemory({
+        namespace,
+        projectionClass: 'recent_summary',
+        limit: recentLimit,
+      }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed')
+    : [];
   const extraItems = (options.extraItems ?? []).filter((item) => item.type === 'processed');
   const sortByUpdatedDesc = (a: MemorySearchResultItem, b: MemorySearchResultItem): number =>
     (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
@@ -289,8 +296,7 @@ function canUseObservationForStartup(row: ContextNamespaceRow, namespace: Contex
   return row.scope === 'user_private'
     && !!row.userId
     && userMatches
-    && !!namespace.projectId
-    && row.projectId === namespace.projectId;
+    && (!row.projectId || (!!namespace.projectId && row.projectId === namespace.projectId));
 }
 
 function observationText(observation: ContextObservationRow): string {
@@ -330,6 +336,7 @@ export async function selectStartupObservationItems(
   namespace: ContextNamespace,
   options: Pick<StartupMemorySelectionOptions, 'observationLimit'> = {},
 ): Promise<MemorySearchResultItem[]> {
+  if (!isMemoryDaemonEnabled()) return [];
   const limit = options.observationLimit ?? STARTUP_OBSERVATION_INDEX_LIMIT;
   const client = getContextStoreClient();
   let namespaceRows: ContextNamespaceRow[];
@@ -339,6 +346,7 @@ export async function selectStartupObservationItems(
     if (client.isProductionOwner) return [];
     throw error;
   }
+  if (!isMemoryDaemonEnabled()) return [];
   const allowedRows = new Map(
     namespaceRows
       .filter((row) => canUseObservationForStartup(row, namespace))

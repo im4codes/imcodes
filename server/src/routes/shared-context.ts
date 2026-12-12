@@ -4,8 +4,13 @@ import { requireAuth, resolveServerRole } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
-import { parseRemoteUrl } from '../../../src/repo/detector.js';
-import { parseCanonicalRepositoryKey } from '../../../src/agent/repository-identity-service.js';
+import {
+  formatHostWithNonDefaultPort,
+  isValidNetworkPort,
+  parseCanonicalRepositoryKey,
+  parseRemoteTarget,
+  parseRemoteUrl,
+} from '../../../shared/canonical-repo.js';
 import { classifyTimestampFreshness } from '../../../shared/context-freshness.js';
 import type { ContextMemoryProjectView, ContextMemoryRecordView, ContextMemoryStatsView, ContextMemoryView } from '../../../shared/context-types.js';
 import { computeRelevanceScore, applyRecallCapRule, type ProjectionClass } from '../../../shared/memory-scoring.js';
@@ -14,7 +19,12 @@ import { isTemplatePrompt, isTemplateOriginSummary, isImperativeCommand } from '
 import { isMemoryNoiseSummary } from '../../../shared/memory-noise-patterns.js';
 import { normalizeSummaryForFingerprint } from '../../../shared/memory-fingerprint.js';
 import { isMemoryOrigin, type MemoryOrigin } from '../../../shared/memory-origin.js';
-import { REPLICABLE_SHARED_PROJECTION_SCOPES } from '../../../shared/memory-scope.js';
+import {
+  isMemoryScope,
+  MEMORY_RETIREMENT_ALLOW,
+  MEMORY_RETIREMENT_EVENT,
+  REPLICABLE_SHARED_PROJECTION_SCOPES,
+} from '../../../shared/memory-scope.js';
 import {
   MEMORY_FEATURE_CONFIG_PREF_KEY,
   parseMemoryFeatureFlagValuesJson,
@@ -22,8 +32,15 @@ import {
   type MemoryFeatureFlagValues,
 } from '../../../shared/feature-flags.js';
 import { searchSemanticMemoryView } from '../util/semantic-memory-view.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import { applyRuntimeAuthoredContextBudget } from '../memory/authored-context-runtime.js';
-import { deleteEnterpriseMemoryProjection, deletePersonalMemoryProjection } from '../util/memory-delete.js';
+import {
+  broadcastSharedContextAclInvalidated,
+  deletePersonalMemoryProjection,
+  recordSharedContextAclInvalidation,
+  retireSharedContextProjectionInTx,
+  type RetireSharedContextProjectionOutcome,
+} from '../util/memory-delete.js';
 import {
   authoredContextScopeForBinding,
   compareRuntimeAuthoredContextBindings,
@@ -47,6 +64,12 @@ import {
   deriveCitationIdempotencyKey,
 } from '../memory/citation.js';
 import { getUserPref } from '../db/queries.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  fetchAuthorizedPagedRows,
+  resolveSharedMemoryReadScope,
+  verifySharedProjectionReadAccess,
+} from '../util/shared-context-auth.js';
 
 type EnterpriseRole = 'owner' | 'admin' | 'member';
 type BindingMode = 'required' | 'advisory';
@@ -71,6 +94,13 @@ function isUserMemoryFeatureEnabled(
 }
 
 async function getEnterpriseRole(db: Env['DB'], enterpriseId: string, userId: string): Promise<EnterpriseRole | null> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.resolveSharedContextEnterpriseRole) {
+    const resolved = await plugin.resolveSharedContextEnterpriseRole(db, enterpriseId, userId);
+    if (resolved.managed) {
+      return resolved.role;
+    }
+  }
   const row = await db.queryOne<{ role: EnterpriseRole }>(
     'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
     [enterpriseId, userId],
@@ -105,27 +135,78 @@ function isRepositoryAliasReason(value: unknown): value is RepositoryAliasReason
   return value === 'ssh-https-equivalent' || value === 'explicit-migration';
 }
 
-function validateRepositoryAliasMutation(
+const ALIAS_HOST_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+
+async function validateRepositoryAliasMutation(
   canonicalRepoId: string,
   aliasRepoId: string,
   reason: RepositoryAliasReason,
-): { ok: true } | { ok: false; error: string } {
+  resolveTrustedSshEndpoint?: Env['resolveSshAliasEndpoint'],
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const canonical = parseCanonicalRepositoryKey(canonicalRepoId);
   if (!canonical) return { ok: false, error: 'invalid_canonical_repo_id' };
 
-  const aliasCanonical = parseCanonicalRepositoryKey(aliasRepoId);
-  const aliasRemote = aliasCanonical ? null : parseRemoteUrl(aliasRepoId);
-  const aliasHost = aliasCanonical?.host ?? aliasRemote?.host?.toLowerCase();
-  const aliasOwner = aliasCanonical?.owner ?? aliasRemote?.owner;
-  const aliasRepo = aliasCanonical?.repo ?? aliasRemote?.repo;
+  const aliasRemoteTarget = parseRemoteTarget(aliasRepoId);
+  const aliasRemote = aliasRemoteTarget ?? parseRemoteUrl(aliasRepoId);
+  const aliasCanonical = aliasRemote ? null : parseCanonicalRepositoryKey(aliasRepoId);
+  const aliasParts = aliasRemote ?? aliasCanonical;
+  let aliasHost = aliasParts?.host.toLowerCase();
+  const aliasOwner = aliasParts?.owner.toLowerCase();
+  const aliasRepo = aliasParts?.repo.toLowerCase();
   if (!aliasHost || !aliasOwner || !aliasRepo) return { ok: false, error: 'invalid_alias' };
   if (canonical.owner !== aliasOwner || canonical.repo !== aliasRepo) {
     return { ok: false, error: 'invalid_alias_target' };
   }
-  if (canonical.host !== aliasHost && reason !== 'explicit-migration') {
+
+  let aliasEquivalenceProven = true;
+  // Never trust client-reported host fields or raw SSH strings as equivalence proof; OpenSSH
+  // HostName/Port can rewrite even public domains or explicit-port IPs, so SSH/SCP equivalence
+  // requires a trusted server-verified host+port (or verified host + explicit CLI port).
+  if (aliasRemoteTarget && (aliasRemoteTarget.kind === 'scp' || aliasRemoteTarget.protocol === 'ssh')) {
+    let trusted: { hostname: string; port?: string | number | null } | null = null;
+    if (resolveTrustedSshEndpoint) {
+      try {
+        trusted = await Promise.resolve(resolveTrustedSshEndpoint(aliasRemoteTarget.hostname, {
+          ...(aliasRemoteTarget.username ? { username: aliasRemoteTarget.username } : {}),
+          ...(aliasRemoteTarget.port ? { port: aliasRemoteTarget.port } : {}),
+          hasExplicitPort: aliasRemoteTarget.hasExplicitPort,
+        }));
+      } catch {
+        trusted = null;
+      }
+    }
+
+    let trustedApplied = false;
+    if (trusted && typeof trusted.hostname === 'string' && trusted.hostname.trim()) {
+      const rawHost = trusted.hostname.trim().toLowerCase();
+      const bracketedHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+      const rawTrustedPort = trusted.port === undefined || trusted.port === null ? '' : String(trusted.port).trim();
+      const trustedPortValid = rawTrustedPort === ''
+        ? aliasRemoteTarget.hasExplicitPort
+        : isValidNetworkPort(rawTrustedPort);
+      const effectivePort = aliasRemoteTarget.hasExplicitPort
+        ? (aliasRemoteTarget.port?.trim() ?? '')
+        : rawTrustedPort;
+      if (
+        !rawHost.startsWith('-')
+        && ALIAS_HOST_PATTERN.test(bracketedHost)
+        && trustedPortValid
+        && isValidNetworkPort(effectivePort)
+      ) {
+        aliasHost = formatHostWithNonDefaultPort(bracketedHost, effectivePort, '22').toLowerCase();
+        trustedApplied = true;
+      }
+    }
+
+    if (!trustedApplied) {
+      aliasEquivalenceProven = false;
+    }
+  }
+
+  if ((!aliasEquivalenceProven || canonical.host !== aliasHost) && reason !== 'explicit-migration') {
     return { ok: false, error: 'explicit_migration_required' };
   }
-  if (canonical.host === aliasHost && reason === 'explicit-migration') {
+  if (aliasEquivalenceProven && canonical.host === aliasHost && reason === 'explicit-migration') {
     return { ok: false, error: 'redundant_migration_reason' };
   }
   return { ok: true };
@@ -407,7 +488,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
     ? c.req.query('projectionClass') as 'recent_summary' | 'durable_memory_candidate'
     : undefined;
   const query = c.req.query('query')?.trim();
-  const limit = Math.max(1, Math.min(100, Number.parseInt(c.req.query('limit') ?? '20', 10) || 20));
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
 
   if (query) {
     const semanticView = await searchSemanticMemoryView({
@@ -431,6 +512,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}`,
       [userId, ...(projectId ? [projectId] : []), ...(projectionClass ? [projectionClass] : [])],
@@ -440,6 +522,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        ORDER BY updated_at DESC
@@ -455,6 +538,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        GROUP BY project_id
@@ -486,6 +570,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
      FROM shared_context_projections
      WHERE user_id = $1
        AND scope = 'personal'
+       AND COALESCE(status, 'active') = 'active'
        ${projectId ? 'AND project_id = $2' : ''}
        ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
      ORDER BY updated_at DESC`,
@@ -504,9 +589,15 @@ sharedContextRoutes.post('/memory/search', async (c) => {
     projectId?: string;
     limit?: number;
     excludeSourceSessionName?: string;
+    mode?: 'search' | 'list';
+    projectionClass?: 'recent_summary' | 'durable_memory_candidate';
   }>(c);
   const query = body?.query?.trim() ?? '';
-  if (!query) {
+  const listMode = body?.mode === 'list' || body?.projectionClass === 'recent_summary' || body?.projectionClass === 'durable_memory_candidate';
+  const projectionClass = body?.projectionClass === 'recent_summary' || body?.projectionClass === 'durable_memory_candidate'
+    ? body.projectionClass
+    : null;
+  if (!query && !listMode) {
     return c.json(sameShapeSearchEnvelope());
   }
   const featureFlags = await getCurrentUserMemoryFeatureFlags(c);
@@ -514,12 +605,12 @@ sharedContextRoutes.post('/memory/search', async (c) => {
     return c.json(sameShapeSearchEnvelope());
   }
   const requestedScope = isSearchRequestScope(body?.scope) ? body.scope : 'all_authorized';
-  const limit = Math.max(1, Math.min(50, typeof body?.limit === 'number' ? body.limit : 20));
+  const limit = clampIntLimit(body?.limit, 20, 1, 100);
   const excludeSourceSessionName = typeof body?.excludeSourceSessionName === 'string'
     ? body.excludeSourceSessionName.trim().slice(0, 512) || null
     : null;
   const userPrivateSyncEnabled = isUserMemoryFeatureEnabled(c, MEMORY_FEATURES.userPrivateSync, featureFlags);
-  const scopes = expandSearchRequestScope(requestedScope, { includeOwnerPrivate: userPrivateSyncEnabled });
+  const scopes = expandSearchRequestScope(requestedScope, { includeOwnerPrivate: userPrivateSyncEnabled && !listMode });
   if (scopes.length === 0) return c.json(sameShapeSearchEnvelope());
 
   type SearchProjectionRow = {
@@ -542,12 +633,13 @@ sharedContextRoutes.post('/memory/search', async (c) => {
     updated_at: number;
   };
 
-  const includeUserPrivate = userPrivateSyncEnabled && scopes.includes('user_private');
+  const includeUserPrivate = !listMode && userPrivateSyncEnabled && scopes.includes('user_private');
   const sharedScopes = scopes.filter((scope) => scope !== 'user_private' && isSharedProjectionScope(scope));
   const results: Array<{
     id: string;
     scope: MemoryScope;
     class: string;
+    projectionClass?: ProjectionClass;
     preview: string;
     origin?: MemoryOrigin;
     originServerId?: string;
@@ -581,36 +673,84 @@ sharedContextRoutes.post('/memory/search', async (c) => {
 
   if (sharedScopes.length > 0) {
     const citeCountEnabled = isUserMemoryFeatureEnabled(c, MEMORY_FEATURES.citeCount, featureFlags);
-    const rows = await c.env.DB.query<SearchProjectionRow>(
-      `SELECT p.id, p.scope, p.project_id, p.projection_class, p.summary, p.updated_at, p.origin,
-              p.server_id AS origin_server_id,
-              p.hit_count, COALESCE(cc.cite_count, 0) AS cite_count
-       FROM shared_context_projections p
-       LEFT JOIN shared_context_projection_cite_counts cc ON cc.projection_id = p.id
-       WHERE COALESCE(p.status, 'active') = 'active'
-         AND ($1::text IS NULL OR p.project_id = $1)
-         AND ($2::text = '' OR p.summary ILIKE $3)
-         AND ($8::text IS NULL OR COALESCE(p.content_json->>'sessionName', '') <> $8)
-         AND (
-           (p.scope = 'personal' AND p.user_id = $4 AND p.scope = ANY($5::text[]))
-	           OR (
-	            p.scope <> 'personal'
-	            AND p.scope = ANY($5::text[])
-	            AND EXISTS (
-	               SELECT 1 FROM team_members tm
-	               WHERE tm.team_id = p.enterprise_id AND tm.user_id = $4
+    const scopeFilter = await resolveSharedMemoryReadScope(c.env.DB, {
+      userId: authority.userId,
+      actorUserId: userId,
+      projectId: body?.projectId?.trim() || null,
+      requestedScopes: sharedScopes,
+    });
+
+    type ExtendedSearchRow = SearchProjectionRow & {
+      enterprise_id?: string | null;
+      workspace_id?: string | null;
+      user_id?: string | null;
+    };
+
+    const allowedPersonal = sharedScopes.includes('personal');
+    const enterpriseCandidateScopes = sharedScopes.filter((scope) => scope !== 'personal');
+
+    const rows = await fetchAuthorizedPagedRows({
+      limit,
+      fetchPage: async (offset, pageLimit) => {
+        const params: unknown[] = [];
+        const p = (value: unknown): string => {
+          params.push(value);
+          return `$${params.length}`;
+        };
+        const projectParam = p(body?.projectId?.trim() || null);
+        const queryParam = p(query);
+        const likeParam = p(`%${query}%`);
+        const userParam = p(userId);
+        const citeParam = p(citeCountEnabled);
+        const excludeParam = p(excludeSourceSessionName);
+        const classParam = p(projectionClass);
+        const enterprisePredicate = scopeFilter.buildEnterprisePredicate('p', userId, p, enterpriseCandidateScopes);
+        const pageLimitParam = p(pageLimit);
+        const offsetParam = p(offset);
+        return c.env.DB.query<ExtendedSearchRow>(
+          `SELECT p.id, p.scope, p.project_id, p.projection_class, p.summary, p.updated_at, p.origin,
+                  p.server_id AS origin_server_id, p.enterprise_id, p.workspace_id, p.user_id,
+                  p.hit_count, COALESCE(cc.cite_count, 0) AS cite_count
+           FROM shared_context_projections p
+           LEFT JOIN shared_context_projection_cite_counts cc ON cc.projection_id = p.id
+           WHERE COALESCE(p.status, 'active') = 'active'
+             AND (${projectParam}::text IS NULL OR p.project_id = ${projectParam})
+             AND (${classParam}::text IS NULL OR p.projection_class = ${classParam})
+             AND (${queryParam}::text = '' OR p.summary ILIKE ${likeParam})
+             AND (${excludeParam}::text IS NULL OR COALESCE(p.content_json->>'sessionName', '') <> ${excludeParam})
+             AND (
+               (${allowedPersonal ? 'TRUE' : 'FALSE'} AND p.scope = 'personal' AND p.user_id = ${userParam})
+               OR (
+                 p.scope <> 'personal'
+                 AND ${enterprisePredicate}
+               )
              )
-           )
-         )
-       ORDER BY (p.updated_at + CASE WHEN $7::boolean THEN LEAST(COALESCE(cc.cite_count, 0), 100) ELSE 0 END) DESC
-       LIMIT $6`,
-      [body?.projectId?.trim() || null, query, `%${query}%`, userId, sharedScopes, limit, citeCountEnabled, excludeSourceSessionName],
-    );
-    for (const row of rows.filter((entry) => !isMemoryNoiseSummary(entry.summary))) {
+           ORDER BY (p.updated_at + CASE WHEN ${citeParam}::boolean THEN LEAST(COALESCE(cc.cite_count, 0), 100) ELSE 0 END) DESC, p.id ASC
+           LIMIT ${pageLimitParam}
+           OFFSET ${offsetParam}`,
+          params,
+        );
+      },
+      canAccess: (entry) => (
+        !isMemoryNoiseSummary(entry.summary)
+        && scopeFilter.canAccessRow({
+          id: entry.id,
+          scope: entry.scope,
+          enterpriseId: entry.enterprise_id ?? null,
+          workspaceId: entry.workspace_id ?? null,
+          userId: entry.user_id ?? null,
+          projectId: entry.project_id,
+          status: 'active',
+        })
+      ),
+    });
+
+    for (const row of rows) {
       results.push({
         id: row.id,
         scope: row.scope,
         class: row.projection_class,
+        projectionClass: row.projection_class,
         preview: row.summary.slice(0, 240),
         origin: isMemoryOrigin(row.origin) ? row.origin : undefined,
         originServerId: row.origin_server_id,
@@ -632,6 +772,7 @@ sharedContextRoutes.post('/memory/search', async (c) => {
       id: result.id,
       scope: result.scope,
       class: result.class,
+      ...(result.projectionClass ? { projectionClass: result.projectionClass } : {}),
       preview: result.preview,
       origin: result.origin,
       originServerId: result.originServerId,
@@ -646,6 +787,7 @@ type CitationProjectionRow = {
   id: string;
   scope: SharedProjectionScope;
   enterprise_id: string | null;
+  workspace_id: string | null;
   user_id: string | null;
   project_id: string;
   summary: string;
@@ -659,20 +801,21 @@ async function getAuthorizedCitationProjection(
   userId: string,
 ): Promise<CitationProjectionRow | null> {
   const row = await c.env.DB.queryOne<CitationProjectionRow>(
-    `SELECT id, scope, enterprise_id, user_id, project_id, summary, content_json, content_hash
+    `SELECT id, scope, enterprise_id, workspace_id, user_id, project_id, summary, content_json, content_hash
      FROM shared_context_projections
      WHERE id = $1 AND COALESCE(status, 'active') = 'active'`,
     [projectionId],
   );
   if (!row) return null;
   if (row.scope === 'personal') return row.user_id === userId ? row : null;
-  if (!isSharedProjectionScope(row.scope)) return null;
-  if (!row.enterprise_id) return null;
-  const member = await c.env.DB.queryOne<{ role: EnterpriseRole }>(
-    'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
-    [row.enterprise_id, userId],
-  );
-  return member ? row : null;
+  if (!isSharedProjectionScope(row.scope) || !row.enterprise_id) return null;
+  const allowed = await verifySharedProjectionReadAccess(c.env.DB, {
+    ownerUserId: userId,
+    actorUserId: userId,
+    projectId: row.project_id,
+    forRawSources: false,
+  }, { ...row, status: 'active' });
+  return allowed ? row : null;
 }
 
 function parseProjectionContent(contentJson: CitationProjectionRow['content_json']): Record<string, unknown> {
@@ -1166,13 +1309,22 @@ sharedContextRoutes.post('/enterprises/:enterpriseId/repository-aliases', async 
   const enterpriseId = c.req.param('enterpriseId');
   const auth = await requireEnterpriseRole(c, enterpriseId, 'admin');
   if (auth instanceof Response) return auth;
-  const body = await readJsonBody<{ canonicalRepoId?: string; aliasRepoId?: string; reason?: RepositoryAliasReason }>(c);
+  const body = await readJsonBody<{
+    canonicalRepoId?: string;
+    aliasRepoId?: string;
+    reason?: RepositoryAliasReason;
+  }>(c);
   const canonicalRepoId = body?.canonicalRepoId?.trim();
   const aliasRepoId = body?.aliasRepoId?.trim();
   const reason = body?.reason ?? 'ssh-https-equivalent';
   if (!canonicalRepoId || !aliasRepoId) return c.json({ error: 'invalid_alias' }, 400);
   if (!isRepositoryAliasReason(reason)) return c.json({ error: 'invalid_alias_reason' }, 400);
-  const validation = validateRepositoryAliasMutation(canonicalRepoId, aliasRepoId, reason);
+  const validation = await validateRepositoryAliasMutation(
+    canonicalRepoId,
+    aliasRepoId,
+    reason,
+    c.env.resolveSshAliasEndpoint,
+  );
   if (!validation.ok) return c.json({ error: validation.error }, 400);
 
   const aliasId = randomHex(16);
@@ -1232,36 +1384,72 @@ sharedContextRoutes.post('/enterprises/:enterpriseId/projects/enroll', async (c)
 
 sharedContextRoutes.post('/projects/:enrollmentId/pending-removal', async (c) => {
   const enrollmentId = c.req.param('enrollmentId');
-  const enrollment = await c.env.DB.queryOne<{ enterprise_id: string }>(
-    'SELECT enterprise_id FROM shared_project_enrollments WHERE id = $1',
+  const enrollment = await c.env.DB.queryOne<{
+    enterprise_id: string;
+    canonical_repo_id: string;
+    workspace_id: string | null;
+    scope: string;
+  }>(
+    'SELECT enterprise_id, canonical_repo_id, workspace_id, scope FROM shared_project_enrollments WHERE id = $1',
     [enrollmentId],
   );
   if (!enrollment) return c.json({ error: 'not_found' }, 404);
   const auth = await requireEnterpriseRole(c, enrollment.enterprise_id, 'admin');
   if (auth instanceof Response) return auth;
   const now = Date.now();
-  await c.env.DB.execute(
-    "UPDATE shared_project_enrollments SET status = 'pending_removal', updated_at = $1 WHERE id = $2",
-    [now, enrollmentId],
-  );
+  const invPayload = {
+    reason: 'project_pending_removal',
+    projectId: enrollment.canonical_repo_id,
+    scope: enrollment.scope,
+    enterpriseId: enrollment.enterprise_id,
+    workspaceId: enrollment.workspace_id,
+  };
+  const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
+    typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
+  const preRecordedEventId = await runInTx(async (tx) => {
+    await tx.execute(
+      "UPDATE shared_project_enrollments SET status = 'pending_removal', updated_at = $1 WHERE id = $2",
+      [now, enrollmentId],
+    );
+    return await recordSharedContextAclInvalidation(tx, invPayload, [auth.userId]);
+  });
+  await broadcastSharedContextAclInvalidated(c.env.DB, invPayload, [auth.userId], [], { preRecordedEventId });
   await logAudit({ userId: auth.userId, action: 'shared_context.project_pending_removal', details: { enterpriseId: enrollment.enterprise_id, enrollmentId } }, c.env.DB);
   return c.json({ ok: true, enrollmentId, status: 'pending_removal' });
 });
 
 sharedContextRoutes.post('/projects/:enrollmentId/remove', async (c) => {
   const enrollmentId = c.req.param('enrollmentId');
-  const enrollment = await c.env.DB.queryOne<{ enterprise_id: string }>(
-    'SELECT enterprise_id FROM shared_project_enrollments WHERE id = $1',
+  const enrollment = await c.env.DB.queryOne<{
+    enterprise_id: string;
+    canonical_repo_id: string;
+    workspace_id: string | null;
+    scope: string;
+  }>(
+    'SELECT enterprise_id, canonical_repo_id, workspace_id, scope FROM shared_project_enrollments WHERE id = $1',
     [enrollmentId],
   );
   if (!enrollment) return c.json({ error: 'not_found' }, 404);
   const auth = await requireEnterpriseRole(c, enrollment.enterprise_id, 'admin');
   if (auth instanceof Response) return auth;
   const now = Date.now();
-  await c.env.DB.execute(
-    "UPDATE shared_project_enrollments SET status = 'removed', updated_at = $1 WHERE id = $2",
-    [now, enrollmentId],
-  );
+  const invPayload = {
+    reason: 'project_removed',
+    projectId: enrollment.canonical_repo_id,
+    scope: enrollment.scope,
+    enterpriseId: enrollment.enterprise_id,
+    workspaceId: enrollment.workspace_id,
+  };
+  const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
+    typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
+  const preRecordedEventId = await runInTx(async (tx) => {
+    await tx.execute(
+      "UPDATE shared_project_enrollments SET status = 'removed', updated_at = $1 WHERE id = $2",
+      [now, enrollmentId],
+    );
+    return await recordSharedContextAclInvalidation(tx, invPayload, [auth.userId]);
+  });
+  await broadcastSharedContextAclInvalidated(c.env.DB, invPayload, [auth.userId], [], { preRecordedEventId });
   await logAudit({ userId: auth.userId, action: 'shared_context.project_removed', details: { enterpriseId: enrollment.enterprise_id, enrollmentId } }, c.env.DB);
   return c.json({ ok: true, enrollmentId, status: 'removed' });
 });
@@ -1298,10 +1486,146 @@ sharedContextRoutes.delete('/enterprises/:enterpriseId/memory/:memoryId', async 
   if (!memoryId) return c.json({ error: 'missing_memory_id' }, 400);
   const auth = await requireEnterpriseRole(c, enterpriseId, 'admin');
   if (auth instanceof Response) return auth;
-  const deleted = await deleteEnterpriseMemoryProjection(c.env.DB, enterpriseId, memoryId);
-  if (!deleted) return c.json({ error: 'not_found' }, 404);
+  const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
+    typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
+  const txResult = await runInTx(async (tx) => {
+    const outcome = await retireSharedContextProjectionInTx(tx, {
+      memoryId,
+      action: 'delete',
+      actorUserId: auth.userId,
+      userId: auth.userId,
+      requiredEnterpriseId: enterpriseId,
+      skipFallbackTeamRoleCheckWhenEnterpriseScoped: true,
+    });
+    if (!outcome.ok) return { outcome, preRecordedEventId: null as string | null };
+    const invPayload = {
+      reason: 'enterprise_memory_deleted',
+      memoryId,
+      projectId: outcome.projectId,
+      scope: outcome.scope,
+      enterpriseId: outcome.enterpriseId ?? enterpriseId,
+      workspaceId: outcome.workspaceId,
+    };
+    const preRecordedEventId = await recordSharedContextAclInvalidation(tx, invPayload, [auth.userId]);
+    return { outcome, preRecordedEventId };
+  });
+  if (!txResult.outcome.ok) return c.json({ error: 'not_found' }, 404);
+  const outcome = txResult.outcome;
+  await broadcastSharedContextAclInvalidated(c.env.DB, {
+    reason: 'enterprise_memory_deleted',
+    memoryId,
+    projectId: outcome.projectId,
+    scope: outcome.scope,
+    enterpriseId: outcome.enterpriseId ?? enterpriseId,
+    workspaceId: outcome.workspaceId,
+  }, [auth.userId], [], { preRecordedEventId: txResult.preRecordedEventId });
   await logAudit({ userId: auth.userId, action: 'shared_context.enterprise_memory_deleted', details: { enterpriseId, memoryId } }, c.env.DB);
   return c.json({ ok: true, id: memoryId });
+});
+
+// A daemon can confirm that this server checks retirement's project binding
+// before sending a mutation. Older servers ignore the added body fields.
+sharedContextRoutes.get('/memory/:id/retire', async (c) => {
+  const authority = await resolveDaemonCallerAuthority(c);
+  if (!authority.ok) return daemonScopeFailure(c, authority);
+  return c.body(null, 204, { Allow: MEMORY_RETIREMENT_ALLOW });
+});
+
+sharedContextRoutes.post('/memory/:id/retire', async (c) => {
+  const authority = await resolveDaemonCallerAuthority(c);
+  if (!authority.ok) return daemonScopeFailure(c, authority);
+  const memoryId = c.req.param('id')?.trim();
+  if (!memoryId) return c.json({ error: 'missing_memory_id' }, 400);
+
+  const body = await readJsonBody<{
+    action?: 'archive' | 'delete' | 'supersede';
+    supersededById?: string;
+    reason?: string;
+    expectedProjectId?: string;
+    expectedScope?: string;
+  }>(c);
+  const action = body?.action;
+  if (action !== 'archive' && action !== 'delete' && action !== 'supersede') {
+    return c.json({ error: 'invalid_retire_action' }, 400);
+  }
+  const supersededById = typeof body?.supersededById === 'string' ? body.supersededById.trim() : '';
+  if (action === 'supersede') {
+    if (!supersededById) return c.json({ error: 'superseded_by_id_required' }, 400);
+    if (supersededById === memoryId) return c.json({ error: 'cannot_supersede_self' }, 400);
+  }
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0, 500) || null : null;
+  const expectedProjectId = typeof body?.expectedProjectId === 'string' ? body.expectedProjectId.trim() : '';
+  const expectedScope = body?.expectedScope;
+  if ((body?.expectedProjectId !== undefined && !expectedProjectId)
+    || (expectedScope !== undefined && !isMemoryScope(expectedScope))) {
+    return c.json({ error: 'invalid_retire_scope' }, 400);
+  }
+
+  const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
+    typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
+  const retirementNotification = (outcome: Extract<RetireSharedContextProjectionOutcome, { ok: true }>) => ({
+    reason: MEMORY_RETIREMENT_EVENT[action],
+    memoryId,
+    projectId: outcome.projectId,
+    scope: outcome.scope,
+    enterpriseId: outcome.enterpriseId,
+    workspaceId: outcome.workspaceId,
+    ...(outcome.scope === 'personal' && outcome.originServerId && expectedProjectId
+      ? { originServerId: outcome.originServerId }
+      : {}),
+  });
+  const txResult: { outcome: RetireSharedContextProjectionOutcome; preRecordedEventId: string | null } = await runInTx(async (tx) => {
+    const outcome = await retireSharedContextProjectionInTx(tx, {
+      memoryId,
+      action,
+      ...(supersededById ? { supersededById } : {}),
+      reason,
+      actorUserId: authority.actorUserId,
+      userId: authority.userId,
+      isParticipantDaemon: authority.kind === 'participant_daemon',
+      ...(expectedProjectId ? { expectedProjectId } : {}),
+      ...(expectedScope ? { expectedScope } : {}),
+    });
+    if (!outcome.ok || outcome.changed === false) return { outcome, preRecordedEventId: null };
+    const preRecordedEventId = await recordSharedContextAclInvalidation(tx, retirementNotification(outcome), [authority.userId, authority.actorUserId]);
+    return { outcome, preRecordedEventId };
+  });
+
+  if (!txResult.outcome.ok) {
+    return c.json(txResult.outcome.body, txResult.outcome.status);
+  }
+  const outcome = txResult.outcome;
+  if (outcome.changed === false) {
+    return c.json({ ok: true, id: memoryId, status: outcome.status, changed: false });
+  }
+
+  await broadcastSharedContextAclInvalidated(
+    c.env.DB,
+    retirementNotification(outcome),
+    [authority.userId, authority.actorUserId],
+    [],
+    { preRecordedEventId: txResult.preRecordedEventId },
+  );
+
+  await logAudit(
+    {
+      userId: authority.actorUserId,
+      action: `shared_context.memory_${action}`,
+      details: {
+        memoryId,
+        enterpriseId: outcome.enterpriseId,
+        ...(action === 'supersede' ? { supersededById } : {}),
+        ...(reason ? { reason } : {}),
+      },
+    },
+    c.env.DB,
+  );
+  return c.json({
+    ok: true,
+    id: memoryId,
+    status: outcome.status,
+    ...(action === 'supersede' ? { supersededById } : {}),
+  });
 });
 
 sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
@@ -1313,7 +1637,18 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
     ? c.req.query('projectionClass') as 'recent_summary' | 'durable_memory_candidate'
     : undefined;
   const query = c.req.query('query')?.trim();
-  const limit = Math.max(1, Math.min(100, Number.parseInt(c.req.query('limit') ?? '20', 10) || 20));
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
+  const scopeFilter = await resolveSharedMemoryReadScope(c.env.DB, {
+    userId: auth.userId,
+    actorUserId: auth.userId,
+    enterpriseId,
+    projectId: canonicalRepoId || null,
+  });
+  const managedEnterprise = scopeFilter.isManagedEnterprise(enterpriseId);
+  const authorizedScope = managedEnterprise ? scopeFilter.authorizedScope : null;
+  if (authorizedScope && (!authorizedScope.enterpriseIds.includes(enterpriseId) || authorizedScope.allowedScopes.length === 0)) {
+    return c.json(sameShapeMemoryLookupEnvelope());
+  }
 
   if (query) {
     const semanticView = await searchSemanticMemoryView({
@@ -1329,27 +1664,103 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
     if (semanticView) return c.json(semanticView);
   }
 
+  const filterParams: unknown[] = [];
+  const pFilter = (value: unknown): string => {
+    filterParams.push(value);
+    return `$${filterParams.length}`;
+  };
+  const whereParts: string[] = [
+    `enterprise_id = ${pFilter(enterpriseId)}`,
+  ];
+  if (canonicalRepoId) {
+    whereParts.push(`project_id = ${pFilter(canonicalRepoId)}`);
+  }
+  if (projectionClass) {
+    whereParts.push(`projection_class = ${pFilter(projectionClass)}`);
+  }
+  whereParts.push(`COALESCE(status, 'active') = 'active'`);
+  if (authorizedScope) {
+    whereParts.push(`scope = ANY(${pFilter(authorizedScope.allowedScopes)}::text[])`);
+    whereParts.push(`(workspace_id IS NULL OR workspace_id = ANY(${pFilter(authorizedScope.allowedTeamIds)}::text[]))`);
+  }
+  const whereClause = whereParts.join(' AND ');
+  const filterAuthorizedRows = <
+    T extends {
+      id: string;
+      scope: string;
+      project_id: string;
+      status?: string | null;
+      workspace_id?: string | null;
+      user_id?: string | null;
+    },
+  >(raw: T[]): T[] => (
+    authorizedScope?.canAccessProjection
+      ? raw.filter((row) => authorizedScope.canAccessProjection!({
+          id: row.id,
+          scope: row.scope,
+          enterpriseId,
+          workspaceId: row.workspace_id ?? null,
+          userId: row.user_id ?? null,
+          projectId: row.project_id,
+          status: row.status ?? 'active',
+        }))
+      : raw
+  );
+
   if (!query) {
+    if (authorizedScope?.canAccessProjection) {
+      const rawRows = await c.env.DB.query<{
+        id: string;
+        scope: AuthoredContextScope;
+        project_id: string;
+        projection_class: 'recent_summary' | 'durable_memory_candidate';
+        source_event_ids_json: string | string[];
+        summary: string;
+        updated_at: number;
+        hit_count?: number | null;
+        last_used_at?: number | null;
+        status?: 'active' | 'archived' | null;
+        workspace_id?: string | null;
+        user_id?: string | null;
+      }>(
+        `SELECT id, scope, project_id, projection_class, source_event_ids_json, summary, updated_at, hit_count, last_used_at, status, workspace_id, user_id
+         FROM shared_context_projections
+         WHERE ${whereClause}
+         ORDER BY updated_at DESC`,
+        filterParams,
+      );
+      const authorizedRows = filterAuthorizedRows(rawRows);
+      const cleanRows = authorizedRows.filter((row) => !isMemoryNoiseSummary(row.summary));
+      const projectIds = new Set(authorizedRows.map((row) => row.project_id).filter(Boolean));
+      return c.json({
+        stats: buildMemoryStatsView({
+          total_records: authorizedRows.length,
+          recent_summary_count: authorizedRows.filter((row) => row.projection_class === 'recent_summary').length,
+          durable_candidate_count: authorizedRows.filter((row) => row.projection_class === 'durable_memory_candidate').length,
+          project_count: projectIds.size,
+        }, authorizedRows.length),
+        records: mapMemoryRecordRows(cleanRows.slice(0, limit)),
+        projects: buildMemoryProjectsFromRows(authorizedRows),
+      });
+    }
+
     const stats = await c.env.DB.queryOne<MemoryStatsRow>(
       `SELECT COUNT(*)::int AS total_records,
               COUNT(*) FILTER (WHERE projection_class = 'recent_summary')::int AS recent_summary_count,
               COUNT(*) FILTER (WHERE projection_class = 'durable_memory_candidate')::int AS durable_candidate_count,
               COUNT(DISTINCT project_id)::int AS project_count
        FROM shared_context_projections
-       WHERE enterprise_id = $1
-         ${canonicalRepoId ? 'AND project_id = $2' : ''}
-         ${projectionClass ? `AND projection_class = $${canonicalRepoId ? 3 : 2}` : ''}`,
-      [enterpriseId, ...(canonicalRepoId ? [canonicalRepoId] : []), ...(projectionClass ? [projectionClass] : [])],
+       WHERE ${whereClause}`,
+      filterParams,
     );
-    const rows = await c.env.DB.query<MemoryRecordRow>(
-      `SELECT id, scope, project_id, projection_class, source_event_ids_json, summary, updated_at, hit_count, last_used_at, status
+    const limitParamIdx = filterParams.length + 1;
+    const rows = await c.env.DB.query<MemoryRecordRow & { workspace_id?: string | null; user_id?: string | null }>(
+      `SELECT id, scope, project_id, projection_class, source_event_ids_json, summary, updated_at, hit_count, last_used_at, status, workspace_id, user_id
        FROM shared_context_projections
-       WHERE enterprise_id = $1
-         ${canonicalRepoId ? 'AND project_id = $2' : ''}
-         ${projectionClass ? `AND projection_class = $${canonicalRepoId ? 3 : 2}` : ''}
+       WHERE ${whereClause}
        ORDER BY updated_at DESC
-       LIMIT $${canonicalRepoId ? (projectionClass ? 4 : 3) : (projectionClass ? 3 : 2)}`,
-      [enterpriseId, ...(canonicalRepoId ? [canonicalRepoId] : []), ...(projectionClass ? [projectionClass] : []), limit],
+       LIMIT $${limitParamIdx}`,
+      [...filterParams, limit],
     );
     const projectRows = await c.env.DB.query<MemoryProjectStatsRow>(
       `SELECT project_id,
@@ -1358,13 +1769,11 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
               COUNT(*) FILTER (WHERE projection_class = 'durable_memory_candidate')::int AS durable_candidate_count,
               MAX(updated_at) AS updated_at
        FROM shared_context_projections
-       WHERE enterprise_id = $1
-         ${canonicalRepoId ? 'AND project_id = $2' : ''}
-         ${projectionClass ? `AND projection_class = $${canonicalRepoId ? 3 : 2}` : ''}
+       WHERE ${whereClause}
        GROUP BY project_id
        ORDER BY MAX(updated_at) DESC
        LIMIT 200`,
-      [enterpriseId, ...(canonicalRepoId ? [canonicalRepoId] : []), ...(projectionClass ? [projectionClass] : [])],
+      filterParams,
     );
     return c.json({
       stats: buildMemoryStatsView(stats, stats?.total_records ?? 0),
@@ -1373,7 +1782,7 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
     });
   }
 
-  const rows = await c.env.DB.query<{
+  const rawRows = await c.env.DB.query<{
     id: string;
     scope: AuthoredContextScope;
     project_id: string;
@@ -1385,15 +1794,16 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
     hit_count?: number | null;
     last_used_at?: number | null;
     status?: 'active' | 'archived' | null;
+    workspace_id?: string | null;
+    user_id?: string | null;
   }>(
-    `SELECT id, scope, project_id, projection_class, source_event_ids_json, summary, content_json, updated_at, hit_count, last_used_at, status
+    `SELECT id, scope, project_id, projection_class, source_event_ids_json, summary, content_json, updated_at, hit_count, last_used_at, status, workspace_id, user_id
      FROM shared_context_projections
-     WHERE enterprise_id = $1
-       ${canonicalRepoId ? 'AND project_id = $2' : ''}
-       ${projectionClass ? `AND projection_class = $${canonicalRepoId ? 3 : 2}` : ''}
+     WHERE ${whereClause}
      ORDER BY updated_at DESC`,
-    [enterpriseId, ...(canonicalRepoId ? [canonicalRepoId] : []), ...(projectionClass ? [projectionClass] : [])],
+    filterParams,
   );
+  const rows = filterAuthorizedRows(rawRows);
   return c.json(buildSharedMemoryResponse(rows, query, limit));
 });
 
@@ -1661,7 +2071,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
   }
   const limitCap = searchMode ? 100 : 20;
   const defaultLimit = searchMode ? 20 : 5;
-  const limit = typeof rawLimit === 'number' && rawLimit > 0 ? Math.min(rawLimit, limitCap) : defaultLimit;
+  const limit = clampIntLimit(rawLimit, defaultLimit, 1, limitCap);
   const candidateLimit = Math.max(limit * 4, searchMode ? 40 : 20);
 
   // Try vector search first, fall back to pg_trgm
@@ -1688,7 +2098,14 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
   };
 
   let currentEnterpriseId: string | undefined;
-  if (projectId) {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (projectId && plugin?.resolveSharedContextNamespace) {
+    const nsResolved = await plugin.resolveSharedContextNamespace(c.env.DB, {
+      userId,
+      canonicalRepoId: projectId,
+    });
+    currentEnterpriseId = nsResolved?.enterpriseId ?? undefined;
+  } else if (projectId) {
     const enterpriseRow = await c.env.DB.queryOne<{ enterprise_id: string }>(
       `SELECT e.enterprise_id
        FROM shared_project_enrollments e
@@ -1700,6 +2117,14 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
     );
     currentEnterpriseId = enterpriseRow?.enterprise_id;
   }
+
+  const scopeFilter = await resolveSharedMemoryReadScope(c.env.DB, {
+    userId: authority.userId,
+    actorUserId: userId,
+    enterpriseId: currentEnterpriseId ?? null,
+    projectId: projectId ?? null,
+  });
+  const allowedEnterpriseScopes = [...REPLICABLE_SHARED_PROJECTION_SCOPES];
 
   let personalRows: RecallRow[];
   let enterpriseRows: RecallRow[];
@@ -1723,24 +2148,61 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
     [userId, ...(projectId ? [projectId] : []), lexicalLikePatterns, candidateLimit],
   );
 
-  const loadEnterpriseLexicalRows = () => c.env.DB.query<RecallRow>(
-    `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
-            p.hit_count, p.last_used_at, p.enterprise_id, p.server_id AS origin_server_id,
-            1.0 AS score, 'exact' AS match_kind
-       FROM shared_context_projections p
-       JOIN team_members tm ON tm.team_id = p.enterprise_id AND tm.user_id = $1
-       JOIN unnest($2::text[]) AS allowed_scope(scope) ON allowed_scope.scope = p.scope
-      WHERE COALESCE(p.status, 'active') = 'active'
-        ${projectId ? 'AND p.project_id = $3' : 'AND FALSE'}
-        AND EXISTS (
-          SELECT 1 FROM unnest($${projectId ? 4 : 3}::text[]) AS pat(pattern)
-          WHERE LOWER(p.summary) LIKE pat.pattern ESCAPE '\\'
-             OR LOWER(COALESCE(p.content_json::text, '')) LIKE pat.pattern ESCAPE '\\'
-        )
-      ORDER BY p.updated_at DESC
-      LIMIT $${projectId ? 5 : 4}`,
-    [userId, [...REPLICABLE_SHARED_PROJECTION_SCOPES], ...(projectId ? [projectId] : []), lexicalLikePatterns, candidateLimit],
-  );
+  type ScopedRecallRow = RecallRow & { scope?: string; workspace_id?: string | null; user_id?: string | null };
+  const canAccessRecallRow = (row: ScopedRecallRow): boolean => scopeFilter.canAccessRow({
+    id: row.id,
+    scope: row.scope ?? 'project_shared',
+    enterpriseId: row.enterprise_id ?? null,
+    workspaceId: row.workspace_id ?? null,
+    userId: row.user_id ?? null,
+    projectId: row.project_id,
+    status: 'active',
+  });
+  const buildEnterpriseScopeSql = (p: (value: unknown) => string) => {
+    const predicate = scopeFilter.buildEnterprisePredicate('p', userId, p, allowedEnterpriseScopes);
+    const conditions = [
+      `COALESCE(p.status, 'active') = 'active'`,
+      `p.project_id = ${p(projectId!)}`,
+      predicate,
+    ];
+    return { conditions };
+  };
+
+  const loadEnterpriseLexicalRows = async (): Promise<RecallRow[]> => {
+    if (!projectId) return [];
+    return fetchAuthorizedPagedRows({
+      limit: candidateLimit,
+      fetchPage: async (offset, pageLimit) => {
+        const params: unknown[] = [];
+        const p = (value: unknown): string => {
+          params.push(value);
+          return `$${params.length}`;
+        };
+        const { conditions } = buildEnterpriseScopeSql(p);
+        const patPlaceholder = p(lexicalLikePatterns);
+        const limitPlaceholder = p(pageLimit);
+        const offsetPlaceholder = p(offset);
+        return c.env.DB.query<ScopedRecallRow>(
+          `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
+                  p.hit_count, p.last_used_at, p.enterprise_id, p.workspace_id, p.user_id, p.scope,
+                  p.server_id AS origin_server_id,
+                  1.0 AS score, 'exact' AS match_kind
+             FROM shared_context_projections p
+            WHERE ${conditions.join('\n              AND ')}
+              AND EXISTS (
+                SELECT 1 FROM unnest(${patPlaceholder}::text[]) AS pat(pattern)
+                WHERE LOWER(p.summary) LIKE pat.pattern ESCAPE '\\'
+                   OR LOWER(COALESCE(p.content_json::text, '')) LIKE pat.pattern ESCAPE '\\'
+              )
+            ORDER BY p.updated_at DESC, p.id ASC
+            LIMIT ${limitPlaceholder}
+            OFFSET ${offsetPlaceholder}`,
+          params,
+        );
+      },
+      canAccess: canAccessRecallRow,
+    });
+  };
 
   if (queryEmbedding) {
     const vecSql = embeddingToSql(queryEmbedding);
@@ -1760,20 +2222,37 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
        LIMIT $${projectId ? 4 : 3}`,
       [vecSql, userId, ...(projectId ? [projectId] : []), candidateLimit],
       ),
-      c.env.DB.query<RecallRow>(
-      `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
-              p.hit_count, p.last_used_at, p.enterprise_id, p.server_id AS origin_server_id,
-              1 - (e.embedding <=> $1::vector) AS score, 'semantic' AS match_kind
-       FROM shared_context_projections p
-       JOIN shared_context_embeddings e ON e.source_id = p.id AND e.source_kind = 'projection'
-       JOIN team_members tm ON tm.team_id = p.enterprise_id AND tm.user_id = $2
-       JOIN unnest($3::text[]) AS allowed_scope(scope) ON allowed_scope.scope = p.scope
-       WHERE COALESCE(p.status, 'active') = 'active'
-         ${projectId ? 'AND p.project_id = $4' : 'AND FALSE'}
-       ORDER BY e.embedding <=> $1::vector
-       LIMIT $${projectId ? 5 : 4}`,
-      [vecSql, userId, [...REPLICABLE_SHARED_PROJECTION_SCOPES], ...(projectId ? [projectId] : []), candidateLimit],
-      ),
+      (async (): Promise<RecallRow[]> => {
+        if (!projectId) return [];
+        return fetchAuthorizedPagedRows({
+          limit: candidateLimit,
+          fetchPage: async (offset, pageLimit) => {
+            const params: unknown[] = [];
+            const p = (value: unknown): string => {
+              params.push(value);
+              return `$${params.length}`;
+            };
+            const vecPlaceholder = p(vecSql);
+            const { conditions } = buildEnterpriseScopeSql(p);
+            const limitPlaceholder = p(pageLimit);
+            const offsetPlaceholder = p(offset);
+            return c.env.DB.query<ScopedRecallRow>(
+              `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
+                      p.hit_count, p.last_used_at, p.enterprise_id, p.workspace_id, p.user_id, p.scope,
+                      p.server_id AS origin_server_id,
+                      1 - (e.embedding <=> ${vecPlaceholder}::vector) AS score, 'semantic' AS match_kind
+               FROM shared_context_projections p
+               JOIN shared_context_embeddings e ON e.source_id = p.id AND e.source_kind = 'projection'
+               WHERE ${conditions.join('\n                 AND ')}
+               ORDER BY e.embedding <=> ${vecPlaceholder}::vector, p.id ASC
+               LIMIT ${limitPlaceholder}
+               OFFSET ${offsetPlaceholder}`,
+              params,
+            );
+          },
+          canAccess: canAccessRecallRow,
+        });
+      })(),
       loadPersonalLexicalRows(),
       loadEnterpriseLexicalRows(),
     ]);
@@ -1797,20 +2276,37 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
        LIMIT $${projectId ? 4 : 3}`,
       [query, userId, ...(projectId ? [projectId] : []), candidateLimit],
       ),
-      c.env.DB.query<RecallRow>(
-      `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
-              p.hit_count, p.last_used_at, p.enterprise_id, p.server_id AS origin_server_id,
-              similarity(p.summary, $1) AS score, 'trigram' AS match_kind
-       FROM shared_context_projections p
-       JOIN team_members tm ON tm.team_id = p.enterprise_id AND tm.user_id = $2
-       JOIN unnest($3::text[]) AS allowed_scope(scope) ON allowed_scope.scope = p.scope
-       WHERE COALESCE(p.status, 'active') = 'active'
-         ${projectId ? 'AND p.project_id = $4' : 'AND FALSE'}
-         AND p.summary % $1
-       ORDER BY score DESC
-       LIMIT $${projectId ? 5 : 4}`,
-      [query, userId, [...REPLICABLE_SHARED_PROJECTION_SCOPES], ...(projectId ? [projectId] : []), candidateLimit],
-      ),
+      (async (): Promise<RecallRow[]> => {
+        if (!projectId) return [];
+        return fetchAuthorizedPagedRows({
+          limit: candidateLimit,
+          fetchPage: async (offset, pageLimit) => {
+            const params: unknown[] = [];
+            const p = (value: unknown): string => {
+              params.push(value);
+              return `$${params.length}`;
+            };
+            const queryPlaceholder = p(query);
+            const { conditions } = buildEnterpriseScopeSql(p);
+            const limitPlaceholder = p(pageLimit);
+            const offsetPlaceholder = p(offset);
+            return c.env.DB.query<ScopedRecallRow>(
+              `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
+                      p.hit_count, p.last_used_at, p.enterprise_id, p.workspace_id, p.user_id, p.scope,
+                      p.server_id AS origin_server_id,
+                      similarity(p.summary, ${queryPlaceholder}) AS score, 'trigram' AS match_kind
+               FROM shared_context_projections p
+               WHERE ${conditions.join('\n                 AND ')}
+                 AND p.summary % ${queryPlaceholder}
+               ORDER BY score DESC, p.id ASC
+               LIMIT ${limitPlaceholder}
+               OFFSET ${offsetPlaceholder}`,
+              params,
+            );
+          },
+          canAccess: canAccessRecallRow,
+        });
+      })(),
     ]);
     personalRows = [...personalLexicalRows, ...personalTrigramRows];
     enterpriseRows = [...enterpriseLexicalRows, ...enterpriseTrigramRows];

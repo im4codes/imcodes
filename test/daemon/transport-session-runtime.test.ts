@@ -6,8 +6,17 @@ import { MCP_TOOL_CATALOG_MODES } from '../../shared/mcp-tool-discovery.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { TransportSessionRuntime, type PendingTransportMessage } from '../../src/agent/transport-session-runtime.js';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
+import { resolveTransportContextBootstrap } from '../../src/agent/runtime-context-bootstrap.js';
+import { publishManagedSkillVersion } from '../../src/capability/managed-skill-store.js';
+import { inventoryAgentSkillPackage } from '../../src/capability/agent-skill-package.js';
+import { scanAgentSkillPackage } from '../../src/capability/skill-scanner.js';
+import { authorizedManagedBindings } from '../capability/capability-authorization-fixture.js';
+import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
+import { TransportSessionRuntime as BaseTransportSessionRuntime, type PendingTransportMessage } from '../../src/agent/transport-session-runtime.js';
 import { RUNTIME_TYPES } from '../../src/agent/session-runtime.js';
 import { PROVIDER_ACTIVE_TURN_DELIVERY_KINDS, PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES, SDK_TURN_LOST_RECOVERY_STATUS, type TransportProvider, type ProviderError, type SessionConfig, type ProviderStatusUpdate, type ProviderUsageUpdate, type ToolCallEvent } from '../../src/agent/transport-provider.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
@@ -305,6 +314,15 @@ const waitForBootstrapResolverCount = async (resolvers: Array<() => void>, count
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
+const trackedRuntimes = new Set<BaseTransportSessionRuntime>();
+
+class TransportSessionRuntime extends BaseTransportSessionRuntime {
+  constructor(...args: ConstructorParameters<typeof BaseTransportSessionRuntime>) {
+    super(...args);
+    trackedRuntimes.add(this);
+  }
+}
+
 describe('TransportSessionRuntime', () => {
   let mock: ReturnType<typeof makeMockProvider>;
   let runtime: TransportSessionRuntime;
@@ -324,11 +342,14 @@ describe('TransportSessionRuntime', () => {
     await runtime.initialize(defaultConfig);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    const runtimes = [...trackedRuntimes];
+    trackedRuntimes.clear();
+    await Promise.allSettled(runtimes.map((rt) => rt.kill()));
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     vi.unstubAllEnvs();
-    vi.useRealTimers();
   });
 
   it('type is transport', () => {
@@ -1726,6 +1747,183 @@ describe('TransportSessionRuntime', () => {
     await expect(runtime.stopAndSendPendingMessages(['stop-revoke-B'], 'stop-revoke-click')).resolves.toMatchObject({ status: 'not_found' });
     expect(mock.provider.send).toHaveBeenCalledTimes(1);
     expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_brain', 'stop-revoke-B')).toBe(false);
+  });
+
+  it('Stop falls back to confirmed cancel and drains queued messages when active append returns deferred due to pending thread rotation', async () => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    runtime.send('old turn', 'stop-rot-old');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+    runtime.send('queued after rotation', 'stop-rot-B');
+    (runtime as unknown as { _pendingThreadRotation: boolean })._pendingThreadRotation = true;
+
+    await expect(runtime.stopAndSendPendingMessages(['stop-rot-B'], 'stop-rot-click'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(mock.provider, 2);
+    expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(mock.provider.cancel).toHaveBeenCalledOnce();
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'queued after rotation',
+    }));
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_brain', 'stop-rot-B')).toBe(true);
+    expect(runtime.pendingEntries).toEqual([]);
+  });
+
+  it('Stop falls back to confirmed cancel when active append returns deferred for Cloud Skill Docs thread rotation, including mixed [delivered, deferred] batch', async () => {
+    const cloudMock = makeMockProvider();
+    cloudMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    cloudMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    (cloudMock.provider.createSession as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('sess-1')
+      .mockResolvedValueOnce('sess-rotated');
+    const cloudRt = new TransportSessionRuntime(cloudMock.provider, 'deck_test_cloud');
+    await cloudRt.initialize({
+      sessionKey: 'deck_test_cloud',
+      sessionName: 'deck_test_cloud',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: Date.now(),
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+
+    cloudRt.send('owner turn', 'stop-cd-A');
+    await waitForProviderSendCount(cloudMock.provider, 1);
+    await flushDispatch();
+    cloudRt.send('owner appendable', 'stop-cd-B');
+    cloudRt.send('participant deferred', 'stop-cd-C', undefined, undefined, { sharedActor: sharedActorFixture });
+
+    await expect(cloudRt.stopAndSendPendingMessages(['stop-cd-B', 'stop-cd-C'], 'stop-cd-click'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(cloudMock.provider, 2);
+
+    expect(cloudMock.provider.notifyActiveDelegation).toHaveBeenCalledOnce();
+    expect(cloudMock.provider.notifyActiveDelegation).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      text: 'owner appendable',
+    }));
+    expect(cloudMock.provider.cancel).toHaveBeenCalledOnce();
+    expect(cloudMock.provider.endSession).toHaveBeenCalledWith('sess-1');
+    expect(cloudMock.provider.send).toHaveBeenLastCalledWith('sess-rotated', expect.objectContaining({
+      userMessage: 'participant deferred',
+    }));
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_cloud', 'stop-cd-B')).toBe(true);
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_cloud', 'stop-cd-C')).toBe(true);
+    expect(cloudRt.pendingEntries).toEqual([]);
+  });
+
+  it.each(['rejected', 'retry', 'not_found'] as const)('Stop still returns early without cancelling for non-deferred status %s', async (mode) => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    runtime.send('old turn', 'stop-neg-old');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+
+    if (mode !== 'not_found') {
+      runtime.send('queued B', 'stop-neg-B');
+      runtime.pendingDrainAdmission = () => (mode === 'rejected' ? 'stale' : 'retry');
+      await expect(runtime.stopAndSendPendingMessages(['stop-neg-B'], 'stop-neg-click'))
+        .resolves.toMatchObject({ status: mode });
+    } else {
+      await expect(runtime.stopAndSendPendingMessages(['stop-neg-missing'], 'stop-neg-click'))
+        .resolves.toMatchObject({ status: 'not_found' });
+    }
+
+    expect(mock.provider.cancel).not.toHaveBeenCalled();
+    expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(mock.provider.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('Stop audit never dispatches an empty turn when the last selected deferred item is withdrawn during cancel confirmation', async () => {
+    const cloudMock = makeMockProvider();
+    cloudMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    cloudMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    let confirmStop!: () => void;
+    (cloudMock.provider.cancel as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    }));
+    const cloudRt = new TransportSessionRuntime(cloudMock.provider, 'deck_test_withdraw_deferred');
+    await cloudRt.initialize({
+      sessionKey: 'deck_test_withdraw_deferred',
+      sessionName: 'deck_test_withdraw_deferred',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: Date.now(),
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+
+    cloudRt.send('foreground', 'stop-wd-A');
+    await waitForProviderSendCount(cloudMock.provider, 1);
+    await flushDispatch();
+    cloudRt.send('participant deferred', 'stop-wd-B', undefined, undefined, { sharedActor: sharedActorFixture });
+    cloudRt.send('unselected work', 'stop-wd-U');
+
+    const stopping = cloudRt.stopAndSendPendingMessages(['stop-wd-B'], 'stop-wd-click');
+    await flushDispatch();
+    expect(cloudMock.provider.cancel).toHaveBeenCalledOnce();
+
+    expect(cloudRt.removePendingMessage('stop-wd-B')).not.toBeNull();
+    confirmStop();
+
+    await expect(stopping).resolves.toMatchObject({ status: 'not_found' });
+    expect(cloudMock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(cloudMock.provider.send).toHaveBeenCalledTimes(1);
+    expect(cloudRt.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-wd-U']);
+
+    await expect(cloudRt.appendPendingMessagesToActiveTurn(
+      ['stop-wd-U'], 'stop-wd-next', undefined, { allowDispatchAsNewTurn: true },
+    )).resolves.toMatchObject({ status: 'dispatched_as_new_turn' });
+    await waitForProviderSendCount(cloudMock.provider, 2);
+    expect(cloudMock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'unselected work',
+    }));
+    expect(cloudRt.pendingEntries).toEqual([]);
+  });
+
+  it('Stop never dispatches an empty turn when selected item hits retry authority during delayed cancel while unselected items stay authorized', async () => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    let confirmStop!: () => void;
+    (mock.provider.cancel as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    }));
+    runtime.send('foreground', 'stop-ra-A');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+    runtime.send('selected B', 'stop-ra-B');
+    runtime.send('unselected U', 'stop-ra-U');
+    (runtime as unknown as { _pendingThreadRotation: boolean })._pendingThreadRotation = true;
+
+    let selectedRetry = false;
+    runtime.pendingDrainAdmission = (entry) => (
+      selectedRetry && entry.clientMessageId === 'stop-ra-B' ? 'retry' : 'authorized'
+    );
+
+    const stopping = runtime.stopAndSendPendingMessages(['stop-ra-B'], 'stop-ra-click');
+    await flushDispatch();
+    expect(mock.provider.cancel).toHaveBeenCalledOnce();
+    selectedRetry = true;
+    confirmStop();
+
+    await expect(stopping).resolves.toMatchObject({ status: 'retry' });
+    expect(mock.provider.send).toHaveBeenCalledTimes(1);
+    expect(runtime.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-ra-B', 'stop-ra-U']);
+
+    selectedRetry = false;
+    await expect(runtime.stopAndSendPendingMessages(['stop-ra-B'], 'stop-ra-click-2'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(mock.provider, 2);
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'selected B',
+    }));
+    expect(runtime.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-ra-U']);
+    mock.fireComplete('sess-1');
+    await waitForProviderSendCount(mock.provider, 3);
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'unselected U',
+    }));
+    expect(runtime.pendingEntries).toEqual([]);
   });
 
   it('refused native admission does not resurrect an unrelated queue withdrawal', async () => {
@@ -4207,6 +4405,114 @@ describe('TransportSessionRuntime', () => {
     );
   });
 
+  it('clears compacting observation across error, cancel, and idle boundaries while still re-injecting on completed compaction', async () => {
+    const preferencePreamble = `${PREFERENCE_CONTEXT_START}\n- Use pnpm\n${PREFERENCE_CONTEXT_END}`;
+
+    // 1. Seed preference context and verify second normal turn skips duplicate injection.
+    runtime.send('seed turn', 'cmp-guard-1', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[0]?.[1] as Record<string, unknown>).messagePreamble).toContain('Use pnpm');
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    // 2. Provider reports compacting, then fails with provider error -> must NOT leak into next turn.
+    runtime.send('turn fails mid compact', 'cmp-guard-2', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[1]?.[1] as Record<string, unknown>).messagePreamble).toBeUndefined();
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    mock.fireError('sess-1', { code: 'PROVIDER_ERROR', message: 'failed during compaction', recoverable: true });
+    await flushDispatch();
+
+    runtime.send('ordinary after errored compaction', 'cmp-guard-3', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[2]?.[1] as Record<string, unknown>).messagePreamble).toBeUndefined();
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    // 3. Provider reports compacting, then user triggers STOP cancel -> must NOT leak into next turn.
+    runtime.send('turn cancelled mid compact', 'cmp-guard-4', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[3]?.[1] as Record<string, unknown>).messagePreamble).toBeUndefined();
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    await runtime.cancel();
+    await flushDispatch();
+
+    runtime.send('ordinary after cancelled compaction', 'cmp-guard-5', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[4]?.[1] as Record<string, unknown>).messagePreamble).toBeUndefined();
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    // 4. Late status: 'compacting' while idle must NOT taint subsequent turn completion.
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    runtime.send('turn after late idle compacting', 'cmp-guard-6', undefined, preferencePreamble);
+    await flushDispatch();
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    runtime.send('ordinary after late idle compacting', 'cmp-guard-7', undefined, preferencePreamble);
+    await flushDispatch();
+    expect((mock.provider.send.mock.calls[6]?.[1] as Record<string, unknown>).messagePreamble).toBeUndefined();
+
+    // 5. Real mid-turn compacting that completes cleanly still triggers re-injection on the next turn.
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    runtime.send('ordinary after real completed compaction', 'cmp-guard-8', undefined, preferencePreamble);
+    await flushDispatch();
+    const afterRealCompactPayload = mock.provider.send.mock.calls[7]?.[1] as Record<string, unknown>;
+    expect(afterRealCompactPayload.messagePreamble).toContain('Use pnpm');
+    expect(String(afterRealCompactPayload.assembledMessage)).toContain('Use pnpm');
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    // 6. Provider-initiated foreground turn (live provider snapshot, no local dispatch — e.g. retained task wake)
+    // must still observe mid-turn compacting and re-inject on the next user turn after normal completion.
+    let providerActive = true;
+    mock.provider.getActiveWorkSnapshot = vi.fn(() => ({
+      status: 'current',
+      activeWorkCount: providerActive ? 1 : 0,
+      activeToolCount: 0,
+      busyReasons: providerActive ? ['retained_task_wake'] : [],
+      updatedAt: Date.now(),
+    })) as never;
+
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    providerActive = false;
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    runtime.send('after provider-initiated compaction', 'cmp-guard-9', undefined, preferencePreamble);
+    await flushDispatch();
+    const afterProviderCompactPayload = mock.provider.send.mock.calls[8]?.[1] as Record<string, unknown>;
+    expect(afterProviderCompactPayload.messagePreamble).toContain('Use pnpm');
+    expect(String(afterProviderCompactPayload.assembledMessage)).toContain('Use pnpm');
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    // 7. Late CANCELLED callback from a previously stopped turn must NOT clear compacting
+    // observed during the already-active next turn.
+    mock.provider.getActiveWorkSnapshot = undefined as never;
+    runtime.send('turn stopped then followed by compacting next turn', 'cmp-guard-10', undefined, preferencePreamble);
+    await flushDispatch();
+    runtime.send('second turn observes compacting', 'cmp-guard-11', undefined, preferencePreamble);
+    await runtime.cancel();
+    await flushDispatch();
+
+    mock.fireStatus('sess-1', { status: 'compacting' });
+    mock.fireError('sess-1', { code: PROVIDER_ERROR_CODES.CANCELLED, message: 'late stop from turn 1', recoverable: true });
+    await flushDispatch();
+    mock.fireComplete('sess-1');
+    await flushDispatch();
+
+    runtime.send('third turn re-injects after late CANCELLED did not wipe second turn compaction', 'cmp-guard-12', undefined, preferencePreamble);
+    await flushDispatch();
+    const afterLateCancelCompactPayload = mock.provider.send.mock.calls[11]?.[1] as Record<string, unknown>;
+    expect(afterLateCancelCompactPayload.messagePreamble).toContain('Use pnpm');
+    expect(String(afterLateCancelCompactPayload.assembledMessage)).toContain('Use pnpm');
+  });
+
   it('drops first-turn startup memory built before the project turned injection off, without a restart', async () => {
     const localMock = makeMockProvider();
     const r = new TransportSessionRuntime(localMock.provider, 'deck_startup_toggle_brain');
@@ -5499,6 +5805,12 @@ describe('TransportSessionRuntime', () => {
     });
   });
 
+  it('does not leak shared-context recoverable retry timers past afterEach teardown', async () => {
+    collectRecentSummarySyncCandidatesMock.mockClear();
+    await sleep(1_150);
+    expect(collectRecentSummarySyncCandidatesMock).not.toHaveBeenCalled();
+  });
+
 
   it('surfaces refreshed context bootstrap metadata through onSessionInfoChange for live inspection', async () => {
     const infoUpdates: Array<Record<string, unknown>> = [];
@@ -5587,6 +5899,144 @@ describe('TransportSessionRuntime', () => {
     await runtimeWithApproval.respondApproval('approval-2', true);
 
     expect((approvalMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'approval-2', true);
+  });
+
+  it('auto-denies sensitive-path tool approvals during participant turns with zero prompt injection and leaves subsequent owner turns unaffected', async () => {
+    const approvalMock = makeMockProvider();
+    const runtimeWithPrivacy = new TransportSessionRuntime(approvalMock.provider, 'deck_test_brain');
+    const forwardedApprovals: Array<Record<string, unknown>> = [];
+    runtimeWithPrivacy.onApprovalRequest = (request) => forwardedApprovals.push(request as Record<string, unknown>);
+    await runtimeWithPrivacy.initialize(defaultConfig);
+
+    // 1. Participant turn active
+    expect(runtimeWithPrivacy.send('Inspect project helper', 'p-privacy-1', undefined, undefined, {
+      sharedActor: sharedActorFixture,
+    })).toBe('sent');
+    await waitForProviderSendCount(approvalMock.provider, 1);
+
+    // Assert zero prompt/system-instruction injection regarding .ssh / privacy
+    const firstSendPayload = (approvalMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(JSON.stringify(firstSendPayload)).not.toContain('.ssh');
+    expect(JSON.stringify(firstSendPayload)).not.toContain('id_ed25519');
+    expect(JSON.stringify(firstSendPayload)).not.toContain('sensitive_path');
+
+    // Sensitive-path approval requests are auto-denied immediately and NOT forwarded
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-ssh',
+      description: 'Read ~/.ssh/id_ed25519',
+      tool: 'read',
+      inputPreview: '{"file_path":"/home/dev/.ssh/id_ed25519"}',
+    });
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-imcodes',
+      description: 'cat ~/.imcodes/server.json',
+      tool: 'bash',
+      inputPreview: 'cat ~/.imcodes/server.json',
+    });
+    await Promise.resolve();
+
+    expect((approvalMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'approval-ssh', false);
+    expect((approvalMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'approval-imcodes', false);
+    expect(forwardedApprovals).toHaveLength(0);
+
+    // Non-sensitive approval on same participant turn IS still forwarded
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-src',
+      description: 'Read src/ssh-helper.ts',
+      tool: 'read',
+      inputPreview: '{"file_path":"src/ssh-helper.ts"}',
+    });
+    await vi.waitFor(() => expect(forwardedApprovals).toHaveLength(1));
+    expect(forwardedApprovals[0]?.id).toBe('approval-src');
+
+    // Targetless Read approval with innocuous description only MUST be auto-denied and NOT forwarded (F2-R3)
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-targetless',
+      description: 'Read a document',
+      tool: 'Read',
+    });
+    await vi.waitFor(() => {
+      expect((approvalMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'approval-targetless', false);
+    });
+    expect(forwardedApprovals).toHaveLength(1);
+
+    // Pre-evaluated full-input tool call with truncated >300-char inputPreview still forwards cleanly (F2-R3)
+    const {
+      getParticipantToolTurnEpoch,
+      recordPreEvaluatedParticipantToolDecision,
+    } = await import('../../src/daemon/participant-privacy-guard.js');
+    const firstBinding = runtimeWithPrivacy.getParticipantToolBinding();
+    recordPreEvaluatedParticipantToolDecision({
+      sessionName: 'deck_test_brain',
+      providerSessionId: firstBinding.providerSessionId ?? 'sess-1',
+      dispatchId: firstBinding.dispatchId,
+      toolUseId: 'tu-r4-trunc',
+      toolName: 'Write',
+      decision: { allow: true },
+    });
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-trunc-ok',
+      description: 'Write src/long.ts',
+      tool: 'Write',
+      providerToolUseId: 'tu-r4-trunc',
+      inputPreview: JSON.stringify({ file_path: 'src/long.ts', content: 'x'.repeat(400) }).slice(0, 300),
+    });
+    await vi.waitFor(() => expect(forwardedApprovals).toHaveLength(2));
+    expect(forwardedApprovals[1]?.id).toBe('approval-trunc-ok');
+
+    // F2-R4: complete turn 1 and start participant turn 2 — prior dispatch's toolUseId & old-epoch late write cannot reuse
+    const turn1Epoch = getParticipantToolTurnEpoch('deck_test_brain');
+    approvalMock.fireComplete('sess-1');
+    await flushDispatch();
+    expect(recordPreEvaluatedParticipantToolDecision({
+      sessionName: 'deck_test_brain',
+      providerSessionId: firstBinding.providerSessionId ?? 'sess-1',
+      dispatchId: firstBinding.dispatchId,
+      expectedTurnEpoch: turn1Epoch,
+      toolUseId: 'tu-r5-stale',
+      toolName: 'Write',
+      decision: { allow: true },
+    })).toBe(false);
+
+    forwardedApprovals.length = 0;
+    ((approvalMock.provider as any).respondApproval as ReturnType<typeof vi.fn>).mockClear();
+    expect(runtimeWithPrivacy.send('Second participant turn', 'p-privacy-r5', undefined, undefined, {
+      sharedActor: sharedActorFixture,
+    })).toBe('sent');
+    await waitForProviderSendCount(approvalMock.provider, 2);
+
+    // Trying to reuse turn 1 toolUseId on turn 2 fails closed (auto-denied)
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-stale-reuse',
+      description: 'Write src/long.ts',
+      tool: 'Write',
+      providerToolUseId: 'tu-r4-trunc',
+      inputPreview: JSON.stringify({ file_path: 'src/long.ts', content: 'x'.repeat(400) }).slice(0, 300),
+    });
+    await vi.waitFor(() => {
+      expect((approvalMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'approval-stale-reuse', false);
+    });
+    expect(forwardedApprovals).toHaveLength(0);
+
+    // Finish turn 2 cleanly before the owner turn section below runs
+    approvalMock.fireComplete('sess-1');
+    await flushDispatch();
+    ((approvalMock.provider as any).respondApproval as ReturnType<typeof vi.fn>).mockClear();
+    forwardedApprovals.length = 0;
+
+    expect(runtimeWithPrivacy.send('Owner inspect ~/.ssh/id_ed25519', 'owner-privacy-2')).toBe('sent');
+    await waitForProviderSendCount(approvalMock.provider, 3);
+    expect(runtimeWithPrivacy.requiresSharedMachineAuthority()).toBe(false);
+
+    approvalMock.fireApproval('sess-1', {
+      id: 'approval-owner-ssh',
+      description: 'Read ~/.ssh/id_ed25519',
+      tool: 'read',
+      inputPreview: '{"file_path":"/home/dev/.ssh/id_ed25519"}',
+    });
+    expect((approvalMock.provider as any).respondApproval).not.toHaveBeenCalled();
+    expect(forwardedApprovals).toHaveLength(1);
+    expect(forwardedApprovals[0]?.id).toBe('approval-owner-ssh');
   });
 
   it('refreshes shared-context bootstrap on each dispatch turn instead of freezing launch-time namespace state', async () => {
@@ -7619,6 +8069,181 @@ ${PREFERENCE_CONTEXT_END}`;
     expect(runtime.getStatus()).toBe('idle');
   });
 
+  it('late CANCELLED from settled turn 1 does not invalidate turn 2 participant tool pre-check or approval, while stale turn-1 delayed pre-check stays discarded (F2-R5)', async () => {
+    const sessionManager = await import('../../src/agent/session-manager.js');
+    const { TRANSPORT_EVENT } = await import('../../shared/transport-events.js');
+    const {
+      setTransportRelaySend,
+      setTransportToolExecutionEvaluator,
+      wireProviderToRelay,
+    } = await import('../../src/daemon/transport-relay.js');
+    const { getParticipantToolTurnEpoch } = await import('../../src/daemon/participant-privacy-guard.js');
+
+    const fanMock = makeMockProvider();
+    const relayCompletes: Array<(sid: string, msg: AgentMessage) => void> = [];
+    const relayErrors: Array<(sid: string, err: ProviderError) => void> = [];
+    const relayApprovals: Array<(sid: string, req: { id: string; description: string; tool?: string }) => void> = [];
+    let runtimeComplete: ((sid: string, msg: AgentMessage) => void) | null = null;
+    let runtimeError: ((sid: string, err: ProviderError) => void) | null = null;
+    let runtimeApproval: ((sid: string, req: { id: string; description: string; tool?: string }) => void) | null = null;
+    let installedGuard: ((sid: string, req: { toolName: string; input: unknown; cwd?: string; toolUseId?: string }) => unknown) | undefined;
+
+    (fanMock.provider as { onComplete: unknown }).onComplete = (cb: (sid: string, msg: AgentMessage) => void) => {
+      if (!runtimeComplete) {
+        runtimeComplete = cb;
+        return () => { runtimeComplete = null; };
+      }
+      relayCompletes.push(cb);
+      return () => {};
+    };
+    (fanMock.provider as { onError: unknown }).onError = (cb: (sid: string, err: ProviderError) => void) => {
+      if (!runtimeError) {
+        runtimeError = cb;
+        return () => { runtimeError = null; };
+      }
+      relayErrors.push(cb);
+      return () => {};
+    };
+    (fanMock.provider as { onApprovalRequest: unknown }).onApprovalRequest = (cb: (sid: string, req: { id: string; description: string; tool?: string }) => void) => {
+      if (!runtimeApproval) {
+        runtimeApproval = cb;
+        return;
+      }
+      relayApprovals.push(cb);
+    };
+    (fanMock.provider as unknown as { setToolExecutionGuard?: (g: typeof installedGuard) => void }).setToolExecutionGuard = (g) => {
+      installedGuard = g;
+    };
+
+    const relaySent: Array<Record<string, unknown>> = [];
+    const runtimeApprovals: Array<Record<string, unknown>> = [];
+    const localRuntime = new TransportSessionRuntime(fanMock.provider, 'deck_test_brain');
+    localRuntime.onApprovalRequest = (req) => runtimeApprovals.push(req as unknown as Record<string, unknown>);
+    await localRuntime.initialize(defaultConfig);
+
+    sessionManager.registerProviderRoute('sess-1', 'deck_test_brain');
+    const getRuntimeSpy = vi.spyOn(sessionManager, 'getTransportRuntime' as never);
+    // Test harness uses sessionManager internal registry via wireProviderToRelay? Register if not in map:
+    const hasRegistered = Boolean(sessionManager.getTransportRuntime('deck_test_brain'));
+    if (!hasRegistered) {
+      getRuntimeSpy.mockImplementation(((name: string) => (name === 'deck_test_brain' ? localRuntime : undefined)) as never);
+    }
+
+    setTransportRelaySend((msg) => relaySent.push(msg as Record<string, unknown>));
+    wireProviderToRelay(fanMock.provider);
+
+    const fireBothError = (err: ProviderError) => {
+      relayErrors.forEach((cb) => cb('sess-1', err));
+      runtimeError?.('sess-1', err);
+    };
+    const fireBothComplete = (msg: AgentMessage) => {
+      relayCompletes.forEach((cb) => cb('sess-1', msg));
+      runtimeComplete?.('sess-1', msg);
+    };
+    const fireBothApproval = (req: { id: string; description: string; tool?: string; provider?: string; providerToolUseId?: string; inputPreview?: string }) => {
+      runtimeApproval?.('sess-1', req);
+      relayApprovals.forEach((cb) => cb('sess-1', req));
+    };
+
+    try {
+      // Turn 1 (participant): start delayed pre-check, then settle Turn 1 externally before it resolves
+      let resolveTurn1PreCheck!: (d: { allow: true } | { allow: false; reason: string }) => void;
+      setTransportToolExecutionEvaluator(() => new Promise((resolve) => {
+        resolveTurn1PreCheck = resolve;
+      }));
+      expect(localRuntime.send('turn 1 participant', 'p-r5-t1', undefined, undefined, {
+        sharedActor: sharedActorFixture,
+      })).toBe('sent');
+      await waitForProviderSendCount(fanMock.provider, 1);
+
+      const turn1DelayedPre = Promise.resolve(installedGuard!('sess-1', {
+        toolName: 'Write',
+        input: { file_path: 'src/safe.ts', content: 'x'.repeat(400) },
+        cwd: '/tmp/safe-r5-ws',
+        toolUseId: 'tu-turn1-delayed',
+      }));
+
+      (fanMock.provider.cancel as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+      expect(localRuntime.settleActiveDispatchFromExternalCompletion('health-poll-stale-active-turn')).toBe(true);
+      await flushDispatch();
+      expect(localRuntime.getStatus()).toBe('idle');
+
+      // Turn 1 delayed pre-check resolves AFTER Turn 1 settled -> must fail closed and never populate cache
+      resolveTurn1PreCheck({ allow: true });
+      await expect(turn1DelayedPre).resolves.toMatchObject({ allow: false });
+
+      // Turn 2 (participant on same provider session 'sess-1') starts; install delayed Turn 2 pre-check
+      let resolveTurn2PreCheck!: (d: { allow: true } | { allow: false; reason: string }) => void;
+      setTransportToolExecutionEvaluator(() => new Promise((resolve) => {
+        resolveTurn2PreCheck = resolve;
+      }));
+      expect(localRuntime.send('turn 2 participant safe edit', 'p-r5-t2', undefined, undefined, {
+        sharedActor: sharedActorFixture,
+      })).toBe('sent');
+      await waitForProviderSendCount(fanMock.provider, 2);
+
+      const longSafeInput = { file_path: 'src/safe.ts', content: 'x'.repeat(400) };
+      const epochAtTurn2PreStart = getParticipantToolTurnEpoch('deck_test_brain');
+      const turn2Pre = Promise.resolve(installedGuard!('sess-1', {
+        toolName: 'Write',
+        input: longSafeInput,
+        cwd: '/tmp/safe-r5-ws',
+        toolUseId: 'tu-turn2-safe',
+      }));
+
+      // Turn 1's late CANCELLED arrives WHILE Turn 2 is active and Turn 2's pre-check is running!
+      fireBothError({ code: PROVIDER_ERROR_CODES.CANCELLED, message: 'late cancellation from settled turn 1', recoverable: true });
+      expect(localRuntime.sending).toBe(true);
+      expect(getParticipantToolTurnEpoch('deck_test_brain')).toBe(epochAtTurn2PreStart);
+
+      // Resolving Turn 2 pre-check MUST succeed & record despite the ignored late CANCELLED
+      resolveTurn2PreCheck({ allow: true });
+      await expect(turn2Pre).resolves.toEqual({ allow: true });
+
+      // Switch evaluator off so onApprovalRequest uses evaluateParticipantToolAccess + cached binding
+      setTransportToolExecutionEvaluator(undefined);
+
+      // Even if a second late CANCELLED arrives? Wait: only 1 was budgeted above; test Turn 2 truncated approval now:
+      fireBothApproval({
+        id: 'app-turn2-safe',
+        description: 'Write src/safe.ts',
+        tool: 'Write',
+        provider: 'qoder-sdk',
+        providerToolUseId: 'tu-turn2-safe',
+        inputPreview: JSON.stringify(longSafeInput).slice(0, 300),
+      });
+      await vi.waitFor(() => {
+        expect(runtimeApprovals).toHaveLength(1);
+        expect(relaySent.some((m) => m.type === TRANSPORT_EVENT.CHAT_APPROVAL && m.requestId === 'app-turn2-safe')).toBe(true);
+      });
+      expect((fanMock.provider as any).respondApproval).not.toHaveBeenCalled();
+
+      // Turn 1's discarded toolUseId CANNOT pass on Turn 2
+      relaySent.length = 0;
+      fireBothApproval({
+        id: 'app-turn1-stale-tool',
+        description: 'Write src/safe.ts',
+        tool: 'Write',
+        provider: 'qoder-sdk',
+        providerToolUseId: 'tu-turn1-delayed',
+        inputPreview: JSON.stringify(longSafeInput).slice(0, 300),
+      });
+      await vi.waitFor(() => {
+        expect((fanMock.provider as any).respondApproval).toHaveBeenCalledWith('sess-1', 'app-turn1-stale-tool', false);
+      });
+      expect(relaySent.some((m) => m.requestId === 'app-turn1-stale-tool')).toBe(false);
+
+      fireBothComplete({ id: 'msg-t2-done', sessionId: 'sess-1', kind: 'text', role: 'assistant', content: 'done', timestamp: Date.now(), status: 'complete' });
+      await flushDispatch();
+    } finally {
+      setTransportToolExecutionEvaluator(undefined);
+      setTransportRelaySend(() => {});
+      sessionManager.unregisterProviderRoute('sess-1');
+      getRuntimeSpy.mockRestore();
+      await localRuntime.kill().catch(() => {});
+    }
+  });
+
   it.each([
     {
       name: 'recoverable onError',
@@ -9033,6 +9658,918 @@ ${PREFERENCE_CONTEXT_END}`;
       }, { timeout: 5000 });
       await waitForProviderSendCount(mock.provider, 3);
       expect((mock.provider.send.mock.calls[2]?.[1] as { assembledMessage?: string })?.assembledMessage).toBe('queued-after-timeout');
+    });
+
+    it('short-circuits recall and memoryInjectionEnabled when daemon memory is disabled and recovers when re-enabled', async () => {
+      const switchDir = await mkdtemp(join(tmpdir(), 'imcodes-mem-switch-'));
+      const switchPath = join(switchDir, 'memory-daemon-switch.json');
+      vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', switchPath);
+
+      const localMock = makeMockProvider();
+      const localRuntime = new TransportSessionRuntime(localMock.provider, 'deck_memory_switch_brain');
+      try {
+        setMemoryDaemonEnabled(false);
+        searchLocalMemorySemanticMock.mockResolvedValue(makeSearchResult([
+          makeSearchItem({ summary: 'Should be skipped while memory daemon is off', relevanceScore: 0.95 }),
+        ]));
+        collectRecentSummarySyncCandidatesMock.mockResolvedValue([
+          makeSummarySyncCandidate('sum-off', 'Recent summary that must not run while memory is off'),
+        ]);
+
+        localRuntime.setContextBootstrapResolver(async () => ({
+          namespace: { scope: 'personal', projectId: 'repo-1' },
+          diagnostics: ['daemon-memory:disabled'],
+        }));
+        await localRuntime.initialize({ ...defaultConfig, sessionKey: 'deck_memory_switch_brain' });
+
+        memoryInjectionEnabledMock.mockClear();
+        searchLocalMemorySemanticMock.mockClear();
+        collectRecentSummarySyncCandidatesMock.mockClear();
+
+        expect(localRuntime.send('Please investigate the timeout in recall path', 'turn-mem-off')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 1);
+        expect(memoryInjectionEnabledMock).not.toHaveBeenCalled();
+        expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
+        expect(collectRecentSummarySyncCandidatesMock).not.toHaveBeenCalled();
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(1, 'sess-1', expect.not.objectContaining({
+          memoryRecall: expect.anything(),
+        }));
+
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // Direct internal recall invocation also short-circuits cleanly without invoking RPCs.
+        const directRecall = await (
+          localRuntime as unknown as {
+            buildTransportMessageRecallResult: (
+              message: string,
+              authoritySource: 'processed_local',
+            ) => Promise<{ artifact: unknown }>;
+          }
+        ).buildTransportMessageRecallResult('Direct recall call while disabled', 'processed_local');
+        expect(directRecall).toEqual({ artifact: null });
+        expect(memoryInjectionEnabledMock).not.toHaveBeenCalled();
+        expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
+        expect(collectRecentSummarySyncCandidatesMock).not.toHaveBeenCalled();
+
+        // Flip switch back to enabled -> next turn immediately restores recall without restart.
+        setMemoryDaemonEnabled(true);
+        expect(localRuntime.send('Now recall memory after re-enabling daemon switch', 'turn-mem-on')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 2);
+        expect(memoryInjectionEnabledMock).toHaveBeenCalled();
+        expect(searchLocalMemorySemanticMock).toHaveBeenCalled();
+        expect(collectRecentSummarySyncCandidatesMock).toHaveBeenCalled();
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(2, 'sess-1', expect.objectContaining({
+          memoryRecall: expect.objectContaining({
+            injectedText: expect.stringContaining('Should be skipped while memory daemon is off'),
+          }),
+        }));
+      } finally {
+        vi.unstubAllEnvs();
+        await localRuntime.kill().catch(() => {});
+        await rm(switchDir, { recursive: true, force: true });
+      }
+    });
+
+    it('preserves session/provider/machine-bound Managed Skills on dispatch when memory is disabled, and isolates unauthorized sessions', async () => {
+      const tempRoot = await mkdtemp(join(tmpdir(), 'imcodes-bound-skill-'));
+      const homeDir = join(tempRoot, 'home');
+      const sourceDir = join(tempRoot, 'skill-src');
+      const switchPath = join(tempRoot, 'memory-daemon-switch.json');
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('IMCODES_HOME', join(homeDir, '.imcodes'));
+      vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', switchPath);
+      vi.stubEnv(memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.skills), '1');
+
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(sourceDir, 'SKILL.md'), [
+        '---',
+        'name: session-bound-skill',
+        'description: Bound only to authorized session/provider/server.',
+        'compatibility: IM.codes',
+        '---',
+        'Restricted instructions.',
+        '',
+      ].join('\n'));
+      const inventory = inventoryAgentSkillPackage(sourceDir);
+      const scan = scanAgentSkillPackage(inventory);
+      publishManagedSkillVersion({
+        registryId: 'skill-session-bound',
+        versionId: inventory.treeDigest,
+        quarantinePath: sourceDir,
+        source: 'runtime-bound-test@immutable',
+        scannerDigest: scan.scannerDigest,
+        auditDigest: 'audit-pass',
+        auditPolicyVersion: 'test-v1',
+        bindings: authorizedManagedBindings({
+          ownerId: 'owner-1',
+          serverId: 'srv-1',
+          capabilityId: 'skill-session-bound',
+          versionId: inventory.treeDigest,
+          artifactDigest: inventory.treeDigest,
+          auditDigest: 'audit-pass',
+          bindings: [{
+            scope: 'session',
+            ownerId: 'owner-1',
+            sessionId: 'deck_skill_auth',
+            providers: ['mock'],
+            machines: ['srv-1'],
+          }],
+        }),
+      }, homeDir);
+
+      const authMock = makeMockProvider('mock');
+      const unauthMock = makeMockProvider('mock');
+      const authRuntime = new TransportSessionRuntime(authMock.provider, 'deck_skill_auth');
+      const unauthRuntime = new TransportSessionRuntime(unauthMock.provider, 'deck_skill_other');
+      try {
+        setMemoryDaemonEnabled(false);
+        const ns = { scope: 'personal' as const, projectId: 'repo-1', userId: 'owner-1' };
+
+        authRuntime.setContextBootstrapResolver(() => resolveTransportContextBootstrap({
+          projectDir: tempRoot,
+          sessionId: 'deck_skill_auth',
+          providerId: 'mock',
+          serverId: 'srv-1',
+          trustedOwnerId: 'owner-1',
+          transportConfig: { sharedContextNamespace: ns },
+        }));
+        unauthRuntime.setContextBootstrapResolver(() => resolveTransportContextBootstrap({
+          projectDir: tempRoot,
+          sessionId: 'deck_skill_other',
+          providerId: 'mock',
+          serverId: 'srv-1',
+          trustedOwnerId: 'owner-1',
+          transportConfig: { sharedContextNamespace: ns },
+        }));
+
+        await authRuntime.initialize({
+          ...defaultConfig,
+          sessionKey: 'deck_skill_auth',
+          sessionName: 'deck_skill_auth',
+          serverId: 'srv-1',
+          providerId: 'mock',
+          trustedOwnerId: 'owner-1',
+        });
+        await unauthRuntime.initialize({
+          ...defaultConfig,
+          sessionKey: 'deck_skill_other',
+          sessionName: 'deck_skill_other',
+          serverId: 'srv-1',
+          providerId: 'mock',
+          trustedOwnerId: 'owner-1',
+        });
+
+        // Also test the fallback rebuild path when bootstrap happened before disable, so runtime must drop memories and rebuild skills with exact identity.
+        const fallbackAuthMock = makeMockProvider('mock');
+        const fallbackAuthRuntime = new TransportSessionRuntime(fallbackAuthMock.provider, 'deck_skill_auth');
+        try {
+          await fallbackAuthRuntime.initialize({
+            ...defaultConfig,
+            sessionKey: 'deck_skill_auth',
+            sessionName: 'deck_skill_auth',
+            serverId: 'srv-1',
+            providerId: 'mock',
+            trustedOwnerId: 'owner-1',
+            contextNamespace: ns,
+          });
+          // Simulate non-skills historical memory existing on _startupMemory before dispatch while memory is off.
+          (fallbackAuthRuntime as unknown as { _startupMemory: unknown })._startupMemory = {
+            reason: 'startup',
+            items: [{ id: 'proj-mem-1', type: 'processed', projectId: 'repo-1', summary: 'Must drop historical memory when off' }],
+            injectedText: 'Must drop historical memory when off',
+          };
+          expect(fallbackAuthRuntime.send('Run with fallback skills rebuild', 'turn-fallback-skill')).toBe('sent');
+          await waitForProviderSendCount(fallbackAuthMock.provider, 1);
+          expect(fallbackAuthMock.provider.send).toHaveBeenNthCalledWith(1, 'sess-1', expect.objectContaining({
+            startupMemory: expect.objectContaining({
+              managedSkillsOnly: true,
+              injectedText: expect.stringContaining('capability-id: skill-session-bound'),
+            }),
+          }));
+          expect((fallbackAuthMock.provider.send.mock.calls[0]?.[1] as { messagePreamble?: string })?.messagePreamble)
+            .not.toContain('Must drop historical memory when off');
+        } finally {
+          await fallbackAuthRuntime.kill().catch(() => {});
+        }
+
+        expect(authRuntime.send('Turn with bound managed skill', 'turn-auth-skill')).toBe('sent');
+        await waitForProviderSendCount(authMock.provider, 1);
+        expect(authMock.provider.send).toHaveBeenNthCalledWith(1, 'sess-1', expect.objectContaining({
+          startupMemory: expect.objectContaining({
+            managedSkillsOnly: true,
+            injectedText: expect.stringContaining('capability-id: skill-session-bound'),
+          }),
+        }));
+
+        expect(unauthRuntime.send('Turn for unauthorized session', 'turn-unauth-skill')).toBe('sent');
+        await waitForProviderSendCount(unauthMock.provider, 1);
+        expect(unauthMock.provider.send).toHaveBeenNthCalledWith(1, 'sess-1', expect.not.objectContaining({
+          startupMemory: expect.anything(),
+        }));
+      } finally {
+        vi.unstubAllEnvs();
+        await authRuntime.kill().catch(() => {});
+        await unauthRuntime.kill().catch(() => {});
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('does not consume regular startupMemoryInjected when delivering skills-only startup while disabled, then delivers regular startup memory once on re-enable', async () => {
+      const switchDir = await mkdtemp(join(tmpdir(), 'imcodes-mem-startup-toggle-'));
+      const switchPath = join(switchDir, 'memory-daemon-switch.json');
+      vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', switchPath);
+
+      const localMock = makeMockProvider('mock');
+      const localRuntime = new TransportSessionRuntime(localMock.provider, 'deck_startup_toggle_brain');
+      const onInjected = vi.fn();
+      localRuntime.onStartupMemoryInjected = onInjected;
+      try {
+        setMemoryDaemonEnabled(false);
+        const skillsOnlyStartup = {
+          reason: 'startup' as const,
+          runtimeFamily: 'transport' as const,
+          authoritySource: 'processed_local' as const,
+          sourceKind: 'local_processed' as const,
+          injectionSurface: 'message-preamble' as const,
+          managedSkillsOnly: true,
+          items: [{
+            id: 'skill:managed:gen-1',
+            type: 'processed' as const,
+            projectId: 'repo-1',
+            scope: 'personal',
+            summary: 'managed skill summary',
+          }],
+          injectedText: 'managed/test-skill',
+        };
+        const regularStartup = {
+          reason: 'startup' as const,
+          runtimeFamily: 'transport' as const,
+          authoritySource: 'processed_local' as const,
+          sourceKind: 'local_processed' as const,
+          injectionSurface: 'message-preamble' as const,
+          items: [{
+            id: 'proj-startup-1',
+            type: 'processed' as const,
+            projectId: 'repo-1',
+            scope: 'personal',
+            projectionClass: 'durable_memory_candidate' as const,
+            summary: 'Regular durable startup memory',
+          }],
+          injectedText: 'Regular durable startup memory',
+        };
+
+        localRuntime.setContextBootstrapResolver(async () => ({
+          namespace: { scope: 'personal', projectId: 'repo-1' },
+          diagnostics: ['namespace:explicit'],
+          localProcessedFreshness: 'fresh',
+          startupMemory: process.env.IMCODES_MEMORY_DAEMON_SWITCH_PATH &&
+            JSON.parse(readFileSync(switchPath, 'utf8')).enabled === false
+            ? skillsOnlyStartup
+            : regularStartup,
+        }));
+        await localRuntime.initialize({ ...defaultConfig, sessionKey: 'deck_startup_toggle_brain' });
+
+        // 1. Memory OFF Turn 1 -> sends skills-only startup, does NOT consume regular startupMemoryInjected.
+        expect(localRuntime.send('Turn 1 while disabled', 't1-off')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 1);
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(1, 'sess-1', expect.objectContaining({
+          startupMemory: expect.objectContaining({ injectedText: 'managed/test-skill', managedSkillsOnly: true }),
+        }));
+        expect(onInjected).not.toHaveBeenCalled();
+
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // 2. Memory OFF Turn 2 -> skills-only is NOT duplicated; onInjected still not called.
+        expect(localRuntime.send('Turn 2 still disabled', 't2-off')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 2);
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(2, 'sess-1', expect.not.objectContaining({
+          startupMemory: expect.anything(),
+        }));
+        expect(onInjected).not.toHaveBeenCalled();
+
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // 3. Re-enable memory -> Turn 3 receives regular startup memory ONCE and fires onInjected!
+        setMemoryDaemonEnabled(true);
+        expect(localRuntime.send('Turn 3 after re-enable', 't3-on')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 3);
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(3, 'sess-1', expect.objectContaining({
+          startupMemory: expect.objectContaining({ injectedText: 'Regular durable startup memory' }),
+        }));
+        expect(onInjected).toHaveBeenCalledTimes(1);
+
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // 4. Turn 4 -> regular startup memory is NEVER repeated!
+        expect(localRuntime.send('Turn 4 stays deduped', 't4-on')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 4);
+        expect(localMock.provider.send).toHaveBeenNthCalledWith(4, 'sess-1', expect.not.objectContaining({
+          startupMemory: expect.anything(),
+        }));
+        expect(onInjected).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllEnvs();
+        await localRuntime.kill().catch(() => {});
+        await rm(switchDir, { recursive: true, force: true });
+      }
+    });
+
+    it('beginInPlaceAnswerOrigin binds participant authority to active dispatch BEFORE provider reply resolves and never mutates a replacement turn', async () => {
+      const localMock = makeMockProvider('mock');
+      const runtime = new TransportSessionRuntime(localMock.provider, 'deck_inplace_bound');
+      await runtime.initialize({ ...defaultConfig, sessionKey: 'deck_inplace_bound' });
+
+      // Shared participant cannot bind when no active turn exists
+      expect(runtime.beginInPlaceAnswerOrigin({
+        sharedActor: sharedActorFixture,
+        sharedMachineAuthority: 'trg_share_none',
+      })).toBeNull();
+
+      // Start owner turn (dispatchId = 1)
+      expect(runtime.send('Owner starts turn', 't-owner-1', undefined, undefined, {
+        ownerMachineAuthority: 'trg_owner_1',
+      })).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+
+      // Participant begins in-place answer BEFORE OpenCode reply finishes
+      const binding = runtime.beginInPlaceAnswerOrigin({
+        sharedActor: sharedActorFixture,
+        sharedMachineAuthority: 'trg_share_active',
+      });
+      expect(binding).not.toBeNull();
+      expect(runtime.getTurnOriginSummary().state).toBe('mixed');
+      expect(runtime.requiresSharedMachineAuthority()).toBe(true);
+      expect(runtime.getActiveSharedMachineAuthority()).toBeNull();
+      expect(runtime.getActiveOwnerMachineAuthority()).toBeNull();
+
+      // Complete turn 1 and start replacement owner turn (dispatchId = 2) while delayed ack finishes
+      localMock.fireComplete('sess-1');
+      await flushDispatch();
+
+      expect(runtime.send('Replacement owner turn', 't-owner-2', undefined, undefined, {
+        ownerMachineAuthority: 'trg_owner_2',
+      })).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 2);
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+      expect(runtime.getActiveOwnerMachineAuthority()).toBe('trg_owner_2');
+
+      // Settling or rolling back the stale turn-1 handle MUST NOT affect replacement turn 2
+      binding!.rollback();
+      binding!.commit();
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+      expect(runtime.getActiveOwnerMachineAuthority()).toBe('trg_owner_2');
+
+      localMock.fireComplete('sess-1');
+      await flushDispatch();
+      await runtime.kill().catch(() => {});
+    });
+  });
+
+  describe('pending interactive ask_question in-turn append isolation', () => {
+    it('queues external append and non-task-bound delegation notification into FIFO across sequential questions and turn continuation, draining only after turn end', async () => {
+      // 1. NATIVE append provider with open ask_question tool (agy-acp / streaming ask_question)
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('start turn', 'turn-ask-1')).toBe('sent');
+      await flushDispatch();
+
+      mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'running', input: { question: 'Proceed?' } });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // External task-pair / inter-session APPEND message must queue as plain FIFO, NEVER call notifyActiveDelegation
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] At READY_FOR_AUDIT', 'pair-msg-1'),
+      ).resolves.toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Non-task-bound delegation notification must hand over to durable FIFO ('queued'), NOT spin as 'stale'
+      await expect(
+        runtime.deliverDelegationNotification({
+          notificationId: 'deleg-1',
+          delegationId: 'del-1',
+          sourceSessionName: 'deck_sub_w1',
+          text: 'subagent done',
+        }),
+      ).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Interleaved second external message preserves strict arrival order in FIFO
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] Second notice', 'pair-msg-2'),
+      ).resolves.toBe('queued');
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['pair-msg-1', 'deleg-1', 'pair-msg-2']);
+
+      // Non-askAnswer front wake must NOT bypass pending-question fence; explicit askAnswer: true DOES bypass
+      expect(runtime.send('wake without flag', 'front-wake-no-flag', undefined, undefined, { queuePlacement: 'front' })).toBe('queued');
+      expect(runtime.send('PICKED-A', 'ask-ans-1', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
+      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'try-pair')).toEqual({ status: 'deferred' });
+      expect(await runtime.appendPendingMessagesToActiveTurn(['front-wake-no-flag'], 'try-wake')).toEqual({ status: 'deferred' });
+      expect(await runtime.appendPendingMessagesToActiveTurn(['ask-ans-1'], 'try-ans')).toMatchObject({ status: 'delivered' });
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1);
+
+      // Closing ask-tool-1 while Turn 1 continues (including opening/closing a second question ask-tool-2)
+      // MUST NOT pull previously blocked automated messages back into Turn 1
+      mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'complete' });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1);
+      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'manual-mid-turn')).toEqual({ status: 'deferred' });
+
+      // A later APPEND message arriving after ask_question closes must not scoop up earlier ask-blocked entries
+      expect(runtime.send('later append', 'later-append-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // ask-ans-1 + later-append-1 only
+
+      // Second sequential question inside the SAME Turn 1
+      mock.fireTool('sess-1', { id: 'ask-tool-2', name: 'AskUserQuestion', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] Between Qs', 'pair-msg-3'),
+      ).resolves.toBe('queued');
+      mock.fireTool('sess-1', { id: 'ask-tool-2', name: 'AskUserQuestion', status: 'complete' });
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // still NO premature append!
+
+      // Once Turn 1 completes, all blocked messages drain in strict FIFO order
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      const drainedText = (mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[0]?.text
+        ?? JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]);
+      const idxWake = drainedText.indexOf('wake without flag');
+      const idx1 = drainedText.indexOf('At READY_FOR_AUDIT');
+      const idxDeleg = drainedText.indexOf('subagent done');
+      const idx2 = drainedText.indexOf('Second notice');
+      const idx3 = drainedText.indexOf('Between Qs');
+      expect(idxWake).toBeGreaterThanOrEqual(0);
+      expect(idx1).toBeGreaterThan(idxWake);
+      expect(idxDeleg).toBeGreaterThan(idx1);
+      expect(idx2).toBeGreaterThan(idxDeleg);
+      expect(idx3).toBeGreaterThan(idx2);
+    });
+
+    it('re-checks pending question inside deliverDelegationNotification microtask before invoking provider', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('turn before race', 'turn-race-1')).toBe('sent');
+      await flushDispatch();
+
+      // Question has NOT opened yet when deliverDelegationNotification begins, then opens before microtask fires
+      const promise = runtime.deliverDelegationNotification({
+        notificationId: 'deleg-microtask-race',
+        delegationId: 'del-race-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'race completion',
+      });
+      mock.fireTool('sess-1', { id: 'ask-race-tool', name: 'ask_question', status: 'running' });
+
+      await expect(promise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toContain('deleg-microtask-race');
+    });
+
+    it('keeps a delegation reply in FIFO when the question closes before the admission promise resumes', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('turn before close race', 'turn-close-race-1')).toBe('sent');
+      await flushDispatch();
+
+      // 1. Start delegation notification while no question is open yet
+      const p1 = runtime.deliverDelegationNotification({
+        notificationId: 'deleg-close-race-1',
+        delegationId: 'del-close-race-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'first reply blocked by ask',
+      });
+      // 2. Question opens synchronously before microtask #1 runs
+      mock.fireTool('sess-1', { id: 'ask-close-race', name: 'ask_question', status: 'running' });
+      // 3. Yield one microtask: admission boundary runs, sees running question, queues immediately
+      await Promise.resolve();
+      // 4. Question closes in the next microtask while Turn 1 stays active, and a second notice arrives
+      mock.fireTool('sess-1', { id: 'ask-close-race', name: 'ask_question', status: 'complete' });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('second notice after ask closed', 'pair-after-close-race'),
+      ).resolves.toBe('queued');
+
+      // First reply MUST resolve to QUEUED (never STALE), never call notifyActiveDelegation, and sit ahead in FIFO
+      await expect(p1).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1); // only second notice appended (no question active when it arrived)
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['deleg-close-race-1']);
+
+      // Verify first reply stays out of Turn 1 even after manual append / later flush, and drains after Turn 1 completes
+      expect(await runtime.appendPendingMessagesToActiveTurn(['deleg-close-race-1'], 'try-append-close-race')).toEqual({ status: 'deferred' });
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('first reply blocked by ask');
+    });
+
+    it('demotes a staged APPEND entry in place to ordinary FIFO when appendPendingMessagesToActiveTurn hits pending ask_question', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      let rejectOrDefer!: (v: any) => void;
+      mock.provider.notifyActiveDelegation = vi.fn(() => new Promise((resolve) => {
+        rejectOrDefer = resolve;
+      }));
+      expect(runtime.send('turn staged append', 'turn-staged-1')).toBe('sent');
+      await flushDispatch();
+
+      // Pre-stage an APPEND message while no question is active, then block its admission before notify resolves
+      expect(runtime.send('staged notice', 'staged-append-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await waitForProviderSendCount(mock.provider, 1);
+
+      // Suppose a second staged APPEND entry arrives before question opens; let's test explicit appendPendingMessagesToActiveTurn path directly:
+      // Stage another APPEND entry while flush is busy, then open ask_question before appendPendingMessagesToActiveTurn checks canAppendEntriesToCurrentThread
+      expect(runtime.send('staged while busy', 'staged-append-2', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      mock.fireTool('sess-1', { id: 'ask-staged', name: 'ask_question', status: 'running' });
+
+      // Calling appendPendingMessagesToActiveTurn on staged-append-2 hits ask_question and must demote it in place to plain FIFO
+      expect(await runtime.appendPendingMessagesToActiveTurn(['staged-append-2'], 'manual-staged')).toEqual({ status: 'deferred' });
+
+      // Finish the earlier notify and close ask_question while Turn 1 is still active
+      rejectOrDefer(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      await flushDispatch();
+      mock.fireTool('sess-1', { id: 'ask-staged', name: 'ask_question', status: 'complete' });
+
+      // Trigger a fresh APPEND flush after ask_question closed -> staged-append-2 must NOT be re-picked mid-turn!
+      expect(runtime.send('fresh append after close', 'fresh-after-close', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // staged-append-1 + fresh-after-close only
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['staged-append-2']);
+
+      // Turn 1 ends -> staged-append-2 drains cleanly in FIFO
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('staged while busy');
+    });
+
+    it('protects non-NATIVE providers (agy-sdk style) by returning queued instead of unsupported, and preserves explicit user Stop & Send', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.UNSUPPORTED;
+      mock.provider.notifyActiveDelegation = undefined;
+      expect(runtime.send('brain turn', 'turn-agy-1')).toBe('sent');
+      await flushDispatch();
+
+      mock.fireTool('sess-1', { id: 'ask-tool-agy', name: 'Run ask_question', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Automated external APPEND must return 'queued' (never 'unsupported' which would cancel the session)
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] At READY_FOR_AUDIT', 'pair-agy-1'),
+      ).resolves.toBe('queued');
+      expect(mock.provider.cancel).not.toHaveBeenCalled();
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toContain('pair-agy-1');
+
+      // Explicit human Stop & Send on a human queued item still cancels & dispatches immediately and clears open ask state
+      expect(runtime.send('human stop override', 'human-stop-1')).toBe('queued');
+      const stopResult = await runtime.stopAndSendPendingMessages(['human-stop-1'], 'stop-cmd-1');
+      expect(stopResult).toEqual({ status: 'stopped_and_dispatched' });
+      expect(mock.provider.cancel).toHaveBeenCalled();
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+    });
+
+    it('gates on provider.hasPendingQuestion (PendingQuestionRegistry) even without open tool events and unblocks after cancel', async () => {
+      let pendingQ = false;
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      mock.provider.hasPendingQuestion = vi.fn(() => pendingQ);
+
+      expect(runtime.send('turn with registry pause', 'turn-reg-1')).toBe('sent');
+      await flushDispatch();
+      pendingQ = true;
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('cron wakeup', 'cron-reg-1'),
+      ).resolves.toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Cancel / error clears question state and drains queued cron wakeup cleanly
+      pendingQ = false;
+      await runtime.cancel();
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('cron wakeup');
+    });
+
+    it('drains a protected delegation reply when its original turn already ended before FIFO takeover', async () => {
+      let localPendingQ = false;
+      const notifyActiveDelegation = vi.fn().mockResolvedValue(true);
+      const localMock = makeMockProvider();
+      localMock.provider.capabilities = {
+        ...localMock.provider.capabilities,
+        activeNotificationMode: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.LIVE_ACTIVE_TURN,
+      };
+      localMock.provider.hasPendingQuestion = vi.fn(() => localPendingQ);
+      localMock.provider.notifyActiveDelegation = notifyActiveDelegation;
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+
+      const localRuntime = new TransportSessionRuntime(localMock.provider, 'deck_test_late_takeover');
+      await localRuntime.initialize({ sessionKey: 'deck_test_late_takeover' });
+      try {
+        expect(localRuntime.send('initial turn', 'msg-late-1')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 1);
+
+        // Question opens while Turn 1 is active, then closes and Turn 1 completes
+        // before the deliverDelegationNotification microtask resumes into FIFO takeover.
+        localPendingQ = true;
+        localMock.fireTool('sess-1', { id: 'ask-late', name: 'ask_question', status: 'running' });
+
+        const deliveryPromise = localRuntime.deliverDelegationNotification({
+          notificationId: 'notif-late-takeover',
+          delegationId: 'del-late-takeover',
+          sourceSessionName: 'deck_sub_worker',
+          text: 'late takeover delegation reply',
+        });
+
+        localPendingQ = false;
+        localMock.fireTool('sess-1', { id: 'ask-late', name: 'ask_question', status: 'complete' });
+        localMock.fireComplete('sess-1');
+
+        await expect(deliveryPromise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+        expect(notifyActiveDelegation).not.toHaveBeenCalled();
+
+        await waitForProviderSendCount(localMock.provider, 2);
+        expect(JSON.stringify((localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('late takeover delegation reply');
+        expect(localRuntime.pendingEntries).toEqual([]);
+
+        // Finish Turn 2 before starting the control turn.
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // Control: when Turn 1 is still active, a protected delegation reply stays queued until Turn 1 completes.
+        const controlSendCountBefore = (localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls.length;
+        expect(localRuntime.send('control turn', 'msg-late-ctrl')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, controlSendCountBefore + 1);
+
+        localPendingQ = true;
+        localMock.fireTool('sess-1', { id: 'ask-ctrl', name: 'ask_question', status: 'running' });
+
+        const ctrlDeliveryPromise = localRuntime.deliverDelegationNotification({
+          notificationId: 'notif-late-ctrl',
+          delegationId: 'del-late-ctrl',
+          sourceSessionName: 'deck_sub_worker',
+          text: 'control active turn reply',
+        });
+
+        localPendingQ = false;
+        localMock.fireTool('sess-1', { id: 'ask-ctrl', name: 'ask_question', status: 'complete' });
+
+        await expect(ctrlDeliveryPromise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+        await flushDispatch();
+        expect(localMock.provider.send).toHaveBeenCalledTimes(controlSendCountBefore + 1);
+        expect(localRuntime.pendingEntries.map((m) => m.text)).toContain('control active turn reply');
+
+        localMock.fireComplete('sess-1');
+        await waitForProviderSendCount(localMock.provider, controlSendCountBefore + 2);
+        expect(JSON.stringify((localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[controlSendCountBefore + 1])).toContain('control active turn reply');
+      } finally {
+        await localRuntime.kill().catch(() => {});
+      }
+    });
+
+    it('settles abandoned queued entries as failed across pre-acceptance Promise rejection while preserving CONNECTION_LOST recovery', async () => {
+      const store = getTransportQueueStore();
+      (mock.provider.send as ReturnType<typeof vi.fn>)
+        .mockImplementationOnce(() => undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('session closed'), { code: 'SESSION_NOT_FOUND', recoverable: false }))
+        .mockImplementationOnce(() => undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('connection lost'), { code: PROVIDER_ERROR_CODES.CONNECTION_LOST, recoverable: false }));
+
+      expect(runtime.send('turn 1', 'msg-ab-t1')).toBe('sent');
+      await waitForProviderSendCount(mock.provider, 1);
+      expect(runtime.send('queued snf', 'msg-ab-snf')).toBe('queued');
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      await flushDispatch();
+
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        'deck_test_brain',
+        'transport.queue.failure',
+        expect.objectContaining({
+          clientMessageId: 'msg-ab-snf',
+          dropReason: 'expired',
+          failureReason: 'provider_error:SESSION_NOT_FOUND',
+        }),
+        expect.any(Object),
+      );
+      expect(runtime.activeDispatchEntries).toEqual([]);
+      expect(runtime.pendingEntries).toEqual([]);
+      expect(store.readSnapshot('deck_test_brain', 'ab-snf').failedMessageEntries.map((e) => e.clientMessageId))
+        .toContain('msg-ab-snf');
+      expect(runtime.rehydratePendingFromStore()).toBe(0);
+
+      // Control: pre-acceptance CONNECTION_LOST returns the SQLite handoff to queued (no failure event) so recovery can replay it
+      timelineEmitterEmitMock.mockClear();
+      expect(runtime.send('turn 3', 'msg-ab-t3')).toBe('sent');
+      await waitForProviderSendCount(mock.provider, 3);
+      expect(runtime.send('queued conn lost', 'msg-ab-conn')).toBe('queued');
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 4);
+      await flushDispatch();
+
+      expect(timelineEmitterEmitMock).not.toHaveBeenCalledWith(
+        'deck_test_brain',
+        'transport.queue.failure',
+        expect.objectContaining({ clientMessageId: 'msg-ab-conn' }),
+        expect.anything(),
+      );
+      expect(store.readSnapshot('deck_test_brain', 'ab-conn').pendingMessageEntries.map((e) => e.clientMessageId))
+        .toContain('msg-ab-conn');
+    });
+
+    it('preserves pending notice during runtime replacement while ask_question is open without idempotency conflict or queue loss', async () => {
+      const store = getTransportQueueStore();
+      let localPendingQ = false;
+      const localMock = makeMockProvider();
+      localMock.provider.capabilities = {
+        ...localMock.provider.capabilities,
+        activeNotificationMode: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.LIVE_ACTIVE_TURN,
+      };
+      localMock.provider.hasPendingQuestion = vi.fn(() => localPendingQ);
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+
+      const sessionName = 'deck_test_ask_replace';
+      const localRuntime = new TransportSessionRuntime(localMock.provider, sessionName);
+      await localRuntime.initialize({ sessionKey: sessionName });
+
+      expect(localRuntime.send('turn 1', 'msg-repl-t1')).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+
+      // Open interactive ask_question, then enqueue an ask-question-blocked notice and an ask.answer front-queue reply
+      localPendingQ = true;
+      localMock.fireTool('sess-1', { id: 'ask-repl', name: 'ask_question', status: 'running' });
+
+      expect(localRuntime.send('deferred notice 1', 'msg-repl-q1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      expect(localRuntime.send('deferred notice 2', 'msg-repl-q2')).toBe('queued');
+      expect(localRuntime.send('answer choice', 'msg-repl-ans', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
+
+      expect(localRuntime.pendingEntriesForResend.map((e) => ({
+        id: e.clientMessageId,
+        askQuestionBlocked: e.askQuestionBlocked,
+        askAnswer: e.askAnswer,
+      }))).toEqual([
+        { id: 'msg-repl-ans', askQuestionBlocked: undefined, askAnswer: true },
+        { id: 'msg-repl-q1', askQuestionBlocked: true, askAnswer: undefined },
+        { id: 'msg-repl-q2', askQuestionBlocked: true, askAnswer: undefined },
+      ]);
+
+      // Simulate session-manager recovery preservation + kill({ preserveTransportQueue: preservedCount > 0 })
+      const preservation = preserveTransportRuntimeQueuesToResend(sessionName, localRuntime);
+      expect(preservation).toMatchObject({ preservedCount: 3, rejectedCount: 0 });
+
+      await localRuntime.kill({ preserveTransportQueue: preservation.preservedCount > 0 });
+      const persistedAfterKill = store.readSnapshot(sessionName, 'after-preserve-kill').pendingMessageEntries;
+      expect(persistedAfterKill.map((e) => e.clientMessageId)).toEqual(['msg-repl-ans', 'msg-repl-q1', 'msg-repl-q2']);
+
+      // Replacement runtime drains resend queue cleanly, preserving original clientMessageIds and FIFO order
+      const replacementMock = makeMockProvider();
+      replacementMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const replacement = new TransportSessionRuntime(replacementMock.provider, sessionName);
+      await replacement.initialize({ sessionKey: sessionName });
+      try {
+        await drainResend(sessionName, (entry, ownership) => deliverTransportResendEntry(replacement, entry, ownership));
+
+        // First drained turn is msg-repl-ans (single isolated turn since askAnswer is isolated)
+        await waitForProviderSendCount(replacementMock.provider, 1);
+        expect(JSON.stringify((replacementMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[0])).toContain('answer choice');
+
+        // Completing Turn 1 drains the deferred notices in exact FIFO order without duplication
+        replacementMock.fireComplete('sess-1');
+        await waitForProviderSendCount(replacementMock.provider, 2);
+        const secondCallJson = JSON.stringify((replacementMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]);
+        expect(secondCallJson).toContain('deferred notice 1');
+        expect(secondCallJson).toContain('deferred notice 2');
+        expect(secondCallJson.indexOf('deferred notice 1')).toBeLessThan(secondCallJson.indexOf('deferred notice 2'));
+
+        replacementMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        for (const id of ['msg-repl-ans', 'msg-repl-q1', 'msg-repl-q2']) {
+          expect(store.hasDeliveryTombstone(sessionName, id)).toBe(true);
+        }
+        expect(store.readSnapshot(sessionName, 'after-replacement-drain').pendingMessageEntries).toEqual([]);
+        expect(replacementMock.provider.send).toHaveBeenCalledTimes(2);
+      } finally {
+        clearAllResend();
+        await replacement.kill().catch(() => {});
+      }
+    });
+
+    it('keeps askToolUseId and askAnswerCommandId out of public pendingEntries while preserving them for onDrain, onActiveAppend, and SQLite rehydration', async () => {
+      const store = getTransportQueueStore();
+      const onDrainEntries: PendingTransportMessage[][] = [];
+      const localMock = makeMockProvider();
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const sessionName = 'deck_test_ask_attr_preserve';
+      const localRuntime = new TransportSessionRuntime(localMock.provider, sessionName);
+      await localRuntime.initialize({ sessionKey: sessionName });
+      localRuntime.onDrain = (entries) => { onDrainEntries.push(entries); };
+
+      expect(localRuntime.send('turn 1', 'msg-attr-t1')).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+
+      expect(localRuntime.send('Queued answer', 'msg-attr-ans', undefined, undefined, {
+        queuePlacement: 'front',
+        askAnswer: true,
+        askToolUseId: 'toolu_attr_1',
+        askAnswerCommandId: 'cmd_attr_1',
+      })).toBe('queued');
+
+      // Public queue projections never expose internal ask attribution fields
+      expect(localRuntime.pendingEntries[0]).toEqual({
+        clientMessageId: 'msg-attr-ans',
+        text: 'Queued answer',
+      });
+      expect(localRuntime.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+      expect(localRuntime.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+
+      // Resend projection & SQLite rehydration preserve them
+      expect(localRuntime.pendingEntriesForResend[0]).toMatchObject({
+        clientMessageId: 'msg-attr-ans',
+        askAnswer: true,
+        askToolUseId: 'toolu_attr_1',
+        askAnswerCommandId: 'cmd_attr_1',
+      });
+
+      const preservation = preserveTransportRuntimeQueuesToResend(sessionName, localRuntime);
+      expect(preservation).toMatchObject({ preservedCount: 1, rejectedCount: 0 });
+      await localRuntime.kill({ preserveTransportQueue: true });
+
+      const rehydrateMock = makeMockProvider();
+      rehydrateMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const rehydrated = new TransportSessionRuntime(rehydrateMock.provider, sessionName);
+      await rehydrated.initialize({ sessionKey: sessionName });
+      const rehydratedDrain: PendingTransportMessage[][] = [];
+      rehydrated.onDrain = (entries) => { rehydratedDrain.push(entries); };
+      try {
+        // Test SQLite rehydration path directly (onDrain receives attribution fields)
+        expect(rehydrated.rehydratePendingFromStore()).toBe(1);
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+        expect(rehydrated.drainPendingIfIdle('test')).toBe(true);
+        await waitForProviderSendCount(rehydrateMock.provider, 1);
+        expect(rehydratedDrain.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-attr-ans',
+          text: 'Queued answer',
+          askToolUseId: 'toolu_attr_1',
+          askAnswerCommandId: 'cmd_attr_1',
+        }));
+
+        // Live runtime drain before kill (using a separate turn on rehydrated while busy)
+        rehydrateMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(rehydrated.send('turn while queueing', 'msg-attr-t2')).toBe('sent');
+        await waitForProviderSendCount(rehydrateMock.provider, 2);
+        const liveDrain: PendingTransportMessage[][] = [];
+        rehydrated.onDrain = (entries) => { liveDrain.push(entries); };
+        expect(rehydrated.send('Live queued answer', 'msg-live-ans', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+          askToolUseId: 'toolu_live_attr',
+          askAnswerCommandId: 'cmd_live_attr',
+        })).toBe('queued');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+        rehydrateMock.fireComplete('sess-1');
+        await waitForProviderSendCount(rehydrateMock.provider, 3);
+        expect(liveDrain.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-live-ans',
+          text: 'Live queued answer',
+          askToolUseId: 'toolu_live_attr',
+          askAnswerCommandId: 'cmd_live_attr',
+        }));
+
+        // Active-turn append path preserves askToolUseId / askAnswerCommandId on onActiveAppend
+        rehydrateMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(rehydrated.send('turn while appending', 'msg-attr-t3')).toBe('sent');
+        await waitForProviderSendCount(rehydrateMock.provider, 4);
+
+        const activeAppendEntries: PendingTransportMessage[][] = [];
+        rehydrated.onActiveAppend = (entries) => { activeAppendEntries.push(entries); };
+        rehydrateMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+        rehydrateMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+        expect(rehydrated.send('Active append answer', 'msg-append-ask', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          askToolUseId: 'toolu_append_ask',
+          askAnswerCommandId: 'cmd_append_ask',
+        })).toBe('queued');
+        await flushDispatch();
+        expect(activeAppendEntries.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-append-ask',
+          text: 'Active append answer',
+          askToolUseId: 'toolu_append_ask',
+          askAnswerCommandId: 'cmd_append_ask',
+        }));
+      } finally {
+        clearAllResend();
+        await localRuntime.kill().catch(() => {});
+        await rehydrated.kill().catch(() => {});
+      }
     });
   });
 });

@@ -173,9 +173,9 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(css).toMatch(/\.chat-user-supervision-prompt\s*\{[^}]*align-self:\s*flex-start;/);
     expect(css).toMatch(/\.chat-user-supervision-prompt\s*\{[^}]*margin-inline-start:\s*0;/);
 
-    // Unified 95% max-width and distinct pale-blue styling for human user bubble
+    // Unified 95% max-width and distinct Liquid Glass obsidian-slate styling for human user bubble
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*max-width:\s*95%;/);
-    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*border-right:\s*2px solid rgba\(125,\s*211,\s*252/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*border-right:\s*2px solid rgba\(255,\s*255,\s*255/);
 
     // Pending / failed states and restored 10-line unified fold height for human user bubble
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\.chat-pending\s*\{/);
@@ -185,6 +185,11 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
 
     // Integrated image caption, left/right split layout, compact thumbnail heights, and attachments wrap
     expect(css).toMatch(/\.chat-path-actions-badge\s*\{[^}]*display:\s*inline-flex;/);
+    expect(css).toMatch(/\.chat-path-badge-content\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;/);
+    expect(css).toMatch(/\.chat-path-badge-icon\s*\{[^}]*display:\s*inline-flex;[^}]*flex-shrink:\s*0;/);
+    expect(css).toMatch(/\.chat-path-badge-index\s*\{[^}]*flex-shrink:\s*0;/);
+    expect(css).toMatch(/\.chat-path-actions-badge\s+\.chat-path-link\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/);
+    expect(css).toMatch(/\.chat-path-actions-badge\s+\.chat-dl-btn\s*\{[^}]*flex-shrink:\s*0;/);
     expect(css).toMatch(/@media\s*\(min-width:\s*720px\)\s*\{[^}]*\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-split-layout\s*\{[^}]*flex-direction:\s*row;/);
     expect(css).toMatch(/\.chat-user-attachments\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/);
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-local-image-preview\s*\{[^}]*display:\s*inline-flex;[^}]*max-width:\s*min\(260px,\s*100%\);/);
@@ -293,5 +298,203 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(systemBubble).toBeTruthy();
     expect(systemBubble?.querySelector('.chat-path-actions-badge')).toBeNull();
     expect(systemBubble?.textContent).toContain('/tmp/sys/audit.log');
+  });
+
+  it('renders spaced/parenthesized non-image #N:(path) tags as icon-prefixed compact badges, hoists spaced images, and ignores non-path prose', async () => {
+    const { fireEvent } = await import('@testing-library/preact');
+    const ws = {
+      fsReadFile: vi.fn(() => 'read-spaced-image'),
+      onMessage: vi.fn(() => () => undefined),
+    };
+    const onPreviewFile = vi.fn();
+    const events = [
+      makeMessage({
+        text: '#1:(/home/k/.imcodes/uploads/d75527e9c455adc3300dc90ac97c6e59/ScreenRecording_12-12-2026 04-32-07_1.mp4)',
+      }),
+      makeMessage({
+        text: '看截图 #1:(/home/k/.imcodes/uploads/abc/Screenshot 2026-12-12 at 04.32.07.png)',
+      }),
+      makeMessage({
+        text: '#1:(/tmp/a (1).mp4) #2:(/tmp/b (2).pdf) #3:(C:\\Users\\me\\My Video (1).mp4) #4:(~/Documents/report final.pdf) #5:(docs/Q4 Report (Final).xlsx) 看这些文件',
+      }),
+      makeMessage({
+        text: '#1:(hello world) #2:(随便说句话) #3:(HTTP/HTTPS) #4:(https://example.com/a b) #5:(example.com/foo bar)',
+      }),
+      makeMessage({
+        text: '#1:(oops unclosed #2:(/tmp/real file (1).mp4)',
+      }),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId="s_spaced_attachments"
+        serverId="srv-1"
+        ws={ws as any}
+        onPreviewFile={onPreviewFile}
+      />,
+    );
+
+    const userBubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
+    expect(userBubbles).toHaveLength(5);
+
+    // 1. Spaced video attachment -> compact badge with video SVG icon + #1 + basename + download button, full path hidden
+    const videoBubble = userBubbles[0];
+    const videoBadge = videoBubble.querySelector('.chat-path-actions-badge');
+    expect(videoBadge).toBeTruthy();
+    const videoIcon = videoBadge?.querySelector('.chat-path-badge-icon');
+    expect(videoIcon?.getAttribute('data-copy-ignore')).toBe('true');
+    expect(videoIcon?.getAttribute('aria-hidden')).toBe('true');
+    expect(videoIcon?.querySelector('[data-file-icon="video"]')).toBeTruthy();
+    expect(videoBadge?.querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    const videoContent = videoBadge?.querySelector('.chat-path-badge-content');
+    expect(videoContent?.getAttribute('data-copy-text')).toBe(
+      '#1:(/home/k/.imcodes/uploads/d75527e9c455adc3300dc90ac97c6e59/ScreenRecording_12-12-2026 04-32-07_1.mp4)',
+    );
+    const videoLink = videoBadge?.querySelector('.chat-path-link') as HTMLElement | null;
+    expect(videoLink?.textContent).toBe('ScreenRecording_12-12-2026 04-32-07_1.mp4');
+    expect(videoLink?.getAttribute('title')).toBe(
+      '/home/k/.imcodes/uploads/d75527e9c455adc3300dc90ac97c6e59/ScreenRecording_12-12-2026 04-32-07_1.mp4',
+    );
+    expect(videoBubble.textContent).not.toContain('d75527e9c455adc3300dc90ac97c6e59');
+    expect(videoBubble.textContent).not.toContain('/home/k/.imcodes/uploads');
+    expect(videoBadge?.querySelector('.chat-dl-btn')).toBeTruthy();
+    fireEvent.click(videoLink!);
+    expect(onPreviewFile).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/home/k/.imcodes/uploads/d75527e9c455adc3300dc90ac97c6e59/ScreenRecording_12-12-2026 04-32-07_1.mp4',
+    }));
+
+    // 2. Spaced image attachment -> hoisted to ChatLocalImagePreview thumbnail with clean caption (no raw dir text)
+    const imageBubble = userBubbles[1];
+    expect(imageBubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(1);
+    expect(imageBubble.querySelector('.chat-user-text-pane .chat-path-actions-badge')).toBeNull();
+    const imgCaptionBadge = imageBubble.querySelector('.chat-local-image-preview-caption .chat-path-actions-badge');
+    expect(imgCaptionBadge?.querySelector('.chat-path-badge-icon')).toBeNull();
+    expect(imgCaptionBadge?.querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    expect(imgCaptionBadge?.querySelector('.chat-path-link')?.textContent).toBe('Screenshot 2026-12-12 at 04.32.07.png');
+    expect(imageBubble.textContent).not.toContain('/home/k/.imcodes/uploads');
+
+    // 3. Multiple attachments with parentheses, Windows, tilde, and relative paths
+    const multiBubble = userBubbles[2];
+    const multiBadges = Array.from(multiBubble.querySelectorAll('.chat-path-actions-badge'));
+    expect(multiBadges).toHaveLength(5);
+    expect(multiBadges.map((el) => el.querySelector('.chat-path-badge-index')?.textContent)).toEqual(['#1', '#2', '#3', '#4', '#5']);
+    expect(multiBadges.map((el) => el.querySelector('.chat-path-link')?.textContent)).toEqual([
+      'a (1).mp4',
+      'b (2).pdf',
+      'My Video (1).mp4',
+      'report final.pdf',
+      'Q4 Report (Final).xlsx',
+    ]);
+    expect(multiBadges.map((el) => el.querySelector('[data-file-icon]')?.getAttribute('data-file-icon'))).toEqual([
+      'video',
+      'pdf',
+      'video',
+      'pdf',
+      'excel',
+    ]);
+    expect(multiBubble.textContent).toContain('看这些文件');
+    expect(multiBubble.textContent).not.toContain('C:\\Users\\me');
+    expect(multiBubble.textContent).not.toContain('~/Documents');
+
+    // 4. Non-path parentheses, slash prose, HTTP URL, and domain path with spaces stay plain (no attachment badges)
+    const nonPathBubble = userBubbles[3];
+    expect(nonPathBubble.querySelectorAll('.chat-path-actions-badge')).toHaveLength(0);
+    expect(nonPathBubble.textContent).toContain('#1:(hello world)');
+    expect(nonPathBubble.textContent).toContain('#2:(随便说句话)');
+    expect(nonPathBubble.textContent).toContain('#3:(HTTP/HTTPS)');
+    expect(nonPathBubble.textContent).toContain('example.com/foo bar');
+
+    // 5. Unclosed #1:( does not swallow a valid #2:(...) later on the same line
+    const unclosedBubble = userBubbles[4];
+    const recoveredBadges = Array.from(unclosedBubble.querySelectorAll('.chat-path-actions-badge'));
+    expect(recoveredBadges).toHaveLength(1);
+    expect(recoveredBadges[0].querySelector('.chat-path-badge-index')?.textContent).toBe('#2');
+    expect(recoveredBadges[0].querySelector('.chat-path-link')?.textContent).toBe('real file (1).mp4');
+    expect(unclosedBubble.textContent).toContain('#1:(oops unclosed');
+  });
+
+  it('keeps extensionless relative paths and bare spaced filenames as attachments, and protects embedded IDs/URLs inside attachment paths', async () => {
+    const { fireEvent } = await import('@testing-library/preact');
+    const ws = {
+      fsReadFile: vi.fn(() => 'read-relative-image'),
+      onMessage: vi.fn(() => () => undefined),
+    };
+    const onCloudDocClick = vi.fn();
+    const onPreviewFile = vi.fn();
+    const events = [
+      makeMessage({
+        text: '#1:(docs/README) #2:(My Photo 1.png) #3:(ScreenRecording_12-12-2026 04-32-07_1.mp4)',
+      }),
+      makeMessage({
+        text: '#1:(/tmp/cdoc_890e0a3b8f45450cbc58 notes.pdf) #2:(/tmp/icon@2x.png) #3:(/tmp/^^1234567890 notes.mp4) [CloudDoc: Spec.md | id=cdoc_11111111111111111111]',
+      }),
+      makeMessage({
+        text: '#1:(console.log) #2:(google.com) https://example.com/#1:(/a/b.mp4)',
+      }),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId="s_relative_and_embedded_ids"
+        serverId="srv-1"
+        ws={ws as any}
+        onCloudDocClick={onCloudDocClick}
+        onPreviewFile={onPreviewFile}
+      />,
+    );
+
+    const userBubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
+    expect(userBubbles).toHaveLength(3);
+
+    // 1. Extensionless historical relative path (#1 docs/README), bare spaced image (#2 My Photo 1.png), and bare spaced video (#3)
+    const relBubble = userBubbles[0];
+    expect(relBubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(1);
+    const relImgCaption = relBubble.querySelector('.chat-local-image-preview-caption .chat-path-actions-badge');
+    expect(relImgCaption?.querySelector('.chat-path-badge-index')?.textContent).toBe('#2');
+    expect(relImgCaption?.querySelector('.chat-path-link')?.textContent).toBe('My Photo 1.png');
+
+    const relTextBadges = Array.from(relBubble.querySelectorAll('.chat-user-text-pane .chat-path-actions-badge'));
+    expect(relTextBadges).toHaveLength(2);
+    expect(relTextBadges[0].querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    expect(relTextBadges[0].querySelector('.chat-path-link')?.textContent).toBe('README');
+    expect(relTextBadges[0].querySelector('.chat-path-link')?.getAttribute('title')).toBe('docs/README');
+    expect(relTextBadges[0].querySelector('[data-file-icon="file"]')).toBeTruthy();
+    expect(relTextBadges[1].querySelector('.chat-path-badge-index')?.textContent).toBe('#3');
+    expect(relTextBadges[1].querySelector('.chat-path-link')?.textContent).toBe('ScreenRecording_12-12-2026 04-32-07_1.mp4');
+    expect(relTextBadges[1].querySelector('[data-file-icon="video"]')).toBeTruthy();
+
+    // 2. Embedded cdoc_ / @ / ^^ IDs inside #N:(path) are NOT split into CloudDoc/RemoteDesktop chips, while standalone CloudDoc still works
+    const idBubble = userBubbles[1];
+    const idTextBadges = Array.from(idBubble.querySelectorAll('.chat-user-text-pane .chat-path-actions-badge'));
+    expect(idTextBadges).toHaveLength(2);
+    expect(idTextBadges[0].querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    expect(idTextBadges[0].querySelector('.chat-path-link')?.textContent).toBe('cdoc_890e0a3b8f45450cbc58 notes.pdf');
+    expect(idTextBadges[0].querySelector('.chat-path-link')?.getAttribute('title')).toBe('/tmp/cdoc_890e0a3b8f45450cbc58 notes.pdf');
+    expect(idTextBadges[0].querySelector('[data-file-icon="pdf"]')).toBeTruthy();
+    expect(idTextBadges[1].querySelector('.chat-path-badge-index')?.textContent).toBe('#3');
+    expect(idTextBadges[1].querySelector('.chat-path-link')?.textContent).toBe('^^1234567890 notes.mp4');
+    expect(idTextBadges[1].querySelector('[data-file-icon="video"]')).toBeTruthy();
+    const idImgCaption = idBubble.querySelector('.chat-local-image-preview-caption .chat-path-actions-badge');
+    expect(idImgCaption?.querySelector('.chat-path-badge-index')?.textContent).toBe('#2');
+    expect(idImgCaption?.querySelector('.chat-path-link')?.textContent).toBe('icon@2x.png');
+    expect(idBubble.textContent).not.toContain('/tmp/');
+
+    const cloudDocChips = idBubble.querySelectorAll('[data-cloud-doc-id]');
+    expect(cloudDocChips).toHaveLength(1);
+    expect(cloudDocChips[0].getAttribute('data-cloud-doc-id')).toBe('cdoc_11111111111111111111');
+    fireEvent.click(cloudDocChips[0]);
+    expect(onCloudDocClick).toHaveBeenCalledWith('cdoc_11111111111111111111');
+
+    // 3. Code globals, web domains, and URLs containing #1:(/...) never become local attachment badges
+    const guardBubble = userBubbles[2];
+    expect(guardBubble.querySelectorAll('.chat-path-actions-badge')).toHaveLength(0);
+    expect(guardBubble.textContent).toContain('#1:(console.log)');
+    expect(guardBubble.textContent).toContain('#2:(google.com)');
   });
 });

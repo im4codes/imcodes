@@ -1,0 +1,992 @@
+use crate::config::{
+    host_name_fallback, now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE, EdgeConfig,
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use url::Url;
+use uuid::Uuid;
+
+pub const ENROLLMENT_BLOB_MAGIC: &[u8] = b"IMCODESENROLLv1";
+pub const ENROLLMENT_BLOB_VERSION: u8 = 1;
+pub const ENROLLMENT_BLOB_MAX_BODY_BYTES: usize = 32 * 1024;
+pub const ENROLLMENT_TOKEN_MAX_BYTES: usize = 4096;
+pub const WINDOWS_ENROLLMENT_CERTIFICATE_TYPE: u16 = 0x0ef1;
+pub const WINDOWS_CERTIFICATE_REVISION: u16 = 0x0200;
+
+fn default_credential_version() -> u32 {
+    1
+}
+
+fn default_credential_abi_profile() -> String {
+    ABI_PROFILE_EDGE.to_string()
+}
+
+fn default_credential_node_role() -> String {
+    "controlled".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlledNodeCredential {
+    #[serde(default = "default_credential_version")]
+    pub version: u32,
+    pub server_id: String,
+    pub server_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub token: String,
+    #[serde(default)]
+    pub install_id: String,
+    #[serde(default = "default_credential_abi_profile")]
+    pub abi_profile: String,
+    #[serde(default = "default_credential_node_role")]
+    pub node_role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrolled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicIdentity {
+    pub version: u32,
+    pub node_id: String,
+    pub server_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEndpoints {
+    pub version: u32,
+    pub urls: Vec<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollmentPayload {
+    pub server_url: String,
+    pub enroll_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_remote_desktop: Option<bool>,
+}
+
+/// Normalizes a server origin (`https://...`, or loopback `http://127.0.0.1` / `localhost` / `[::1]`).
+pub fn normalize_server_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid_server_url: {e}"))?;
+    let host = parsed.host_str().ok_or("missing_server_host")?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => return Err(format!("disallowed_server_scheme:{other}")),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("credentials_in_url_forbidden".to_string());
+    }
+    let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Ok(format!("{}://{}{}", parsed.scheme(), host_part, port_part))
+}
+
+pub fn is_valid_node_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && (b'1'..=b'9').contains(&bytes[0])
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+pub fn validate_enrollment_payload(payload: &EnrollmentPayload) -> Result<EnrollmentPayload, String> {
+    let server_url = normalize_server_origin(&payload.server_url)?;
+    let enroll_token = payload.enroll_token.trim().to_string();
+    if enroll_token.is_empty() || enroll_token.len() > ENROLLMENT_TOKEN_MAX_BYTES {
+        return Err("invalid_enroll_token".to_string());
+    }
+    if let Some(ref abi) = payload.abi_profile {
+        if abi != ABI_PROFILE_EDGE && abi != "modern" && abi != "linux-glibc217" {
+            return Err(format!("unsupported_abi_profile:{abi}"));
+        }
+    }
+    Ok(EnrollmentPayload {
+        server_url,
+        enroll_token,
+        abi_profile: payload.abi_profile.clone(),
+        owner_name: payload.owner_name.clone(),
+        with_remote_desktop: payload.with_remote_desktop,
+    })
+}
+
+/// Encodes `EnrollmentPayload` into the canonical `IMCODESENROLLv1` binary trailer format:
+/// `[JSON bytes | u32LE(body_len) | "IMCODESENROLLv1" (15 bytes) | u8(1)]`.
+#[allow(dead_code)]
+pub fn encode_enrollment_trailer(payload: &EnrollmentPayload) -> Result<Vec<u8>, String> {
+    let validated = validate_enrollment_payload(payload)?;
+    let json_bytes = serde_json::to_vec(&validated).map_err(|e| format!("encode_json:{e}"))?;
+    if json_bytes.len() > ENROLLMENT_BLOB_MAX_BODY_BYTES {
+        return Err("enrollment_payload_too_large".to_string());
+    }
+    let mut out = Vec::with_capacity(json_bytes.len() + 4 + ENROLLMENT_BLOB_MAGIC.len() + 1);
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(ENROLLMENT_BLOB_MAGIC);
+    out.push(ENROLLMENT_BLOB_VERSION);
+    Ok(out)
+}
+
+/// Decodes a trailing `IMCODESENROLLv1` footer from arbitrary host bytes (executable tail or raw trailer).
+pub fn decode_enrollment_trailer(bytes: &[u8]) -> Result<Option<(EnrollmentPayload, usize)>, String> {
+    let footer_len = 4 + ENROLLMENT_BLOB_MAGIC.len() + 1;
+    if bytes.len() < footer_len {
+        return Ok(None);
+    }
+    let footer_start = bytes.len() - footer_len;
+    let body_len = u32::from_le_bytes(
+        bytes[footer_start..footer_start + 4]
+            .try_into()
+            .map_err(|_| "invalid_footer")?,
+    ) as usize;
+    let magic = &bytes[footer_start + 4..footer_start + 4 + ENROLLMENT_BLOB_MAGIC.len()];
+    let version = bytes[bytes.len() - 1];
+    if magic != ENROLLMENT_BLOB_MAGIC {
+        return Ok(None);
+    }
+    if version != ENROLLMENT_BLOB_VERSION {
+        return Err(format!("unsupported_trailer_version:{version}"));
+    }
+    if body_len == 0 || body_len > ENROLLMENT_BLOB_MAX_BODY_BYTES || body_len > footer_start {
+        return Err("invalid_trailer_body_length".to_string());
+    }
+    let body_start = footer_start - body_len;
+    let payload: EnrollmentPayload = serde_json::from_slice(&bytes[body_start..footer_start])
+        .map_err(|e| format!("invalid_trailer_json:{e}"))?;
+    let validated = validate_enrollment_payload(&payload)?;
+    Ok(Some((validated, body_start)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeEnrollmentExtraction {
+    pub payload: EnrollmentPayload,
+    pub clean_size: usize,
+    pub size_field_offset: usize,
+    pub updated_cert_table_size: u32,
+}
+
+/// Inspects a Windows PE image's Attribute Certificate Table (`DataDirectory[4]`) for a custom
+/// `WIN_CERTIFICATE` entry with `wCertificateType == 0x0ef1` and `wRevision == 0x0200`.
+pub fn inspect_pe_enrollment_certificate(pe_bytes: &[u8]) -> Result<Option<PeEnrollmentExtraction>, String> {
+    if pe_bytes.len() < 0x40 || &pe_bytes[0..2] != b"MZ" {
+        return Ok(None);
+    }
+    let lfanew = u32::from_le_bytes(pe_bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    if pe_bytes.len() < lfanew + 24 || &pe_bytes[lfanew..lfanew + 4] != b"PE\0\0" {
+        return Ok(None);
+    }
+    let opt_size = u16::from_le_bytes(pe_bytes[lfanew + 20..lfanew + 22].try_into().unwrap()) as usize;
+    let opt_start = lfanew + 24;
+    if pe_bytes.len() < opt_start + opt_size || opt_size < 96 {
+        return Ok(None);
+    }
+    let magic = u16::from_le_bytes(pe_bytes[opt_start..opt_start + 2].try_into().unwrap());
+    let dd_start = match magic {
+        0x010b => opt_start + 96,
+        0x020b => opt_start + 112,
+        _ => return Ok(None),
+    };
+    let cert_dd = dd_start + 4 * 8;
+    if opt_start + opt_size < cert_dd + 8 || pe_bytes.len() < cert_dd + 8 {
+        return Ok(None);
+    }
+    let cert_offset = u32::from_le_bytes(pe_bytes[cert_dd..cert_dd + 4].try_into().unwrap()) as usize;
+    let cert_size = u32::from_le_bytes(pe_bytes[cert_dd + 4..cert_dd + 8].try_into().unwrap()) as usize;
+    let size_field_offset = cert_dd + 4;
+    if cert_offset == 0 || cert_size == 0 {
+        return Ok(None);
+    }
+    if cert_offset.checked_add(cert_size).map_or(true, |end| end > pe_bytes.len()) {
+        return Err("invalid_pe_certificate_table_bounds".to_string());
+    }
+
+    let mut cursor = cert_offset;
+    let table_end = cert_offset + cert_size;
+    while cursor + 8 <= table_end {
+        let dw_len = u32::from_le_bytes(pe_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let w_rev = u16::from_le_bytes(pe_bytes[cursor + 4..cursor + 6].try_into().unwrap());
+        let w_type = u16::from_le_bytes(pe_bytes[cursor + 6..cursor + 8].try_into().unwrap());
+        if dw_len < 8 || cursor + dw_len > table_end {
+            return Err("invalid_win_certificate_entry".to_string());
+        }
+        let aligned_len = (dw_len + 7) & !7;
+        let next = cursor.saturating_add(aligned_len).min(table_end);
+        if w_type == WINDOWS_ENROLLMENT_CERTIFICATE_TYPE && w_rev == WINDOWS_CERTIFICATE_REVISION {
+            let inner = &pe_bytes[cursor + 8..cursor + dw_len];
+            let payload = if let Some((decoded, _)) = decode_enrollment_trailer(inner)? {
+                decoded
+            } else {
+                let parsed: EnrollmentPayload = serde_json::from_slice(inner)
+                    .map_err(|e| format!("invalid_pe_enrollment_json:{e}"))?;
+                validate_enrollment_payload(&parsed)?
+            };
+            return Ok(Some(PeEnrollmentExtraction {
+                payload,
+                clean_size: cursor,
+                size_field_offset,
+                updated_cert_table_size: (cursor - cert_offset) as u32,
+            }));
+        }
+        cursor = next;
+    }
+    Ok(None)
+}
+
+/// Extracts enrollment payload embedded either in a Windows PE Authenticode container or POSIX trailer.
+pub fn extract_enrollment_from_executable(path: &Path) -> Result<Option<(EnrollmentPayload, Option<usize>, Option<PeEnrollmentExtraction>)>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read_executable:{e}"))?;
+    if let Some(pe) = inspect_pe_enrollment_certificate(&bytes)? {
+        let payload = pe.payload.clone();
+        return Ok(Some((payload, Some(pe.clean_size), Some(pe))));
+    }
+    if let Some((payload, clean_len)) = decode_enrollment_trailer(&bytes)? {
+        return Ok(Some((payload, Some(clean_len), None)));
+    }
+    Ok(None)
+}
+
+/// Copies `src_exe` to `dst_exe`, stripping any embedded enrollment trailer / PE enrollment cert.
+pub fn copy_clean_executable(src_exe: &Path, dst_exe: &Path) -> Result<(), String> {
+    let mut bytes = fs::read(src_exe).map_err(|e| format!("read_src_exe:{e}"))?;
+    if let Some(pe) = inspect_pe_enrollment_certificate(&bytes)? {
+        bytes[pe.size_field_offset..pe.size_field_offset + 4]
+            .copy_from_slice(&pe.updated_cert_table_size.to_le_bytes());
+        bytes.truncate(pe.clean_size);
+    } else if let Some((_, clean_len)) = decode_enrollment_trailer(&bytes)? {
+        bytes.truncate(clean_len);
+    }
+    atomic_write_bytes(dst_exe, &bytes, true)
+}
+
+pub fn generate_random_hex_token(num_bytes: usize) -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut buf = vec![0u8; num_bytes];
+    rng.fill(&mut buf)
+        .map_err(|_| "random_generation_failed".to_string())?;
+    Ok(hex::encode(buf))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Redeems an enrollment payload against `<serverUrl>/api/enroll/v2/redeem`.
+pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<ControlledNodeCredential, String> {
+    let validated = validate_enrollment_payload(payload)?;
+    let node_token = generate_random_hex_token(32)?;
+    let node_token_hash = sha256_hex(node_token.as_bytes());
+    let install_id = Uuid::new_v4().to_string();
+
+    let redeem_url = format!("{}/api/enroll/v2/redeem", validated.server_url);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http_client_build:{e}"))?;
+
+    let body = json!({
+        "version": 2,
+        "enrollToken": validated.enroll_token,
+        "installId": install_id,
+        "nodeTokenHash": node_token_hash,
+        "hostname": host_name_fallback(),
+        "os": runtime_os(),
+        "arch": runtime_arch(),
+        "abiProfile": ABI_PROFILE_EDGE,
+    });
+
+    let resp = client
+        .post(&redeem_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("redeem_request_failed:{e}"))?;
+
+    if resp.status().is_redirection() {
+        return Err("redeem_redirect_forbidden".to_string());
+    }
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("redeem_http_{status}:{text}"));
+    }
+    let resp_origin = normalize_server_origin(resp.url().as_str())?;
+    if resp_origin != validated.server_url {
+        return Err("redeem_origin_mismatch".to_string());
+    }
+
+    let parsed: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("redeem_response_json:{e}"))?;
+
+    if parsed.get("token").is_some() {
+        return Err("redeem_unexpected_plaintext_token".to_string());
+    }
+    if let Some(abi) = parsed.get("abiProfile").and_then(|v| v.as_str()) {
+        if abi != ABI_PROFILE_EDGE {
+            return Err(format!("redeem_abi_mismatch:{abi}"));
+        }
+    }
+    let server_id = parsed
+        .get("serverId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("redeem_missing_server_id")?
+        .to_string();
+    let node_id = parsed
+        .get("nodeId")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_node_id(s))
+        .ok_or("redeem_invalid_node_id")?
+        .to_string();
+    let node_role = parsed
+        .get("nodeRole")
+        .and_then(|v| v.as_str())
+        .filter(|s| *s == "controlled")
+        .unwrap_or("controlled")
+        .to_string();
+
+    Ok(ControlledNodeCredential {
+        version: 2,
+        server_id,
+        server_url: validated.server_url,
+        node_id: Some(node_id),
+        token: node_token,
+        install_id,
+        abi_profile: ABI_PROFILE_EDGE.to_string(),
+        node_role,
+        ref_name: parsed.get("refName").and_then(|v| v.as_str()).map(String::from),
+        display_name: parsed
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        enrolled_at: Some(now_epoch_ms()),
+        bound_user: None,
+    })
+}
+
+fn normalize_non_root_binding_user(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed == "root"
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Pure helper determining which non-root user bound/installed the controlled node.
+pub fn detect_binding_user_with(
+    is_root: bool,
+    sudo_user: Option<&str>,
+    doas_user: Option<&str>,
+    current_user: Option<&str>,
+    env_user: Option<&str>,
+    logname: Option<&str>,
+) -> Option<String> {
+    if is_root {
+        normalize_non_root_binding_user(sudo_user)
+            .or_else(|| normalize_non_root_binding_user(doas_user))
+    } else {
+        normalize_non_root_binding_user(current_user)
+            .or_else(|| normalize_non_root_binding_user(env_user))
+            .or_else(|| normalize_non_root_binding_user(logname))
+    }
+}
+
+#[cfg(unix)]
+fn current_unix_username(uid: libc::uid_t) -> Option<String> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let name_ptr = unsafe { (*result).pw_name };
+        if name_ptr.is_null() {
+            return None;
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
+        return cstr.to_str().ok().map(String::from);
+    }
+}
+
+#[cfg(unix)]
+pub fn detect_binding_user() -> Option<String> {
+    let euid = unsafe { libc::geteuid() };
+    let is_root = euid == 0;
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let doas_user = std::env::var("DOAS_USER").ok();
+    let current_user = if is_root {
+        None
+    } else {
+        current_unix_username(euid)
+    };
+    let env_user = std::env::var("USER").ok();
+    let logname = std::env::var("LOGNAME").ok();
+    detect_binding_user_with(
+        is_root,
+        sudo_user.as_deref(),
+        doas_user.as_deref(),
+        current_user.as_deref(),
+        env_user.as_deref(),
+        logname.as_deref(),
+    )
+}
+
+#[cfg(not(unix))]
+pub fn detect_binding_user() -> Option<String> {
+    None
+}
+
+pub fn persist_credential_and_identity(
+    cfg: &EdgeConfig,
+    cred: &ControlledNodeCredential,
+) -> Result<(), String> {
+    atomic_write_json(&cfg.credential_path, cred)?;
+    if let Some(ref node_id) = cred.node_id {
+        if is_valid_node_id(node_id) {
+            let public_id = PublicIdentity {
+                version: 1,
+                node_id: node_id.clone(),
+                server_url: cred.server_url.clone(),
+            };
+            atomic_write_json(&cfg.public_identity_path(), &public_id)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn load_credential(path: &Path) -> Result<ControlledNodeCredential, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read_credential:{e}"))?;
+    let mut cred: ControlledNodeCredential =
+        serde_json::from_str(&raw).map_err(|e| format!("parse_credential:{e}"))?;
+    if cred.server_id.trim().is_empty() || cred.token.trim().is_empty() {
+        return Err("invalid_credential_fields".to_string());
+    }
+    if cred.node_role.trim().is_empty() {
+        cred.node_role = default_credential_node_role();
+    }
+    let _ = normalize_server_origin(&cred.server_url)?;
+    Ok(cred)
+}
+
+pub fn persist_server_endpoints(cfg: &EdgeConfig, raw_urls: &[String]) -> Result<(), String> {
+    let mut normalized = Vec::new();
+    for raw in raw_urls {
+        if let Ok(origin) = normalize_server_origin(raw) {
+            if !normalized.contains(&origin) {
+                normalized.push(origin);
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    let data = ServerEndpoints {
+        version: 1,
+        urls: normalized,
+        updated_at: now_epoch_ms(),
+    };
+    atomic_write_json(&cfg.endpoints_path(), &data)
+}
+
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    atomic_write_json_impl(path, value, true)
+}
+
+/// Writes single-line compact JSON followed by a newline atomically so legacy
+/// POSIX `sed` lease matchers that require `":<digits>` keep working across upgrades.
+pub fn atomic_write_compact_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    atomic_write_json_impl(path, value, false)
+}
+
+fn atomic_write_json_impl<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<(), String> {
+    let mut bytes = if pretty {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    }
+    .map_err(|e| format!("serialize:{e}"))?;
+    bytes.push(b'\n');
+    atomic_write_bytes(path, &bytes, false)
+}
+
+#[cfg(all(unix, test))]
+fn atomic_write_bytes_with_mode_hook(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
+    atomic_write_bytes_with_mode_inner(path, bytes, mode, before_rename)
+}
+
+fn atomic_write_bytes_with_mode_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir:{e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(libc::O_NOFOLLOW);
+            let f = opts.open(&tmp_path).map_err(|e| format!("create_tmp:{e}"))?;
+            // Tighten or align fd mode (via fchmod on the open fd) before writing any bytes
+            // so even under an arbitrary umask neither secret restriction nor explicit 0644 fails.
+            f.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod_tmp:{e}"))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let mut f = {
+            let _ = mode;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("create_tmp:{e}"))?
+        };
+        f.write_all(bytes).map_err(|e| format!("write_tmp:{e}"))?;
+        f.sync_all().map_err(|e| format!("sync_tmp:{e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Some(hook) = before_rename {
+        hook(&tmp_path);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename_tmp:{e}"));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_bytes_with_mode_inner(path, bytes, mode, None)
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
+    let mode = if executable { 0o755 } else { 0o600 };
+    atomic_write_bytes_with_mode(path, bytes, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload() -> EnrollmentPayload {
+        EnrollmentPayload {
+            server_url: "https://im.example.com/".to_string(),
+            enroll_token: "tok_abc123".to_string(),
+            abi_profile: Some("edge".to_string()),
+            owner_name: Some("owner".to_string()),
+            with_remote_desktop: None,
+        }
+    }
+
+    #[test]
+    fn trailer_encode_decode_roundtrip_even_after_binary_prefix() {
+        let trailer = encode_enrollment_trailer(&sample_payload()).unwrap();
+        let mut fake_bin = b"\x7fELF_FAKE_EDGE_BINARY_DATA".to_vec();
+        let clean_len = fake_bin.len();
+        fake_bin.extend_from_slice(&trailer);
+
+        let (decoded, extracted_clean) = decode_enrollment_trailer(&fake_bin).unwrap().unwrap();
+        assert_eq!(extracted_clean, clean_len);
+        assert_eq!(decoded.server_url, "https://im.example.com");
+        assert_eq!(decoded.enroll_token, "tok_abc123");
+        assert_eq!(decoded.abi_profile.as_deref(), Some("edge"));
+    }
+
+    #[test]
+    fn rejects_non_https_remote_origin_allows_loopback_http() {
+        assert!(normalize_server_origin("http://evil.example.com").is_err());
+        assert_eq!(
+            normalize_server_origin("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_server_origin("https://Host.Example.com:8443/path").unwrap(),
+            "https://host.example.com:8443"
+        );
+    }
+
+    #[test]
+    fn pe_authenticode_enrollment_extraction_and_clean_strip() {
+        // Minimal synthetic PE32+ image with DataDirectory[4] pointing to a WIN_CERTIFICATE list
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+        let lfanew = 0x80usize;
+        pe[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+        pe[lfanew + 20..lfanew + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = lfanew + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        let dd_cert = opt + 112 + 4 * 8;
+
+        let cert_offset = 512u32;
+        // Entry 1: dummy authenticode entry (len 16, aligned 16)
+        let mut cert_table = Vec::new();
+        cert_table.extend_from_slice(&16u32.to_le_bytes());
+        cert_table.extend_from_slice(&0x0200u16.to_le_bytes());
+        cert_table.extend_from_slice(&0x0002u16.to_le_bytes()); // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        cert_table.extend_from_slice(&[0xaa; 8]);
+        let clean_entry_end = 512 + cert_table.len();
+
+        // Entry 2: IMCODES enrollment cert (0x0ef1)
+        let trailer = encode_enrollment_trailer(&sample_payload()).unwrap();
+        let entry2_len = 8 + trailer.len();
+        cert_table.extend_from_slice(&(entry2_len as u32).to_le_bytes());
+        cert_table.extend_from_slice(&0x0200u16.to_le_bytes());
+        cert_table.extend_from_slice(&WINDOWS_ENROLLMENT_CERTIFICATE_TYPE.to_le_bytes());
+        cert_table.extend_from_slice(&trailer);
+        while cert_table.len() % 8 != 0 {
+            cert_table.push(0);
+        }
+
+        pe[dd_cert..dd_cert + 4].copy_from_slice(&cert_offset.to_le_bytes());
+        pe[dd_cert + 4..dd_cert + 8].copy_from_slice(&(cert_table.len() as u32).to_le_bytes());
+        pe.extend_from_slice(&cert_table);
+
+        let extracted = inspect_pe_enrollment_certificate(&pe).unwrap().unwrap();
+        assert_eq!(extracted.clean_size, clean_entry_end);
+        assert_eq!(extracted.updated_cert_table_size, 16);
+        assert_eq!(extracted.payload.server_url, "https://im.example.com");
+
+        // Write temp PE and copy_clean_executable
+        let dir = std::env::temp_dir().join(format!("imcodes_pe_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("signed-enrolled.exe");
+        let dst = dir.join("clean.exe");
+        fs::write(&src, &pe).unwrap();
+        copy_clean_executable(&src, &dst).unwrap();
+        let cleaned = fs::read(&dst).unwrap();
+        assert_eq!(cleaned.len(), clean_entry_end);
+        assert!(inspect_pe_enrollment_certificate(&cleaned).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_node_id_check() {
+        assert!(is_valid_node_id("1234567890"));
+        assert!(!is_valid_node_id("0123456789"));
+        assert!(!is_valid_node_id("123456789"));
+        assert!(!is_valid_node_id("123456789a"));
+    }
+
+    #[test]
+    fn loads_legacy_ts_credential_without_version_install_id_or_abi_profile() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_legacy_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        // Exact 6-key layout written by TS `install --enroll-stdin` on Linux VM.
+        fs::write(
+            &path,
+            r#"{"displayName":"edge-vm","nodeId":"5287571491","nodeRole":"controlled","serverId":"srv_legacy_1","serverUrl":"https://im.example.com","token":"tok_secret_123"}"#,
+        )
+        .unwrap();
+
+        let cred = load_credential(&path).unwrap();
+        assert_eq!(cred.version, 1);
+        assert_eq!(cred.install_id, "");
+        assert_eq!(cred.abi_profile, ABI_PROFILE_EDGE);
+        assert_eq!(cred.node_role, "controlled");
+        assert_eq!(cred.server_id, "srv_legacy_1");
+        assert_eq!(cred.server_url, "https://im.example.com");
+        assert_eq!(cred.node_id.as_deref(), Some("5287571491"));
+        assert_eq!(cred.token, "tok_secret_123");
+        assert_eq!(cred.display_name.as_deref(), Some("edge-vm"));
+        assert_eq!(cred.ref_name, None);
+        assert_eq!(cred.enrolled_at, None);
+
+        // Serialization round-trip preserves camelCase schema keys.
+        let serialized: Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(serialized["version"], 1);
+        assert_eq!(serialized["serverId"], "srv_legacy_1");
+        assert_eq!(serialized["serverUrl"], "https://im.example.com");
+        assert_eq!(serialized["token"], "tok_secret_123");
+        assert_eq!(serialized["installId"], "");
+        assert_eq!(serialized["abiProfile"], ABI_PROFILE_EDGE);
+        assert_eq!(serialized["nodeRole"], "controlled");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_ts_credential_without_node_role_or_node_id_and_ignores_unknown_fields() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_min_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        fs::write(
+            &path,
+            r#"{"serverId":"srv_min","serverUrl":"https://im.example.com","token":"tok_min","extraFutureField":"ignored"}"#,
+        )
+        .unwrap();
+
+        let cred = load_credential(&path).unwrap();
+        assert_eq!(cred.version, 1);
+        assert_eq!(cred.install_id, "");
+        assert_eq!(cred.abi_profile, ABI_PROFILE_EDGE);
+        assert_eq!(cred.node_role, "controlled");
+        assert_eq!(cred.node_id, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_credential_rejects_missing_or_empty_required_fields_and_invalid_url() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_bad_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        for bad_json in [
+            r#"{"serverUrl":"https://im.example.com","token":"tok_ok"}"#,
+            r#"{"serverId":"  ","serverUrl":"https://im.example.com","token":"tok_ok"}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"https://im.example.com"}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"https://im.example.com","token":""}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"http://evil.example.com","token":"tok_ok"}"#,
+        ] {
+            fs::write(&path, bad_json).unwrap();
+            assert!(
+                load_credential(&path).is_err(),
+                "expected failure for payload {bad_json}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_secures_secret_temp_and_replaced_modes_from_creation_in_readable_dir() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_atomic_mode_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cred_path = dir.join("credential.json");
+        let observed_tmp_mode = Cell::new(None);
+        atomic_write_bytes_with_mode_hook(
+            &cred_path,
+            b"{\"token\":\"dummy-1\"}\n",
+            0o600,
+            Some(&|tmp_path| {
+                let m = fs::symlink_metadata(tmp_path).unwrap().permissions().mode() & 0o777;
+                observed_tmp_mode.set(Some(m));
+            }),
+        )
+        .unwrap();
+        assert_eq!(observed_tmp_mode.get(), Some(0o600));
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Replacing an existing secret file also keeps tmp and final strictly 0600 inside 0755 dir
+        let observed_replace_mode = Cell::new(None);
+        atomic_write_bytes_with_mode_hook(
+            &cred_path,
+            b"{\"token\":\"dummy-2\"}\n",
+            0o600,
+            Some(&|tmp_path| {
+                let m = fs::symlink_metadata(tmp_path).unwrap().permissions().mode() & 0o777;
+                observed_replace_mode.set(Some(m));
+            }),
+        )
+        .unwrap();
+        assert_eq!(observed_replace_mode.get(), Some(0o600));
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Non-secret selector uses explicit 0o644 without affecting credential.json
+        let selector_path = dir.join("current");
+        atomic_write_bytes_with_mode(&selector_path, b"sha256-test\n", 0o644).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&selector_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Rename failure (destination is an existing directory) cleans up tmp file and preserves dir
+        let bad_target = dir.join("dir_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        assert!(atomic_write_bytes(&bad_target, b"nope", false).is_err());
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files found: {leftover_tmps:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_payload_with_remote_desktop_is_optional_and_preserved_across_validation_and_trailer() {
+        let legacy_json = r#"{"serverUrl":"https://im.example.com","enrollToken":"tok_legacy"}"#;
+        let legacy: EnrollmentPayload = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.with_remote_desktop, None);
+        let validated_legacy = validate_enrollment_payload(&legacy).unwrap();
+        assert_eq!(validated_legacy.with_remote_desktop, None);
+        let reserialized = serde_json::to_value(&validated_legacy).unwrap();
+        assert!(reserialized.get("withRemoteDesktop").is_none());
+
+        for flag in [true, false] {
+            let mut payload = sample_payload();
+            payload.with_remote_desktop = Some(flag);
+            let validated = validate_enrollment_payload(&payload).unwrap();
+            assert_eq!(validated.with_remote_desktop, Some(flag));
+
+            let serialized = serde_json::to_value(&validated).unwrap();
+            assert_eq!(serialized["withRemoteDesktop"], serde_json::Value::Bool(flag));
+
+            let trailer = encode_enrollment_trailer(&validated).unwrap();
+            let mut bin = b"\x7fELF_RD_PAYLOAD_TEST".to_vec();
+            bin.extend_from_slice(&trailer);
+            let (decoded, _) = decode_enrollment_trailer(&bin).unwrap().unwrap();
+            assert_eq!(decoded.with_remote_desktop, Some(flag));
+        }
+    }
+
+    #[test]
+    fn detect_binding_user_with_handles_sudo_direct_root_and_non_root() {
+        // Sudo install captures SUDO_USER.
+        assert_eq!(
+            detect_binding_user_with(true, Some("ai"), None, Some("root"), Some("root"), None),
+            Some("ai".to_string())
+        );
+        // DOAS_USER fallback when SUDO_USER is absent.
+        assert_eq!(
+            detect_binding_user_with(true, None, Some("alice"), Some("root"), None, None),
+            Some("alice".to_string())
+        );
+        // Direct root install (SUDO_USER absent/empty/root) stays None.
+        assert_eq!(
+            detect_binding_user_with(true, None, None, Some("root"), Some("root"), None),
+            None
+        );
+        assert_eq!(
+            detect_binding_user_with(true, Some(""), Some("root"), Some("root"), None, None),
+            None
+        );
+        // Non-root install prefers passwd username, falling back to USER/LOGNAME.
+        assert_eq!(
+            detect_binding_user_with(false, None, None, Some("bob"), Some("ignored"), None),
+            Some("bob".to_string())
+        );
+        assert_eq!(
+            detect_binding_user_with(false, None, None, None, Some("carol"), Some("dave")),
+            Some("carol".to_string())
+        );
+        // Invalid/unsafe values are rejected.
+        assert_eq!(
+            detect_binding_user_with(true, Some("bad/user"), None, None, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn controlled_node_credential_bound_user_serde_is_backward_compatible() {
+        let legacy_json = r#"{
+            "version": 2,
+            "serverId": "srv_1",
+            "serverUrl": "https://im.example.com",
+            "token": "tok_1"
+        }"#;
+        let legacy: ControlledNodeCredential = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.bound_user, None);
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("boundUser").is_none());
+
+        let mut with_user = legacy;
+        with_user.bound_user = Some("ai".to_string());
+        let serialized = serde_json::to_value(&with_user).unwrap();
+        assert_eq!(serialized["boundUser"], serde_json::json!("ai"));
+        let roundtrip: ControlledNodeCredential = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.bound_user.as_deref(), Some("ai"));
+    }
+}

@@ -15,15 +15,20 @@ import { getTransportRuntime, launchTransportSession, stopTransportRuntimeSessio
 import { rebuildSubSessions } from '../../src/daemon/subsession-manager.js';
 import { AGY_NATIVE_START_NOT_ATTEMPTED, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { writeAgyNativeChildFixture } from '../helpers/agy-native-child.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 
 vi.mock('../../src/agent/provider-registry.js', () => ({
   ensureProviderConnected: async () => provider, getProvider: () => provider,
 }));
-vi.mock('../../src/agent/runtime-context-bootstrap.js', () => ({
-  resolveTransportContextBootstrap: async () => ({ namespace: undefined, diagnostics: [] }),
-  buildTransportStartupMemory: async () => undefined,
-}));
+vi.mock('../../src/agent/runtime-context-bootstrap.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/runtime-context-bootstrap.js')>();
+  return {
+    ...actual,
+    resolveTransportContextBootstrap: async () => ({ namespace: undefined, diagnostics: [] }),
+    buildTransportStartupMemory: async () => undefined,
+  };
+});
 vi.mock('../../src/daemon/session-resource-service.js', () => ({
   registerTmuxSessionResource: async () => undefined,
   releaseSessionChildResources: async () => ({ released: 0, failed: 0 }),
@@ -42,13 +47,15 @@ beforeEach(async () => {
   const bin = writeAgyNativeChildFixture(home, { controlledTurns: true });
   provider = new AgySdkProvider(); await provider.connect({ binaryPath: bin });
   vi.spyOn(provider, 'listModels').mockResolvedValue({ models: [] });
-});
+}, 30_000);
 afterEach(async () => {
-  for (const name of names) await stopTransportRuntimeSession(name).catch(() => {});
-  await provider?.disconnect(); vi.restoreAllMocks(); await store.flushStore().catch(() => {}); await store.waitForSessionStoreSnapshotForTests();
+  const launchedNames = new Set([...names, ...store.listSessions().map(({ name }) => name)]);
+  await Promise.all([...launchedNames].map((name) => stopTransportRuntimeSession(name).catch(() => {})));
+  await provider?.disconnect(); vi.restoreAllMocks(); await store.flushStore().catch(() => {});
+  await drainSessionTestPersistence();
   resetTransportQueueStoreForTests(); store.resetSessionStoreAuthorityForTests(); vi.unstubAllEnvs();
-  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-});
+  rmSync(home, { recursive: true, force: true });
+}, 30_000);
 describe('AG manager start ownership (real runtime, SQLite and SDK child)', () => {
   it.each(names)('first send for %s', async name => {
     await launchTransportSession({ name, projectName: 'realproj', role: name === names[0] ? 'brain' : 'w1',
@@ -790,5 +797,59 @@ describe('AG provider-switch failure recovery', () => {
     } finally {
       await stopTransportRuntimeSession(displaySubName).catch(() => {});
     }
+  });
+
+  it('sanitizes foreign SDK requestedModel across relaunchSessionWithSettings and persisted AGY restore', async () => {
+    await acp('legacy-flash-default');
+    const name = names[0];
+    store.upsertSession({
+      name,
+      projectName: 'realproj',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      providerId: 'codex-sdk',
+      runtimeType: 'transport',
+      providerSessionId: 'codex-route',
+      codexSessionId: 'codex-thread-1',
+      requestedModel: 'gpt-6-sol',
+      activeModel: 'gpt-6-sol',
+      projectDir: home,
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    await relaunchSessionWithSettings(store.getSession(name)!, {
+      agentType: AGY_SDK_PROVIDER_ID,
+      requestedModel: 'gpt-6-sol',
+      identityPrompt: 'fixture',
+    });
+    expect(store.getSession(name)?.requestedModel).toBeUndefined();
+    expect(store.getSession(name)?.activeModel).toBeUndefined();
+    await send(name, 'after-cross-sdk-switch');
+    expect(store.getSession(name)?.activeModel).toBe('gemini-4-hydrogen-high');
+
+    const switchedNativeId = store.getSession(name)!.providerResumeId!;
+    expect(rows().filter((row) => row.method === 'session/set_model' && row.params.modelId === 'gpt-6-sol')).toHaveLength(0);
+
+    // Also heal any legacy persisted AGY record carrying a foreign model before restore.
+    await stopTransportRuntimeSession(name);
+    store.upsertSession({
+      ...store.getSession(name)!,
+      requestedModel: 'opus',
+      activeModel: 'opus',
+      modelDisplay: 'opus',
+      state: 'idle',
+    });
+    await restoreTransportSessions(AGY_SDK_PROVIDER_ID, { sessionName: name, interSessionDelayMs: 0 });
+    expect(store.getSession(name)?.requestedModel).toBeUndefined();
+    expect(store.getSession(name)?.activeModel).toBe('gemini-4-hydrogen-high');
+    await send(name, 'after-healed-restore');
+    const restoredModels = rows()
+      .filter((row) => row.method === 'session/set_model' && row.params.sessionId === switchedNativeId)
+      .map((row) => row.params.modelId);
+    expect(restoredModels).toEqual(['gemini-4-hydrogen-high', 'gemini-4-hydrogen-high']);
   });
 });

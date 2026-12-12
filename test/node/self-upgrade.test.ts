@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTROLLED_NODE_UPGRADE_HEALTH } from '../../shared/controlled-node-service.js';
+import { DAEMON_UPGRADE_BLOCK_REASON } from '../../shared/daemon-upgrade.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
 import {
@@ -798,6 +799,120 @@ describe('controlled-node self-upgrade', () => {
       sha256,
     });
     expect(nextJournal.stagedReceipt.stagedIdentity.size).toBe(bytes.length);
+  });
+
+  it('defers before handoff, cleans staging, and omits scheduling when canHandoff returns false after handoff_ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-self-upgrade-canhandoff-'));
+    dirs.push(dir);
+    const bytes = Buffer.from('new controlled node exe');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const helperBytes = Buffer.from('new open computer use helper');
+    const helperSha256 = createHash('sha256').update(helperBytes).digest('hex');
+    const workerBytes = Buffer.from('same-release remote desktop worker');
+    const virtualDisplayBytes = Buffer.from('same-release virtual display archive');
+    const workerManifest = Buffer.from(JSON.stringify({
+      manifestVersion: 2,
+      workerVersion: '2026.7.1',
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      ipcVersion: 1,
+      os: 'win32',
+      arch: 'x64',
+      fileName: REMOTE_DESKTOP_WORKER_FILENAME,
+      size: workerBytes.length,
+      sha256: createHash('sha256').update(workerBytes).digest('hex'),
+      authenticodeSignerSha256: WINDOWS_SIGNER_SHA256,
+      libwebrtcRevision: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.libwebrtcRevision,
+      virtualDisplay: {
+        archiveFileName: 'imcodes-virtual-display.zip',
+        packageManifestFileName: 'imcodes-virtual-display.manifest.json',
+        size: virtualDisplayBytes.length,
+        sha256: createHash('sha256').update(virtualDisplayBytes).digest('hex'),
+      },
+      toolchain: {
+        msvc: '14.44',
+        windowsSdk: '10.0.26100.0',
+        cmake: 'not-used-gn',
+        ninja: '1.13.1',
+        depotTools: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.depotToolsRevision,
+      },
+    }));
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes('asset=computer-use-helper')) {
+        return new Response(helperBytes, {
+          status: 200,
+          headers: {
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: helperSha256,
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(helperBytes.length),
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: 'open-computer-use.exe',
+          },
+        });
+      }
+      if (url.includes('asset=remote-desktop-virtual-display')) {
+        return new Response(virtualDisplayBytes, {
+          status: 200,
+          headers: {
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: createHash('sha256').update(virtualDisplayBytes).digest('hex'),
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(virtualDisplayBytes.length),
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: 'imcodes-virtual-display.zip',
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '2026.7.1',
+          },
+        });
+      }
+      if (url.includes('asset=remote-desktop-worker')) {
+        const isManifest = url.includes('asset=remote-desktop-worker-manifest');
+        const body = isManifest ? workerManifest : workerBytes;
+        return new Response(body, {
+          status: 200,
+          headers: {
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: createHash('sha256').update(body).digest('hex'),
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(body.length),
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: isManifest
+              ? `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`
+              : REMOTE_DESKTOP_WORKER_FILENAME,
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '2026.7.1',
+          },
+        });
+      }
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(bytes.length),
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: 'imcodes-node.exe',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '2026.7.1',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256]: WINDOWS_SIGNER_SHA256,
+        },
+      });
+    });
+
+    const scheduleWindowsUpgrade = vi.fn();
+    let allowHandoff = true;
+    const result = await startControlledNodeSelfUpgrade(credential, '2026.7.1', {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      platform: 'win32',
+      arch: 'x64',
+      execPath: join(dir, 'ProgramData', 'imcodes-node.exe'),
+      journalPath: join(dir, 'install-journal.json'),
+      tmpdir: () => dir,
+      writeUpgradeFile: async (path, content, opts) => {
+        if (String(path).endsWith('upgrade-task.xml')) {
+          allowHandoff = false; // Simulate RD becoming active right before/during handoff_ready!
+        }
+        return writeFile(path, content, opts as never);
+      },
+      scheduleWindowsUpgrade,
+      canHandoff: () => allowHandoff,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      deferred: true,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      targetVersion: '2026.7.1',
+    });
+    expect(scheduleWindowsUpgrade).not.toHaveBeenCalled();
+    expect(activeControlledNodeUpgradeDirsForTests.size).toBe(0);
+    expect((await readdir(dir)).filter((name) => name.startsWith(CONTROLLED_NODE_UPGRADE_DIR_PREFIX))).toEqual([]);
   });
 
   describe('withArtifactDownloadRetries', () => {
@@ -2683,6 +2798,18 @@ describe('refreshControlledNodeRemoteDesktopWorker lightweight precheck', () => 
       fetchImpl: vi.fn(async () => new Response(null, { status: 501 })) as typeof fetch,
     });
     expect(probe501).toEqual({ status: 'unsupported', httpStatus: 501 });
+
+    const seenProbeArch: Array<string | null> = [];
+    await probeControlledNodeArtifactMetadata({
+      credential,
+      target: { os: 'mac', arch: 'universal' },
+      runtimeArch: 'x64',
+      fetchImpl: vi.fn(async (_url: string, init?: RequestInit) => {
+        seenProbeArch.push(new Headers(init?.headers).get(CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH));
+        return new Response(null, { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    expect(seenProbeArch).toEqual(['x64']);
   });
 
   it('follows HTTPS 302 external redirects using origin metadata headers and strips auth headers cross-origin', async () => {

@@ -1,0 +1,1943 @@
+//! Windows Session 0 -> Console Session `LocalSystem` (`S-1-5-18`) launcher.
+//!
+//! When `imcodes-edge` runs as a `LocalSystem` service inside Session 0, it
+//! resolves the target interactive console session using the same priority as
+//! `StartSystemInSession` in `src/node/windows-user-session.ts`:
+//! 1. Active interactive user session (`WTSActive` with user token, preferring
+//!    `WTSGetActiveConsoleSessionId`), or connected/console session with user token,
+//!    launched on `winsta0\default`.
+//! 2. Single disconnected user session (`WTSDisconnected` with user token),
+//!    reconnected to the console via `tscon.exe <sid> /dest:console` and launched
+//!    on `winsta0\default`.
+//! 3. Fallback to `WTSGetActiveConsoleSessionId` on `winsta0\Winlogon` with
+//!    `--secure-console` when no interactive/disconnected user session exists.
+//!
+//! The worker runs as duplicated `LocalSystem` (`S-1-5-18`) with `TokenSessionId`
+//! bound to the resolved console session so a single worker can inject input across
+//! elevated/UAC/firewall windows and follow `Default` <-> `Winlogon` desktop
+//! transitions cleanly. The Named Pipe server uses a strict protected DACL
+//! granting access only to `SYSTEM` (`SY`) and `Administrators` (`BA`). Outside
+//! Session 0 (`ProcessIdToSessionId != 0`), callers fall back to `tokio::process::Command`.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const ACTIVE_USER_DESKTOP: &str = r"winsta0\default";
+pub const WINLOGON_DESKTOP: &str = r"winsta0\Winlogon";
+pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+pub const SYSTEM_PIPE_SECURITY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+pub const WINDOWS_RD_FIREWALL_RULE_NAME: &str = "imcodes-remote-desktop-worker";
+pub const WINDOWS_RD_FIREWALL_RULE_DESCRIPTION: &str = "IM.codes Remote Desktop Worker";
+pub const WINDOWS_RD_FIREWALL_TIMEOUT: Duration = Duration::from_secs(8);
+pub const WORKER_LOG_FILENAME: &str = "remote-desktop-worker.log";
+pub const WORKER_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const WORKER_LOG_MAX_BACKUPS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WtsSessionState {
+    Active,
+    Connected,
+    Disconnected,
+    Other(u32),
+}
+
+impl WtsSessionState {
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Active,
+            1 => Self::Connected,
+            4 => Self::Disconnected,
+            other => Self::Other(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WtsSessionCandidate {
+    pub session_id: u32,
+    pub state: WtsSessionState,
+    pub has_user_token: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleSessionPlan {
+    /// Interactive or console-attached session: launch `LocalSystem` on `winsta0\default`.
+    InteractiveDefault { session_id: u32 },
+    /// Disconnected single-user session: run `tscon <sid> /dest:console`, then launch on `winsta0\default`.
+    ReconnectDisconnectedToDefault { session_id: u32 },
+    /// No interactive or disconnected user session: launch on `winsta0\Winlogon` with `--secure-console`.
+    SecureConsoleWinlogon { session_id: u32 },
+}
+
+impl ConsoleSessionPlan {
+    pub fn session_id(self) -> u32 {
+        match self {
+            Self::InteractiveDefault { session_id }
+            | Self::ReconnectDisconnectedToDefault { session_id }
+            | Self::SecureConsoleWinlogon { session_id } => session_id,
+        }
+    }
+
+    pub fn desktop(self) -> &'static str {
+        match self {
+            Self::InteractiveDefault { .. } | Self::ReconnectDisconnectedToDefault { .. } => {
+                ACTIVE_USER_DESKTOP
+            }
+            Self::SecureConsoleWinlogon { .. } => WINLOGON_DESKTOP,
+        }
+    }
+
+    pub fn secure_console(self) -> bool {
+        matches!(self, Self::SecureConsoleWinlogon { .. })
+    }
+
+    pub fn requires_tscon_reconnect(self) -> bool {
+        matches!(self, Self::ReconnectDisconnectedToDefault { .. })
+    }
+}
+
+fn is_valid_session_id(sid: u32) -> bool {
+    sid > 0 && sid != 0xFFFF_FFFF
+}
+
+/// Pure, cross-platform Windows console session planner matching
+/// `src/node/windows-user-session.ts` (`TryInteractiveSessionId` ->
+/// `TryDisconnectedUserSessionId` -> `WTSGetActiveConsoleSessionId` Winlogon fallback).
+pub fn select_console_session_plan(
+    sessions: &[WtsSessionCandidate],
+    active_console_session_id: u32,
+) -> Result<ConsoleSessionPlan, String> {
+    let valid_console = is_valid_session_id(active_console_session_id);
+    let mut active_candidate: Option<u32> = None;
+    let mut active_ambiguous = false;
+    let mut console_candidate: Option<u32> = None;
+
+    for &s in sessions {
+        if s.session_id == 0 || !s.has_user_token {
+            continue;
+        }
+        if valid_console
+            && s.session_id == active_console_session_id
+            && s.state == WtsSessionState::Active
+        {
+            return Ok(ConsoleSessionPlan::InteractiveDefault {
+                session_id: s.session_id,
+            });
+        }
+        if s.state == WtsSessionState::Active {
+            match active_candidate {
+                Some(prev) if prev != s.session_id => active_ambiguous = true,
+                None => active_candidate = Some(s.session_id),
+                _ => {}
+            }
+        }
+        if valid_console
+            && s.session_id == active_console_session_id
+            && matches!(
+                s.state,
+                WtsSessionState::Connected | WtsSessionState::Disconnected
+            )
+            && console_candidate.is_none()
+        {
+            console_candidate = Some(s.session_id);
+        }
+    }
+
+    if active_ambiguous {
+        return Err("ambiguous_active_user_sessions".to_string());
+    }
+    if let Some(sid) = active_candidate {
+        return Ok(ConsoleSessionPlan::InteractiveDefault { session_id: sid });
+    }
+    if let Some(sid) = console_candidate {
+        return Ok(ConsoleSessionPlan::InteractiveDefault { session_id: sid });
+    }
+
+    let mut disconnected_candidate: Option<u32> = None;
+    for &s in sessions {
+        if s.session_id == 0 || s.state != WtsSessionState::Disconnected || !s.has_user_token {
+            continue;
+        }
+        if let Some(prev) = disconnected_candidate {
+            if prev != s.session_id {
+                return Err("ambiguous_disconnected_user_sessions".to_string());
+            }
+        } else {
+            disconnected_candidate = Some(s.session_id);
+        }
+    }
+    if let Some(sid) = disconnected_candidate {
+        return Ok(ConsoleSessionPlan::ReconnectDisconnectedToDefault { session_id: sid });
+    }
+
+    if valid_console {
+        return Ok(ConsoleSessionPlan::SecureConsoleWinlogon {
+            session_id: active_console_session_id,
+        });
+    }
+
+    Err("no_target_desktop_session".to_string())
+}
+
+/// Evaluates whether `caller_sid` is permitted to connect when the RD worker
+/// runs as `LocalSystem` under `SYSTEM_PIPE_SECURITY_SDDL` (`SY` + `BA` only).
+#[allow(dead_code)]
+pub fn is_authorized_system_pipe_principal(caller_sid: &str) -> bool {
+    caller_sid == LOCAL_SYSTEM_SID || caller_sid == "S-1-5-32-544"
+}
+
+pub fn worker_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("logs").join(WORKER_LOG_FILENAME)
+}
+
+fn rotate_worker_log_if_oversized(log_path: &Path) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() < WORKER_LOG_MAX_BYTES {
+        return;
+    }
+    for idx in (1..=WORKER_LOG_MAX_BACKUPS).rev() {
+        let dst = log_path.with_extension(format!("log.{idx}"));
+        let src = if idx == 1 {
+            log_path.to_path_buf()
+        } else {
+            log_path.with_extension(format!("log.{}", idx - 1))
+        };
+        if src.exists() {
+            let _ = fs::remove_file(&dst);
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+}
+
+/// Opens `<state_dir>\logs\remote-desktop-worker.log` for append with Windows
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`0x7`) so log
+/// rotation and self-upgrade file operations are never blocked.
+pub fn open_worker_log_file_for_stdio(log_path: &Path) -> Result<File, String> {
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("worker_log_mkdir:{e}"))?;
+    }
+    rotate_worker_log_if_oversized(log_path);
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        opts.share_mode(FILE_SHARE_ALL);
+    }
+    opts.open(log_path)
+        .map_err(|e| format!("worker_log_open:{e}"))
+}
+
+/// Appends one bounded JSONL diagnostic event from the host daemon directly into
+/// `<state_dir>\logs\remote-desktop-worker.log` without inheriting any cross-session
+/// file handles into the child worker process.
+pub fn append_worker_diagnostic_event(state_dir: &Path, event: &str, details: serde_json::Value) {
+    let log_path = worker_log_path(state_dir);
+    let Ok(mut file) = open_worker_log_file_for_stdio(&log_path) else {
+        return;
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::json!(1));
+    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
+    obj.insert("event".to_string(), serde_json::json!(event));
+    if let serde_json::Value::Object(extra) = details {
+        for (k, v) in extra {
+            if !matches!(k.as_str(), "version" | "timestampMs" | "event") {
+                obj.insert(k, v);
+            }
+        }
+    }
+    if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRuleSnapshot {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub program: Option<String>,
+    pub direction_inbound: bool,
+    pub action_allow: bool,
+    pub enabled: bool,
+    pub profile_any: bool,
+    pub protocol_any: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallPlan {
+    pub remove_rule_names: Vec<String>,
+    pub ensure_allow_rule: bool,
+    pub allow_rule_name: String,
+    pub blocking_admin_conflicts: Vec<String>,
+}
+
+pub fn normalize_windows_exe_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let replaced = trimmed.replace('/', "\\");
+    if replaced.len() > 3 && replaced.ends_with('\\') {
+        replaced.trim_end_matches('\\').to_string()
+    } else {
+        replaced
+    }
+}
+
+pub fn is_query_user_rule_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tcp query user{") || lower.starts_with("udp query user{")
+}
+
+pub fn is_imcodes_managed_rule_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == WINDOWS_RD_FIREWALL_RULE_NAME {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix("imcodes-remote-desktop-worker-") {
+        return suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn fnv1a_32_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.to_ascii_lowercase().as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Path-scoped Windows Defender Firewall reconciliation planner:
+/// - Never selects or removes rules whose `program` differs from `target_exe`
+///   (even if `name` or `display_name` collides with `imcodes-remote-desktop-worker`).
+/// - Removes only (a) Windows auto-generated `Query User` rules (`TCP/UDP Query User{...}`)
+///   and (b) IM.codes' own stale/misconfigured managed rules matching `target_exe`.
+/// - Preserves any custom non-`Query User` administrator deny rule matching `target_exe`
+///   and records it in `blocking_admin_conflicts` without overriding it.
+pub fn plan_windows_firewall_reconcile(
+    rules: &[FirewallRuleSnapshot],
+    target_exe: &str,
+) -> FirewallPlan {
+    let norm_target = normalize_windows_exe_path(target_exe);
+    let mut remove_rule_names = Vec::new();
+    let mut blocking_admin_conflicts = Vec::new();
+    let mut has_valid_managed_allow = false;
+    let mut other_exe_owns_base_name = false;
+
+    for rule in rules {
+        let same_exe = rule
+            .program
+            .as_deref()
+            .map(|p| normalize_windows_exe_path(p).eq_ignore_ascii_case(&norm_target))
+            .unwrap_or(false);
+
+        if !same_exe {
+            if rule.name.eq_ignore_ascii_case(WINDOWS_RD_FIREWALL_RULE_NAME) {
+                other_exe_owns_base_name = true;
+            }
+            continue;
+        }
+
+        if is_query_user_rule_name(&rule.name) {
+            remove_rule_names.push(rule.name.clone());
+            continue;
+        }
+
+        let is_managed = is_imcodes_managed_rule_name(&rule.name)
+            && (rule.action_allow || rule.description == WINDOWS_RD_FIREWALL_RULE_DESCRIPTION);
+        if is_managed {
+            let exact_allow = rule.direction_inbound
+                && rule.action_allow
+                && rule.enabled
+                && rule.profile_any
+                && rule.protocol_any;
+            if exact_allow && !has_valid_managed_allow {
+                has_valid_managed_allow = true;
+            } else {
+                remove_rule_names.push(rule.name.clone());
+            }
+            continue;
+        }
+
+        if !rule.action_allow && rule.direction_inbound && rule.enabled {
+            let conflict_id = if !rule.name.is_empty() {
+                rule.name.clone()
+            } else {
+                rule.display_name.clone()
+            };
+            blocking_admin_conflicts.push(conflict_id);
+        }
+    }
+
+    let allow_rule_name = if other_exe_owns_base_name {
+        format!(
+            "{WINDOWS_RD_FIREWALL_RULE_NAME}-{}",
+            fnv1a_32_hex(&norm_target)
+        )
+    } else {
+        WINDOWS_RD_FIREWALL_RULE_NAME.to_string()
+    };
+
+    let ensure_allow_rule = !has_valid_managed_allow && blocking_admin_conflicts.is_empty();
+
+    FirewallPlan {
+        remove_rule_names,
+        ensure_allow_rule,
+        allow_rule_name,
+        blocking_admin_conflicts,
+    }
+}
+
+/// Static PowerShell script used by `ensure_windows_rd_firewall_allowed`.
+/// Receives the target binary path via `IMCODES_FW_EXE` env var (no string interpolation).
+/// Never removes rules by shared display name across different programs and preserves any
+/// explicit non-`Query User` administrator deny rules while logging conflicts.
+pub fn build_windows_firewall_ensure_script() -> &'static str {
+    r#"$ErrorActionPreference = 'SilentlyContinue'
+$exeRaw = $env:IMCODES_FW_EXE
+if ([string]::IsNullOrWhiteSpace($exeRaw)) { exit 0 }
+$exe = [System.IO.Path]::GetFullPath($exeRaw).Trim().Trim('"').TrimEnd('\')
+$ruleName = 'imcodes-remote-desktop-worker'
+$ruleDesc = 'IM.codes Remote Desktop Worker'
+
+try {
+  Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" | ForEach-Object {
+    $cl = $_.CommandLine
+    if ($cl -and ($cl -imatch 'FirewallControlPanel\.dll') -and ($cl -imatch 'imcodes-remote-desktop-worker')) {
+      Stop-Process -Id $_.ProcessId -Force
+    }
+  }
+} catch {}
+
+try {
+  Import-Module NetSecurity -ErrorAction Stop
+  $filters = @(Get-NetFirewallApplicationFilter -ErrorAction Stop)
+  $sameExeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $otherExeOwnsBaseName = $false
+  foreach ($f in $filters) {
+    $p = $f.Program
+    if (-not $p) { continue }
+    $np = [System.Environment]::ExpandEnvironmentVariables($p).Trim().Trim('"')
+    try { $np = [System.IO.Path]::GetFullPath($np).TrimEnd('\') } catch {}
+    $id = [string]$f.InstanceID
+    if ([string]::Equals($np, $exe, [System.StringComparison]::OrdinalIgnoreCase)) {
+      [void]$sameExeIds.Add($id)
+    } elseif ([string]::Equals($id, $ruleName, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $otherExeOwnsBaseName = $true
+    }
+  }
+
+  $hasValidAllow = $false
+  $hasAdminConflict = $false
+  $removeIds = New-Object 'System.Collections.Generic.List[string]'
+
+  foreach ($id in $sameExeIds) {
+    $r = Get-NetFirewallRule -Name $id -ErrorAction SilentlyContinue
+    if (-not $r) { continue }
+    $isQueryUser = ($r.Name -imatch '^(TCP|UDP) Query User\{')
+    $isManaged = ($r.Name -imatch '^imcodes-remote-desktop-worker(-[0-9a-f]{8})?$') -and ($r.Action -eq 'Allow' -or [string]::Equals($r.Description, $ruleDesc, [System.StringComparison]::Ordinal))
+    if ($isQueryUser) {
+      $removeIds.Add($r.Name)
+    } elseif ($isManaged) {
+      $pf = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $r -ErrorAction SilentlyContinue
+      $protoAny = ($null -ne $pf -and [string]::Equals([string]$pf.Protocol, 'Any', [System.StringComparison]::OrdinalIgnoreCase))
+      $profileStr = [string]$r.Profile
+      $profileAny = ($profileStr -imatch 'Any') -or (($profileStr -imatch 'Domain') -and ($profileStr -imatch 'Private') -and ($profileStr -imatch 'Public'))
+      $exact = ($r.Direction -eq 'Inbound') -and ($r.Action -eq 'Allow') -and ($r.Enabled -eq 'True') -and $profileAny -and $protoAny
+      if ($exact -and (-not $hasValidAllow)) {
+        $hasValidAllow = $true
+      } else {
+        $removeIds.Add($r.Name)
+      }
+    } elseif (($r.Action -eq 'Block') -and ($r.Direction -eq 'Inbound') -and ($r.Enabled -eq 'True')) {
+      $hasAdminConflict = $true
+      [Console]::Error.WriteLine(('IMCODES_FW_CONFLICT:' + $r.Name))
+    }
+  }
+
+  foreach ($rid in $removeIds) {
+    Remove-NetFirewallRule -Name $rid -ErrorAction SilentlyContinue
+  }
+
+  if ((-not $hasValidAllow) -and (-not $hasAdminConflict)) {
+    $targetRuleName = if ($otherExeOwnsBaseName) {
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($exe.ToLowerInvariant())
+      $hash = ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+      $ruleName + '-' + $hash.Substring(0, 8)
+    } else {
+      $ruleName
+    }
+    New-NetFirewallRule -Name $targetRuleName -DisplayName $ruleName -Description $ruleDesc -Direction Inbound -Action Allow -Profile Any -Protocol Any -Program $exe -Enabled True -ErrorAction Stop | Out-Null
+  }
+} catch {
+  [Console]::Error.WriteLine(('IMCODES_FW_ERROR:' + $_.Exception.Message))
+}
+exit 0"#
+}
+
+#[cfg(windows)]
+pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
+    if worker_exe.as_os_str().is_empty() {
+        return;
+    }
+    let ps_path = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let exe_program = if ps_path.is_file() {
+        ps_path
+    } else {
+        PathBuf::from("powershell.exe")
+    };
+    let mut cmd = tokio::process::Command::new(exe_program);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        build_windows_firewall_ensure_script(),
+    ])
+    .env("IMCODES_FW_EXE", worker_exe.as_os_str())
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .creation_flags(0x0800_0000);
+
+    match tokio::time::timeout(WINDOWS_RD_FIREWALL_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if line.starts_with("IMCODES_FW_CONFLICT:") || line.starts_with("IMCODES_FW_ERROR:") {
+                    eprintln!(
+                        "[imcodes-edge][rd-firewall] {line} worker={}",
+                        worker_exe.display()
+                    );
+                }
+            }
+            if !out.status.success() {
+                eprintln!(
+                    "[imcodes-edge][rd-firewall] non-fatal exit code={:?} worker={}",
+                    out.status.code(),
+                    worker_exe.display()
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[imcodes-edge][rd-firewall] non-fatal spawn error={err} worker={}",
+                worker_exe.display()
+            );
+        }
+        Err(_) => {
+            eprintln!(
+                "[imcodes-edge][rd-firewall] non-fatal timeout worker={}",
+                worker_exe.display()
+            );
+        }
+    }
+}
+
+/// Validates that `user_sid` is a concrete Windows user account SID safe for SDDL
+/// embedding and rejects wildcard/group/service SIDs (`S-1-1-0`, `S-1-5-11`,
+/// `S-1-5-4`, `S-1-5-18`, `S-1-5-19`, `S-1-5-20`, `S-1-5-32-*`) as well as
+/// malformed/injection strings.
+pub fn validate_user_sid_for_sddl(user_sid: &str) -> Result<&str, String> {
+    if !user_sid.starts_with("S-1-") {
+        return Err("invalid_user_sid_prefix".to_string());
+    }
+    let rest = &user_sid["S-1-".len()..];
+    if rest.is_empty() {
+        return Err("invalid_user_sid_empty".to_string());
+    }
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("invalid_user_sid_characters".to_string());
+    }
+    if parts.len() < 4 || parts[0] == "32" {
+        return Err("disallowed_non_user_sid".to_string());
+    }
+    if user_sid == "S-1-5-11"
+        || user_sid == "S-1-1-0"
+        || user_sid == "S-1-5-4"
+        || user_sid == "S-1-5-18"
+        || user_sid == "S-1-5-19"
+        || user_sid == "S-1-5-20"
+        || user_sid.starts_with("S-1-5-32-")
+    {
+        return Err("disallowed_broad_or_service_sid".to_string());
+    }
+    Ok(user_sid)
+}
+
+/// Builds a protected Named Pipe DACL (`D:P`) granting Full access to SYSTEM (`SY`)
+/// and Builtin Administrators (`BA`) and Read+Write (`GRGW`) strictly to the resolved
+/// active interactive user SID (`user_sid`). Never grants access to `*S-1-5-11` or `WD`.
+pub fn build_pipe_security_sddl(user_sid: &str) -> Result<String, String> {
+    let valid_sid = validate_user_sid_for_sddl(user_sid)?;
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{valid_sid})"
+    ))
+}
+
+/// Evaluates whether `candidate_sid` is authorized to connect to a pipe protected for
+/// `expected_user_sid` (used by isolated fixture tests and pre-handshake checks).
+#[allow(dead_code)]
+pub fn is_authorized_pipe_principal(expected_user_sid: &str, candidate_sid: &str) -> bool {
+    validate_user_sid_for_sddl(expected_user_sid).is_ok()
+        && validate_user_sid_for_sddl(candidate_sid).is_ok()
+        && expected_user_sid == candidate_sid
+}
+
+/// Quotes one argument according to Windows `CommandLineToArgvW` rules.
+pub fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes =
+        arg.is_empty() || arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub fn build_worker_command_line(
+    worker_exe: &Path,
+    pipe_path: &str,
+    nonce: &str,
+    secure_console: bool,
+) -> String {
+    let exe_str = worker_exe.to_string_lossy();
+    if secure_console {
+        format!(
+            "{} --pipe {} --nonce {} --secure-console",
+            quote_windows_arg(&exe_str),
+            quote_windows_arg(pipe_path),
+            quote_windows_arg(nonce),
+        )
+    } else {
+        format!(
+            "{} --pipe {} --nonce {}",
+            quote_windows_arg(&exe_str),
+            quote_windows_arg(pipe_path),
+            quote_windows_arg(nonce),
+        )
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::{
+        build_worker_command_line, quote_windows_arg, select_console_session_plan,
+        validate_user_sid_for_sddl, ConsoleSessionPlan, WtsSessionCandidate, WtsSessionState,
+        LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
+    };
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    type BOOL = i32;
+    type DWORD = u32;
+    type WORD = u16;
+    type HANDLE = *mut c_void;
+    type LPVOID = *mut c_void;
+    type HLOCAL = *mut c_void;
+    type LPWSTR = *mut u16;
+    type LPCWSTR = *const u16;
+    type PVOID = *mut c_void;
+
+    const TOKEN_ALL_ACCESS: DWORD = 0x000F_01FF;
+    const SECURITY_IMPERSONATION: i32 = 2;
+    const TOKEN_PRIMARY: i32 = 1;
+    const TOKEN_USER_CLASS: i32 = 1;
+    const TOKEN_SESSION_ID_CLASS: i32 = 12;
+    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+    const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+    const SW_HIDE: WORD = 0;
+    const SW_SHOWNORMAL: WORD = 1;
+    const INFINITE: DWORD = 0xFFFF_FFFF;
+    const WAIT_TIMEOUT: DWORD = 0x0000_0102;
+    const SDDL_REVISION_1: DWORD = 1;
+    const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WTS_SESSION_INFOW {
+        SessionId: DWORD,
+        pWinStationName: LPWSTR,
+        State: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct SECURITY_ATTRIBUTES {
+        nLength: DWORD,
+        lpSecurityDescriptor: LPVOID,
+        bInheritHandle: BOOL,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct STARTUPINFOW {
+        cb: DWORD,
+        lpReserved: LPWSTR,
+        lpDesktop: LPWSTR,
+        lpTitle: LPWSTR,
+        dwX: DWORD,
+        dwY: DWORD,
+        dwXSize: DWORD,
+        dwYSize: DWORD,
+        dwXCountChars: DWORD,
+        dwYCountChars: DWORD,
+        dwFillAttribute: DWORD,
+        dwFlags: DWORD,
+        wShowWindow: WORD,
+        cbReserved2: WORD,
+        lpReserved2: *mut u8,
+        hStdInput: HANDLE,
+        hStdOutput: HANDLE,
+        hStdError: HANDLE,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct PROCESS_INFORMATION {
+        hProcess: HANDLE,
+        hThread: HANDLE,
+        dwProcessId: DWORD,
+        dwThreadId: DWORD,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> HANDLE;
+        fn GetCurrentProcessId() -> DWORD;
+        fn CloseHandle(hObject: HANDLE) -> BOOL;
+        fn LocalFree(hMem: HLOCAL) -> HLOCAL;
+        fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
+        fn WTSGetActiveConsoleSessionId() -> DWORD;
+        fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+        fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+        fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            ProcessHandle: HANDLE,
+            DesiredAccess: DWORD,
+            TokenHandle: *mut HANDLE,
+        ) -> BOOL;
+        fn DuplicateTokenEx(
+            hExistingToken: HANDLE,
+            dwDesiredAccess: DWORD,
+            lpTokenAttributes: *const c_void,
+            ImpersonationLevel: i32,
+            TokenType: i32,
+            phNewToken: *mut HANDLE,
+        ) -> BOOL;
+        fn GetTokenInformation(
+            TokenHandle: HANDLE,
+            TokenInformationClass: i32,
+            TokenInformation: LPVOID,
+            TokenInformationLength: DWORD,
+            ReturnLength: *mut DWORD,
+        ) -> BOOL;
+        fn SetTokenInformation(
+            TokenHandle: HANDLE,
+            TokenInformationClass: i32,
+            TokenInformation: *const c_void,
+            TokenInformationLength: DWORD,
+        ) -> BOOL;
+        fn ConvertSidToStringSidW(Sid: *const c_void, StringSid: *mut LPWSTR) -> BOOL;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: LPCWSTR,
+            StringSDRevision: DWORD,
+            SecurityDescriptor: *mut LPVOID,
+            SecurityDescriptorSize: *mut DWORD,
+        ) -> BOOL;
+        fn CreateProcessAsUserW(
+            hToken: HANDLE,
+            lpApplicationName: LPCWSTR,
+            lpCommandLine: LPWSTR,
+            lpProcessAttributes: *const c_void,
+            lpThreadAttributes: *const c_void,
+            bInheritHandles: BOOL,
+            dwCreationFlags: DWORD,
+            lpEnvironment: LPVOID,
+            lpCurrentDirectory: LPCWSTR,
+            lpStartupInfo: *mut STARTUPINFOW,
+            lpProcessInformation: *mut PROCESS_INFORMATION,
+        ) -> BOOL;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSEnumerateSessionsW(
+            hServer: HANDLE,
+            Reserved: DWORD,
+            Version: DWORD,
+            ppSessionInfo: *mut *mut WTS_SESSION_INFOW,
+            pCount: *mut DWORD,
+        ) -> BOOL;
+        fn WTSFreeMemory(pMemory: PVOID);
+        fn WTSQueryUserToken(SessionId: DWORD, phToken: *mut HANDLE) -> BOOL;
+    }
+
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateEnvironmentBlock(
+            lpEnvironment: *mut LPVOID,
+            hToken: HANDLE,
+            bInherit: BOOL,
+        ) -> BOOL;
+        fn DestroyEnvironmentBlock(lpEnvironment: LPVOID) -> BOOL;
+    }
+
+    /// RAII wrapper around a Win32 `HANDLE` stored as `usize` so handles can safely
+    /// cross async / `spawn_blocking` boundaries and always close on drop.
+    pub struct OwnedHandle(usize);
+
+    impl OwnedHandle {
+        fn from_raw(handle: HANDLE) -> Option<Self> {
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self(handle as usize))
+            }
+        }
+
+        fn as_raw(&self) -> HANDLE {
+            self.0 as HANDLE
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0 as HANDLE);
+                }
+            }
+        }
+    }
+
+    struct LocalAllocGuard(HLOCAL);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct WtsMemoryGuard(PVOID);
+
+    impl Drop for WtsMemoryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WTSFreeMemory(self.0);
+                }
+            }
+        }
+    }
+
+    struct EnvBlockGuard(LPVOID);
+
+    impl Drop for EnvBlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct SystemSessionWorkerProcess {
+        process_handle: Arc<OwnedHandle>,
+        pid: u32,
+    }
+
+    impl SystemSessionWorkerProcess {
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn wait_exit(&self) {
+            unsafe {
+                let _ = WaitForSingleObject(self.process_handle.as_raw(), INFINITE);
+            }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                let _ = TerminateProcess(self.process_handle.as_raw(), 1);
+            }
+        }
+    }
+
+    /// Resolved console-session `LocalSystem` primary token (`TokenSessionId` set)
+    /// ready to protect the Named Pipe (`SY` + `BA`) and spawn
+    /// `imcodes-remote-desktop-worker.exe` on `winsta0\default` or `winsta0\Winlogon`.
+    pub struct PreparedSystemSessionLaunch {
+        primary_token: OwnedHandle,
+        plan: ConsoleSessionPlan,
+    }
+
+    impl PreparedSystemSessionLaunch {
+        pub fn plan(&self) -> ConsoleSessionPlan {
+            self.plan
+        }
+
+        pub fn create_secured_named_pipe(&self, pipe_path: &str) -> Result<NamedPipeServer, String> {
+            let sddl_wide = to_wide_null(SYSTEM_PIPE_SECURITY_SDDL);
+            let mut sd_ptr: LPVOID = ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd_ptr,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || sd_ptr.is_null() {
+                return Err(format!(
+                    "pipe_security_descriptor_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _sd_guard = LocalAllocGuard(sd_ptr);
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+                lpSecurityDescriptor: sd_ptr,
+                bInheritHandle: 0,
+            };
+            unsafe {
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create_with_security_attributes_raw(
+                        pipe_path,
+                        (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                    )
+            }
+            .map_err(|e| format!("named_pipe_create:{e}"))
+        }
+
+        /// Spawns the console-session worker using `CreateProcessAsUserW` with
+        /// `bInheritHandles = 0` (`FALSE`) as required by Windows across WTS sessions.
+        pub fn spawn_worker(
+            self,
+            worker_exe: &Path,
+            pipe_path: &str,
+            nonce: &str,
+        ) -> Result<SystemSessionWorkerProcess, String> {
+            let mut raw_env: LPVOID = ptr::null_mut();
+            let env_ok =
+                unsafe { CreateEnvironmentBlock(&mut raw_env, self.primary_token.as_raw(), 0) };
+            let env_guard = if env_ok != 0 && !raw_env.is_null() {
+                EnvBlockGuard(raw_env)
+            } else {
+                EnvBlockGuard(ptr::null_mut())
+            };
+
+            let mut desktop_wide = to_wide_null(self.plan.desktop());
+            let app_wide: Vec<u16> = worker_exe
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let cmd_str =
+                build_worker_command_line(worker_exe, pipe_path, nonce, self.plan.secure_console());
+            // CreateProcessAsUserW requires mutable UTF-16 lpCommandLine.
+            let mut cmd_wide = to_wide_null(&cmd_str);
+
+            let mut si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+                lpReserved: ptr::null_mut(),
+                lpDesktop: desktop_wide.as_mut_ptr(),
+                lpTitle: ptr::null_mut(),
+                dwX: 0,
+                dwY: 0,
+                dwXSize: 0,
+                dwYSize: 0,
+                dwXCountChars: 0,
+                dwYCountChars: 0,
+                dwFillAttribute: 0,
+                dwFlags: STARTF_USESHOWWINDOW,
+                wShowWindow: SW_HIDE,
+                cbReserved2: 0,
+                lpReserved2: ptr::null_mut(),
+                hStdInput: ptr::null_mut(),
+                hStdOutput: ptr::null_mut(),
+                hStdError: ptr::null_mut(),
+            };
+
+            let mut creation_flags = CREATE_NO_WINDOW;
+            if !env_guard.0.is_null() {
+                creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+
+            let mut pi = PROCESS_INFORMATION {
+                hProcess: ptr::null_mut(),
+                hThread: ptr::null_mut(),
+                dwProcessId: 0,
+                dwThreadId: 0,
+            };
+
+            // Microsoft CreateProcessAsUserW docs require bInheritHandles == FALSE across sessions.
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    self.primary_token.as_raw(),
+                    app_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    creation_flags,
+                    env_guard.0,
+                    ptr::null(),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "create_process_as_user_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+            let process_guard = OwnedHandle::from_raw(pi.hProcess)
+                .ok_or_else(|| "create_process_as_user_null_process_handle".to_string())?;
+
+            Ok(SystemSessionWorkerProcess {
+                process_handle: Arc::new(process_guard),
+                pid: pi.dwProcessId,
+            })
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn current_process_session_id() -> Result<u32, String> {
+        let mut sid: DWORD = 0;
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+        if ok == 0 {
+            return Err(format!(
+                "process_id_to_session_id_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(sid)
+    }
+
+    fn has_user_token(session_id: u32) -> bool {
+        let mut token: HANDLE = ptr::null_mut();
+        let ok = unsafe { WTSQueryUserToken(session_id, &mut token) };
+        if ok == 0 {
+            return false;
+        }
+        let _guard = OwnedHandle::from_raw(token);
+        true
+    }
+
+    fn resolve_console_session_plan() -> Result<ConsoleSessionPlan, String> {
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
+        let mut count: DWORD = 0;
+        let ok = unsafe {
+            WTSEnumerateSessionsW(
+                WTS_CURRENT_SERVER_HANDLE,
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "wts_enumerate_sessions_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _mem_guard = WtsMemoryGuard(sessions_ptr.cast::<c_void>());
+
+        let raw_sessions = if count == 0 || sessions_ptr.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) }
+        };
+
+        let candidates: Vec<WtsSessionCandidate> = raw_sessions
+            .iter()
+            .map(|entry| {
+                let state = WtsSessionState::from_raw(entry.State);
+                let has_token = entry.SessionId > 0
+                    && matches!(
+                        state,
+                        WtsSessionState::Active
+                            | WtsSessionState::Connected
+                            | WtsSessionState::Disconnected
+                    )
+                    && has_user_token(entry.SessionId);
+                WtsSessionCandidate {
+                    session_id: entry.SessionId,
+                    state,
+                    has_user_token: has_token,
+                }
+            })
+            .collect();
+
+        let active_console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        select_console_session_plan(&candidates, active_console_sid)
+    }
+
+    fn reconnect_session_to_console(session_id: u32) -> Result<(), String> {
+        let tscon_path = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("tscon.exe");
+        let tscon_program = if tscon_path.is_file() {
+            tscon_path
+        } else {
+            PathBuf::from("tscon.exe")
+        };
+        let mut child = std::process::Command::new(tscon_program)
+            .args([session_id.to_string(), "/dest:console".to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed_to_start_session_reconnect:{e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "failed_to_reconnect_disconnected_user_session:{:?}",
+                        status.code()
+                    ));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("session_reconnect_timed_out".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("session_reconnect_wait_failed:{err}"));
+                }
+            }
+        }
+    }
+
+    fn extract_token_user_sid(token: &OwnedHandle) -> Result<String, String> {
+        let mut needed: DWORD = 0;
+        unsafe {
+            let _ = GetTokenInformation(
+                token.as_raw(),
+                TOKEN_USER_CLASS,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed < std::mem::size_of::<HANDLE>() as DWORD {
+            return Err(format!(
+                "get_token_user_size_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut returned: DWORD = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "get_token_user_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let sid_ptr = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<*const c_void>()) };
+        if sid_ptr.is_null() {
+            return Err("token_user_null_sid".to_string());
+        }
+
+        let mut wide_sid: LPWSTR = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(sid_ptr, &mut wide_sid) };
+        if ok == 0 || wide_sid.is_null() {
+            return Err(format!(
+                "convert_sid_to_string_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _sid_guard = LocalAllocGuard(wide_sid.cast::<c_void>());
+
+        let mut len = 0usize;
+        unsafe {
+            while *wide_sid.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(wide_sid, len);
+            String::from_utf16(slice).map_err(|_| "invalid_utf16_user_sid".to_string())
+        }
+    }
+
+    /// Prepares a `LocalSystem` (`S-1-5-18`) primary token bound via `TokenSessionId`
+    /// to the resolved target console session (`StartSystemInSession` contract).
+    /// Returns `Ok(None)` outside Session 0 so callers fall back to `tokio::process::Command`.
+    pub fn prepare_system_session_launch() -> Result<Option<PreparedSystemSessionLaunch>, String> {
+        if current_process_session_id()? != 0 {
+            return Ok(None);
+        }
+
+        let mut raw_proc_token: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut raw_proc_token)
+        };
+        if ok == 0 {
+            return Err(format!(
+                "open_process_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let proc_token = OwnedHandle::from_raw(raw_proc_token)
+            .ok_or_else(|| "open_process_token_null_handle".to_string())?;
+
+        let proc_sid = extract_token_user_sid(&proc_token)?;
+        if proc_sid != LOCAL_SYSTEM_SID {
+            return Err("console_session_worker_requires_localsystem".to_string());
+        }
+
+        let plan = resolve_console_session_plan()?;
+        if plan.requires_tscon_reconnect() {
+            reconnect_session_to_console(plan.session_id())?;
+        }
+
+        let mut raw_primary: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            DuplicateTokenEx(
+                proc_token.as_raw(),
+                TOKEN_ALL_ACCESS,
+                ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut raw_primary,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "duplicate_system_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let primary_token = OwnedHandle::from_raw(raw_primary)
+            .ok_or_else(|| "duplicate_system_token_null_handle".to_string())?;
+
+        let target_sid = plan.session_id();
+        let ok = unsafe {
+            SetTokenInformation(
+                primary_token.as_raw(),
+                TOKEN_SESSION_ID_CLASS,
+                (&target_sid as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as DWORD,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "set_token_session_id_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        Ok(Some(PreparedSystemSessionLaunch {
+            primary_token,
+            plan,
+        }))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WindowsHostLaunchOutcome {
+        Started,
+        RuntimeMissing,
+        Exited(i32),
+    }
+
+    pub fn is_service_process() -> bool {
+        if matches!(current_process_session_id(), Ok(0)) {
+            return true;
+        }
+        std::env::var("USERNAME")
+            .ok()
+            .map(|u| {
+                let upper = u.trim().to_ascii_uppercase();
+                upper == "SYSTEM" || upper.ends_with('$')
+            })
+            .unwrap_or(false)
+    }
+
+    /// Resolves an active interactive desktop session ID (`WTSActive` preferring
+    /// `WTSGetActiveConsoleSessionId`, or `WTSConnected` with user token).
+    pub fn resolve_active_desktop_user_session_id() -> Option<u32> {
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
+        let mut count: DWORD = 0;
+        let ok = unsafe {
+            WTSEnumerateSessionsW(
+                WTS_CURRENT_SERVER_HANDLE,
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let _mem_guard = WtsMemoryGuard(sessions_ptr.cast::<c_void>());
+        let raw_sessions = if count == 0 || sessions_ptr.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) }
+        };
+        let active_console = unsafe { WTSGetActiveConsoleSessionId() };
+
+        // Prefer active console session if it is active with a user token.
+        for entry in raw_sessions {
+            if entry.SessionId == active_console
+                && entry.SessionId > 0
+                && WtsSessionState::from_raw(entry.State) == WtsSessionState::Active
+                && has_user_token(entry.SessionId)
+            {
+                return Some(entry.SessionId);
+            }
+        }
+        for entry in raw_sessions {
+            if entry.SessionId > 0
+                && matches!(
+                    WtsSessionState::from_raw(entry.State),
+                    WtsSessionState::Active | WtsSessionState::Connected
+                )
+                && has_user_token(entry.SessionId)
+            {
+                return Some(entry.SessionId);
+            }
+        }
+        None
+    }
+
+    pub fn has_active_desktop_user_session() -> bool {
+        if !is_service_process() {
+            return true;
+        }
+        resolve_active_desktop_user_session_id().is_some()
+    }
+
+    fn prepare_active_user_primary_token() -> Result<(OwnedHandle, String), String> {
+        let session_id = resolve_active_desktop_user_session_id()
+            .ok_or_else(|| "no_active_windows_user_session".to_string())?;
+        let mut raw_user: HANDLE = ptr::null_mut();
+        let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_user) };
+        if ok == 0 {
+            return Err(format!(
+                "wts_query_user_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let user_token = OwnedHandle::from_raw(raw_user)
+            .ok_or_else(|| "wts_query_user_token_null".to_string())?;
+        let mut raw_primary: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            DuplicateTokenEx(
+                user_token.as_raw(),
+                TOKEN_ALL_ACCESS,
+                ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut raw_primary,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "duplicate_user_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let primary_token = OwnedHandle::from_raw(raw_primary)
+            .ok_or_else(|| "duplicate_user_token_null".to_string())?;
+        let user_sid = extract_token_user_sid(&primary_token)?;
+        validate_user_sid_for_sddl(&user_sid)?;
+        Ok((primary_token, user_sid))
+    }
+
+    pub fn spawn_in_active_user_session(
+        executable: &Path,
+        command_line: &str,
+        hidden: bool,
+    ) -> Result<(OwnedHandle, String), String> {
+        let (primary_token, user_sid) = prepare_active_user_primary_token()?;
+        let mut raw_env: LPVOID = ptr::null_mut();
+        let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
+        let env_guard = if env_ok != 0 && !raw_env.is_null() {
+            EnvBlockGuard(raw_env)
+        } else {
+            EnvBlockGuard(ptr::null_mut())
+        };
+        let mut desktop_wide = to_wide_null(r"winsta0\default");
+        let app_wide = to_wide_null(&executable.to_string_lossy());
+        let mut cmd_wide = to_wide_null(command_line);
+        let work_dir_wide = executable
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+
+        let mut si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+            lpReserved: ptr::null_mut(),
+            lpDesktop: desktop_wide.as_mut_ptr(),
+            lpTitle: ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+            cbReserved2: 0,
+            lpReserved2: ptr::null_mut(),
+            hStdInput: ptr::null_mut(),
+            hStdOutput: ptr::null_mut(),
+            hStdError: ptr::null_mut(),
+        };
+        let mut flags = if hidden { CREATE_NO_WINDOW } else { 0 };
+        if !env_guard.0.is_null() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let mut pi = PROCESS_INFORMATION {
+            hProcess: ptr::null_mut(),
+            hThread: ptr::null_mut(),
+            dwProcessId: 0,
+            dwThreadId: 0,
+        };
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                primary_token.as_raw(),
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                env_guard.0,
+                work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &mut si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "create_user_process_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+        let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| "create_user_process_null_handle".to_string())?;
+        Ok((proc_guard, user_sid))
+    }
+
+    pub fn launch_windows_user_host(
+        exe_path: &Path,
+        watch_ms: u64,
+        exit_runtime_missing: i32,
+    ) -> Result<WindowsHostLaunchOutcome, String> {
+        if is_service_process() {
+            let cmd_line = quote_windows_arg(&exe_path.to_string_lossy());
+            let (proc_guard, _) = spawn_in_active_user_session(exe_path, &cmd_line, false)?;
+            let wait_rc = unsafe { WaitForSingleObject(proc_guard.as_raw(), watch_ms as DWORD) };
+            if wait_rc == WAIT_TIMEOUT {
+                return Ok(WindowsHostLaunchOutcome::Started);
+            }
+            let mut code: DWORD = 0;
+            let got = unsafe { GetExitCodeProcess(proc_guard.as_raw(), &mut code) };
+            if got != 0 && code == 0 {
+                return Ok(WindowsHostLaunchOutcome::Started);
+            }
+            let signed = code as i32;
+            if signed == exit_runtime_missing {
+                return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+            }
+            return Ok(WindowsHostLaunchOutcome::Exited(signed));
+        }
+
+        let mut child = std::process::Command::new(exe_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn_host_failed:{e}"))?;
+        let deadline = Instant::now() + Duration::from_millis(watch_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(1);
+                    if code == 0 {
+                        return Ok(WindowsHostLaunchOutcome::Started);
+                    }
+                    if code == exit_runtime_missing {
+                        return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+                    }
+                    return Ok(WindowsHostLaunchOutcome::Exited(code));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Ok(WindowsHostLaunchOutcome::Started);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("wait_host_failed:{e}")),
+            }
+        }
+    }
+
+    pub fn grant_path_access_to_user_sid(path: &Path, user_sid: &str) -> Result<(), String> {
+        let valid_sid = validate_user_sid_for_sddl(user_sid)?;
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+        let sid_grant = format!("*{valid_sid}:F");
+        let status = std::process::Command::new(icacls)
+            .arg(path)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:F",
+                "/grant:r",
+                "*S-1-5-32-544:F",
+                "/grant:r",
+                &sid_grant,
+                "/Q",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("icacls_spawn:{e}"))?;
+        if !status.success() {
+            return Err(format!("icacls_failed:{}", status));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win32::{
+    grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
+    launch_windows_user_host, prepare_system_session_launch, spawn_in_active_user_session,
+    OwnedHandle, WindowsHostLaunchOutcome,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn resolves_console_session_plan_matching_start_system_in_session_contract() {
+        // 1. Active user session matching active console is chosen directly on winsta0\default.
+        let sessions = vec![
+            WtsSessionCandidate {
+                session_id: 0,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+            },
+            WtsSessionCandidate {
+                session_id: 2,
+                state: WtsSessionState::Disconnected,
+                has_user_token: true,
+            },
+            WtsSessionCandidate {
+                session_id: 1,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+            },
+        ];
+        let plan = select_console_session_plan(&sessions, 1).expect("active session 1");
+        assert_eq!(plan, ConsoleSessionPlan::InteractiveDefault { session_id: 1 });
+        assert_eq!(plan.desktop(), ACTIVE_USER_DESKTOP);
+        assert!(!plan.secure_console());
+        assert!(!plan.requires_tscon_reconnect());
+
+        // 2. Single active user session works even when active_console_session_id differs or is locked.
+        let single_active = vec![WtsSessionCandidate {
+            session_id: 3,
+            state: WtsSessionState::Active,
+            has_user_token: true,
+        }];
+        let plan2 = select_console_session_plan(&single_active, 0xFFFF_FFFF)
+            .expect("single active session allowed");
+        assert_eq!(plan2, ConsoleSessionPlan::InteractiveDefault { session_id: 3 });
+
+        // 3. Multiple active user sessions with invalid/non-matching console ID fail ambiguously.
+        let multi_active = vec![
+            WtsSessionCandidate {
+                session_id: 1,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+            },
+            WtsSessionCandidate {
+                session_id: 3,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+            },
+        ];
+        assert_eq!(
+            select_console_session_plan(&multi_active, 0xFFFF_FFFF).unwrap_err(),
+            "ambiguous_active_user_sessions"
+        );
+        assert_eq!(
+            select_console_session_plan(&multi_active, 3).unwrap(),
+            ConsoleSessionPlan::InteractiveDefault { session_id: 3 }
+        );
+
+        // 4. Connected console candidate with user token runs on winsta0\default without tscon.
+        let connected_console = vec![WtsSessionCandidate {
+            session_id: 2,
+            state: WtsSessionState::Connected,
+            has_user_token: true,
+        }];
+        let plan_conn = select_console_session_plan(&connected_console, 2).unwrap();
+        assert_eq!(
+            plan_conn,
+            ConsoleSessionPlan::InteractiveDefault { session_id: 2 }
+        );
+        assert!(!plan_conn.requires_tscon_reconnect());
+
+        // 5. Disconnected single user session (e.g. after mstsc) selects tscon reconnect to console.
+        let disconnected_non_console = vec![WtsSessionCandidate {
+            session_id: 4,
+            state: WtsSessionState::Disconnected,
+            has_user_token: true,
+        }];
+        let plan_disc = select_console_session_plan(&disconnected_non_console, 1).unwrap();
+        assert_eq!(
+            plan_disc,
+            ConsoleSessionPlan::ReconnectDisconnectedToDefault { session_id: 4 }
+        );
+        assert_eq!(plan_disc.desktop(), ACTIVE_USER_DESKTOP);
+        assert!(!plan_disc.secure_console());
+        assert!(plan_disc.requires_tscon_reconnect());
+
+        // Multiple disconnected user sessions fail closed so we never hijack another user's desktop.
+        let multi_disc = vec![
+            WtsSessionCandidate {
+                session_id: 4,
+                state: WtsSessionState::Disconnected,
+                has_user_token: true,
+            },
+            WtsSessionCandidate {
+                session_id: 5,
+                state: WtsSessionState::Disconnected,
+                has_user_token: true,
+            },
+        ];
+        assert_eq!(
+            select_console_session_plan(&multi_disc, 1).unwrap_err(),
+            "ambiguous_disconnected_user_sessions"
+        );
+
+        // 6. Lock/sign-in screen with no authenticated user session falls back to Winlogon + --secure-console.
+        let winlogon_only = vec![WtsSessionCandidate {
+            session_id: 1,
+            state: WtsSessionState::Connected,
+            has_user_token: false,
+        }];
+        let plan_wl = select_console_session_plan(&winlogon_only, 1).unwrap();
+        assert_eq!(
+            plan_wl,
+            ConsoleSessionPlan::SecureConsoleWinlogon { session_id: 1 }
+        );
+        assert_eq!(plan_wl.desktop(), WINLOGON_DESKTOP);
+        assert!(plan_wl.secure_console());
+        assert!(!plan_wl.requires_tscon_reconnect());
+
+        // 7. Invalid console ID and no candidates fails cleanly.
+        assert_eq!(
+            select_console_session_plan(&[], 0).unwrap_err(),
+            "no_target_desktop_session"
+        );
+        assert_eq!(
+            select_console_session_plan(&[], 0xFFFF_FFFF).unwrap_err(),
+            "no_target_desktop_session"
+        );
+    }
+
+    #[test]
+    fn system_pipe_sddl_grants_strictly_system_and_admins_and_rejects_ordinary_users() {
+        assert_eq!(SYSTEM_PIPE_SECURITY_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert!(is_authorized_system_pipe_principal("S-1-5-18"));
+        assert!(is_authorized_system_pipe_principal("S-1-5-32-544"));
+        for rejected in [
+            "S-1-5-21-1000000000-2000000000-3000000000-1001",
+            "S-1-5-11",
+            "S-1-1-0",
+            "S-1-5-19",
+            "S-1-5-20",
+            "",
+        ] {
+            assert!(!is_authorized_system_pipe_principal(rejected));
+        }
+
+        let user_sid = "S-1-5-21-1000000000-2000000000-3000000000-1001";
+        let other_sid = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let sddl = build_pipe_security_sddl(user_sid).expect("concrete user SID should pass");
+        assert!(sddl.starts_with(SYSTEM_PIPE_SECURITY_SDDL));
+        assert!(is_authorized_pipe_principal(user_sid, user_sid));
+        assert!(!is_authorized_pipe_principal(user_sid, other_sid));
+    }
+
+    #[test]
+    fn quotes_windows_worker_command_line_with_optional_secure_console() {
+        let exe = Path::new(r"C:\Program Files\IM.codes\imcodes-remote-desktop-worker.exe");
+        let pipe = r"\\.\pipe\imcodes-rd-1234";
+        let cmd_default = build_worker_command_line(exe, pipe, "abc_123", false);
+        assert_eq!(
+            cmd_default,
+            r#""C:\Program Files\IM.codes\imcodes-remote-desktop-worker.exe" --pipe \\.\pipe\imcodes-rd-1234 --nonce abc_123"#
+        );
+        assert!(!cmd_default.contains("--secure-console"));
+
+        let cmd_secure = build_worker_command_line(exe, pipe, "abc_123", true);
+        assert_eq!(
+            cmd_secure,
+            r#""C:\Program Files\IM.codes\imcodes-remote-desktop-worker.exe" --pipe \\.\pipe\imcodes-rd-1234 --nonce abc_123 --secure-console"#
+        );
+        assert_eq!(quote_windows_arg(r"a b\"), r#""a b\\""#);
+        assert_eq!(quote_windows_arg(r#"x"y"#), r#""x\"y""#);
+        assert_eq!(quote_windows_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn firewall_planner_preserves_custom_admin_deny_and_same_name_other_program_rules() {
+        let target_exe = r"C:\ProgramData\imcodes-node\remote-desktop-worker\win32-x64\imcodes-remote-desktop-worker.exe";
+        let unrelated_exe = r"D:\CorpTools\imcodes-remote-desktop-worker.exe";
+
+        // Case 1: Simulated table with:
+        // - Windows auto-generated Query User Block rules for our exact exe -> MUST remove
+        // - Unrelated program sharing the exact DisplayName AND Name -> MUST preserve untouched
+        // - Stale IM.codes rule on different profile -> MUST refresh via scoped path rule
+        let rules_with_query_user = vec![
+            FirewallRuleSnapshot {
+                name: format!("TCP Query User{{11111111-2222-3333-4444-555555555555}}{target_exe}"),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: String::new(),
+                program: Some(target_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: false,
+                protocol_any: false,
+            },
+            FirewallRuleSnapshot {
+                name: format!("UDP Query User{{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}}{target_exe}"),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: String::new(),
+                program: Some(target_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: false,
+                protocol_any: false,
+            },
+            FirewallRuleSnapshot {
+                name: "imcodes-remote-desktop-worker".to_string(),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: "Corp app".to_string(),
+                program: Some(unrelated_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: true,
+                protocol_any: true,
+            },
+        ];
+        let plan1 = plan_windows_firewall_reconcile(&rules_with_query_user, target_exe);
+        assert_eq!(plan1.remove_rule_names.len(), 2);
+        assert!(plan1.remove_rule_names[0].starts_with("TCP Query User{"));
+        assert!(plan1.remove_rule_names[1].starts_with("UDP Query User{"));
+        assert!(plan1
+            .remove_rule_names
+            .iter()
+            .all(|n| n != "imcodes-remote-desktop-worker"));
+        assert!(plan1.ensure_allow_rule);
+        assert!(plan1.allow_rule_name.starts_with("imcodes-remote-desktop-worker-"));
+        assert!(plan1.blocking_admin_conflicts.is_empty());
+
+        // Case 2: Explicit administrator custom deny rule on exact target_exe (NOT Query User)
+        // MUST be preserved untouched and reported in blocking_admin_conflicts; no Allow rule forced.
+        let rules_with_admin_deny = vec![FirewallRuleSnapshot {
+            name: "CorpPolicy_BlockRemoteDesktop".to_string(),
+            display_name: "Block IM.codes RD".to_string(),
+            description: "IT policy".to_string(),
+            program: Some(target_exe.to_string()),
+            direction_inbound: true,
+            action_allow: false,
+            enabled: true,
+            profile_any: true,
+            protocol_any: true,
+        }];
+        let plan2 = plan_windows_firewall_reconcile(&rules_with_admin_deny, target_exe);
+        assert!(plan2.remove_rule_names.is_empty());
+        assert!(!plan2.ensure_allow_rule);
+        assert_eq!(
+            plan2.blocking_admin_conflicts,
+            vec!["CorpPolicy_BlockRemoteDesktop".to_string()]
+        );
+
+        // Case 3: Idempotent steady-state when clean Inbound Allow already exists -> no-op.
+        let clean_rules = vec![FirewallRuleSnapshot {
+            name: "imcodes-remote-desktop-worker".to_string(),
+            display_name: "imcodes-remote-desktop-worker".to_string(),
+            description: WINDOWS_RD_FIREWALL_RULE_DESCRIPTION.to_string(),
+            program: Some(target_exe.to_ascii_lowercase()),
+            direction_inbound: true,
+            action_allow: true,
+            enabled: true,
+            profile_any: true,
+            protocol_any: true,
+        }];
+        let plan3 = plan_windows_firewall_reconcile(&clean_rules, target_exe);
+        assert!(plan3.remove_rule_names.is_empty());
+        assert!(!plan3.ensure_allow_rule);
+        assert!(plan3.blocking_admin_conflicts.is_empty());
+
+        // Case 4: Verify generated PowerShell script enforces the same invariants cleanly.
+        let script = build_windows_firewall_ensure_script();
+        assert!(script.contains("$env:IMCODES_FW_EXE"));
+        assert!(script.contains("^(TCP|UDP) Query User\\{"));
+        assert!(script.contains("Get-NetFirewallApplicationFilter"));
+        assert!(script.contains("Remove-NetFirewallRule -Name $rid"));
+        assert!(script.contains("IMCODES_FW_CONFLICT:"));
+        assert!(script.contains("FirewallControlPanel\\.dll"));
+        assert!(!script.contains("FwPolicy2"));
+    }
+
+    #[test]
+    fn worker_log_helper_creates_appends_rotates_and_records_host_jsonl_events() {
+        let dir = std::env::temp_dir().join(format!("rd_win_log_{}", Uuid::new_v4()));
+        let log_path = worker_log_path(&dir);
+        assert_eq!(
+            log_path,
+            dir.join("logs").join("remote-desktop-worker.log")
+        );
+
+        append_worker_diagnostic_event(
+            &dir,
+            "spawn_verified",
+            serde_json::json!({ "pid": 4242, "desktop": r"winsta0\default" }),
+        );
+        append_worker_diagnostic_event(
+            &dir,
+            "handshake_ready",
+            serde_json::json!({ "pid": 4242 }),
+        );
+        let contents = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["event"], "spawn_verified");
+        assert_eq!(lines[0]["pid"], 4242);
+        assert_eq!(lines[1]["event"], "handshake_ready");
+
+        // Exceed 1 MiB threshold -> next open rotates cleanly to .log.1
+        fs::write(&log_path, vec![b'x'; (WORKER_LOG_MAX_BYTES as usize) + 16]).unwrap();
+        {
+            let mut f = open_worker_log_file_for_stdio(&log_path).expect("rotate log file");
+            writeln!(f, "after_rotate").unwrap();
+        }
+        assert!(log_path.with_extension("log.1").is_file());
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "after_rotate\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

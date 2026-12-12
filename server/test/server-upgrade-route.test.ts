@@ -9,8 +9,10 @@ const mockRequestDaemonUpgrade = vi.fn();
 const mockDaemonUpgradeStatus = vi.fn();
 const mockDeleteServer = vi.fn();
 const mockResolveServerRole = vi.fn();
+const mockResolveServerMembershipRole = vi.fn();
 const mockGetServerById = vi.fn();
 const mockResolveControlledMachineManagementAccess = vi.fn();
+const mockWsBridgeFind = vi.fn();
 
 vi.mock('../src/security/authorization.js', () => ({
   requireAuth: () => async (c: { set: (key: string, value: string) => void }, next: () => Promise<void>) => {
@@ -19,6 +21,7 @@ vi.mock('../src/security/authorization.js', () => ({
     await next();
   },
   resolveServerRole: (...args: unknown[]) => mockResolveServerRole(...args),
+  resolveServerMembershipRole: (...args: unknown[]) => mockResolveServerMembershipRole(...args),
 }));
 
 vi.mock('../src/share/machine-access.js', () => ({
@@ -42,6 +45,7 @@ vi.mock('../src/ws/bridge.js', () => ({
       requestDaemonUpgrade: (...args: unknown[]) => mockRequestDaemonUpgrade(...args),
       daemonUpgradeStatus: (...args: unknown[]) => mockDaemonUpgradeStatus(...args),
     }),
+    find: (...args: unknown[]) => mockWsBridgeFind(...args),
   },
 }));
 
@@ -94,14 +98,17 @@ describe('server routes', () => {
     });
     mockDeleteServer.mockResolvedValue(true);
     mockResolveServerRole.mockResolvedValue('owner');
+    mockResolveServerMembershipRole.mockResolvedValue('owner');
     mockGetServerById.mockResolvedValue({ id: 'srv-1', user_id: 'user-1', name: 'Alpha' });
     mockResolveControlledMachineManagementAccess.mockResolvedValue(null);
+    mockWsBridgeFind.mockReturnValue(undefined);
     delete process.env.APP_VERSION;
   });
 
   it('GET /api/server returns persisted daemonVersion', async () => {
     mockGetFullServersByUserId.mockResolvedValue([{
       id: 'srv-1',
+      user_id: 'user-1',
       name: 'Alpha',
       status: 'online',
       last_heartbeat_at: 123,
@@ -122,14 +129,66 @@ describe('server routes', () => {
         daemonVersion: '2026.5.2047-dev.2025',
         latestDaemonVersion: null,
         createdAt: 99,
+        isOwner: true,
+        blockMyPrivateDevices: false,
+        cliControlEnabled: false,
+        cliControlTeamIds: null,
+        defaultCliControlTeamIds: [],
+        cliControlRuntimeStatus: 'disabled',
       }],
     });
+  });
+
+  it('GET /api/server merges live bridge heartbeat for connected daemon when newer', async () => {
+    mockGetFullServersByUserId.mockResolvedValue([{
+      id: 'srv-1',
+      name: 'Alpha',
+      status: 'online',
+      last_heartbeat_at: 100_000,
+      daemon_version: '2026.5.2047-dev.2025',
+      created_at: 99,
+    }]);
+    mockWsBridgeFind.mockReturnValue({
+      isDaemonConnected: () => true,
+      getLastHeartbeatAt: () => 180_000,
+    });
+    const app = await buildTestApp();
+
+    const res = await app.request('/api/server');
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { servers: Array<{ lastHeartbeatAt: number }> };
+    expect(body.servers[0].lastHeartbeatAt).toBe(180_000);
+  });
+
+  it('GET /api/server does not override offline status or heartbeat with bridge', async () => {
+    mockGetFullServersByUserId.mockResolvedValue([{
+      id: 'srv-1',
+      name: 'Alpha',
+      status: 'offline',
+      last_heartbeat_at: 50_000,
+      daemon_version: '2026.5.2047-dev.2025',
+      created_at: 99,
+    }]);
+    mockWsBridgeFind.mockReturnValue({
+      isDaemonConnected: () => true,
+      getLastHeartbeatAt: () => 180_000,
+    });
+    const app = await buildTestApp();
+
+    const res = await app.request('/api/server');
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { servers: Array<{ status: string; lastHeartbeatAt: number }> };
+    expect(body.servers[0].status).toBe('offline');
+    expect(body.servers[0].lastHeartbeatAt).toBe(50_000);
   });
 
   it('GET /api/server exposes the configured latest daemon version', async () => {
     process.env.APP_VERSION = '2026.4.905-dev.877';
     mockGetFullServersByUserId.mockResolvedValue([{
       id: 'srv-1',
+      user_id: 'user-1',
       name: 'Alpha',
       daemon_version: '2026.4.904-dev.876',
     }]);
@@ -144,6 +203,12 @@ describe('server routes', () => {
         name: 'Alpha',
         daemonVersion: '2026.4.904-dev.876',
         latestDaemonVersion: '2026.4.905-dev.877',
+        isOwner: true,
+        blockMyPrivateDevices: false,
+        cliControlEnabled: false,
+        cliControlTeamIds: null,
+        defaultCliControlTeamIds: [],
+        cliControlRuntimeStatus: 'disabled',
       }],
     });
   });
@@ -234,13 +299,22 @@ describe('server routes', () => {
   });
 
   it('does not let a user without a server role force an upgrade', async () => {
-    mockResolveServerRole.mockResolvedValueOnce('none');
+    mockResolveServerMembershipRole.mockResolvedValueOnce('none');
     const app = await buildTestApp();
     const res = await app.request('/api/server/srv-1/upgrade', {
       method: 'POST',
       body: JSON.stringify({ force: true }),
       headers: { 'content-type': 'application/json' },
     });
+    expect(res.status).toBe(404);
+    expect(mockRequestDaemonUpgrade).not.toHaveBeenCalled();
+  });
+
+  it('rejects a whole-server share participant on POST /:id/upgrade even when resolveServerRole returns owner', async () => {
+    mockResolveServerRole.mockResolvedValueOnce('owner');
+    mockResolveServerMembershipRole.mockResolvedValueOnce('none');
+    const app = await buildTestApp();
+    const res = await app.request('/api/server/srv-1/upgrade', { method: 'POST' });
     expect(res.status).toBe(404);
     expect(mockRequestDaemonUpgrade).not.toHaveBeenCalled();
   });
@@ -259,7 +333,7 @@ describe('server routes', () => {
   });
 
   it('rejects a user with neither membership nor a shared-server operator grant', async () => {
-    mockResolveServerRole.mockResolvedValueOnce('none');
+    mockResolveServerMembershipRole.mockResolvedValueOnce('none');
     const app = await buildTestApp();
 
     const res = await app.request('/api/server/srv-1/upgrade', { method: 'POST' });

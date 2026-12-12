@@ -18,6 +18,7 @@ import {
   type ShareTarget,
 } from '../src/ws/share-policy.js';
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
+import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
@@ -38,9 +39,21 @@ import { OPENSPEC_AUTO_DELIVER_MSG } from '../../shared/openspec-auto-deliver-co
 import { CC_PRESET_MSG } from '../../shared/cc-presets.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
-import { SESSION_GROUP_CLONE_MSG } from '../../shared/session-group-clone.js';
+import { SESSION_GROUP_CLONE_CAPABILITY_V1, SESSION_GROUP_CLONE_MSG } from '../../shared/session-group-clone.js';
+import { SESSION_INCOGNITO_CAPABILITY } from '../../shared/session-incognito-types.js';
 import { encodeSessionIdentityDirectHandle } from '../../shared/session-identity.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
+
+function emitTurnAuthorityHello(daemon: MockWs, serverId: string, sentAt = Date.now(), extraCaps: string[] = []): void {
+  daemon.emit('message', JSON.stringify({
+    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    daemonId: serverId,
+    helloEpoch: 1,
+    sentAt,
+    capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1, ...extraCaps],
+  }));
+}
 
 class MockWs extends EventEmitter {
   sent: Array<string | Buffer> = [];
@@ -104,6 +117,14 @@ function makeDb(
   const discussionComments = new Map<string, Record<string, unknown>>();
   const db = {
     queryOne: async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        return {
+          id: params?.[0],
+          server_id: params?.[1],
+          transport_config: typeof params?.[19] === 'string' ? JSON.parse(params[19] as string) : {},
+          updated_at: Number(params?.[14] ?? 1000),
+        };
+      }
       if (sql.includes('SELECT token_hash')) return { token_hash: sha256Hex('t'), owner_status: 'active', ...(options.ownerUserId ? { user_id: options.ownerUserId } : {}) };
       if (sql.includes('runtime_type')) return { runtime_type: runtimeType };
       if (sql.includes('SELECT 1 FROM sessions')) return { exists: 1 };
@@ -119,6 +140,16 @@ function makeDb(
       return null;
     },
     query: async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING') && params) {
+        return Array.from({ length: Math.floor(params.length / 21) }, (_, idx) => {
+          const offset = idx * 21;
+          return {
+            id: params[offset],
+            transport_config: typeof params[offset + 19] === 'string' ? JSON.parse(params[offset + 19] as string) : {},
+            updated_at: Number(params[offset + 14] ?? 1000),
+          };
+        });
+      }
       if (sql.includes('FROM sub_sessions')) {
         const serverIdParam = params?.[0];
         const parentSessionParam = params?.[1];
@@ -1008,6 +1039,8 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+    await flushAsync();
     daemon.sent.length = 0;
 
     const shared = new MockWs();
@@ -1892,6 +1925,8 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, makeDb(), { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+    await flushAsync();
     daemon.sent.length = 0;
 
     const shared = new MockWs();
@@ -2126,6 +2161,8 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+    await flushAsync();
     daemon.sent.length = 0;
 
     const shared = new MockWs();
@@ -2239,6 +2276,8 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, makeDb(), { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+    await flushAsync();
     daemon.sent.length = 0;
 
     const tabShare = new MockWs();
@@ -2347,6 +2386,8 @@ describe('WsBridge share-scoped sockets', () => {
     const daemon = new MockWs();
     bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
     await flushAsync();
     daemon.sent.length = 0;
 
@@ -2642,6 +2683,8 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+    await flushAsync();
     daemon.sent.length = 0;
 
     const shared = new MockWs();
@@ -2767,6 +2810,7 @@ describe('WsBridge share-scoped sockets', () => {
     bridge.handleDaemonConnection(daemon as never, makeDb(), { JWT_SIGNING_KEY: 'share-ws-test-signing-key' } as never);
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
     daemon.emit('message', JSON.stringify({
       type: 'session_list',
       sessions: [{ name: 'deck_proj_brain', runtimeType: 'transport' }],
@@ -3669,6 +3713,28 @@ describe('WsBridge share-scoped sockets', () => {
     await flushAsync();
     expect(viewer.sentJson.some((m) => m.id === 'other_child')).toBe(false);
 
+    // 4b. Incognito sub-session under covered main session must NEVER leak via created or removed frames
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'incog_child',
+      parentSession: 'deck_proj_brain',
+      sessionType: 'codex-sdk',
+      runtimeType: 'transport',
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      incognito: true,
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.closed',
+      id: 'incog_child',
+      sessionName: 'deck_sub_incog_child',
+      incognito: true,
+    }));
+    await flushAsync();
+    await flushAsync();
+    expect(viewer.sentJson.some((m) => m.id === 'incog_child' || m.sessionName === 'deck_sub_incog_child')).toBe(false);
+
     // 5. subsession.removed for live_child (no parentSession on wire) reaches viewer because coverage refreshed
     daemon.emit('message', JSON.stringify({
       type: 'subsession.closed',
@@ -3678,5 +3744,866 @@ describe('WsBridge share-scoped sockets', () => {
     await flushAsync();
     await flushAsync();
     expect(viewer.sentJson.some((m) => m.type === 'subsession.removed' && m.id === 'live_child')).toBe(true);
+  });
+
+  it('blocks BOTH tab-share and whole-server-share participants from creating, starting, restarting, or sending input to shell/script sessions over WS', async () => {
+    const now = Date.now();
+    const daemon = new MockWs();
+    const bridge = WsBridge.get(serverId);
+    const subRows: Array<{ id: string; parent_session: string | null }> = [
+      { id: 'sh1', parent_session: 'deck_proj_brain' },
+      { id: 'sc1', parent_session: 'deck_proj_brain' },
+    ];
+    const db = makeDb(null, [], { subSessions: subRows });
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-shell-ws-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    emitTurnAuthorityHello(daemon, serverId, now);
+
+    // Sync one LLM main session and two shell/script sub-sessions so targetAgentType is known.
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_proj_brain', project: 'proj', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+      ],
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'sh1',
+      parentSession: 'deck_proj_brain',
+      sessionType: 'shell',
+      runtimeType: 'process',
+      state: 'idle',
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'sc1',
+      parentSession: 'deck_proj_brain',
+      sessionType: 'script',
+      runtimeType: 'process',
+      state: 'idle',
+    }));
+    await flushAsync();
+
+    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_proj_brain' };
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+
+    for (const [label, target, cov] of [
+      ['tab-share', mainTarget, coverage(mainTarget, 'participant', now)],
+      ['server-share', serverTarget, { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true }],
+    ] as const) {
+      bridge.setShareCoverageResolverForTests(async () => cov);
+      const sock = new MockWs();
+      bridge.handleShareBrowserConnection(sock as never, `participant-${label}`, db, {
+        ticketId: `ticket-${label}`,
+        target,
+        snapshot: cov,
+      });
+      daemon.sent.length = 0;
+
+      sock.sent.length = 0;
+
+      // Shell/script commands now allowed within covered participant scope with stamped sharedActor
+      sock.emit('message', JSON.stringify({ type: 'session.input', sessionName: 'deck_sub_sh1', data: 'whoami\r' }));
+      sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_sub_sc1', text: 'ls', commandId: `send-${label}` }));
+      sock.emit('message', JSON.stringify({ type: 'session.start', project: 'newsh', dir: '/tmp/newsh', agentType: 'shell' }));
+      sock.emit('message', JSON.stringify({ type: 'session.restart', sessionName: 'deck_proj_brain', agentType: 'script' }));
+      sock.emit('message', JSON.stringify({ type: 'subsession.start', id: `newsh_${label}`, sessionType: 'shell', parentSession: 'deck_proj_brain' }));
+      sock.emit('message', JSON.stringify({ type: 'subsession.start', id: `newsc_${label}`, sessionType: 'script', parentSession: 'deck_proj_brain' }));
+      sock.emit('message', JSON.stringify({ type: 'subsession.restart', sessionName: 'deck_sub_sh1' }));
+      await flushAsync();
+
+      const expectedOrigin = label === 'server-share' ? 'shared-server' : 'shared-tab';
+      for (const cmdType of ['session.input', 'session.send', 'session.restart', 'subsession.start', 'subsession.restart']) {
+        const relayed = daemon.sentJson.find((m) => m.type === cmdType);
+        expect(relayed, `${label}:${cmdType}`).toBeDefined();
+        expect(relayed?.sharedActor).toMatchObject({
+          effectiveActorRole: 'participant',
+          origin: expectedOrigin,
+        });
+      }
+      if (label === 'server-share') {
+        expect(daemon.sentJson.some((m) => m.type === 'session.start' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+      } else {
+        expect(daemon.sentJson.some((m) => m.type === 'session.start')).toBe(false);
+        expect(sock.sentJson.some((m) => m.type === 'error' && m.code === SHARE_REASONS.DIRECT_SURFACE_DENIED)).toBe(true);
+      }
+
+      // Permitted LLM session commands keep working normally and carry stamped sharedActor
+      daemon.sent.length = 0;
+      sock.sent.length = 0;
+      sock.emit('message', JSON.stringify({
+        type: 'session.input',
+        sessionName: 'deck_proj_brain',
+        data: '\x1b',
+        sharedActor: { effectiveActorRole: 'owner' },
+      }));
+      sock.emit('message', JSON.stringify({
+        type: 'subsession.start',
+        id: `ok_${label}`,
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_proj_brain',
+        sharedActor: { effectiveActorRole: 'owner' },
+      }));
+      sock.emit('message', JSON.stringify({
+        type: 'subsession.restart',
+        sessionName: 'deck_proj_brain',
+        parentSession: 'deck_proj_brain',
+        agentType: 'claude-code-sdk',
+      }));
+      sock.emit('message', JSON.stringify({
+        type: 'session.start',
+        project: 'okllm',
+        dir: '/tmp/okllm',
+        agentType: 'claude-code-sdk',
+        sharedActor: { effectiveActorRole: 'owner' },
+      }));
+      sock.emit('message', JSON.stringify({
+        type: 'session.restart',
+        sessionName: 'deck_proj_brain',
+        agentType: 'claude-code',
+      }));
+      await flushAsync();
+      const expectedCommands = label === 'server-share'
+        ? ['session.input', 'subsession.start', 'subsession.restart', 'session.start', 'session.restart']
+        : ['session.input', 'subsession.start', 'subsession.restart', 'session.restart'];
+      for (const cmdType of expectedCommands) {
+        const relayed = daemon.sentJson.find((m) => m.type === cmdType);
+        expect(relayed, cmdType).toBeDefined();
+        expect(relayed?.sharedActor).toMatchObject({
+          effectiveActorRole: 'participant',
+          origin: expectedOrigin,
+        });
+      }
+    }
+
+    // Viewer stays strictly read-only on shell/script commands
+    const viewerCov = coverage(mainTarget, 'viewer', now);
+    bridge.setShareCoverageResolverForTests(async () => viewerCov);
+    const viewerSock = new MockWs();
+    bridge.handleShareBrowserConnection(viewerSock as never, 'viewer-shell-deny', db, {
+      ticketId: 'ticket-viewer-sh',
+      target: mainTarget,
+      snapshot: viewerCov,
+    });
+    daemon.sent.length = 0;
+    viewerSock.emit('message', JSON.stringify({ type: 'session.input', sessionName: 'deck_sub_sh1', data: 'whoami\r' }));
+    viewerSock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_sub_sc1', text: 'ls', commandId: 'viewer-send-sh' }));
+    viewerSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'viewer_sh', sessionType: 'shell', parentSession: 'deck_proj_brain' }));
+    await flushAsync();
+    expect(daemon.sentJson).toHaveLength(0);
+    expect(viewerSock.sentJson.some((m) => m.type === 'command.failed' && m.commandId === 'viewer-send-sh' && m.reason === SHARE_REASONS.ROLE_DENIED)).toBe(true);
+    expect(viewerSock.sentJson.some((m) => m.type === 'error' && m.code === SHARE_REASONS.ROLE_DENIED)).toBe(true);
+  });
+
+  it('enforces canonical lifecycle target & server-known sub-session ownership for share participants without breaking authorized creates/restarts or incognito semantics', async () => {
+    const now = Date.now();
+    const daemon = new MockWs();
+    const bridge = WsBridge.get(serverId);
+    const subRows: Array<{ id: string; parent_session: string | null; closed_at?: number | null; execution_clone_metadata?: unknown }> = [
+      { id: 'owned_db_sh', parent_session: 'deck_proj_alpha_brain' },
+      { id: 'other_db_sh', parent_session: 'deck_other_brain' },
+      { id: 'orphan_sub', parent_session: null },
+    ];
+    let throwSubSessionLookup = false;
+    const baseDb = makeDb(null, [], { subSessions: subRows });
+    const db = {
+      ...baseDb,
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND closed_at IS NULL')) {
+          return subRows.filter((r) => !r.closed_at && !r.execution_clone_metadata);
+        }
+        return (baseDb as { query: (s: string, p?: unknown[]) => Promise<unknown[]> }).query(sql, params);
+      },
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM sub_sessions WHERE id = $1 AND server_id = $2')) {
+          if (throwSubSessionLookup) throw new Error('db_lookup_error');
+          const row = subRows.find((r) => r.id === params[0]);
+          return row ? { id: row.id, parent_session: row.parent_session } : null;
+        }
+        return (baseDb as { queryOne: (s: string, p?: unknown[]) => Promise<unknown> }).queryOne(sql, params);
+      },
+    } as never;
+
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-lifecycle-scope-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    daemon.emit('message', JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: serverId,
+      capabilities: [SESSION_INCOGNITO_CAPABILITY],
+      helloEpoch: 1,
+      sentAt: now,
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_proj_alpha_brain', project: 'Proj Alpha', role: 'brain', state: 'idle', agentType: 'shell', runtimeType: 'process' },
+        { name: 'deck_other_brain', project: 'other', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+      ],
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'other_live_sh',
+      parentSession: 'deck_other_brain',
+      sessionType: 'shell',
+      runtimeType: 'process',
+      state: 'idle',
+    }));
+    await flushAsync();
+
+    // Owner creates an existing incognito sub-session; share participants must not hijack its ID.
+    const ownerWs = new MockWs();
+    bridge.handleBrowserConnection(ownerWs as never, 'owner-user', db);
+    ownerWs.emit('message', JSON.stringify({
+      type: 'subsession.start',
+      id: 'owner_incog',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_proj_alpha_brain',
+      incognito: true,
+    }));
+    await flushAsync();
+    expect(bridge.isIncognitoSessionName('deck_sub_owner_incog')).toBe(true);
+
+    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_proj_alpha_brain' };
+    const mainCov: EffectiveCoverage = {
+      ...coverage(mainTarget, 'participant', now),
+      coveredSessionNames: ['deck_proj_alpha_brain', 'deck_sub_owned_db_sh'],
+    };
+    bridge.setShareCoverageResolverForTests(async () => mainCov);
+    const tabSock = new MockWs();
+    bridge.handleShareBrowserConnection(tabSock as never, 'tab-participant-lifecycle', db, {
+      ticketId: 'ticket-tab-lifecycle',
+      target: mainTarget,
+      snapshot: mainCov,
+    });
+    await flushAsync();
+    daemon.sent.length = 0;
+    tabSock.sent.length = 0;
+
+    // 1) Bifurcated / out-of-scope lifecycle attempts MUST all be rejected cleanly without reaching daemon.
+    const deniedPayloads: Array<Record<string, unknown>> = [
+      // session.start spoofing covered sessionName while project resolves to uncovered deck_victim_brain
+      { type: 'session.start', sessionName: 'deck_proj_alpha_brain', project: 'victim', agentType: 'shell' },
+      // session.restart without sessionName (whole-project teardown+restart) is server-participant only
+      { type: 'session.restart', project: 'Proj Alpha' },
+      // session.restart spoofing `session` alias while restarting `project`
+      { type: 'session.restart', session: 'deck_proj_alpha_brain', project: 'other' },
+      // session.restart targeting uncovered session while smuggling covered project/parentSession
+      { type: 'session.restart', sessionName: 'deck_other_brain', project: 'Proj Alpha' },
+      // subsession.start spoofing covered sessionName while id/parentSession target uncovered session
+      { type: 'subsession.start', id: 'victim_new', sessionName: 'deck_proj_alpha_brain', parentSession: 'deck_other_brain', sessionType: 'shell' },
+      // subsession.start against DB-known existing subsession belonging to deck_other_brain with spoofed parentSession
+      { type: 'subsession.start', id: 'other_db_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' },
+      // subsession.start against live-synced existing subsession belonging to deck_other_brain with spoofed parentSession
+      { type: 'subsession.start', id: 'other_live_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' },
+      // subsession.start against existing subsession with null/unconfirmable parent ownership
+      { type: 'subsession.start', id: 'orphan_sub', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' },
+      // subsession.start against owner's existing incognito sub-session
+      { type: 'subsession.start', id: 'owner_incog', sessionType: 'claude-code-sdk', parentSession: 'deck_proj_alpha_brain' },
+      // subsession.start with non-canonical double-prefixed id
+      { type: 'subsession.start', id: 'deck_sub_owned_db_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' },
+      // subsession.start creating a new subsession under an uncovered parent
+      { type: 'subsession.start', id: 'new_uncovered_parent', sessionType: 'shell', parentSession: 'deck_other_brain' },
+      // subsession.restart with mismatched id or spoofed session alias
+      { type: 'subsession.restart', sessionName: 'deck_sub_owned_db_sh', id: 'other_db_sh' },
+      { type: 'subsession.restart', sessionName: 'deck_sub_other_db_sh', session: 'deck_sub_owned_db_sh' },
+      { type: 'subsession.restart', sessionName: 'deck_sub_owner_incog' },
+    ];
+    for (const payload of deniedPayloads) {
+      tabSock.emit('message', JSON.stringify(payload));
+    }
+    await flushAsync();
+    expect(daemon.sentJson).toEqual([]);
+    expect(tabSock.sentJson.filter((m) => m.type === 'error' && m.code === SHARE_REASONS.DIRECT_SURFACE_DENIED)).toHaveLength(deniedPayloads.length);
+
+    // DB lookup failure while resolving existing subsession ownership must fail closed
+    throwSubSessionLookup = true;
+    tabSock.sent.length = 0;
+    tabSock.emit('message', JSON.stringify({
+      type: 'subsession.start',
+      id: 'maybe_db_sub',
+      sessionType: 'shell',
+      parentSession: 'deck_proj_alpha_brain',
+    }));
+    await flushAsync();
+    expect(daemon.sentJson).toEqual([]);
+    expect(tabSock.sentJson.some((m) => m.type === 'error' && m.code === SHARE_REASONS.DIRECT_SURFACE_DENIED)).toBe(true);
+    throwSubSessionLookup = false;
+
+    // 2) Authorized tab-share participant lifecycle operations forward exact validated canonical target
+    tabSock.sent.length = 0;
+    daemon.sent.length = 0;
+    tabSock.emit('message', JSON.stringify({ type: 'session.start', project: 'Proj Alpha', agentType: 'shell' }));
+    tabSock.emit('message', JSON.stringify({ type: 'session.restart', sessionName: 'deck_proj_alpha_brain', agentType: 'shell' }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'owned_db_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'new_tab_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'tab_incog_child', sessionType: 'claude-code-sdk', parentSession: 'deck_proj_alpha_brain', incognito: true }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.restart', sessionName: 'deck_sub_owned_db_sh' }));
+    await flushAsync();
+
+    expect(daemon.sentJson).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'session.start', project: 'Proj Alpha', sharedActor: expect.objectContaining({ origin: 'shared-tab', effectiveActorRole: 'participant' }) }),
+      expect.objectContaining({ type: 'session.restart', sessionName: 'deck_proj_alpha_brain', sharedActor: expect.objectContaining({ origin: 'shared-tab' }) }),
+      expect.objectContaining({ type: 'subsession.start', id: 'owned_db_sh', parentSession: 'deck_proj_alpha_brain', sharedActor: expect.objectContaining({ origin: 'shared-tab' }) }),
+      expect.objectContaining({ type: 'subsession.start', id: 'new_tab_sh', parentSession: 'deck_proj_alpha_brain', sharedActor: expect.objectContaining({ origin: 'shared-tab' }) }),
+      expect.objectContaining({ type: 'subsession.start', id: 'tab_incog_child', parentSession: 'deck_proj_alpha_brain', incognito: true, sharedActor: expect.objectContaining({ origin: 'shared-tab' }) }),
+      expect.objectContaining({ type: 'subsession.restart', sessionName: 'deck_sub_owned_db_sh', sharedActor: expect.objectContaining({ origin: 'shared-tab' }) }),
+    ]));
+    expect(bridge.isIncognitoSessionName('deck_sub_tab_incog_child')).toBe(true);
+
+    // 2b) Fresh 5s coverage cache window + immediate POST /sub-sessions persistence:
+    // Both Shell and Agent subsession.start MUST refresh live coverage and succeed under covered parent,
+    // while execution clones persisted under the same parent remain filtered and rejected.
+    subRows.push(
+      { id: 'post_created_sh', parent_session: 'deck_proj_alpha_brain' },
+      { id: 'post_created_llm', parent_session: 'deck_proj_alpha_brain' },
+      { id: 'post_created_clone', parent_session: 'deck_proj_alpha_brain', execution_clone_metadata: { parentRunId: 'run-1' } },
+    );
+    tabSock.sent.length = 0;
+    daemon.sent.length = 0;
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'post_created_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'post_created_llm', sessionType: 'claude-code-sdk', parentSession: 'deck_proj_alpha_brain' }));
+    tabSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'post_created_clone', sessionType: 'claude-code-sdk', parentSession: 'deck_proj_alpha_brain' }));
+    await flushAsync();
+
+    expect(daemon.sentJson).toEqual([
+      expect.objectContaining({ type: 'subsession.start', id: 'post_created_sh', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain', sharedActor: expect.objectContaining({ origin: 'shared-tab', effectiveActorRole: 'participant' }) }),
+      expect.objectContaining({ type: 'subsession.start', id: 'post_created_llm', sessionType: 'claude-code-sdk', parentSession: 'deck_proj_alpha_brain', sharedActor: expect.objectContaining({ origin: 'shared-tab', effectiveActorRole: 'participant' }) }),
+    ]);
+    expect(tabSock.sentJson.some((m) => m.type === 'error' && m.code === SHARE_REASONS.DIRECT_SURFACE_DENIED)).toBe(true);
+
+    // 3) Whole-server participant allows project-level session.restart, yet still rejects mismatched targets & orphan sub-session
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const serverCov: EffectiveCoverage = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    bridge.setShareCoverageResolverForTests(async () => serverCov);
+    const serverSock = new MockWs();
+    bridge.handleShareBrowserConnection(serverSock as never, 'server-participant-lifecycle', db, {
+      ticketId: 'ticket-srv-lifecycle',
+      target: serverTarget,
+      snapshot: serverCov,
+    });
+    await flushAsync();
+    daemon.sent.length = 0;
+    serverSock.sent.length = 0;
+
+    serverSock.emit('message', JSON.stringify({ type: 'session.restart', project: 'other' }));
+    serverSock.emit('message', JSON.stringify({ type: 'session.restart', project: 'other', session: 'deck_proj_alpha_brain' }));
+    serverSock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'orphan_sub', sessionType: 'shell', parentSession: 'deck_proj_alpha_brain' }));
+    await flushAsync();
+
+    expect(daemon.sentJson).toEqual([
+      expect.objectContaining({
+        type: 'session.restart',
+        project: 'other',
+        sharedActor: expect.objectContaining({ origin: 'shared-server', effectiveActorRole: 'participant' }),
+      }),
+    ]);
+    expect(serverSock.sentJson.filter((m) => m.type === 'error' && m.code === SHARE_REASONS.DIRECT_SURFACE_DENIED)).toHaveLength(2);
+  });
+
+  it('relays shell/script subsession.start, mixed-project session.restart, group-clone, P2P targets, and keeps cache invalidation fresh', async () => {
+    const now = Date.now();
+    const daemon = new MockWs();
+    const bridge = WsBridge.get(serverId);
+    const subRows: Array<{ id: string; parent_session: string | null; type?: string; closed_at?: number | null }> = [
+      { id: 'sh1', parent_session: 'deck_proj_brain', type: 'shell', closed_at: null },
+      { id: 'llm1', parent_session: 'deck_proj_brain', type: 'codex-sdk', closed_at: null },
+      { id: 'mix_sh', parent_session: 'deck_mixproj_brain', type: 'script', closed_at: null },
+    ];
+    const baseDb = makeDb(null, [], { subSessions: subRows });
+    const db = {
+      ...baseDb,
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM server_shares')) {
+          return [{
+            target_kind: 'server',
+            id: 'share-1',
+            server_id: serverId,
+            session_name: null,
+            sub_session_id: null,
+            target_user_id: 'participant-server-2',
+            role: 'participant',
+            created_by: 'owner-user',
+            created_at: now - 1000,
+            updated_at: now - 1000,
+            expires_at: null,
+            revoked_at: null,
+          }];
+        }
+        if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND parent_session = $2')) {
+          return subRows.filter((r) => r.parent_session === params[1] && !r.closed_at).map((r) => ({ id: r.id, type: r.type ?? 'codex-sdk' }));
+        }
+        if (sql.includes('FROM sessions WHERE server_id = $1 AND (project_name = $2')) {
+          if (params[1] === 'mixproj') {
+            return [
+              { name: 'deck_mixproj_brain', agent_type: 'claude-code' },
+              { name: 'deck_mixproj_w1', agent_type: 'shell' },
+            ];
+          }
+          if (params[1] === 'purellm') {
+            return [{ name: 'deck_purellm_brain', agent_type: 'claude-code' }];
+          }
+          return [];
+        }
+        return (baseDb as { query: (s: string, p?: unknown[]) => Promise<unknown[]> }).query(sql, params);
+      },
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT EXISTS')) {
+          return { exists: true };
+        }
+        if (sql.includes('actor_status')) {
+          return { user_id: 'owner-user', owner_status: 'active', actor_status: 'active' };
+        }
+        if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
+          const hit = subRows.find((r) => r.id === params[1]);
+          return hit ? { agent_type: hit.type ?? null } : null;
+        }
+        if (sql.includes('FROM sessions WHERE server_id = $1 AND name = $2')) {
+          if (params[1] === 'deck_proj_brain') return { agent_type: 'claude-code' };
+          if (params[1] === 'deck_mixproj_brain') return { agent_type: 'claude-code' };
+          if (params[1] === 'deck_purellm_brain') return { agent_type: 'claude-code' };
+          if (params[1] === 'deck_shellmain_brain') return { agent_type: 'shell' };
+        }
+        return (baseDb as { queryOne: (s: string, p?: unknown[]) => Promise<unknown> }).queryOne(sql, params);
+      },
+    } as never;
+
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-shell-ws-key-2' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    daemon.emit('message', JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: serverId,
+      capabilities: [SESSION_GROUP_CLONE_CAPABILITY_V1, TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      helloEpoch: 1,
+      sentAt: now,
+    }));
+    await flushAsync();
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_proj_brain', project: 'proj', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_mixproj_brain', project: 'mixproj', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_mixproj_w1', project: 'mixproj', role: 'w1', state: 'idle', agentType: 'shell', runtimeType: 'process' },
+        { name: 'deck_purellm_brain', project: 'purellm', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+      ],
+    }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'sh1', parentSession: 'deck_proj_brain', sessionType: 'shell', runtimeType: 'process', state: 'idle' }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'llm1', parentSession: 'deck_proj_brain', sessionType: 'codex-sdk', runtimeType: 'transport', state: 'idle' }));
+    await flushAsync();
+
+    // Cache invalidation: updating DB type and invalidating refreshes resolveSessionAgentType cleanly
+    expect(await bridge.resolveSessionAgentType('deck_sub_llm1')).toBe('codex-sdk');
+    subRows[1]!.type = 'shell';
+    bridge.invalidateSessionAgentTypeCache('deck_sub_llm1');
+    expect(await bridge.resolveSessionAgentType('deck_sub_llm1')).toBe('shell');
+    subRows[1]!.type = 'codex-sdk';
+    bridge.invalidateSessionAgentTypeCache('deck_sub_llm1');
+    expect(await bridge.resolveSessionAgentType('deck_sub_llm1')).toBe('codex-sdk');
+
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const cov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    bridge.setShareCoverageResolverForTests(async () => cov);
+    const sock = new MockWs();
+    bridge.handleShareBrowserConnection(sock as never, 'participant-server-2', db, {
+      ticketId: 'ticket-server-2',
+      target: serverTarget,
+      snapshot: cov,
+    });
+    daemon.sent.length = 0;
+
+    // 1) Shell/script subsession.start, mixed-project restart, shell/mix group clone, and shell P2P sends all relay with stamped sharedActor
+    sock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'sh1', sessionType: 'shell', parentSession: 'deck_proj_brain' }));
+    sock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'dual1', agentType: 'claude-code-sdk', sessionType: 'script', parentSession: 'deck_proj_brain' }));
+    sock.emit('message', JSON.stringify({ type: 'session.restart', project: 'mixproj' }));
+    sock.emit('message', JSON.stringify({ type: SESSION_GROUP_CLONE_MSG.START, serverId, sourceMainSessionName: 'deck_mixproj_brain', idempotencyKey: 'clone-mix-1' }));
+    sock.emit('message', JSON.stringify({ type: SESSION_GROUP_CLONE_MSG.START, serverId, sourceMainSessionName: 'deck_shellmain_brain', idempotencyKey: 'clone-sh-1' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_proj_brain', text: '@@discuss(deck_sub_sh1, audit)', commandId: 'p2p-text-sh' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_proj_brain', text: 'hi', p2pAtTargets: [{ session: 'deck_sub_sh1', mode: 'audit' }], commandId: 'p2p-at-sh' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_proj_brain', text: 'hi', p2pSessionConfig: { deck_sub_sh1: { enabled: true, mode: 'audit' } }, commandId: 'p2p-cfg-sh' }));
+    await flushAsync();
+
+    expect(daemon.sentJson.some((m) => m.type === 'subsession.start' && m.id === 'sh1' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === 'subsession.start' && m.id === 'dual1' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === 'session.restart' && m.project === 'mixproj' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === SESSION_GROUP_CLONE_MSG.START && m.sourceMainSessionName === 'deck_mixproj_brain' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === SESSION_GROUP_CLONE_MSG.START && m.sourceMainSessionName === 'deck_shellmain_brain' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    for (const cmdId of ['p2p-text-sh', 'p2p-at-sh', 'p2p-cfg-sh']) {
+      expect(daemon.sentJson.some((m) => m.type === 'session.send' && m.commandId === cmdId && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    }
+
+    // 2) Pure-LLM subsession.start, pure-LLM group-clone, and pure-LLM P2P send succeed with stamped sharedActor
+    sock.emit('message', JSON.stringify({ type: 'subsession.start', id: 'llm_new', sessionType: 'codex-sdk', parentSession: 'deck_proj_brain' }));
+    sock.emit('message', JSON.stringify({ type: SESSION_GROUP_CLONE_MSG.START, serverId, sourceMainSessionName: 'deck_purellm_brain', idempotencyKey: 'clone-llm-1' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_proj_brain', text: 'hi', p2pAtTargets: [{ session: 'deck_sub_llm1', mode: 'audit' }], commandId: 'p2p-llm-ok' }));
+    await flushAsync();
+
+    expect(daemon.sentJson.some((m) => m.type === 'subsession.start' && m.id === 'llm_new' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === SESSION_GROUP_CLONE_MSG.START && m.sourceMainSessionName === 'deck_purellm_brain' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === 'session.send' && m.commandId === 'p2p-llm-ok' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+  });
+
+  it('fences stale in-flight DB reads on newer sync and allows whole-server participant shell/script restarts, inputs, group clones, and P2P sends', async () => {
+    const now = Date.now();
+    const daemon = new MockWs();
+    const bridge = WsBridge.get(serverId);
+    const subRows: Array<{ id: string; parent_session: string | null; type?: string; closed_at?: number | null }> = [
+      { id: 'stoppedsh', parent_session: 'deck_stopshclone_brain', type: 'shell', closed_at: null },
+      { id: 'okclone', parent_session: 'deck_stopshclone_brain', type: 'codex-sdk', closed_at: null },
+      { id: 'mixbsh', parent_session: 'deck_mixbc_brain', type: 'shell', closed_at: null },
+      { id: 'mixbllm', parent_session: 'deck_mixbc_brain', type: 'codex-sdk', closed_at: null },
+      { id: 'purebllm', parent_session: 'deck_purebc_brain', type: 'codex-sdk', closed_at: null },
+    ];
+    let resolveInflightQuery!: (val: { agent_type: string | null } | null) => void;
+    const inflightPromise = new Promise<{ agent_type: string | null } | null>((resolve) => {
+      resolveInflightQuery = resolve;
+    });
+
+    const baseDb = makeDb(null, [], { subSessions: subRows });
+    const db = {
+      ...baseDb,
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM server_shares')) {
+          return [{
+            target_kind: 'server',
+            id: 'share-1',
+            server_id: serverId,
+            session_name: null,
+            sub_session_id: null,
+            target_user_id: 'participant-server-3',
+            role: 'participant',
+            created_by: 'owner-user',
+            created_at: now - 1000,
+            updated_at: now - 1000,
+            expires_at: null,
+            revoked_at: null,
+          }];
+        }
+        if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND parent_session = $2')) {
+          return subRows.filter((r) => r.parent_session === params[1] && !r.closed_at).map((r) => ({ id: r.id, type: r.type ?? 'codex-sdk' }));
+        }
+        if (sql.includes('FROM sessions WHERE server_id = $1 AND (project_name = $2 OR project_name = $3)')) {
+          if (params[1] === 'app' || params[2] === 'app') return [{ name: 'deck_app_brain', agent_type: 'claude-code', state: 'idle' }];
+          if (params[1] === 'app_v2' || params[2] === 'app_v2') return [{ name: 'deck_app_v2_shell', agent_type: 'shell', state: 'idle' }];
+          if (params[1] === 'mixbc') return [{ name: 'deck_mixbc_brain', agent_type: 'claude-code', state: 'idle' }];
+          if (params[1] === 'purebc') return [{ name: 'deck_purebc_brain', agent_type: 'claude-code', state: 'idle' }];
+          return [];
+        }
+        return (baseDb as { query: (s: string, p?: unknown[]) => Promise<unknown[]> }).query(sql, params);
+      },
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT EXISTS')) return { exists: true };
+        if (sql.includes('actor_status')) return { user_id: 'owner-user', owner_status: 'active', actor_status: 'active' };
+        if (sql.includes('FROM sessions WHERE server_id = $1 AND name = $2') && params[1] === 'deck_inflight_brain') {
+          if (sql.includes('project_name')) return { project_name: 'inflight' };
+          return inflightPromise;
+        }
+        if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
+          const hit = subRows.find((r) => r.id === params[1]);
+          return hit ? { agent_type: hit.type ?? null } : null;
+        }
+        if (sql.includes('FROM sessions WHERE server_id = $1 AND name = $2')) {
+          if (params[1] === 'deck_app_brain') return { agent_type: 'claude-code', project_name: 'app' };
+          if (params[1] === 'deck_app_v2_shell') return { agent_type: 'shell', project_name: 'app_v2' };
+          if (params[1] === 'deck_stopshclone_brain') return { agent_type: 'claude-code', project_name: 'stopshclone' };
+          if (params[1] === 'deck_mixbc_brain') return { agent_type: 'claude-code', project_name: 'mixbc' };
+          if (params[1] === 'deck_purebc_brain') return { agent_type: 'claude-code', project_name: 'purebc' };
+        }
+        return (baseDb as { queryOne: (s: string, p?: unknown[]) => Promise<unknown> }).queryOne(sql, params);
+      },
+    } as never;
+
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-shell-ws-key-3' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    daemon.emit('message', JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: serverId,
+      capabilities: [SESSION_GROUP_CLONE_CAPABILITY_V1, TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      helloEpoch: 1,
+      sentAt: now,
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_app_brain', project: 'app', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_app_v2_shell', project: 'app_v2', role: 'w1', state: 'idle', agentType: 'shell', runtimeType: 'process' },
+        { name: 'deck_stopshclone_brain', project: 'stopshclone', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_mixbc_brain', project: 'mixbc', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_purebc_brain', project: 'purebc', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+      ],
+    }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'stoppedsh', parentSession: 'deck_stopshclone_brain', sessionType: 'shell', runtimeType: 'process', state: 'stopped' }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'okclone', parentSession: 'deck_stopshclone_brain', sessionType: 'codex-sdk', runtimeType: 'transport', state: 'idle' }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'mixbsh', parentSession: 'deck_mixbc_brain', sessionType: 'shell', runtimeType: 'process', state: 'idle' }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'mixbllm', parentSession: 'deck_mixbc_brain', sessionType: 'codex-sdk', runtimeType: 'transport', state: 'idle' }));
+    daemon.emit('message', JSON.stringify({ type: 'subsession.sync', id: 'purebllm', parentSession: 'deck_purebc_brain', sessionType: 'codex-sdk', runtimeType: 'transport', state: 'idle' }));
+    await flushAsync();
+
+    // 1) In-flight DB read returning stale claude-code must NOT override newer session_list ('shell')
+    const inflightResolvePromise = bridge.resolveSessionAgentType('deck_inflight_brain');
+    await Promise.resolve();
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_app_brain', project: 'app', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_app_v2_shell', project: 'app_v2', role: 'w1', state: 'idle', agentType: 'shell', runtimeType: 'process' },
+        { name: 'deck_stopshclone_brain', project: 'stopshclone', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_mixbc_brain', project: 'mixbc', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_purebc_brain', project: 'purebc', role: 'brain', state: 'idle', agentType: 'claude-code', runtimeType: 'process' },
+        { name: 'deck_inflight_brain', project: 'inflight', role: 'brain', state: 'idle', agentType: 'shell', runtimeType: 'process' },
+      ],
+    }));
+    resolveInflightQuery({ agent_type: 'claude-code' });
+    expect(await inflightResolvePromise).toBe('shell');
+
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const cov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    bridge.setShareCoverageResolverForTests(async () => cov);
+    const sock = new MockWs();
+    bridge.handleShareBrowserConnection(sock as never, 'participant-server-3', db, {
+      ticketId: 'ticket-server-3',
+      target: serverTarget,
+      snapshot: cov,
+    });
+    daemon.sent.length = 0;
+
+    // 2) Same-prefix independent project: 'app' restarts cleanly while 'app_v2' is blocked; 'inflight' ('shell') is blocked
+    sock.emit('message', JSON.stringify({ type: 'session.restart', project: 'app' }));
+    sock.emit('message', JSON.stringify({ type: 'session.restart', project: 'app_v2' }));
+    sock.emit('message', JSON.stringify({ type: 'session.input', sessionName: 'deck_inflight_brain', data: 'whoami\r' }));
+
+    // 3) Group clone allows inactive stopped shell child under pure LLM group
+    sock.emit('message', JSON.stringify({ type: SESSION_GROUP_CLONE_MSG.START, serverId, sourceMainSessionName: 'deck_stopshclone_brain', idempotencyKey: 'clone-stopped-sh' }));
+
+    // 4) Unbounded P2P broadcasts (@@all / p2pMode / __all__) in mixed domain still relay with sharedActor so daemon excludes shell & delivers to LLM; explicit shell targets still reject
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: '@@all(audit)', commandId: 'bc-mix-all' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: 'hi', p2pMode: 'audit', commandId: 'bc-mix-mode' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: 'hi', p2pAtTargets: [{ session: '__all__', mode: 'audit' }], commandId: 'bc-mix-star' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: '@@discuss(deck_sub_mixbsh, audit)', commandId: 'bc-mix-named-text' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: 'hi', p2pAtTargets: [{ session: 'deck_sub_mixbsh', mode: 'audit' }], commandId: 'bc-mix-named-at' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_mixbc_brain', text: 'hi', p2pSessionConfig: { deck_sub_mixbsh: { enabled: true, mode: 'audit' } }, commandId: 'bc-mix-named-cfg' }));
+    sock.emit('message', JSON.stringify({ type: 'session.send', sessionName: 'deck_purebc_brain', text: 'hi', p2pMode: 'audit', commandId: 'bc-pure-mode' }));
+    await flushAsync();
+
+    expect(daemon.sentJson.some((m) => m.type === 'session.restart' && m.project === 'app' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === 'session.restart' && m.project === 'app_v2' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === 'session.input' && m.sessionName === 'deck_inflight_brain' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    expect(daemon.sentJson.some((m) => m.type === SESSION_GROUP_CLONE_MSG.START && m.sourceMainSessionName === 'deck_stopshclone_brain' && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    for (const cmdId of ['bc-mix-all', 'bc-mix-mode', 'bc-mix-star', 'bc-pure-mode', 'bc-mix-named-text', 'bc-mix-named-at', 'bc-mix-named-cfg']) {
+      expect(daemon.sentJson.some((m) => m.type === 'session.send' && m.commandId === cmdId && (m.sharedActor as any)?.effectiveActorRole === 'participant')).toBe(true);
+    }
+  });
+
+  it('forwards get_sessions from share sockets and delivers scoped session_list without leaking incognito sessions', async () => {
+    const now = 1_800_000_000_000;
+    const bridge = WsBridge.get(serverId);
+    const db = makeDb();
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-get-sessions-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_app_brain' };
+    const serverParticipantCov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    const mainViewerCov = coverage(mainTarget, 'viewer', now);
+
+    const serverSock = new MockWs();
+    bridge.handleShareBrowserConnection(serverSock as never, 'participant-get-sessions', db, {
+      ticketId: 'ticket-get-sessions-srv',
+      target: serverTarget,
+      snapshot: serverParticipantCov,
+    });
+    const mainSock = new MockWs();
+    bridge.handleShareBrowserConnection(mainSock as never, 'viewer-get-sessions', db, {
+      ticketId: 'ticket-get-sessions-main',
+      target: mainTarget,
+      snapshot: mainViewerCov,
+    });
+
+    daemon.sent.length = 0;
+    serverSock.sent.length = 0;
+    mainSock.sent.length = 0;
+
+    bridge.setShareCoverageResolverForTests(async () => serverParticipantCov);
+    serverSock.emit('message', JSON.stringify({ type: 'get_sessions' }));
+    await flushAsync();
+
+    bridge.setShareCoverageResolverForTests(async () => mainViewerCov);
+    mainSock.emit('message', JSON.stringify({ type: 'get_sessions' }));
+    await flushAsync();
+
+    const forwardedGetSessions = daemon.sentJson.filter((m) => m.type === 'get_sessions');
+    expect(forwardedGetSessions.length).toBe(2);
+    expect(serverSock.sentJson.some((m) => m.type === 'error')).toBe(false);
+    expect(mainSock.sentJson.some((m) => m.type === 'error')).toBe(false);
+
+    daemon.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_app_brain', project: 'app', state: 'idle', agentType: 'claude-code' },
+        { name: 'deck_second_brain', project: 'second', state: 'running', agentType: 'codex-sdk' },
+        { name: 'deck_secret_brain', project: 'secret', state: 'running', agentType: 'claude-code-sdk', incognito: true },
+      ],
+    }));
+    await flushAsync();
+
+    const serverList = serverSock.sentJson.find((m) => m.type === 'session_list') as { sessions?: Array<{ name: string }> } | undefined;
+    expect(serverList?.sessions?.map((s) => s.name)).toEqual(['deck_app_brain', 'deck_second_brain']);
+
+    const mainList = mainSock.sentJson.find((m) => m.type === 'session_list') as { sessions?: Array<{ name: string }> } | undefined;
+    expect(mainList?.sessions?.map((s) => s.name)).toEqual(['deck_app_brain']);
+  });
+
+  it('allows TRANSPORT_MSG.LIST_MODELS for all TRANSPORT_SESSION_AGENT_TYPES (including agy-sdk) while rejecting invalid/process agent types', async () => {
+    const now = 1_800_000_000_000;
+    const bridge = WsBridge.get(serverId);
+    const target: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_agy_brain' };
+    const participantCov = coverage(target, 'participant', now);
+    bridge.setShareCoverageResolverForTests(async () => participantCov);
+    const db = makeDb();
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-list-models-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    daemon.sent.length = 0;
+
+    const participant = new MockWs();
+    bridge.handleShareBrowserConnection(participant as never, 'participant-models', db, {
+      ticketId: 'ticket-models-all',
+      target,
+      snapshot: participantCov,
+    });
+
+    for (const agentType of TRANSPORT_SESSION_AGENT_TYPES) {
+      resetSharedCommandRateLimitsForTests();
+      const requestId = `req-${agentType}`;
+      participant.emit('message', JSON.stringify({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType,
+        requestId,
+      }));
+      await flushAsync();
+      expect(daemon.sentJson).toContainEqual({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType,
+        requestId,
+      });
+    }
+
+    // Boundary check: process/unknown agent types must still fail closed with share-direct-surface-denied
+    participant.sent.length = 0;
+    daemon.sent.length = 0;
+    for (const invalidType of ['shell', 'script', '__invalid__', '']) {
+      resetSharedCommandRateLimitsForTests();
+      participant.emit('message', JSON.stringify({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType: invalidType,
+        requestId: `bad-${invalidType || 'empty'}`,
+      }));
+      await flushAsync();
+      expect(participant.sentJson).toContainEqual(expect.objectContaining({
+        type: 'error',
+        code: SHARE_REASONS.DIRECT_SURFACE_DENIED,
+        originalType: TRANSPORT_MSG.LIST_MODELS,
+      }));
+    }
+    expect(daemon.sentJson.some((m) => m.type === TRANSPORT_MSG.LIST_MODELS)).toBe(false);
+  });
+
+  it('allows targetless LIST_REQUEST for whole-server shares and restricts covered rows, while requiring sessionName on concrete shares', async () => {
+    const now = 1_800_000_000_000;
+    const bridge = WsBridge.get(serverId);
+    const db = makeDb();
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-openspec-list-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+
+    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
+      runId: 'run-covered-a',
+      changeName: 'change-a',
+      owningMainSessionName: 'deck_app_brain',
+      targetImplementationSessionName: 'deck_app_brain',
+      projectionVersion: 1,
+      generation: 1,
+      status: 'implementation_task_loop',
+      stage: 'implementation_task_loop',
+    });
+    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
+      runId: 'run-uncovered-b',
+      changeName: 'change-b',
+      owningMainSessionName: 'deck_other_brain',
+      targetImplementationSessionName: 'deck_other_brain',
+      projectionVersion: 1,
+      generation: 1,
+      status: 'implementation_task_loop',
+      stage: 'implementation_task_loop',
+    });
+
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const serverCov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    bridge.setShareCoverageResolverForTests(async () => serverCov);
+    const serverSock = new MockWs();
+    bridge.handleShareBrowserConnection(serverSock as never, 'srv-part', db, {
+      ticketId: 'ticket-srv-part',
+      target: serverTarget,
+      snapshot: serverCov,
+    });
+    serverSock.sent.length = 0;
+
+    serverSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-srv-list',
+    }));
+    await flushAsync();
+
+    const srvResp = serverSock.sentJson.find((m) => m.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE);
+    expect(srvResp).toMatchObject({
+      requestId: 'req-srv-list',
+      rows: expect.arrayContaining([
+        expect.objectContaining({ runId: 'run-covered-a' }),
+        expect.objectContaining({ runId: 'run-uncovered-b' }),
+      ]),
+    });
+
+    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_app_brain' };
+    const mainCov = coverage(mainTarget, 'participant', now);
+    bridge.setShareCoverageResolverForTests(async () => mainCov);
+    const mainSock = new MockWs();
+    bridge.handleShareBrowserConnection(mainSock as never, 'main-part', db, {
+      ticketId: 'ticket-main-part',
+      target: mainTarget,
+      snapshot: mainCov,
+    });
+    mainSock.sent.length = 0;
+
+    mainSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-main-covered',
+      sessionName: 'deck_app_brain',
+    }));
+    mainSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-main-uncovered',
+      sessionName: 'deck_other_brain',
+    }));
+    await flushAsync();
+
+    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+      requestId: 'req-main-covered',
+      rows: [expect.objectContaining({ runId: 'run-covered-a' })],
+    }));
+    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: SHARE_REASONS.DIRECT_SURFACE_DENIED,
+      originalType: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+    }));
   });
 });

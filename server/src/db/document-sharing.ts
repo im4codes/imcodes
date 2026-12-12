@@ -1,8 +1,19 @@
 import path from 'node:path';
-import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+import type { verifyAuthenticationResponse as VerifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
+import type { EffectiveTeamMembership, EnterprisePolicyDecision } from '../enterprise-contract.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import { resolveServerMembershipRole } from '../security/authorization.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+  resolveEffectiveTeamMemberships,
+} from '../security/effective-team-membership.js';
 import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js';
 
 /**
@@ -10,10 +21,19 @@ import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js'
  * that have passed mandatory PIN verification (`verifyAndBindExternalShareDevice`),
  * ensuring PIN-protected links cannot be bypassed even when `device_lock_enabled` is false.
  */
+const VERIFIED_PIN_TOKEN_MAX_ENTRIES = 10_000;
 const verifiedExternalPinTokens = new Map<string, number>();
 
 function makeVerifiedPinKey(shareId: string, accessCodeHash: string, deviceTokenHash: string): string {
   return `${shareId}:${accessCodeHash}:${deviceTokenHash}`;
+}
+
+function sweepExpiredVerifiedExternalSharePins(now: number): void {
+  for (const [key, exp] of verifiedExternalPinTokens) {
+    if (exp <= now) {
+      verifiedExternalPinTokens.delete(key);
+    }
+  }
 }
 
 export function recordVerifiedExternalSharePin(
@@ -21,12 +41,22 @@ export function recordVerifiedExternalSharePin(
   accessCodeHash: string,
   deviceToken: string,
   ttlMs = 30 * 24 * 3600 * 1000,
+  now = Date.now(),
 ): void {
   const tokenHash = sha256Hex(deviceToken.trim());
-  verifiedExternalPinTokens.set(
-    makeVerifiedPinKey(shareId, accessCodeHash, tokenHash),
-    Date.now() + ttlMs,
-  );
+  const key = makeVerifiedPinKey(shareId, accessCodeHash, tokenHash);
+  sweepExpiredVerifiedExternalSharePins(now);
+  if (ttlMs <= 0) {
+    verifiedExternalPinTokens.delete(key);
+    return;
+  }
+  verifiedExternalPinTokens.delete(key);
+  while (verifiedExternalPinTokens.size >= VERIFIED_PIN_TOKEN_MAX_ENTRIES) {
+    const oldestKey = verifiedExternalPinTokens.keys().next().value;
+    if (oldestKey === undefined) break;
+    verifiedExternalPinTokens.delete(oldestKey);
+  }
+  verifiedExternalPinTokens.set(key, now + ttlMs);
 }
 
 export function hasVerifiedExternalSharePin(
@@ -60,6 +90,10 @@ export function hasVerifiedExternalSharePin(
 
 export function clearVerifiedExternalSharePinsForTests(): void {
   verifiedExternalPinTokens.clear();
+}
+
+export function getVerifiedExternalSharePinCacheSizeForTests(): number {
+  return verifiedExternalPinTokens.size;
 }
 
 /**
@@ -431,28 +465,61 @@ export async function listDocumentSharesForServer(
   return rows.map(mapDbRow);
 }
 
+async function resolveMembershipTeamNames(
+  db: Database,
+  memberships: readonly EffectiveTeamMembership[],
+): Promise<Map<string, string>> {
+  const teamNames = new Map<string, string>();
+  const missingNameIds: string[] = [];
+  for (const m of memberships) {
+    if (!m.teamId) continue;
+    if (m.teamName) {
+      teamNames.set(m.teamId, m.teamName);
+    } else if (!teamNames.has(m.teamId)) {
+      teamNames.set(m.teamId, '');
+      missingNameIds.push(m.teamId);
+    }
+  }
+  if (missingNameIds.length > 0) {
+    const teamRows = await db.query<{ id: string; name: string }>(
+      'SELECT id, name FROM teams WHERE id = ANY($1::text[])',
+      [missingNameIds],
+    );
+    for (const row of teamRows) {
+      if (row?.id && row.name) teamNames.set(row.id, row.name);
+    }
+  }
+  return teamNames;
+}
+
 export async function listServerDocumentGroups(
   db: Database,
   serverId: string,
   actorUserId: string,
 ): Promise<ServerDocumentGroup[]> {
-  // Only global teams owned by or having caller as a member are eligible.
-  // machine_groups / legacy servers.team_id only annotate boundToServer for eligible groups.
-  const managedTeams = await db.query<{ id: string; name: string }>(
-    `SELECT t.id, t.name
-       FROM teams t
-      WHERE t.owner_id = $1
-         OR EXISTS (
-           SELECT 1 FROM team_members tm
-            WHERE tm.team_id = t.id AND tm.user_id = $1
-         )`,
-    [actorUserId],
-  );
+  // Only global teams eligible for the caller are listed; machine_groups / legacy
+  // servers.team_id only annotate boundToServer for eligible groups.
+  let teamNames: Map<string, string>;
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const memberships = await resolveEffectiveTeamMemberships(db, actorUserId);
+    teamNames = await resolveMembershipTeamNames(db, memberships);
+  } else {
+    const managedTeams = await db.query<{ id: string; name: string }>(
+      `SELECT t.id, t.name
+         FROM teams t
+        WHERE t.owner_id = $1
+           OR EXISTS (
+             SELECT 1 FROM team_members tm
+              WHERE tm.team_id = t.id AND tm.user_id = $1
+           )`,
+      [actorUserId],
+    );
 
-  const teamNames = new Map<string, string>();
-  for (const row of managedTeams) {
-    if (!row?.id) continue;
-    teamNames.set(row.id, row.name);
+    teamNames = new Map<string, string>();
+    for (const row of managedTeams) {
+      if (!row?.id) continue;
+      teamNames.set(row.id, row.name);
+    }
   }
 
   const teamIds = [...teamNames.keys()];
@@ -508,7 +575,7 @@ export async function listServerDocumentGroups(
   return teamIds
     .map((id) => ({
       id,
-      name: teamNames.get(id) ?? id,
+      name: teamNames.get(id) || id,
       memberCount: memberSets.get(id)?.size ?? 0,
       boundToServer: boundIds.has(id),
     }))
@@ -541,6 +608,81 @@ export interface SharedWithMeItem extends DocumentShareRow {
   serverName: string | null;
 }
 
+export class DocumentSharePolicyDeniedError extends Error {
+  constructor(
+    public readonly shareMode: DocumentShareMode,
+    public readonly status: 400 | 403 | 404 | 409,
+    public readonly code: string,
+    public readonly reason?: string,
+    public readonly hideTarget?: boolean,
+  ) {
+    super(code);
+    this.name = 'DocumentSharePolicyDeniedError';
+  }
+}
+
+export async function checkDocumentSharePolicyInTx(
+  tx: Database,
+  params: {
+    stage: 'grant' | 'redeem';
+    actorUserId: string | null;
+    serverId: string;
+    serverOwnerUserId?: string | null;
+    targetUserId: string | null;
+    targetTeamId?: string | null;
+    shareMode: string;
+  },
+): Promise<EnterprisePolicyDecision> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return { allowed: true };
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  let ownerUserId = params.serverOwnerUserId ?? null;
+  if (!ownerUserId) {
+    const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [params.serverId]);
+    if (!serverRow) {
+      return { allowed: false, status: 404, error: 'server_not_found' };
+    }
+    ownerUserId = serverRow.user_id;
+  }
+  return plugin.authorizeServerShareInTx(tx, {
+    kind: 'daemon_doc_share',
+    stage: params.stage,
+    actorUserId: params.actorUserId,
+    serverId: params.serverId,
+    serverOwnerUserId: ownerUserId,
+    targetUserId: params.targetUserId,
+    targetTeamId: params.targetTeamId ?? null,
+    shareMode: params.shareMode,
+  });
+}
+
+function isDocShareEscalationOrRenewal(params: {
+  currentRole: DocumentShareRole;
+  nextRole: DocumentShareRole;
+  currentAllowDownload: boolean;
+  nextAllowDownload: boolean;
+  currentExpiresAt: number | null;
+  nextExpiresAt: number | null;
+  currentAccessCodeHash: string | null;
+  nextAccessCodeHash: string | null;
+  currentDeviceLockEnabled: boolean;
+  nextDeviceLockEnabled: boolean;
+  currentBoundDeviceHash: string | null;
+  nextBoundDeviceHash: string | null;
+  now: number;
+}): boolean {
+  if (params.currentRole !== 'editor' && params.nextRole === 'editor') return true;
+  if (!params.currentAllowDownload && params.nextAllowDownload) return true;
+  if (params.currentAccessCodeHash && !params.nextAccessCodeHash) return true;
+  if (params.currentDeviceLockEnabled && !params.nextDeviceLockEnabled) return true;
+  if (params.currentBoundDeviceHash && !params.nextBoundDeviceHash) return true;
+  if (params.currentExpiresAt !== null) {
+    if (params.nextExpiresAt === null || params.nextExpiresAt > params.currentExpiresAt) return true;
+    if (params.currentExpiresAt <= params.now && params.nextExpiresAt > params.now) return true;
+  }
+  return false;
+}
+
 export async function listDocumentsSharedWithUser(
   db: Database,
   userId: string,
@@ -554,8 +696,8 @@ export async function listDocumentsSharedWithUser(
     return [];
   }
 
-  const rows = await db.query<DbDocumentShareRow & { server_name: string | null }>(
-    `SELECT ds.*, s.name AS server_name
+  const rows = await db.query<DbDocumentShareRow & { server_name: string | null; server_owner_user_id?: string | null }>(
+    `SELECT ds.*, s.name AS server_name, s.user_id AS server_owner_user_id
        FROM document_shares ds
        JOIN servers s ON s.id = ds.server_id
        JOIN users owner ON owner.id = s.user_id
@@ -572,19 +714,27 @@ export async function listDocumentsSharedWithUser(
     [now, userId],
   );
   const hasGroupCandidate = rows.some((r) => parseTeamShareTargetUserId(r.target_user_id) !== null);
-  const userTeamRows = hasGroupCandidate
-    ? await db.query<{ team_id: string; name: string }>(
+  let userTeamNames = new Map<string, string>();
+  if (hasGroupCandidate) {
+    if (isEffectiveTeamMembershipPluginActive()) {
+      const memberships = await resolveEffectiveTeamMemberships(db, userId);
+      userTeamNames = await resolveMembershipTeamNames(db, memberships);
+    } else {
+      const userTeamRows = await db.query<{ team_id: string; name: string }>(
         `SELECT tm.team_id, t.name
            FROM team_members tm
            JOIN teams t ON t.id = tm.team_id
           WHERE tm.user_id = $1`,
         [userId],
-      )
-    : [];
-  const userTeamNames = new Map(userTeamRows.map((t) => [t.team_id, t.name]));
+      );
+      for (const t of userTeamRows) {
+        userTeamNames.set(t.team_id, t.name);
+      }
+    }
+  }
 
   const teamMembershipByServer = new Map<string, boolean>();
-  const filtered: Array<DbDocumentShareRow & { server_name: string | null }> = [];
+  const filtered: Array<DbDocumentShareRow & { server_name: string | null; server_owner_user_id?: string | null }> = [];
   for (const r of rows) {
     if (r.target_user_id === userId || r.redeemed_by_user_id === userId) {
       filtered.push(r);
@@ -611,7 +761,33 @@ export async function listDocumentsSharedWithUser(
       }
     }
   }
-  return filtered.map((r) => ({
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let authorized = filtered;
+  if (plugin?.authorizeServerShareInTx && filtered.length > 0) {
+    const decisionCache = new Map<string, Promise<boolean>>();
+    const checks = await Promise.all(filtered.map(async (r) => {
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      const cacheKey = `${r.server_id}\0${r.share_mode}\0${targetTeamId ?? ''}`;
+      let allowedPromise = decisionCache.get(cacheKey);
+      if (!allowedPromise) {
+        allowedPromise = checkDocumentSharePolicyInTx(db, {
+          stage: 'redeem',
+          actorUserId: userId,
+          serverId: r.server_id,
+          serverOwnerUserId: r.server_owner_user_id ?? null,
+          targetUserId: userId,
+          targetTeamId,
+          shareMode: r.share_mode,
+        }).then((d) => d.allowed);
+        decisionCache.set(cacheKey, allowedPromise);
+      }
+      return (await allowedPromise) ? r : null;
+    }));
+    authorized = checks.filter((r): r is NonNullable<typeof r> => r !== null);
+  }
+
+  return authorized.map((r) => ({
     ...mapDbRow(r),
     serverName: r.server_name ?? null,
   }));
@@ -626,6 +802,7 @@ export interface UpdateDocumentSharePatch {
   resetDeviceLock?: boolean;
   accessCode?: string | null;
   expiresAt?: number | null;
+  actorUserId?: string;
   now?: number;
 }
 
@@ -635,62 +812,103 @@ export async function updateDocumentShare(
   serverId: string,
   patch: UpdateDocumentSharePatch,
 ): Promise<DocumentShareRow | null> {
-  const existing = await db.queryOne<DbDocumentShareRow>(
-    'SELECT * FROM document_shares WHERE id = $1 AND server_id = $2',
-    [shareId, serverId],
-  );
-  if (!existing) return null;
+  return withEnterpriseGuardedTransaction(db, async (tx) => {
+    const existing = await tx.queryOne<DbDocumentShareRow>(
+      'SELECT * FROM document_shares WHERE id = $1 AND server_id = $2 FOR UPDATE',
+      [shareId, serverId],
+    );
+    if (!existing) return null;
 
-  const now = patch.now ?? Date.now();
-  const role = patch.role ?? existing.role;
-  const allowDownload = patch.allowDownload ?? existing.allow_download;
-  const participantLabel = patch.participantLabel !== undefined
-    ? (patch.participantLabel?.trim() || null)
-    : existing.participant_label;
-  const label = patch.label !== undefined
-    ? (patch.label?.trim() || existing.label)
-    : existing.label;
-  const deviceLockEnabled = patch.deviceLockEnabled !== undefined
-    ? patch.deviceLockEnabled
-    : existing.device_lock_enabled;
-  const boundDeviceHash = (patch.resetDeviceLock || patch.deviceLockEnabled === false)
-    ? null
-    : existing.bound_device_hash;
-  const accessCodeHash = patch.accessCode !== undefined
-    ? (patch.accessCode?.trim() ? sha256Hex(patch.accessCode.trim()) : null)
-    : existing.access_code_hash;
-  const expiresAt = Object.prototype.hasOwnProperty.call(patch, 'expiresAt')
-    ? (patch.expiresAt ?? null)
-    : toNum(existing.expires_at);
+    const now = patch.now ?? Date.now();
+    const role = patch.role ?? existing.role;
+    const allowDownload = patch.allowDownload ?? existing.allow_download;
+    const existingExpiresAt = toNum(existing.expires_at);
+    const expiresAt = Object.prototype.hasOwnProperty.call(patch, 'expiresAt')
+      ? (patch.expiresAt ?? null)
+      : existingExpiresAt;
 
-  const updated = await db.queryOne<DbDocumentShareRow>(
-    `UPDATE document_shares
-        SET role = $1,
-            allow_download = $2,
-            participant_label = $3,
-            label = $4,
-            device_lock_enabled = $5,
-            bound_device_hash = $6,
-            access_code_hash = $7,
-            expires_at = $8,
-            updated_at = $9
-      WHERE id = $10 AND server_id = $11
-      RETURNING *`,
-    [
-      role,
-      allowDownload,
-      participantLabel,
-      label,
-      deviceLockEnabled,
-      boundDeviceHash,
-      accessCodeHash,
-      expiresAt,
-      now,
-      shareId,
-      serverId,
-    ],
-  );
-  return updated ? mapDbRow(updated) : null;
+    const participantLabel = patch.participantLabel !== undefined
+      ? (patch.participantLabel?.trim() || null)
+      : existing.participant_label;
+    const label = patch.label !== undefined
+      ? (patch.label?.trim() || existing.label)
+      : existing.label;
+    const deviceLockEnabled = patch.deviceLockEnabled !== undefined
+      ? patch.deviceLockEnabled
+      : existing.device_lock_enabled;
+    const boundDeviceHash = (patch.resetDeviceLock || patch.deviceLockEnabled === false)
+      ? null
+      : existing.bound_device_hash;
+    const accessCodeHash = patch.accessCode !== undefined
+      ? (patch.accessCode?.trim() ? sha256Hex(patch.accessCode.trim()) : null)
+      : existing.access_code_hash;
+
+    if (
+      patch.actorUserId &&
+      isDocShareEscalationOrRenewal({
+        currentRole: existing.role,
+        nextRole: role,
+        currentAllowDownload: Boolean(existing.allow_download),
+        nextAllowDownload: Boolean(allowDownload),
+        currentExpiresAt: existingExpiresAt,
+        nextExpiresAt: expiresAt,
+        currentAccessCodeHash: existing.access_code_hash,
+        nextAccessCodeHash: accessCodeHash,
+        currentDeviceLockEnabled: Boolean(existing.device_lock_enabled),
+        nextDeviceLockEnabled: Boolean(deviceLockEnabled),
+        currentBoundDeviceHash: existing.bound_device_hash,
+        nextBoundDeviceHash: boundDeviceHash,
+        now,
+      })
+    ) {
+      const policy = await checkDocumentSharePolicyInTx(tx, {
+        stage: 'grant',
+        actorUserId: patch.actorUserId,
+        serverId,
+        targetUserId: existing.share_mode === 'user' ? existing.target_user_id : null,
+        targetTeamId: existing.share_mode === 'team' ? (parseTeamShareTargetUserId(existing.target_user_id) ?? null) : null,
+        shareMode: existing.share_mode,
+      });
+      if (!policy.allowed) {
+        throw new DocumentSharePolicyDeniedError(
+          existing.share_mode,
+          policy.status,
+          policy.error,
+          policy.reason,
+          policy.hideTarget,
+        );
+      }
+    }
+
+    const updated = await tx.queryOne<DbDocumentShareRow>(
+      `UPDATE document_shares
+          SET role = $1,
+              allow_download = $2,
+              participant_label = $3,
+              label = $4,
+              device_lock_enabled = $5,
+              bound_device_hash = $6,
+              access_code_hash = $7,
+              expires_at = $8,
+              updated_at = $9
+        WHERE id = $10 AND server_id = $11
+        RETURNING *`,
+      [
+        role,
+        allowDownload,
+        participantLabel,
+        label,
+        deviceLockEnabled,
+        boundDeviceHash,
+        accessCodeHash,
+        expiresAt,
+        now,
+        shareId,
+        serverId,
+      ],
+    );
+    return updated ? mapDbRow(updated) : null;
+  });
 }
 
 export async function revokeDocumentShare(
@@ -732,7 +950,7 @@ export type VerifyExternalShareResult =
     }
   | {
       ok: false;
-      status: 401 | 403 | 404 | 410;
+      status: 400 | 401 | 403 | 404 | 409 | 410;
       error: string;
     };
 
@@ -798,161 +1016,178 @@ export async function verifyAndBindExternalShareDevice(
     }
   }
 
-  // Never trust a bare passkeyCredentialId string without cryptographic WebAuthn assertion verification
-  let verifiedPasskeyToken: string | null = null;
-  if (input.passkeyCredentialId?.trim() || input.passkeyResponse) {
-    if (!input.passkeyChallengeId?.trim() || !input.passkeyResponse || typeof input.passkeyResponse !== 'object') {
-      return { ok: false, status: 401, error: 'passkey_assertion_required' };
-    }
-    const challengeRow = await db.queryOne<{ challenge: string }>(
-      'SELECT challenge FROM passkey_challenges WHERE id = $1 AND expires_at > $2 AND id NOT LIKE $3',
-      [input.passkeyChallengeId.trim(), now, 'doc-relay-ticket:%'],
-    );
-    if (!challengeRow) {
-      return { ok: false, status: 401, error: 'passkey_challenge_expired' };
-    }
-    await db.execute('DELETE FROM passkey_challenges WHERE id = $1 AND id NOT LIKE $2', [
-      input.passkeyChallengeId.trim(),
-      'doc-relay-ticket:%',
-    ]);
+  const verifyActorUserId = input.userId?.trim() || null;
 
-    const respId = typeof input.passkeyResponse.id === 'string'
-      ? input.passkeyResponse.id
-      : (input.passkeyCredentialId?.trim() ?? '');
-    if (!respId) {
-      return { ok: false, status: 401, error: 'invalid_passkey_response' };
+  return withEnterpriseGuardedTransaction(db, async (tx): Promise<VerifyExternalShareResult> => {
+    const policy = await checkDocumentSharePolicyInTx(tx, {
+      stage: 'redeem',
+      actorUserId: verifyActorUserId,
+      serverId: share.serverId,
+      targetUserId: verifyActorUserId,
+      targetTeamId: share.targetTeamId ?? null,
+      shareMode: share.shareMode,
+    });
+    if (!policy.allowed) {
+      return { ok: false, status: policy.status, error: policy.error };
     }
-    const storedCred = await db.queryOne<{
-      id: string;
-      user_id: string;
-      public_key: string;
-      counter: number;
-      transports: string | null;
-    }>(
-      'SELECT id, user_id, public_key, counter, transports FROM passkey_credentials WHERE id = $1',
-      [respId],
-    );
-    if (!storedCred) {
-      return { ok: false, status: 403, error: 'wrong_passkey' };
-    }
-    try {
-      const verification = await verifyAuthenticationResponse({
-        response: input.passkeyResponse as unknown as Parameters<typeof verifyAuthenticationResponse>[0]['response'],
-        expectedChallenge: challengeRow.challenge,
-        expectedOrigin: input.origin ?? 'http://localhost',
-        expectedRPID: input.rpId ?? 'localhost',
-        credential: {
-          id: storedCred.id,
-          publicKey: Uint8Array.from(Buffer.from(storedCred.public_key, 'base64')),
-          counter: storedCred.counter,
-          transports: storedCred.transports ? JSON.parse(storedCred.transports) : undefined,
-        },
-      });
-      if (!verification.verified) {
+
+    // Never trust a bare passkeyCredentialId string without cryptographic WebAuthn assertion verification
+    let verifiedPasskeyToken: string | null = null;
+    if (input.passkeyCredentialId?.trim() || input.passkeyResponse) {
+      if (!input.passkeyChallengeId?.trim() || !input.passkeyResponse || typeof input.passkeyResponse !== 'object') {
+        return { ok: false, status: 401, error: 'passkey_assertion_required' };
+      }
+      const challengeRow = await tx.queryOne<{ challenge: string }>(
+        'SELECT challenge FROM passkey_challenges WHERE id = $1 AND expires_at > $2 AND id NOT LIKE $3',
+        [input.passkeyChallengeId.trim(), now, 'doc-relay-ticket:%'],
+      );
+      if (!challengeRow) {
+        return { ok: false, status: 401, error: 'passkey_challenge_expired' };
+      }
+      await tx.execute('DELETE FROM passkey_challenges WHERE id = $1 AND id NOT LIKE $2', [
+        input.passkeyChallengeId.trim(),
+        'doc-relay-ticket:%',
+      ]);
+
+      const respId = typeof input.passkeyResponse.id === 'string'
+        ? input.passkeyResponse.id
+        : (input.passkeyCredentialId?.trim() ?? '');
+      if (!respId) {
+        return { ok: false, status: 401, error: 'invalid_passkey_response' };
+      }
+      const storedCred = await tx.queryOne<{
+        id: string;
+        user_id: string;
+        public_key: string;
+        counter: number;
+        transports: string | null;
+      }>(
+        'SELECT id, user_id, public_key, counter, transports FROM passkey_credentials WHERE id = $1',
+        [respId],
+      );
+      if (!storedCred) {
+        return { ok: false, status: 403, error: 'wrong_passkey' };
+      }
+      try {
+        const { verifyAuthenticationResponse } = await import('@simplewebauthn/server');
+        const verification = await verifyAuthenticationResponse({
+          response: input.passkeyResponse as unknown as Parameters<typeof VerifyAuthenticationResponse>[0]['response'],
+          expectedChallenge: challengeRow.challenge,
+          expectedOrigin: input.origin ?? 'http://localhost',
+          expectedRPID: input.rpId ?? 'localhost',
+          credential: {
+            id: storedCred.id,
+            publicKey: Uint8Array.from(Buffer.from(storedCred.public_key, 'base64')),
+            counter: storedCred.counter,
+            transports: storedCred.transports ? JSON.parse(storedCred.transports) : undefined,
+          },
+        });
+        if (!verification.verified) {
+          return { ok: false, status: 401, error: 'passkey_verification_failed' };
+        }
+        await tx.execute(
+          'UPDATE passkey_credentials SET counter = $1, last_used_at = $2 WHERE id = $3',
+          [verification.authenticationInfo.newCounter, now, storedCred.id],
+        );
+        const nonce = randomHex(16);
+        const proofSig = sha256Hex(`doc-passkey-proof:v1:${share.id}:${storedCred.id}:${nonce}`);
+        verifiedPasskeyToken = `pkey_${nonce}.${proofSig}`;
+      } catch {
         return { ok: false, status: 401, error: 'passkey_verification_failed' };
       }
-      await db.execute(
-        'UPDATE passkey_credentials SET counter = $1, last_used_at = $2 WHERE id = $3',
-        [verification.authenticationInfo.newCounter, now, storedCred.id],
-      );
-      const nonce = randomHex(16);
-      const proofSig = sha256Hex(`doc-passkey-proof:v1:${share.id}:${storedCred.id}:${nonce}`);
-      verifiedPasskeyToken = `pkey_${nonce}.${proofSig}`;
-    } catch {
-      return { ok: false, status: 401, error: 'passkey_verification_failed' };
     }
-  }
 
-  // Reject attempts to pass the stored boundDeviceHash itself as the raw deviceToken,
-  // and reject bare passkey/credential prefixes (while migrating legacy `user:<self>` cookies).
-  const cred = resolveClientDeviceCredential(input.deviceToken, input.userId);
-  if (cred.rejected) {
-    return { ok: false, status: 403, error: 'invalid_device_token' };
-  }
-  const rawSuppliedDevice = cred.deviceToken;
-  if (rawSuppliedDevice && share.boundDeviceHash && rawSuppliedDevice === share.boundDeviceHash) {
-    return { ok: false, status: 403, error: 'device_locked_to_another_device' };
-  }
+    // Reject attempts to pass the stored boundDeviceHash itself as the raw deviceToken,
+    // and reject bare passkey/credential prefixes (while migrating legacy `user:<self>` cookies).
+    const cred = resolveClientDeviceCredential(input.deviceToken, input.userId);
+    if (cred.rejected) {
+      return { ok: false, status: 403, error: 'invalid_device_token' };
+    }
+    const rawSuppliedDevice = cred.deviceToken;
+    if (rawSuppliedDevice && share.boundDeviceHash && rawSuppliedDevice === share.boundDeviceHash) {
+      return { ok: false, status: 403, error: 'device_locked_to_another_device' };
+    }
 
-  const defaultGeneratedToken = share.accessCodeHash
-    ? (() => {
-        const nonce = randomHex(16);
-        return `dpin_${nonce}.${sha256Hex(`doc-pin-proof:v1:${share.id}:${share.accessCodeHash}:${nonce}`)}`;
-      })()
-    : `dev_${randomHex(24)}`;
+    const defaultGeneratedToken = share.accessCodeHash
+      ? (() => {
+          const nonce = randomHex(16);
+          return `dpin_${nonce}.${sha256Hex(`doc-pin-proof:v1:${share.id}:${share.accessCodeHash}:${nonce}`)}`;
+        })()
+      : `dev_${randomHex(24)}`;
 
-  const authUserToken = input.userId?.trim() ? `user:${input.userId.trim()}` : '';
-  const boundToCurrentUser = Boolean(
-    authUserToken && share.boundDeviceHash && sha256Hex(authUserToken) === share.boundDeviceHash,
-  );
+    const authUserToken = input.userId?.trim() ? `user:${input.userId.trim()}` : '';
+    const boundToCurrentUser = Boolean(
+      authUserToken && share.boundDeviceHash && sha256Hex(authUserToken) === share.boundDeviceHash,
+    );
 
-  // Determine candidate device credential token (prefer matching user lock if share is already bound to authUserToken)
-  const candidateToken =
-    verifiedPasskeyToken
-      ? verifiedPasskeyToken
-      : boundToCurrentUser && (!rawSuppliedDevice || sha256Hex(rawSuppliedDevice) !== share.boundDeviceHash)
-        ? authUserToken
-        : rawSuppliedDevice
-          ? rawSuppliedDevice
-          : authUserToken
-            ? authUserToken
-            : defaultGeneratedToken;
+    // Determine candidate device credential token (prefer matching user lock if share is already bound to authUserToken)
+    const candidateToken =
+      verifiedPasskeyToken
+        ? verifiedPasskeyToken
+        : boundToCurrentUser && (!rawSuppliedDevice || sha256Hex(rawSuppliedDevice) !== share.boundDeviceHash)
+          ? authUserToken
+          : rawSuppliedDevice
+            ? rawSuppliedDevice
+            : authUserToken
+              ? authUserToken
+              : defaultGeneratedToken;
 
-  const candidateHash = sha256Hex(candidateToken);
+    const candidateHash = sha256Hex(candidateToken);
 
-  if (share.deviceLockEnabled) {
-    if (!share.boundDeviceHash) {
-      // First device/Passkey opens link: atomically bind when bound_device_hash IS NULL
-      const updated = await db.queryOne<DbDocumentShareRow>(
-        `UPDATE document_shares
-            SET bound_device_hash = $1,
-                updated_at = $2
-          WHERE id = $3 AND bound_device_hash IS NULL
-          RETURNING *`,
-        [candidateHash, now, share.id],
-      );
-      if (updated) {
+    if (share.deviceLockEnabled) {
+      if (!share.boundDeviceHash) {
+        // First device/Passkey opens link: atomically bind when bound_device_hash IS NULL
+        const updated = await tx.queryOne<DbDocumentShareRow>(
+          `UPDATE document_shares
+              SET bound_device_hash = $1,
+                  updated_at = $2
+            WHERE id = $3 AND bound_device_hash IS NULL
+            RETURNING *`,
+          [candidateHash, now, share.id],
+        );
+        if (updated) {
+          if (share.accessCodeHash) {
+            recordVerifiedExternalSharePin(share.id, share.accessCodeHash, candidateToken);
+          }
+          return {
+            ok: true,
+            share: mapDbRow(updated),
+            deviceToken: candidateToken,
+            deviceBound: true,
+          };
+        }
+        // Race condition: re-read to verify if bound to same hash
+        const recheck = await getDocumentShareById(tx, share.id);
+        if (!recheck || recheck.boundDeviceHash !== candidateHash) {
+          return { ok: false, status: 403, error: 'device_locked_to_another_device' };
+        }
         if (share.accessCodeHash) {
           recordVerifiedExternalSharePin(share.id, share.accessCodeHash, candidateToken);
         }
         return {
           ok: true,
-          share: mapDbRow(updated),
+          share: recheck,
           deviceToken: candidateToken,
           deviceBound: true,
         };
       }
-      // Race condition: re-read to verify if bound to same hash
-      const recheck = await getDocumentShareById(db, share.id);
-      if (!recheck || recheck.boundDeviceHash !== candidateHash) {
+
+      if (share.boundDeviceHash !== candidateHash) {
         return { ok: false, status: 403, error: 'device_locked_to_another_device' };
       }
-      if (share.accessCodeHash) {
-        recordVerifiedExternalSharePin(share.id, share.accessCodeHash, candidateToken);
-      }
-      return {
-        ok: true,
-        share: recheck,
-        deviceToken: candidateToken,
-        deviceBound: true,
-      };
     }
 
-    if (share.boundDeviceHash !== candidateHash) {
-      return { ok: false, status: 403, error: 'device_locked_to_another_device' };
+    if (share.accessCodeHash) {
+      recordVerifiedExternalSharePin(share.id, share.accessCodeHash, candidateToken);
     }
-  }
 
-  if (share.accessCodeHash) {
-    recordVerifiedExternalSharePin(share.id, share.accessCodeHash, candidateToken);
-  }
-
-  return {
-    ok: true,
-    share,
-    deviceToken: candidateToken,
-    deviceBound: Boolean(share.deviceLockEnabled),
-  };
+    return {
+      ok: true,
+      share,
+      deviceToken: candidateToken,
+      deviceBound: Boolean(share.deviceLockEnabled),
+    };
+  });
 }
 
 export interface RedeemMagicInviteInput {
@@ -1005,6 +1240,77 @@ export async function redeemMagicInviteShare(
     if (!supplied || sha256Hex(supplied) !== share.accessCodeHash) {
       return { ok: false, status: 401, error: 'invalid_access_code' };
     }
+  }
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const redeemActorId = input.existingUserId?.trim() || null;
+  if (plugin?.authorizeServerShareInTx) {
+    return withEnterpriseGuardedTransaction(db, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [share.serverId]);
+      if (!serverRow) {
+        return { ok: false, status: 404, error: 'magic_invite_not_found' };
+      }
+      const policy = await plugin.authorizeServerShareInTx!(tx, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: redeemActorId,
+        serverId: share.serverId,
+        serverOwnerUserId: serverRow.user_id,
+        targetUserId: redeemActorId,
+        targetTeamId: share.targetTeamId ?? null,
+        shareMode: 'magic_invite',
+      });
+      if (!policy.allowed) {
+        return { ok: false, status: policy.status, error: policy.error };
+      }
+
+      if (share.redeemedAt !== null) {
+        if (input.existingUserId && share.redeemedByUserId === input.existingUserId) {
+          return {
+            ok: true,
+            share,
+            userId: share.redeemedByUserId,
+            displayName: share.participantLabel || displayName,
+          };
+        }
+        return { ok: false, status: 409, error: 'magic_invite_already_redeemed' };
+      }
+
+      let userId = input.existingUserId?.trim() || '';
+      if (!userId) {
+        userId = `extusr_${randomHex(12)}`;
+        await tx.execute(
+          `INSERT INTO users (id, display_name, status, created_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (id) DO NOTHING`,
+          [userId, displayName, USER_STATUS.ACTIVE, now],
+        );
+      }
+
+      const updated = await tx.queryOne<DbDocumentShareRow>(
+        `UPDATE document_shares
+            SET redeemed_by_user_id = $1,
+                redeemed_at = $2,
+                target_user_id = $1,
+                participant_label = COALESCE(participant_label, $3),
+                updated_at = $2
+          WHERE id = $4 AND redeemed_at IS NULL AND revoked_at IS NULL
+          RETURNING *`,
+        [userId, now, displayName, share.id],
+      );
+
+      if (!updated) {
+        return { ok: false, status: 409, error: 'magic_invite_already_redeemed' };
+      }
+
+      return {
+        ok: true,
+        share: mapDbRow(updated),
+        userId,
+        displayName,
+      };
+    });
   }
 
   // If already redeemed, refuse re-redemption unless it's the exact same user
@@ -1060,7 +1366,18 @@ export interface ResolveDocumentAccessInput {
   userId?: string | null;
   externalShareToken?: string | null;
   deviceToken?: string | null;
+  /**
+   * Server-computed proof binding the current request's inline PIN verification
+   * to the exact `(shareId, accessCodeHash)` version observed on the share row
+   * (not persisted until access succeeds).
+   */
+  verifiedPin?: {
+    shareId: string;
+    accessCodeHash: string;
+  } | null;
   filePath: string;
+  userSva?: number | null;
+  userIssuedAt?: number | null;
   now?: number;
 }
 
@@ -1160,6 +1477,25 @@ export async function resolveEffectiveDocumentAccess(
       if (userId !== extRow.redeemed_by_user_id) {
         return denied('magic_invite_already_redeemed');
       }
+      const redeemedActor = await db.queryOne<{ status: string | null; sessions_valid_after?: string | number | null }>(
+        'SELECT status, sessions_valid_after FROM users WHERE id = $1',
+        [extRow.redeemed_by_user_id],
+      );
+      if (!redeemedActor || !isUserStatusActive(redeemedActor.status)) {
+        return denied('user_inactive');
+      }
+      const sva = Number(redeemedActor.sessions_valid_after ?? 0) || 0;
+      if (sva > 0) {
+        const epochCurrent =
+          typeof input.userSva === 'number'
+            ? sva <= input.userSva
+            : typeof input.userIssuedAt === 'number'
+              ? input.userIssuedAt * 1000 >= sva
+              : false;
+        if (!epochCurrent) {
+          return denied('session_revoked');
+        }
+      }
     }
 
     // Scope check
@@ -1192,9 +1528,33 @@ export async function resolveEffectiveDocumentAccess(
 
     // Mandatory PIN check: when access_code_hash is configured on an external_link,
     // the caller MUST have completed verifyAndBindExternalShareDevice for this deviceToken
+    // or supplied a matching inline PIN bound to this exact (shareId, access_code_hash) version.
     if (extRow.share_mode === 'external_link' && extRow.access_code_hash) {
-      if (!hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
+      const inlinePinMatches = Boolean(
+        input.verifiedPin &&
+        input.verifiedPin.shareId === extRow.id &&
+        input.verifiedPin.accessCodeHash === extRow.access_code_hash,
+      );
+      if (!inlinePinMatches && !hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
         return denied('access_code_verification_required');
+      }
+    }
+
+    // Check enterprise redeem policy BEFORE first-access device binding mutation so denied requests leave zero DB side effects
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (plugin?.authorizeServerShareInTx) {
+      const policy = await plugin.authorizeServerShareInTx(db, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: userId,
+        serverId: input.serverId,
+        serverOwnerUserId: server.user_id,
+        targetUserId: userId,
+        targetTeamId: extRow.share_mode === 'team' ? (parseTeamShareTargetUserId(extRow.target_user_id) ?? null) : null,
+        shareMode: extRow.share_mode,
+      });
+      if (!policy.allowed) {
+        return denied(policy.error);
       }
     }
 
@@ -1309,13 +1669,19 @@ export async function resolveEffectiveDocumentAccess(
   const hasGroupCandidate = activeSharesRaw.some(
     (r) => parseTeamShareTargetUserId(r.target_user_id) !== null,
   );
-  const memberTeamRows = hasGroupCandidate
-    ? await db.query<{ team_id: string }>(
+  const memberTeamSet = new Set<string>();
+  if (hasGroupCandidate) {
+    if (isEffectiveTeamMembershipPluginActive()) {
+      const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+      for (const id of allTeamIds) memberTeamSet.add(id);
+    } else {
+      const memberTeamRows = await db.query<{ team_id: string }>(
         'SELECT team_id FROM team_members WHERE user_id = $1',
         [userId],
-      )
-    : [];
-  const memberTeamSet = new Set(memberTeamRows.map((row) => row.team_id));
+      );
+      for (const row of memberTeamRows) memberTeamSet.add(row.team_id);
+    }
+  }
 
   const hasWildcardCandidate = activeSharesRaw.some(
     (r) => r.target_user_id === '*' && r.target_user_id !== userId && r.redeemed_by_user_id !== userId,
@@ -1332,6 +1698,35 @@ export async function resolveEffectiveDocumentAccess(
 
   if (activeShares.length === 0) {
     return denied('no_active_share');
+  }
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let authorizedShares = activeShares;
+  if (plugin?.authorizeServerShareInTx) {
+    const allowedByPolicyKey = new Map<string, boolean>();
+    for (const r of activeShares) {
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      const policyKey = `${r.share_mode}\0${targetTeamId ?? ''}`;
+      if (allowedByPolicyKey.has(policyKey)) continue;
+      const decision = await plugin.authorizeServerShareInTx(db, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: userId,
+        serverId: input.serverId,
+        serverOwnerUserId: server.user_id,
+        targetUserId: userId,
+        targetTeamId,
+        shareMode: r.share_mode,
+      });
+      allowedByPolicyKey.set(policyKey, decision.allowed);
+    }
+    authorizedShares = activeShares.filter((r) => {
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      return allowedByPolicyKey.get(`${r.share_mode}\0${targetTeamId ?? ''}`) === true;
+    });
+    if (authorizedShares.length === 0) {
+      return denied('enterprise_external_share_forbidden');
+    }
   }
 
   // Priority tier: specific user (0) > explicit group share team:<id> (1) > legacy wildcard * (2)
@@ -1355,7 +1750,7 @@ export async function resolveEffectiveDocumentAccess(
 
   // Priority 3a: Exact single-file match (`target_kind = 'file'`) overrides folder inheritance!
   // Specific user (`userId`) takes priority over explicit group (`team:<id>`), which beats wildcard (`'*'`).
-  const exactFileMatches = activeShares
+  const exactFileMatches = authorizedShares
     .filter((r) => r.target_kind === 'file' && r.target_path === normPath)
     .sort(compareTieAtSameDepth);
 
@@ -1379,7 +1774,7 @@ export async function resolveEffectiveDocumentAccess(
 
   // Priority 3b: Ancestor folder match (`target_kind = 'folder'`), deepest folder path first,
   // then specific user (`userId`) before explicit group (`team:<id>`) before wildcard (`'*'`).
-  const folderMatches = activeShares
+  const folderMatches = authorizedShares
     .filter((r) => r.target_kind === 'folder' && isPathWithinSharedFolder(normPath, r.target_path))
     .sort((a, b) => {
       if (b.target_path.length !== a.target_path.length) {

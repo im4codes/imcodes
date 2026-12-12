@@ -19,6 +19,8 @@ import {
   __clearPersistedTimelineSnapshotsForTests,
   __flushTimelineSnapshotsBeforeFreezeForTests,
   __getTimelineCacheForTests,
+  __getVerifiedTimelineCursorForTests,
+  __getUnverifiedLiveEventIdsForTests,
   __getTimelineCacheKeysForTests,
   __getTimelineSnapshotBookkeepingKeysForTests,
   __mergeTimelineEventsForTests,
@@ -28,9 +30,18 @@ import {
   __setStaleWindowPeekMinAgeMsForTests,
   __setTimelineCacheForTests,
   __shouldRequestNewerTimelineCursorForTests,
+  getCachedTimelineEvents,
   ingestTimelineEventForCache,
+  pruneIdleTimelineCaches,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
+import {
+  getTimelineStore,
+  getTimelineStoreKeys,
+  hasTimelineStoreSubscribers,
+  peekTimelineStore,
+} from '../src/stores/timeline-store.js';
+import { isTimelineHistoryCanonicalOrdered } from '../src/timeline/timeline-history-meta.js';
 
 function makeEvents(sessionId: string, count: number): TimelineEvent[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -4986,11 +4997,1496 @@ describe('useTimeline window-isolated cache bounds', () => {
         const read = mountProbe({ connected: false, isActiveSession: true, sessionName: `deck_cold_bound_${Date.now()}` });
         await vi.waitFor(() => expect(read()).toBe('pending'), { timeout: 3_000 });
 
-        await act(async () => { await vi.advanceTimersByTimeAsync(15_000 + 500); });
-        expect(read()).toBe('offline');
-      } finally {
-        vi.useRealTimers();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000 + 500); });
+      expect(read()).toBe('offline');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+  it('bounds persisted localStorage rcc_timeline_snapshot:* count across many servers while sparing the active server', async () => {
+    vi.useFakeTimers();
+    try {
+      __clearPersistedTimelineSnapshotsForTests();
+      const baseServer = 'srv-active-cap';
+      for (let i = 0; i < 14; i += 1) {
+        const srv = i === 0 || i >= 12 ? baseServer : `srv-cap-${i}`;
+        const sessionName = `deck_cap_${i}_brain`;
+        const cacheKey = `${srv}:${sessionName}`;
+        __setTimelineCacheForTests(cacheKey, [
+          {
+            eventId: `ev-${i}`,
+            sessionId: sessionName,
+            ts: 1000 + i,
+            epoch: 1,
+            seq: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'assistant.text',
+            payload: { text: `msg-${i}` },
+          },
+        ]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(800); });
       }
-    });
+      const snapshotKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key?.startsWith('rcc_timeline_snapshot:')) snapshotKeys.push(key);
+      }
+      expect(snapshotKeys.length).toBeLessThanOrEqual(12);
+      expect(localStorage.getItem(`rcc_timeline_snapshot:${baseServer}:deck_cap_0_brain`)).not.toBeNull();
+      expect(localStorage.getItem(`rcc_timeline_snapshot:${baseServer}:deck_cap_13_brain`)).not.toBeNull();
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv-cap-1:deck_cap_1_brain')).toBeNull();
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv-cap-2:deck_cap_2_brain')).toBeNull();
+    } finally {
+      __clearPersistedTimelineSnapshotsForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it('evicts oldest unsubscribed sessions past MAX_CACHED_SESSIONS (24), refreshes MRU on read, and preserves active subscribers', () => {
+    const subscribedKey = 'srv:deck_lru_subscribed';
+    const unsubscribe = getTimelineStore(subscribedKey).subscribe(() => {});
+    try {
+      __setTimelineCacheForTests(subscribedKey, makeEvents('deck_lru_subscribed', 2));
+
+      for (let i = 0; i < 25; i += 1) {
+        const key = `srv:deck_lru_${i}`;
+        __setTimelineCacheForTests(key, makeEvents(`deck_lru_${i}`, 2));
+        if (i === 2) {
+          // Read session 0 after writing sessions 1 & 2 so 0 moves to MRU and 1, 2 become oldest idle keys.
+          expect(getCachedTimelineEvents('srv', 'deck_lru_0')).toHaveLength(2);
+        }
+      }
+
+      const cachedKeys = __getTimelineCacheKeysForTests();
+      expect(cachedKeys.length).toBeLessThanOrEqual(24);
+      expect(cachedKeys).toContain(subscribedKey);
+      expect(cachedKeys).toContain('srv:deck_lru_0');
+      expect(__getTimelineCacheForTests(subscribedKey)).toHaveLength(2);
+      // Oldest unsubscribed idle keys (1 and 2) were evicted while read-refreshed 0 and newer keys stay bounded.
+      expect(cachedKeys).not.toContain('srv:deck_lru_1');
+      expect(cachedKeys).not.toContain('srv:deck_lru_2');
+      expect(__getTimelineSnapshotBookkeepingKeysForTests()).not.toContain('srv:deck_lru_1');
+      expect(getTimelineStoreKeys()).not.toContain('srv:deck_lru_1');
+      expect(peekTimelineStore('srv:deck_lru_not_allocated')?.events).toEqual([]);
+      expect(getTimelineStoreKeys()).not.toContain('srv:deck_lru_not_allocated');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('keeps hot idle caches bounded on routine iOS hide/pagehide while pruning all idle caches on imcodes:memory-warning', () => {
+    const activeKey = 'srv:deck_mem_active';
+    const hotIdleKey = 'srv:deck_mem_idle_hot';
+    const overflowIdleKey = 'srv:deck_mem_idle_overflow';
+    const unsubscribe = getTimelineStore(activeKey).subscribe(() => {});
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    try {
+      document.documentElement.removeAttribute('data-native-platform');
+      __setTimelineCacheForTests(activeKey, makeEvents('deck_mem_active', 2));
+      __setTimelineCacheForTests(overflowIdleKey, makeEvents('deck_mem_idle_overflow', 2));
+      for (let i = 0; i < 4; i += 1) {
+        __setTimelineCacheForTests(`srv:deck_mem_idle_${i}`, makeEvents(`deck_mem_idle_${i}`, 2));
+      }
+      __setTimelineCacheForTests(hotIdleKey, makeEvents('deck_mem_idle_hot', 2));
+
+      // Non-iOS pagehide keeps all 7 cached entries (limit is 32 on desktop).
+      window.dispatchEvent(new Event('pagehide'));
+      expect(__getTimelineCacheForTests(overflowIdleKey)).toHaveLength(2);
+      expect(__getTimelineCacheForTests(hotIdleKey)).toHaveLength(2);
+
+      // Routine iOS pagehide enforces mobile hot LRU budget (6) without wiping recent hot idle caches.
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      window.dispatchEvent(new Event('pagehide'));
+      expect(__getTimelineCacheForTests(overflowIdleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(hotIdleKey)).toHaveLength(2);
+      expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
+
+      // Real imcodes:memory-warning drops all idle entries while retaining active subscribers.
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(hotIdleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
+      expect(pruneIdleTimelineCaches(new Set([activeKey]))).toEqual([]);
+    } finally {
+      unsubscribe();
+      if (prevPlatform === null) {
+        document.documentElement.removeAttribute('data-native-platform');
+      } else {
+        document.documentElement.setAttribute('data-native-platform', prevPlatform);
+      }
+    }
+  });
+
+  it('keeps the 25th active subscriber bound to canonical store across memory-warning and converges idle excess on unsubscribe', () => {
+    const unsubs: Array<() => void> = [];
+    try {
+      for (let i = 0; i < 24; i += 1) {
+        const key = `srv:deck_active_full_${i}`;
+        unsubs.push(getTimelineStore(key).subscribe(() => {}));
+        __setTimelineCacheForTests(key, makeEvents(`deck_active_full_${i}`, 1));
+      }
+
+      const key25 = 'srv:deck_active_full_24';
+      const listener25 = vi.fn();
+      const unsub25 = getTimelineStore(key25).subscribe(listener25);
+      unsubs.push(unsub25);
+
+      expect(getTimelineStoreKeys()).toContain(key25);
+      expect(getTimelineStoreKeys()).toHaveLength(25);
+      expect(hasTimelineStoreSubscribers(key25)).toBe(true);
+
+      __setTimelineCacheForTests(key25, makeEvents('deck_active_full_24', 2));
+      expect(listener25).toHaveBeenCalled();
+      expect(__getTimelineCacheForTests(key25)).toHaveLength(2);
+
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(key25)).toHaveLength(2);
+      expect(getTimelineStoreKeys()).toContain(key25);
+
+      // Unsubscribing the 25th entry converges both stores and eventsCache back down to 24.
+      unsub25();
+      unsubs.pop();
+      expect(getTimelineStoreKeys()).toHaveLength(24);
+      expect(getTimelineStoreKeys()).not.toContain(key25);
+      expect(__getTimelineCacheKeysForTests()).toHaveLength(24);
+      expect(__getTimelineCacheForTests(key25)).toBeUndefined();
+    } finally {
+      for (const unsub of unsubs) unsub();
+    }
+  });
+
+  it('drains and persists frame-coalesced durable events before imcodes:memory-warning or LRU eviction drops idle cache', () => {
+    const putSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    __clearPersistedTimelineSnapshotsForTests();
+    try {
+      // 1. memory-warning before next animation frame flushes queued durable tool.call
+      ingestTimelineEventForCache({
+        eventId: 'tool-mw-1',
+        sessionId: 'deck_idle_mw_tool',
+        ts: 1000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: { tool: 'bash' },
+      }, 'srv');
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+
+      const mwPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(mwPersistedIds).toContain('tool-mw-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_idle_mw_tool')).toContain('tool-mw-1');
+      expect(__getTimelineCacheForTests('srv:deck_idle_mw_tool')).toBeUndefined();
+
+      // 2. LRU eviction before next animation frame flushes queued durable tool.result
+      putSpy.mockClear();
+      __setTimelineCacheForTests('srv:deck_lru_tool_victim', makeEvents('deck_lru_tool_victim', 1));
+      ingestTimelineEventForCache({
+        eventId: 'tool-lru-1',
+        sessionId: 'deck_lru_tool_victim',
+        ts: 2000,
+        epoch: 1,
+        seq: 2,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.result',
+        payload: { output: 'ok' },
+      }, 'srv');
+      for (let i = 0; i < 24; i += 1) {
+        __setTimelineCacheForTests(`srv:deck_lru_filler_${i}`, makeEvents(`deck_lru_filler_${i}`, 1));
+      }
+
+      const lruPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(lruPersistedIds).toContain('tool-lru-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_lru_tool_victim')).toContain('tool-lru-1');
+      expect(__getTimelineCacheForTests('srv:deck_lru_tool_victim')).toBeUndefined();
+
+      // 3. Incognito idle session queued events still never persist on memory-warning eviction
+      putSpy.mockClear();
+      ingestTimelineEventForCache({
+        eventId: 'tool-incog-1',
+        sessionId: 'deck_incog_mw_tool',
+        ts: 3000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: { tool: 'secret', incognito: true },
+      }, 'srv');
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      const incogPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(incogPersistedIds).not.toContain('tool-incog-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_incog_mw_tool')).toBeNull();
+    } finally {
+      __clearPersistedTimelineSnapshotsForTests();
+    }
+  });
+
+  it('applies compact mobile/iOS LRU caps (6 caches, 8 stores, 400 history events) without altering desktop limits', () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    try {
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+
+      for (let i = 0; i < 10; i += 1) {
+        __setTimelineCacheForTests(`srv:ios_lru_${i}`, makeEvents(`ios_lru_${i}`, 2));
+      }
+      expect(__getTimelineCacheKeysForTests().length).toBeLessThanOrEqual(6);
+      expect(getTimelineStoreKeys().length).toBeLessThanOrEqual(8);
+
+      // Independent stores beyond 8 idle cap also evict on subscribe->unsubscribe
+      const unsubs: Array<() => void> = [];
+      for (let i = 0; i < 10; i += 1) {
+        unsubs.push(getTimelineStore(`srv:ios_store_${i}`).subscribe(() => {}));
+      }
+      expect(getTimelineStoreKeys().length).toBeGreaterThanOrEqual(10);
+      for (const unsub of unsubs) unsub();
+      expect(getTimelineStoreKeys().length).toBeLessThanOrEqual(8);
+
+      // History window merges cap to 400 on constrained mobile iOS vs 2000 on desktop
+      const mobileExpanded = __mergeTimelineEventsForTests(
+        makeEvents('ios_hist', 350),
+        Array.from({ length: 120 }, (_, idx) => ({
+          eventId: `ios_hist-${350 + idx}`,
+          sessionId: 'ios_hist',
+          ts: 350 + idx,
+          epoch: 1,
+          seq: 350 + idx,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: 'assistant.text',
+          payload: { text: `ios_hist-${350 + idx}` },
+        })),
+        2000,
+      );
+      expect(mobileExpanded.length).toBeLessThanOrEqual(400 + 300 + 21);
+    } finally {
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('preserves normal active/hot timelines across routine iOS hide/background-trim (only trimming >400) while imcodes:memory-warning compacts >120 and clears idle caches', () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const bigKey = 'srv:ios_big_active';
+    const smallKey = 'srv:ios_small_active';
+    const idleKey = 'srv:ios_idle_hidden';
+    const unsubBig = getTimelineStore(bigKey).subscribe(() => {});
+    const unsubSmall = getTimelineStore(smallKey).subscribe(() => {});
+    try {
+      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 240));
+      __setTimelineCacheForTests(smallKey, makeEvents('ios_small_active', 40));
+      __setTimelineCacheForTests(idleKey, makeEvents('ios_idle_hidden', 10));
+
+      // Non-iOS desktop visibilitychange=hidden must NOT evict idle or compact active caches
+      document.documentElement.removeAttribute('data-native-platform');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(240);
+
+      // Routine iOS visibilitychange=hidden & imcodes:background-trim keep normal <=400 active timelines and hot idle caches intact!
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:background-trim'));
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(240);
+      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
+
+      // Routine iOS background trim DOES cap genuinely oversized (>400) active timelines to 400
+      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 520));
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(400);
+      expect(__getTimelineCacheForTests(bigKey)?.[0]?.eventId).toBe('ios_big_active-120');
+      expect(__getTimelineCacheForTests(bigKey)?.[399]?.eventId).toBe('ios_big_active-519');
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+
+      // Real iOS imcodes:memory-warning drops idle caches and compacts >120 to newest 120, leaving <=120 untouched
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      const compacted = __getTimelineCacheForTests(bigKey)!;
+      expect(compacted).toHaveLength(120);
+      expect(compacted[0]?.eventId).toBe('ios_big_active-400');
+      expect(compacted[119]?.eventId).toBe('ios_big_active-519');
+      expect(isTimelineHistoryCanonicalOrdered(compacted)).toBe(true);
+      expect(getTimelineStore(bigKey).getSnapshot().events).toHaveLength(120);
+      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
+      expect(getTimelineStore(smallKey).getSnapshot().events).toHaveLength(40);
+    } finally {
+      unsubBig();
+      unsubSmall();
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('keeps TimelineDB and loadOlderEvents working after iOS RAM compaction to 120 events', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_compact_older', 200));
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-older-1');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-1'),
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_compact_older', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+
+      // Backward pagination before compaction exhausts older history (hasMore=false -> hasOlderHistory=false)
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-0');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_compact_older',
+            requestId: 'req-older-0',
+            epoch: 1,
+            events: [],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => expect(hookResult?.hasOlderHistory).toBe(false));
+      sendTimelinePageRequest.mockClear();
+
+      // Compaction trims RAM down to newest 120 events and re-enables older history loading
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(120);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_compact_older-80');
+        expect(hookResult?.hasOlderHistory).toBe(true);
+      });
+
+      // Calling loadOlderEvents requests events before the compacted tail's oldest event (ts=80)
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_compact_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+      // TimelineDB still retains all 200 durable events
+      expect(getRecentSpy).toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('invalidates in-flight older pagination across compaction so late empty or structured responses never strand removed history', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_inflight_older', 200));
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-older-inflight-1');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-1'),
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_inflight_older', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+
+      // 1. Start older pagination BEFORE compaction (requests beforeTs=0)
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_inflight_older',
+        expect.objectContaining({ beforeTs: 0 }),
+        expect.any(Number),
+      );
+      expect(hookResult?.loadingOlder).toBe(true);
+
+      // 2. Memory warning compacts 0..199 -> 80..199 while req-older-inflight-1 is still in flight
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(120);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-80');
+        expect(hookResult?.loadingOlder).toBe(false);
+        expect(hookResult?.hasOlderHistory).toBe(true);
+      });
+
+      // 3. Late empty hasMore:false response for pre-trim req-older-inflight-1 must NOT set hasOlderHistory=false
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-inflight-1',
+            epoch: 1,
+            events: [],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(hookResult?.hasOlderHistory).toBe(true);
+      expect(hookResult?.events).toHaveLength(120);
+
+      // 4. Repeat with structured cursor older response arriving after a second trim:
+      //    persists to IDB without leaving a hole in RAM or skipping 0..79 on next loadOlderEvents()
+      await act(async () => {
+        __setTimelineCacheForTests('srv:deck_inflight_older', makeEvents('deck_inflight_older', 200));
+      });
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-inflight-2');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => expect(hookResult?.events).toHaveLength(120));
+
+      const ancientEvent = {
+        eventId: 'deck_inflight_older-ancient-1',
+        sessionId: 'deck_inflight_older',
+        ts: -10,
+        epoch: 1,
+        seq: 0,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: 'ancient' },
+      };
+      putEventsSpy.mockClear();
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-inflight-2',
+            epoch: 1,
+            events: [ancientEvent],
+            hasMore: true,
+            nextCursor: { direction: TIMELINE_CURSOR_DIRECTIONS.OLDER, beforeTs: -10 },
+          } as unknown as ServerMessage);
+        }
+      });
+      // Ancient disjoint row was saved to IDB, NOT merged around the 0..79 hole in RAM
+      expect(putEventsSpy).toHaveBeenCalledWith([expect.objectContaining({ eventId: 'deck_inflight_older-ancient-1' })]);
+      expect(hookResult?.events).toHaveLength(120);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-80');
+
+      // 5. Next loadOlderEvents() derives cursor from compacted oldest retained event (beforeTs=80)
+      sendTimelinePageRequest.mockClear();
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-after-trim');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_inflight_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+
+      // Response for missing 0..79 merges cleanly back
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-after-trim',
+            epoch: 1,
+            events: makeEvents('deck_inflight_older', 80),
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(200);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-0');
+      });
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('compacts mounted passive summary useTimeline hooks synchronously without waiting for the passive flush timer', async () => {
+    vi.useFakeTimers();
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_passive_compact', 200));
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-passive'),
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    __setTimelineCacheForTests('srv:deck_passive_compact', makeEvents('deck_passive_compact', 200));
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function PassiveHarness() {
+      hookResult = useTimeline('deck_passive_compact', ws, 'srv', {
+        subscriptionMode: 'summary',
+        isActiveSession: false,
+        isVisible: false,
+      });
+      return null;
+    }
+
+    const view = render(h(PassiveHarness, null));
+    try {
+      expect(hookResult?.events).toHaveLength(200);
+
+      // Dispatch memory warning and assert BEFORE advancing the 500-750ms passive flush timer
+      act(() => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      expect(hookResult?.events).toHaveLength(120);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_passive_compact-80');
+
+      // Advancing past the old passive timer window must NOT restore dropped rows, and later merges still deliver cleanly
+      act(() => {
+        ingestTimelineEventForCache({
+          eventId: 'deck_passive_compact-200',
+          sessionId: 'deck_passive_compact',
+          ts: 200,
+          epoch: 1,
+          seq: 200,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'live-200' },
+        }, 'srv');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(hookResult?.events).toHaveLength(121);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_passive_compact-80');
+      expect(hookResult?.events[120]?.eventId).toBe('deck_passive_compact-200');
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('retains stale older-page invalidation across intervening forceRefresh and rejects late structured older pages across sibling same-session hooks', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_shared_older', 200));
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-shared-older-pretrim');
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-shared-forward-refresh');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-shared'),
+      sendTimelineHistoryRequest,
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookA: ReturnType<typeof useTimeline> | null = null;
+    let hookB: ReturnType<typeof useTimeline> | null = null;
+    function DualHarness() {
+      hookA = useTimeline('deck_shared_older', ws, 'srv', { isActiveSession: true, isVisible: true });
+      hookB = useTimeline('deck_shared_older', ws, 'srv', { isActiveSession: false, isVisible: true, subscriptionMode: 'summary' });
+      return null;
+    }
+
+    const view = render(h(DualHarness, null));
+    try {
+      await waitFor(() => {
+        expect(hookA?.events).toHaveLength(200);
+        expect(hookB?.events).toHaveLength(200);
+      });
+
+      // 1. Only Hook A initiates older pagination before compaction
+      act(() => {
+        hookA?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_shared_older',
+        expect.objectContaining({ beforeTs: 0 }),
+        expect.any(Number),
+      );
+
+      // 2. Memory warning compacts 0..199 -> 80..199 on both presentations
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookA?.events).toHaveLength(120);
+        expect(hookB?.events).toHaveLength(120);
+      });
+
+      // 3. Intervening normal forceRefresh (sendForwardHistoryRequest with non-NEWER cursor) MUST NOT clear stale older tombstone
+      act(() => {
+        hookA?.forceRefresh();
+      });
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledWith('deck_shared_older', expect.any(Number));
+
+      // 4. Late structured older page for pre-trim req-shared-older-pretrim broadcasts to BOTH Hook A and Hook B:
+      //    neither Hook A nor sibling Hook B may fall through to forward sync, overwrite olderCursorRef, or merge disjoint rows!
+      const ancientEvent = {
+        eventId: 'deck_shared_older-ancient-1',
+        sessionId: 'deck_shared_older',
+        ts: -25,
+        epoch: 1,
+        seq: 0,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: 'ancient-shared' },
+      };
+      putEventsSpy.mockClear();
+      await act(async () => {
+        for (const fn of [...messageListeners]) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_shared_older',
+            requestId: 'req-shared-older-pretrim',
+            epoch: 1,
+            events: [ancientEvent],
+            hasMore: true,
+            nextCursor: { direction: TIMELINE_CURSOR_DIRECTIONS.OLDER, beforeTs: -25 },
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(putEventsSpy).toHaveBeenCalledWith([expect.objectContaining({ eventId: 'deck_shared_older-ancient-1' })]);
+      expect(hookA?.events).toHaveLength(120);
+      expect(hookB?.events).toHaveLength(120);
+      expect(hookA?.events[0]?.eventId).toBe('deck_shared_older-80');
+      expect(hookB?.events[0]?.eventId).toBe('deck_shared_older-80');
+
+      // 5. Next loadOlderEvents() on BOTH Hook A and sibling Hook B still uses compacted oldest row (beforeTs=80)
+      sendTimelinePageRequest.mockClear();
+      sendTimelinePageRequest.mockReturnValueOnce('req-shared-older-b');
+      act(() => {
+        hookB?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_shared_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('counterexample: mergeHistoryEventsYielding and applyRecoveredEvents apply newest chunks first and preserve ascending final order', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineRequest = vi.fn().mockReturnValue('req-hist-newest');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest: sendTimelineRequest,
+      sendTimelineRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_newest_yielding', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineRequest).toHaveBeenCalled());
+
+      // 1. mergeHistoryEventsYielding (>10 events -> 10-event chunks): first synchronous chunk must be NEWEST [15..24], NOT [0..9]
+      vi.useFakeTimers();
+      const wsEvents = makeEvents('deck_newest_yielding', 25);
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_newest_yielding',
+            requestId: 'req-hist-newest',
+            epoch: 1,
+            events: wsEvents,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(hookResult?.events).toHaveLength(10);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_newest_yielding-15');
+      expect(hookResult?.events[9]?.eventId).toBe('deck_newest_yielding-24');
+
+      // Advancing remaining macrotasks completes all 25 events in ascending chronological order
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(hookResult?.events).toHaveLength(25);
+      expect(hookResult?.events.map((e) => e.ts)).toEqual(wsEvents.map((e) => e.ts));
+      expect(isTimelineHistoryCanonicalOrdered(hookResult!.events)).toBe(true);
+
+      // 2. applyRecoveredEvents (>20 events -> 20-event chunks): first chunk applied before setTimeout(0) yields must be NEWEST [25..44]
+      let resolveHttp!: (value: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => {
+        resolveHttp = res;
+      }));
+      const recoveredBatch = Array.from({ length: 45 }, (_, idx) => ({
+        eventId: `backfill-${idx}`,
+        sessionId: 'deck_newest_yielding',
+        ts: 1_000 + idx,
+        epoch: 1,
+        seq: 1_000 + idx,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `backfill-${idx}` },
+      }));
+      act(() => {
+        hookResult?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchHistorySpy).toHaveBeenCalled();
+
+      await act(async () => {
+        resolveHttp({ events: recoveredBatch, epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      const afterFirstChunkIds = (hookResult?.events ?? []).map((e) => e.eventId);
+      expect(afterFirstChunkIds).toContain('backfill-44');
+      expect(afterFirstChunkIds).toContain('backfill-25');
+      expect(afterFirstChunkIds).not.toContain('backfill-0');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      const recoveredOnly = (hookResult?.events ?? []).filter((e) => e.eventId.startsWith('backfill-'));
+      expect(recoveredOnly).toHaveLength(45);
+      expect(recoveredOnly[0]?.eventId).toBe('backfill-0');
+      expect(recoveredOnly[44]?.eventId).toBe('backfill-44');
+      expect(isTimelineHistoryCanonicalOrdered(hookResult!.events)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+    }
+  });
+
+  it('counterexample (P0 #1): persists full WS HISTORY/REPLAY and HTTP batches upfront, flushes cache on mid-drain unmount, and never advances verifiedCursor past unapplied chunks', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-hist-abort-1');
+    const sendReplayRequest = vi.fn().mockReturnValue('req-replay-abort-1');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendReplayRequest,
+    } as unknown as WsClient;
+
+    const renderHarness = (sessionName: string) => {
+      let current: ReturnType<typeof useTimeline> | null = null;
+      function Harness() {
+        current = useTimeline(sessionName, ws, 'srv', { isActiveSession: true, isVisible: true });
+        return null;
+      }
+      const view = render(h(Harness, null));
+      return { view, get: () => current };
+    };
+
+    try {
+      // A. WS HISTORY: 25 events arrive; unmount immediately after chunk 1 ([15..24]) before setTimeout(0) runs [0..14]
+      const h1 = renderHarness('deck_abort_hist');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+      const histEvents = Array.from({ length: 25 }, (_, i) => ({
+        eventId: `ah-${i}`,
+        sessionId: 'deck_abort_hist',
+        ts: 100 + i,
+        epoch: 1,
+        seq: i + 1,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `ah-${i}` },
+      }));
+      putEventsSpy.mockClear();
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_abort_hist',
+            requestId: 'req-hist-abort-1',
+            epoch: 1,
+            events: histEvents,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      // Immediately after synchronous chunk 1: only newest 10 in state, ALL 25 already sent to IDB putEvents, cursor NOT yet at seq 25!
+      expect(h1.get()?.events).toHaveLength(10);
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ah-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_hist')).toBeUndefined();
+
+      // Unmount before macrotask chunk 2 fires -> flushRemainingToCache folds [0..14] into eventsCache without cursor overshoot
+      h1.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_hist')).toHaveLength(25);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_hist')).toBeUndefined();
+
+      sendTimelineHistoryRequest.mockClear();
+      const h1Reopen = renderHarness('deck_abort_hist');
+      expect(h1Reopen.get()?.events).toHaveLength(25);
+      expect(h1Reopen.get()?.events[0]?.eventId).toBe('ah-0');
+      expect(h1Reopen.get()?.events[24]?.eventId).toBe('ah-24');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      expect(sendTimelineHistoryRequest.mock.calls[0]?.[2]).toBeUndefined();
+      h1Reopen.view.unmount();
+
+      // B. WS REPLAY: pre-seed seq 1..2, then receive 25 replay events (seq 10..34) -> unmount after chunk 1
+      const h2 = renderHarness('deck_abort_replay');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_abort_replay',
+            requestId: 'req-hist-abort-1',
+            epoch: 1,
+            events: [
+              { eventId: 'ar-base-1', sessionId: 'deck_abort_replay', ts: 1, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: '1' } },
+              { eventId: 'ar-base-2', sessionId: 'deck_abort_replay', ts: 2, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: '2' } },
+            ],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2));
+
+      vi.useFakeTimers();
+      putEventsSpy.mockClear();
+      const replayBatch = Array.from({ length: 25 }, (_, i) => ({
+        eventId: `ar-rep-${i}`,
+        sessionId: 'deck_abort_replay',
+        ts: 100 + i,
+        epoch: 1,
+        seq: 10 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `rep-${i}` },
+      }));
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.REPLAY,
+            sessionName: 'deck_abort_replay',
+            epoch: 1,
+            events: replayBatch,
+            truncated: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ar-rep-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2);
+      h2.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_replay')).toHaveLength(27);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2);
+
+      // C. HTTP applyRecoveredEvents: 45 recovered events -> unmount after chunk 1 before setTimeout(0) yields
+      const h3 = renderHarness('deck_abort_http');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+      let resolveHttp!: (v: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => { resolveHttp = res; }));
+      const httpBatch = Array.from({ length: 45 }, (_, i) => ({
+        eventId: `ahttp-${i}`,
+        sessionId: 'deck_abort_http',
+        ts: 500 + i,
+        epoch: 1,
+        seq: 500 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `ahttp-${i}` },
+      }));
+      act(() => {
+        h3.get()?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      putEventsSpy.mockClear();
+      await act(async () => {
+        resolveHttp({ events: httpBatch, epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ahttp-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_http')).toBeUndefined();
+      h3.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_http')).toHaveLength(45);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_http')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('counterexample (P0 #2): applies forward chronological transport.queue.snapshot -> delivery across yielded chunks so queue state converges without delivery_without_baseline', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-queue-chunk');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_queue_chunk_order', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      // Chunk 2 (oldest [0..4]): transport.queue.snapshot adding pending cmd-cross-chunk
+      // Chunk 1 (newest [5..14]): transport.queue.delivery clearing cmd-cross-chunk
+      const filler = Array.from({ length: 13 }, (_, i) => ({
+        eventId: `q-mid-${i}`,
+        sessionId: 'deck_queue_chunk_order',
+        ts: 20 + i,
+        epoch: 1,
+        seq: 20 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `mid-${i}` },
+      }));
+      const batch: TimelineEvent[] = [
+        {
+          eventId: 'q-snap-1',
+          sessionId: 'deck_queue_chunk_order',
+          ts: 10,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'transport.queue.snapshot',
+          payload: {
+            type: 'transport.queue.snapshot',
+            sessionName: 'deck_queue_chunk_order',
+            queueEpoch: 'eq-1',
+            queueAuthorityId: 'auth-1',
+            pendingMessageVersion: 1,
+            pendingMessageEntries: [
+              {
+                clientMessageId: 'cmd-cross-chunk',
+                text: 'queued across chunk',
+                status: 'queued',
+                placement: 'normal',
+                ordinal: 0,
+                createdAt: 10,
+                updatedAt: 10,
+              },
+            ],
+            failedMessageEntries: [],
+            source: 'test',
+          },
+        } as unknown as TimelineEvent,
+        ...filler,
+        {
+          eventId: 'q-deliv-1',
+          sessionId: 'deck_queue_chunk_order',
+          ts: 50,
+          epoch: 1,
+          seq: 50,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'transport.queue.delivery',
+          payload: {
+            type: 'transport.queue.delivery',
+            sessionName: 'deck_queue_chunk_order',
+            clientMessageId: 'cmd-cross-chunk',
+            queueEpoch: 'eq-1',
+            queueAuthorityId: 'auth-1',
+            pendingMessageVersion: 2,
+            deliveryFrameId: 'df-1',
+            deliveryFrameVersion: 2,
+          },
+        } as unknown as TimelineEvent,
+      ];
+
+      act(() => {
+        hookResult?.addOptimisticUserMessage('queued across chunk', 'cmd-cross-chunk', { queueAppend: true });
+      });
+
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_queue_chunk_order',
+            requestId: 'req-queue-chunk',
+            epoch: 1,
+            events: batch,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      // Immediately after newest chunk 1 AND after chunk 2 completes: snapshot -> delivery already converged forward, so cmd-cross-chunk never flips back to queued: true!
+      const optAfterChunk1 = hookResult?.events.find((e) => e.payload.commandId === 'cmd-cross-chunk');
+      expect(optAfterChunk1?.payload.pending).toBe(false);
+      expect(optAfterChunk1?.payload.acked).toBe(true);
+      expect(optAfterChunk1?.payload.queued).toBeUndefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      const optAfterChunk2 = hookResult?.events.find((e) => e.payload.commandId === 'cmd-cross-chunk');
+      expect(optAfterChunk2?.payload.pending).toBe(false);
+      expect(optAfterChunk2?.payload.acked).toBe(true);
+      expect(optAfterChunk2?.payload.queued).toBeUndefined();
+      expect(hookResult?.events.some((e) => e.eventId === 'q-mid-0')).toBe(true);
+      expect(hookResult?.events.some((e) => e.eventId === 'q-mid-12')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+    }
+  });
+
+  it('counterexample (P0 #3): preserves unverified live event markers (>120 and <=400) across routine iOS hide/background-trim so unverified events never promote to verified cursor', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-unverified');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn(() => () => {}),
+      sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_unverified_160', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      for (let i = 0; i < 160; i += 1) {
+        ingestTimelineEventForCache({
+          eventId: `unv-live-${i}`,
+          sessionId: 'deck_unverified_160',
+          ts: 1000 + i,
+          epoch: 1,
+          seq: 1000 + i,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: `live-${i}` },
+        }, 'srv', { live: true });
+      }
+      await waitFor(() => expect(hookResult?.events).toHaveLength(160));
+      expect(__getUnverifiedLiveEventIdsForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_unverified_160')).toBeUndefined();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:background-trim'));
+
+      // All 160 events remain in cache AND retain unverified status -> still no verified cursor derived from unverified live events!
+      expect(__getTimelineCacheForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getUnverifiedLiveEventIdsForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_unverified_160')).toBeUndefined();
+
+      sendTimelineHistoryRequest.mockClear();
+      view.unmount();
+      const reopenView = render(h(Harness, null));
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      expect(sendTimelineHistoryRequest.mock.calls[0]?.[2]).toBeUndefined();
+      reopenView.unmount();
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('counterexample (Round 3 P0): rejects stale yielded completion across epoch switches on HISTORY, REPLAY, and HTTP recovery without regressing verifiedCursor, seqRef, or unverified live markers', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-ov-hist');
+    const sendTimelineReplayRequest = vi.fn().mockReturnValue('req-ov-replay');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendTimelineReplayRequest,
+      sendSnapshotRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    const emit = (msg: Record<string, unknown>) => {
+      for (const fn of messageListeners) {
+        fn(msg as unknown as ServerMessage);
+      }
+    };
+
+    const makeEvents = (sessionName: string, prefix: string, count: number, epoch: number, seqStart: number, tsStart: number): TimelineEvent[] =>
+      Array.from({ length: count }, (_, i) => ({
+        eventId: `${prefix}-${i}`,
+        sessionId: sessionName,
+        ts: tsStart + i,
+        epoch,
+        seq: seqStart + i,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.text',
+        payload: { text: `${prefix}-${i}` },
+      }));
+
+    const renderHarness = (sessionName: string) => {
+      let current: ReturnType<typeof useTimeline> | null = null;
+      function Harness() {
+        current = useTimeline(sessionName, ws, 'srv', { isActiveSession: true, isVisible: true });
+        return null;
+      }
+      const view = render(h(Harness, null));
+      return { view, get: () => current };
+    };
+
+    try {
+      // 1. Long HISTORY (epoch 1, seq 1..25, ts 1000..1024) overlapped by short HISTORY (epoch 2, seq 1..5, ts 200..204)
+      const s1 = 'deck_ov_hist_hist';
+      const v1 = renderHarness(s1);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s1,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s1, 'hh1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+      });
+      // Inject an unverified live event in epoch 2 (ts 500 > epoch2 maxTs 204, yet < stale epoch1 maxTs 1024)
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s1,
+          requestId: 'req-ov-hist-2',
+          epoch: 2,
+          events: makeEvents(s1, 'hh2', 5, 2, 1, 200),
+          hasMore: false,
+        });
+        ingestTimelineEventForCache({
+          eventId: 'hh2-unv-live',
+          sessionId: s1,
+          ts: 500,
+          epoch: 2,
+          seq: 99,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'unv-e2' },
+        }, 'srv', { live: true });
+      });
+
+      // Drain remaining chunks from epoch 1
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s1}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+      expect(__getUnverifiedLiveEventIdsForTests(`srv:${s1}`)).toContain('hh2-unv-live');
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s1, 5, 2);
+      v1.view.unmount();
+      vi.useRealTimers();
+
+      // 2. Long HISTORY (epoch 1, seq 1..25, ts 1000..1024) overlapped by short REPLAY (epoch 2, seq 1..5, ts 200..204)
+      const s2 = 'deck_ov_hist_replay';
+      const v2 = renderHarness(s2);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s2,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s2, 'hr1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s2,
+          epoch: 2,
+          events: makeEvents(s2, 'hr2', 5, 2, 1, 200),
+          truncated: false,
+        });
+        ingestTimelineEventForCache({
+          eventId: 'hr2-unv-live',
+          sessionId: s2,
+          ts: 500,
+          epoch: 2,
+          seq: 99,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'unv-e2' },
+        }, 'srv', { live: true });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s2}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+      expect(__getUnverifiedLiveEventIdsForTests(`srv:${s2}`)).toContain('hr2-unv-live');
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s2, 5, 2);
+      v2.view.unmount();
+      vi.useRealTimers();
+
+      // 3. Long REPLAY (epoch 1, seq 10..34, ts 1000..1024) overlapped by short HISTORY (epoch 2, seq 1..5, ts 200..204)
+      const s3 = 'deck_ov_replay_hist';
+      const v3 = renderHarness(s3);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s3,
+          epoch: 1,
+          events: makeEvents(s3, 'rh1', 25, 1, 10, 1000),
+          truncated: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s3,
+          requestId: 'req-ov-hist',
+          epoch: 2,
+          events: makeEvents(s3, 'rh2', 5, 2, 1, 200),
+          hasMore: false,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s3}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s3, 5, 2);
+      v3.view.unmount();
+      vi.useRealTimers();
+
+      // 4. Long HISTORY (epoch 1, seq 1..25) overlapped by REPLAY (epoch 2, truncated: true, seq 1..5)
+      //    Must protect seqRef (never let stale epoch 1 seq=25 mix into epochRef=2 when verifiedCursor isn't set!)
+      const s4 = 'deck_ov_replay_trunc';
+      const v4 = renderHarness(s4);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s4,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s4, 'rt1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s4,
+          epoch: 2,
+          events: makeEvents(s4, 'rt2', 5, 2, 1, 200),
+          truncated: true,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s4}`)).toBeUndefined();
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s4, 5, 2);
+      v4.view.unmount();
+      vi.useRealTimers();
+
+      // 5. Yielding HTTP applyRecoveredEvents (epoch 1, 45 events seq 100..144) overlapped mid-drain by WS REPLAY (epoch 2, seq 1..5)
+      const s5 = 'deck_ov_http_ws';
+      const v5 = renderHarness(s5);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      let resolveHttp!: (v: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => { resolveHttp = res; }));
+      act(() => {
+        v5.get()?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        resolveHttp({ events: makeEvents(s5, 'http1', 45, 1, 100, 1000), epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      // HTTP has applied chunk 1 (20 events) and is paused at setTimeout(0). Now WS REPLAY epoch 2 arrives!
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s5,
+          epoch: 2,
+          events: makeEvents(s5, 'ws2', 5, 2, 1, 200),
+          truncated: false,
+        });
+      });
+      // Finish HTTP applyRecoveredEvents -> recordVerifiedNewestPage must reject stale epoch 1!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s5}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s5, 5, 2);
+      v5.view.unmount();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+    }
   });
 });

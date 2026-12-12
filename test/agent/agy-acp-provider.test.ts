@@ -9,7 +9,7 @@ import {
   SDK_SUBAGENT_TASK_TYPES,
 } from '../../shared/sdk-subagent-status.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
-import { readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import fs, { readFileSync, realpathSync, symlinkSync, utimesSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { suppressSqliteExperimentalWarning } from '../../src/util/suppress-sqlite-warning.js';
 import {
@@ -19,32 +19,44 @@ import {
   sanitizeAgyTrajectoryWorkspaceBlob,
   stripAgentIdentityBlock,
 } from '../../src/agent/agy-persisted-system-prompt.js';
+import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { AGY_ACP_AGENT_NAME, AGY_CLI_PATH_ENV } from '../../shared/agy-agent.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile, readFile, rm, mkdir, unlink, appendFile, rename } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
+import {
+  hasLocalAgyCredentials,
+  resolveEffectiveAgyHome,
+} from '../../src/agent/agy-incognito-isolation.js';
+import { AGY_ACP_SESSION_RPC_TIMEOUT_MS, AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
 import { AgySdkProvider, resolveAgyBinary } from '../../src/agent/providers/agy-sdk.js';
-import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
+import { extractAgyBackgroundTaskLogPath, KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
 import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 import { PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES, normalizeProviderPayload } from '../../src/agent/transport-provider.js';
 import { AGY_NATIVE_START_RECOVERY_HINT, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../shared/agy-agent.js';
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { onConfirmedProviderStop } from '../../src/agent/provider-stop-confirmation.js';
-import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { TransportSessionRuntime, getTransportProviderSendTimeoutMs } from '../../src/agent/transport-session-runtime.js';
+import { MCP_TOOL_CATALOG_MODES } from '../../shared/mcp-tool-discovery.js';
+import { IMCODES_DAEMON_PROVIDER_ID_ENV, IMCODES_MCP_TOOL_CATALOG_MODE_ENV } from '../../shared/memory-mcp-env.js';
+import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
 import type { SessionInfoUpdate, ToolCallEvent } from '../../src/agent/transport-provider.js';
 
 const resources: Array<{ provider: AgyAcpProvider; root: string }> = [];
 afterEach(async () => { for (const { provider, root } of resources.splice(0)) { await provider.disconnect(); await rm(root, { recursive: true, force: true }); } vi.unstubAllEnvs(); });
-async function setup(scenario = '', extraEnv: Record<string, string> = {}) {
+async function setup(
+  scenario = '',
+  extraEnv: Record<string, string> = {},
+  providerOptions?: ConstructorParameters<typeof AgyAcpProvider>[1],
+) {
   const root = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-acp-'));
   const binary = path.join(root, 'agy');
   const fixture = path.resolve('test/fixtures/agy-acp.mjs');
   await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, { mode: 0o700 });
-  const provider = new AgyAcpProvider(); resources.push({ provider, root });
+  const provider = new AgyAcpProvider(undefined, providerOptions); resources.push({ provider, root });
   const log = path.join(root, 'rpc.jsonl');
   await provider.connect({ binaryPath: binary, env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: scenario, ...extraEnv } });
   const requests = async () => (await readFile(log, 'utf8').catch(e => e?.code === 'ENOENT' ? '' : Promise.reject(e))).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -481,6 +493,37 @@ describe('AG native ACP', () => {
     expect(deltas.mock.calls.some(([,d])=>d.delta==='Please confirm before proceeding')).toBe(true);
     await new Promise(r=>setTimeout(r,200));
     expect(done).toHaveBeenCalledTimes(1);
+  });
+  it.each(['cross-turn-ask-absorption','cross-turn-ask-absorption-native-handoff'])('cross-turn ask_question completes chained prompts after the previous RPC fully settled (%s)', async(scenario)=>{
+    const {provider,requests}=await setup(scenario);
+    const id=await route(provider),done=vi.fn(),errors=vi.fn();provider.onComplete(done);provider.onError(errors);
+    const {AgyForegroundOwnership}=await import('../../src/agent/agy-foreground-ownership.js');
+    const state=(provider as any).sessions.get(id);
+    state.agyForeground=new AgyForegroundOwnership(100);
+    for (const [i, input, expected] of [[1,'ask','Question one'],[2,'answer one','Question two'],[3,'answer two','Final answer']] as const) {
+      await provider.send(id,input);
+      await vi.waitFor(()=>expect(done).toHaveBeenCalledTimes(i),{timeout:2000});
+      expect(done.mock.calls[i-1][1].content).toBe(expected);
+      expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+      expect(state.agyForeground.authoritative).toBe(i > 1 || !scenario.endsWith('native-handoff'));
+      expect(errors).not.toHaveBeenCalled();
+    }
+    expect((await requests()).filter(r=>r.method==='session/prompt')).toHaveLength(3);
+  });
+  it('cross-turn ask_question rejects foreign input and does not publish its native output as the answer', async()=>{
+    const {provider}=await setup('cross-turn-ask-absorption-foreign');
+    const id=await route(provider),done=vi.fn(),errors=vi.fn(),deltas=vi.fn();provider.onComplete(done);provider.onError(errors);provider.onDelta(deltas);
+    const {AgyForegroundOwnership}=await import('../../src/agent/agy-foreground-ownership.js');
+    const state=(provider as any).sessions.get(id);
+    state.agyForeground=new AgyForegroundOwnership(100);
+    await provider.send(id,'ask');
+    await vi.waitFor(()=>expect(done).toHaveBeenCalledTimes(1),{timeout:2000});
+    await provider.send(id,'answer');
+    await vi.waitFor(()=>expect(errors).toHaveBeenCalledTimes(1),{timeout:2000});
+    expect(errors.mock.calls[0][1].message).toContain('could not be attributed');
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(deltas.mock.calls.some(([,d])=>d.delta==='FOREIGN OUTPUT')).toBe(false);
+    expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
   });
   it('does not time out on a final ask_question tool response with empty content',async()=>{
     const {provider,root}=await setup('native-child-no-owned-output');const id=await route(provider),done=vi.fn(),errors=vi.fn();provider.onComplete(done);provider.onError(errors);
@@ -1952,9 +1995,38 @@ rl.on('line', (line) => {
       })).toBe('sent');
       await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
       expect(runtime.pendingEntries).toEqual([]);
+
+      expect(runtime.send('/www/ztx-new/secrets/admin-credentials.json 下载到本机', 'bg-unix-path-1', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      })).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(3), { timeout: 5000 });
+      expect(runtime.pendingEntries).toEqual([]);
     } finally {
       await runtime.kill();
     }
+  });
+
+  it('preserves system prompt injection on idle Unix-path turns while keeping real slash commands raw', async () => {
+    const { provider, requests } = await setup();
+    const id = await route(provider, 'deck_test_agy_unix_path_system_prompt');
+    const completed: Array<{ content: string }> = [];
+    provider.onComplete((_sid, msg) => completed.push({ content: msg.content }));
+
+    const contract = 'AGY UNIX PATH SYSTEM CONTRACT';
+    const pathPayload = normalizeProviderPayload('/www/ztx-new/secrets/admin-credentials.json 下载到本机');
+    pathPayload.sessionSystemText = contract;
+    await provider.send(id, pathPayload);
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+    const helpPayload = normalizeProviderPayload('/help');
+    helpPayload.sessionSystemText = contract;
+    await provider.send(id, helpPayload);
+    await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
+
+    const prompts = (await requests()).filter((r) => r.method === 'session/prompt');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].params.prompt[0].text).toContain(contract);
+    expect(prompts[1].params.prompt[0].text).toBe('/help');
   });
 
   it('clears provisional ACP tools on useAgyNativeOutput and ignores status-less late tool_call_update when idle', async () => {
@@ -6200,9 +6272,9 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
   it('cancels hung session/new on TRANSPORT_TURN_TIMEOUT to prevent ghost prompt and allows recovery (P0-4)', async () => {
     resetTransportQueueStoreForTests();
-    vi.stubEnv('IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS', '800');
+    vi.stubEnv('IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS', '2000');
     vi.stubEnv('IMCODES_ACP_CANCEL_GRACE_MS', '120');
-    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '5000');
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '8000');
     const { provider, root, requests } = await setup();
     const id = 'deck_test_agy_p04_turn_timeout_ghost';
     const runtime = new TransportSessionRuntime(provider, id);
@@ -6221,7 +6293,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
         { timeout: 5000 },
       );
 
-      await vi.waitFor(() => expect(runtime.getStatus()).toBe('error'), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('error'), { timeout: 8000 });
       const state = (provider as any).sessions.get(id);
       await vi.waitFor(() => expect(state.promptInFlight).toBe(false), { timeout: 5000 });
 
@@ -6773,6 +6845,1118 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       expect(completed).toHaveLength(1);
     } finally {
       await rm(holdFile, { force: true }).catch(() => {});
+    }
+  });
+
+  it('extracts background task log paths safely and tracks live log progress for getActiveWorkSnapshot & TransportSessionRuntime', async () => {
+    const { provider, root } = await setup();
+    const id = await provider.createSession({ sessionKey: 'agy-bg-log-progress' });
+    const state = (provider as any).sessions.get(id);
+    const nativeId = state.acpSessionId as string;
+
+    // 1. Path extraction boundaries (POSIX & cross-platform win32 drive vs UNC/namespace)
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t1\nTask logs are available at: file:///tmp/my%20tasks/task-1.log`,
+      'darwin',
+    )).toBe('/tmp/my tasks/task-1.log');
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t2\nTask logs are available at: /var/tmp/task-2.log`,
+      'darwin',
+    )).toBe('/var/tmp/task-2.log');
+    expect(extractAgyBackgroundTaskLogPath(
+      'Task logs are available at: //fileserver/share/task.log',
+      'darwin',
+    )).toBeUndefined();
+    expect(extractAgyBackgroundTaskLogPath(
+      'Task logs are available at: https://example.com/task.log',
+    )).toBeUndefined();
+    expect(extractAgyBackgroundTaskLogPath(
+      'Task logs are available at: file://remote-host/share/task.log',
+    )).toBeUndefined();
+    // Windows: accept explicit local drive roots (`C:\...`, `D:/...`, `file:///C:/...`), reject UNC / namespace / drive-less paths
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t-win-file\nTask logs are available at: file:///C:/Users/tester/task-win.log`,
+      'win32',
+    )).toBe('C:\\Users\\tester\\task-win.log');
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t-win-drive\nTask logs are available at: D:\\logs\\task-drive.log`,
+      'win32',
+    )).toBe('D:\\logs\\task-drive.log');
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t-win-fwd\nTask logs are available at: D:/logs/task-fwd.log`,
+      'win32',
+    )).toBe('D:/logs/task-fwd.log');
+    for (const uncOrNonLocal of [
+      '\\\\fileserver\\share\\task.log',
+      '//fileserver/share/task.log',
+      '\\\\?\\UNC\\fileserver\\share\\task.log',
+      '\\\\.\\pipe\\task.log',
+      '/drive-less/task.log',
+      'C:relative.log',
+      'file://fileserver/share/task.log',
+      'file:////fileserver/share/task.log',
+      'file://localhost/share/task.log',
+    ]) {
+      expect(extractAgyBackgroundTaskLogPath(
+        `Tool is running as a background task with task id: ${nativeId}/t-win-bad\nTask logs are available at: ${uncOrNonLocal}`,
+        'win32',
+      )).toBeUndefined();
+    }
+    expect(extractAgyBackgroundTaskLogPath(
+      `Tool is running as a background task with task id: ${nativeId}/t3\nLog output:\nTask logs are available at: /should/be/ignored.log`,
+    )).toBeUndefined();
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_bg_log_progress');
+    await runtime.initialize({ sessionKey: 'deck_agy_bg_log_progress' });
+    (runtime as any)._providerSessionId = id;
+
+    const baseTime = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseTime);
+    const liveLog = path.join(root, 'live-vitest.log');
+    const secondLog = path.join(root, 'second-task.log');
+    const missingLog = path.join(root, 'missing.log');
+    const futureLog = path.join(root, 'future-skew.log');
+    const sameSizeFutureLog = path.join(root, 'same-size-future.log');
+
+    await writeFile(liveLog, 'start\n');
+    await writeFile(secondLog, 's2\n');
+    await writeFile(futureLog, 'skewed\n');
+    await writeFile(sameSizeFutureLog, '00001\n');
+    utimesSync(futureLog, new Date(baseTime + 86_400_000), new Date(baseTime + 86_400_000));
+    utimesSync(sameSizeFutureLog, new Date(baseTime + 86_400_000), new Date(baseTime + 86_400_000));
+
+    // 2. Missing log path & corrupted future mtime never throw and do not fabricate future grace
+    (provider as any).updateAgyBackgroundTasks(id, state, {
+      text: `Tool is running as a background task with task id: ${nativeId}/task-missing\nTask logs are available at: ${pathToFileURL(missingLog).href}`,
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'missing-cmd', WaitMsBeforeAsync: 500 },
+      toolStatus: 'complete',
+    });
+    (provider as any).updateAgyBackgroundTasks(id, state, {
+      text: `Tool is running as a background task with task id: ${nativeId}/task-future\nTask logs are available at: ${pathToFileURL(futureLog).href}`,
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'future-cmd', WaitMsBeforeAsync: 500 },
+      toolStatus: 'complete',
+    });
+    (provider as any).updateAgyBackgroundTasks(id, state, {
+      text: `Tool is running as a background task with task id: ${nativeId}/task-same-size-future\nTask logs are available at: ${pathToFileURL(sameSizeFutureLog).href}`,
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'same-size-cmd', WaitMsBeforeAsync: 500 },
+      toolStatus: 'complete',
+    });
+    expect(provider.getActiveWorkSnapshot(id, { sampleBackgroundProgress: true })?.lastBackgroundProgressAt).toBeUndefined();
+
+    // 2b. A corrupted future mtime on initial observation must NOT pollute subsequent same-size valid writes!
+    const t10 = baseTime + 10 * 60_000;
+    nowSpy.mockReturnValue(t10);
+    await writeFile(sameSizeFutureLog, '00002\n');
+    utimesSync(sameSizeFutureLog, new Date(t10), new Date(t10));
+    const recoveredProgress = provider.getActiveWorkSnapshot(id, { sampleBackgroundProgress: true })?.lastBackgroundProgressAt;
+    expect(recoveredProgress).toBeGreaterThanOrEqual(t10 - 1_000);
+    expect(recoveredProgress).toBeLessThanOrEqual(t10);
+
+    // Clear future entries before testing liveLog timestamps cleanly
+    state.agyBackgroundTasks.delete(`${nativeId}/task-same-size-future`);
+    state.agyBackgroundTasks.delete(`${nativeId}/task-future`);
+    state.agyBackgroundTasks.delete(`${nativeId}/task-missing`);
+
+    // 3. Live log file sets initial progress on diagnostic sampling and zero fs.statSync during streaming deltas
+    nowSpy.mockReturnValue(baseTime);
+    (provider as any).updateAgyBackgroundTasks(id, state, {
+      text: `Tool is running as a background task with task id: ${nativeId}/task-live\nTask logs are available at: ${pathToFileURL(liveLog).href}`,
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'npm run test:unit:macos', WaitMsBeforeAsync: 500 },
+      toolStatus: 'complete',
+    });
+    const statSpy = vi.spyOn(fs, 'statSync');
+    const initialSnap = provider.getActiveWorkSnapshot(id, { sampleBackgroundProgress: true });
+    expect(statSpy).toHaveBeenCalledTimes(1);
+    expect(initialSnap?.lastBackgroundProgressAt).toBeLessThanOrEqual(baseTime);
+    expect(initialSnap?.lastBackgroundProgressAt).toBeGreaterThanOrEqual(baseTime - 5_000);
+    expect(runtime.getDiagnosticSnapshot(baseTime).lastBackgroundProgressAt).toBe(initialSnap?.lastBackgroundProgressAt);
+
+    // Wire session-manager onStatusChange -> getDiagnosticSnapshot() and supervision-style >2s streamed
+    // delta diagnostic reads: natural streaming deltas must trigger ZERO fs.statSync calls.
+    const statusSnapshots: Array<number | null | undefined> = [];
+    runtime.onStatusChange = () => {
+      statusSnapshots.push(runtime.getDiagnosticSnapshot().lastBackgroundProgressAt);
+    };
+    statSpy.mockClear();
+    state.promptInFlight = true;
+    for (let i = 0; i < 10; i += 1) {
+      const streamTs = baseTime + (i + 1) * 2_100;
+      nowSpy.mockReturnValue(streamTs);
+      (provider as any).handleAgentChunk(id, state, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `chunk-${i} ` },
+      });
+      // Simulate supervision-automation throttled (>2s) diagnostic inspection on streamed deltas.
+      expect(runtime.getDiagnosticSnapshot(streamTs).lastBackgroundProgressAt).toBe(initialSnap?.lastBackgroundProgressAt);
+    }
+    expect(runtime.getStatus()).toBe('streaming');
+    expect(statusSnapshots.length).toBeGreaterThanOrEqual(1);
+    const cachedSnap = provider.getActiveWorkSnapshot(id);
+    expect(cachedSnap?.lastBackgroundProgressAt).toBe(initialSnap?.lastBackgroundProgressAt);
+    expect(statSpy).not.toHaveBeenCalled();
+    runtime.onStatusChange = undefined;
+    state.promptInFlight = false;
+
+    const t25 = baseTime + 25 * 60_000;
+    nowSpy.mockReturnValue(t25);
+    await appendFile(liveLog, '653/1223 files passed\n');
+    // Default getDiagnosticSnapshot() and getActiveWorkSnapshot() read cache with zero statSync;
+    // explicit watchdog sampling (`{ sampleBackgroundProgress: true }`) refreshes progress and updates cache.
+    expect(provider.getActiveWorkSnapshot(id)?.lastBackgroundProgressAt).toBe(initialSnap?.lastBackgroundProgressAt);
+    expect(runtime.getDiagnosticSnapshot(t25).lastBackgroundProgressAt).toBe(initialSnap?.lastBackgroundProgressAt);
+    expect(statSpy).not.toHaveBeenCalled();
+    expect(runtime.getDiagnosticSnapshot(t25, { sampleBackgroundProgress: true }).lastBackgroundProgressAt).toBe(t25);
+    expect(statSpy).toHaveBeenCalledTimes(1);
+    expect(runtime.getDiagnosticSnapshot(t25).lastBackgroundProgressAt).toBe(t25);
+    expect(provider.getActiveWorkSnapshot(id)?.lastBackgroundProgressAt).toBe(t25);
+    statSpy.mockRestore();
+
+    // 4. Multiple concurrent tasks: task-live freezes, secondLog advances -> latest progress stays fresh;
+    //    once all stop advancing, lastBackgroundProgressAt freezes at the last advance.
+    (provider as any).updateAgyBackgroundTasks(id, state, {
+      text: `Tool is running as a background task with task id: ${nativeId}/task-second\nTask logs are available at: ${pathToFileURL(secondLog).href}`,
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'npm run lint', WaitMsBeforeAsync: 500 },
+      toolStatus: 'complete',
+    });
+    // Baseline initial observation (matching periodic 30s health poll before next write).
+    runtime.getDiagnosticSnapshot(t25, { sampleBackgroundProgress: true });
+    const t32 = baseTime + 32 * 60_000;
+    nowSpy.mockReturnValue(t32);
+    await appendFile(secondLog, 'still going\n');
+    expect(runtime.getDiagnosticSnapshot(t32, { sampleBackgroundProgress: true }).lastBackgroundProgressAt).toBe(t32);
+
+    const t55 = baseTime + 55 * 60_000;
+    nowSpy.mockReturnValue(t55);
+    expect(runtime.getDiagnosticSnapshot(t55, { sampleBackgroundProgress: true }).lastBackgroundProgressAt).toBe(t32);
+
+    // 5. Deleting a log file never throws and leaves previous progress intact without advancing it.
+    await unlink(secondLog);
+    const t60 = baseTime + 60 * 60_000;
+    nowSpy.mockReturnValue(t60);
+    expect(runtime.getDiagnosticSnapshot(t60, { sampleBackgroundProgress: true }).lastBackgroundProgressAt).toBe(t32);
+  });
+
+  it('auto-retries cold start once via session/resume when model catalog failed to load on session/new', async () => {
+    const { provider, requests } = await setup('empty-catalog-once', {}, { coldStartCatalogRetryDelayMs: 20 });
+    const id = 'deck_test_agy_empty_catalog_once';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    const complete = vi.fn();
+    const errors = vi.fn();
+    provider.onComplete(complete);
+    provider.onError(errors);
+
+    await expect(provider.send(id, 'hello-cold-catalog')).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(errors).not.toHaveBeenCalled();
+    expect(complete.mock.calls[0]?.[1].content).toBe('hello-cold-catalog');
+
+    const rows = await requests();
+    const bootPids = rows.filter((r) => r.fixture === 'boot').map((r) => r.pid);
+    expect(new Set(bootPids).size).toBe(2);
+    expect(rows.filter((r) => r.method === 'session/new')).toHaveLength(1);
+    const resumed = rows.filter((r) => r.method === 'session/resume');
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]?.params.sessionId).toBe('native-1');
+    expect(rows.filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId)).toEqual(['model-b', 'model-b']);
+  });
+
+  it('bounds cold-start empty-catalog retry to once and returns recoverable PROVIDER_ERROR instead of unavailable-model CONFIG_ERROR', async () => {
+    const { provider, requests } = await setup('empty-catalog-always', {}, { coldStartCatalogRetryDelayMs: 20 });
+    const id = 'deck_test_agy_empty_catalog_always';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    const errors: Array<{ code: string; message: string; recoverable?: boolean }> = [];
+    provider.onError((_sid, err) => errors.push(err));
+
+    await expect(provider.send(id, 'hello-always-empty')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(errors[0]?.recoverable).toBe(true);
+    expect(errors[0]?.message).not.toContain('Selected Antigravity model is unavailable');
+    expect(errors[0]?.message).toContain('could not load its model catalog');
+
+    const rows = await requests();
+    const bootPids = rows.filter((r) => r.fixture === 'boot').map((r) => r.pid);
+    expect(new Set(bootPids).size).toBe(2);
+    expect(rows.filter((r) => r.method === 'session/new')).toHaveLength(1);
+    expect(rows.filter((r) => r.method === 'session/resume')).toHaveLength(1);
+  });
+
+  it('aborts cold-start empty-catalog retry backoff immediately on cancel without spawning a retry child', async () => {
+    const { provider, requests } = await setup('empty-catalog-always', {}, { coldStartCatalogRetryDelayMs: 5_000 });
+    const id = 'deck_test_agy_empty_catalog_cancel';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    const errors: Array<{ code: string }> = [];
+    provider.onError((_sid, err) => errors.push(err));
+
+    const sendPromise = provider.send(id, 'cancel-during-backoff');
+    await vi.waitFor(async () => {
+      const rows = await requests();
+      expect(rows.filter((r) => r.method === 'session/set_model')).toHaveLength(1);
+    }, { timeout: 5000 });
+
+    const startMs = Date.now();
+    await provider.cancel(id);
+    await expect(sendPromise).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CANCELLED });
+    expect(Date.now() - startMs).toBeLessThan(1_000);
+
+    const rows = await requests();
+    expect(rows.filter((r) => r.method === 'session/resume')).toHaveLength(0);
+  });
+
+  it('sanitizes foreign SDK models in createSession onto AGY default while keeping applySessionModel strict', async () => {
+    const { provider, requests } = await setup('legacy-flash-default');
+    const id = 'deck_test_agy_foreign_create';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'gpt-6-sol' });
+
+    const complete = vi.fn();
+    provider.onComplete(complete);
+    await expect(provider.send(id, 'after-sanitize')).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+    const setModels = (await requests()).filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId);
+    expect(setModels).toEqual(['gemini-4-hydrogen-high']);
+    await expect(provider.applySessionModel(id, 'invalid')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR });
+  });
+
+  it('immediately wakes and cancels a sleeping empty-catalog retry backoff when createSession replaces the route with fresh:true', async () => {
+    const { provider, requests } = await setup('empty-catalog-once', {}, { coldStartCatalogRetryDelayMs: 3_000 });
+    const id = 'deck_test_agy_empty_catalog_replace_backoff';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    const errors: Array<{ code: string }> = [];
+    const complete = vi.fn();
+    provider.onError((_sid, err) => errors.push(err));
+    provider.onComplete(complete);
+
+    const oldSend = provider.send(id, 'old-turn');
+    // Wait until the first failed child has been disposed and oldSend enters backoff (isolatedTransport cleared).
+    await vi.waitFor(async () => {
+      const rows = await requests();
+      expect(rows.filter((r) => r.method === 'session/set_model')).toHaveLength(1);
+      const st = (provider as any).sessions.get(id);
+      expect(st?.isolatedTransport).toBeUndefined();
+      expect(st?.coldStartRetryWake).toBeTypeOf('function');
+    }, { timeout: 5000 });
+
+    const replaceStart = Date.now();
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b', fresh: true });
+    await expect(oldSend).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CANCELLED });
+    expect(Date.now() - replaceStart).toBeLessThan(1_000);
+
+    // Must not have spawned a retry child for the replaced session; replacement fresh session recovers cleanly.
+    const rowsBeforeNewSend = await requests();
+    expect(rowsBeforeNewSend.filter((r) => r.method === 'session/resume')).toHaveLength(0);
+    expect(rowsBeforeNewSend.filter((r) => r.fixture === 'boot')).toHaveLength(1);
+
+    await expect(provider.send(id, 'new-fresh-turn')).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(complete.mock.calls[0]?.[1].content).toBe('new-fresh-turn');
+  });
+
+  it('aborts retry startPerSessionAcpServer when session ownership is lost during warm-session eviction without spawning a leaked child', async () => {
+    const { provider, requests } = await setup('empty-catalog-once', {}, { coldStartCatalogRetryDelayMs: 20 });
+    const id = 'deck_test_agy_empty_catalog_evict_replace';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    let evictEnteredResolve!: () => void;
+    const evictEntered = new Promise<void>((res) => { evictEnteredResolve = res; });
+    let evictGateResolve!: () => void;
+    const evictGate = new Promise<void>((res) => { evictGateResolve = res; });
+    const origEvict = (provider as any).evictWarmPerSessionsIfNeeded.bind(provider);
+    let evictCalls = 0;
+    const evictSpy = vi.spyOn(provider as any, 'evictWarmPerSessionsIfNeeded').mockImplementation(async (...args: unknown[]) => {
+      evictCalls += 1;
+      if (evictCalls === 2) {
+        evictEnteredResolve();
+        await evictGate;
+      }
+      return origEvict(...args);
+    });
+
+    try {
+      const sendPromise = provider.send(id, 'evict-race-turn');
+      await evictEntered;
+
+      // Replace (close/recreate) session ownership while attempt #2 is suspended inside warm eviction.
+      await provider.endSession(id);
+      expect((await requests()).filter((r) => r.fixture === 'boot')).toHaveLength(1);
+
+      evictGateResolve();
+      await expect(sendPromise).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CANCELLED });
+
+      // Must abort before spawning a second ACP child process.
+      const rows = await requests();
+      expect(rows.filter((r) => r.fixture === 'boot')).toHaveLength(1);
+      expect(rows.filter((r) => r.method === 'session/resume')).toHaveLength(0);
+    } finally {
+      evictSpy.mockRestore();
+    }
+  });
+
+  it('uses a wider 90s default session RPC timeout for AgyAcpProvider while honoring env/explicit overrides and failing closed', async () => {
+    expect(AGY_ACP_SESSION_RPC_TIMEOUT_MS).toBe(90_000);
+    const defaultAgy = new AgyAcpProvider();
+    expect((defaultAgy as any).resolveSessionRpcTimeoutMs()).toBe(90_000);
+
+    const defaultKimi = new KimiSdkProvider();
+    expect((defaultKimi as any).resolveSessionRpcTimeoutMs()).toBe(30_000);
+
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '8000');
+    expect((defaultAgy as any).resolveSessionRpcTimeoutMs()).toBe(8000);
+
+    const explicitOverride = new AgyAcpProvider(undefined, { sessionRpcTimeoutMs: 120 });
+    expect((explicitOverride as any).resolveSessionRpcTimeoutMs()).toBe(120);
+
+    // Verify fail-closed newSession timeout still appends AGY_NATIVE_START_RECOVERY_HINT and does not retry a duplicate session.
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '150');
+    const { provider, root, requests } = await setup();
+    const id = await route(provider, 'deck_test_agy_env_timeout');
+    const newHoldFile = path.join(root, 'rpc.jsonl.new-hold');
+    await writeFile(newHoldFile, 'hold');
+    try {
+      await expect(provider.send(id, 'cold-timeout')).rejects.toThrow(AGY_NATIVE_START_RECOVERY_HINT);
+      expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(1);
+    } finally {
+      await rm(newHoldFile, { force: true }).catch(() => {});
+    }
+  });
+
+  it('P0-4: AGY full runtime send path completes slow cold-start past 60s without TRANSPORT_TURN_TIMEOUT and surfaces 90s AGY hint on real hang', async () => {
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(120_000);
+    expect(getTransportProviderSendTimeoutMs('claude-code-sdk')).toBe(60_000);
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '95000');
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(125_000);
+    vi.stubEnv('IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS', '45000');
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(45_000);
+    vi.unstubAllEnvs();
+
+    vi.useFakeTimers();
+    try {
+      resetTransportQueueStoreForTests();
+      const root = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-fake-timeout-'));
+      try {
+        // 1. Slow newSession resolving at 75s (> 60s old transport cap, < 90s AGY budget) completes cleanly.
+        const slowProvider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' });
+        resources.push({ provider: slowProvider, root });
+        await slowProvider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let slowNewCalls = 0;
+        let slowState: any;
+        const makeFakeChild = () => {
+          const emitter = new EventEmitter();
+          return Object.assign(emitter, { killed: false, exitCode: 0, kill: vi.fn(() => { emitter.emit('exit', 0, null); emitter.emit('close', 0, null); }) });
+        };
+        const fakeSlowConn = {
+          connection: { writeQueue: Promise.resolve(), abortController: new AbortController() },
+          newSession: vi.fn(() => new Promise((resolve) => {
+            slowNewCalls += 1;
+            setTimeout(() => resolve({ sessionId: 'native-slow-75s', models: { availableModels: [{ modelId: 'model-a', name: 'model-a' }], currentModelId: 'model-a' } }), 75_000);
+          })),
+          setSessionModel: vi.fn(async () => ({})),
+          unstable_setSessionModel: vi.fn(async () => ({})),
+          prompt: vi.fn(async ({ sessionId, prompt }: { sessionId: string; prompt: Array<{ text?: string }> }) => {
+            const text = prompt[0]?.text ?? '';
+            (slowProvider as any).handleSessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `echo:${text}` },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(slowProvider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          slowState = st;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeSlowConn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+        vi.spyOn(slowProvider as any, 'startAgyBridge').mockResolvedValue(undefined);
+
+        const slowId = 'deck_test_agy_fake_slow_75s';
+        const slowRuntime = new TransportSessionRuntime(slowProvider, slowId);
+        await slowRuntime.initialize({ sessionKey: slowId, sessionName: slowId, cwd: root, agentId: 'model-a' });
+        const completedSlow: string[] = [];
+        const slowCompletePromise = new Promise<void>((resolve) => {
+          slowProvider.onComplete((sid, msg) => {
+            if (sid === slowId) {
+              completedSlow.push(msg.content);
+              resolve();
+            }
+          });
+        });
+
+        expect(slowRuntime.send('slow-75s-cold-start', 'cmd-slow-75')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(65_000);
+        // Past old 60s cap: must NOT reject with TRANSPORT_TURN_TIMEOUT.
+        expect(slowRuntime.lastProviderError).toBeNull();
+        expect(slowNewCalls).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(11_000);
+        await slowCompletePromise;
+        expect(slowRuntime.lastProviderError).toBeNull();
+        expect(completedSlow).toHaveLength(1);
+        expect(completedSlow[0]).toContain('echo:');
+        expect(completedSlow[0]).toContain('slow-75s-cold-start');
+        expect(slowNewCalls).toBe(1);
+        await slowRuntime.kill();
+
+        // 2. Truly hung newSession fails closed at 90s AGY budget with AGY_NATIVE_START_RECOVERY_HINT before 120s transport send timeout, with only 1 newSession attempt.
+        const hungProvider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' });
+        resources.push({ provider: hungProvider, root });
+        await hungProvider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let hungNewCalls = 0;
+        const fakeHungConn = {
+          newSession: vi.fn(() => {
+            hungNewCalls += 1;
+            return new Promise(() => {});
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(hungProvider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeHungConn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+
+        const hungId = 'deck_test_agy_fake_hung_90s';
+        const hungRuntime = new TransportSessionRuntime(hungProvider, hungId);
+        await hungRuntime.initialize({ sessionKey: hungId, sessionName: hungId, cwd: root, agentId: 'model-a' });
+        expect(hungRuntime.send('hung-90s-cold-start', 'cmd-hung-90')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(90_500);
+        expect(hungRuntime.lastProviderError?.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+        expect(hungRuntime.lastProviderError?.code).not.toBe('TRANSPORT_TURN_TIMEOUT');
+        expect(hungNewCalls).toBe(1);
+        await hungRuntime.kill();
+
+        // 3. Explicit constructor sessionRpcTimeoutMs (150s) widens the outer TransportSessionRuntime send deadline (180s),
+        // so a 135s slow cold-start completes cleanly and a truly hung session fails closed at 150s with AGY hint (not 120s transport timeout).
+        const slow150Provider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' }, { sessionRpcTimeoutMs: 150_000 });
+        resources.push({ provider: slow150Provider, root });
+        await slow150Provider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let slow150NewCalls = 0;
+        const fakeSlow150Conn = {
+          connection: { writeQueue: Promise.resolve(), abortController: new AbortController() },
+          newSession: vi.fn(() => new Promise((resolve) => {
+            slow150NewCalls += 1;
+            setTimeout(() => resolve({ sessionId: 'native-slow-135s', models: { availableModels: [{ modelId: 'model-a', name: 'model-a' }], currentModelId: 'model-a' } }), 135_000);
+          })),
+          setSessionModel: vi.fn(async () => ({})),
+          unstable_setSessionModel: vi.fn(async () => ({})),
+          prompt: vi.fn(async ({ sessionId, prompt }: { sessionId: string; prompt: Array<{ text?: string }> }) => {
+            const text = prompt[0]?.text ?? '';
+            (slow150Provider as any).handleSessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `echo150:${text}` },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(slow150Provider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeSlow150Conn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+        vi.spyOn(slow150Provider as any, 'startAgyBridge').mockResolvedValue(undefined);
+
+        const slow150Id = 'deck_test_agy_fake_slow_135s';
+        const slow150Runtime = new TransportSessionRuntime(slow150Provider, slow150Id);
+        await slow150Runtime.initialize({ sessionKey: slow150Id, sessionName: slow150Id, cwd: root, agentId: 'model-a' });
+        const completed150: string[] = [];
+        const complete150Promise = new Promise<void>((resolve) => {
+          slow150Provider.onComplete((sid, msg) => {
+            if (sid === slow150Id) {
+              completed150.push(msg.content);
+              resolve();
+            }
+          });
+        });
+        expect(slow150Runtime.send('slow-135s-explicit-150s', 'cmd-slow-135')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(125_000);
+        // Past 120s default AGY outer cap: explicit 150s budget must NOT reject with TRANSPORT_TURN_TIMEOUT.
+        expect(slow150Runtime.lastProviderError).toBeNull();
+        expect(slow150NewCalls).toBe(1);
+        await vi.advanceTimersByTimeAsync(11_000);
+        await complete150Promise;
+        expect(slow150Runtime.lastProviderError).toBeNull();
+        expect(completed150).toHaveLength(1);
+        expect(completed150[0]).toContain('echo150:');
+        expect(completed150[0]).toContain('slow-135s-explicit-150s');
+        expect(slow150NewCalls).toBe(1);
+        await slow150Runtime.kill();
+
+        const hung150Provider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' }, { sessionRpcTimeoutMs: 150_000 });
+        resources.push({ provider: hung150Provider, root });
+        await hung150Provider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let hung150NewCalls = 0;
+        const fakeHung150Conn = {
+          newSession: vi.fn(() => {
+            hung150NewCalls += 1;
+            return new Promise(() => {});
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(hung150Provider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeHung150Conn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+
+        const hung150Id = 'deck_test_agy_fake_hung_150s';
+        const hung150Runtime = new TransportSessionRuntime(hung150Provider, hung150Id);
+        await hung150Runtime.initialize({ sessionKey: hung150Id, sessionName: hung150Id, cwd: root, agentId: 'model-a' });
+        expect(hung150Runtime.send('hung-150s-explicit', 'cmd-hung-150')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(125_000);
+        expect(hung150Runtime.lastProviderError).toBeNull();
+        await vi.advanceTimersByTimeAsync(25_500);
+        expect(hung150Runtime.lastProviderError?.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+        expect(hung150Runtime.lastProviderError?.code).not.toBe('TRANSPORT_TURN_TIMEOUT');
+        expect(hung150NewCalls).toBe(1);
+        await hung150Runtime.kill();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defaults direct AgyAcpProvider createSession/restore RPC mcpServers to static_full catalog alongside KimiSdkProvider while keeping incognito empty', async () => {
+    const { provider, root, requests } = await setup();
+    const envMap = (rpc: any): Record<string, string> => {
+      const entry = (rpc?.params?.mcpServers ?? []).find((s: any) => s.name === IMCODES_MEMORY_MCP_SERVER_NAME);
+      return Object.fromEntries((entry?.env ?? []).map((kv: { name: string; value: string }) => [kv.name, kv.value]));
+    };
+
+    // 1. Direct AgyAcpProvider.createSession without providerId or env -> session/new MUST get static_full
+    await provider.createSession({
+      sessionKey: 'direct-agy-new',
+      sessionName: 'deck_direct_agy_new',
+      cwd: root,
+      agentId: 'model-a',
+    });
+    await provider.send('direct-agy-new', 'hello new');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(1), { timeout: 5000 });
+    const newRpc = (await requests()).find((r) => r.method === 'session/new');
+    expect(envMap(newRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
+    });
+
+    // 2. Direct resume/load path on AgyAcpProvider without providerId or env -> loader RPC MUST get static_full too
+    await provider.createSession({
+      sessionKey: 'direct-agy-load',
+      sessionName: 'deck_direct_agy_load',
+      cwd: root,
+      agentId: 'model-a',
+      skipCreate: true,
+      resumeId: 'native-1',
+    });
+    await provider.send('direct-agy-load', 'hello resume');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/resume' || r.method === 'session/load')).toHaveLength(1), { timeout: 5000 });
+    const loadRpc = (await requests()).find((r) => r.method === 'session/resume' || r.method === 'session/load');
+    expect(envMap(loadRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
+    });
+
+    // 3. Incognito branch keeps mcpServers: []
+    await provider.createSession({
+      sessionKey: 'direct-agy-incognito',
+      sessionName: 'deck_direct_agy_incog',
+      cwd: root,
+      agentId: 'model-a',
+      incognito: true,
+    });
+    await provider.send('direct-agy-incognito', 'hello incognito');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(2), { timeout: 5000 });
+    const incogNewRpc = (await requests()).filter((r) => r.method === 'session/new')[1];
+    expect(incogNewRpc?.params?.mcpServers).toEqual([]);
+
+    // 4. Another ACP provider (KimiSdkProvider) through the same KimiSdkProvider.mcpServersForState keeps static_full
+    const kimiRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-test-kimi-acp-mode-'));
+    const kimiBinary = path.join(kimiRoot, 'kimi');
+    const kimiFixture = path.resolve('test/fixtures/agy-acp.mjs');
+    await writeFile(kimiBinary, `#!/bin/sh\nexec '${process.execPath}' '${kimiFixture}' "$@"\n`, { mode: 0o700 });
+    const kimiLog = path.join(kimiRoot, 'rpc.jsonl');
+    const kimiProvider = new KimiSdkProvider();
+    resources.push({ provider: kimiProvider as unknown as AgyAcpProvider, root: kimiRoot });
+    await kimiProvider.connect({
+      binaryPath: kimiBinary,
+      env: { HOME: kimiRoot, AGY_ACP_FIXTURE_AGENT_NAME: 'Kimi Code CLI', AGY_ACP_FIXTURE_LOG: kimiLog },
+    });
+    await kimiProvider.createSession({
+      sessionKey: 'direct-kimi-new',
+      sessionName: 'deck_direct_kimi_new',
+      cwd: kimiRoot,
+    });
+    await kimiProvider.send('direct-kimi-new', 'hello kimi');
+    const readKimiRequests = async () => (await readFile(kimiLog, 'utf8').catch((e) => (e?.code === 'ENOENT' ? '' : Promise.reject(e))))
+      .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    await vi.waitFor(async () => expect((await readKimiRequests()).filter((r) => r.method === 'session/new')).toHaveLength(1), { timeout: 5000 });
+    const kimiNewRpc = (await readKimiRequests()).find((r) => r.method === 'session/new');
+    expect(envMap(kimiNewRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'kimi-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
+    });
+  });
+
+  it('hasLocalAgyCredentials detects non-empty token files and env creds without leaking into OS homedir', async () => {
+    const emptyHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-empty-'));
+    const tokenHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-tok-'));
+    const oauthCredsHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-oauth-'));
+    const adcDir = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-adc-'));
+    try {
+      // Missing / explicitly empty HOME must never fall back to real OS homedir
+      expect(hasLocalAgyCredentials({ HOME: '' })).toBe(false);
+      expect(hasLocalAgyCredentials({ USERPROFILE: '' })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // google_accounts.json alone is metadata, not an auth secret
+      await mkdir(path.join(emptyHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(emptyHome, '.gemini', 'google_accounts.json'), '{"active":"u@example.com"}');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // Empty 0-byte token files still report false
+      await writeFile(path.join(emptyHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '');
+      await writeFile(path.join(emptyHome, '.gemini', 'oauth_creds.json'), '');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // Non-empty antigravity-oauth-token reports true
+      await mkdir(path.join(tokenHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(tokenHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"token":"ok"}');
+      expect(hasLocalAgyCredentials({ HOME: tokenHome })).toBe(true);
+
+      // Non-empty oauth_creds.json reports true
+      await mkdir(path.join(oauthCredsHome, '.gemini'), { recursive: true });
+      await writeFile(path.join(oauthCredsHome, '.gemini', 'oauth_creds.json'), '{"access_token":"ok"}');
+      expect(hasLocalAgyCredentials({ HOME: oauthCredsHome })).toBe(true);
+
+      // API key env checks trim whitespace
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GEMINI_API_KEY: '   ' })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GEMINI_API_KEY: 'gm-key-123' })).toBe(true);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_API_KEY: 'goog-key-123' })).toBe(true);
+
+      // GOOGLE_APPLICATION_CREDENTIALS checks file existence and non-zero size
+      const missingAdc = path.join(adcDir, 'missing-adc.json');
+      const emptyAdc = path.join(adcDir, 'empty-adc.json');
+      const validAdc = path.join(adcDir, 'valid-adc.json');
+      await writeFile(emptyAdc, '');
+      await writeFile(validAdc, '{"type":"service_account"}');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: missingAdc })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: emptyAdc })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: validAdc })).toBe(true);
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+      await rm(tokenHome, { recursive: true, force: true });
+      await rm(oauthCredsHome, { recursive: true, force: true });
+      await rm(adcDir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats upstream auth_required RPC errors as recoverable PROVIDER_ERROR when local AGY credentials exist across newSession/resumeSession/prompt', async () => {
+    const { provider, root, requests } = await setup();
+    await mkdir(path.join(root, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'saved-oauth-payload');
+
+    const rawSecret = 'SECRET_RAW_OAUTH_TOKEN /private/user/home/antigravity-oauth-token';
+    const makeAuthRequiredRpc = () => Object.assign(
+      new Error(`auth_required: ${rawSecret}`),
+      { code: -32000, data: { details: `Silent sign-in failed; token refresh failed ${rawSecret}` } },
+    );
+
+    const errors = vi.fn();
+    provider.onError(errors);
+
+    // 1) newSession failure with saved credentials -> recoverable PROVIDER_ERROR, keeps AGY_NATIVE_START_RECOVERY_HINT, does NOT auto-retry session/new, leaks zero secrets
+    let beforeNativeCount = 0;
+    const newId = await route(provider, 'deck_test_agy_saved_cred_new', {
+      beforeNativeSessionStart: async () => {
+        beforeNativeCount += 1;
+      },
+    });
+    await (provider as any).startPerSessionAcpServer(newId, (provider as any).sessions.get(newId));
+    vi.spyOn((provider as any).sessions.get(newId).isolatedTransport.connection, 'newSession')
+      .mockRejectedValue(makeAuthRequiredRpc());
+    await expect(provider.send(newId, 'start prompt')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    const newErr = errors.mock.calls[0]![1];
+    expect(newErr.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(newErr.recoverable).toBe(true);
+    expect(newErr.message).toContain('saved local credentials');
+    expect(newErr.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+    expect(newErr.message).not.toContain('Complete the official CLI login');
+    expect(newErr.message).not.toContain('authentication is required');
+    expect(newErr.message).not.toContain('SECRET_RAW_OAUTH_TOKEN');
+    expect(newErr.message).not.toContain('/private/user/home');
+    expect(beforeNativeCount).toBe(1);
+    expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(0);
+
+    // 2) resumeSession failure with saved credentials -> recoverable PROVIDER_ERROR without recovery start hint
+    const resumeId = await route(provider, 'deck_test_agy_saved_cred_resume', {
+      resumeId: 'native-existing-auth-glitch',
+    });
+    await (provider as any).startPerSessionAcpServer(resumeId, (provider as any).sessions.get(resumeId));
+    vi.spyOn((provider as any).sessions.get(resumeId).isolatedTransport.connection, 'resumeSession')
+      .mockRejectedValue(makeAuthRequiredRpc());
+    await expect(provider.send(resumeId, 'resume prompt')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    const resumeErr = errors.mock.calls[1]![1];
+    expect(resumeErr.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(resumeErr.recoverable).toBe(true);
+    expect(resumeErr.message).toContain('saved local credentials');
+    expect(resumeErr.message).not.toContain(AGY_NATIVE_START_RECOVERY_HINT);
+    expect(resumeErr.message).not.toContain('Complete the official CLI login');
+
+    // 3) prompt failure with state.env.HOME overriding an unauthenticated config.env.HOME + successful retry afterwards
+    const { provider: promptProvider, root: unauthRoot } = await setup();
+    const altCredHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-alt-home-'));
+    try {
+      await mkdir(path.join(altCredHome, '.gemini'), { recursive: true });
+      await writeFile(path.join(altCredHome, '.gemini', 'oauth_creds.json'), '{"refresh_token":"ok"}');
+      const promptErrors = vi.fn();
+      const promptCompletes = vi.fn();
+      promptProvider.onError(promptErrors);
+      promptProvider.onComplete(promptCompletes);
+      const promptId = await route(promptProvider, 'deck_test_agy_saved_cred_prompt', {
+        env: { HOME: altCredHome },
+      });
+      await (promptProvider as any).startPerSessionAcpServer(promptId, (promptProvider as any).sessions.get(promptId));
+      const promptConn = (promptProvider as any).sessions.get(promptId).isolatedTransport.connection;
+      const promptSpy = vi.spyOn(promptConn, 'prompt').mockRejectedValueOnce(makeAuthRequiredRpc());
+      await promptProvider.send(promptId, 'transient fail prompt').catch(() => {});
+      await vi.waitFor(() => expect(promptErrors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      expect(promptErrors.mock.calls[0]![1].code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+      expect(promptErrors.mock.calls[0]![1].recoverable).toBe(true);
+      expect(promptErrors.mock.calls[0]![1].message).toContain('saved local credentials');
+      expect(promptErrors.mock.calls[0]![1].message).not.toContain('SECRET_RAW_OAUTH_TOKEN');
+
+      // Retry recovers normally
+      promptSpy.mockRestore();
+      await promptProvider.send(promptId, 'retry prompt');
+      await vi.waitFor(() => expect(promptCompletes).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+      // Converse check: state.env.HOME overriding an authenticated config.env.HOME with an empty home falls back to AUTH_FAILED
+      const unauthSessionId = await route(provider, 'deck_test_agy_state_empty_override', {
+        env: { HOME: unauthRoot },
+      });
+      await (provider as any).startPerSessionAcpServer(unauthSessionId, (provider as any).sessions.get(unauthSessionId));
+      vi.spyOn((provider as any).sessions.get(unauthSessionId).isolatedTransport.connection, 'prompt')
+        .mockRejectedValueOnce(makeAuthRequiredRpc());
+      await provider.send(unauthSessionId, 'state empty home prompt').catch(() => {});
+      await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(3), { timeout: 5000 });
+      expect(errors.mock.calls[2]![1]).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+    } finally {
+      await rm(altCredHome, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves AUTH_FAILED when local AGY credentials are missing/empty and leaves non-AGY privacySafeErrors profiles unaffected', async () => {
+    const { provider, root } = await setup();
+    // Only metadata & 0-byte token file exist in root
+    await mkdir(path.join(root, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(root, '.gemini', 'google_accounts.json'), '{"active":"u@example.com"}');
+    await writeFile(path.join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '');
+
+    const authErr = () => Object.assign(new Error('auth_required'), { code: -32000 });
+    const errors = vi.fn();
+    provider.onError(errors);
+
+    // 1) newSession without local token -> non-recoverable AUTH_FAILED + start recovery hint
+    const idNew = await route(provider, 'deck_test_agy_unauth_new');
+    await (provider as any).startPerSessionAcpServer(idNew, (provider as any).sessions.get(idNew));
+    vi.spyOn((provider as any).sessions.get(idNew).isolatedTransport.connection, 'newSession')
+      .mockRejectedValue(authErr());
+    await expect(provider.send(idNew, 'unauth new')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(errors.mock.calls[0]![1].message).toContain('Antigravity authentication is required. Complete the official CLI login and retry.');
+    expect(errors.mock.calls[0]![1].message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+
+    // 2) resumeSession without local token -> AUTH_FAILED
+    const idResume = await route(provider, 'deck_test_agy_unauth_resume', { resumeId: 'native-unauth' });
+    await (provider as any).startPerSessionAcpServer(idResume, (provider as any).sessions.get(idResume));
+    vi.spyOn((provider as any).sessions.get(idResume).isolatedTransport.connection, 'resumeSession')
+      .mockRejectedValue(authErr());
+    await expect(provider.send(idResume, 'unauth resume')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+    });
+
+    // 3) prompt without local token -> AUTH_FAILED
+    const idPrompt = await route(provider, 'deck_test_agy_unauth_prompt');
+    await (provider as any).startPerSessionAcpServer(idPrompt, (provider as any).sessions.get(idPrompt));
+    vi.spyOn((provider as any).sessions.get(idPrompt).isolatedTransport.connection, 'prompt')
+      .mockRejectedValue(authErr());
+    await provider.send(idPrompt, 'unauth prompt').catch(() => {});
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(3), { timeout: 5000 });
+    expect(errors.mock.calls[2]![1]).toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+      message: 'Antigravity authentication is required. Complete the official CLI login and retry.',
+    });
+
+    // 4) Non-AGY privacySafeErrors provider still classifies auth_required as AUTH_FAILED even when AGY tokens exist in HOME
+    const kimiRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-test-nonagy-privacy-'));
+    await mkdir(path.join(kimiRoot, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(kimiRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'saved-token');
+    const kimiBinary = path.join(kimiRoot, 'kimi');
+    const kimiFixture = path.resolve('test/fixtures/agy-acp.mjs');
+    await writeFile(kimiBinary, `#!/bin/sh\nexec '${process.execPath}' '${kimiFixture}' "$@"\n`, { mode: 0o700 });
+    const nonAgyPrivacy = new KimiSdkProvider();
+    Object.defineProperty(nonAgyPrivacy, 'profile', {
+      value: { ...(nonAgyPrivacy as any).profile, displayName: 'Hermes', privacySafeErrors: true },
+    });
+    resources.push({ provider: nonAgyPrivacy as unknown as AgyAcpProvider, root: kimiRoot });
+    await nonAgyPrivacy.connect({ binaryPath: kimiBinary, env: { HOME: kimiRoot } });
+    const normalizedNonAgy = (nonAgyPrivacy as any).normalizeError(authErr(), { env: { HOME: kimiRoot } });
+    expect(normalizedNonAgy).toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+      message: 'Hermes authentication is required. Complete the official CLI login and retry.',
+    });
+  });
+
+  it('resolves mixed HOME/USERPROFILE, cross-layer config/state isolation, and session-cwd relative ADC paths consistently', async () => {
+    const baseTmp = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-env-mix-'));
+    const emptyHome = path.join(baseTmp, 'empty-home');
+    const emptyProfile = path.join(baseTmp, 'empty-profile');
+    const authHome = path.join(baseTmp, 'auth-home');
+    const authProfile = path.join(baseTmp, 'auth-profile');
+    const sessionCwd = path.join(baseTmp, 'session-cwd');
+    const daemonMockCwd = path.join(baseTmp, 'daemon-mock-cwd');
+    const absAdcFile = path.join(baseTmp, 'abs-adc.json');
+    const binary = path.join(baseTmp, 'agy');
+    const fixture = path.resolve('test/fixtures/agy-acp.mjs');
+    const log = path.join(baseTmp, 'rpc.jsonl');
+
+    try {
+      await mkdir(emptyHome, { recursive: true });
+      await mkdir(emptyProfile, { recursive: true });
+      await mkdir(path.join(authHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(authHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok-home');
+      await mkdir(path.join(authProfile, '.gemini'), { recursive: true });
+      await writeFile(path.join(authProfile, '.gemini', 'oauth_creds.json'), '{"refresh_token":"tok-prof"}');
+      await mkdir(sessionCwd, { recursive: true });
+      await mkdir(path.join(daemonMockCwd, 'creds'), { recursive: true });
+      await writeFile(path.join(daemonMockCwd, 'creds', 'adc.json'), '{"type":"service_account"}');
+      await writeFile(absAdcFile, '{"type":"service_account"}');
+      await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, { mode: 0o700 });
+
+      // 1) Pure helper matrix for HOME priority / USERPROFILE fallback / explicit isolation / relative vs absolute ADC
+      expect(resolveEffectiveAgyHome({ HOME: '', USERPROFILE: authProfile })).toBe(authProfile);
+      expect(hasLocalAgyCredentials({ HOME: '', USERPROFILE: authProfile })).toBe(true);
+
+      expect(resolveEffectiveAgyHome({ HOME: emptyHome, USERPROFILE: authProfile })).toBe(emptyHome);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, USERPROFILE: authProfile })).toBe(false);
+
+      expect(resolveEffectiveAgyHome({ HOME: '', USERPROFILE: '' })).toBe('');
+      expect(hasLocalAgyCredentials({ HOME: '', USERPROFILE: '' })).toBe(false);
+
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+          { cwd: daemonMockCwd },
+        ),
+      ).toBe(true);
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+          { cwd: sessionCwd },
+        ),
+      ).toBe(false);
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: absAdcFile },
+          { cwd: sessionCwd },
+        ),
+      ).toBe(true);
+
+      const makeAuthRpc = () => Object.assign(new Error('auth_required'), { code: -32000 });
+      const connectWithEnv = async (env: Record<string, string>) => {
+        const provider = new AgyAcpProvider();
+        resources.push({ provider, root: baseTmp });
+        await provider.connect({
+          binaryPath: binary,
+          env: {
+            AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME,
+            AGY_ACP_FIXTURE_LOG: log,
+            ...env,
+          },
+        });
+        return provider;
+      };
+      const classifyPromptError = async (
+        provider: AgyAcpProvider,
+        sessionName: string,
+        opts: { env?: Record<string, string>; cwd?: string } = {},
+      ) => {
+        const errors = vi.fn();
+        provider.onError(errors);
+        await provider.createSession({
+          sessionKey: sessionName,
+          sessionName,
+          cwd: opts.cwd ?? sessionCwd,
+          agentId: 'model-a',
+          ...(opts.env ? { env: opts.env } : {}),
+        });
+        const state = (provider as any).sessions.get(sessionName);
+        await (provider as any).startPerSessionAcpServer(sessionName, state);
+        vi.spyOn(state.isolatedTransport.connection, 'prompt').mockRejectedValueOnce(makeAuthRpc());
+        await provider.send(sessionName, 'trigger auth error').catch(() => {});
+        await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+        return { error: errors.mock.calls[0]![1], state };
+      };
+
+      // 2) config.env HOME='' with valid USERPROFILE=authProfile -> must NOT wipe USERPROFILE to ''
+      const pEmptyHomeValidProfile = await connectWithEnv({ HOME: '', USERPROFILE: authProfile });
+      const resEmptyHomeValidProfile = await classifyPromptError(pEmptyHomeValidProfile, 'deck_mix_empty_home_valid_prof');
+      expect((pEmptyHomeValidProfile as any).resolveEffectiveHomeDir(resEmptyHomeValidProfile.state)).toBe(authProfile);
+      expect(resEmptyHomeValidProfile.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 3) config.env HOME=emptyHome + USERPROFILE=authProfile -> HOME takes priority, never checks authProfile
+      const pEmptyHomeWins = await connectWithEnv({ HOME: emptyHome, USERPROFILE: authProfile });
+      const resEmptyHomeWins = await classifyPromptError(pEmptyHomeWins, 'deck_mix_empty_home_wins');
+      expect((pEmptyHomeWins as any).resolveEffectiveHomeDir(resEmptyHomeWins.state)).toBe(emptyHome);
+      expect(resEmptyHomeWins.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 4) Cross-layer: config.env HOME=authHome + state.env USERPROFILE=emptyProfile -> config.env HOME wins across layers
+      const pCrossHomeWins = await connectWithEnv({ HOME: authHome });
+      const resCrossHomeWins = await classifyPromptError(pCrossHomeWins, 'deck_mix_cross_home_wins', {
+        env: { USERPROFILE: emptyProfile },
+      });
+      expect((pCrossHomeWins as any).resolveEffectiveHomeDir(resCrossHomeWins.state)).toBe(authHome);
+      expect(resCrossHomeWins.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 5) Cross-layer: config.env { HOME: emptyHome, USERPROFILE: authProfile } + state.env { HOME: '' } -> falls back to authProfile
+      const pCrossStateClearsHome = await connectWithEnv({ HOME: emptyHome, USERPROFILE: authProfile });
+      const resCrossStateClearsHome = await classifyPromptError(pCrossStateClearsHome, 'deck_mix_state_clears_home', {
+        env: { HOME: '' },
+      });
+      expect((pCrossStateClearsHome as any).resolveEffectiveHomeDir(resCrossStateClearsHome.state)).toBe(authProfile);
+      expect(resCrossStateClearsHome.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 6) Cross-layer: config.env { USERPROFILE: authProfile } + state.env { HOME: emptyHome } -> state HOME isolates from authProfile
+      const pCrossStateHomeIsolates = await connectWithEnv({ USERPROFILE: authProfile });
+      const resCrossStateHomeIsolates = await classifyPromptError(pCrossStateHomeIsolates, 'deck_mix_state_home_isolates', {
+        env: { HOME: emptyHome },
+      });
+      expect((pCrossStateHomeIsolates as any).resolveEffectiveHomeDir(resCrossStateHomeIsolates.state)).toBe(emptyHome);
+      expect(resCrossStateHomeIsolates.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 6b) Host process.env.USERPROFILE=authProfile with explicit config.env { HOME: emptyHome } -> HOME wins, never falls back to process.env.USERPROFILE
+      vi.stubEnv('USERPROFILE', authProfile);
+      const pHostProfileBlockedByHome = await connectWithEnv({ HOME: emptyHome });
+      const resHostProfileBlockedByHome = await classifyPromptError(pHostProfileBlockedByHome, 'deck_mix_host_prof_blocked');
+      expect((pHostProfileBlockedByHome as any).resolveEffectiveHomeDir(resHostProfileBlockedByHome.state)).toBe(emptyHome);
+      expect(resHostProfileBlockedByHome.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+      vi.unstubAllEnvs();
+
+      // 7) Cross-layer: config.env { HOME: authHome, USERPROFILE: authProfile } + state.env { HOME: '', USERPROFILE: '' } -> isolated empty
+      const pExplicitEmptyBoth = await connectWithEnv({ HOME: authHome, USERPROFILE: authProfile });
+      const resExplicitEmptyBoth = await classifyPromptError(pExplicitEmptyBoth, 'deck_mix_explicit_empty_both', {
+        env: { HOME: '', USERPROFILE: '' },
+      });
+      expect((pExplicitEmptyBoth as any).resolveEffectiveHomeDir(resExplicitEmptyBoth.state)).toBe('');
+      expect(resExplicitEmptyBoth.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 8) Relative GOOGLE_APPLICATION_CREDENTIALS resolves against spawned ACP session cwd, NOT daemon process.cwd()
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(daemonMockCwd);
+      try {
+        const pAdcSessionMiss = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcMiss = await classifyPromptError(pAdcSessionMiss, 'deck_mix_rel_adc_miss', {
+          cwd: sessionCwd,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+        });
+        expect(resAdcMiss.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+          recoverable: false,
+        });
+
+        await mkdir(path.join(sessionCwd, 'creds'), { recursive: true });
+        await writeFile(path.join(sessionCwd, 'creds', 'adc.json'), '{"type":"service_account"}');
+        const pAdcSessionHit = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcHit = await classifyPromptError(pAdcSessionHit, 'deck_mix_rel_adc_hit', {
+          cwd: sessionCwd,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+        });
+        expect(resAdcHit.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          recoverable: true,
+        });
+
+        const pAdcAbs = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcAbs = await classifyPromptError(pAdcAbs, 'deck_mix_abs_adc', {
+          cwd: emptyHome,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: absAdcFile },
+        });
+        expect(resAdcAbs.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          recoverable: true,
+        });
+      } finally {
+        cwdSpy.mockRestore();
+      }
+    } finally {
+      for (let i = resources.length - 1; i >= 0; i--) {
+        if (resources[i]?.root === baseTmp) {
+          const [entry] = resources.splice(i, 1);
+          await entry?.provider.disconnect();
+        }
+      }
+      await rm(baseTmp, { recursive: true, force: true });
     }
   });
 });

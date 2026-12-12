@@ -462,3 +462,88 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
 
   return template;
 }
+
+export interface PcAppBeforeInputEventInput {
+  type: string;
+  key: string;
+  code?: string;
+  control?: boolean;
+  meta?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  isComposing?: boolean;
+  isAutoRepeat?: boolean;
+  modifiers?: string[];
+}
+
+export interface MatchPcAppMenuShortcutOptions {
+  altGraphActive?: boolean;
+}
+
+export type PcAppShortcutAction =
+  | 'switch-server'
+  | 'add-server'
+  | 'open-settings'
+  | 'reload'
+  | 'force-reload'
+  | 'toggle-devtools';
+
+function hasAltGraphModifier(modifiers?: readonly string[]): boolean {
+  if (!Array.isArray(modifiers)) return false;
+  for (const mod of modifiers) {
+    if (typeof mod !== 'string') continue;
+    const norm = mod.trim().toLowerCase();
+    if (norm === 'altgr' || norm === 'altgraph') return true;
+  }
+  return false;
+}
+
+/**
+ * Match the PC App's native menu accelerators from Chromium `before-input-event`
+ * inputs so app-level shortcuts win before terminal views (e.g. xterm) can intercept them.
+ */
+export function matchPcAppMenuShortcut(
+  input: PcAppBeforeInputEventInput,
+  platform: NodeJS.Platform,
+  options?: MatchPcAppMenuShortcutOptions,
+): PcAppShortcutAction | null {
+  if (input.type !== 'keyDown') return null;
+  if (input.isComposing || input.key === 'Process' || input.key === 'AltGraph') return null;
+  if (hasAltGraphModifier(input.modifiers)) return null;
+
+  const isMac = platform === 'darwin';
+  if (!isMac && options?.altGraphActive) return null;
+
+  const hasCmdOrCtrl = isMac
+    ? (Boolean(input.meta) && !input.control)
+    : (Boolean(input.control) && !input.meta);
+  if (!hasCmdOrCtrl) return null;
+
+  const alt = Boolean(input.alt);
+  const shift = Boolean(input.shift);
+  const keyLower = typeof input.key === 'string' ? input.key.toLowerCase() : '';
+  const code = typeof input.code === 'string' ? input.code : '';
+
+  if (!alt && shift && (keyLower === 's' || code === 'KeyS')) {
+    return 'switch-server';
+  }
+  if (!alt && shift && (keyLower === 'n' || code === 'KeyN')) {
+    return 'add-server';
+  }
+  if (!alt && !shift && (input.key === ',' || code === 'Comma')) {
+    return 'open-settings';
+  }
+  if (!alt && shift && (keyLower === 'r' || code === 'KeyR')) {
+    return 'force-reload';
+  }
+  if (!alt && !shift && (keyLower === 'r' || code === 'KeyR')) {
+    return 'reload';
+  }
+  // On macOS, Option+Cmd+I reports a dead/accented key ('ˆ') with physical code 'KeyI'.
+  // On Windows/Linux, AltGr layouts report synthetic Ctrl+Alt + KeyI with a composed symbol,
+  // so non-macOS must require the actual 'i'/'I' key and reject AltGraph input.
+  if (alt && !shift && (isMac ? (keyLower === 'i' || code === 'KeyI') : keyLower === 'i')) {
+    return 'toggle-devtools';
+  }
+  return null;
+}

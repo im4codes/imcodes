@@ -15,21 +15,25 @@ let root: string;
 beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'upgrade-launch-chain-'))); });
 afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
-function generated(): string {
+function generated(plist: string): string {
   return buildPosixUpgradeScript({
     logFile: join(root, 'upgrade.log'), scriptDir: root, statusFile: join(root, 'status.json'), registryArg: '',
     pkgSpec: 'imcodes@2.0.0', targetVer: '2.0.0', currentVer: '1.0.0', oldDaemonPid: null, restartCmd: 'true',
-    cleanupAfterSec: 3600, stateDir: join(root, 'state'), nodeBin: '/usr/bin/node', nodeDir: '/usr/bin',
+    launchAgentPath: plist, cleanupAfterSec: 3600, stateDir: join(root, 'state'), nodeBin: '/usr/bin/node', nodeDir: '/usr/bin',
     atomicInstallerPath: join(root, 'staged-package-install.mjs'),
   });
 }
 
 function functionBody(text: string): string {
+  const ownershipStart = text.indexOf('owned_systemd_launch_chain() {');
+  const ownershipEnd = text.indexOf('repair_recovery_timer() {', ownershipStart);
+  const repairStart = text.indexOf('repair_macos_launch_agent() {');
+  const repairEnd = text.indexOf('\nrepair_cli_wrappers() {', repairStart);
   const start = text.indexOf('regenerate_launch_chain() {');
   const end = text.indexOf('\nregenerate_launch_chain\n');
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
-  return text.slice(start, end);
+  return text.slice(ownershipStart, ownershipEnd) + "\n" + text.slice(repairStart, repairEnd) + "\n" + text.slice(start, end);
 }
 
 let runs = 0;
@@ -67,7 +71,7 @@ function runChain(options: { os: 'Darwin' | 'Linux'; withCli: boolean; withLaunc
   shim('uname', `echo ${options.os}`);
   shim('plutil', `echo "plutil $*" >> ${JSON.stringify(calls)}`);
   shim('systemctl', 'exit 0');
-  const body = functionBody(generated());
+  const body = functionBody(generated(plist));
   const run = spawnSync('/bin/bash', ['-c', `LOG="$1"; SKIP_LAUNCH_CHAIN=0
 log() { echo "$*" >> "$LOG"; }
 NODE="$3"
@@ -102,17 +106,17 @@ describeUnix('upgrade script step 3.5', () => {
   it('macOS with a package that ships the helper: the helper decides (regenerate mode, this package\'s entry, this node); no plutil, no script', () => {
     const result = runChain({ os: 'Darwin', withCli: true });
     expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]).toMatch(/^cli ensure --plist .*\/Library\/LaunchAgents\/imcodes\.daemon\.plist --entry .*\/imcodes\/dist\/src\/index\.js --node \S+ --mode regenerate$/u);
+    expect(result.calls[0]).toMatch(/^cli ensure --plist .*\/Library\/LaunchAgents\/imcodes\.daemon\.plist --entry .*\/imcodes\/dist\/src\/index\.js --node \S+ --mode regenerate --preserve-healthy$/u);
     expect(result.plist).toBe('PLIST-ORIGINAL');
   });
 
   it('macOS with a package too old for the helper: node + its entry, never the shell supervisor, even though that package ships one', () => {
     const result = runChain({ os: 'Darwin', withCli: false, withLauncher: true });
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]).toContain('plutil -replace ProgramArguments -json');
-    expect(result.calls[0]).toContain(NODE_UNDER_TEST);
-    expect(result.calls[0]).toContain('/dist/src/index.js');
-    expect(result.calls[0]).not.toContain('imcodes-launch.sh');
+    expect(result.calls.filter(call => call.includes('plutil -replace'))).toHaveLength(1);
+    expect(result.calls.at(-1)).toContain('plutil -replace ProgramArguments -json');
+    expect(result.calls.at(-1)).toContain(NODE_UNDER_TEST);
+    expect(result.calls.at(-1)).toContain('/dist/src/index.js');
+    expect(result.calls.at(-1)).not.toContain('imcodes-launch.sh');
   });
 
   it('Linux is unchanged: the systemd ExecStart still points at the shell supervisor when the package ships it, node + entry when not', () => {

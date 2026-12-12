@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatchProjectionStore, type WatchApplicationContext } from '../src/watch-projection.js';
+import { brainKey } from '../src/global-task-mode-store.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 
 const localStorageData = new Map<string, string>();
@@ -1096,5 +1097,1039 @@ describe('watch projection store', () => {
 
     const names = store.getSnapshot().sessions.map((s) => s.sessionName);
     expect(names).toEqual(['deck_m2_brain', 'deck_m6_brain', 'deck_sub_m2']);
+  });
+
+  it('tracks live activity startedAt and scrubbed hints with incognito, streaming, automation, and server-switch guards', () => {
+    const { store, setNow } = makeSnapshotStore(10_000);
+    const server1 = { id: 'srv-1', name: 'Main', baseUrl: 'https://main.test' };
+    const listener = vi.fn();
+    const dispose = store.subscribeLiveActivityHints(listener);
+
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_m1_brain', project: 'M1', role: 'brain', agentType: 'claude-code-sdk', state: 'running' },
+        { name: 'deck_m_incog', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'running', incognito: true },
+      ],
+      [],
+    );
+
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({ startedAt: 10_000 });
+    expect(store.getLiveActivityMainSessionHint('deck_m_incog', 'srv-1')).toBeUndefined();
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-2')).toBeUndefined();
+    expect(listener).toHaveBeenCalled();
+    const callsAfterList = listener.mock.calls.length;
+
+    // Preserves startedAt across permission sub-state
+    setNow(15_000);
+    store.updateSessionState('deck_m1_brain', 'permission');
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')?.startedAt).toBe(10_000);
+
+    // Real user prompt updates hint detail with detailKind: 'user_prompt' and updatedAt
+    store.handleTimelineEvent({
+      eventId: 'evt-user-1',
+      sessionId: 'deck_m1_brain',
+      ts: 15_500,
+      seq: 1,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Fix failing iOS widget test' },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fix failing iOS widget test',
+      detailKind: 'user_prompt',
+      startedAt: 10_000,
+      updatedAt: 15_500,
+    });
+
+    // Short (< 12 chars), automation, and incognito streaming chunks must NOT replace user_prompt
+    const callsBeforeExcluded = listener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-short',
+      sessionId: 'deck_m1_brain',
+      ts: 16_000,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Draft...', streaming: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto',
+      sessionId: 'deck_m1_brain',
+      ts: 17_000,
+      seq: 3,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Automation sweep', automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-stream',
+      sessionId: 'deck_m1_brain',
+      ts: 17_500,
+      seq: 4,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation streaming text must never leak', streaming: true, automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-incog-tool',
+      sessionId: 'deck_m_incog',
+      ts: 18_000,
+      seq: 5,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Secret command', incognito: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fix failing iOS widget test',
+      detailKind: 'user_prompt',
+      startedAt: 10_000,
+      updatedAt: 15_500,
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m_incog', 'srv-1')).toBeUndefined();
+
+    // Non-incognito streaming assistant.text >= 12 chars immediately transitions from user_prompt -> reply,
+    // and rapid subsequent streaming chunks are throttled by >= 800ms before re-notifying listeners.
+    setNow(18_200);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-1',
+      sessionId: 'deck_m1_brain',
+      ts: 18_200,
+      seq: 6,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply arriving now', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 1);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Streaming draft reply arriving now',
+      detailKind: 'reply',
+      startedAt: 10_000,
+      updatedAt: 18_200,
+    });
+
+    setNow(18_500);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-2',
+      sessionId: 'deck_m1_brain',
+      ts: 18_500,
+      seq: 7,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply keeps growing quietly', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 1);
+
+    setNow(19_100);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-3',
+      sessionId: 'deck_m1_brain',
+      ts: 19_100,
+      seq: 8,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply after throttle window', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 2);
+
+    // tool.call keeps active/working tracking intact, without overriding Live Activity message detail
+    setNow(20_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-tool-1',
+      sessionId: 'deck_m1_brain',
+      ts: 20_000,
+      seq: 9,
+      epoch: 1,
+      type: 'tool.call',
+      payload: {
+        tool: 'Edit',
+        callId: 'call-edit-1',
+        input: { description: 'Patch /home/k/codedeck/repo/file.ts and verify' },
+      },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Streaming draft reply after throttle window',
+      detailKind: 'reply',
+      startedAt: 10_000,
+      updatedAt: 19_100,
+    });
+    expect(store.getSnapshot().sessions[0]?.state).toBe('working');
+    store.handleTimelineEvent({
+      eventId: 'evt-tool-1-res',
+      sessionId: 'deck_m1_brain',
+      ts: 20_500,
+      seq: 9.5,
+      epoch: 1,
+      type: 'tool.result',
+      payload: {
+        tool: 'Edit',
+        callId: 'call-edit-1',
+      },
+    });
+
+    // Finalized assistant.text updates hint with concise reply
+    store.handleTimelineEvent({
+      eventId: 'evt-final-1',
+      sessionId: 'deck_m1_brain',
+      ts: 21_000,
+      seq: 10,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Fixed.', streaming: false },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fixed.',
+      detailKind: 'reply',
+      startedAt: 10_000,
+      updatedAt: 21_000,
+    });
+
+    // Idle clears startedAt cleanly
+    store.onSessionIdle('deck_m1_brain', 22_000);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fixed.',
+      detailKind: 'reply',
+      updatedAt: 21_000,
+    });
+
+    // Server switch clears all hints cleanly
+    store.beginServerSwitch('srv-2');
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain')).toBeUndefined();
+    dispose();
+  });
+
+  it('prevents automation/stream-only/incognito leaks, false timer starts, and late out-of-order overwrites in watchProjectionStore', () => {
+    const { store, setNow } = makeSnapshotStore(50_000);
+    const server1 = { id: 'srv-1', name: 'Main', baseUrl: 'https://main.test' };
+    const listener = vi.fn();
+    const dispose = store.subscribeLiveActivityHints(listener);
+
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_idle_main', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'idle' },
+        { name: 'deck_priv_main', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'idle', incognito: true },
+      ],
+      [],
+    );
+    const callsInitial = listener.mock.calls.length;
+
+    // Automation tool.call & streaming must NOT start startedAt or notify Live Activity hints
+    setNow(51_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-tool',
+      sessionId: 'deck_idle_main',
+      ts: 51_000,
+      seq: 1,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Automation cron job', automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-stream',
+      sessionId: 'deck_idle_main',
+      ts: 51_100,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation background reply must not start timer', streaming: true, automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-final',
+      sessionId: 'deck_idle_main',
+      ts: 51_200,
+      seq: 3,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation finished text must not become hint', streaming: false, automation: true },
+    });
+    // Exact App double-call sequence for automation session.state: handleTimelineEvent + updateSessionState(..., false)
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-state',
+      sessionId: 'deck_idle_main',
+      ts: 51_300,
+      seq: 4,
+      epoch: 1,
+      type: 'session.state',
+      payload: { state: 'running', automation: true },
+    });
+    store.updateSessionState('deck_idle_main', 'running', false);
+    expect(listener.mock.calls.length).toBe(callsInitial);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+
+    // Stream-only turn followed by idle: Watch idle preview still works, but Live Activity hint does NOT leak streaming text post-idle
+    setNow(52_000);
+    store.onSessionIdle('deck_idle_main', 52_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-real-stream-only',
+      sessionId: 'deck_idle_main',
+      ts: 53_000,
+      seq: 4,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming reply active during turn only', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Streaming reply active during turn only',
+      detailKind: 'reply',
+      startedAt: 53_000,
+    });
+    store.onSessionIdle('deck_idle_main', 54_000);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+    expect(store.getSnapshot().sessions.find((s) => s.sessionName === 'deck_idle_main')?.previewText).toBe(
+      'Streaming reply active during turn only',
+    );
+
+    // Post-idle terminal fence: late pre-idle streaming/tool events must NOT resurrect timer or hint
+    setNow(54_100);
+    store.handleTimelineEvent({
+      eventId: 'evt-late-preidle-stream',
+      sessionId: 'deck_idle_main',
+      ts: 53_500,
+      seq: 11,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late pre-idle stream fragment must not revive timer', streaming: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-late-preidle-tool',
+      sessionId: 'deck_idle_main',
+      ts: 53_600,
+      seq: 12,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Late pre-idle tool call' },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+
+    // A genuinely NEW post-idle turn (ts >= 54_000) IS allowed to start timer and show live detail
+    setNow(54_500);
+    store.handleTimelineEvent({
+      eventId: 'evt-new-turn-stream',
+      sessionId: 'deck_idle_main',
+      ts: 54_500,
+      seq: 13,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Brand new post-idle stream turn starts cleanly', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Brand new post-idle stream turn starts cleanly',
+      detailKind: 'reply',
+      startedAt: 54_500,
+      updatedAt: 54_500,
+    });
+    store.onSessionIdle('deck_idle_main', 54_600);
+
+    // Incognito -> public switch: private assistant text must not leak via preview/hint
+    store.handleTimelineEvent({
+      eventId: 'evt-priv-turn',
+      sessionId: 'deck_priv_main',
+      ts: 55_000,
+      seq: 5,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Private answer that must never leak', incognito: true },
+    });
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_idle_main', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' },
+        { name: 'deck_priv_main', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'running' },
+      ],
+      [],
+    );
+    expect(store.getLiveActivityMainSessionHint('deck_priv_main', 'srv-1')?.detail).toBeUndefined();
+
+    // Out-of-order late events must not override or delete newer active-turn winners
+    store.handleTimelineEvent({
+      eventId: 'evt-o-prompt',
+      sessionId: 'deck_idle_main',
+      ts: 60_000,
+      seq: 6,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Check sync' },
+    });
+    // tool.call neither overrides user_prompt nor blocks subsequent assistant.text updates; older timestamps still lose cleanly
+    store.handleTimelineEvent({
+      eventId: 'evt-o-tool',
+      sessionId: 'deck_idle_main',
+      ts: 63_000,
+      seq: 7,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Running vitest' },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-o-late-stream',
+      sessionId: 'deck_idle_main',
+      ts: 59_000,
+      seq: 8,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late stale streaming draft older than prompt', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 60_000,
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-o-late-final',
+      sessionId: 'deck_idle_main',
+      ts: 59_500,
+      seq: 9,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late finalized text older than prompt', streaming: false },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 60_000,
+    });
+
+    // Repeated same user.message text at a newer timestamp updates updatedAt and notifies listeners
+    const callsBeforeRepeat = listener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-o-repeat-prompt',
+      sessionId: 'deck_idle_main',
+      ts: 64_000,
+      seq: 10,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Check sync' },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeRepeat + 1);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 64_000,
+    });
+    dispose();
+  });
+
+  it('enriches Watch snapshots and session summaries with Pro AI summaries ONLY when Pro is unlocked, ignores streaming deltas, and cleans up safely', async () => {
+    const snapshots: WatchApplicationContext[] = [];
+    const aiCache = new Map<string, string>();
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => {
+      const summary = `AI:${taskId}:${rawText.slice(0, 18)}`;
+      return { summary, summarized: true };
+    });
+
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        snapshots.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const summaryListener = vi.fn();
+    const unsubSummaries = store.subscribeSessionSummaries(summaryListener);
+
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'BuildBox', baseUrl: 'https://build.example' },
+      [
+        { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code', state: 'working' },
+        { name: 'deck_secret_brain', project: 'Secret', role: 'brain', agentType: 'claude-code', state: 'working', incognito: true },
+      ],
+      [],
+    );
+
+    const hugeRaw = `HEAD 1234567890abcdef Working tree clean; ${'Implemented watch sync fix across tests and handlers. '.repeat(60)}`;
+    store.handleTimelineEvent({
+      eventId: 'evt-alpha-reply',
+      sessionId: 'deck_alpha_brain',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: hugeRaw, streaming: false },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-secret-reply',
+      sessionId: 'deck_secret_brain',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Confidential private session text that must stay hidden', streaming: false },
+    });
+    store.setGlobalTasks([
+      {
+        serverId: 'srv-1',
+        serverName: 'BuildBox',
+        serverOnline: true,
+        projectName: 'Alpha',
+        brainSession: 'deck_alpha_brain',
+        brainLabel: 'Alpha',
+        taskId: 'tsk_watch_1',
+        title: 'Watch Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        liveSummary: 'Round 1 HEAD abcdef123456 Working on Watch summary sync',
+        createdAt: 1000,
+        updatedAt: 50_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'BuildBox',
+        serverOnline: true,
+        projectName: 'Alpha',
+        brainSession: 'deck_alpha_brain',
+        brainLabel: 'Alpha',
+        taskId: 'tsk_watch_brain_fallback',
+        title: 'Watch Brain Fallback',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 0, implemented: 0, audited: 0 },
+        createdAt: 1000,
+        updatedAt: 49_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    ], {
+      [brainKey('srv-1', 'deck_alpha_brain')]: {
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+        eventId: 'evt-brain-watch',
+        ts: 49_500,
+        text: 'Checking Watch fallback brain text path',
+      },
+    });
+
+    // 1. Pro NOT unlocked: zero AI calls, isAiSummary omitted, aiSummaryEnabled=false, bounded fallback in sessionSummaries, incognito excluded
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+    const nonProSnapshot = store.getSnapshot();
+    expect(nonProSnapshot.aiSummaryEnabled).toBe(false);
+    expect(nonProSnapshot.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
+    expect(nonProSnapshot.tasks?.[0]?.isAiSummary).toBeUndefined();
+    expect((nonProSnapshot.tasks?.[0]?.liveSummary ?? '').length).toBeGreaterThan(0);
+
+    const nonProSummaries = store.getSessionSummaries();
+    expect(nonProSummaries.has('deck_secret_brain')).toBe(false);
+    const alphaNonProSummary = nonProSummaries.get('deck_alpha_brain');
+    expect(alphaNonProSummary?.isAi).toBeUndefined();
+    expect((alphaNonProSummary?.text ?? '').length).toBeLessThanOrEqual(160);
+
+    // 2. Streaming deltas must NOT fire sessionSummaries listeners or AI extraction calls
+    const callsBeforeStream = summaryListener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-alpha-stream',
+      sessionId: 'deck_alpha_brain',
+      ts: 50_100,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming partial delta chunk that should not re-render tree', streaming: true },
+    });
+    expect(summaryListener.mock.calls.length).toBe(callsBeforeStream);
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+    // 3. Unlock Pro -> AI extraction populates Watch sessions + tasks AND SessionTree summaries
+    store.setProUnlocked(true, 'en');
+    await vi.waitFor(() => {
+      const snap = store.getSnapshot();
+      expect(snap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBe(true);
+      expect(snap.tasks?.[0]?.isAiSummary).toBe(true);
+    });
+    const proSnap = store.getSnapshot();
+    expect(proSnap.aiSummaryEnabled).toBe(true);
+    const alphaProRow = proSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain');
+    expect(alphaProRow?.previewText).toContain('AI:watch-session:srv-1:deck_alpha_brain:');
+    expect(alphaProRow?.previewText).not.toContain('Streaming partial delta chunk');
+    expect(alphaProRow?.aiSummarySourceUpdatedAt).toBe(50_000);
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_1')?.liveSummary).toContain('AI:tsk_watch_1:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_1')?.aiSummarySourceUpdatedAt).toBe(50_000);
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.liveSummary).toContain('AI:tsk_watch_brain_fallback:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.isAiSummary).toBe(true);
+    const alphaSummaryEntry = store.getSessionSummaries().get('deck_alpha_brain');
+    expect(alphaSummaryEntry).toMatchObject({
+      isAi: true,
+      text: expect.stringContaining('AI:watch-session:srv-1:deck_alpha_brain:'),
+    });
+    expect(alphaSummaryEntry?.text).not.toContain('Streaming partial delta chunk');
+
+    // 4. Revoking Pro immediately drops isAiSummary and emits aiSummaryEnabled=false without calling AI
+    const countAfterUnlock = summarizeTaskSummary.mock.calls.length;
+    store.setProUnlocked(false, 'en');
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(countAfterUnlock);
+    const revokedSnap = store.getSnapshot();
+    expect(revokedSnap.aiSummaryEnabled).toBe(false);
+    expect(revokedSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
+    expect(revokedSnap.tasks?.[0]?.isAiSummary).toBeUndefined();
+    expect(store.getSessionSummaries().get('deck_alpha_brain')?.isAi).toBeUndefined();
+    unsubSummaries();
+  });
+
+  it('caps global in-flight AI extraction concurrency at <= 10 across rapid updates, drains after settlement, and stops on lock', async () => {
+    const aiCache = new Map<string, string>();
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pendingResolvers: Array<{ taskId: string; resolve: (res: { summary: string; summarized: boolean }) => void }> = [];
+
+    const summarizeTaskSummary = vi.fn((args: { taskId: string; rawText: string }) => {
+      activeInFlight += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, activeInFlight);
+      return new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pendingResolvers.push({
+          taskId: args.taskId,
+          resolve: (res) => {
+            activeInFlight -= 1;
+            resolve(res);
+          },
+        });
+      });
+    });
+
+    const store = createWatchProjectionStore({
+      now: () => 80_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const makeTasks = (count: number, suffix = '') =>
+      Array.from({ length: count }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_cd_brain',
+        brainLabel: 'Main',
+        taskId: `tsk_cap_${idx + 1}${suffix}`,
+        title: `Task ${idx + 1}`,
+        status: 'working' as const,
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `Task ${idx + 1} raw summary${suffix}`,
+        createdAt: 1000,
+        updatedAt: 80_000 - idx,
+        isTerminal: false,
+        needsAttention: false,
+      }));
+
+    store.setProUnlocked(true, 'en');
+    store.setGlobalTasks(makeTasks(14));
+
+    // Only top 10 enter in-flight initially
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Repeated setGlobalTasks + streaming deltas while saturated must NOT exceed 10 concurrent calls
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'M3', baseUrl: 'https://m3.example' },
+      [{ name: 'deck_cd_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+    store.setGlobalTasks(makeTasks(14));
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-cap',
+      sessionId: 'deck_cd_brain',
+      ts: 80_100,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming chunk should not spawn extra extractions', streaming: true },
+    });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Complete 2 in-flight items -> frees 2 slots, drains 2 of the remaining 4 while staying <= 10 concurrent
+    pendingResolvers.shift()!.resolve({ summary: 'AI 1', summarized: true });
+    pendingResolvers.shift()!.resolve({ summary: 'AI 2', summarized: true });
+    await vi.waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(12);
+    });
+    expect(maxObservedInFlight).toBe(10);
+
+    // Lock Pro while remaining 10 are still in-flight, then resolve all -> ZERO new calls & ZERO AI flags!
+    store.setProUnlocked(false, 'en');
+    const callsAtLock = summarizeTaskSummary.mock.calls.length;
+    while (pendingResolvers.length > 0) {
+      pendingResolvers.shift()!.resolve({ summary: 'Late AI', summarized: true });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(callsAtLock);
+    const finalSnap = store.getSnapshot();
+    expect(finalSnap.aiSummaryEnabled).toBe(false);
+    expect(finalSnap.tasks?.every((t) => t.isAiSummary === undefined)).toBe(true);
+  });
+
+  it('continues draining current-epoch AI requests after older-locale or older-entitlement slots finish freeing', async () => {
+    const aiCache = new Map<string, string>();
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pending: Array<{ locale?: string; resolve: (res: { summary: string; summarized: boolean }) => void }> = [];
+
+    const summarizeTaskSummary = vi.fn((args: { taskId: string; locale?: string }) => {
+      activeInFlight += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, activeInFlight);
+      return new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pending.push({
+          locale: args.locale,
+          resolve: (res) => {
+            activeInFlight -= 1;
+            resolve(res);
+          },
+        });
+      });
+    });
+
+    const store = createWatchProjectionStore({
+      now: () => 90_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const tasks = Array.from({ length: 10 }, (_, idx) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: `tsk_ep_${idx + 1}`,
+      title: `Task ${idx + 1}`,
+      status: 'working' as const,
+      flags: [],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: `Task ${idx + 1} source`,
+      createdAt: 1000,
+      updatedAt: 90_000 - idx,
+      isTerminal: false,
+      needsAttention: false,
+    }));
+
+    // Fill all 10 slots under locale 'en'
+    store.setProUnlocked(true, 'en');
+    store.setGlobalTasks(tasks);
+    expect(pending).toHaveLength(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Switch locale to 'zh-CN' while all 10 'en' slots are busy; remaining budget is 0 so zh-CN waits
+    store.setLocale('zh-CN');
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+
+    // Release 2 'en' slots -> current 'zh-CN' epoch MUST immediately pick up and drain!
+    pending.shift()!.resolve({ summary: 'EN stale 1', summarized: true });
+    pending.shift()!.resolve({ summary: 'EN stale 2', summarized: true });
+
+    await vi.waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(12);
+    });
+    expect(maxObservedInFlight).toBe(10);
+    expect(pending.slice(-2).every((item) => item.locale === 'zh-CN')).toBe(true);
+
+    // Also test lock -> re-unlock while old slots still occupied: freeing old slots drains current unlocked generation
+    store.setProUnlocked(false, 'zh-CN');
+    store.setProUnlocked(true, 'ja');
+    await vi.waitFor(() => {
+      while (pending.length > 0) {
+        const item = pending.shift()!;
+        item.resolve({ summary: `${item.locale ?? 'unknown'} summary`, summarized: true });
+      }
+      const snap = store.getSnapshot();
+      expect(snap.tasks?.every((t) => t.isAiSummary === true && t.liveSummary === 'ja summary')).toBe(true);
+    });
+    expect(maxObservedInFlight).toBe(10);
+  });
+
+  it('anchors Watch durable preview/AI source timestamp to event.ts even when local now/idle lags > 2s', async () => {
+    let wallNow = 90_000;
+    const store = createWatchProjectionStore({
+      now: () => wallNow,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: () => 'AI concise summary',
+      summarizeTaskSummary: async () => ({ summary: 'AI concise summary', summarized: true }),
+    });
+
+    store.setProUnlocked(true, 'en');
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'M3', baseUrl: 'https://m3.example' },
+      [{ name: 'deck_lag_main', project: 'Lag', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+
+    // Assistant text event has event.ts = 50_000 (40s behind local wall clock 90_000)
+    store.handleTimelineEvent({
+      eventId: 'evt-lag-final',
+      sessionId: 'deck_lag_main',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Completed database index migration cleanly.', streaming: false },
+    });
+
+    const snapAfterFinal = store.getSnapshot();
+    const finalRow = snapAfterFinal.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(finalRow?.previewUpdatedAt).toBe(50_000);
+    expect(finalRow?.aiSummarySourceUpdatedAt).toBe(50_000);
+
+    // Later session idle at 95_000 with unchanged text MUST NOT rewrite previewUpdatedAt/aiSummarySourceUpdatedAt
+    wallNow = 95_000;
+    store.onSessionIdle('deck_lag_main', 95_000);
+    const snapAfterIdle = store.getSnapshot();
+    const idleRow = snapAfterIdle.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(idleRow?.previewUpdatedAt).toBe(50_000);
+    expect(idleRow?.aiSummarySourceUpdatedAt).toBe(50_000);
+
+    // Streaming-only -> idle fallback anchors to the streaming event.ts (60_000), not idle's 99_000
+    wallNow = 99_000;
+    store.handleTimelineEvent({
+      eventId: 'evt-lag-stream',
+      sessionId: 'deck_lag_main',
+      ts: 60_000,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Fresh streaming reply that becomes final on idle.', streaming: true },
+    });
+    store.onSessionIdle('deck_lag_main', 99_000);
+    const snapStreamIdle = store.getSnapshot();
+    const streamIdleRow = snapStreamIdle.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(streamIdleRow?.previewUpdatedAt).toBe(99_000);
+    expect(streamIdleRow?.aiSummarySourceUpdatedAt).toBe(60_000);
+  });
+
+  it('resetAccountState atomically clears globalTasks, brainTexts, and pending AI state without pushing stale tasks', async () => {
+    const pushed: WatchApplicationContext[] = [];
+    let resolveAi: ((res: { summary: string; summarized: boolean }) => void) | null = null;
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushed.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: () => null,
+      summarizeTaskSummary: () => new Promise((resolve) => {
+        resolveAi = resolve;
+      }),
+    });
+
+    store.setApiKey('user-a-key');
+    store.setProUnlocked(true, 'en');
+    store.setServers([{ id: 'srv-a', name: 'Server A', baseUrl: 'https://a.example', isPinned: true }]);
+    store.setCurrentServerId('srv-a');
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-a', name: 'Server A', baseUrl: 'https://a.example' },
+      [{ name: 'deck_a_brain', project: 'UserA', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+    store.setGlobalTasks([
+      {
+        serverId: 'srv-a',
+        serverName: 'Server A',
+        serverOnline: true,
+        projectName: 'UserA',
+        brainSession: 'deck_a_brain',
+        brainLabel: 'A',
+        taskId: 'tsk_user_a',
+        title: 'Secret User A Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: 'User A secret task progress',
+        createdAt: 1000,
+        updatedAt: 50_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    ]);
+
+    expect(store.getSnapshot().tasks).toHaveLength(1);
+    pushed.length = 0;
+
+    // Sign out / reset account
+    store.resetAccountState();
+
+    await vi.waitFor(() => expect(pushed.length).toBeGreaterThanOrEqual(1));
+    const resetSnap = pushed[pushed.length - 1]!;
+    expect(resetSnap.apiKey).toBeNull();
+    expect(resetSnap.currentServerId).toBeNull();
+    expect(resetSnap.servers).toEqual([]);
+    expect(resetSnap.sessions).toEqual([]);
+    expect(resetSnap.tasks).toBeUndefined();
+
+    // Resolving prior-account in-flight AI request must NOT resurrect old tasks or push anything
+    const countAfterReset = pushed.length;
+    resolveAi?.({ summary: 'Leaked User A AI summary', summarized: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pushed.length).toBe(countAfterReset);
+    expect(store.getSnapshot().tasks).toBeUndefined();
+  });
+
+  it('reconciles same-locale cached summaries and Watch push when entitlement revokes and re-unlocks mid-flight without duplicate AI call', async () => {
+    const pushed: WatchApplicationContext[] = [];
+    let summaryNotifyCount = 0;
+    const cache = new Map<string, string>();
+    let aiCalls = 0;
+    const resolvers = new Map<string, (summary: string) => void>();
+
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushed.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => cache.get(`${args.taskId}:${args.locale}:${args.rawText}`) ?? null,
+      summarizeTaskSummary: (args) => {
+        aiCalls += 1;
+        const key = `${args.taskId}:${args.locale}:${args.rawText}`;
+        return new Promise((resolve) => {
+          resolvers.set(key, (summary: string) => {
+            cache.set(key, summary);
+            resolve({ summary, summarized: true });
+          });
+        });
+      },
+    });
+
+    const unsub = store.subscribeSessionSummaries(() => {
+      summaryNotifyCount += 1;
+    });
+
+    try {
+      store.setApiKey('k-same-locale');
+      store.setProUnlocked(true, 'en');
+      store.setServers([{ id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example', isPinned: true }]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example' },
+        [{
+          name: 'deck_sl_brain',
+          project: 'SameLocale',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'working',
+        }],
+        [],
+      );
+      store.handleTimelineEvent({
+        eventId: 'evt-sl-1',
+        sessionId: 'deck_sl_brain',
+        ts: 50_000,
+        seq: 1,
+        epoch: 1,
+        type: 'assistant.text',
+        payload: { text: 'Investigating same locale cache handoff across rapid unlock toggle.', streaming: false },
+      });
+      store.setGlobalTasks([
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'SameLocale',
+          brainSession: 'deck_sl_brain',
+          brainLabel: 'SL',
+          taskId: 'tsk_same_locale',
+          title: 'Same Locale Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Task progress under same locale toggle.',
+          createdAt: 1000,
+          updatedAt: 50_000,
+        },
+      ]);
+
+      await vi.waitFor(() => expect(aiCalls).toBe(2));
+      const initialCalls = aiCalls;
+
+      // Revoke and immediately re-unlock in the SAME locale while epoch-1 requests are still pending
+      store.setProUnlocked(false, 'en');
+      store.setProUnlocked(true, 'en');
+      await vi.waitFor(() => expect(pushed.length).toBeGreaterThanOrEqual(1));
+      const preSettleSession = store.getSessionSummaries().get('deck_sl_brain');
+      expect(preSettleSession?.isAi).toBeUndefined();
+
+      pushed.length = 0;
+      summaryNotifyCount = 0;
+
+      // Old-epoch requests settle and populate shared cache
+      for (const [key, resolve] of resolvers.entries()) {
+        if (key.startsWith('tsk_')) {
+          resolve('AI Task: Same Locale Ready');
+        } else {
+          resolve('AI Session: Same Locale Ready');
+        }
+      }
+
+      await vi.waitFor(() => {
+        const latestSession = store.getSessionSummaries().get('deck_sl_brain');
+        expect(latestSession?.isAi).toBe(true);
+        expect(latestSession?.text).toBe('AI Session: Same Locale Ready');
+        expect(summaryNotifyCount).toBeGreaterThanOrEqual(1);
+        expect(pushed.length).toBeGreaterThanOrEqual(1);
+      });
+
+      const finalSnap = pushed[pushed.length - 1]!;
+      expect(finalSnap.tasks?.[0]?.liveSummary).toBe('AI Task: Same Locale Ready');
+      expect(finalSnap.tasks?.[0]?.isAiSummary).toBe(true);
+      expect(finalSnap.sessions.find((s) => s.sessionName === 'deck_sl_brain')?.previewText).toBe('AI Session: Same Locale Ready');
+      expect(finalSnap.sessions.find((s) => s.sessionName === 'deck_sl_brain')?.isAiSummary).toBe(true);
+      // Reconciled directly from shared cache without spawning duplicate AI requests
+      expect(aiCalls).toBe(initialCalls);
+
+      // Verify negative branch: revoking drops back to raw summary cleanly
+      store.setProUnlocked(false, 'en');
+      expect(store.getSessionSummaries().get('deck_sl_brain')?.isAi).toBeUndefined();
+    } finally {
+      unsub();
+    }
   });
 });

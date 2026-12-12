@@ -1,4 +1,10 @@
 import { normalizeTaskPairEventVerb, taskPairEventAction } from '../task-pair-event-action.js';
+import {
+  buildTaskPairProgression,
+  type TaskPairMergedEventEntry,
+  type TaskPairProgressionStep,
+} from '../task-pair-progression.js';
+import { resolveTaskPairMergedReworkCount } from '../task-pair-rework.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel } from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
@@ -17,6 +23,15 @@ import {
   type TaskPairStatus,
 } from '@shared/task-pair.js';
 import { normalizeTaskPairAuditDetails, parseTaskPairAuditDetails } from '@shared/task-pair-notification.js';
+import { ProAiSummaryBadge } from './ProBadge.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
+import { isNativeProTaskSummarySupported } from '../pro-extension.js';
+import {
+  buildTaskProEventChipArgs,
+  resolveTaskProSummaryLocale,
+  scheduleTaskEventChipPrewarm,
+  useTaskProSummaryText,
+} from '../task-pro-summary.js';
 
 type SessionModelEntry = { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null };
 
@@ -65,8 +80,64 @@ function safePayloadValue(value: unknown, key?: string): unknown {
   return value;
 }
 
-/** Compact chat chip for one task-pair marker event (it replaces the hidden marker line). */
-export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { eventId: string; payload: Record<string, unknown>; timestamp?: number; sessions?: readonly SessionModelEntry[] }) {
+export type { TaskPairMergedEventEntry };
+
+function formatClockTime(timestamp: number | undefined, language?: string): string {
+  return typeof timestamp === 'number' && Number.isFinite(timestamp)
+    ? new Intl.DateTimeFormat(language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp))
+    : '';
+}
+
+function resolveStatusMeta(
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  itemPayload: Record<string, unknown>,
+) {
+  const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const itemVerb = normalizeTaskPairEventVerb(itemEvent.verb);
+  // A notice that states no lifecycle shows a neutral badge, never a guessed status.
+  const label = isStatus(itemEvent.toStatus)
+    ? t(`taskPair.status.${itemEvent.toStatus}`)
+    : itemVerb === TASK_PAIR_NOTICE_VERB
+      ? t('taskPair.card_notice_status')
+      : t('taskPair.card_unknown_status');
+  const badgeClass = isStatus(itemEvent.toStatus) ? itemEvent.toStatus : 'unknown';
+  return { label, badgeClass, itemVerb, itemEvent };
+}
+
+function buildEventSummarySnippet(
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  itemPayload: Record<string, unknown>,
+): string {
+  const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const truncate = (text: string) => (text.length > 220 ? `${text.slice(0, 219)}…` : text);
+  const notice = typeof itemPayload.noticeText === 'string' ? safeNoticeText(itemPayload.noticeText).trim() : '';
+  if (notice) return truncate(notice);
+  const blocked = typeof itemEvent.blockedNote === 'string' ? safeNoticeText(itemEvent.blockedNote).trim() : '';
+  if (blocked) return truncate(blocked);
+  const details = normalizeTaskPairAuditDetails(itemEvent);
+  const rawSummary = details?.summary ?? details?.reason ?? details?.validation ?? details?.nextStep ?? details?.findings?.[0]?.summary;
+  const summary = rawSummary ? safeNoticeText(rawSummary).trim() : '';
+  if (summary) return truncate(summary);
+  if (itemEvent.toStatus === 'cancelled' && typeof itemEvent.cancelReason === 'string' && itemEvent.cancelReason.trim()) {
+    return truncate(t('taskPair.card_cancel_reason', { value: safeNoticeText(itemEvent.cancelReason.trim()) }));
+  }
+  return '';
+}
+
+/** Compact chat chip for one task-pair marker event (or merged task lifecycle card). */
+export function TaskPairEventChip({
+  eventId,
+  payload,
+  timestamp,
+  sessions,
+  mergedEvents,
+}: {
+  eventId: string;
+  payload: Record<string, unknown>;
+  timestamp?: number;
+  sessions?: readonly SessionModelEntry[];
+  mergedEvents?: readonly TaskPairMergedEventEntry[];
+}) {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
@@ -96,6 +167,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
   const hoverPreviewIdRef = useRef<string | null>(null);
   if (hoverPreviewIdRef.current === null) hoverPreviewIdRef.current = `task-pair-hover-preview-${++hoverPreviewSequence}`;
   const hoverPreviewId = hoverPreviewIdRef.current;
+  const proUnlocked = useNativeProUnlocked();
   const event = payload as Partial<TaskPairEventPayload>;
   const taskId = typeof event.taskId === 'string' ? event.taskId : '—';
   const isAggregate = event.aggregate === true || isTaskPairAggregateId(taskId);
@@ -118,10 +190,41 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
   const normalizedVerb = normalizeTaskPairEventVerb(event.verb);
   const action = taskPairEventAction(t, event);
   const verb = action?.label;
-  // A notice that states no lifecycle shows a neutral badge, never a guessed status.
-  const status = isStatus(event.toStatus)
-    ? t(`taskPair.status.${event.toStatus}`)
-    : normalizedVerb === TASK_PAIR_NOTICE_VERB ? t('taskPair.card_notice_status') : t('taskPair.card_unknown_status');
+  const { label: status, badgeClass: statusBadgeClass } = resolveStatusMeta(t, payload);
+  const mergedList: readonly TaskPairMergedEventEntry[] = mergedEvents && mergedEvents.length > 0
+    ? mergedEvents
+    : [{ eventId, payload, ts: timestamp }];
+  const mergedCount = mergedList.length;
+  const reworkCount = isAggregate ? 0 : resolveTaskPairMergedReworkCount(mergedList);
+  const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount });
+  const progression = buildTaskPairProgression(mergedList, t);
+  const renderStepBadges = (step: TaskPairProgressionStep, fallbackLabel = step.label) => {
+    if (step.p0Count === undefined && step.p0Delta === undefined) return fallbackLabel;
+    const p0Aria = step.p0Count !== undefined ? t('taskPair.progression_p0_aria', { count: step.p0Count }) : '';
+    let deltaNode = null;
+    if (step.p0Delta !== undefined) {
+      const tone = step.p0Delta < 0 ? 'improved' : step.p0Delta > 0 ? 'worsened' : 'unchanged';
+      const deltaOpts = step.p0Delta === 0 ? undefined : { count: Math.abs(step.p0Delta) };
+      const deltaText = t(`taskPair.progression_delta_${tone}`, deltaOpts);
+      const deltaAria = t(`taskPair.progression_delta_${tone}_aria`, deltaOpts);
+      deltaNode = (
+        <span class={`task-pair-progression-delta is-${tone}`} title={deltaAria} aria-label={deltaAria}>
+          {deltaText}
+        </span>
+      );
+    }
+    return (
+      <>
+        <span class="task-pair-progression-step-label">{fallbackLabel}</span>
+        {step.p0Count !== undefined && (
+          <span class="task-pair-progression-p0" title={p0Aria} aria-label={p0Aria}>
+            {t('taskPair.progression_p0', { count: step.p0Count })}
+          </span>
+        )}
+        {deltaNode}
+      </>
+    );
+  };
   const hasRoleMetadata = (typeof event.executor === 'string' && event.executor.length > 0)
     || (typeof event.auditor === 'string' && event.auditor.length > 0);
   const showRoles = !isAggregate && (normalizedVerb !== TASK_PAIR_NOTICE_VERB || hasRoleMetadata);
@@ -148,9 +251,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     ? { ...displayPayload, _eventTimestamp: new Date(timestamp).toISOString() }
     : displayPayload;
   const payloadJson = JSON.stringify(safePayloadValue(payloadForDetails), null, 2) ?? '{}';
-  const eventTime = typeof timestamp === 'number' && Number.isFinite(timestamp)
-    ? new Intl.DateTimeFormat(i18n?.language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp))
-    : '';
+  const eventTime = formatClockTime(timestamp, i18n?.language);
   // Only a daemon that records Brain notices sends this; its absence shows nothing.
   const brainNotice = event.brainNotice;
   const brainNoticeShown = !!brainNotice
@@ -158,7 +259,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     && typeof brainNotice.at === 'number' && Number.isFinite(brainNotice.at);
   const brainNoticeText = brainNoticeShown
     ? t(`taskPair.brain_notice_${brainNotice!.status}`, {
-      time: new Intl.DateTimeFormat(i18n?.language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(brainNotice!.at)),
+      time: formatClockTime(brainNotice!.at, i18n?.language),
     })
     : '';
   const noticeText = typeof (event as Record<string, unknown>).noticeText === 'string'
@@ -194,9 +295,35 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     ? safeDetailText(auditDetails?.reason)
     : rawPreviewNotice;
   const overviewNoticeText = rawOverviewNotice.slice(0, 320);
+  const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
+  const chipSummaryArgs = proUnlocked && !isAggregate
+    ? buildTaskProEventChipArgs({
+        taskId,
+        title,
+        status: typeof event.toStatus === 'string' ? event.toStatus : undefined,
+        verb: normalizedVerb,
+        round: typeof event.round === 'number' ? event.round : undefined,
+        locale: proLocale,
+        auditDetails,
+        overviewNoticeText,
+        rawPreviewNotice,
+      })
+    : null;
+  const aiChipSummary = useTaskProSummaryText(chipSummaryArgs, proUnlocked);
+  const chipPrewarmKey = chipSummaryArgs
+    ? `${chipSummaryArgs.taskId}\0${chipSummaryArgs.status ?? ''}\0${chipSummaryArgs.round ?? ''}\0${chipSummaryArgs.locale ?? ''}\0${chipSummaryArgs.rawText}`
+    : '';
+  useEffect(() => {
+    if (!proUnlocked || !chipSummaryArgs || !isNativeProTaskSummarySupported()) return;
+    scheduleTaskEventChipPrewarm(chipSummaryArgs, {
+      isRework: event.toStatus === 'rework' || normalizedVerb === 'REWORK',
+      isAttention: normalizedVerb === 'BLOCKED' || normalizedVerb === 'NEEDS_INPUT' || event.toStatus === 'awaiting_brain_decision',
+      isNonTerminal: !isStatus(event.toStatus) || (event.toStatus !== 'done' && event.toStatus !== 'cancelled'),
+      timestamp,
+    });
+  }, [proUnlocked, chipPrewarmKey]);
   // One colour per status (styles.css `.task-pair-chip--<status>`).
   const statusClass = isStatus(event.toStatus) ? ` task-pair-chip--${event.toStatus}` : '';
-  const statusBadgeClass = isStatus(event.toStatus) ? event.toStatus : 'unknown';
   const clearHoverTimers = () => {
     if (hoverOpenTimerRef.current) clearTimeout(hoverOpenTimerRef.current);
     if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
@@ -355,6 +482,12 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     if (!hasAuditDetails && !noBlockingFindings && !isVerdictEvent) return null;
     return <section class="task-pair-card-audit-details" aria-label={t('taskPair.card_audit_details')}>
       <h4>{t('taskPair.card_audit_details')}</h4>
+      {proUnlocked && aiChipSummary && (
+        <p class="task-pair-card-detail-line" data-testid={`task-pair-chip-expanded-ai-${taskId}`}>
+          <ProAiSummaryBadge size={10} testId={`task-pair-chip-expanded-ai-badge-${taskId}`} />
+          {aiChipSummary}
+        </p>
+      )}
       {findings.length > 0 ? findings.map((finding, index) => <article class="task-pair-card-finding" key={`${index}-${finding.severity ?? ''}`}>
         <div class="task-pair-card-finding-head">
           <strong>{t('taskPair.card_finding', { index: index + 1 })}</strong>
@@ -382,6 +515,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
       data-task-status={isStatus(event.toStatus) ? event.toStatus : undefined}
       data-event-id={eventId}
       data-task-id={taskId}
+      data-merged-count={mergedCount > 1 ? String(mergedCount) : undefined}
     >
       <header class={`task-pair-card-head${canOpenSplit ? ' has-split' : ''}`}>
         <button
@@ -402,13 +536,44 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           onFocusOut={scheduleHoverPreviewClose}
           onClick={() => { closeHoverPreview(); setExpanded((value) => !value); }}
         >
-          <span class="task-pair-card-heading">
-            <span class="task-pair-card-kicker">{t('taskPair.card_kicker')}</span>
-          </span>
-          <span class="task-pair-card-meta">
-            <span class={`task-pair-chip-status status-${statusBadgeClass}`}>{status}</span>
-            {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}
-            <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} aria-hidden="true">⌄</span>
+          <span class="task-pair-card-top-row">
+            <span class="task-pair-card-heading">
+              <span class="task-pair-card-kicker">{t('taskPair.card_kicker')}</span>
+              {!isAggregate && (
+                <span
+                  class={`task-pair-card-rework-badge${reworkCount > 0 ? ' is-reworked' : ''}`}
+                  data-rework-count={reworkCount}
+                  aria-label={reworkBadgeLabel}
+                  title={reworkBadgeLabel}
+                >{`R${reworkCount}`}</span>
+              )}
+            </span>
+            <span class="task-pair-card-progression" data-progression-count={progression.rawCount}>
+              {progression.trail.length > 0 && (
+                <span class="task-pair-card-progression-trail">
+                  {progression.trail.map((entry, index) => (
+                    <span class="task-pair-card-progression-entry" key={entry.key}>
+                      {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true">→</span>}
+                      {entry.kind === 'ellipsis'
+                        ? <span class="task-pair-progression-ellipsis" title={t('taskPair.progression_omitted')} aria-hidden="true">…</span>
+                        : <span class={`task-pair-progression-step status-${entry.step.badgeClass}`}>{renderStepBadges(entry.step)}</span>}
+                    </span>
+                  ))}
+                </span>
+              )}
+              <span class="task-pair-progression-latest">
+                {progression.trail.length > 0 && <span class="task-pair-progression-arrow task-pair-progression-arrow--latest" aria-hidden="true">→</span>}
+                <span class={`task-pair-chip-status status-${progression.latest.isPaused ? progression.latest.badgeClass : statusBadgeClass}`}>
+                  {progression.latest.isPaused || progression.latest.badgeClass === statusBadgeClass
+                    ? renderStepBadges(progression.latest, progression.latest.isPaused ? progression.latest.label : status)
+                    : status}
+                </span>
+              </span>
+            </span>
+            <span class="task-pair-card-meta">
+              {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}
+              <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} data-copy-ignore="true" aria-hidden="true">⌄</span>
+            </span>
           </span>
           <span class="task-pair-chip-task" title={title}>
             <svg class="task-pair-title-preview-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
@@ -427,6 +592,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
         {canOpenSplit && <button
           type="button"
           class="task-pair-split-btn"
+          data-copy-ignore="true"
           title={t('taskPair.panel_open_split')}
           aria-label={t('taskPair.panel_open_split')}
           onPointerEnter={closeHoverPreview}
@@ -446,15 +612,57 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           {roleLabel(event.executor, event.executorLabel, event.executorModel, event.executorThinking, 'executor', !expanded)}
           {roleLabel(event.auditor, event.auditorLabel, event.auditorModel, event.auditorThinking, 'auditor', !expanded)}
         </div>}
-        {!expanded && overviewNoticeText && <p class="task-pair-card-overview-note" title={overviewNoticeText}>{overviewNoticeText}{rawOverviewNotice.length > 320 ? '…' : ''}</p>}
+        {!expanded && (proUnlocked && aiChipSummary ? (
+          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+            <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
+            {aiChipSummary}
+          </p>
+        ) : overviewNoticeText ? (
+          <p class="task-pair-card-overview-note" title={overviewNoticeText}>{overviewNoticeText}{rawOverviewNotice.length > 320 ? '…' : ''}</p>
+        ) : null)}
         {!expanded && isCancelledEvent && <p class="task-pair-card-overview-note" title={cancelReason}>{t('taskPair.card_cancel_reason', { value: cancelReason })}</p>}
       </div>}
+      {isMobile && !expanded && proUnlocked && aiChipSummary && (
+        <div class="task-pair-card-overview">
+          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+            <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
+            {aiChipSummary}
+          </p>
+        </div>
+      )}
       {expanded && <>
         <div class="task-pair-card-body">
           {verb && <span class="task-pair-chip-text">
             {normalizedVerb === TASK_PAIR_WORKSPACE_EVENT_VERB ? (action?.detail ?? verb)
               : writer ? t('taskPair.chip', { writer: writer === 'daemon' ? t('taskPair.daemon') : writer, verb }) : verb}
           </span>}
+          {mergedCount > 1 && (
+            <section class="task-pair-card-history" aria-label={t('taskPair.card_merged_history', { count: mergedCount })}>
+              <h4>{t('taskPair.card_merged_history', { count: mergedCount })}</h4>
+              <ol class="task-pair-card-history-list">
+                {mergedList.map((entry, idx) => {
+                  const meta = resolveStatusMeta(t, entry.payload);
+                  const entryAction = taskPairEventAction(t, meta.itemEvent);
+                  const entryWriter = typeof meta.itemEvent.writer === 'string' ? meta.itemEvent.writer.trim() : '';
+                  const entryActorLabel = entryAction?.label
+                    ? (entryWriter ? t('taskPair.chip', { writer: entryWriter === 'daemon' ? t('taskPair.daemon') : entryWriter, verb: entryAction.label }) : entryAction.label)
+                    : (entryWriter === 'daemon' ? t('taskPair.daemon') : entryWriter);
+                  const entryTime = formatClockTime(entry.ts, i18n?.language);
+                  const entrySummary = buildEventSummarySnippet(t, entry.payload);
+                  return (
+                    <li class="task-pair-card-history-item" key={`${entry.eventId}-${idx}`}>
+                      <span class="task-pair-card-history-head">
+                        <span class={`task-pair-card-history-status status-${meta.badgeClass}`}>{meta.label}</span>
+                        {entryActorLabel && <span class="task-pair-card-history-actor">{entryActorLabel}</span>}
+                        {entryTime && <time class="task-pair-card-history-time" dateTime={new Date(entry.ts!).toISOString()}>{entryTime}</time>}
+                      </span>
+                      {entrySummary && <p class="task-pair-card-history-note">{entrySummary}</p>}
+                    </li>
+                  );
+                })}
+              </ol>
+            </section>
+          )}
           {renderAuditDetails()}
           {rawPreviewNotice && <pre class="task-pair-card-notice">{rawPreviewNotice}</pre>}
           {verb && <span class="task-pair-card-event-meta"><span>{t('taskPair.card_event')}</span>{verb}</span>}
@@ -474,9 +682,26 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           {event.unusual && <span class="task-pair-chip-unusual">{t('taskPair.unusual')}</span>}
         </footer>}
         <details class="task-pair-card-payload">
-          <summary class="task-pair-card-payload-label">{t('taskPair.card_payload')}</summary>
+          <summary class="task-pair-card-payload-label" data-copy-ignore="true">{t('taskPair.card_payload')}</summary>
           <pre>{payloadJson}</pre>
         </details>
+        <div class="task-pair-card-bottom-actions">
+          <button
+            type="button"
+            class="task-pair-card-collapse-bottom"
+            data-copy-ignore="true"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeHoverPreview();
+              setExpanded(false);
+            }}
+            aria-label={t('taskPair.card_collapse')}
+            title={t('taskPair.card_collapse')}
+          >
+            <span aria-hidden="true">▲</span>
+            <span>{t('taskPair.card_collapse')}</span>
+          </button>
+        </div>
       </>}
       {renderHoverPreview()}
     </section>

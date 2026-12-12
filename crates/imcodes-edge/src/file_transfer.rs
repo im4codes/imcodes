@@ -1,0 +1,3989 @@
+use crate::config::{now_epoch_ms, EdgeConfig};
+use crate::enrollment::{generate_random_hex_token, normalize_server_origin};
+use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
+use futures_util::StreamExt;
+use ring::{aead, hkdf, hmac};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, Metadata};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::Duration;
+use url::Url;
+
+pub const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DOWNLOAD_INLINE_MAX_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const DIRECTORY_MAX_ENTRIES: usize = 512;
+pub const DIRECTORY_QUERY_MAX_STAT_ENTRIES: usize = 5000;
+pub const DENIED_HOME_DIRS: &[&str] = &[".ssh", ".gnupg", ".pki"];
+pub const MACHINE_DIRECT_MAX_CONCURRENT: usize = 4;
+pub const MACHINE_DIRECT_FRAME_DATA: u8 = 1;
+pub const MACHINE_DIRECT_FRAME_FINISH: u8 = 2;
+pub const MACHINE_DIRECT_FRAME_START: u8 = 3;
+pub const MAX_CACHED_ATTACHMENTS: usize = 512;
+
+/// Evicts expired attachment entries (`expires_at_ms <= now_ms`) without disturbing live capacity.
+pub fn prune_expired_attachments(map: &mut HashMap<String, AttachmentEntry>, now_ms: u64) {
+    map.retain(|_, entry| entry.expires_at_ms.is_none_or(|exp| exp > now_ms));
+}
+
+/// Prunes expired attachment entries (`expires_at_ms <= now_ms`) first, then evicts the oldest
+/// entries when `map.len() >= max_entries` so a subsequent insert keeps `len <= max_entries`.
+pub fn prune_attachment_cache(
+    map: &mut HashMap<String, AttachmentEntry>,
+    now_ms: u64,
+    max_entries: usize,
+) {
+    prune_expired_attachments(map, now_ms);
+    if max_entries == 0 {
+        map.clear();
+        return;
+    }
+    if map.len() >= max_entries {
+        let remove_count = (map.len() - max_entries) + 1;
+        let mut ordered: Vec<(String, String, u64)> = map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    v.created_at.clone(),
+                    k.clone(),
+                    v.expires_at_ms.unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+        for (_, key, _) in ordered.into_iter().take(remove_count) {
+            map.remove(&key);
+        }
+    }
+}
+
+pub fn insert_bounded_attachment(
+    map: &mut HashMap<String, AttachmentEntry>,
+    key: String,
+    entry: AttachmentEntry,
+    now_ms: u64,
+    max_entries: usize,
+) {
+    prune_expired_attachments(map, now_ms);
+    if max_entries == 0 {
+        map.clear();
+        return;
+    }
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        prune_attachment_cache(map, now_ms, max_entries);
+    }
+    map.insert(key, entry);
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceIdentity {
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentEntry {
+    pub id: String,
+    pub source: String, // "upload" | "local"
+    pub server_id: String,
+    pub daemon_path: PathBuf,
+    pub original_name: String,
+    pub mime: String,
+    pub size: u64,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub identity: Option<SourceIdentity>,
+}
+
+impl AttachmentEntry {
+    pub fn to_attachment_ref(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "source": self.source,
+            "serverId": self.server_id,
+            "daemonPath": self.daemon_path.to_string_lossy(),
+            "originalName": self.original_name,
+            "mime": self.mime,
+            "size": self.size,
+            "createdAt": self.created_at,
+            "downloadable": true,
+        });
+        if let Some(ref exp) = self.expires_at {
+            obj["expiresAt"] = Value::String(exp.clone());
+        }
+        obj
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTransferState {
+    pub server_id: String,
+    pub server_url: String,
+    pub cfg: EdgeConfig,
+    pub attachments: Arc<Mutex<HashMap<String, AttachmentEntry>>>,
+    pub client_uploads: Arc<Mutex<HashMap<String, AttachmentEntry>>>,
+    pub active_direct: Arc<Mutex<HashSet<String>>>,
+}
+
+impl FileTransferState {
+    pub fn new(server_id: String, server_url: String, cfg: EdgeConfig) -> Self {
+        Self {
+            server_id,
+            server_url,
+            cfg,
+            attachments: Arc::new(Mutex::new(HashMap::new())),
+            client_uploads: Arc::new(Mutex::new(HashMap::new())),
+            active_direct: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub async fn insert_attachment(&self, id: String, entry: AttachmentEntry, now_ms: u64) {
+        let mut attachments = self.attachments.lock().await;
+        insert_bounded_attachment(&mut attachments, id, entry, now_ms, MAX_CACHED_ATTACHMENTS);
+    }
+
+    pub async fn insert_uploaded_attachment(
+        &self,
+        attachment_id: String,
+        client_upload_id: Option<&str>,
+        entry: AttachmentEntry,
+        now_ms: u64,
+    ) {
+        let mut attachments = self.attachments.lock().await;
+        insert_bounded_attachment(
+            &mut attachments,
+            attachment_id,
+            entry.clone(),
+            now_ms,
+            MAX_CACHED_ATTACHMENTS,
+        );
+        if let Some(cid) = client_upload_id {
+            let mut uploads = self.client_uploads.lock().await;
+            insert_bounded_attachment(
+                &mut uploads,
+                cid.to_string(),
+                entry,
+                now_ms,
+                MAX_CACHED_ATTACHMENTS,
+            );
+        }
+    }
+
+    pub async fn lookup_client_upload(
+        &self,
+        client_upload_id: &str,
+        now_ms: u64,
+    ) -> Option<AttachmentEntry> {
+        let mut attachments = self.attachments.lock().await;
+        prune_expired_attachments(&mut attachments, now_ms);
+        let mut uploads = self.client_uploads.lock().await;
+        prune_expired_attachments(&mut uploads, now_ms);
+        let existing = uploads.get(client_upload_id).cloned()?;
+        if !attachments.contains_key(&existing.id) {
+            uploads.remove(client_upload_id);
+            return None;
+        }
+        Some(existing)
+    }
+
+    pub async fn remove_attachment_and_indexes(&self, attachment_id: &str) {
+        let mut attachments = self.attachments.lock().await;
+        attachments.remove(attachment_id);
+        let mut uploads = self.client_uploads.lock().await;
+        uploads.retain(|_, v| v.id != attachment_id);
+    }
+}
+
+pub fn format_iso8601_utc(epoch_ms: u64) -> String {
+    let total_secs = (epoch_ms / 1000) as i64;
+    let millis = (epoch_ms % 1000) as u32;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+#[cfg(unix)]
+fn passwd_home_dir_for_uid_with_initial(uid: libc::uid_t, initial_buf_size: usize) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_BUF_SIZE: usize = 1024 * 1024;
+    let mut buf_size = initial_buf_size.clamp(1, MAX_BUF_SIZE);
+
+    loop {
+        let mut buf = vec![0u8; buf_size];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+        if rc == libc::ERANGE && buf_size < MAX_BUF_SIZE {
+            buf_size = buf_size.saturating_mul(2).min(MAX_BUF_SIZE);
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn passwd_home_dir_for_uid(uid: libc::uid_t) -> Option<PathBuf> {
+    const DEFAULT_BUF_SIZE: usize = 1024;
+    let init_size = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => (n as usize).max(DEFAULT_BUF_SIZE),
+        _ => DEFAULT_BUF_SIZE,
+    };
+    passwd_home_dir_for_uid_with_initial(uid, init_size)
+}
+
+#[cfg(not(windows))]
+fn home_dir_from_env_and_fallback(
+    env_home: Option<std::ffi::OsString>,
+    passwd_fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = env_home.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    passwd_fallback()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+                (Some(d), Some(p)) => Some(PathBuf::from(d).join(p)),
+                _ => None,
+            })
+    }
+    #[cfg(unix)]
+    {
+        home_dir_from_env_and_fallback(std::env::var_os("HOME"), || {
+            let uid = unsafe { libc::geteuid() };
+            passwd_home_dir_for_uid(uid)
+        })
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        home_dir_from_env_and_fallback(std::env::var_os("HOME"), || None)
+    }
+}
+
+fn normalize_for_compare(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            s.to_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let trimmed = s.trim_end_matches('/');
+        if trimmed.is_empty() {
+            s
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn is_same_or_inside(root: &Path, candidate: &Path) -> bool {
+    let r = normalize_for_compare(root);
+    let c = normalize_for_compare(candidate);
+    if c == r {
+        return true;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    c.starts_with(&format!("{r}{sep}"))
+}
+
+fn is_canonical_path_allowed_with_home(real_path: &Path, home: Option<&Path>) -> bool {
+    if let Some(home) = home {
+        for denied in DENIED_HOME_DIRS {
+            let denied_path = home.join(denied);
+            if is_same_or_inside(&denied_path, real_path) {
+                return false;
+            }
+            if let Ok(canonical_denied) = fs::canonicalize(&denied_path) {
+                if is_same_or_inside(&canonical_denied, real_path) {
+                    return false;
+                }
+            }
+        }
+        if let Ok(canonical_home) = fs::canonicalize(home) {
+            for denied in DENIED_HOME_DIRS {
+                if is_same_or_inside(&canonical_home.join(denied), real_path) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether a canonicalized path is allowed (not inside `~/.ssh`, `~/.gnupg`, `~/.pki`).
+pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
+    is_canonical_path_allowed_with_home(real_path, home_dir().as_deref())
+}
+
+fn expand_tilde_path_with_home(
+    raw_path: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return Err("invalid_path");
+    }
+    if raw_path == "~" {
+        resolve_home().ok_or("not_found")
+    } else if let Some(rest) = raw_path
+        .strip_prefix("~/")
+        .or_else(|| raw_path.strip_prefix("~\\"))
+    {
+        Ok(resolve_home().ok_or("not_found")?.join(rest))
+    } else {
+        Ok(PathBuf::from(raw_path))
+    }
+}
+
+pub fn expand_tilde_path(raw_path: &str) -> Result<PathBuf, &'static str> {
+    expand_tilde_path_with_home(raw_path, home_dir)
+}
+
+pub fn is_auth_active(auth_rx: &watch::Receiver<bool>) -> bool {
+    *auth_rx.borrow()
+}
+
+pub async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
+    if !*auth_rx.borrow() {
+        return;
+    }
+    while auth_rx.changed().await.is_ok() {
+        if !*auth_rx.borrow() {
+            return;
+        }
+    }
+    // Sender dropped => treat connection as revoked
+}
+
+fn send_if_auth(auth_rx: &watch::Receiver<bool>, tx: &mpsc::UnboundedSender<Value>, msg: Value) {
+    if is_auth_active(auth_rx) {
+        let _ = tx.send(msg);
+    }
+}
+
+fn resolve_open_fd_real_path(file: &fs::File) -> Result<PathBuf, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err("forbidden_path");
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+        let path_str = cstr.to_str().map_err(|_| "forbidden_path")?;
+        return fs::canonicalize(PathBuf::from(path_str)).map_err(|_| "forbidden_path");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        return fs::canonicalize(link).map_err(|_| "forbidden_path");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        Err("unsupported_platform")
+    }
+}
+
+/// Opens a regular file using O_NOFOLLOW (macOS/Linux) and validates its open OS handle identity and canonical
+/// realpath before returning the same `tokio::fs::File` (preventing path-reopen TOCTOU).
+pub fn open_authorized_regular_file(
+    raw_path: &Path,
+    expected_identity: Option<&SourceIdentity>,
+    require_under: Option<&Path>,
+) -> Result<(tokio::fs::File, PathBuf, SourceIdentity), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (raw_path, expected_identity, require_under);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path_str = raw_path.to_str().ok_or("invalid_path")?;
+        let expanded = expand_tilde_path(path_str)?;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+
+        let std_file = opts.open(&expanded).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "not_found",
+            std::io::ErrorKind::PermissionDenied => "forbidden_path",
+            _ => {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return "forbidden_path";
+                }
+                "download_failed"
+            }
+        })?;
+
+        let meta = std_file.metadata().map_err(|_| "download_failed")?;
+        if !meta.is_file() {
+            return Err("not_regular_file");
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err("file_too_large");
+        }
+        let real_path = resolve_open_fd_real_path(&std_file)?;
+        if !is_canonical_path_allowed(&real_path) {
+            return Err("forbidden_path");
+        }
+        if let Some(root) = require_under {
+            let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+            if !is_same_or_inside(&canon_root, &real_path) {
+                return Err("forbidden");
+            }
+        }
+        let identity = extract_source_identity(&meta);
+        if let Some(exp) = expected_identity {
+            if identity.size != exp.size
+                || identity.mtime_ms != exp.mtime_ms
+                || identity.device != exp.device
+                || identity.inode != exp.inode
+            {
+                return Err("file_changed");
+            }
+        }
+        Ok((tokio::fs::File::from_std(std_file), real_path, identity))
+    }
+}
+
+fn open_authorized_directory_with_home(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (raw_path, must_be_under, resolve_home);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path_str = raw_path.to_str().ok_or("invalid_path")?;
+        let expanded = expand_tilde_path_with_home(path_str, resolve_home)?;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+
+        let dir_file = opts.open(&expanded).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "not_found",
+            std::io::ErrorKind::PermissionDenied => "forbidden_path",
+            _ => {
+                if e.raw_os_error() == Some(libc::ENOTDIR) {
+                    return "not_directory";
+                }
+                "forbidden_path"
+            }
+        })?;
+
+        let meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+        if !meta.is_dir() {
+            return Err("not_directory");
+        }
+        let real_path = resolve_open_fd_real_path(&dir_file)?;
+        if !is_canonical_path_allowed_with_home(&real_path, resolve_home().as_deref()) {
+            return Err("forbidden_path");
+        }
+        if let Some(root) = must_be_under {
+            let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+            if !is_same_or_inside(&canon_root, &real_path) {
+                return Err("forbidden");
+            }
+        }
+        Ok((dir_file, real_path, extract_source_identity(&meta)))
+    }
+}
+
+/// Opens a directory with O_NOFOLLOW | O_DIRECTORY and verifies its open OS handle realpath.
+pub fn open_authorized_directory(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+    open_authorized_directory_with_home(raw_path, must_be_under, &home_dir)
+}
+
+struct AuthorizedStagingDir {
+    dir_handle: fs::File,
+    dir_identity: SourceIdentity,
+    part_name: String,
+    dir_path: PathBuf,
+    empty_cleanup_root: Option<PathBuf>,
+}
+
+fn cleanup_empty_staged_dir(staged_dir: &Path, upload_root: &Path) {
+    if staged_dir == upload_root {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(staged_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(canon_root) = fs::canonicalize(upload_root) else {
+        return;
+    };
+    let Ok(canon_dir) = fs::canonicalize(staged_dir) else {
+        return;
+    };
+    if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
+        return;
+    }
+    // `remove_dir` removes the directory only when completely empty, leaving non-empty siblings untouched.
+    let _ = fs::remove_dir(staged_dir);
+}
+
+impl AuthorizedStagingDir {
+    fn cleanup_part(&self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(c_part) = std::ffi::CString::new(self.part_name.as_str()) {
+                unsafe {
+                    libc::unlinkat(self.dir_handle.as_raw_fd(), c_part.as_ptr(), 0);
+                }
+            }
+        }
+        if let Some(ref upload_root) = self.empty_cleanup_root {
+            cleanup_empty_staged_dir(&self.dir_path, upload_root);
+        }
+    }
+}
+
+fn default_transfer_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(300))
+}
+
+fn build_transfer_http_client_with(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    builder.build()
+}
+
+fn create_staged_file_in_authorized_dir(
+    dest_dir: &Path,
+    safe_name: &str,
+    must_be_under: Option<&Path>,
+) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (dest_dir, safe_name, must_be_under);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let (dir_handle, _real_dir, dir_identity) = open_authorized_directory(dest_dir, must_be_under)?;
+        let part_name = format!(
+            ".{}.part-{}",
+            safe_name,
+            generate_random_hex_token(6).unwrap_or_else(|_| "0".into())
+        );
+        let c_part = std::ffi::CString::new(part_name.as_str()).map_err(|_| "invalid_filename")?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_handle.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err("create_file");
+        }
+        let std_part = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let ctx = AuthorizedStagingDir {
+            dir_handle,
+            dir_identity,
+            part_name,
+            dir_path: dest_dir.to_path_buf(),
+            empty_cleanup_root: must_be_under.map(|p| p.to_path_buf()),
+        };
+        Ok((ctx, tokio::fs::File::from_std(std_part)))
+    }
+}
+
+fn commit_staged_file_in_authorized_dir(
+    ctx: &AuthorizedStagingDir,
+    final_name: &str,
+    must_be_under: Option<&Path>,
+) -> Result<(PathBuf, SourceIdentity), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (ctx, final_name, must_be_under);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let cur_meta = ctx.dir_handle.metadata().map_err(|_| "rename_failed")?;
+        let cur_id = extract_source_identity(&cur_meta);
+        if cur_id.device != ctx.dir_identity.device || cur_id.inode != ctx.dir_identity.inode {
+            return Err("forbidden_path");
+        }
+        let real_dir = resolve_open_fd_real_path(&ctx.dir_handle)?;
+        if !is_canonical_path_allowed(&real_dir) {
+            return Err("forbidden_path");
+        }
+        if let Some(root) = must_be_under {
+            let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+            if !is_same_or_inside(&canon_root, &real_dir) {
+                return Err("forbidden");
+            }
+        }
+        let dir_fd = ctx.dir_handle.as_raw_fd();
+        let c_src = std::ffi::CString::new(ctx.part_name.as_str()).map_err(|_| "invalid_filename")?;
+        let c_dst = std::ffi::CString::new(final_name).map_err(|_| "invalid_filename")?;
+
+        let mut existing_stat: libc::stat = unsafe { std::mem::zeroed() };
+        let existing_rc = unsafe {
+            libc::fstatat(dir_fd, c_dst.as_ptr(), &mut existing_stat, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if existing_rc == 0 && (existing_stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err("forbidden_path");
+        }
+
+        let rc = unsafe { libc::renameat(dir_fd, c_src.as_ptr(), dir_fd, c_dst.as_ptr()) };
+        if rc != 0 {
+            return Err("rename_failed");
+        }
+
+        let mut final_stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(dir_fd, c_dst.as_ptr(), &mut final_stat, libc::AT_SYMLINK_NOFOLLOW)
+        } != 0
+            || (final_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
+            return Err("forbidden_path");
+        }
+        let mtime_ms = (final_stat.st_mtime as u64)
+            .saturating_mul(1000)
+            .saturating_add((final_stat.st_mtime_nsec as u64) / 1_000_000);
+        let id = SourceIdentity {
+            size: final_stat.st_size as u64,
+            mtime_ms,
+            device: final_stat.st_dev as u64,
+            inode: final_stat.st_ino as u64,
+        };
+        Ok((real_dir.join(final_name), id))
+    }
+}
+
+fn delete_authorized_file_in_upload_root(
+    entry: &AttachmentEntry,
+    upload_root: &Path,
+) -> Result<(), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (entry, upload_root);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        if entry.source != "upload" {
+            return Err("forbidden");
+        }
+        let canon_root = fs::canonicalize(upload_root).map_err(|_| "forbidden")?;
+        let parent = entry.daemon_path.parent().ok_or("forbidden")?;
+        let file_name = entry
+            .daemon_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("forbidden")?;
+
+        let (dir_handle, real_dir, _) = open_authorized_directory(parent, Some(&canon_root))?;
+        let dir_fd = dir_handle.as_raw_fd();
+        let c_name = std::ffi::CString::new(file_name).map_err(|_| "delete_failed")?;
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+        {
+            return Err("delete_failed");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err("forbidden");
+        }
+        if let Some(ref expected) = entry.identity {
+            if st.st_size as u64 != expected.size
+                || st.st_dev as u64 != expected.device
+                || st.st_ino as u64 != expected.inode
+            {
+                return Err("forbidden");
+            }
+        }
+
+        let rc = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) };
+        if rc != 0 {
+            return Err("delete_failed");
+        }
+
+        if real_dir.file_name().and_then(|s| s.to_str()) == Some(entry.id.as_str()) {
+            let _ = fs::remove_dir(&real_dir);
+        }
+        Ok(())
+    }
+}
+
+struct RawFdDirEntry {
+    name: String,
+    is_dir: bool,
+    size: Option<u64>,
+    mtime_ms: Option<u64>,
+    birthtime_ms: Option<u64>,
+}
+
+fn read_authorized_dir_entries_from_fd(
+    dir_handle: &fs::File,
+    need_stat: bool,
+) -> Result<(Vec<RawFdDirEntry>, bool), &'static str> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (dir_handle, need_stat);
+        return Err("unsupported_platform");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let raw_fd = dir_handle.as_raw_fd();
+        let dup_fd = unsafe { libc::dup(raw_fd) };
+        if dup_fd < 0 {
+            return Err("directory_list_failed");
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            unsafe { libc::close(dup_fd) };
+            return Err("directory_list_failed");
+        }
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let _guard = DirGuard(dir_ptr);
+
+        let mut entries = Vec::new();
+        let mut partial = false;
+        let mut stat_count = 0usize;
+
+        loop {
+            let dent = unsafe { libc::readdir(dir_ptr) };
+            if dent.is_null() {
+                break;
+            }
+            let c_name = unsafe { std::ffi::CStr::from_ptr((*dent).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let name = c_name.to_string_lossy().to_string();
+
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(raw_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            } != 0
+            {
+                continue;
+            }
+            let kind = st.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFLNK || (kind != libc::S_IFDIR && kind != libc::S_IFREG) {
+                continue;
+            }
+            let is_dir = kind == libc::S_IFDIR;
+            let mut size = None;
+            let mut mtime_ms = None;
+            let mut birthtime_ms = None;
+            if need_stat {
+                if stat_count < DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+                    stat_count += 1;
+                    if !is_dir {
+                        size = Some(st.st_size as u64);
+                    }
+                    mtime_ms = Some(
+                        (st.st_mtime as u64)
+                            .saturating_mul(1000)
+                            .saturating_add((st.st_mtime_nsec as u64) / 1_000_000),
+                    );
+                    #[cfg(target_os = "macos")]
+                    {
+                        birthtime_ms = Some(
+                            (st.st_birthtime as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((st.st_birthtime_nsec as u64) / 1_000_000),
+                        );
+                    }
+                } else {
+                    partial = true;
+                }
+            }
+
+            entries.push(RawFdDirEntry {
+                name,
+                is_dir,
+                size,
+                mtime_ms,
+                birthtime_ms,
+            });
+        }
+        Ok((entries, partial))
+    }
+}
+
+pub fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("invalid_filename");
+    }
+    let p = Path::new(raw);
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => {
+            let s = name.to_string_lossy().to_string();
+            if s.is_empty() || s == "." || s == ".." {
+                Err("invalid_filename")
+            } else {
+                Ok(s)
+            }
+        }
+        _ => Err("invalid_filename"),
+    }
+}
+
+fn verify_same_origin(raw_url: &str, expected_server_url: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw_url).map_err(|_| "invalid_url".to_string())?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err("disallowed_scheme".to_string());
+    }
+    let origin = normalize_server_origin(raw_url)?;
+    let expected = normalize_server_origin(expected_server_url)?;
+    if origin != expected {
+        return Err("origin_mismatch".to_string());
+    }
+    Ok(())
+}
+
+fn extract_source_identity(meta: &Metadata) -> SourceIdentity {
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (device, inode) = (0u64, 0u64);
+    SourceIdentity {
+        size: meta.len(),
+        mtime_ms,
+        device,
+        inode,
+    }
+}
+
+fn sniff_mime(name: &str) -> String {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "md" | "log" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+pub async fn handle_file_message(
+    state: Arc<FileTransferState>,
+    msg: Value,
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    mut auth_rx: watch::Receiver<bool>,
+) {
+    if !is_auth_active(&auth_rx) {
+        return;
+    }
+    let msg_type = match msg.get("type").and_then(|v| v.as_str()) {
+        Some(t) => t.to_string(),
+        None => return,
+    };
+
+    tokio::spawn(async move {
+        if !is_auth_active(&auth_rx) {
+            return;
+        }
+        match msg_type.as_str() {
+            "file.path_handle" => handle_path_handle(&state, &msg, &outbound_tx, &auth_rx).await,
+            "file.upload_fetch" => {
+                handle_upload_fetch(&state, &msg, &outbound_tx, &mut auth_rx).await
+            }
+            "file.download" => {
+                handle_download_inline(&state, &msg, &outbound_tx, &auth_rx).await
+            }
+            "file.download_stream" => {
+                handle_download_stream(&state, &msg, &outbound_tx, &mut auth_rx).await
+            }
+            "file.delete_attachment" => {
+                handle_delete_attachment(&state, &msg, &outbound_tx, &auth_rx).await
+            }
+            "file.directory_list" => {
+                handle_directory_list(&state, &msg, &outbound_tx, &auth_rx).await
+            }
+            "file.macos_open_full_disk_access" => {
+                handle_macos_open_fda(&msg, &outbound_tx, &auth_rx).await
+            }
+            "file.machine_direct.request" => {
+                handle_machine_direct_upload(&state, &msg, &outbound_tx, &mut auth_rx).await
+            }
+            "file.machine_direct.fetch_request" => {
+                handle_machine_direct_fetch(&state, &msg, &outbound_tx, &mut auth_rx).await
+            }
+            _ => {}
+        }
+    });
+}
+
+async fn handle_path_handle(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r,
+        _ => return,
+    };
+    let raw_path = match msg.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.is_empty() && !p.contains('\0') => p,
+        _ => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.path_handle_error",
+                    "requestId": request_id,
+                    "error": "invalid_path"
+                }),
+            );
+            return;
+        }
+    };
+
+    let (_opened_file, real_path, identity) =
+        match open_authorized_regular_file(Path::new(raw_path), None, None) {
+            Ok(v) => v,
+            Err(err) => {
+                send_if_auth(
+                    auth_rx,
+                    tx,
+                    json!({
+                        "type": "file.path_handle_error",
+                        "requestId": request_id,
+                        "error": err
+                    }),
+                );
+                return;
+            }
+        };
+
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+
+    let orig_name = real_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let id = format!("pth_{}", generate_random_hex_token(12).unwrap_or_else(|_| "0".into()));
+    let now_ms = now_epoch_ms();
+    let entry = AttachmentEntry {
+        id: id.clone(),
+        source: "local".to_string(),
+        server_id: state.server_id.clone(),
+        daemon_path: real_path,
+        original_name: orig_name.clone(),
+        mime: sniff_mime(&orig_name),
+        size: identity.size,
+        created_at: format_iso8601_utc(now_ms),
+        expires_at: None,
+        expires_at_ms: None,
+        identity: Some(identity.clone()),
+    };
+    let attachment = entry.to_attachment_ref();
+    state.insert_attachment(id, entry, now_ms).await;
+
+    send_if_auth(
+        auth_rx,
+        tx,
+        json!({
+            "type": "file.path_handle_done",
+            "requestId": request_id,
+            "attachment": attachment,
+            "sourceIdentity": {
+                "size": identity.size,
+                "mtimeMs": identity.mtime_ms,
+                "device": identity.device,
+                "inode": identity.inode,
+            }
+        }),
+    );
+}
+
+async fn handle_upload_fetch(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let upload_id = match msg.get("uploadId").and_then(|v| v.as_str()) {
+        Some(u) if !u.is_empty() => u,
+        _ => return,
+    };
+
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_upload_error(
+            auth_rx,
+            tx,
+            upload_id,
+            "unsupported_platform",
+            Some("unsupported_platform"),
+        );
+        return;
+    }
+
+    if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
+        if let Some(existing) = state
+            .lookup_client_upload(client_upload_id, now_epoch_ms())
+            .await
+        {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.upload_done",
+                    "uploadId": upload_id,
+                    "attachment": existing.to_attachment_ref()
+                }),
+            );
+            return;
+        }
+    }
+
+    let download_url = match msg.get("downloadUrl").and_then(|v| v.as_str()) {
+        Some(u) => u,
+        None => {
+            send_upload_error(auth_rx, tx, upload_id, "missing_download_url", None);
+            return;
+        }
+    };
+    if verify_same_origin(download_url, &state.server_url).is_err() {
+        send_upload_error(auth_rx, tx, upload_id, "disallowed_origin", None);
+        return;
+    }
+
+    let declared_size = msg.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    if declared_size > MAX_FILE_SIZE {
+        send_upload_error(auth_rx, tx, upload_id, "file_too_large", Some("file_too_large"));
+        return;
+    }
+
+    let raw_name = msg
+        .get("sanitizedName")
+        .or_else(|| msg.get("originalName"))
+        .or_else(|| msg.get("filename"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("upload.bin");
+    let safe_name = match sanitize_upload_filename(raw_name) {
+        Ok(n) => n,
+        Err(e) => {
+            send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+            return;
+        }
+    };
+
+    let attachment_id = format!("upl_{}", generate_random_hex_token(12).unwrap_or_else(|_| "0".into()));
+    let upload_root = state.cfg.upload_root_dir();
+    let custom_dest_dir = msg.get("destinationDirectory").and_then(|v| v.as_str());
+    let (target_dir, must_be_under): (PathBuf, Option<&Path>) = if let Some(dest_dir) = custom_dest_dir {
+        match expand_tilde_path(dest_dir) {
+            Ok(p) => (p, None),
+            Err(e) => {
+                send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+                return;
+            }
+        }
+    } else {
+        let staged_dir = upload_root.join(&attachment_id);
+        if let Err(e) = tokio::fs::create_dir_all(&staged_dir).await {
+            send_upload_error(auth_rx, tx, upload_id, &format!("mkdir_failed:{e}"), None);
+            return;
+        }
+        (staged_dir, Some(upload_root.as_path()))
+    };
+
+    let (staging_ctx, mut file) =
+        match create_staged_file_in_authorized_dir(&target_dir, &safe_name, must_be_under) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(root) = must_be_under {
+                    cleanup_empty_staged_dir(&target_dir, root);
+                }
+                send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+                return;
+            }
+        };
+
+    let client = match build_transfer_http_client_with(default_transfer_http_client_builder()) {
+        Ok(c) => c,
+        Err(e) => {
+            staging_ctx.cleanup_part();
+            send_upload_error(auth_rx, tx, upload_id, &format!("http_client:{e}"), None);
+            return;
+        }
+    };
+
+    let resp = tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => {
+            staging_ctx.cleanup_part();
+            return;
+        }
+        res = client.get(download_url).send() => match res {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                staging_ctx.cleanup_part();
+                send_upload_error(auth_rx, tx, upload_id, &format!("relay_download_{}", r.status().as_u16()), None);
+                return;
+            }
+            Err(e) => {
+                staging_ctx.cleanup_part();
+                send_upload_error(auth_rx, tx, upload_id, &format!("download_failed:{e}"), None);
+                return;
+            }
+        }
+    };
+
+    let mut stream = resp.bytes_stream();
+    let mut loaded: u64 = 0;
+    loop {
+        let next_chunk = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => {
+                drop(file);
+                staging_ctx.cleanup_part();
+                return;
+            }
+            c = stream.next() => c,
+        };
+        let Some(chunk_res) = next_chunk else { break };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                staging_ctx.cleanup_part();
+                send_upload_error(auth_rx, tx, upload_id, &format!("stream_read:{e}"), None);
+                return;
+            }
+        };
+        loaded += chunk.len() as u64;
+        if loaded > MAX_FILE_SIZE {
+            drop(file);
+            staging_ctx.cleanup_part();
+            send_upload_error(auth_rx, tx, upload_id, "file_too_large", Some("file_too_large"));
+            return;
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            staging_ctx.cleanup_part();
+            send_upload_error(auth_rx, tx, upload_id, &format!("write_failed:{e}"), None);
+            return;
+        }
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.upload_progress",
+                "uploadId": upload_id,
+                "loaded": loaded,
+                "total": declared_size.max(loaded),
+            }),
+        );
+    }
+    let _ = file.flush().await;
+    drop(file);
+
+    if !is_auth_active(auth_rx) {
+        staging_ctx.cleanup_part();
+        return;
+    }
+
+    let (dest_path, final_identity) =
+        match commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, must_be_under) {
+            Ok(v) => v,
+            Err(e) => {
+                staging_ctx.cleanup_part();
+                send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+                return;
+            }
+        };
+
+    let now_ms = now_epoch_ms();
+    let expires_ms = now_ms + 3_600_000;
+    let mime = msg
+        .get("mime")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| sniff_mime(&safe_name));
+    let original_name = msg
+        .get("originalName")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+
+    let entry = AttachmentEntry {
+        id: attachment_id.clone(),
+        source: "upload".to_string(),
+        server_id: state.server_id.clone(),
+        daemon_path: dest_path,
+        original_name,
+        mime,
+        size: loaded,
+        created_at: format_iso8601_utc(now_ms),
+        expires_at: Some(format_iso8601_utc(expires_ms)),
+        expires_at_ms: Some(expires_ms),
+        identity: Some(final_identity),
+    };
+    let attachment_ref = entry.to_attachment_ref();
+    let client_upload_id = msg.get("clientUploadId").and_then(|v| v.as_str());
+    state
+        .insert_uploaded_attachment(attachment_id, client_upload_id, entry, now_ms)
+        .await;
+
+    send_if_auth(
+        auth_rx,
+        tx,
+        json!({
+            "type": "file.upload_done",
+            "uploadId": upload_id,
+            "attachment": attachment_ref
+        }),
+    );
+}
+
+fn send_upload_error(
+    auth_rx: &watch::Receiver<bool>,
+    tx: &mpsc::UnboundedSender<Value>,
+    upload_id: &str,
+    message: &str,
+    code: Option<&str>,
+) {
+    let mut err = json!({
+        "type": "file.upload_error",
+        "uploadId": upload_id,
+        "message": message,
+    });
+    if let Some(c) = code {
+        err["code"] = Value::String(c.to_string());
+    }
+    send_if_auth(auth_rx, tx, err);
+}
+
+async fn resolve_and_open_download(
+    state: &FileTransferState,
+    attachment_id: &str,
+) -> Result<(AttachmentEntry, tokio::fs::File, SourceIdentity), &'static str> {
+    let entry = state
+        .attachments
+        .lock()
+        .await
+        .get(attachment_id)
+        .cloned()
+        .ok_or("not_found")?;
+    if let Some(exp) = entry.expires_at_ms {
+        if now_epoch_ms() > exp {
+            state.remove_attachment_and_indexes(attachment_id).await;
+            return Err("expired");
+        }
+    }
+    let (file, _real, identity) =
+        open_authorized_regular_file(&entry.daemon_path, entry.identity.as_ref(), None)?;
+    Ok((entry, file, identity))
+}
+
+async fn handle_download_inline(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let download_id = match msg.get("downloadId").and_then(|v| v.as_str()) {
+        Some(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "unsupported_platform"
+            }),
+        );
+        return;
+    }
+    let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
+    let (entry, mut file, identity) = match resolve_and_open_download(state, attachment_id).await {
+        Ok(v) => v,
+        Err(msg_err) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": msg_err
+                }),
+            );
+            return;
+        }
+    };
+    if identity.size > DOWNLOAD_INLINE_MAX_BYTES {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "file_too_large"
+            }),
+        );
+        return;
+    }
+    let mut bytes = Vec::with_capacity(identity.size as usize);
+    if tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await.is_err() {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "download_failed"
+            }),
+        );
+        return;
+    }
+    send_if_auth(
+        auth_rx,
+        tx,
+        json!({
+            "type": "file.download_done",
+            "downloadId": download_id,
+            "content": B64.encode(&bytes),
+            "mime": entry.mime,
+            "filename": entry.original_name,
+            "size": bytes.len(),
+        }),
+    );
+}
+
+async fn handle_download_stream(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+) {
+    handle_download_stream_with_client_builder(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        default_transfer_http_client_builder(),
+    )
+    .await;
+}
+
+async fn handle_download_stream_with_client_builder(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+    client_builder: reqwest::ClientBuilder,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let download_id = match msg.get("downloadId").and_then(|v| v.as_str()) {
+        Some(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "unsupported_platform"
+            }),
+        );
+        return;
+    }
+    let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
+    let upload_url = match msg.get("uploadUrl").and_then(|v| v.as_str()) {
+        Some(u) if !u.is_empty() => u,
+        _ => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": "missing_upload_url"
+                }),
+            );
+            return;
+        }
+    };
+    if verify_same_origin(upload_url, &state.server_url).is_err() {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "disallowed_origin"
+            }),
+        );
+        return;
+    }
+    let offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let (entry, mut file, identity) = match resolve_and_open_download(state, attachment_id).await {
+        Ok(v) => v,
+        Err(msg_err) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": msg_err
+                }),
+            );
+            return;
+        }
+    };
+    let size = identity.size;
+    if let Some(max_bytes) = msg.get("maxBytes").and_then(|v| v.as_u64()) {
+        if size > max_bytes {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": "file_too_large"
+                }),
+            );
+            return;
+        }
+    }
+    if offset > size {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "range_not_satisfiable"
+            }),
+        );
+        return;
+    }
+
+    if size <= DOWNLOAD_INLINE_MAX_BYTES && offset == 0 {
+        let mut bytes = Vec::with_capacity(size as usize);
+        if tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await.is_err() {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": "download_failed"
+                }),
+            );
+            return;
+        }
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_done",
+                "downloadId": download_id,
+                "content": B64.encode(&bytes),
+                "mime": entry.mime,
+                "filename": entry.original_name,
+                "size": bytes.len(),
+            }),
+        );
+        return;
+    }
+
+    let mut ready = json!({
+        "type": "file.download_stream_ready",
+        "downloadId": download_id,
+        "mime": entry.mime,
+        "filename": entry.original_name,
+        "size": size,
+    });
+    if offset > 0 {
+        ready["offset"] = json!(offset);
+    }
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    send_if_auth(auth_rx, tx, ready);
+
+    use tokio::io::AsyncSeekExt;
+    if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "download_failed"
+            }),
+        );
+        return;
+    }
+
+    let content_len = size - offset;
+    let byte_stream = tokio_util_reader_stream(file);
+    let client = match build_transfer_http_client_with(client_builder) {
+        Ok(c) => c,
+        Err(e) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": format!("http_client:{e}"),
+                }),
+            );
+            return;
+        }
+    };
+
+    let encoded_name = percent_encode_component(&entry.original_name);
+    let mut req = client
+        .put(upload_url)
+        .header("content-type", &entry.mime)
+        .header("content-length", content_len.to_string())
+        .header("x-imcodes-filename", encoded_name)
+        .body(reqwest::Body::wrap_stream(byte_stream));
+    if offset > 0 {
+        req = req.header("x-imcodes-offset", offset.to_string());
+    }
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => return,
+        res = req.send() => match res {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => {
+                send_if_auth(
+                    auth_rx,
+                    tx,
+                    json!({
+                        "type": "file.download_error",
+                        "downloadId": download_id,
+                        "message": format!("relay_upload_{}", r.status().as_u16()),
+                    }),
+                );
+            }
+            Err(_) => {
+                send_if_auth(
+                    auth_rx,
+                    tx,
+                    json!({
+                        "type": "file.download_error",
+                        "downloadId": download_id,
+                        "message": "download_failed",
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn tokio_util_reader_stream(
+    mut file: tokio::fs::File,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static {
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut file, &mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    async_stream_from_mpsc(rx)
+}
+
+fn async_stream_from_mpsc<T>(
+    rx: mpsc::Receiver<T>,
+) -> impl futures_util::Stream<Item = T> {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
+}
+
+async fn handle_delete_attachment(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r,
+        _ => return,
+    };
+    let attachment_id = match msg.get("attachmentId").and_then(|v| v.as_str()) {
+        Some(a) if !a.is_empty() => a,
+        _ => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.delete_attachment_error",
+                    "requestId": request_id,
+                    "error": "delete_failed"
+                }),
+            );
+            return;
+        }
+    };
+
+    let entry = {
+        let guard = state.attachments.lock().await;
+        guard.get(attachment_id).cloned()
+    };
+    let entry = match entry {
+        Some(e) => e,
+        None => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.delete_attachment_error",
+                    "requestId": request_id,
+                    "error": "delete_failed"
+                }),
+            );
+            return;
+        }
+    };
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    if let Err(err) = delete_authorized_file_in_upload_root(&entry, &state.cfg.upload_root_dir()) {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.delete_attachment_error",
+                "requestId": request_id,
+                "error": err
+            }),
+        );
+        return;
+    }
+    state.remove_attachment_and_indexes(attachment_id).await;
+    send_if_auth(
+        auth_rx,
+        tx,
+        json!({
+            "type": "file.delete_attachment_done",
+            "requestId": request_id
+        }),
+    );
+}
+
+fn resolve_sentinel_path_with(
+    path_str: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, &'static str> {
+    let subdir = match path_str {
+        ":home:" => None,
+        ":desktop:" => Some("Desktop"),
+        ":downloads:" => Some("Downloads"),
+        ":documents:" => Some("Documents"),
+        _ => return Ok(None),
+    };
+    let home = resolve_home().ok_or("not_found")?;
+    Ok(Some(match subdir {
+        Some(sub) => home.join(sub),
+        None => home,
+    }))
+}
+
+fn resolve_sentinel_path(path_str: &str) -> Result<Option<PathBuf>, &'static str> {
+    resolve_sentinel_path_with(path_str, home_dir)
+}
+
+#[derive(Debug, Clone)]
+struct DirEntrySortable {
+    name: String,
+    path: String,
+    is_dir: bool,
+    hidden: bool,
+    size: Option<u64>,
+    mtime_ms: Option<u64>,
+    birthtime_ms: Option<u64>,
+}
+
+async fn handle_directory_list(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    handle_directory_list_with_home(state, msg, tx, auth_rx, &home_dir).await;
+}
+
+async fn handle_directory_list_with_home(
+    _state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+    resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r,
+        _ => return,
+    };
+    let requested_path = match msg.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.directory_list_error",
+                    "requestId": request_id,
+                    "error": "invalid_path"
+                }),
+            );
+            return;
+        }
+    };
+
+    if requested_path == ":drives:" {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.directory_list_error",
+                "requestId": request_id,
+                "error": "unsupported_platform"
+            }),
+        );
+        return;
+    }
+
+    let is_sentinel = matches!(
+        requested_path,
+        ":home:" | ":desktop:" | ":downloads:" | ":documents:"
+    );
+    let candidate_path = match resolve_sentinel_path_with(requested_path, resolve_home) {
+        Ok(Some(p)) => p,
+        Ok(None) => PathBuf::from(requested_path),
+        Err(e) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.directory_list_error",
+                    "requestId": request_id,
+                    "error": e
+                }),
+            );
+            return;
+        }
+    };
+
+    let (dir_fd, real_path, _dir_identity) =
+        match open_authorized_directory_with_home(&candidate_path, None, resolve_home) {
+        Ok(v) => v,
+        Err(e) => {
+            let code = if cfg!(target_os = "macos") && is_sentinel && e == "forbidden_path" {
+                "macos_full_disk_access_required"
+            } else {
+                e
+            };
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.directory_list_error",
+                    "requestId": request_id,
+                    "error": code
+                }),
+            );
+            return;
+        }
+    };
+
+    let query = msg.get("query").and_then(|v| v.as_object());
+    let filter_text = query
+        .and_then(|q| q.get("filter"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let sort_obj = query.and_then(|q| q.get("sort")).and_then(|v| v.as_object());
+    let sort_key = sort_obj
+        .and_then(|s| s.get("key"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("name");
+    let sort_desc = sort_obj
+        .and_then(|s| s.get("direction"))
+        .and_then(|v| v.as_str())
+        == Some("desc");
+    let dirs_first = sort_obj
+        .and_then(|s| s.get("dirsFirst"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let need_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
+
+    let (fd_entries, partial) = match read_authorized_dir_entries_from_fd(&dir_fd, need_stat) {
+        Ok(v) => v,
+        Err(code) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.directory_list_error",
+                    "requestId": request_id,
+                    "error": code
+                }),
+            );
+            return;
+        }
+    };
+    drop(dir_fd);
+
+    let mut collected = Vec::new();
+    for entry in fd_entries {
+        if let Some(ref f) = filter_text {
+            if !entry.name.to_ascii_lowercase().contains(f) {
+                continue;
+            }
+        }
+        let entry_path = real_path.join(&entry.name);
+        collected.push(DirEntrySortable {
+            hidden: entry.name.starts_with('.'),
+            name: entry.name,
+            path: entry_path.to_string_lossy().to_string(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            mtime_ms: entry.mtime_ms,
+            birthtime_ms: entry.birthtime_ms,
+        });
+    }
+
+    collected.sort_by(|a, b| {
+        if dirs_first && a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        let ord = match sort_key {
+            "modified" => a.mtime_ms.cmp(&b.mtime_ms),
+            "created" => a.birthtime_ms.cmp(&b.birthtime_ms),
+            "size" => a.size.cmp(&b.size),
+            "kind" => Path::new(&a.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &Path::new(&b.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ),
+            _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        };
+        let dir_ord = if sort_desc { ord.reverse() } else { ord };
+        dir_ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let total = collected.len();
+    let truncated = total > DIRECTORY_MAX_ENTRIES;
+    if truncated {
+        collected.truncate(DIRECTORY_MAX_ENTRIES);
+    }
+
+    // Populate metadata for returned entries if queried cleanly by name/kind too
+    let has_query = query.is_some();
+    let entries_json: Vec<Value> = collected
+        .into_iter()
+        .map(|e| {
+            let mut obj = json!({
+                "name": e.name,
+                "path": e.path,
+                "isDir": e.is_dir,
+                "hidden": e.hidden,
+            });
+            if has_query {
+                if let Some(s) = e.size {
+                    obj["size"] = json!(s);
+                }
+                if let Some(m) = e.mtime_ms {
+                    obj["mtimeMs"] = json!(m);
+                }
+                if let Some(b) = e.birthtime_ms {
+                    obj["birthtimeMs"] = json!(b);
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let mut done = json!({
+        "type": "file.directory_list_done",
+        "requestId": request_id,
+        "path": requested_path,
+        "resolvedPath": real_path.to_string_lossy(),
+        "entries": entries_json,
+    });
+    if truncated {
+        done["truncated"] = json!(true);
+        done["total"] = json!(total);
+    }
+    if partial {
+        done["partial"] = json!(true);
+    }
+    send_if_auth(auth_rx, tx, done);
+}
+
+async fn handle_macos_open_fda(
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r,
+        _ => return,
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.macos_open_full_disk_access_error",
+                "requestId": request_id,
+                "error": "unsupported_platform"
+            }),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = tokio::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .status()
+            .await;
+        match status {
+            Ok(s) if s.success() => {
+                send_if_auth(
+                    auth_rx,
+                    tx,
+                    json!({
+                        "type": "file.macos_open_full_disk_access_done",
+                        "requestId": request_id
+                    }),
+                );
+            }
+            _ => {
+                send_if_auth(
+                    auth_rx,
+                    tx,
+                    json!({
+                        "type": "file.macos_open_full_disk_access_error",
+                        "requestId": request_id,
+                        "error": "no_active_gui_session"
+                    }),
+                );
+            }
+        }
+    }
+}
+
+pub fn create_machine_direct_proof(
+    capability: &str,
+    role: &str,
+    request_id: &str,
+    target_nonce: &str,
+    source_nonce: Option<&str>,
+    resume_offset: u64,
+) -> Result<String, &'static str> {
+    let secret = B64URL
+        .decode(capability)
+        .map_err(|_| "invalid_capability")?;
+    if secret.len() != 32 {
+        return Err("invalid_capability");
+    }
+    let base = if role == "target" {
+        format!("target:{request_id}:{target_nonce}")
+    } else {
+        format!(
+            "source:{request_id}:{target_nonce}:{}",
+            source_nonce.unwrap_or("")
+        )
+    };
+    let input = if resume_offset > 0 {
+        format!("{base}:resume:{resume_offset}")
+    } else {
+        base
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+    let sig = hmac::sign(&key, input.as_bytes());
+    Ok(B64URL.encode(sig.as_ref()))
+}
+
+pub fn derive_machine_direct_key(
+    capability: &str,
+    target_nonce: &str,
+    source_nonce: &str,
+    request_id: &str,
+) -> Result<[u8; 32], &'static str> {
+    let secret = B64URL
+        .decode(capability)
+        .map_err(|_| "invalid_capability")?;
+    if secret.len() != 32 {
+        return Err("invalid_capability");
+    }
+    let salt_bytes = format!("{target_nonce}:{source_nonce}");
+    let info_bytes = format!("imcodes-machine-direct-v1:{request_id}");
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt_bytes.as_bytes());
+    let prk = salt.extract(&secret);
+    let info = [info_bytes.as_bytes()];
+    let okm = prk
+        .expand(&info, HkdfLen32)
+        .map_err(|_| "hkdf_expand_failed")?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).map_err(|_| "hkdf_fill_failed")?;
+    Ok(out)
+}
+
+struct HkdfLen32;
+impl hkdf::KeyType for HkdfLen32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn frame_iv(key: &[u8; 32], counter: u64) -> [u8; 12] {
+    let hkey = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let msg = format!("iv:{counter}");
+    let tag = hmac::sign(&hkey, msg.as_bytes());
+    let mut iv = [0u8; 12];
+    iv.copy_from_slice(&tag.as_ref()[..12]);
+    iv
+}
+
+pub fn encrypt_machine_direct_frame(
+    key: &[u8; 32],
+    request_id: &str,
+    counter: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key).map_err(|_| "bad_key")?;
+    let less_safe = aead::LessSafeKey::new(unbound);
+    let iv = frame_iv(key, counter);
+    let nonce = aead::Nonce::assume_unique_for_key(iv);
+    let aad = aead::Aad::from(format!("{request_id}:{counter}"));
+    let mut in_out = plaintext.to_vec();
+    less_safe
+        .seal_in_place_append_tag(nonce, aad, &mut in_out)
+        .map_err(|_| "encrypt_failed")?;
+    let mut framed = Vec::with_capacity(4 + in_out.len());
+    framed.extend_from_slice(&(in_out.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&in_out);
+    Ok(framed)
+}
+
+pub fn decrypt_machine_direct_frame(
+    key: &[u8; 32],
+    request_id: &str,
+    counter: u64,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if ciphertext.len() < 17 {
+        return Err("invalid_frame");
+    }
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key).map_err(|_| "bad_key")?;
+    let less_safe = aead::LessSafeKey::new(unbound);
+    let iv = frame_iv(key, counter);
+    let nonce = aead::Nonce::assume_unique_for_key(iv);
+    let aad = aead::Aad::from(format!("{request_id}:{counter}"));
+    let mut buf = ciphertext.to_vec();
+    let plain = less_safe
+        .open_in_place(nonce, aad, &mut buf)
+        .map_err(|_| "frame_auth_failed")?;
+    Ok(plain.to_vec())
+}
+
+async fn handle_machine_direct_upload(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r.to_string(),
+        _ => return,
+    };
+    {
+        let mut active = state.active_direct.lock().await;
+        if active.len() >= MACHINE_DIRECT_MAX_CONCURRENT || active.contains(&request_id) {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.error",
+                    "requestId": request_id,
+                    "error": "transfer_failed"
+                }),
+            );
+            return;
+        }
+        active.insert(request_id.clone());
+    }
+
+    let result = execute_machine_direct_receive(state, msg, &request_id, auth_rx).await;
+    state.active_direct.lock().await.remove(&request_id);
+    match result {
+        Ok(attachment) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.done",
+                    "requestId": request_id,
+                    "attachment": attachment
+                }),
+            );
+        }
+        Err(err) if err == "session_revoked" => {}
+        Err(err) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.error",
+                    "requestId": request_id,
+                    "error": err
+                }),
+            );
+        }
+    }
+}
+
+async fn execute_machine_direct_receive(
+    state: &FileTransferState,
+    msg: &Value,
+    request_id: &str,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<Value, &'static str> {
+    if !is_auth_active(auth_rx) {
+        return Err("session_revoked");
+    }
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err("unsupported_platform");
+    }
+    let capability = msg
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .ok_or("transfer_failed")?;
+    let candidates = msg
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .ok_or("transfer_failed")?;
+    let raw_name = msg
+        .get("sanitizedName")
+        .or_else(|| msg.get("originalName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("direct.bin");
+    let safe_name = sanitize_upload_filename(raw_name)?;
+
+    let mut stream_opt = None;
+    for cand in candidates {
+        if !is_auth_active(auth_rx) {
+            return Err("session_revoked");
+        }
+        let host = match cand.get("host").and_then(|v| v.as_str()) {
+            Some(h) => h,
+            None => continue,
+        };
+        let port = match cand.get("port").and_then(|v| v.as_u64()) {
+            Some(p) if (1..=65535).contains(&p) => p as u16,
+            _ => continue,
+        };
+        let conn = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+            res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host, port))) => res,
+        };
+        if let Ok(Ok(s)) = conn {
+            stream_opt = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream_opt.ok_or("connect_timeout")?;
+    let target_nonce_bytes = generate_random_hex_token(12).map_err(|_| "transfer_failed")?;
+    let target_nonce = B64URL.encode(target_nonce_bytes.as_bytes());
+    let target_nonce = &target_nonce[..24.min(target_nonce.len())];
+    let proof = create_machine_direct_proof(capability, "target", request_id, target_nonce, None, 0)?;
+
+    let hello = serde_json::to_string(&json!({
+        "type": "target_hello",
+        "requestId": request_id,
+        "nonce": target_nonce,
+        "proof": proof,
+    }))
+    .map_err(|_| "transfer_failed")?;
+    stream
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .map_err(|_| "transfer_failed")?;
+
+    let mut line_buf = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        let r = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+            res = stream.read_exact(&mut b) => res,
+        };
+        if r.is_err() {
+            return Err("transfer_failed");
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+        line_buf.push(b[0]);
+        if line_buf.len() > 4096 {
+            return Err("transfer_failed");
+        }
+    }
+    let src_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "transfer_failed")?;
+    let source_nonce = src_hello
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or("transfer_failed")?;
+    let expected_src_proof = create_machine_direct_proof(
+        capability,
+        "source",
+        request_id,
+        target_nonce,
+        Some(source_nonce),
+        0,
+    )?;
+    if src_hello.get("proof").and_then(|v| v.as_str()) != Some(expected_src_proof.as_str()) {
+        return Err("transfer_failed");
+    }
+
+    let key = derive_machine_direct_key(capability, target_nonce, source_nonce, request_id)?;
+    let attachment_id = format!(
+        "dir_{}",
+        generate_random_hex_token(12).map_err(|_| "transfer_failed")?
+    );
+    let upload_root = state.cfg.upload_root_dir();
+    let staged_dir = upload_root.join(&attachment_id);
+    tokio::fs::create_dir_all(&staged_dir)
+        .await
+        .map_err(|_| "transfer_failed")?;
+    let (staging_ctx, mut out_file) =
+        match create_staged_file_in_authorized_dir(&staged_dir, &safe_name, Some(&upload_root)) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_empty_staged_dir(&staged_dir, &upload_root);
+                return Err(e);
+            }
+        };
+
+    let mut counter: u64 = 0;
+    let mut total: u64 = 0;
+    loop {
+        let mut len_buf = [0u8; 4];
+        let hdr_res = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => {
+                drop(out_file);
+                staging_ctx.cleanup_part();
+                return Err("session_revoked");
+            }
+            res = stream.read_exact(&mut len_buf) => res,
+        };
+        if hdr_res.is_err() {
+            drop(out_file);
+            staging_ctx.cleanup_part();
+            return Err("transfer_failed");
+        }
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        if frame_len < 17 || frame_len > 256 * 1024 {
+            drop(out_file);
+            staging_ctx.cleanup_part();
+            return Err("transfer_failed");
+        }
+        let mut cipher = vec![0u8; frame_len];
+        let payload_res = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => {
+                drop(out_file);
+                staging_ctx.cleanup_part();
+                return Err("session_revoked");
+            }
+            res = stream.read_exact(&mut cipher) => res,
+        };
+        if payload_res.is_err() {
+            drop(out_file);
+            staging_ctx.cleanup_part();
+            return Err("transfer_failed");
+        }
+        let plain = decrypt_machine_direct_frame(&key, request_id, counter, &cipher).inspect_err(|_| {
+            staging_ctx.cleanup_part();
+        })?;
+        counter += 1;
+        if plain.is_empty() {
+            drop(out_file);
+            staging_ctx.cleanup_part();
+            return Err("transfer_failed");
+        }
+        match plain[0] {
+            MACHINE_DIRECT_FRAME_DATA => {
+                total += (plain.len() - 1) as u64;
+                if total > MAX_FILE_SIZE {
+                    drop(out_file);
+                    staging_ctx.cleanup_part();
+                    return Err("file_too_large");
+                }
+                if out_file.write_all(&plain[1..]).await.is_err() {
+                    drop(out_file);
+                    staging_ctx.cleanup_part();
+                    return Err("transfer_failed");
+                }
+            }
+            MACHINE_DIRECT_FRAME_FINISH => break,
+            _ => {
+                drop(out_file);
+                staging_ctx.cleanup_part();
+                return Err("transfer_failed");
+            }
+        }
+    }
+    let _ = out_file.flush().await;
+    drop(out_file);
+
+    if !is_auth_active(auth_rx) {
+        staging_ctx.cleanup_part();
+        return Err("session_revoked");
+    }
+
+    let (dest_path, final_identity) =
+        commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, Some(&upload_root))
+            .inspect_err(|_| {
+                staging_ctx.cleanup_part();
+            })?;
+    let now_ms = now_epoch_ms();
+    let entry = AttachmentEntry {
+        id: attachment_id.clone(),
+        source: "upload".to_string(),
+        server_id: state.server_id.clone(),
+        daemon_path: dest_path,
+        original_name: safe_name.clone(),
+        mime: sniff_mime(&safe_name),
+        size: total,
+        created_at: format_iso8601_utc(now_ms),
+        expires_at: Some(format_iso8601_utc(now_ms + 3_600_000)),
+        expires_at_ms: Some(now_ms + 3_600_000),
+        identity: Some(final_identity),
+    };
+    let ref_val = entry.to_attachment_ref();
+    state.insert_attachment(attachment_id, entry, now_ms).await;
+    Ok(ref_val)
+}
+
+async fn handle_machine_direct_fetch(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+) {
+    if !is_auth_active(auth_rx) {
+        return;
+    }
+    let request_id = match msg.get("requestId").and_then(|v| v.as_str()) {
+        Some(r) if !r.is_empty() => r.to_string(),
+        _ => return,
+    };
+    {
+        let mut active = state.active_direct.lock().await;
+        if active.len() >= MACHINE_DIRECT_MAX_CONCURRENT || active.contains(&request_id) {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.fetch_error",
+                    "requestId": request_id,
+                    "error": "transfer_failed"
+                }),
+            );
+            return;
+        }
+        active.insert(request_id.clone());
+    }
+
+    let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
+    let capability = msg.get("capability").and_then(|v| v.as_str()).unwrap_or("");
+    let candidates = msg.get("candidates").and_then(|v| v.as_array());
+
+    let res: Result<u64, &'static str> = async {
+        let (_entry, mut file, identity) = resolve_and_open_download(state, attachment_id).await?;
+        let candidates = candidates.ok_or("transfer_failed")?;
+        let mut stream_opt = None;
+        for cand in candidates {
+            if !is_auth_active(auth_rx) {
+                return Err("session_revoked");
+            }
+            let host = match cand.get("host").and_then(|v| v.as_str()) {
+                Some(h) => h,
+                None => continue,
+            };
+            let port = match cand.get("port").and_then(|v| v.as_u64()) {
+                Some(p) if (1..=65535).contains(&p) => p as u16,
+                _ => continue,
+            };
+            let conn = tokio::select! {
+                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+                res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host, port))) => res,
+            };
+            if let Ok(Ok(s)) = conn {
+                stream_opt = Some(s);
+                break;
+            }
+        }
+        let mut stream = stream_opt.ok_or("connect_timeout")?;
+        // Receive target_hello first
+        let mut line_buf = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            let r = tokio::select! {
+                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+                res = stream.read_exact(&mut b) => res,
+            };
+            if r.is_err() {
+                return Err("transfer_failed");
+            }
+            if b[0] == b'\n' {
+                break;
+            }
+            line_buf.push(b[0]);
+            if line_buf.len() > 4096 {
+                return Err("transfer_failed");
+            }
+        }
+        let target_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "transfer_failed")?;
+        let target_nonce = target_hello
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .ok_or("transfer_failed")?;
+        let resume_offset = target_hello
+            .get("resumeOffset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let expected_target_proof = create_machine_direct_proof(
+            capability,
+            "target",
+            &request_id,
+            target_nonce,
+            None,
+            resume_offset,
+        )?;
+        if target_hello.get("proof").and_then(|v| v.as_str())
+            != Some(expected_target_proof.as_str())
+        {
+            return Err("transfer_failed");
+        }
+
+        let source_nonce_raw = generate_random_hex_token(12).map_err(|_| "transfer_failed")?;
+        let source_nonce = B64URL.encode(source_nonce_raw.as_bytes());
+        let source_nonce = &source_nonce[..24.min(source_nonce.len())];
+        let src_proof = create_machine_direct_proof(
+            capability,
+            "source",
+            &request_id,
+            target_nonce,
+            Some(source_nonce),
+            resume_offset,
+        )?;
+        let src_hello = serde_json::to_string(&json!({
+            "type": "source_hello",
+            "requestId": request_id,
+            "nonce": source_nonce,
+            "proof": src_proof,
+        }))
+        .map_err(|_| "transfer_failed")?;
+        stream
+            .write_all(format!("{src_hello}\n").as_bytes())
+            .await
+            .map_err(|_| "transfer_failed")?;
+
+        let key = derive_machine_direct_key(capability, target_nonce, source_nonce, &request_id)?;
+        let start_msg = serde_json::to_vec(&json!({
+            "type": "fetch_start",
+            "requestId": request_id,
+            "size": identity.size,
+            "offset": resume_offset,
+        }))
+        .map_err(|_| "transfer_failed")?;
+        let mut start_plain = Vec::with_capacity(1 + start_msg.len());
+        start_plain.push(MACHINE_DIRECT_FRAME_START);
+        start_plain.extend_from_slice(&start_msg);
+        let mut counter = 0u64;
+        let frame0 = encrypt_machine_direct_frame(&key, &request_id, counter, &start_plain)?;
+        counter += 1;
+        stream
+            .write_all(&frame0)
+            .await
+            .map_err(|_| "transfer_failed")?;
+
+        use tokio::io::AsyncSeekExt;
+        if resume_offset > 0 {
+            file.seek(std::io::SeekFrom::Start(resume_offset))
+                .await
+                .map_err(|_| "transfer_failed")?;
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if !is_auth_active(auth_rx) {
+                return Err("session_revoked");
+            }
+            let n = tokio::select! {
+                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+                res = file.read(&mut buf) => res.map_err(|_| "transfer_failed")?,
+            };
+            if n == 0 {
+                break;
+            }
+            let mut plain = Vec::with_capacity(1 + n);
+            plain.push(MACHINE_DIRECT_FRAME_DATA);
+            plain.extend_from_slice(&buf[..n]);
+            let frame = encrypt_machine_direct_frame(&key, &request_id, counter, &plain)?;
+            counter += 1;
+            tokio::select! {
+                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+                res = stream.write_all(&frame) => res.map_err(|_| "transfer_failed")?,
+            }
+        }
+        if !is_auth_active(auth_rx) {
+            return Err("session_revoked");
+        }
+        let finish_frame =
+            encrypt_machine_direct_frame(&key, &request_id, counter, &[MACHINE_DIRECT_FRAME_FINISH])?;
+        stream
+            .write_all(&finish_frame)
+            .await
+            .map_err(|_| "transfer_failed")?;
+        let _ = stream.flush().await;
+        Ok(identity.size)
+    }
+    .await;
+
+    state.active_direct.lock().await.remove(&request_id);
+    match res {
+        Ok(size) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.fetch_done",
+                    "requestId": request_id,
+                    "size": size
+                }),
+            );
+        }
+        Err(err) if err == "session_revoked" => {}
+        Err(err) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.machine_direct.fetch_error",
+                    "requestId": request_id,
+                    "error": err
+                }),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_credential_path;
+    use uuid::Uuid;
+
+    #[test]
+    fn iso8601_formatting_is_exact() {
+        assert_eq!(format_iso8601_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_iso8601_utc(1_700_000_000_123),
+            "2023-11-14T22:13:20.123Z"
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_filenames_and_sensitive_home_dirs() {
+        assert!(sanitize_upload_filename("../etc/passwd").is_err());
+        assert!(sanitize_upload_filename("sub/file.txt").is_err());
+        assert!(sanitize_upload_filename("hello.txt").is_ok());
+        let scoped_home = PathBuf::from("/tmp/imcodes_denied_home_check");
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".ssh").join("id_ed25519"),
+            Some(&scoped_home)
+        ));
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".gnupg"),
+            Some(&scoped_home)
+        ));
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".pki").join("nssdb"),
+            Some(&scoped_home)
+        ));
+        if let Some(home) = home_dir() {
+            assert!(!is_canonical_path_allowed(&home.join(".ssh").join("id_ed25519")));
+            assert!(!is_canonical_path_allowed(&home.join(".gnupg")));
+            assert!(!is_canonical_path_allowed(&home.join(".pki").join("nssdb")));
+        }
+    }
+
+    #[test]
+    fn machine_direct_hkdf_and_aes_gcm_roundtrip() {
+        let cap = B64URL.encode([7u8; 32]);
+        let p_t = create_machine_direct_proof(&cap, "target", "req_1234567890abcdef", "tnonce", None, 0).unwrap();
+        let p_s = create_machine_direct_proof(&cap, "source", "req_1234567890abcdef", "tnonce", Some("snonce"), 0).unwrap();
+        assert!(!p_t.is_empty() && !p_s.is_empty());
+
+        let key = derive_machine_direct_key(&cap, "tnonce", "snonce", "req_1234567890abcdef").unwrap();
+        let frame = encrypt_machine_direct_frame(&key, "req_1234567890abcdef", 0, b"\x01hello-direct").unwrap();
+        let frame_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(frame_len + 4, frame.len());
+        let plain = decrypt_machine_direct_frame(&key, "req_1234567890abcdef", 0, &frame[4..]).unwrap();
+        assert_eq!(plain, b"\x01hello-direct");
+        assert!(decrypt_machine_direct_frame(&key, "req_1234567890abcdef", 1, &frame[4..]).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn directory_list_respects_512_cap_query_filter_and_symlink_rejection() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..520 {
+            fs::write(dir.join(format!("item_{i:03}.txt")), b"x").unwrap();
+        }
+        let state = FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-list",
+                "path": dir.to_string_lossy(),
+                "query": { "sort": { "key": "name", "direction": "asc", "dirsFirst": true } }
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply["type"], "file.directory_list_done");
+        assert_eq!(reply["truncated"], true);
+        assert_eq!(reply["total"], 520);
+        assert_eq!(reply["entries"].as_array().unwrap().len(), 512);
+
+        // Test path_handle + inline download + delete
+        let test_file = dir.join("sample.txt");
+        fs::write(&test_file, b"hello-file").unwrap();
+        handle_path_handle(
+            &state,
+            &json!({
+                "type": "file.path_handle",
+                "requestId": "req-ph",
+                "path": test_file.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let ph = rx.recv().await.unwrap();
+        assert_eq!(ph["type"], "file.path_handle_done");
+        let att_id = ph["attachment"]["id"].as_str().unwrap().to_string();
+
+        handle_download_inline(
+            &state,
+            &json!({
+                "type": "file.download",
+                "downloadId": "dl-1",
+                "attachmentId": att_id,
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let dl = rx.recv().await.unwrap();
+        assert_eq!(dl["type"], "file.download_done");
+        assert_eq!(dl["content"], B64.encode(b"hello-file"));
+
+        // Modifying file invalidates bound sourceIdentity
+        fs::write(&test_file, b"tampered-content").unwrap();
+        handle_download_inline(
+            &state,
+            &json!({
+                "type": "file.download",
+                "downloadId": "dl-changed",
+                "attachmentId": att_id,
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let dl_err = rx.recv().await.unwrap();
+        assert_eq!(dl_err["type"], "file.download_error");
+
+        // Symlink path_handle rejected
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("sym.txt");
+            std::os::unix::fs::symlink(&test_file, &link_path).unwrap();
+            handle_path_handle(
+                &state,
+                &json!({
+                    "type": "file.path_handle",
+                    "requestId": "req-sym",
+                    "path": link_path.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+            )
+            .await;
+            let sym_err = rx.recv().await.unwrap();
+            assert_eq!(sym_err["type"], "file.path_handle_error");
+
+            // TOCTOU counterexample 1: replace registered file with symlink before download -> must fail closed
+            let victim = dir.join("secret-victim.txt");
+            fs::write(&victim, b"TOP_SECRET_DATA").unwrap();
+            let swap_file = dir.join("swapped.txt");
+            fs::write(&swap_file, b"benign").unwrap();
+            handle_path_handle(
+                &state,
+                &json!({
+                    "type": "file.path_handle",
+                    "requestId": "req-swap",
+                    "path": swap_file.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+            )
+            .await;
+            let ph_swap = rx.recv().await.unwrap();
+            let swap_att = ph_swap["attachment"]["id"].as_str().unwrap().to_string();
+            fs::remove_file(&swap_file).unwrap();
+            std::os::unix::fs::symlink(&victim, &swap_file).unwrap();
+            handle_download_inline(
+                &state,
+                &json!({
+                    "type": "file.download",
+                    "downloadId": "dl-swap",
+                    "attachmentId": swap_att,
+                }),
+                &tx,
+                &auth_rx,
+            )
+            .await;
+            let dl_swap_err = rx.recv().await.unwrap();
+            assert_eq!(dl_swap_err["type"], "file.download_error");
+
+            // TOCTOU counterexample 2: symlinked directory refused at open(O_DIRECTORY | O_NOFOLLOW)
+            let sym_dir = dir.join("sym-dir");
+            let real_sub = dir.join("real-sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            std::os::unix::fs::symlink(&real_sub, &sym_dir).unwrap();
+            handle_directory_list(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-symdir",
+                    "path": sym_dir.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+            )
+            .await;
+            let symdir_err = rx.recv().await.unwrap();
+            assert_eq!(symdir_err["type"], "file.directory_list_error");
+
+            // TOCTOU counterexample 3: uploaded attachment replaced by symlink pointing to external file -> delete fails closed, victim preserved
+            let upl_id = "upl_swap_del";
+            let upl_dir = state.cfg.upload_root_dir().join(upl_id);
+            fs::create_dir_all(&upl_dir).unwrap();
+            let sym_upload = upl_dir.join("payload.txt");
+            std::os::unix::fs::symlink(&victim, &sym_upload).unwrap();
+            state.attachments.lock().await.insert(
+                upl_id.to_string(),
+                AttachmentEntry {
+                    id: upl_id.to_string(),
+                    source: "upload".to_string(),
+                    server_id: state.server_id.clone(),
+                    daemon_path: sym_upload,
+                    original_name: "payload.txt".to_string(),
+                    mime: "text/plain".to_string(),
+                    size: 15,
+                    created_at: format_iso8601_utc(now_epoch_ms()),
+                    expires_at: None,
+                    expires_at_ms: None,
+                    identity: None,
+                },
+            );
+            handle_delete_attachment(
+                &state,
+                &json!({
+                    "type": "file.delete_attachment",
+                    "requestId": "del-sym",
+                    "attachmentId": upl_id,
+                }),
+                &tx,
+                &auth_rx,
+            )
+            .await;
+            let del_err = rx.recv().await.unwrap();
+            assert_eq!(del_err["type"], "file.delete_attachment_error");
+            assert_eq!(fs::read(&victim).unwrap(), b"TOP_SECRET_DATA");
+
+            // TOCTOU counterexample 4: staging into symlinked destination directory refused
+            assert!(create_staged_file_in_authorized_dir(&sym_dir, "out.txt", None).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn revoked_session_aborts_in_flight_upload_fetch_without_commit_or_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_rev_{}", Uuid::new_v4()));
+        let target_dir = dir.join("dest");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            format!("http://127.0.0.1:{}", addr.port()),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+
+        handle_file_message(
+            state.clone(),
+            json!({
+                "type": "file.upload_fetch",
+                "uploadId": "upl-rev-1",
+                "downloadUrl": format!("http://127.0.0.1:{}/blob", addr.port()),
+                "targetPath": target_dir.to_string_lossy(),
+                "sanitizedName": "revoked.bin",
+                "originalName": "revoked.bin",
+                "size": 100
+            }),
+            tx,
+            auth_rx,
+        )
+        .await;
+
+        let first_frame = rx.recv().await.expect("expected initial progress frame while authorized");
+        assert_eq!(first_frame["type"], "file.upload_progress");
+
+        // Now revoke session while upload HTTP body is still in-flight
+        let _ = auth_tx.send(false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(!target_dir.join("revoked.bin").exists());
+        let left_entries: Vec<_> = fs::read_dir(&target_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(left_entries.is_empty(), "expected no committed or .part files");
+        while let Ok(frame) = rx.try_recv() {
+            panic!("revoked session emitted post-revocation frame: {frame}");
+        }
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[tokio::test]
+    async fn non_posix_file_operations_fail_closed_without_side_effects() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_win_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        handle_directory_list(
+            &state,
+            &json!({ "type": "file.directory_list", "requestId": "r-dir", "path": dir.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let dir_err = rx.recv().await.unwrap();
+        assert_eq!(dir_err["type"], "file.directory_list_error");
+        assert_eq!(dir_err["error"], "unsupported_platform");
+
+        handle_path_handle(
+            &state,
+            &json!({ "type": "file.path_handle", "requestId": "r-ph", "path": dir.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let ph_err = rx.recv().await.unwrap();
+        assert_eq!(ph_err["type"], "file.path_handle_error");
+        assert_eq!(ph_err["error"], "unsupported_platform");
+
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "r-up",
+                "downloadUrl": "https://im.example.com/blob",
+                "filename": "deny.bin",
+                "size": 10
+            }),
+            &tx,
+            &mut auth_rx.clone(),
+        )
+        .await;
+        let up_err = rx.recv().await.unwrap();
+        assert_eq!(up_err["type"], "file.upload_error");
+        assert_eq!(up_err["message"], "unsupported_platform");
+        assert_eq!(up_err["code"], "unsupported_platform");
+        assert!(!state.cfg.upload_root_dir().exists());
+
+        handle_file_message(
+            state.clone(),
+            json!({
+                "type": "file.download",
+                "downloadId": "r-dl",
+                "attachmentId": "att-1"
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let dl_err = rx.recv().await.unwrap();
+        assert_eq!(dl_err["type"], "file.download_error");
+        assert_eq!(dl_err["message"], "unsupported_platform");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_attachment_cache_evicts_expired_before_oldest_and_caps_size() {
+        let mut map = HashMap::new();
+        let make_entry = |id: &str, created_ms: u64, expires_at_ms: Option<u64>| AttachmentEntry {
+            id: id.to_string(),
+            source: "upload".to_string(),
+            server_id: "srv-1".to_string(),
+            daemon_path: PathBuf::from(format!("/tmp/{id}")),
+            original_name: format!("{id}.bin"),
+            mime: "application/octet-stream".to_string(),
+            size: 1,
+            created_at: format_iso8601_utc(created_ms),
+            expires_at: expires_at_ms.map(format_iso8601_utc),
+            expires_at_ms,
+            identity: None,
+        };
+
+        // 2 expired entries (newer createdAt) + 3 live entries (older createdAt) -> expired must go first
+        map.insert("exp-1".into(), make_entry("exp-1", 5_000, Some(10_000)));
+        map.insert("exp-2".into(), make_entry("exp-2", 6_000, Some(9_000)));
+        map.insert("live-old".into(), make_entry("live-old", 1_000, Some(50_000)));
+        map.insert("live-mid".into(), make_entry("live-mid", 2_000, None));
+        map.insert("live-new".into(), make_entry("live-new", 3_000, Some(60_000)));
+
+        // Cap at 3 leaves 2 so inserting 1 yields 3; live-old is evicted after exp-1 & exp-2
+        prune_attachment_cache(&mut map, 10_000, 3);
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("exp-1"));
+        assert!(!map.contains_key("exp-2"));
+        assert!(!map.contains_key("live-old"));
+        assert!(map.contains_key("live-mid"));
+        assert!(map.contains_key("live-new"));
+
+        prune_attachment_cache(&mut map, 10_000, 0);
+        assert!(map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_path_handle_bounds_attachment_cache_to_max_cached_attachments() {
+        let dir = std::env::temp_dir().join(format!("imcodes_att_cap_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        {
+            let mut guard = state.attachments.lock().await;
+            for i in 0..MAX_CACHED_ATTACHMENTS {
+                let id = format!("seed_{i}");
+                guard.insert(
+                    id.clone(),
+                    AttachmentEntry {
+                        id,
+                        source: "local".into(),
+                        server_id: "srv-1".into(),
+                        daemon_path: file.clone(),
+                        original_name: "sample.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 5,
+                        created_at: format_iso8601_utc(1_000 + i as u64),
+                        expires_at: None,
+                        expires_at_ms: None,
+                        identity: None,
+                    },
+                );
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        handle_path_handle(
+            &state,
+            &json!({ "type": "file.path_handle", "requestId": "r-cap", "path": file.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let done = rx.recv().await.unwrap();
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(done["type"], "file.path_handle_error");
+            assert_eq!(done["error"], "unsupported_platform");
+        } else {
+            assert_eq!(done["type"], "file.path_handle_done");
+            let guard = state.attachments.lock().await;
+            assert_eq!(guard.len(), MAX_CACHED_ATTACHMENTS);
+            assert!(!guard.contains_key("seed_0"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lookup_client_upload_invalidates_evicted_attachment_and_preserves_full_capacity_hits() {
+        let dir = std::env::temp_dir().join(format!("imcodes_att_xref_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+
+        let make_entry = |id: &str, created_ms: u64, expires_at_ms: Option<u64>| AttachmentEntry {
+            id: id.to_string(),
+            source: "upload".to_string(),
+            server_id: "srv-1".to_string(),
+            daemon_path: dir.join(format!("{id}.bin")),
+            original_name: format!("{id}.bin"),
+            mime: "application/octet-stream".to_string(),
+            size: 4,
+            created_at: format_iso8601_utc(created_ms),
+            expires_at: expires_at_ms.map(format_iso8601_utc),
+            expires_at_ms,
+            identity: None,
+        };
+
+        // 1. At exact MAX_CACHED_ATTACHMENTS live entries in both indexes, a lookup hit must NOT evict anything.
+        for i in 0..MAX_CACHED_ATTACHMENTS {
+            let aid = format!("att_{i}");
+            let cid = format!("cli_{i}");
+            state
+                .insert_uploaded_attachment(
+                    aid.clone(),
+                    Some(&cid),
+                    make_entry(&aid, 10_000 + i as u64, Some(999_999)),
+                    10_000 + i as u64,
+                )
+                .await;
+        }
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert_eq!(state.client_uploads.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        let hit = state.lookup_client_upload("cli_0", 20_000).await;
+        assert_eq!(hit.as_ref().map(|e| e.id.as_str()), Some("att_0"));
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert_eq!(state.client_uploads.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+
+        // 2. Inserting a new direct/path attachment evicts att_0 (oldest) from canonical attachments.
+        // Subsequent lookup / handle_upload_fetch for cli_0 must invalidate stale cli_0 instead of
+        // returning a broken file.upload_done whose att_0 fails download resolution.
+        state
+            .insert_attachment(
+                "direct_new".into(),
+                make_entry("direct_new", 50_000, Some(999_999)),
+                50_000,
+            )
+            .await;
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert!(!state.attachments.lock().await.contains_key("att_0"));
+        assert!(state.lookup_client_upload("cli_0", 50_000).await.is_none());
+        assert!(!state.client_uploads.lock().await.contains_key("cli_0"));
+
+        // Re-verify through handle_upload_fetch when cli_1 is orphaned in client_uploads:
+        state.attachments.lock().await.remove("att_1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "up_retry_evicted",
+                "clientUploadId": "cli_1",
+                "filename": "att_1.bin",
+                "size": 4
+            }),
+            &tx,
+            &mut auth_rx,
+        )
+        .await;
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply["type"], "file.upload_error");
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(reply["message"], "missing_download_url");
+            assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        } else {
+            assert_eq!(reply["message"], "unsupported_platform");
+            assert!(state.lookup_client_upload("cli_1", 50_000).await.is_none());
+            assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_machine_direct_receive_enforces_max_cached_attachments() {
+        use tokio::io::AsyncWriteExt;
+        let dir = std::env::temp_dir().join(format!("imcodes_dir_cap_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+
+        for i in 0..MAX_CACHED_ATTACHMENTS {
+            let id = format!("old_{i}");
+            state
+                .insert_attachment(
+                    id.clone(),
+                    AttachmentEntry {
+                        id,
+                        source: "local".into(),
+                        server_id: "srv-1".into(),
+                        daemon_path: dir.join("stub.bin"),
+                        original_name: "stub.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        size: 1,
+                        created_at: format_iso8601_utc(1_000 + i as u64),
+                        expires_at: None,
+                        expires_at_ms: None,
+                        identity: None,
+                    },
+                    1_000 + i as u64,
+                )
+                .await;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap = B64URL.encode([0x42u8; 32]);
+        let req_id = "req_direct_cap";
+        let src_nonce = "src_nonce_456";
+        let cap_clone = cap.clone();
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hello_line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                sock.read_exact(&mut b).await.unwrap();
+                if b[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(b[0]);
+            }
+            let tgt_hello: Value = serde_json::from_slice(&hello_line).unwrap();
+            let tgt_nonce = tgt_hello["nonce"].as_str().unwrap();
+            let src_proof = create_machine_direct_proof(
+                &cap_clone,
+                "source",
+                req_id,
+                tgt_nonce,
+                Some(src_nonce),
+                0,
+            )
+            .unwrap();
+            let src_hello = format!(
+                "{{\"nonce\":\"{src_nonce}\",\"proof\":\"{src_proof}\"}}\n"
+            );
+            sock.write_all(src_hello.as_bytes()).await.unwrap();
+
+            let key = derive_machine_direct_key(&cap_clone, tgt_nonce, src_nonce, req_id).unwrap();
+            let mut f0 = vec![MACHINE_DIRECT_FRAME_DATA];
+            f0.extend_from_slice(b"direct-payload");
+            let c0 = encrypt_machine_direct_frame(&key, req_id, 0, &f0).unwrap();
+            sock.write_all(&c0).await.unwrap();
+
+            let c1 = encrypt_machine_direct_frame(&key, req_id, 1, &[MACHINE_DIRECT_FRAME_FINISH]).unwrap();
+            sock.write_all(&c1).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let msg = json!({
+            "type": "file.machine_direct.fetch",
+            "requestId": req_id,
+            "capability": cap,
+            "candidates": [{ "host": "127.0.0.1", "port": addr.port() }],
+            "sanitizedName": "direct.txt",
+        });
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        let att_ref = execute_machine_direct_receive(&state, &msg, req_id, &mut auth_rx)
+            .await
+            .expect("direct receive succeeds");
+        peer_task.await.unwrap();
+
+        let attachments = state.attachments.lock().await;
+        assert_eq!(attachments.len(), MAX_CACHED_ATTACHMENTS);
+        assert!(attachments.contains_key(att_ref["id"].as_str().unwrap()));
+        assert!(!attachments.contains_key("old_0"));
+        drop(attachments);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_sentinel_path_skips_home_lookup_for_non_sentinels() {
+        assert_eq!(
+            resolve_sentinel_path_with("/tmp", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_sentinel_path_with("/var/log/syslog", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":drives:", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(resolve_sentinel_path_with(":home:", || None), Err("not_found"));
+        assert_eq!(
+            resolve_sentinel_path_with(":desktop:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Desktop")))
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":downloads:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Downloads")))
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":documents:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Documents")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_dir_ignores_empty_env_and_resolves_passwd_uid_with_erange_resize() {
+        use std::ffi::OsString;
+
+        let uid = unsafe { libc::geteuid() };
+        let pw_home = passwd_home_dir_for_uid(uid).expect("effective uid has passwd entry");
+        assert!(!pw_home.as_os_str().is_empty());
+        assert!(pw_home.is_absolute());
+
+        // Force tiny initial buffer (1 byte) to exercise real ERANGE buffer doubling.
+        let pw_home_erange = passwd_home_dir_for_uid_with_initial(uid, 1)
+            .expect("ERANGE resize recovers passwd home");
+        assert_eq!(pw_home_erange, pw_home);
+
+        // Unset and empty HOME both fall back instead of returning PathBuf::from("").
+        assert_eq!(
+            home_dir_from_env_and_fallback(None, || Some(pw_home.clone())),
+            Some(pw_home.clone())
+        );
+        assert_eq!(
+            home_dir_from_env_and_fallback(Some(OsString::from("")), || Some(pw_home.clone())),
+            Some(pw_home.clone())
+        );
+        assert_eq!(
+            home_dir_from_env_and_fallback(
+                Some(OsString::from("/custom/env-home")),
+                || panic!("fallback must not run when HOME is non-empty"),
+            ),
+            Some(PathBuf::from("/custom/env-home"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_list_with_injected_home_resolves_sentinel_explicit_and_denies_sensitive_dirs() {
+        use std::ffi::OsString;
+
+        let root = std::env::temp_dir().join(format!("imcodes_inj_home_{}", Uuid::new_v4()));
+        let explicit_dir = root.join("explicit");
+        let fake_home = root.join("home_dir");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        fs::create_dir_all(fake_home.join("Desktop")).unwrap();
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::create_dir_all(fake_home.join(".gnupg")).unwrap();
+        fs::create_dir_all(fake_home.join(".pki").join("nssdb")).unwrap();
+        fs::write(explicit_dir.join("probe.txt"), b"ok").unwrap();
+        fs::write(fake_home.join("home_marker.txt"), b"home").unwrap();
+        fs::write(fake_home.join("Desktop").join("desk.txt"), b"desk").unwrap();
+        fs::write(fake_home.join(".ssh").join("id_ed25519"), b"secret").unwrap();
+
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&root),
+                state_dir: root.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        for env_case in [None, Some(OsString::from(""))] {
+            let fake_home_clone = fake_home.clone();
+            let resolver = move || -> Option<PathBuf> {
+                home_dir_from_env_and_fallback(env_case.clone(), || Some(fake_home_clone.clone()))
+            };
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-explicit",
+                    "path": explicit_dir.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let explicit_reply = rx.recv().await.unwrap();
+            assert_eq!(explicit_reply["type"], "file.directory_list_done");
+            let explicit_names: Vec<&str> = explicit_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(explicit_names.contains(&"probe.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-home",
+                    "path": ":home:",
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let home_reply = rx.recv().await.unwrap();
+            assert_eq!(home_reply["type"], "file.directory_list_done");
+            let home_names: Vec<&str> = home_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(home_names.contains(&"home_marker.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-desktop",
+                    "path": ":desktop:",
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let desk_reply = rx.recv().await.unwrap();
+            assert_eq!(desk_reply["type"], "file.directory_list_done");
+            let desk_names: Vec<&str> = desk_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(desk_names.contains(&"desk.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-ssh-denied",
+                    "path": fake_home.join(".ssh").to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let ssh_reply = rx.recv().await.unwrap();
+            assert_eq!(ssh_reply["type"], "file.directory_list_error");
+            assert_eq!(ssh_reply["error"], "forbidden_path");
+
+            let resolved = resolver().unwrap();
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".ssh").join("id_ed25519"),
+                Some(&resolved)
+            ));
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".gnupg"),
+                Some(&resolved)
+            ));
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".pki").join("nssdb"),
+                Some(&resolved)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_child_home_env_entry() {
+        let Some(mode) = std::env::var_os("IMCODES_EDGE_TEST_CHILD") else {
+            return;
+        };
+        let dir = PathBuf::from(
+            std::env::var_os("IMCODES_EDGE_TEST_DIR").expect("child test dir env"),
+        );
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        let uid = unsafe { libc::geteuid() };
+        let pw_home = passwd_home_dir_for_uid(uid).expect("effective uid has passwd entry");
+        let mode_str = mode.to_string_lossy();
+        match mode_str.as_ref() {
+            "unset" => assert!(std::env::var_os("HOME").is_none()),
+            "empty" => assert_eq!(std::env::var_os("HOME"), Some(std::ffi::OsString::from(""))),
+            other => panic!("unexpected child test mode: {other}"),
+        }
+
+        assert_eq!(resolve_sentinel_path("/tmp"), Ok(None));
+        assert_eq!(home_dir().as_ref(), Some(&pw_home));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".ssh").join("id_ed25519")));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".gnupg")));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".pki").join("nssdb")));
+
+        handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-child-explicit",
+                "path": dir.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let explicit_reply = rx.recv().await.unwrap();
+        assert_eq!(explicit_reply["type"], "file.directory_list_done");
+
+        handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-child-home",
+                "path": ":home:",
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let home_reply = rx.recv().await.unwrap();
+        if open_authorized_directory(&pw_home, None).is_ok() {
+            assert_eq!(
+                home_reply["type"], "file.directory_list_done",
+                "expected successful :home: listing in mode={mode_str}: {home_reply:?}"
+            );
+        } else {
+            assert_ne!(
+                home_reply.get("error").and_then(|v| v.as_str()),
+                Some("not_found"),
+                "unset/empty HOME must never fail :home: with not_found: {home_reply:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_child_process_handles_unset_and_empty_home() {
+        let exe = std::env::current_exe().expect("current test executable");
+        let dir = std::env::temp_dir().join(format!("imcodes_child_no_home_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probe.txt"), b"ok").unwrap();
+
+        for mode in ["unset", "empty"] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("file_transfer::tests::isolated_child_home_env_entry")
+                .arg("--nocapture")
+                .env("IMCODES_EDGE_TEST_CHILD", mode)
+                .env("IMCODES_EDGE_TEST_DIR", &dir);
+            if mode == "unset" {
+                cmd.env_remove("HOME");
+            } else {
+                cmd.env("HOME", "");
+            }
+            let output = cmd.output().expect("spawn isolated child test");
+            assert!(
+                output.status.success(),
+                "child mode={mode} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("isolated_child_home_env_entry ... ok"),
+                "expected child test to execute and pass for mode={mode}, got stdout={stdout}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_transfer_http_client_with_returns_err_on_invalid_builder() {
+        let err = build_transfer_http_client_with(reqwest::Client::builder().user_agent("invalid\nua"))
+            .expect_err("invalid user-agent header must return reqwest build error without panicking");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn cleanup_empty_staged_dir_removes_empty_child_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("imcodes_clean_staged_{}", Uuid::new_v4()));
+        let upload_root = dir.join("uploads");
+        let empty_child = upload_root.join("att_empty");
+        let non_empty = upload_root.join("att_nonempty");
+        let outside_empty = dir.join("outside_empty");
+        fs::create_dir_all(&empty_child).unwrap();
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::create_dir_all(&outside_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+
+        cleanup_empty_staged_dir(&empty_child, &upload_root);
+        assert!(!empty_child.exists());
+
+        cleanup_empty_staged_dir(&non_empty, &upload_root);
+        assert!(non_empty.join("keep.txt").is_file());
+
+        cleanup_empty_staged_dir(&upload_root, &upload_root);
+        assert!(upload_root.is_dir());
+
+        cleanup_empty_staged_dir(&outside_empty, &upload_root);
+        assert!(outside_empty.is_dir());
+
+        #[cfg(unix)]
+        {
+            let sym_dir = upload_root.join("dir_sym");
+            std::os::unix::fs::symlink(&outside_empty, &sym_dir).unwrap();
+            cleanup_empty_staged_dir(&sym_dir, &upload_root);
+            assert!(outside_empty.is_dir());
+            assert!(fs::symlink_metadata(&sym_dir).is_ok());
+            let _ = fs::remove_file(&sym_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn handle_download_stream_reports_client_build_error_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("imcodes_dl_client_err_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        fs::write(&file_path, b"0123456789abcdef").unwrap();
+
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-dl-err".into(),
+            "http://127.0.0.1:19999".to_string(),
+            EdgeConfig {
+                credential_path: default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+
+        handle_path_handle(
+            &state,
+            &json!({
+                "type": "file.path_handle",
+                "requestId": "req-dl-client-err",
+                "path": file_path.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let handle_reply = rx.recv().await.unwrap();
+        assert_eq!(handle_reply["type"], "file.path_handle_done");
+        let att_id = handle_reply["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        handle_download_stream_with_client_builder(
+            &state,
+            &json!({
+                "type": "file.download",
+                "downloadId": "dl-bad-client",
+                "attachmentId": att_id,
+                "uploadUrl": "http://127.0.0.1:19999/upload",
+                "offset": 1,
+            }),
+            &tx,
+            &mut auth_rx,
+            reqwest::Client::builder().user_agent("invalid\nua"),
+        )
+        .await;
+
+        let ready = rx.recv().await.unwrap();
+        assert_eq!(ready["type"], "file.download_stream_ready");
+        let err = rx.recv().await.unwrap();
+        assert_eq!(err["type"], "file.download_error");
+        assert_eq!(err["downloadId"], "dl-bad-client");
+        assert!(
+            err["message"].as_str().unwrap_or("").starts_with("http_client:"),
+            "unexpected error payload: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn failed_upload_staging_removes_empty_attachment_dir_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("imcodes_upl_cleanup_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Bind an ephemeral HTTP server returning 500 Internal Server Error to force relay upload failure after staging.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let state = FileTransferState::new(
+            "srv-upl-clean".into(),
+            base_url.clone(),
+            EdgeConfig {
+                credential_path: default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let upload_root = state.cfg.upload_root_dir();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "upl-fail-cleanup",
+                "downloadUrl": format!("{base_url}/relay/file"),
+                "originalName": "failed.txt",
+                "size": 100,
+            }),
+            &tx,
+            &mut auth_rx,
+        )
+        .await;
+
+        let err = rx.recv().await.unwrap();
+        assert_eq!(err["type"], "file.upload_error");
+        assert!(upload_root.is_dir(), "upload_root itself must be preserved");
+        let remaining_entries: Vec<_> = fs::read_dir(&upload_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            remaining_entries.is_empty(),
+            "empty upload_root/<attachment_id> dir should be deleted on failure, found: {remaining_entries:?}"
+        );
+
+        // cleanup_empty_staged_dir must preserve non-empty dirs, upload_root itself, and symlink targets.
+        let non_empty = upload_root.join("dir_nonempty");
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+        cleanup_empty_staged_dir(&non_empty, &upload_root);
+        assert!(non_empty.join("keep.txt").is_file());
+        cleanup_empty_staged_dir(&upload_root, &upload_root);
+        assert!(upload_root.is_dir());
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("outside_empty");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = upload_root.join("dir_sym");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            cleanup_empty_staged_dir(&sym_dir, &upload_root);
+            assert!(real_dir.is_dir());
+            assert!(fs::symlink_metadata(&sym_dir).is_ok());
+            let _ = fs::remove_file(&sym_dir);
+        }
+
+        // AuthorizedStagingDir::cleanup_part() for upload_root/dir_* cleans up both .part and the empty dir.
+        let direct_dir = upload_root.join("dir_direct_fail");
+        fs::create_dir_all(&direct_dir).unwrap();
+        let (ctx, part_file) =
+            create_staged_file_in_authorized_dir(&direct_dir, "report.bin", Some(&upload_root))
+                .unwrap();
+        drop(part_file);
+        ctx.cleanup_part();
+        assert!(!direct_dir.exists());
+
+        srv_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

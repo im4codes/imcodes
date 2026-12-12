@@ -18,13 +18,17 @@ export function MachineSelect({ machines, value, onChange, label }: {
         onChange={(event) => onChange((event.target as HTMLSelectElement).value || undefined)}
         aria-label={label}
       >
-        {machines.map((machine) => (
-          <option key={machine.id} value={machine.id}>
-            {isServerOnline(machine)
-              ? machine.name
-              : t('sharedContext.management.agentSkills.machineOffline', { name: machine.name })}
-          </option>
-        ))}
+        {machines.map((machine) => {
+          const remark = machine.remark?.trim() || null;
+          const labelText = remark ? `${machine.name} — ${remark}` : machine.name;
+          return (
+            <option key={machine.id} value={machine.id} title={labelText}>
+              {isServerOnline(machine)
+                ? labelText
+                : t('sharedContext.management.agentSkills.machineOffline', { name: labelText })}
+            </option>
+          );
+        })}
       </select>
     </label>
   );
@@ -40,12 +44,22 @@ export function MachineTargets({ machines, targets, onToggle, legend }: {
   return (
     <fieldset class="capability-binding-list">
       <legend class="capability-muted">{legend}</legend>
-      {machines.map((machine) => (
-        <label key={machine.id} class="capability-binding-row">
-          <input type="checkbox" checked={targets.has(machine.id)} onChange={() => onToggle(machine.id)} />
-          <span>{machine.name}</span>
-        </label>
-      ))}
+      {machines.map((machine) => {
+        const remark = machine.remark?.trim() || null;
+        return (
+          <label key={machine.id} class="capability-binding-row capability-machine-target-row">
+            <input type="checkbox" checked={targets.has(machine.id)} onChange={() => onToggle(machine.id)} />
+            <span class="capability-machine-target-text">
+              <span class="capability-machine-target-name">{machine.name}</span>
+              {remark && (
+                <span class="capability-machine-target-remark server-remark-subtitle" title={remark}>
+                  {remark}
+                </span>
+              )}
+            </span>
+          </label>
+        );
+      })}
     </fieldset>
   );
 }

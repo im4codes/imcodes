@@ -218,6 +218,63 @@ describe('ChatView — post-refresh re-pin to bottom', () => {
     }
   });
 
+  it('DOES re-pin when the pin banner toggles during an active focus/visualViewport keyboard shrink transition', async () => {
+    const vvListeners = new Map<string, Set<() => void>>();
+    const vvMock = {
+      height: 800,
+      offsetTop: 0,
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+        vvListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        vvListeners.get(type)?.delete(cb);
+      }),
+    };
+    const emitVv = (type: string) => {
+      for (const cb of [...(vvListeners.get(type) ?? [])]) cb();
+    };
+    vi.stubGlobal('visualViewport', vvMock);
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    try {
+      const chat = await renderPinnedChat();
+      await waitFor(() => expect(ioInstances.length).toBeGreaterThan(0));
+
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+      try {
+        // Active keyboard transition starts on focusin + visualViewport.resize.
+        textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        vvMock.height = 460;
+        act(() => { emitVv('resize'); });
+
+        // Last-sent bubble leaves top edge during keyboard shrink -> banner mounts (stamps bannerToggleAtRef).
+        act(() => {
+          ioInstances[ioInstances.length - 1].fire([{
+            isIntersecting: false,
+            boundingClientRect: { bottom: -10, top: -30 } as DOMRectReadOnly,
+            rootBounds: { top: 0, bottom: 500 } as DOMRectReadOnly,
+          }]);
+        });
+        expect(chat.container.querySelector('.chat-pinned-last-sent')).not.toBeNull();
+
+        // Viewport loses height cleanly without user scrolling up -> MUST re-pin to exact bottom despite banner toggle!
+        chat.shrinkViewport(140);
+        chat.setScrollTop(1000);
+        act(() => { fireResize(); });
+
+        await waitFor(() => expect(chat.scrollTop).toBe(1200));
+        expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      textarea.remove();
+    }
+  });
+
   it('re-pins when a block mounts ABOVE the messages and grows the list (no images involved)', async () => {
     const chat = await renderPinnedChat();
 
@@ -351,6 +408,9 @@ async function renderSwitchableChat(initialProps: {
   sessionId: string;
   visible: boolean;
   events: TimelineEvent[];
+  preview?: boolean;
+  hasOlderHistory?: boolean;
+  onLoadOlder?: () => void;
   initialScrollHeight?: number;
   initialClientHeight?: number;
   skipInitialDrain?: boolean;
@@ -360,10 +420,12 @@ async function renderSwitchableChat(initialProps: {
     <ChatView
       events={currentProps.events as never}
       loading={false}
-      hasOlderHistory={false}
+      hasOlderHistory={currentProps.hasOlderHistory ?? false}
+      onLoadOlder={currentProps.onLoadOlder}
       serverId={currentProps.serverId}
       sessionId={currentProps.sessionId}
       visible={currentProps.visible}
+      preview={currentProps.preview}
     />,
   );
   const scrollEl = rendered.container.querySelector('.chat-view') as HTMLDivElement;
@@ -416,10 +478,12 @@ async function renderSwitchableChat(initialProps: {
         <ChatView
           events={currentProps.events as never}
           loading={false}
-          hasOlderHistory={false}
+          hasOlderHistory={currentProps.hasOlderHistory ?? false}
+          onLoadOlder={currentProps.onLoadOlder}
           serverId={currentProps.serverId}
           sessionId={currentProps.sessionId}
           visible={currentProps.visible}
+          preview={currentProps.preview}
         />,
       );
       if (drain) await drainFrames();
@@ -805,5 +869,152 @@ describe('ChatView — server/tab switch active session & async media pin stabil
     } finally {
       rectSpy.mockRestore();
     }
+  });
+
+  it('stops CHAT_MOUNT_SETTLE polling promptly once steady in virtualized chats with observers while late resize/DOM growth still pins to bottom', async () => {
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+    const longEvents = Array.from({ length: 30 }, (_, i) => (
+      i % 2 === 0
+        ? userEvent(`vs-${i}`, `msg ${i}`, 500 + i)
+        : assistantEvent(`vs-${i}`, `reply ${i}`, 500 + i)
+    ));
+    let tailHeight = 72;
+    const chat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_virtual_steady',
+      visible: true,
+      events: longEvents,
+      initialScrollHeight: 2400,
+      initialClientHeight: 400,
+    });
+    const tailEvent = chat.container.querySelector('[data-event-id="vs-29"]') as HTMLElement | null;
+    const tailVirtualRow = tailEvent?.closest('[data-virtual-key]') as HTMLElement | null;
+    expect(tailVirtualRow).not.toBeNull();
+    const rectSpy = vi.spyOn(tailVirtualRow!, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 0, y: 0, top: 0, left: 0, right: 320, bottom: tailHeight, width: 320, height: tailHeight, toJSON: () => ({}),
+    } as DOMRect));
+    try {
+      const clearsBeforeSettle = clearSpy.mock.calls.length;
+      // 6 * 80ms = 480ms; wait 600ms (< 1500ms CHAT_MOUNT_SETTLE_MS) with steady geometry.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      });
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeSettle);
+      expect(chat.scrollTop).toBe(2000);
+
+      // Even after settle interval stops early, event-driven row ResizeObserver catches late growth at 600ms and re-pins to bottom.
+      tailHeight = 232;
+      chat.setGeometry({ scrollHeight: 2560 });
+      act(() => {
+        fireResize([tailVirtualRow!]);
+      });
+      expect(chat.scrollTop).toBe(2160);
+    } finally {
+      rectSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  });
+
+  it('keeps CHAT_MOUNT_SETTLE bounded coverage for late pure scrollHeight growth inside 1500ms in short lists (<=24) and preview mode', async () => {
+    // 1. Short list (<=24 items, non-virtualized): late pure scrollHeight growth at 600ms still re-pins to bottom.
+    const shortChat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_short_list',
+      visible: true,
+      events: [userEvent('short-settle-1', 'hello', 500)],
+      initialScrollHeight: 1000,
+      initialClientHeight: 400,
+    });
+    expect(shortChat.scrollTop).toBe(600);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    shortChat.setGeometry({ scrollHeight: 1120 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+    });
+    expect(shortChat.scrollTop).toBe(720);
+    cleanup();
+
+    // 2. Preview mode (observers disabled): late height growth at 600ms still re-pins to bottom.
+    const previewChat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_preview',
+      visible: true,
+      preview: true,
+      events: [userEvent('preview-settle-1', 'hello preview', 500)],
+      initialScrollHeight: 1000,
+      initialClientHeight: 400,
+    });
+    expect(previewChat.scrollTop).toBe(600);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    previewChat.setGeometry({ scrollHeight: 1120 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+    });
+    expect(previewChat.scrollTop).toBe(720);
+  });
+
+  it('counterexample: keeps bottom pinned across compaction shrink and newest-first chunked prepend without triggering loadOlder or losing follow, while keeping reader scroll-up anchored', async () => {
+    const onLoadOlder = vi.fn();
+    const allEvents = Array.from({ length: 140 }, (_, i) => (
+      i % 2 === 0
+        ? userEvent(`cmp-${i}`, `msg ${i}`, 1000 + i)
+        : assistantEvent(`cmp-${i}`, `reply ${i}`, 1000 + i)
+    ));
+
+    // 1. Compaction shrink (140 -> 60 events, virtualized -> virtualized) stays pinned at bottom and never calls onLoadOlder.
+    const chat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_compact_repin',
+      visible: true,
+      hasOlderHistory: true,
+      onLoadOlder,
+      events: allEvents,
+      initialScrollHeight: 7000,
+      initialClientHeight: 500,
+    });
+    expect(chat.scrollTop).toBe(6500);
+
+    // Compact down to newest 60 events and simulate browser clamping scrollTop below new bottom (1500 instead of 2500 -> scroll height shrank 7000 -> 3000)
+    // plus a stale scroll event firing at clamped scrollTop without user scroll intent.
+    chat.setGeometry({ scrollHeight: 3000, scrollTop: 50 });
+    await chat.updateProps({ events: allEvents.slice(80) }, false);
+    act(() => {
+      fireEvent.scroll(chat.scrollEl);
+    });
+    await chat.drainFrames();
+
+    expect(chat.scrollTop).toBe(2500);
+    expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(onLoadOlder).not.toHaveBeenCalled();
+
+    // 2. Newest-first chunked reload/backfill prepends older chunks [60..79] then [40..59] in steps -> bottom stays pinned & newest item rendered!
+    chat.setGeometry({ scrollHeight: 4000 });
+    await chat.updateProps({ events: allEvents.slice(60) });
+    expect(chat.scrollTop).toBe(3500);
+    expect(chat.container.querySelector('[data-event-id="cmp-139"]')).not.toBeNull();
+    expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+
+    chat.setGeometry({ scrollHeight: 5000 });
+    await chat.updateProps({ events: allEvents.slice(40) });
+    expect(chat.scrollTop).toBe(4500);
+    expect(chat.container.querySelector('[data-event-id="cmp-139"]')).not.toBeNull();
+    expect(onLoadOlder).not.toHaveBeenCalled();
+
+    // 3. When user intentionally scrolls up to read older messages (!autoScroll), chunked prepend leaves follow disengaged!
+    chat.setGeometry({ scrollTop: 800 });
+    act(() => {
+      fireEvent.wheel(chat.scrollEl, { deltaY: -120 });
+      fireEvent.scroll(chat.scrollEl);
+    });
+    expect(chat.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    const topBeforePrepend = chat.scrollTop;
+    chat.setGeometry({ scrollHeight: 5800 });
+    await chat.updateProps({ events: allEvents.slice(20) });
+    expect(chat.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(chat.scrollTop).toBe(topBeforePrepend);
   });
 });

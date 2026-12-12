@@ -55,6 +55,19 @@ export function extractP2pSendTargets(msg: Record<string, unknown>): P2pSendTarg
   return { hasP2pRouting, hasUnboundedExpansion, sessions: [...sessions] };
 }
 
+export function extractAllP2pRoutedSessionNames(msg: Record<string, unknown>): P2pSendTargets {
+  const targets = extractP2pSendTargets(msg);
+  const sweptSessions = collectP2pRoutedSessionNames(msg);
+  const inText = extractInTextRoutingTargets(msg.text);
+  const hasP2pRouting = targets.hasP2pRouting
+    || sweptSessions.length > 0
+    || inText.sessions.length > 0
+    || inText.expandsAll;
+  const hasUnboundedExpansion = targets.hasUnboundedExpansion || inText.expandsAll;
+  const sessions = [...new Set([...targets.sessions, ...sweptSessions, ...inText.sessions])];
+  return { hasP2pRouting, hasUnboundedExpansion, sessions };
+}
+
 export function evaluateP2pSendTargetScope(params: {
   msg: Record<string, unknown>;
   target: ShareTarget;

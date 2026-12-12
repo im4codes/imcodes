@@ -45,10 +45,10 @@ import {
   stageLocalCssToClientPoint,
 } from '../remote-desktop-coords.js';
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
-import { downloadAttachment, getApiBaseUrl } from '../api.js';
+import { downloadAttachment, getApiBaseUrl, resolveExplicitTargetAccountScope } from '../api.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
-import { isPcAppDesktop } from '../native-platform.js';
+import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import {
   canRevealSavedDownload,
@@ -80,6 +80,7 @@ import {
   REMOTE_DESKTOP_COMPUTER_CASE_KEY,
   REMOTE_DESKTOP_COMPUTER_KEYBOARD_DEFAULT_PAGE,
   REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES,
+  REMOTE_DESKTOP_COMBO_QUICK_KEYS,
   REMOTE_DESKTOP_GLOBAL_MODIFIER_KEYS,
   remoteDesktopComputerKeyChord,
   remoteDesktopComputerUpperKey,
@@ -112,6 +113,7 @@ import { copyToClipboardWhenReady } from '../util/clipboard.js';
 import type { WsClient } from '../ws-client.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
 import { fullscreenContainerFor, useFullscreen } from '../hooks/useFullscreen.js';
+import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { keyboardLockSupported, useKeyboardLock } from '../hooks/useKeyboardLock.js';
 import {
   REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT,
@@ -162,6 +164,7 @@ import {
   type RemoteDesktopQualityChoice,
 } from '../remote-desktop-quality-preference.js';
 import * as VoiceInput from './VoiceInput.js';
+import { triggerHapticFeedback } from './VoiceInput.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
 
 /** Menu order of the quality modes. */
@@ -781,6 +784,8 @@ export function RemoteDesktopPanel({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageFocused, setStageFocused] = useState(false);
+  const remoteDesktopCaptureSentRef = useRef(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const quickInputTriggerRef = useRef<HTMLDivElement | null>(null);
   const quickInputSentRef = useRef(false);
@@ -800,6 +805,8 @@ export function RemoteDesktopPanel({
   // sometimes sits inside a fullscreen workspace, so this follows the
   // containing element rather than identity.
   const [insideFullscreen, setInsideFullscreen] = useState(false);
+  const [mobileDevice, setMobileDevice] = useState(() => isMobileDevice());
+  useEffect(() => subscribeDeviceLayoutChange(() => setMobileDevice(isMobileDevice()), { includeResize: false }), []);
   useEffect(() => {
     const syncFullscreen = () => {
       setInsideFullscreen(fullscreenContainerFor(panelRef.current) !== null);
@@ -818,9 +825,19 @@ export function RemoteDesktopPanel({
   // thousands of files sorts by what is really newest, not by the first 512
   // names). Without it the listing is plain and the browser works with it.
   const supportsDirectoryQuery = Boolean(machine.capabilities?.includes(FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY));
+  const machineAccountScope = resolveExplicitTargetAccountScope(
+    machine.accountUserId,
+    Boolean(machine.accountBadge),
+  );
   const machineDirectoryAdapter = useMemo(
-    () => new MachineDirectoryWsAdapter(machine.serverId, { supportsQuery: supportsDirectoryQuery }),
-    [machine.serverId, supportsDirectoryQuery],
+    () => new MachineDirectoryWsAdapter(machine.serverId, {
+      supportsQuery: supportsDirectoryQuery,
+      ...(machineAccountScope ?? {}),
+    }),
+    // Re-create only when server/query capability or the machine's own accountUserId changes,
+    // so toggling global UI scope or signing a companion in/out never tears down an open browser.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [machine.serverId, supportsDirectoryQuery, machine.accountUserId],
   );
   const displayModeMenuRef = useRef<HTMLDivElement | null>(null);
   // Seeded from viewport's own (possibly restored) initial value, not the
@@ -880,6 +897,8 @@ export function RemoteDesktopPanel({
   const suppressDisplayTabClickRef = useRef(false);
   const suppressDisplayTabClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previousInputEnabledRef = useRef(false);
+  const inputEnabledRef = useRef(snapshot.inputEnabled);
+  inputEnabledRef.current = snapshot.inputEnabled;
   const mediaPresentedRef = useRef(false);
   const mediaStreamGenerationRef = useRef<number | null>(null);
   const mediaRecoveringRef = useRef(false);
@@ -908,7 +927,11 @@ export function RemoteDesktopPanel({
   const suppressedCommandCodesRef = useRef(new Set<string>());
   const syntheticCommandControlRef = useRef(false);
   const commandMiddleDragPointerRef = useRef<number | null>(null);
+  const forwardedCopyShortcutAtRef = useRef(0);
+  const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
+  const consumedClipboardKeyCodesRef = useRef(new Set<string>());
+  const forwardedRemoteKeyCodesRef = useRef(new Set<string>());
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
   const translatedKeyCodesRef = useRef(new Set<string>());
@@ -1264,23 +1287,44 @@ export function RemoteDesktopPanel({
 
   const writeRemoteClipboardLocally = useCallback(async (text: string): Promise<boolean> => {
     if (!text) return false;
-    const writeText = navigator.clipboard?.writeText;
-    if (typeof writeText !== 'function') return false;
+    const pcAppWriteText = getPcAppBridge()?.clipboard?.writeText;
+    const browserWriteText = navigator.clipboard?.writeText;
+    const hasPcAppWriter = typeof pcAppWriteText === 'function';
+    const hasBrowserWriter = typeof browserWriteText === 'function';
+    if (!hasPcAppWriter && !hasBrowserWriter) return false;
     const writeEpoch = clipboardWriteEpochRef.current;
     const attemptId = ++latestClipboardWriteAttemptRef.current;
+    const isCurrentAttempt = () => (
+      writeEpoch === clipboardWriteEpochRef.current
+      && attemptId === latestClipboardWriteAttemptRef.current
+    );
     pendingRemoteClipboardWriteRef.current = null;
     try {
-      await writeText.call(navigator.clipboard, text);
-      if (writeEpoch !== clipboardWriteEpochRef.current
-        || attemptId !== latestClipboardWriteAttemptRef.current) {
-        return false;
+      let wrote = false;
+      if (hasPcAppWriter) {
+        try {
+          wrote = Boolean(await pcAppWriteText!(text));
+        } catch {
+          wrote = false;
+        }
+        if (!isCurrentAttempt()) {
+          return false;
+        }
+      }
+      if (!wrote) {
+        if (!hasBrowserWriter) {
+          throw new Error('clipboard_write_unavailable');
+        }
+        await browserWriteText!.call(navigator.clipboard, text);
+        if (!isCurrentAttempt()) {
+          return false;
+        }
       }
       pendingRemoteClipboardWriteRef.current = null;
       setClipboardStatus('synced');
       return true;
     } catch {
-      if (writeEpoch === clipboardWriteEpochRef.current
-        && attemptId === latestClipboardWriteAttemptRef.current) {
+      if (isCurrentAttempt()) {
         pendingRemoteClipboardWriteRef.current = { epoch: writeEpoch, text };
       }
       return false;
@@ -1659,10 +1703,14 @@ export function RemoteDesktopPanel({
   // a tab/window switch even though the remote ledger was reset.
   const releaseInputState = () => {
     translatedKeyCodesRef.current.clear();
+    consumedClipboardKeyCodesRef.current.clear();
+    forwardedRemoteKeyCodesRef.current.clear();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
     commandMiddleDragPointerRef.current = null;
+    forwardedCopyShortcutAtRef.current = 0;
+    forwardedCutShortcutAtRef.current = 0;
     forwardedPasteShortcutAtRef.current = 0;
     heldModifiersRef.current = [];
     setHeldModifiers([]);
@@ -1788,7 +1836,10 @@ export function RemoteDesktopPanel({
   useEffect(() => () => clearSurfaceRecoveryCheck(), [clearSurfaceRecoveryCheck]);
 
   useEffect(() => {
-    const release = () => releaseInputState();
+    const release = () => {
+      setStageFocused(false);
+      releaseInputState();
+    };
     const visibility = () => {
       if (document.visibilityState !== 'visible') {
         clearSurfaceRecoveryCheck();
@@ -1808,6 +1859,32 @@ export function RemoteDesktopPanel({
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [clearSurfaceRecoveryCheck, runSurfaceRecovery]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined' && stageRef.current && document.activeElement === stageRef.current) {
+      setStageFocused(true);
+    }
+  }, [snapshot.inputEnabled, isSurfaceVisible]);
+
+  useEffect(() => {
+    const shouldCapture = stageFocused && snapshot.inputEnabled && isSurfaceVisible;
+    if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
+    remoteDesktopCaptureSentRef.current = shouldCapture;
+    const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
+    if (typeof setCapture === 'function') {
+      void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
+    }
+  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused]);
+
+  useEffect(() => () => {
+    if (remoteDesktopCaptureSentRef.current) {
+      remoteDesktopCaptureSentRef.current = false;
+      const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
+      if (typeof setCapture === 'function') {
+        void Promise.resolve(setCapture(false)).catch(() => {});
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const wasEnabled = previousInputEnabledRef.current;
@@ -2044,6 +2121,9 @@ export function RemoteDesktopPanel({
         suppressDisplayTabClickRef.current = false;
         suppressDisplayTabClickTimerRef.current = null;
       }, 1_000);
+      if (inputEnabledRef.current) {
+        void triggerHapticFeedback(20, 'medium');
+      }
       openDisplayModeMenu(displayId, target, start.x, start.y);
     }, 550);
     displayTabLongPressRef.current = { displayId, pointerId, start, timer };
@@ -2354,12 +2434,13 @@ export function RemoteDesktopPanel({
       longPressTimer: null,
     };
     press.longPressTimer = setTimeout(() => {
-      if (touchRingPressRef.current !== press || press.moved) return;
+      if (touchRingPressRef.current !== press || press.moved || !inputEnabledRef.current) return;
       press.longPressFired = true;
       // Armed for as long as it is held, not a momentary flash.
       if (touchRingArmedTimerRef.current) clearTimeout(touchRingArmedTimerRef.current);
       touchRingArmedTimerRef.current = null;
       setTouchRingArmed(true);
+      void triggerHapticFeedback(20, 'medium');
     }, TOUCH_LONG_PRESS_MS);
     touchRingPressRef.current = press;
   };
@@ -2483,7 +2564,7 @@ export function RemoteDesktopPanel({
       gesture.longPressTimer = setTimeout(() => {
         const current = touchGestureRef.current;
         const stage = stageRef.current;
-        if (current !== gesture || current.moved || !stage || !snapshot.inputEnabled) return;
+        if (current !== gesture || current.moved || !stage || !snapshot.inputEnabled || !inputEnabledRef.current) return;
         const rect = stage.getBoundingClientRect();
         const metrics = resolveCssZoomMetrics(document, window, stage);
         const clientPt = stageLocalCssToClientPoint(current.start.x, current.start.y, rect, metrics);
@@ -2499,6 +2580,7 @@ export function RemoteDesktopPanel({
         // long-press directly on the ring gives.
         commitVirtualMouse(current.start);
         flashTouchRingArmed();
+        void triggerHapticFeedback(20, 'medium');
       }, TOUCH_LONG_PRESS_MS);
       touchGestureRef.current = gesture;
     } else {
@@ -3023,74 +3105,108 @@ export function RemoteDesktopPanel({
     // reserved shortcut. Reconcile every subsequent key against the browser's
     // modifier flags, excluding the transition currently being delivered.
     reconcileBrowserModifiers(event, mapped.code);
-    // Copy and paste are answered by the clipboard bridge rather than forwarded
-    // blind: the two machines have separate clipboards, so the keystroke alone
-    // copies where the operator cannot reach and pastes what they never copied.
-    // Copy still reaches the remote — the bridge sends it there to make the
-    // selection — so an interrupt in a remote console keeps working.
-    const activePasteShortcut = clipboardSyncEnabled
-      && isRemoteDesktopActivePasteShortcut(authoritativeEvent);
-    const clipboardShortcut = !clipboardSyncEnabled
-      ? null
-      : activePasteShortcut
-        ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-        : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatform);
-    const isAppleNativePaste = activePasteShortcut
-      && isAppleControllerPlatform(readControllerPlatform())
-      && authoritativeEvent.metaKey
-      && !authoritativeEvent.ctrlKey
-      && !authoritativeEvent.shiftKey;
-    if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-      && (!navigator.clipboard?.readText || isAppleNativePaste)) {
-      // No clipboard read here: leave the key alone so the browser raises its
-      // own native paste event instead, which carries the text without going
-      // through navigator.clipboard.readText(). Two cases need this, for
-      // different reasons:
-      //  - Firefox and non-secure contexts: readText() isn't available at all.
-      //  - Safari/WebKit (macOS, and especially iOS/iPadOS): it IS available,
-      //    but calling it -- even synchronously inside this keydown's own
-      //    handler -- makes WebKit show its own "Paste" confirmation callout
-      //    every single time, which a real Cmd+V/Ctrl+V never needs. Letting
-      //    the OS's own paste gesture reach the browser natively (handled by
-      //    onPaste below) avoids that callout entirely.
-      // Not forwarding the keystroke to the remote either way keeps it from
-      // pasting its own clipboard on top once this one lands.
+    // Keep one physical key press bound to whichever path (clipboard bridge vs
+    // remote input) claimed its initial non-repeat keydown so modifier changes
+    // during auto-repeat or before keyup cannot double-fire shortcuts or leave
+    // an unmatched key stuck down on the remote host.
+    if (!down && consumedClipboardKeyCodesRef.current.delete(event.code)) {
+      event.preventDefault();
       return;
     }
-    if (clipboardShortcut) commandChordKeysRef.current += 1;
-    if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
-      // A PC operator's Control+C on Linux: take the selection AND let the
-      // keystroke through below -- it interrupts a remote terminal.
-      if (down) void copyRemoteSelection();
-    } else if (clipboardShortcut) {
+    if (down && event.repeat && consumedClipboardKeyCodesRef.current.has(event.code)) {
       event.preventDefault();
-      if (!down) return;
-      if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
-        void copyRemoteSelection();
-      } else if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.CUT) {
-        void cutRemoteSelection();
-      } else {
-        // Some browsers still emit a paste event after a handled keydown.
-        // Mark the shortcut before the async clipboard read so onPaste can
-        // suppress that duplicate payload while this one-shot paste runs.
-        forwardedPasteShortcutAtRef.current = Date.now();
-        void pasteLocalClipboard();
+      return;
+    }
+    const keepForwardedRemoteKey = !down
+      ? forwardedRemoteKeyCodesRef.current.delete(event.code)
+      : event.repeat && forwardedRemoteKeyCodesRef.current.has(event.code);
+    if (down && !event.repeat) {
+      consumedClipboardKeyCodesRef.current.delete(event.code);
+      forwardedRemoteKeyCodesRef.current.delete(event.code);
+    }
+    if (!keepForwardedRemoteKey) {
+      // Copy and paste are answered by the clipboard bridge rather than forwarded
+      // blind: the two machines have separate clipboards, so the keystroke alone
+      // copies where the operator cannot reach and pastes what they never copied.
+      // Copy still reaches the remote — the bridge sends it there to make the
+      // selection — so an interrupt in a remote console keeps working.
+      const activePasteShortcut = clipboardSyncEnabled
+        && isRemoteDesktopActivePasteShortcut(authoritativeEvent);
+      const clipboardShortcut = !clipboardSyncEnabled
+        ? null
+        : activePasteShortcut
+          ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
+          : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatform);
+      const isAppleNativePaste = activePasteShortcut
+        && isAppleControllerPlatform(readControllerPlatform())
+        && authoritativeEvent.metaKey
+        && !authoritativeEvent.ctrlKey
+        && !authoritativeEvent.shiftKey;
+      const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+      const isElectronShell = Boolean(getPcAppBridge()) || isElectronPcApp();
+      const hasClipboardRead = typeof pcAppReadText === 'function' || typeof navigator.clipboard?.readText === 'function';
+      const useAppleNativePaste = isAppleNativePaste && !isElectronShell;
+      if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
+        && (!hasClipboardRead || useAppleNativePaste)) {
+        // No clipboard read here: leave the key alone so the browser raises its
+        // own native paste event instead, which carries the text without going
+        // through navigator.clipboard.readText(). Two cases need this, for
+        // different reasons:
+        //  - Firefox and non-secure contexts: readText() isn't available at all.
+        //  - Safari/WebKit (macOS, and especially iOS/iPadOS): it IS available,
+        //    but calling it -- even synchronously inside this keydown's own
+        //    handler -- makes WebKit show its own "Paste" confirmation callout
+        //    every single time, which a real Cmd+V/Ctrl+V never needs. Letting
+        //    the OS's own paste gesture reach the browser natively (handled by
+        //    onPaste below) avoids that callout entirely.
+        // Not forwarding the keystroke to the remote either way keeps it from
+        // pasting its own clipboard on top once this one lands.
+        return;
       }
-      return;
-    }
-    // Shortcuts the target spells differently (Command+Left is Home on a PC,
-    // Home is Command+Left on a Mac, ...) are tapped whole on the remote.
-    const translated = down ? translateRemoteDesktopShortcut(authoritativeEvent, undefined, targetPlatform) : null;
-    if (translated) {
-      commandChordKeysRef.current += 1;
-      event.preventDefault();
-      translatedKeyCodesRef.current.add(event.code);
-      client.tapChords(translated);
-      return;
-    }
-    if (translatedKeyCodesRef.current.delete(event.code) && !down) {
-      event.preventDefault();
-      return;
+      if (clipboardShortcut) commandChordKeysRef.current += 1;
+      if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
+        // A PC operator's bare Control+C on Linux: take the selection AND let
+        // the keystroke through below -- it interrupts a remote terminal.
+        if (down) {
+          forwardedCopyShortcutAtRef.current = Date.now();
+          void copyRemoteSelection();
+        }
+      } else if (clipboardShortcut) {
+        event.preventDefault();
+        if (down) {
+          consumedClipboardKeyCodesRef.current.add(event.code);
+        } else {
+          return;
+        }
+        if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
+          forwardedCopyShortcutAtRef.current = Date.now();
+          void copyRemoteSelection();
+        } else if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.CUT) {
+          forwardedCutShortcutAtRef.current = Date.now();
+          void cutRemoteSelection();
+        } else {
+          // Some browsers still emit a paste event after a handled keydown.
+          // Mark the shortcut before the async clipboard read so onPaste can
+          // suppress that duplicate payload while this one-shot paste runs.
+          forwardedPasteShortcutAtRef.current = Date.now();
+          void pasteLocalClipboard();
+        }
+        return;
+      }
+      // Shortcuts the target spells differently (Command+Left is Home on a PC,
+      // Home is Command+Left on a Mac, ...) are tapped whole on the remote.
+      const translated = down ? translateRemoteDesktopShortcut(authoritativeEvent, undefined, targetPlatform) : null;
+      if (translated) {
+        commandChordKeysRef.current += 1;
+        event.preventDefault();
+        translatedKeyCodesRef.current.add(event.code);
+        client.tapChords(translated);
+        return;
+      }
+      if (translatedKeyCodesRef.current.delete(event.code) && !down) {
+        event.preventDefault();
+        return;
+      }
     }
     const commandEvent = event.code === 'MetaLeft' || event.code === 'MetaRight';
     if (mapped.usesCommandBridge && commandEvent
@@ -3126,6 +3242,7 @@ export function RemoteDesktopPanel({
       releaseSyntheticCommandControl(authoritativeEvent.altKey);
     }
     const sent = client.key(mapped.code, mapped.key, down, event.repeat, mapped.modifiers);
+    if (down && sent) forwardedRemoteKeyCodesRef.current.add(event.code);
     if (sent) client.noteMetaChordKey?.(mapped.code, mapped.key, authoritativeEvent.metaKey);
     if (sent && !commandEvent) commandChordKeysRef.current += 1;
     if (sent) {
@@ -3251,7 +3368,22 @@ export function RemoteDesktopPanel({
     invalidatePendingClipboardWrites();
     setClipboardStatus('pasting');
     try {
-      const text = await navigator.clipboard?.readText?.();
+      const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+      let text: string | null | undefined;
+      if (typeof pcAppReadText === 'function') {
+        try {
+          text = await pcAppReadText();
+        } catch {
+          text = null;
+        }
+      }
+      if (text == null && typeof navigator.clipboard?.readText === 'function') {
+        text = await navigator.clipboard.readText();
+      }
+      if (text == null) {
+        setClipboardStatus('failed');
+        return;
+      }
       if (!text) {
         setClipboardStatus('empty');
         return;
@@ -3262,8 +3394,8 @@ export function RemoteDesktopPanel({
     }
   };
 
-  const copyRemoteSelection = async () => {
-    if (!snapshot.inputEnabled) return;
+  const copyRemoteSelection = async (): Promise<boolean> => {
+    if (!snapshot.inputEnabled) return false;
     setClipboardStatus('copying');
     // Engage the clipboard with the promise, inside the tap. Waiting for the
     // remote machine to answer and only then writing is refused on iOS, where
@@ -3278,12 +3410,15 @@ export function RemoteDesktopPanel({
       if (!text) {
         await copied;
         setClipboardStatus('empty');
-        return;
+        return false;
       }
-      setClipboardStatus(await copied ? 'copied' : 'failed');
+      const ok = await copied;
+      setClipboardStatus(ok ? 'copied' : 'failed');
+      return ok;
     } catch {
       await copied;
       setClipboardStatus('failed');
+      return false;
     }
   };
 
@@ -3291,8 +3426,23 @@ export function RemoteDesktopPanel({
   // clipboard: the Windows and Mac workers copy by pressing their own copy
   // shortcut, which finds nothing left to copy after a cut.
   const cutRemoteSelection = async () => {
-    await copyRemoteSelection();
-    clientRef.current?.tapChords([remoteDesktopMobileShortcutKeys('cut', targetPlatform)]);
+    const originatingClient = clientRef.current;
+    if (!originatingClient || !snapshot.inputEnabled) return;
+    const originatingEpoch = originatingClient.current().inputEpoch;
+    const originatingClipboardEpoch = clipboardWriteEpochRef.current;
+    const copied = await copyRemoteSelection();
+    if (!copied) return;
+    if (clientRef.current !== originatingClient) return;
+    if (clipboardWriteEpochRef.current !== originatingClipboardEpoch) return;
+    const current = originatingClient.current();
+    if (
+      !current.inputEnabled
+      || current.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+      || current.inputEpoch !== originatingEpoch
+    ) {
+      return;
+    }
+    originatingClient.tapChords([remoteDesktopMobileShortcutKeys('cut', targetPlatform)]);
   };
 
   const stopAndClose = () => {
@@ -3826,6 +3976,14 @@ export function RemoteDesktopPanel({
   const fetchFile = async (requestedPath: string) => {
     const path = requestedPath.trim();
     if (!path) return;
+    // Capture initiation-time ownership before awaiting the destination picker so deferred
+    // file-handle creation keeps the initiating machine owner, while still re-evaluating
+    // unannotated primary targets at send time if multi-account routing activates mid-flight.
+    const initiatedAccountUserId = machine.accountUserId;
+    const initiatedAccountScope = resolveExplicitTargetAccountScope(
+      initiatedAccountUserId,
+      Boolean(machine.accountBadge),
+    );
     const transferWs = ws?.targetsServer(machine.serverId) ? ws : null;
     let destination: DirectPreviewDownloadDestination | null = null;
     if (transferWs) {
@@ -3855,7 +4013,13 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
-      const attachment = await createMachineFileHandle(machine.serverId, path, controller.signal);
+      const fetchAccountScope = resolveExplicitTargetAccountScope(
+        initiatedAccountUserId,
+        initiatedAccountScope !== undefined,
+      );
+      const attachment = fetchAccountScope
+        ? await createMachineFileHandle(machine.serverId, path, controller.signal, fetchAccountScope)
+        : await createMachineFileHandle(machine.serverId, path, controller.signal);
       if (transferWs) {
         await downloadPreviewWithDirectFallback({
           ws: transferWs,
@@ -3863,7 +4027,7 @@ export function RemoteDesktopPanel({
           previewHandle: attachment.id,
           suggestedName: path.split(/[/\\]/).pop() || undefined,
           destination,
-          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal),
+          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
           signal: controller.signal,
           onMode: (transport) => {
             if (transport === FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER) handedOffToBrowser = true;
@@ -4034,7 +4198,7 @@ export function RemoteDesktopPanel({
           <div class="remote-desktop-view-switch" role="group" aria-label={t('remote_desktop.scale_label')}>
             <button type="button" aria-pressed={viewScale === 'fit'} onClick={() => setViewScale('fit')}>{t('remote_desktop.fit')}</button>
             <button type="button" aria-pressed={viewScale === 'actual'} onClick={() => setViewScale('actual')}>{t('remote_desktop.actual_size')}</button>
-            {fullscreen.supported && (
+            {fullscreen.supported && !mobileDevice && (
               <button
                 type="button"
                 aria-pressed={fullscreen.active}
@@ -4244,18 +4408,22 @@ export function RemoteDesktopPanel({
               onClick={() => setMobileInputMode('mouse')}
             >{t('remote_desktop.mouse_mode')}</button>
           </div>
-          {snapshot.signInScreen && (
-            <button
-              type="button"
-              class="remote-desktop-unlock-trigger"
-              disabled={!snapshot.inputEnabled || !snapshot.unlockAvailable}
-              title={inputBlockedHint()
-                ?? (snapshot.unlockAvailable
-                  ? t('remote_desktop.unlock_hint')
-                  : t('remote_desktop.unlock_unconfigured'))}
-              onClick={() => { clientRef.current?.requestUnlock(); }}
-            >{t('remote_desktop.unlock')}</button>
-          )}
+          {snapshot.signInScreen && (() => {
+            const unlockReady = snapshot.unlockEnabled ?? snapshot.inputEnabled;
+            return (
+              <button
+                type="button"
+                class="remote-desktop-unlock-trigger"
+                disabled={!unlockReady || !snapshot.unlockAvailable}
+                title={!unlockReady
+                  ? inputBlockedHint()
+                  : (snapshot.unlockAvailable
+                    ? t('remote_desktop.unlock_hint')
+                    : t('remote_desktop.unlock_unconfigured'))}
+                onClick={() => { clientRef.current?.requestUnlock(); }}
+              >{t('remote_desktop.unlock')}</button>
+            );
+          })()}
           <div class="remote-desktop-quick-input" ref={quickInputTriggerRef}>
             <button
               type="button"
@@ -4493,12 +4661,40 @@ export function RemoteDesktopPanel({
           onWheel={onWheel}
           onKeyDown={(event) => onKey(event, true)}
           onKeyUp={(event) => onKey(event, false)}
-          onBlur={releaseCapturedInput}
+          onFocus={(event) => {
+            if (event.target === event.currentTarget) {
+              setStageFocused(true);
+            }
+          }}
+          onBlur={() => {
+            setStageFocused(false);
+            releaseCapturedInput();
+          }}
           // A remote screen: the browser's own menu (copy, save video, select)
           // is meaningless on it whether or not this session controls it.
           onContextMenu={(event) => event.preventDefault()}
           onCompositionEnd={(event) => {
             if (snapshot.inputEnabled) clientRef.current?.text((event as CompositionEvent).data);
+          }}
+          onCopy={(event) => {
+            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+            commandChordKeysRef.current += 1;
+            event.preventDefault();
+            if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
+              forwardedCopyShortcutAtRef.current = 0;
+              return;
+            }
+            void copyRemoteSelection();
+          }}
+          onCut={(event) => {
+            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+            commandChordKeysRef.current += 1;
+            event.preventDefault();
+            if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
+              forwardedCutShortcutAtRef.current = 0;
+              return;
+            }
+            void cutRemoteSelection();
           }}
           onPaste={(event) => {
             if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
@@ -4511,6 +4707,14 @@ export function RemoteDesktopPanel({
             if (sendPastedText(text)) {
               event.preventDefault();
               setClipboardStatus('pasted');
+              return;
+            }
+            const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+            const hasClipboardRead = typeof pcAppReadText === 'function'
+              || typeof navigator.clipboard?.readText === 'function';
+            if (!text && hasClipboardRead) {
+              event.preventDefault();
+              void pasteLocalClipboard();
             }
           }}
         >
@@ -4806,7 +5010,7 @@ export function RemoteDesktopPanel({
                       event.preventDefault();
                       event.stopPropagation();
                       releaseCapturedInput();
-                      VoiceInput.primeVoiceGesture?.({ deferAudioPause: false });
+                      VoiceInput.primeVoiceGesture?.({ deferAudioPause: false, projectKey: null });
                       setRemoteVoiceOpen(true);
                     }}
                     onKeyDown={(event) => event.stopPropagation()}
@@ -4917,7 +5121,20 @@ export function RemoteDesktopPanel({
             {mobileKeyboardTab === 'keys' && (
               <div class="remote-desktop-computer-keyboard">
                 <div class="remote-desktop-combo-bar">
-                  <span class="remote-desktop-combo-spacer" aria-hidden="true" />
+                  <div class="remote-desktop-combo-quick-keys" role="group" aria-label={t('remote_desktop.combo_quick_keys', 'Quick keys')}>
+                    {REMOTE_DESKTOP_COMBO_QUICK_KEYS.map((spec) => (
+                      <button
+                        key={spec.code}
+                        type="button"
+                        aria-label={t('remote_desktop.computer_key', { key: spec.label })}
+                        disabled={!snapshot.inputEnabled}
+                        onPointerDown={(event) => event.preventDefault()}
+                        onClick={() => pressComputerKey(spec)}
+                      >
+                        {spec.label}
+                      </button>
+                    ))}
+                  </div>
                   <MobileDpad
                     className="remote-desktop-combo-dpad"
                     disabled={!snapshot.inputEnabled}
@@ -5455,6 +5672,7 @@ export function RemoteDesktopPanel({
               return 'accepted';
             }}
             autoStartListening={true}
+            projectKey={null}
             sessionLabel={machine.displayName}
           />
         )}

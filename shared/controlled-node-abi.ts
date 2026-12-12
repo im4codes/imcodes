@@ -1,8 +1,9 @@
 import profiles from './controlled-node-abi-profiles.json' with { type: 'json' };
 
-export type ControlledNodeAbiProfile = 'modern' | 'linux-glibc217';
+export type ControlledNodeAbiProfile = 'modern' | 'linux-glibc217' | 'edge';
 export const CONTROLLED_NODE_ABI_MODERN: ControlledNodeAbiProfile = profiles.MODERN.id as ControlledNodeAbiProfile;
 export const CONTROLLED_NODE_ABI_GLIBC217: ControlledNodeAbiProfile = profiles.GLIBC217.id as ControlledNodeAbiProfile;
+export const CONTROLLED_NODE_ABI_EDGE: ControlledNodeAbiProfile = profiles.EDGE.id as ControlledNodeAbiProfile;
 export const CONTROLLED_NODE_ABI_PROFILES = profiles;
 export const CONTROLLED_NODE_ABI_PROFILE_FIELD = 'abiProfile' as const;
 
@@ -11,13 +12,18 @@ export function normalizeControlledNodeAbiProfile(value: unknown): ControlledNod
   if (value === undefined) return CONTROLLED_NODE_ABI_MODERN;
   if (value === CONTROLLED_NODE_ABI_MODERN) return CONTROLLED_NODE_ABI_MODERN;
   if (value === CONTROLLED_NODE_ABI_GLIBC217) return CONTROLLED_NODE_ABI_GLIBC217;
+  if (value === CONTROLLED_NODE_ABI_EDGE) return CONTROLLED_NODE_ABI_EDGE;
   return null;
 }
 
 export function isControlledNodeAbiTarget(os: string, arch: string, profile: unknown): boolean {
   const normalized = normalizeControlledNodeAbiProfile(profile);
-  return normalized !== null
-    && (normalized === CONTROLLED_NODE_ABI_MODERN || (os === 'linux' && arch === 'x64'));
+  if (normalized === null) return false;
+  if (normalized === CONTROLLED_NODE_ABI_MODERN) return true;
+  if (normalized === CONTROLLED_NODE_ABI_GLIBC217) return os === 'linux' && arch === 'x64';
+  return (os === 'linux' && (arch === 'x64' || arch === 'arm64'))
+    || (os === 'mac' && (arch === 'universal' || arch === 'x64' || arch === 'arm64'))
+    || (os === 'win' && arch === 'x64');
 }
 
 /** The executable's identity is baked into SEA; a caller-controlled environment cannot change its ABI. */

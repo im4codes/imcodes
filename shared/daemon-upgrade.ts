@@ -2,6 +2,13 @@ import { DAEMON_MSG } from './daemon-events.js';
 import { compareImcodesVersions, getReleaseChannel, isImcodesVersionOutdated } from './imcodes-version.js';
 
 export const DAEMON_UPGRADE_TARGET_LATEST = 'latest';
+export const SERVER_HEALTH_PATH = '/health';
+
+export interface ServerHealthResponse {
+  ok: boolean;
+  ts: number;
+  appVersion?: string;
+}
 
 /**
  * Deployment-level opt-out for server-driven automatic upgrades. The image
@@ -71,6 +78,25 @@ export function isDaemonUpgradeAvailable(
   if (getReleaseChannel(current) !== getReleaseChannel(latest)) return true;
   const compared = compareImcodesVersions(current, latest);
   return compared === null ? false : compared < 0;
+}
+
+/**
+ * Controlled-node upgrade eligibility. Extends {@link isDaemonUpgradeAvailable}
+ * for legacy TS controlled nodes (`modern` / `linux-glibc217`) bridged to Rust
+ * `edge`, allowing an equal-version migration (`current === latest`) while
+ * still rejecting same-channel downgrades (`current > latest`).
+ */
+export function isControlledNodeUpgradeOrBridgeAvailable(
+  current: string | null | undefined,
+  latest: string | null | undefined,
+  bridgedToEdge: boolean,
+): boolean {
+  if (!current || !latest) return false;
+  if (isDaemonUpgradeAvailable(current, latest)) return true;
+  if (!bridgedToEdge) return false;
+  if (current === latest) return true;
+  const compared = compareImcodesVersions(current, latest);
+  return compared === 0;
 }
 
 /**
@@ -207,6 +233,7 @@ export function isTimeGatedDaemonUpgradeReason(reason: string | null | undefined
 export const CONTROLLED_NODE_UPGRADE_WAIT_REASON = {
   DAEMON_NOT_READY: 'daemon_not_ready',
   BLOCKED_SYNC_PENDING: 'blocked_sync_pending',
+  HEARTBEAT_ACK_PENDING: 'heartbeat_ack_pending',
   LEGACY_RESCUE_PENDING: 'legacy_rescue_pending',
   /** The operator set IMCODES_DISABLE_AUTO_UPGRADE on this deployment. */
   DISABLED_BY_ENV: 'auto_upgrade_disabled_by_env',
@@ -274,6 +301,23 @@ export function controlledNodeUpgradeStaggerMs(serverId: string): number {
 
 /** Controlled-node handoff watchdog window after scheduling an upgrade task. */
 export const CONTROLLED_NODE_UPGRADE_HANDOFF_TIMEOUT_MS = 60_000;
+
+/**
+ * Bounded offline grace window for keeping a controlled node in its transient
+ * "Updating / Restarting…" indicator after `upgrading` or `worker_refresh`
+ * `started` before converging back to plain offline.
+ */
+export const CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS = 5 * 60_000;
+
+export function isWithinControlledNodeReconnectWindow(
+  observedAtMs: number | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  return typeof observedAtMs === 'number'
+    && Number.isFinite(observedAtMs)
+    && observedAtMs > 0
+    && nowMs - observedAtMs <= CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS;
+}
 
 export const CONTROLLED_NODE_UPGRADE_STATUS = {
   CURRENT: 'current',

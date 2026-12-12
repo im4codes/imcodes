@@ -11,6 +11,7 @@ import {
 } from './machine-direct-file-transfer-capabilities.js';
 import { REMOTE_DESKTOP_CAPABILITY } from './remote-desktop.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
@@ -29,6 +30,9 @@ import { CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY } from './controlled-node-
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from './controlled-node-auto-unlock.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from './controlled-node-worker-refresh.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT } from './remote-desktop-local-management.js';
+import { MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY } from './machine-terminal.js';
+
+export { MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY };
 
 export const CONTROLLED_NODE_CAPABILITIES = [
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
@@ -42,6 +46,7 @@ export const CONTROLLED_NODE_CAPABILITIES = [
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   // Advertised per OS adapter, never inferred from the platform: a host
   // without local consent cannot serve attended links, and one without the
   // signed shell / capture privacy pair stays manageable from another device
@@ -58,6 +63,8 @@ export const CONTROLLED_NODE_CAPABILITIES = [
   CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY,
   CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY,
   CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
 ] as const;
 
 export type ControlledNodeCapability = typeof CONTROLLED_NODE_CAPABILITIES[number]

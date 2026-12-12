@@ -225,10 +225,24 @@ describe('Auth flow integration', () => {
     expect(res.status).toBe(401);
   });
 
-  it('health check returns ok', async () => {
-    const res = await app.request('/health');
-    expect(res.status).toBe(200);
-    const body = await res.json() as { ok: boolean };
-    expect(body.ok).toBe(true);
+  it('keeps health status compatible and optionally advertises the daemon release version', async () => {
+    try {
+      vi.stubEnv('APP_VERSION', undefined);
+      const legacy = await app.request('/health');
+      expect(legacy.status).toBe(200);
+      expect(await legacy.json()).toEqual({ ok: true, ts: expect.any(Number) });
+
+      vi.stubEnv('APP_VERSION', '2026.12.9001-dev.9000');
+      const versioned = await app.request('/health');
+      expect(versioned.status).toBe(200);
+      expect(versioned.headers.get('cache-control')).toBe('no-store');
+      expect(await versioned.json()).toEqual({
+        ok: true,
+        ts: expect.any(Number),
+        appVersion: '2026.12.9001-dev.9000',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

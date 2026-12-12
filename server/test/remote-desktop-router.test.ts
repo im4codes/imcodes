@@ -38,6 +38,7 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
   type RemoteDesktopOutboxEvent,
 } from '../../shared/remote-desktop-access.js';
@@ -104,6 +105,7 @@ function fixture(options: {
   routeAuthority?: RemoteDesktopRouteRegistryIdentity['authority'];
   allocateRouteGeneration?: () => Promise<number>;
   autoUnlockSucceeded?: RemoteDesktopRouterHooks['autoUnlockSucceeded'];
+  onIdle?: () => void;
   /** What the node advertises; none by default, like a node with no profile. */
   nodeCapabilities?: readonly string[];
 } = {}) {
@@ -169,6 +171,7 @@ function fixture(options: {
     routeRegistry,
     audit: (event, fields) => { audits.push({ event, fields }); },
     ...(options.autoUnlockSucceeded ? { autoUnlockSucceeded: options.autoUnlockSucceeded } : {}),
+    ...(options.onIdle ? { onIdle: options.onIdle } : {}),
   });
   return {
     router,
@@ -211,7 +214,7 @@ async function authorize(
 
 describe('RemoteDesktopRouter', () => {
   it('admits a node that cannot take input to View instead of failing every attempt', async () => {
-    // workstation.example.com: Screen Recording granted, Accessibility not. Its v3
+    // pro.example.com: Screen Recording granted, Accessibility not. Its v3
     // profile has capture but no input, and it refuses a Control PREPARE.
     const mac = [
       REMOTE_DESKTOP_SESSION_CAPABILITY,
@@ -2328,6 +2331,767 @@ describe('Relay restart re-attachment and transient WS survival', () => {
       }));
     } finally {
       f.router.stopAll();
+    }
+  });
+
+  it('tracks hasActiveSessions across active routes and pending guests without spurious onIdle during guest promotion', async () => {
+    const onIdle = vi.fn();
+    const f = fixture({ onIdle });
+    expect(f.router.hasActiveSessions()).toBe(false);
+
+    const authority = await authorize(f);
+    expect(f.router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+
+    f.router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.TERMINAL,
+      requestId: authority.requestId,
+      sessionId: authority.sessionId,
+      capability: authority.capability,
+      reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+    }, 7);
+    expect(f.router.hasActiveSessions()).toBe(false);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+
+    // Guest bootstrap -> start promotion must keep hasActiveSessions() true continuously with 0 spurious onIdle.
+    const guestRouter = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonGeneration: () => 2,
+      allocateRouteGeneration: async () => 3,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: () => true,
+      sendBrowser: () => {},
+      onIdle,
+      routeRegistry: {
+        reserve: async (_db, input) => ({
+          hostId: 'host-1',
+          routeGeneration: input.routeGeneration,
+          authority: {
+            actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+            actorAuditId: 'link-1',
+            authorityGeneration: 1,
+            expiryRevision: 1,
+            commitRevision: 1,
+          },
+        }),
+        activate: async () => {},
+        close: async () => {},
+      },
+      redeemGuestBootstrap: async () => ({
+        sessionId: 'guest_sess_idle_1',
+        routeGeneration: 3,
+        registryAuthority: {
+          actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+          actorAuditId: 'link-1',
+          authorityGeneration: 1,
+          expiryRevision: 1,
+          commitRevision: 1,
+        },
+        actor: {
+          source: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+          auditId: 'link-1',
+          hostId: 'host-1',
+          endpointGeneration: 2,
+          modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+          authorityGeneration: 1,
+          expiryRevision: 1,
+          expiresAt: Date.now() + 120_000,
+          linkId: 'link-1',
+          browserKeyThumbprint: 'thumbprint',
+        },
+      }),
+    });
+    const guestSocket = {} as WebSocket;
+    await guestRouter.redeemGuestBootstrap(guestSocket, {
+      ticket: 'A'.repeat(43),
+      browserKeyThumbprint: 'B'.repeat(43),
+      signature: 'C'.repeat(86),
+    }, '203.0.113.10');
+    expect(guestRouter.hasActiveSessions()).toBe(true);
+    await guestRouter.handleGuestBrowser(guestSocket, {
+      type: REMOTE_DESKTOP_MSG.START,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'guest_req_12345678',
+    });
+    expect(guestRouter.hasActiveSessions()).toBe(true);
+    expect(onIdle).toHaveBeenCalledTimes(1); // still only from the earlier route teardown!
+
+    guestRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
+    expect(guestRouter.hasActiveSessions()).toBe(false);
+    expect(onIdle).toHaveBeenCalledTimes(2);
+  });
+
+  it('counts reattachableRoutes as active until RESUME promotes cleanly, TERMINAL clears, or lease expires (0 spurious onIdle)', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const browserMessages: Array<Record<string, unknown>> = [];
+      const browserSocket = {} as WebSocket;
+      const capability = 'R'.repeat(43);
+      const router = new RemoteDesktopRouter({
+        serverId: () => 'ctrl-reattach-active',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 5,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        resolveAccess: async () => validAccess(Date.now()),
+        routeRegistry: {
+          reserve: async (_db, input) => ({
+            hostId: 'host-00000000000000000001',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        },
+      });
+
+      // 1) Daemon reconnects with an active peerConnected reattachable route -> immediately active BEFORE RESUME.
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_sess_001',
+        requestId: 'reattach_req_1234',
+        capability,
+        expiresAt: baseNow + 60_000,
+        leaseExpiresAt: baseNow + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: 'connected',
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // 2) RESUME promotes into routesBySession without dipping hasActiveSessions() or firing onIdle.
+      await router.handleBrowser(browserSocket, 'owner-user', {
+        type: REMOTE_DESKTOP_MSG.RESUME,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: 'reattach_req_1234',
+        sessionId: 'reattach_sess_001',
+        capability,
+      });
+      expect(browserMessages.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.RESUMED, sessionId: 'reattach_sess_001' });
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // Clean terminal tears down once.
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'reattach_req_1234',
+        sessionId: 'reattach_sess_001',
+        capability,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // 3) Reattachable candidate that never gets RESUME expires cleanly and fires onIdle once.
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_sess_exp1',
+        requestId: 'reattach_req_exp1',
+        capability,
+        expiresAt: Date.now() + 60_000,
+        leaseExpiresAt: Date.now() + 5_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: 'connected',
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+      expect(router.hasActiveSessions()).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+
+      // 4) Matching TERMINAL arriving BEFORE RESUME removes reattachable candidate and fires onIdle once.
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_sess_term1',
+        requestId: 'reattach_req_term1',
+        capability,
+        expiresAt: Date.now() + 60_000,
+        leaseExpiresAt: Date.now() + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: 'connected',
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+      expect(router.hasActiveSessions()).toBe(true);
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'reattach_req_term1',
+        sessionId: 'reattach_sess_term1',
+        capability,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(3);
+      router.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('expires redeemed-but-unstarted pending guest admissions (even expiresAt=0) and clears stale generation guests on generation change', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      let gen = 2;
+      const browserErrors: Array<Record<string, unknown>> = [];
+      const guestRouter = new RemoteDesktopRouter({
+        serverId: () => 'guest-deadline-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => gen,
+        allocateRouteGeneration: async () => 3,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: (_socket, msg) => { browserErrors.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        routeRegistry: {
+          reserve: async (_db, input) => ({
+            hostId: 'host-1',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD, actorAuditId: 'pw-1', sessionAuditId: 's', passwordGeneration: 1 },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        },
+        redeemGuestBootstrap: async () => ({
+          sessionId: 'guest_pw_never_starts',
+          routeGeneration: 3,
+          registryAuthority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD, actorAuditId: 'pw-1', sessionAuditId: 's', passwordGeneration: 1 },
+          actor: {
+            source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+            auditId: 'pw-1',
+            hostId: 'host-1',
+            endpointGeneration: gen,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: 0, // Password guest has actor.expiresAt === 0!
+            publicNodeId: '1234567890',
+          },
+        }),
+      });
+
+      const sock1 = { close: vi.fn() } as unknown as WebSocket;
+      expect(await guestRouter.redeemGuestBootstrap(sock1, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+      expect(guestRouter.hasActiveSessions()).toBe(true);
+
+      // Socket stays open without sending START -> expires cleanly at NEGOTIATION_TIMEOUT_MS and fires onIdle.
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+      expect(guestRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+      expect(browserErrors.at(-1)).toMatchObject({ error: REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT });
+
+      // Second guest redeems on gen 2, then daemon generation advances to 3 -> cleared & fires onIdle.
+      const sock2 = { close: vi.fn() } as unknown as WebSocket;
+      expect(await guestRouter.redeemGuestBootstrap(sock2, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+      expect(guestRouter.hasActiveSessions()).toBe(true);
+      gen = 3;
+      guestRouter.setDaemonGeneration(3);
+      expect(guestRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      guestRouter.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps attended guest admission active across START consent deadline (> 45s and < 60s) and fires onIdle once on consent failure or timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      const onIdle = vi.fn();
+      const browserMessages: Array<Record<string, unknown>> = [];
+      let resolveConsent!: (outcome: 'approved' | 'denied' | 'timeout' | 'cancelled' | 'unavailable') => void;
+      const consentRouter = new RemoteDesktopRouter({
+        serverId: () => 'attended-consent-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 2,
+        allocateRouteGeneration: async () => 7,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        routeRegistry: {
+          reserve: async (_db, input) => ({
+            hostId: 'host-1',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        },
+        redeemGuestBootstrap: async () => ({
+          sessionId: 'guest_attended_consent_1',
+          routeGeneration: 7,
+          registryAuthority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          actor: {
+            source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+            auditId: 'lnk-1',
+            hostId: 'host-1',
+            endpointGeneration: 2,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: Date.now() + 10 * 60_000,
+            browserKeyThumbprint: 'B'.repeat(43),
+          },
+        }),
+        requestAttendedConsent: () => new Promise((resolve) => { resolveConsent = resolve; }),
+      });
+
+      const sock = { close: vi.fn() } as unknown as WebSocket;
+      expect(await consentRouter.redeemGuestBootstrap(sock, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+
+      const startPromise = consentRouter.handleGuestBrowser(sock, {
+        ...start,
+        requestId: 'attended_req_0001',
+      });
+      await Promise.resolve();
+
+      // Past 45s NEGOTIATION_TIMEOUT_MS and up to 58s (< 60s CONSENT_DEADLINE_MS): still protected!
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
+      expect(consentRouter.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(consentRouter.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // Consent denied -> clears pending admission immediately and notifies onIdle ONCE.
+      resolveConsent('denied');
+      await startPromise;
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+
+      // Second attended guest whose consent stalls past CONSENT_DEADLINE_MS expires cleanly via watchdog once.
+      const sock2 = { close: vi.fn() } as unknown as WebSocket;
+      let lateResolveConsent!: (outcome: 'approved' | 'denied') => void;
+      consentRouter.hooks.requestAttendedConsent = () => new Promise((resolve) => { lateResolveConsent = resolve; });
+      expect(await consentRouter.redeemGuestBootstrap(sock2, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+      const hungPromise = consentRouter.handleGuestBrowser(sock2, {
+        ...start,
+        requestId: 'attended_req_0002',
+      });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS + 1_000);
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      // Late approval after expiry does not double-notify or admit.
+      lateResolveConsent('approved');
+      await hungPromise;
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      consentRouter.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves reattachableRoutes on transient DB lookup failure and handles interleaved concurrent RESUME with single admission and zero spurious STOP', async () => {
+    const onIdle = vi.fn();
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    let accountLookupCall = 0;
+    let firstLookupGate: (() => void) | null = null;
+    const cap = 'R'.repeat(43);
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'reattach-race-srv',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonGeneration: () => 5,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (msg) => { daemonMessages.push(msg); return true; },
+      sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+      onIdle,
+      resolveAccess: async () => {
+        accountLookupCall += 1;
+        if (accountLookupCall === 1) {
+          throw new Error('transient_db_timeout');
+        }
+        if (accountLookupCall === 2) {
+          await new Promise<void>((resolve) => { firstLookupGate = resolve; });
+          return null; // Simulate slower caller resolving with null/denial after winner took over!
+        }
+        return validAccess(Date.now());
+      },
+      routeRegistry: {
+        reserve: async (_db, input) => ({
+          hostId: 'host-00000000000000000001',
+          routeGeneration: input.routeGeneration,
+          authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+        }),
+        activate: async () => {},
+        close: async () => {},
+      },
+    });
+
+    router.registerReattachableRoutes([{
+      sessionId: 'reattach_race_sess1',
+      requestId: 'reattach_race_req01',
+      capability: cap,
+      expiresAt: Date.now() + 60_000,
+      leaseExpiresAt: Date.now() + 30_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      peerConnected: true,
+      routeGeneration: 3,
+    }], 5);
+
+    const sock1 = { close: vi.fn() } as unknown as WebSocket;
+    // 1) Transient DB error -> retryable INTERNAL_ERROR, candidate retained, zero STOP, zero onIdle.
+    await router.handleBrowser(sock1, 'owner-user', {
+      type: REMOTE_DESKTOP_MSG.RESUME,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'reattach_race_req01',
+      sessionId: 'reattach_race_sess1',
+      capability: cap,
+    });
+    expect(router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(0);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.INTERNAL_ERROR,
+      retryable: true,
+    });
+
+    // 2) Interleaved concurrent RESUME: sockA pauses in resolveStableAccountAccess; sockB finishes first & succeeds;
+    // then sockA resumes -> sockA must NOT emit STOP or clobber sockB's live route!
+    const sockA = { close: vi.fn() } as unknown as WebSocket;
+    const sockB = { close: vi.fn() } as unknown as WebSocket;
+    const resumePayload = {
+      type: REMOTE_DESKTOP_MSG.RESUME,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'reattach_race_req01',
+      sessionId: 'reattach_race_sess1',
+      capability: cap,
+    };
+    const pendingA = router.handleBrowser(sockA, 'owner-user', resumePayload);
+    await vi.waitFor(() => { expect(firstLookupGate).not.toBeNull(); });
+    await router.handleBrowser(sockB, 'owner-user', resumePayload);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.RESUMED,
+      sessionId: 'reattach_race_sess1',
+    });
+
+    firstLookupGate!();
+    await pendingA;
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(0);
+    expect(router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY,
+    });
+    router.stopAll();
+  });
+
+  it('keeps rejected reattachableRoutes active until TERMINAL or lease expiry even when STOP send fails, and rejects repeat RESUME immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const daemonMessages: Array<Record<string, unknown>> = [];
+      const browserMessages: Array<Record<string, unknown>> = [];
+      let stopShouldSucceed = false;
+      const cap = 'R'.repeat(43);
+
+      const router = new RemoteDesktopRouter({
+        serverId: () => 'reattach-reject-hold-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 5,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (msg) => {
+          daemonMessages.push(msg);
+          return stopShouldSucceed;
+        },
+        sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        resolveAccess: async () => null, // explicit access denial
+      });
+
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_reject_sess1',
+        requestId: 'reattach_reject_req01',
+        capability: cap,
+        expiresAt: baseNow + 60_000,
+        leaseExpiresAt: baseNow + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+
+      const sock1 = { close: vi.fn() } as unknown as WebSocket;
+      const resumeMsg = {
+        type: REMOTE_DESKTOP_MSG.RESUME,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: 'reattach_reject_req01',
+        sessionId: 'reattach_reject_sess1',
+        capability: cap,
+      };
+      await router.handleBrowser(sock1, 'revoked-user', resumeMsg);
+
+      // Even though access was denied and sendDaemon(STOP) returned false, entry stays terminating+active!
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // Repeat RESUME while terminating is immediately rejected without duplicate STOP.
+      const sock2 = { close: vi.fn() } as unknown as WebSocket;
+      await router.handleBrowser(sock2, 'revoked-user', resumeMsg);
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY,
+      });
+
+      // Lease expires -> entry clears and fires onIdle once.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // Second test: STOP succeeds, still waits for TERMINAL before releasing idle.
+      stopShouldSucceed = true;
+      daemonMessages.length = 0;
+      const now2 = Date.now();
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_reject_sess2',
+        requestId: 'reattach_reject_req02',
+        capability: cap,
+        expiresAt: now2 + 60_000,
+        leaseExpiresAt: now2 + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 4,
+      }], 5);
+      await router.handleBrowser(sock1, 'revoked-user', {
+        ...resumeMsg,
+        requestId: 'reattach_reject_req02',
+        sessionId: 'reattach_reject_sess2',
+      });
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'reattach_reject_req02',
+        sessionId: 'reattach_reject_sess2',
+        capability: cap,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      router.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps online stopAll(EXECUTION_DISABLED) reattachableRoutes active until TERMINAL or lease expiry while emitting STOP', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const daemonMessages: Array<Record<string, unknown>> = [];
+      const cap = 'S'.repeat(43);
+
+      const router = new RemoteDesktopRouter({
+        serverId: () => 'stopall-reattach-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 5,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (msg) => { daemonMessages.push(msg); return true; },
+        sendBrowser: () => {},
+        onIdle,
+        now: () => Date.now(),
+      });
+
+      router.registerReattachableRoutes([{
+        sessionId: 'stopall_reattach_01',
+        requestId: 'stopall_reattach_r1',
+        capability: cap,
+        expiresAt: baseNow + 60_000,
+        leaseExpiresAt: baseNow + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+
+      router.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === 'stopall_reattach_01')).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // New RESUME while terminating is refused immediately.
+      await router.handleBrowser({ close: vi.fn() } as unknown as WebSocket, 'owner-user', {
+        type: REMOTE_DESKTOP_MSG.RESUME,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: 'stopall_reattach_r1',
+        sessionId: 'stopall_reattach_01',
+        capability: cap,
+      });
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+
+      // TERMINAL completes termination and fires onIdle once.
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'stopall_reattach_r1',
+        sessionId: 'stopall_reattach_01',
+        capability: cap,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps live DIRECT route active after dropSocket + online stopAll(EXECUTION_DISABLED) and reconnect timeout until TERMINAL or lease expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const f = fixture({
+        onIdle,
+        // Keep presence fresh past SIGNALING_RECONNECT_GRACE_MS so renewalTimer
+        // keeps the live route alive until browserReconnectTimer fires.
+        access: validAccess(baseNow + REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS),
+      });
+
+      // 1) Admitted DIRECT route -> browser drops -> online stopAll(EXECUTION_DISABLED) -> stays active until TERMINAL.
+      const authority = await authorize(f);
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        requestId: authority.requestId,
+        sessionId: authority.sessionId,
+        capability: authority.capability,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        peerConnected: true,
+        dataChannelsReady: true,
+        mediaStarted: true,
+        firstFramePresented: true,
+        inputEnabled: true,
+      }, 7);
+      f.router.dropSocket(f.browserA);
+      f.daemonMessages.length = 0;
+
+      f.router.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+      expect(f.daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === authority.sessionId)).toHaveLength(1);
+      expect(f.router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: authority.requestId,
+        sessionId: authority.sessionId,
+        capability: authority.capability,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 7);
+      expect(f.router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // 2) Live route whose browser disconnects until SIGNALING_RECONNECT_GRACE_MS timeout:
+      // sends STOP, keeps terminating protection past grace timeout until lease expiry (when TERMINAL never arrives).
+      const sock2 = {} as WebSocket;
+      const req2 = 'request_12345679';
+      await f.router.handleBrowser(sock2, 'owner-user', {
+        type: REMOTE_DESKTOP_MSG.START,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: req2,
+      });
+      const prep2 = f.daemonMessages.at(-1) as { type: string; sessionId: string; capability: string; leaseExpiresAt: number };
+      expect(prep2.type).toBe(REMOTE_DESKTOP_MSG.PREPARE);
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        requestId: req2,
+        sessionId: prep2.sessionId,
+        capability: prep2.capability,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        peerConnected: true,
+        dataChannelsReady: true,
+        mediaStarted: true,
+        firstFramePresented: true,
+        inputEnabled: true,
+      }, 7);
+      f.router.dropSocket(sock2);
+      f.daemonMessages.length = 0;
+
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS);
+      expect(f.daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === prep2.sessionId)).toHaveLength(1);
+      expect(f.router.hasActiveSessions()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS);
+      expect(f.router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as haptics from '../../src/util/haptics.js';
 import { h } from 'preact';
 import { useEffect } from 'preact/hooks';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
@@ -72,6 +73,18 @@ const sessionControlsSpy = vi.fn((props: any) => (
 vi.mock('../../src/components/SessionControls.js', () => ({
   SessionControls: (props: any) => sessionControlsSpy(props),
 }));
+
+const { cancelSessionViaHttpSpy } = vi.hoisted(() => ({
+  cancelSessionViaHttpSpy: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/api.js')>();
+  return {
+    ...actual,
+    cancelSessionViaHttp: (...args: unknown[]) => cancelSessionViaHttpSpy(...args),
+  };
+});
 
 import { takeTrackedShareCancel } from '../../src/share-cancel-feedback.js';
 import { SubSessionCard } from '../../src/components/SubSessionCard.js';
@@ -453,6 +466,98 @@ describe('SubSessionCard', () => {
     expect(second.container.querySelector('.idle-flash-layer--frame')).toBeNull();
   });
 
+  it('does not play a delayed idle flash when focusing an already-stopped card or toggling focus mid-flash', () => {
+    const sub = makeSubSession({ state: 'idle' });
+    const view = render(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={1}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Token increments while unfocused -> must not store a deferred flash for later focus.
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={2}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={2}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+
+    // Flash starts while focused, then user focuses away mid-flash and returns -> must not replay.
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).not.toBeNull();
+
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+  });
+
   it('forces chat preview to follow when timeline events update', async () => {
     const view = render(
       <SubSessionCard
@@ -638,9 +743,14 @@ describe('SubSessionCard', () => {
       />,
     );
 
+    const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
     const stop = container.querySelector('.subcard-stop-btn') as HTMLButtonElement | null;
     expect(stop).not.toBeNull();
     fireEvent.click(stop!);
+
+    expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    hapticSpy.mockRestore();
 
     await waitFor(() => {
       expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('cancel', {
@@ -984,5 +1094,47 @@ describe('SubSessionCard', () => {
     );
     const card = view.container.querySelector('.subcard');
     expect(card?.classList.contains('incognito')).toBe(true);
+  });
+
+  it('preserves 2-arg cancelSessionViaHttp arity in single-account mode and forwards explicit accountUserId when defined', () => {
+    for (const accountUserId of [undefined, null, 'usr-comp'] as const) {
+      cancelSessionViaHttpSpy.mockClear();
+      const ws = {
+        sendSessionCommandUrgent: vi.fn(() => {
+          throw new Error('ws disconnected');
+        }),
+        getExplicitAccountUserId: () => accountUserId,
+      };
+      const view = render(
+        <SubSessionCard
+          sub={makeSubSession({ runtimeType: 'transport' as any, type: 'claude-code-sdk', state: 'running' } as any)}
+          ws={ws as any}
+          serverId="srv-1"
+          connected={true}
+          isOpen={false}
+          onOpen={vi.fn()}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      const stopBtn = view.container.querySelector('.subcard-stop-btn') as HTMLButtonElement;
+      expect(stopBtn).not.toBeNull();
+      fireEvent.click(stopBtn);
+
+      expect(cancelSessionViaHttpSpy).toHaveBeenCalledTimes(1);
+      if (accountUserId === undefined) {
+        expect(cancelSessionViaHttpSpy.mock.calls[0]).toHaveLength(2);
+        expect(cancelSessionViaHttpSpy).toHaveBeenCalledWith('srv-1', expect.objectContaining({ sessionName: 'deck_sub_sub-card-1' }));
+      } else {
+        expect(cancelSessionViaHttpSpy.mock.calls[0]).toHaveLength(3);
+        expect(cancelSessionViaHttpSpy).toHaveBeenCalledWith(
+          'srv-1',
+          expect.objectContaining({ sessionName: 'deck_sub_sub-card-1' }),
+          { accountUserId },
+        );
+      }
+      view.unmount();
+    }
   });
 });

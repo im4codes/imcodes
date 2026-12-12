@@ -16,9 +16,18 @@
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable
 
-# Keep custom native foreground transfer service and Capacitor plugin for release builds.
+# Keep custom native foreground transfer & background push services and Capacitor plugins for release builds.
 -keep class com.im.codes.FileTransferForegroundService { *; }
 -keep class com.im.codes.FileTransferKeepAlivePlugin { *; }
+-keep class com.im.codes.BackgroundPushService { *; }
+-keep class com.im.codes.BackgroundPushPlugin { *; }
+-keep class com.im.codes.BackgroundPushBootReceiver { *; }
+-keep class com.im.codes.AndroidApkUpdaterPlugin { *; }
+-keep class com.im.codes.ApkUpdateVerifier { *; }
+-keep class com.im.codes.ApkUpdateVerifier$* { *; }
+-keep class com.im.codes.LocalTcpTunnelPlugin { *; }
+-keep class com.im.codes.LocalTcpTunnelSession { *; }
+-keep class com.im.codes.LocalTcpTunnelSession$* { *; }
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.

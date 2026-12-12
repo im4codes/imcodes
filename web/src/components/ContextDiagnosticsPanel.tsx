@@ -23,26 +23,26 @@ const shellStyle = {
   overflowY: 'auto',
   overflowX: 'hidden',
   WebkitOverflowScrolling: 'touch',
-  background: 'radial-gradient(circle at top left, rgba(14,165,233,0.12), transparent 30%), #0b1220',
+  background: '#080b10',
   fontSize: CD_IS_MOBILE ? 12 : 13,
 } as const;
 
 const sectionStyle = {
-  border: '1px solid #334155',
+  border: '1px solid rgba(255,255,255,0.12)',
   borderRadius: CD_IS_MOBILE ? 10 : 16,
   padding: CD_IS_MOBILE ? 10 : 14,
   display: 'flex',
   flexDirection: 'column',
   gap: 10,
-  background: 'linear-gradient(180deg, #111827 0%, #0f172a 100%)',
-  boxShadow: 'inset 0 1px 0 rgba(148,163,184,0.06)',
+  background: 'linear-gradient(180deg, rgba(20,24,31,0.94) 0%, rgba(12,15,20,0.96) 100%)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.05)',
 } as const;
 
 const heroStyle = {
   ...sectionStyle,
   gap: 14,
-  background: 'linear-gradient(145deg, rgba(30,41,59,0.98) 0%, rgba(15,23,42,0.98) 100%)',
-  border: '1px solid rgba(56,189,248,0.18)',
+  background: 'linear-gradient(145deg, rgba(26,30,37,0.98) 0%, rgba(14,17,22,0.98) 100%)',
+  border: '1px solid rgba(255,255,255,0.16)',
 } as const;
 
 const rowStyle = {
@@ -55,9 +55,9 @@ const rowStyle = {
 const inputStyle = {
   flex: CD_IS_MOBILE ? '1 1 100%' : '1 1 180px',
   minWidth: 0,
-  background: '#0f172a',
+  background: '#080b10',
   color: '#e2e8f0',
-  border: '1px solid #334155',
+  border: '1px solid rgba(255,255,255,0.14)',
   borderRadius: 8,
   padding: CD_IS_MOBILE ? '10px 12px' : '8px 10px',
   fontSize: CD_IS_MOBILE ? 14 : 13,
@@ -90,8 +90,8 @@ const statGridStyle = {
 const statCardStyle = {
   borderRadius: 12,
   padding: '12px 14px',
-  border: '1px solid rgba(51,65,85,0.9)',
-  background: 'rgba(15,23,42,0.75)',
+  border: '1px solid rgba(255,255,255,0.12)',
+  background: 'rgba(255,255,255,0.045)',
   display: 'flex',
   flexDirection: 'column',
   gap: 4,
@@ -112,8 +112,8 @@ const resourceListStyle = {
 const resourceCardStyle = {
   borderRadius: 12,
   padding: '12px 14px',
-  border: '1px solid rgba(51,65,85,0.9)',
-  background: 'rgba(15,23,42,0.78)',
+  border: '1px solid rgba(255,255,255,0.12)',
+  background: 'rgba(255,255,255,0.045)',
   display: 'flex',
   flexDirection: 'column',
   gap: 8,
@@ -127,8 +127,8 @@ const metaGridStyle = {
 
 const metaCardStyle = {
   borderRadius: 10,
-  border: '1px solid rgba(51,65,85,0.9)',
-  background: 'rgba(2,6,23,0.55)',
+  border: '1px solid rgba(255,255,255,0.10)',
+  background: 'rgba(255,255,255,0.035)',
   padding: '8px 10px',
   display: 'flex',
   flexDirection: 'column',

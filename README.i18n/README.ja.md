@@ -2,29 +2,26 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**エージェントのための IM。AI リモートデスクトップ、共有メモリ、OpenSpec Auto Deliver、管理対象 MCP ツール、監督付き実行、クロスモデル監査。**
+**セルフホスト・ソース公開・ベンダーロックインなしの AI Force ワークベンチ：クロスベンダー Task Pairs & Execution Pool、NAT 越え制御対象ノード & Computer Use、内蔵 4K リモートデスクトップ、Cloud Docs + ONLYOFFICE、リアルタイムチーム共同作業。**
 
-<!-- TODO(native-review): JA hero couplet — 默认「天下」(可换「乾坤」);「三人の孔明」措辞待母语者确认 -->
-> 三人寄れば文殊の知恵。<br>
-> されど三人の孔明、談笑のうちに天下を定む。<br>
+> 1つの AI と話すのは終わり。AI Force を指揮せよ。<br>
+> ひとつのワークベンチから、あらゆるモデルとマシンを意のままに。<br>
 > — IM.codes
 
-IM.codes は AI agent を coding session だけでなく、実際に作業するコンピューターにも接続します。対応マシンを制限付きの **制御対象ノード（Controlled Nodes）** として登録すると、認可された agent が scoped command、ファイル転送、型付き Computer Use を使って 1 台でも複数台でも直接操作できます。人が画面を確認・引き継ぐ必要があるときは、対応する Windows ノードをブラウザやスマートフォンからリモートデスクトップで操作できます。
-
-マシン制御に加え、IM.codes は provider をまたぐ共有メモリレイヤーと管理対象 MCP tool surface を coding agent に提供します。完了した作業を再利用可能なコンテキストとして Claude Code、Codex、Gemini CLI、GitHub Copilot、Cursor、OpenCode、OpenClaw、Qwen などで活用できます。ターミナル、ファイルと Git、localhost プレビュー、通知、マルチエージェント連携、OpenSpec Auto Deliver、Auto supervision、Team 監査により、人と agent の作業を見える状態でつなぎます。
+IM.codes は AI エージェント、リモートマシン、チームドキュメントをひとつのリアルタイム・ワークベンチに統合します。**セルフホスト・ソース公開（[BSL 1.1](#ライセンス)）・ベンダーロックインなし** —— メモリ、コード、ドキュメント、ツールはすべて自分のインフラに残り、任意の AI モデルやプロバイダー（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy など）をいつでも自由に切り替えられます。
 
 > これは翻訳版です。**正式な内容は英語版 README（`../README.md`）です。** 差異がある場合は英語版を優先してください。
 
-複数のエージェントが CLI と SDK の両方で接続できます。
+## コア機能の全体像
 
-## 制御対象ノード：AI リモートデスクトップ
-
-各マシンを完全な IM.codes source server にせず、対応コンピューターを AI が操作できる制御対象ノードとして登録できます。
-
-- **1 つの AI で複数の PC。** 複数マシンを登録し、1 つの agent または agent チームがそれらを直接操作して作業を実行できます。
-- **実際のコンピューター操作。** scoped command、個別ファイル転送、型付き Computer Use によるデスクトップアプリ操作に対応します。
-- **必要なときは人がリモート操作。** 対応する Windows ノードをブラウザやスマートフォンから開き、画面の確認や操作の引き継ぎができます。
-- **権限を限定し、いつでも取り消し可能。** ノードごとに独立した認証情報を使い、通常の server/session 一覧から分離し、所有者が実行権限を無効化・取り消しできます。
+| コア機能 | 提供する価値 |
+|---|---|
+| **Task Pairs & クロスベンダー Execution Pool（Pair）** | フラッグシップ Brain が要件を依存 Brief とチェックリストに分解し、ネイティブ Split View で独立した `Executor × Auditor` ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散しレート制限時は実行プール設定に沿って切り替え、構造化 `PASS` / `REWORK` で収束させます。 |
+| **制御対象ノード & AI Computer Use（OCU）** | パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux / Windows / macOS マシンを AI 操作ノード化。スコープ付き `exec_remote`、直接/リレーファイル転送、`computer_use_call` による GUI・CDP ブラウザ自動化（`^^(nodeId)`）。 |
+| **内蔵 4K リモートデスクトップ** | 別途リモートデスクトップ課金なしで標準内蔵。ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K 表示・操作でき、4 タイル Desktop Wall で同時監視し、最終制御権は常に人間が保持します。 |
+| **Cloud Docs & 共同編集（ONLYOFFICE）** | Cloud Docs + ONLYOFFICE + DocBuilder を内蔵。仕様書・手順書・AI Skills を管理し、`&` ピッカーでチャットへ直接注入し、DOCX/XLSX/PPTX/Markdown を共同編集・変換・共有します。 |
+| **リアルタイムチーム共同作業** | チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム共同作業（`viewer` / `participant`）、ワンクリックで取り消し可能。プライベートグループで個人・自宅マシンを分離します。 |
+| **3画面連携 & iPhone Duo** | デスクトップ、タブレット、**iPhone Duo / 折りたたみデュアル画面**、モバイル、Apple Watch 間でタブやパネルをシームレスに同期します。 |
 
 ## スクリーンショット
 
@@ -35,6 +32,9 @@ IM.codes は AI agent を coding session だけでなく、実際に作業する
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
 </p>
 
 ### iPad / タブレット
@@ -44,18 +44,25 @@ IM.codes は AI agent を coding session だけでなく、実際に作業する
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-ipad3.png"><img src="../landing/imcodes-ipad3.png" width="48%" /></a>
 </p>
 
+### iPhone Duo / 折りたたみ
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo1.png"><img src="../landing/imcodes-duo1.png" width="48%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo2.png"><img src="../landing/imcodes-duo2.png" width="48%" /></a>
+</p>
+
 ### モバイル
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
 </p>
 
 ### Apple Watch
@@ -66,13 +73,49 @@ IM.codes は AI agent を coding session だけでなく、実際に作業する
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-watch2.png"><img src="../landing/imcodes-watch2.png" width="31%" /></a>
 </p>
 
-Apple Watch ではセッションの素早い確認、未読件数、push 通知、手首からのクイックリプライに対応します。
+Apple Watch ではセッションの素早い確認、未読件数、プッシュ通知、手首からのクイックリプライに対応します。
+
+## Task Pairs とクロスベンダー Execution Pool
+
+単一チャットで単一モデルに頼るのではなく、規律あるエンジニアリングチームとして複数の AI モデルを統率します。
+
+- **Brain による分解と依存管理。** フラッグシップ Brain が要件を依存 Brief と番号付きチェックリスト（`pair_create`、`pair_task_update`）に分解し、独立した worktree やタスクディレクトリへ配車します。
+- **クロスベンダー Execution Pool。** Claude Code、Codex、Antigravity CLI、Qwen などの主力・補助モデルを混成し、単一モデルの盲点を補いながらプロバイダー間で利用量を分散し、レート制限時は設定済みの Execution Pool に沿って切り替えます。
+- **ネイティブ Split View（Executor × Auditor）。** 実装と独立監査を左右で同時に確認でき、チェックリスト更新と `PASS` / `REWORK` 判定で収束します。
+- **Global Task Mode & ロックインなし。** サーバー横断のパイプラインを統括し、モデルやプロバイダーをいつでも自由に切り替えられます。
+
+## 制御対象ノード & 内蔵 4K リモートデスクトップ
+
+パブリック IP・VPN・ポート開放不要で、NAT 配下の Linux / Windows / macOS を AI 操作ノードかつ人間向けリモートデスクトップにします。
+
+- **1つの AI Force で複数マシンを操作。** 会話中で `^`（または `^^(nodeId)`）を指定し、`exec_remote` コマンド、ファイル転送、`computer_use_call` + [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）による GUI・CDP 操作を実行します。
+- **内蔵 4K リモートデスクトップ。** ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K で操作可能。
+- **4タイル Desktop Wall。** 複数ホストの画面を 1 画面で同時監視・操作でき、最終制御権は常に人間が握ります。
+- **独立認証 & 即時取り消し。** ノードごとに独立資格情報を持ち、ワンクリックで無効化・取り消しできます。
+
+## Cloud Docs & 共同編集
+
+ONLYOFFICE と DocBuilder を統合した Cloud Docs により、仕様書、Runbook、AI Skills をコードと同じワークベンチで管理できます。
+
+- **`&` ピッカーでチャットへ直接注入。** `&` を入力してドキュメントを選択、または `cloud_docs` MCP ツールから読み取り・作成・編集・変換・共有を実行。
+- **ONLYOFFICE + DocBuilder。** DOCX / XLSX / PPTX / Markdown の共同編集と変換に対応します。
+
+## リアルタイムチーム共同作業（PC・サーバー・デスクトップ）
+
+リモートデスクトップやペアプログラミングのように、チーム専用の開発PC、制御対象ノード、ライブセッション、サブセッション、Cloud Docs 上でユーザーまたはグループ単位にリアルタイムで協働できます。
+
+- **ロール制御と即時取り消し。** 閲覧専用の `viewer` と許可された開発マシン上でペア作業・指示送信・ノード操作が可能な `participant` を切り替え、協働メッセージにアクターを明示し、ワンクリックで取り消せます。
+- **プライベートグループ。** 個人や自宅のマシンをチーム共同作業ワークスペースから完全に分離できます。
 
 ## ダウンロード
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-iPhone、iPad、Apple Watch に対応しています。[Web App](https://app.im.codes) も利用できます。
+- **iOS・iPadOS・Apple Watch:** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424)（セッション一覧、未読数、手首からのクイック返信）
+- **Web アプリ:** [app.im.codes](https://app.im.codes)
+- **Android（最新版 · R2 CDN）:** [APK（Google Play）](https://im.codes/api/downloads/latest/android-with-fcm) · [APK（Google なし）](https://im.codes/api/downloads/latest/android-without-fcm)
+- **デスクトップインストーラー（最新版 · R2 CDN）:** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **過去バージョン:** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## なぜ作ったか
 
@@ -97,7 +140,7 @@ OpenSpec ベースの変更では、Auto Deliver が change folder を end-to-en
 
 ## 協調プログラミング
 
-現在のタブ、サブセッション、または source server 全体を他のユーザーに共有できます。`viewer` は read-only review、`participant` は対象 session への prompt 送信に使います。Shared message には actor label が付き、access は UI で降格または取り消しできます。
+現在のタブ、サブセッション、またはチームの開発サーバー全体で他のメンバーとリアルタイムに共同作業できます。`viewer` は read-only review、`participant` は対象 session でのペア作業や prompt 送信に使います。協働メッセージには actor label が付き、access は UI で降格または取り消しできます。
 
 ## Shared Agent Context とメモリ
 
@@ -112,14 +155,14 @@ IM.codes は完了済みのエージェント作業を継続的に再利用可�
 
 ## 管理対象 MCP ツール
 
-IM.codes は、対応する SDK 型 provider に daemon 管理の stdio MCP server を公開します。Agent は、同じ runtime scope のツール面で memory、agent-to-agent messaging、scheduled follow-up を扱えます。生の auth token や ad hoc shell command は不要です。
+IM.codes は、対応する SDK 型 provider に daemon 管理の stdio MCP server を公開します。Agent は同じ runtime scope のツール面で、メモリ、Task Pairs & Execution Pool オーケストレーション、制御対象ノード & Computer Use（OCU）、Cloud Docs、agent 間メッセージ、スケジュール実行、Capability 管理、プライベートエイリアス、メッセージピン留め、音声ホットワード、P2P ポート転送を安全に利用でき、生の auth token や一時的な shell command は不要です。
 
-- **メモリ検索と provenance。** `search_memory` は caller-bound memory namespace から、過去の作業、project history、decisions、preferences、bugs、commits、deployments、以前の議論コンテキストを検索します。`list_memory_summaries` は query なしで recent compact summaries を取得します。結果には compact refs と `projectionId` が含まれます。正確な過去指示、bug detail、commit/deployment context、source evidence が必要なときは、`get_memory_sources` が関連 hit を provenance snippets に展開します。
-- **メモリ書き込み。** `save_observation` は有用な事実、決定、実装メモを user-private memory candidate として保存します。`save_preference` は安定したユーザー preference を明示的な preference path で保存します。
-- **Agent messaging。** `send_list_targets` は現在 project 内の sibling sessions を列挙し、`send_message` は同じ guarded `imcodes send` pipeline で scoped message、任意の file path reference、reply request、broadcast を送信します。
-- **Cron scheduling。** `cron_create`、`cron_list`、`cron_update`、`cron_delete` は、reminder、recurring check、delegated review、scheduled Team follow-up のための future structured sends を管理し、target/session/project、expiration、timezone fields を扱えます。
-- **Runtime-bound identity と安全性。** Tool call は runtime で現在の IM.codes session、project、user、server に束縛されます。Agent は namespace、user、server、token、routing fields を偽造できません。Memory、Send、Cron は underlying feature gates と MCP kill-switch の両方で保護されます。
-- **運用上の可視性。** Shared Context UI は provider ごとの MCP readiness、tool-family gate、degraded reason、update time、daemon-redacted recent tool calls を表示し、その model が本当に Memory、Send、Cron を使えるか確認できます。
+- **メモリ検索・出典・書き込み。** `search_memory` と `list_memory_summaries` が呼び出し元スコープのメモリ空間を検索し、`get_memory_sources` が該当ヒットを出典スニペットへ展開します。`save_observation` と `save_preference` は有用な事実、決定事項、ユーザー設定を保存します。
+- **Task Pairs と Execution Pool。** `pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、および `execution_pool_get` / `execution_pool_set` がプロバイダー横断の独立した `Executor × Auditor` ペアを統括します。
+- **制御対象ノードと AI Computer Use。** `list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call` が NAT 配下のマシンと GUI/CDP 自動化を安全に操作します。
+- **Cloud Docs と共同作業ツール。** `cloud_docs` により ONLYOFFICE / DocBuilder 文書の一覧・閲覧・作成・変換・編集・共有を行えるほか、プライベートエイリアス（`resolve_alias`、`save_alias`）、Capability 管理（`capability_*`）、メッセージピン、音声ホットワード、P2P / ポート転送（`p2p_*`、`port_forward_*`）も利用できます。
+- **Agent messaging と Cron 実行。** `send_list_targets` と `send_im_message`（`send_message`）が保護された `imcodes send` パイプライン経由で兄弟セッションと連携し、`cron_create`、`cron_list`、`cron_update`、`cron_delete`（および `cron_*_self`）が期限・タイムゾーン対応の予約送信を管理します。
+- **Runtime-bound identity と可視性。** Tool call は runtime で現在の session、project、user、server に束縛され、ルーティングや名前空間の偽装を防止します。Shared Context UI はプロバイダーごとの準備状態、ゲート状況、降格理由、マスク済み最近の呼び出しを表示します。
 
 ## 監督付き実行と Auto Audit
 
@@ -142,11 +185,11 @@ IM.codes は、自分で書いた supervisor の指示で、対応する agent s
 
 1 台または複数のコンピューターを登録し、`^` で対象を選ぶ（または `^^(name)` を直接挿入する）と、認可された agent が選択したマシンで作業できます。scoped command、個別ファイル転送、型付き Computer Use を同じ会話から利用でき、コンピューター群の操作と連携に適しています。実行権限は所有者が管理・取り消しでき、ノードごとに独立した認証情報を使い、通常の server/session 一覧から分離されます。ダウンロードリンクは期限切れになりますが、インストーラーは保存して再利用できます。
 
-### リモートデスクトップ操作
+### 内蔵 4K リモートデスクトップ
 
-対応する Windows ノードは、認可された Owner と Participant にブラウザ内リモートデスクトップを提供します。操作/閲覧モード、ディスプレイと画質の切り替え、複数の認可ユーザーによる共同閲覧・操作に対応します。モバイルではタッチナビゲーションと仮想マウスで、スマートフォンやタブレットからデスクトップを操作できます。
+対応する **Windows、macOS、Linux** の制御対象ノードおよびサーバーは、認可された Owner と Participant にブラウザおよびモバイル上でライブ 4K リモートデスクトップを提供します——最大 4 台を同時監視・操作できる 4 タイル Desktop Wall も標準搭載しています。操作/閲覧モード、ディスプレイ・解像度・画質の切り替え、複数ユーザーでの共同閲覧・操作に対応し、モバイルではタッチナビゲーションと仮想マウスでスマートフォンやタブレットから快適に操作できます。
 
-リモートデスクトップは利用可能な接続を自動選択し、権限はいつでも取り消せます。**現在は Windows に対応しています。macOS と Linux のノードでは他の機能を利用でき、リモートデスクトップ対応は今後予定されています。**
+リモートデスクトップは最適な接続経路を自動選択し、直接経路が使えない場合は自動でフォールバックします。権限はいつでも取り消せ、最終制御権は常に人間が保持します。
 
 ### Computer Use とブラウザ自動化
 
@@ -170,18 +213,20 @@ SSH、VPN、ポート開放なしで、任意のブラウザから agent session
 spec-driven change を structured pipeline で進めます: proposal/spec audit、implementation prompts、manifest-aware validation hints、Team audit/rework、spec/tasks/implementation/tests/risk の自動採点、fail-closed handoff。
 
 ### 協調プログラミング
-live session を他の人に共有して pair programming したり、viewer/participant roles で scoped server workspace に複数人を招待できます。
+live session で他のメンバーと pair programming したり、viewer/participant roles で scoped dev server workspace に複数人を招待できます。
 
 ### クロスモデル監査と Team ディスカッション
 単一モデルの出力を盲信すべきではありません。Team ディスカッションでは、異なるプロバイダーや思考スタイルを持つ複数の agent が、コードを書く前に同じコードベースで協調分析を行います。各ラウンドはカスタマイズ可能なマルチフェーズパイプラインに従い、各 agent は前の貢献をすべて読んだ上で出力します。異なるモデルは異なる種類の問題を発見します。このクロスプロバイダー相互審査により、実装前に単一モデルが見落としがちな問題を発見し、手戻りを減らせます。
 
-組み込みモードは `audit`（構造化された audit → review → plan パイプライン）、`review`、`discuss`、`brainstorm` で、独自のフェーズ構成も定義可能。Claude Code、Codex、Gemini CLI、Qwen で動作します。
+組み込みモードは `audit`（構造化された audit → review → plan パイプライン）、`review`、`discuss`、`brainstorm` で、独自のフェーズ構成も定義可能。Claude Code、Codex、Antigravity CLI、Qwen で動作します。
 
 ### Streaming Transport Agents
-OpenClaw や Qwen のような transport 型 agent に対して、terminal scraping ではなくネイティブなストリーミングを提供します。
+[Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript)、[Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript)、Antigravity CLI（`agy-sdk`）、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes ACP、Pi、Muse Code、CodeBuddy など 15 種類以上の CLI および SDK/transport 対応エージェントに対し、ネットワークプロトコル・ACP・ローカル SDK を通じたネイティブストリーミング（リアルタイムデルタ、ツール呼び出し追跡、セッション復元）を提供します。
+
+> **OpenClaw について:** `imcodes connect openclaw` は現在 macOS でのみ検証済みです。
 
 ### 管理対象 MCP ツール面
-対応する SDK provider は、IM.codes 管理の 10-tool MCP surface を自動で受け取れます。memory search/source lookup、observation/preference capture、scoped Send、Cron scheduling を含みます。UI には provider ごとの ready/degraded state が表示され、Memory、Send、Cron がその model で実際に使えるか分かります。
+対応する SDK および ACP プロバイダーは、IM.codes が管理するランタイムスコープ付き MCP ツール面を自動で受け取ります：Memory（検索・要約・出典参照・観察・設定）、Task Pairs & Execution Pool、制御対象ノード & AI Computer Use（OCU）、Cloud Docs（`cloud_docs`）、Agent 間通信（`send_im_message` / `send_list_targets`）、Cron スケジュール（`cron_*`）、Capability、プライベートエイリアス、ピン留め、音声ホットワード、P2P ポート転送。UI にはプロバイダーごとの ready/degraded 状態が表示され、各モデルで利用可能なツール群を確認できます。
 
 ### Agent 間通信
 `imcodes send` により、ある agent から別の agent へレビューやテスト依頼を直接送れます。
@@ -252,7 +297,7 @@ Daemon は npm 経由で自己更新でき、Web UI からも実行できます�
 - 別の AI IDE ではない
 - 単なるチャットラッパーではない
 - 単なるリモートターミナルクライアントではない
-- Claude Code、Codex、Gemini CLI、OpenClaw、Qwen の代替ではない
+- Claude Code、Codex、Antigravity CLI、OpenClaw、Qwen の代替ではない
 - それらを囲むメッセージング / 制御レイヤーである
 
 ## アーキテクチャ
@@ -264,11 +309,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Gemini CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode など)
         ↔ imcodes send (agent-to-agent)
 ```
 
-Daemon は開発マシン上で動作し、tmux による process-backed sessions と、SDK / network protocols による transport-backed sessions を管理します。また、runtime-scoped Memory、Send、Cron tools を対応 SDK provider に公開する managed MCP server も所有します。Server は各デバイスと daemon の間を中継します。データは自分のインフラに留まります。
+Daemon は開発マシンおよび NAT 配下の制御対象ノード上で動作し、tmux / ConPTY による process-backed sessions と、SDK・ACP・network protocols による transport-backed sessions（Claude Code SDK、Codex SDK、Antigravity CLI、OpenClaw gateway、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy）を管理します。また、runtime-scoped の Memory、Task Pairs、制御対象ノード/OCU、Cloud Docs、Send、Cron、Capability、エイリアス、ピン留め、音声ホットワード、P2P ツールを対応プロバイダーに公開する managed MCP server も所有します。Self-host Server は各デバイスと daemon 間の接続、Cloud Docs、4K リモートデスクトップストリームを中継します。データはすべて自分のインフラに留まります。
 
 ## インストール
 
@@ -369,11 +414,11 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - Windows（実験的、ConPTY 経由）
 - Node.js >= 22
 - Linux / macOS では tmux
-- Claude Code、Codex、Gemini CLI、OpenClaw、Qwen のいずれか
+- Claude Code（CLI または SDK）、Codex（CLI または SDK）、Antigravity CLI、OpenClaw、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy のいずれか 1 つ以上
 
 ## このプロジェクトについて
 
-個人プロジェクトです。私はほとんどコードを書いていません。ほぼ全てを [Claude Code](https://github.com/anthropics/claude-code) が構築し、[Codex](https://github.com/openai/codex) と [Gemini CLI](https://github.com/google-gemini/gemini-cli) も重要な貢献をしています。
+個人プロジェクトです。私はほとんどコードを書いていません。ほぼ全てを [Claude Code](https://github.com/anthropics/claude-code) が構築し、[Codex](https://github.com/openai/codex) と Antigravity CLI も重要な貢献をしています。
 
 ## 免責事項
 

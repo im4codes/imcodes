@@ -593,17 +593,16 @@ describe('pair_create end to end with no pool', () => {
 });
 
 describe('terminology is locked into the contract', () => {
-  it('the Brain marker contract and the MCP descriptions say a sub-session/sub-agent is an IM.codes sub-session, never a built-in agent', async () => {
-    const { buildTaskPairMarkerContract, TASK_PAIR_SUBSESSION_TERMINOLOGY, TASK_PAIR_SUBSESSION_TERM_SHORT, TASK_PAIR_NATIVE_COLLABORATION_RULE } = await import('../../../shared/task-pair.js');
+  it('the Brain marker contract and pair_create say a sub-session/sub-agent is an IM.codes sub-session, never a built-in agent', async () => {
+    const { buildTaskPairMarkerContract, TASK_PAIR_SUBSESSION_TERMINOLOGY, TASK_PAIR_NATIVE_COLLABORATION_RULE } = await import('../../../shared/task-pair.js');
     const { MEMORY_MCP_TOOL_CONTRACTS } = await import('../../../shared/memory-mcp-contracts.js');
     const contract = buildTaskPairMarkerContract();
     expect(contract).toContain(TASK_PAIR_SUBSESSION_TERMINOLOGY);
-    expect(TASK_PAIR_SUBSESSION_TERMINOLOGY).toMatch(/create a sub-session/);
+    expect(contract).toMatch(/create a sub-session/);
     expect(TASK_PAIR_SUBSESSION_TERMINOLOGY).toMatch(/create a sub-agent/);
     expect(TASK_PAIR_SUBSESSION_TERMINOLOGY).toMatch(/NEVER a provider built-in agent/);
     expect(TASK_PAIR_NATIVE_COLLABORATION_RULE).toContain('read-only research and analysis');
-    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE].description).toContain(TASK_PAIR_SUBSESSION_TERM_SHORT);
-    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE].description).toContain(TASK_PAIR_SUBSESSION_TERM_SHORT);
+    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE].description).toContain('IM.codes sub-sessions');
     expect(contract).toContain('With an empty or unconfigured pool');
     expect(contract).not.toContain('never invent a default');
   });

@@ -7,6 +7,9 @@ import {
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import { REMOTE_DESKTOP_GUEST_AUTH_ERROR } from '../../../shared/remote-desktop-access.js';
+import type { AuthErrorCode } from '../../../shared/auth-error-codes.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { hasChangedClientIdentity } from '../security/authorization.js';
 import {
   canCompleteStepUpChallenge,
   claimVerifiedNativeStepUpGrant,
@@ -17,18 +20,18 @@ import {
   loadStepUpChallenge,
   nativeShellIssuer,
   resolveBrowserAccountSession,
-  resolveNativeShellSession,
   revokeNativeShellSession,
   revokeNativeShellSessionsForAccount,
   storeStepUpChallenge,
   validateStepUpDeadline,
   validateStepUpRequestId,
   verifyNativeStepUpChallenge,
-  type AccountSession,
+  type AccountSessionResolution,
   type StepUpChallengeRow,
   issueNativeAuthorizationCode,
 } from '../services/remote-desktop-account-auth.js';
-import { resolveRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
+import { resolveNativeOnlyAccountSessionOutcome, resolveRemoteDesktopAccountSessionOutcome } from './remote-desktop-account-session.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 
 type RouteEnv = { Bindings: Env };
 
@@ -92,25 +95,26 @@ function toWebAuthnCredential(credential: StoredCredential) {
 }
 
 function webAuthnRpInfo(c: Context<RouteEnv>): { rpId: string; origin: string } {
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? '';
-  const scheme = c.env.NODE_ENV === 'production' ? 'https' : 'http';
-  const host = resolvedHost || 'localhost';
-  return {
-    rpId: c.env.WEBAUTHN_RP_ID ?? host.split(':')[0],
-    origin: `${scheme}://${host}`,
-  };
+  return resolveWebAuthnRpInfo(c);
 }
 
-async function browserSession(c: Context<RouteEnv>): Promise<AccountSession | null> {
-  return resolveBrowserAccountSession(
+async function browserSessionOutcome(c: Context<RouteEnv>): Promise<AccountSessionResolution> {
+  let denied: AuthErrorCode | undefined;
+  const session = await resolveBrowserAccountSession(
     c.env.DB,
     c.env.JWT_SIGNING_KEY,
     c.req.header('cookie'),
+    Date.now(),
+    (code) => { denied = code; },
   );
+  if (session && hasChangedClientIdentity(c, session.userId)) {
+    return { session: null, identityChanged: true };
+  }
+  return session ? { session } : { session: null, ...(denied ? { denied } : {}) };
 }
 
-async function requestAccountSession(c: Context<RouteEnv>): Promise<AccountSession | null> {
-  return resolveRemoteDesktopAccountSession(c);
+async function requestAccountSessionOutcome(c: Context<RouteEnv>): Promise<AccountSessionResolution> {
+  return resolveRemoteDesktopAccountSessionOutcome(c);
 }
 
 async function listCredentials(c: Context<RouteEnv>, userId: string): Promise<Array<{
@@ -144,7 +148,14 @@ remoteDesktopAccountAuthRoutes.get('/native/authorize', async (c) => {
     || !isAllowedNativeRedirect(parsed.data.client_id, parsed.data.redirect_uri)) {
     return c.json({ error: 'invalid_authorization_request' }, 400);
   }
-  const accountSession = await browserSession(c);
+  const sessionOutcome = await browserSessionOutcome(c);
+  if (sessionOutcome.identityChanged) {
+    return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  }
+  if (sessionOutcome.denied) {
+    return c.json({ error: sessionOutcome.denied }, 403);
+  }
+  const accountSession = sessionOutcome.session;
   if (!accountSession) {
     return c.json({ error: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED }, 401);
   }
@@ -185,25 +196,28 @@ remoteDesktopAccountAuthRoutes.post('/native/exchange', async (c) => {
 });
 
 remoteDesktopAccountAuthRoutes.post('/native/session/revoke', async (c) => {
-  const session = await resolveNativeShellSession(
-    c.env.DB,
-    c.req.header('authorization'),
-    nativeShellIssuer(c.env.SERVER_URL),
-  );
-  if (!session) return c.json({ error: 'unauthorized' }, 401);
-  await revokeNativeShellSession(c.env.DB, session);
+  const outcome = await resolveNativeOnlyAccountSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
+  if (!outcome.session) return c.json({ error: 'unauthorized' }, 401);
+  await revokeNativeShellSession(c.env.DB, outcome.session);
   return c.json({ ok: true });
 });
 
 remoteDesktopAccountAuthRoutes.post('/native/sessions/revoke', async (c) => {
-  const session = await browserSession(c);
-  if (!session) return c.json({ error: 'unauthorized' }, 401);
-  const revoked = await revokeNativeShellSessionsForAccount(c.env.DB, session);
+  const outcome = await browserSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
+  if (!outcome.session) return c.json({ error: 'unauthorized' }, 401);
+  const revoked = await revokeNativeShellSessionsForAccount(c.env.DB, outcome.session);
   return c.json({ ok: true, revoked });
 });
 
 remoteDesktopAccountAuthRoutes.post('/step-up/begin', async (c) => {
-  const session = await requestAccountSession(c);
+  const outcome = await requestAccountSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
+  const session = outcome.session;
   if (!session) return c.json({ error: 'unauthorized' }, 401);
   const parsed = stepUpBeginSchema.safeParse(await c.req.json().catch(() => null));
   const now = Date.now();
@@ -247,7 +261,10 @@ remoteDesktopAccountAuthRoutes.post('/step-up/begin', async (c) => {
 
 remoteDesktopAccountAuthRoutes.get('/step-up/:challengeId/options', async (c) => {
   const challenge = await loadStepUpChallenge(c.env.DB, c.req.param('challengeId'));
-  const session = await browserSession(c);
+  const sessionOutcome = await browserSessionOutcome(c);
+  if (sessionOutcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (sessionOutcome.denied) return c.json({ error: sessionOutcome.denied }, 403);
+  const session = sessionOutcome.session;
   if (!challenge || !session || !canCompleteStepUpChallenge(challenge, session)) {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
   }
@@ -259,7 +276,10 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete', async (c) => {
   const parsed = stepUpCompleteSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: 'invalid_step_up_challenge' }, 400);
   const challenge = await loadStepUpChallenge(c.env.DB, parsed.data.challengeId);
-  const completingSession = await browserSession(c);
+  const sessionOutcome = await browserSessionOutcome(c);
+  if (sessionOutcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (sessionOutcome.denied) return c.json({ error: sessionOutcome.denied }, 403);
+  const completingSession = sessionOutcome.session;
   if (!challenge || challenge.account_session_kind !== 'web' || !completingSession
     || !canCompleteStepUpChallenge(challenge, completingSession)) {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
@@ -309,7 +329,10 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete-native', async (c) => {
   const parsed = stepUpCompleteSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: 'invalid_step_up_challenge' }, 400);
   const challenge = await loadStepUpChallenge(c.env.DB, parsed.data.challengeId);
-  const completingSession = await browserSession(c);
+  const sessionOutcome = await browserSessionOutcome(c);
+  if (sessionOutcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (sessionOutcome.denied) return c.json({ error: sessionOutcome.denied }, 403);
+  const completingSession = sessionOutcome.session;
   if (!challenge || challenge.account_session_kind !== 'native' || !completingSession
     || !canCompleteStepUpChallenge(challenge, completingSession)) {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
@@ -357,17 +380,15 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete-native', async (c) => {
 });
 
 remoteDesktopAccountAuthRoutes.post('/step-up/native/claim', async (c) => {
-  const accountSession = await resolveNativeShellSession(
-    c.env.DB,
-    c.req.header('authorization'),
-    nativeShellIssuer(c.env.SERVER_URL),
-  );
+  const outcome = await resolveNativeOnlyAccountSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
   const parsed = nativeStepUpClaimSchema.safeParse(await c.req.json().catch(() => null));
-  if (!accountSession || !parsed.success) {
+  if (!outcome.session || !parsed.success) {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
   }
   const grant = await claimVerifiedNativeStepUpGrant(c.env.DB, {
-    accountSession,
+    accountSession: outcome.session,
     challengeId: parsed.data.challengeId,
   }).catch(() => null);
   if (!grant) return c.json({ error: 'step_up_pending' }, 409);

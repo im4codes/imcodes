@@ -6,6 +6,7 @@ import {
   utf8ExecEnvironment,
 } from '../../src/node/exec-runner.js';
 import {
+  REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
   REMOTE_EXEC_MAX_CHUNK_BYTES,
   REMOTE_EXEC_MAX_OUTPUT_BYTES,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
@@ -26,12 +27,13 @@ describe('runRemoteExec', () => {
     expect(r.timedOut).toBeUndefined();
   });
 
-  it('arms the 900 second default process timeout when timeoutMs is omitted', async () => {
+  it('arms the 1800 second default process timeout when timeoutMs is omitted', async () => {
     const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
     try {
       const r = await runRemoteExec({ requestId: 'default-timeout', command: 'echo default', shell: SH });
       expect(r.ok).toBe(true);
-      expect(timeoutSpy.mock.calls.some(([, delay]) => delay === 900_000)).toBe(true);
+      expect(REMOTE_EXEC_DEFAULT_TIMEOUT_MS).toBe(1_800_000);
+      expect(timeoutSpy.mock.calls.some(([, delay]) => delay === REMOTE_EXEC_DEFAULT_TIMEOUT_MS)).toBe(true);
     } finally {
       timeoutSpy.mockRestore();
     }

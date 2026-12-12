@@ -19,7 +19,7 @@ import {
   REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
 } from '../../shared/remote-desktop-worker.js';
 import { buildPosixControlledNodeUpgradeScript } from '../../src/node/posix-upgrade-script.js';
-import { posixUpgradeHealthWaitScript } from '../../src/node/upgrade-health-script.js';
+import { posixUpgradeHealthWaitScript, posixUpgradePrimitivesScript } from '../../src/node/upgrade-health-script.js';
 import { reconcilePreviousUpgrade } from '../../src/node/upgrade-result.js';
 import { createHash } from 'node:crypto';
 import { FAKE_STUBS, LAUNCHCTL, SYSTEMCTL, marker } from './posix-upgrade-fakes.js';
@@ -569,6 +569,36 @@ describe.skipIf(posixOnly)('POSIX self-upgrade transaction (generated script und
     expect((await run(rig, script)).code).toBe(0);
     expect(await text(rig.unit)).toBe(before);
     expect(script).not.toMatch(/systemctl (enable|disable|edit|mask)/);
+  });
+
+  it('imcodes_lease_read_at accepts compact, pretty-printed spaced, and large-PID/13-digit-timestamp JSON on linux & darwin', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-lease-sed-'));
+    roots.push(dir);
+    for (const platform of ['linux', 'darwin'] as const) {
+      const primitives = posixUpgradePrimitivesScript({
+        platform,
+        linuxUnit: 'edge-ctl.service',
+        macosLabel: 'cc.imcodes.node',
+      });
+      for (const [label, json, expectedAt] of [
+        ['compact', `{"version":1,"pid":${pidA},"updatedAt":1796671832935}\n`, '1796671832935'],
+        ['pretty_spaced', `{\n  "version": 1,\n  "pid": ${pidA},\n  "updatedAt": 1796671832935\n}\n`, '1796671832935'],
+        ['tab_spaced', `{\n  "version":\t1,\n  "pid":\t${pidA},\n  "updatedAt":\t1796671832999\n}\n`, '1796671832999'],
+      ] as const) {
+        const leaseFile = join(dir, `${platform}-${label}.json`);
+        await writeFile(leaseFile, json);
+        const probe = `${primitives}\nimcodes_service_pid() { echo ${pidA}; }\nIMCODES_STARTED_AT_MS=1796671800000\nimcodes_lease_read_at '${leaseFile}'\n`;
+        const { stdout } = await execFileAsync('/bin/sh', ['-c', probe]);
+        expect(stdout.trim()).toBe(expectedAt);
+      }
+
+      // Large 7-digit PID + 13-digit epoch ms timestamp boundary
+      const largeLease = join(dir, `${platform}-large.json`);
+      await writeFile(largeLease, '{\n  "version": 1,\n  "pid": 4194304,\n  "updatedAt": 1896671832935\n}\n');
+      const largeProbe = `${primitives}\nimcodes_service_pid() { echo 4194304; }\nimcodes_pid_alive() { return 0; }\nIMCODES_STARTED_AT_MS=1796671800000\nimcodes_lease_read_at '${largeLease}'\n`;
+      const { stdout: largeOut } = await execFileAsync('/bin/sh', ['-c', largeProbe]);
+      expect(largeOut.trim()).toBe('1896671832935');
+    }
   });
 });
 

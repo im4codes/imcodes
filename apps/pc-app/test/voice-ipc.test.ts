@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/speech-models.js';
 import {
   createPcAppVoiceController,
+  normalizePcAppVoiceHotwordsContext,
   PC_APP_VOICE_CHANNELS,
   resolvePrivacySettingsUrl,
   type PcAppIpcInvokeEventLike,
@@ -947,7 +948,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     }
   });
 
-  it('uses 12_000ms stop drain timeout for MLX helpers, 2_200ms for system helpers, and immediate SIGTERM on abort=true', async () => {
+  it('uses 45_000ms stop drain timeout for Qwen helpers (including slow >12s final re-decode), 2_200ms for system helpers, and immediate SIGTERM on abort=true', async () => {
     const weights = Buffer.from('mlx-drain-weights');
     const sha = createHash('sha256').update(weights).digest('hex');
     const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
@@ -1010,7 +1011,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       await sysStop;
       expect(children[0].kill).toHaveBeenCalledWith('SIGTERM');
 
-      // 2. Ready MLX helper drains for 12_000ms (does NOT SIGTERM at 2_200ms or 5_000ms)
+      // 2. Ready Qwen MLX helper drains past 12_000ms (receives slow 25_000ms final exit cleanly without SIGTERM)
       vi.useRealTimers();
       await voice.setSpeechModel('qwen3-0.6b');
       await vi.waitFor(async () => {
@@ -1021,19 +1022,17 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
       const mlxStop = voice.stopListening({ abort: false });
       expect(children[1].stdin.write).toHaveBeenCalledWith('stop\n');
-      await vi.advanceTimersByTimeAsync(2_500);
+      await vi.advanceTimersByTimeAsync(25_000);
       expect(children[1].kill).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(2_500);
-      expect(children[1].kill).not.toHaveBeenCalled();
-      // Emitting natural final exit at 5.0s resolves without SIGTERM
+      // Emitting natural final exit at 25.0s resolves without SIGTERM
       children[1].emit('exit', 0);
       await mlxStop;
       expect(children[1].kill).not.toHaveBeenCalled();
 
-      // 3. Hung MLX helper is still SIGTERM-killed at 12_000ms
+      // 3. Hung Qwen MLX helper is still bounded and SIGTERM-killed at 45_000ms
       expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
       const mlxHungStop = voice.stopListening({ abort: false });
-      await vi.advanceTimersByTimeAsync(11_900);
+      await vi.advanceTimersByTimeAsync(44_900);
       expect(children[2].kill).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(150);
       await mlxHungStop;
@@ -1180,6 +1179,8 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     const pasteStart = swiftSrc.indexOf('func runPasteCommand(args: [String])');
     const pasteBody = swiftSrc.slice(pasteStart, swiftSrc.indexOf('private extension Int32', pasteStart));
     expect(pasteBody).toContain('let trusted = AXIsProcessTrustedWithOptions(options)');
+    expect(pasteBody).toContain('var postTrusted = CGPreflightPostEventAccess()');
+    expect(pasteBody).toContain('CGRequestPostEventAccess()');
     expect(pasteBody).not.toContain('CGEventSource(stateID: .hidSystemState)');
     expect(pasteBody).toContain('CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)');
     expect(pasteBody).toContain('down.flags = []');
@@ -1189,8 +1190,32 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     expect(pasteBody).toContain('retUp.flags = []');
     expect(pasteBody).toContain('waitForModifierRelease()');
     expect(pasteBody).toContain('if !trusted {');
+    expect(pasteBody).toContain('if !postTrusted {');
     expect(pasteBody).toContain('emitJson(["type": "error", "code": "accessibility_denied"])');
-    expect(pasteBody).toContain('emitJson(["type": "ok", "length": utf16.count, "trusted": true])');
+    expect(pasteBody).toContain('let pastePostEventSettleMicroseconds: useconds_t = 150_000');
+    expect(pasteBody).toContain('if postedEvent {\n    usleep(pastePostEventSettleMicroseconds)\n  }');
+    const emptyGuardIdx = pasteBody.indexOf('if utf16.isEmpty && !sendEnter {');
+    const emptyReturnIdx = pasteBody.indexOf('return 0', emptyGuardIdx);
+    const modifierWaitIdx = pasteBody.indexOf('waitForModifierRelease()');
+    const unicodeLoopIdx = pasteBody.indexOf('while offset < utf16.count {');
+    const unicodeUpPostIdx = pasteBody.indexOf('up.post(tap: .cghidEventTap)');
+    const unicodePostedIdx = pasteBody.indexOf('postedEvent = true', unicodeUpPostIdx);
+    const sendEnterIdx = pasteBody.indexOf('if sendEnter {');
+    const retUpPostIdx = pasteBody.indexOf('retUp.post(tap: .cghidEventTap)');
+    const retPostedIdx = pasteBody.indexOf('postedEvent = true', retUpPostIdx);
+    const postSettleIdx = pasteBody.indexOf('if postedEvent {');
+    const finalOkIdx = pasteBody.indexOf('emitJson(["type": "ok", "length": utf16.count, "trusted": true])');
+    expect(emptyGuardIdx).toBeGreaterThan(-1);
+    expect(emptyReturnIdx).toBeGreaterThan(emptyGuardIdx);
+    expect(modifierWaitIdx).toBeGreaterThan(emptyReturnIdx);
+    expect(unicodeLoopIdx).toBeGreaterThan(modifierWaitIdx);
+    expect(unicodeUpPostIdx).toBeGreaterThan(unicodeLoopIdx);
+    expect(unicodePostedIdx).toBeGreaterThan(unicodeUpPostIdx);
+    expect(sendEnterIdx).toBeGreaterThan(unicodePostedIdx);
+    expect(retUpPostIdx).toBeGreaterThan(sendEnterIdx);
+    expect(retPostedIdx).toBeGreaterThan(retUpPostIdx);
+    expect(postSettleIdx).toBeGreaterThan(retPostedIdx);
+    expect(finalOkIdx).toBeGreaterThan(postSettleIdx);
     expect(pasteBody).not.toContain('"trusted": trusted');
 
     const detectorStart = swiftSrc.indexOf('final class ShiftDoubleTapDetector');
@@ -1663,6 +1688,16 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
       spawnHelper: () => {
         const proc = createFakeChildProcess();
+        const origWrite = proc.stdin.write;
+        proc.stdin.write = vi.fn((chunk: unknown) => {
+          const text = typeof chunk === 'string' ? chunk : String(chunk);
+          if (text.includes('"cmd":"abort"')) {
+            queueMicrotask(() => {
+              proc.stdout.emit('data', '{"type":"end"}\n');
+            });
+          }
+          return origWrite(chunk);
+        }) as unknown as typeof proc.stdin.write;
         spawned.push(proc);
         return proc as unknown as ChildProcess;
       },
@@ -1787,6 +1822,16 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
       spawnHelper: () => {
         const proc = createFakeChildProcess();
+        const origWrite = proc.stdin.write;
+        proc.stdin.write = vi.fn((chunk: unknown) => {
+          const text = typeof chunk === 'string' ? chunk : String(chunk);
+          if (text.includes('"cmd":"abort"')) {
+            queueMicrotask(() => {
+              proc.stdout.emit('data', '{"type":"end"}\n');
+            });
+          }
+          return origWrite(chunk);
+        }) as unknown as typeof proc.stdin.write;
         spawned.push(proc);
         return proc as unknown as ChildProcess;
       },
@@ -1908,6 +1953,16 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
       spawnHelper: () => {
         const proc = createFakeChildProcess();
+        const origWrite = proc.stdin.write;
+        proc.stdin.write = vi.fn((chunk: unknown) => {
+          const text = typeof chunk === 'string' ? chunk : String(chunk);
+          if (text.includes('"cmd":"abort"')) {
+            queueMicrotask(() => {
+              proc.stdout.emit('data', '{"type":"end"}\n');
+            });
+          }
+          return origWrite(chunk);
+        }) as unknown as typeof proc.stdin.write;
         spawned.push(proc);
         return proc as unknown as ChildProcess;
       },
@@ -2101,7 +2156,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     writeFileSync(mlxBin, '#!/bin/sh\necho ready\n', { mode: 0o755 });
 
     const { normalizePcAppDeviceName } = await import('../src/voice-ipc.js');
-    expect(normalizePcAppDeviceName('  KOCA’s MacBook Pro (1118)\n ')).toBe('KOCA’s MacBook Pro (1118)');
+    expect(normalizePcAppDeviceName('  DEV’s MacBook Pro (1118)\n ')).toBe('DEV’s MacBook Pro (1118)');
     expect(normalizePcAppDeviceName('DESKTOP-TVO1KU1.local')).toBe('DESKTOP-TVO1KU1');
     expect(normalizePcAppDeviceName('mac-studio.lan')).toBe('mac-studio');
     expect(normalizePcAppDeviceName('localhost')).toBeUndefined();
@@ -2134,11 +2189,11 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     });
     const unsub = voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
     const infoP = voice.getRemoteProviderInfo();
-    resolveName('  KOCA’s MacBook Pro (1118).local\t');
+    resolveName('  DEV’s MacBook Pro (1118).local\t');
     const info = await infoP;
     expect(info).toMatchObject({
       model: 'qwen3-1.7b',
-      deviceName: 'KOCA’s MacBook Pro (1118)',
+      deviceName: 'DEV’s MacBook Pro (1118)',
       hostname: 'm3-workstation',
       localServerId: 'srv-bound-1',
       ready: true,
@@ -2148,7 +2203,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
         expect.objectContaining({
           type: 'provider.info',
           info: expect.objectContaining({
-            deviceName: 'KOCA’s MacBook Pro (1118)',
+            deviceName: 'DEV’s MacBook Pro (1118)',
             hostname: 'm3-workstation',
             localServerId: 'srv-bound-1',
           }),
@@ -2666,5 +2721,1192 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     expect(darwinVoice.getSpeechModelStatusSync().mlxSupported).toBe(true);
     expect(await darwinVoice.getRemoteProviderInfo()).not.toBeNull();
     await darwinVoice.dispose();
+  });
+
+  it('forwards per-utterance hotwords to local and remote MLX commands without modifying hotwords.txt or leaking across sessions', async () => {
+    expect(normalizePcAppVoiceHotwordsContext(['  IM.codes\u0000 ', 'im.codes', 'worktree', ''])).toBe('IM.codes, worktree');
+    const longTerms = Array.from({ length: 80 }, (_, i) => `Term_${i}_${'a'.repeat(30)}`);
+    const boundedCtx = normalizePcAppVoiceHotwordsContext(longTerms)!;
+    expect(boundedCtx.length).toBeLessThanOrEqual(1000);
+    expect(boundedCtx.split(', ').length).toBeLessThanOrEqual(60);
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-voice-hotwords-'));
+    let voice: ReturnType<typeof createPcAppVoiceController> | null = null;
+    try {
+      const weights = Buffer.alloc(10, 1);
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'aufklarer/test-0.6b',
+          revision: 'rev06',
+          files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'aufklarer/test-1.7b',
+          revision: 'rev17',
+          files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+      const modelDir = path.join(tempDir, 'speech-models', '1.7b');
+      mkdirSync(modelDir, { recursive: true });
+      writeFileSync(path.join(modelDir, 'config.json'), weights);
+      const hotwordsFilePath = path.join(modelDir, 'hotwords.txt');
+      writeFileSync(hotwordsFilePath, 'StaticOne\nStaticTwo\n', 'utf8');
+      writeFileSync(path.join(tempDir, 'speech-model.json'), JSON.stringify({ version: 1, model: 'qwen3-1.7b' }));
+
+      const mlxBin = path.join(tempDir, 'imcodes-speech-mlx');
+      writeFileSync(mlxBin, '#!/bin/sh\necho ready\n', { mode: 0o755 });
+
+      const spawnedProcs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+      const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, ...args: unknown[]) => Promise<unknown> | unknown>();
+      const mainWc = { id: 'main-wc' };
+      const trustedEv: PcAppIpcInvokeEventLike = { sender: mainWc, senderFrame: { url: 'https://app.im.codes/' } };
+
+      voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir: tempDir,
+        speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+        mlxHelperPath: mlxBin,
+        useResidentMlxWorker: true,
+        isMlxSupported: () => true,
+        isMainWebContents: (s) => s === mainWc,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: async () => true,
+        runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
+        spawnHelper: () => {
+          const p = createFakeChildProcess();
+          spawnedProcs.push(p);
+          return p as unknown as ChildProcess;
+        },
+        manifests,
+        resolveDeviceName: () => null,
+      });
+      voice.registerIpc({
+        handle: (ch, fn) => handlers.set(ch, fn),
+        removeHandler: (ch) => handlers.delete(ch),
+      });
+
+      // Wait for resident worker spawn & emit ready
+      await voice.warmSelectedSpeechModel();
+      await vi.waitFor(() => {
+        expect(spawnedProcs).toHaveLength(1);
+      });
+      const proc = spawnedProcs[0]!;
+      proc.stdout.emit('data', '{"type":"ready","variant":"1.7b"}\n');
+
+      // 1) Local startListening passes structured hotwords array cleanly (keeping commas inside single term intact) and leaves hotwords.txt untouched
+      const localStart1 = await handlers.get(PC_APP_VOICE_CHANNELS.startListening)!(trustedEv, {
+        locale: 'zh-Hans',
+        hotwords: ['IM.codes', 'worktree', 'Codex, Claude'],
+      });
+      expect(localStart1).toEqual({ ok: true });
+      const start1Cmd = JSON.parse(String(proc.stdin.write.mock.calls.at(-1)?.[0]).trim());
+      expect(start1Cmd).toEqual({ cmd: 'start', locale: 'zh-Hans', hotwords: ['IM.codes', 'worktree', 'Codex, Claude'] });
+      proc.stdout.emit('data', '{"type":"end"}\n');
+      await voice.stopListening({ abort: true });
+
+      // 2) Next local startListening without hotwords does NOT inherit prior hotwords
+      const localStart2 = await handlers.get(PC_APP_VOICE_CHANNELS.startListening)!(trustedEv, { locale: 'en-US' });
+      expect(localStart2).toEqual({ ok: true });
+      const start2Cmd = JSON.parse(String(proc.stdin.write.mock.calls.at(-1)?.[0]).trim());
+      expect(start2Cmd).toEqual({ cmd: 'start', locale: 'en-US' });
+      proc.stdout.emit('data', '{"type":"end"}\n');
+      await voice.stopListening({ abort: true });
+
+      // 3) Remote session A with hotwords -> start_pcm carries structured hotwords array (preserving commas within a term)
+      const rem1 = await handlers.get(PC_APP_VOICE_CHANNELS.startRemoteSession)!(trustedEv, {
+        sessionId: 'rem-hw-1',
+        locale: 'zh-Hans',
+        hotwords: ['IM.codes', 'codex-sdk', 'Codex, Claude'],
+      });
+      expect(rem1).toEqual({ ok: true });
+      const rem1Cmd = JSON.parse(String(proc.stdin.write.mock.calls.at(-1)?.[0]).trim());
+      expect(rem1Cmd).toEqual({ cmd: 'start_pcm', locale: 'zh-Hans', hotwords: ['IM.codes', 'codex-sdk', 'Codex, Claude'] });
+      proc.stdout.emit('data', '{"type":"end"}\n');
+
+      // 4) Remote session B without hotwords -> zero leakage
+      const rem2 = await handlers.get(PC_APP_VOICE_CHANNELS.startRemoteSession)!(trustedEv, {
+        sessionId: 'rem-hw-2',
+        locale: 'en-US',
+      });
+      expect(rem2).toEqual({ ok: true });
+      const rem2Cmd = JSON.parse(String(proc.stdin.write.mock.calls.at(-1)?.[0]).trim());
+      expect(rem2Cmd).toEqual({ cmd: 'start_pcm', locale: 'en-US' });
+      proc.stdout.emit('data', '{"type":"end"}\n');
+
+      // 5) Remote session C with different hotwords Y -> sends Y without inheriting A or touching hotwords.txt
+      const rem3 = await handlers.get(PC_APP_VOICE_CHANNELS.startRemoteSession)!(trustedEv, {
+        sessionId: 'rem-hw-3',
+        locale: 'ja-JP',
+        hotwords: ['ProjectY'],
+      });
+      expect(rem3).toEqual({ ok: true });
+      const rem3Cmd = JSON.parse(String(proc.stdin.write.mock.calls.at(-1)?.[0]).trim());
+      expect(rem3Cmd).toEqual({ cmd: 'start_pcm', locale: 'ja-JP', hotwords: ['ProjectY'] });
+      proc.stdout.emit('data', '{"type":"end"}\n');
+
+      expect(readFileSync(hotwordsFilePath, 'utf8')).toBe('StaticOne\nStaticTwo\n');
+    } finally {
+      if (voice) await voice.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('delivers slow >12s resident Qwen final results for local and remote stop, emits a single end, and isolates win32 worker on abort during stop', async () => {
+    const weights = Buffer.from('slow-finalize-weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'aufklarer/test-slow-0.6b',
+        revision: 'slow06',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'aufklarer/test-slow-1.7b',
+        revision: 'slow17',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+
+    const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const sentEvents: PcAppVoiceEvent[] = [];
+    const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+    const voice = createPcAppVoiceController({
+      platform: 'win32',
+      arch: 'x64',
+      userDataDir: tempDir,
+      winSpeechHelperPath: 'C:\\IM.codes\\resources\\imcodes-speech-win.exe',
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (_ch, payload) => sentEvents.push(payload as PcAppVoiceEvent),
+      manifests,
+      mirrorOrigins: ['https://hf-mirror.com'],
+      fetchModel: async () => new Response(new Uint8Array(weights), { status: 200 }),
+      runHelperAsync: async (_bin, args) => {
+        if (args[0] === 'probe') {
+          return JSON.stringify({ ok: true, gpuName: 'CPU', vramMb: 0, provider: 'cpu', localAsrSupported: true });
+        }
+        return JSON.stringify([{ uid: 'mic-1', name: 'Mic', transport: 'usb', isDefault: true, isPhysical: true }]);
+      },
+      spawnHelper: () => {
+        const proc = createFakeChildProcess();
+        proc.kill = vi.fn(() => {
+          queueMicrotask(() => proc.emit('exit', 0));
+          return true;
+        }) as unknown as typeof proc.kill;
+        procs.push(proc);
+        queueMicrotask(() => {
+          proc.stdout.emit('data', '{"type":"ready","variant":"0.6b","provider":"cpu"}\n');
+        });
+        return proc as unknown as ChildProcess;
+      },
+    });
+    const unsubRemote = voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+
+    await voice.setSpeechModel('qwen3-0.6b');
+    await vi.waitFor(() => {
+      expect(procs).toHaveLength(1);
+    });
+    await vi.waitFor(async () => {
+      const status = await voice.getSpeechModelStatus();
+      expect(status.state).toBe('ready');
+    });
+
+    vi.useFakeTimers();
+    try {
+      expect(procs).toHaveLength(1);
+
+      // 1. Local resident stop delivers >12s final result (at 25_000ms) with exactly ONE end event
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      const localStopP = voice.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(sentEvents.filter((e) => e.type === 'end')).toHaveLength(0);
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"慢速整句重解","isFinal":true}\n');
+      procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+      await localStopP;
+      expect(sentEvents).toEqual([
+        { type: 'result', text: '慢速整句重解', isFinal: true },
+        { type: 'end' },
+      ]);
+
+      // 2. Remote provider stopRemoteSession also waits past 12_000ms and delivers 25_000ms final + single end
+      sentEvents.length = 0;
+      remoteEvents.length = 0;
+      expect(await voice.startRemoteSession({ sessionId: 'rem-slow-1', locale: 'zh-CN' })).toEqual({ ok: true });
+      const remStopP = voice.stopRemoteSession({ sessionId: 'rem-slow-1', abort: false });
+      await vi.advanceTimersByTimeAsync(25_000);
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"远程慢速整句","isFinal":true}\n');
+      procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+      await remStopP;
+      expect(remoteEvents.filter((e) => e.type === 'voice.session.result')).toEqual([
+        { type: 'voice.session.result', sessionId: 'rem-slow-1', text: '远程慢速整句', isFinal: true },
+      ]);
+      expect(remoteEvents.filter((e) => e.type === 'voice.session.end')).toHaveLength(1);
+
+      // 3. Abort DURING win32 in-flight stop immediately isolates & kills the worker, drops late result, and respawns clean worker
+      sentEvents.length = 0;
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      const inflightStopP = voice.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(500);
+      await voice.stopListening({ abort: true });
+      await inflightStopP;
+      expect(procs[0]!.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(sentEvents).toEqual([{ type: 'end' }]);
+
+      // Late stdout from terminated worker MUST NOT reach current or next utterance
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"迟到旧结果","isFinal":true}\n');
+      expect(sentEvents).toEqual([{ type: 'end' }]);
+
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(procs).toHaveLength(2);
+      procs[1]!.stdout.emit('data', '{"type":"end"}\n');
+      await voice.stopListening({ abort: true });
+    } finally {
+      unsubRemote();
+      vi.useRealTimers();
+      await voice.dispose();
+    }
+  });
+
+  it('isolates darwin resident worker across stop->abort->start and swallows delayed aborted end on immediate reuse', async () => {
+    const weights = Buffer.from('darwin-abort-reuse-weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'aufklarer/test-mac-0.6b',
+        revision: 'mac06',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'aufklarer/test-mac-1.7b',
+        revision: 'mac17',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+
+    const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const sentEvents: PcAppVoiceEvent[] = [];
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: tempDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+      isMlxSupported: () => true,
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (_ch, payload) => sentEvents.push(payload as PcAppVoiceEvent),
+      getMediaAccessStatus: () => 'granted',
+      manifests,
+      mirrorOrigins: ['https://hf-mirror.com'],
+      fetchModel: async () => new Response(new Uint8Array(weights), { status: 200 }),
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      spawnHelper: () => {
+        const proc = createFakeChildProcess();
+        procs.push(proc);
+        queueMicrotask(() => {
+          proc.stdout.emit('data', '{"type":"ready","variant":"0.6b"}\n');
+        });
+        return proc as unknown as ChildProcess;
+      },
+    });
+
+    await voice.setSpeechModel('qwen3-0.6b');
+    await vi.waitFor(() => {
+      expect(procs).toHaveLength(1);
+    });
+    await vi.waitFor(async () => {
+      expect((await voice.getSpeechModelStatus()).state).toBe('ready');
+    });
+
+    // A: start -> abort before stop (waits for old `end` BEFORE dispatching new start) -> old partial + end arrive -> reuses clean w0!
+    expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+    await voice.stopListening({ abort: true });
+    expect(procs[0]!.kill).not.toHaveBeenCalled();
+
+    sentEvents.length = 0;
+    procs[0]!.stdin.write.mockClear();
+    const restartP = voice.startListening({ locale: 'zh-CN' });
+    await Promise.resolve();
+    await Promise.resolve();
+    // New start MUST wait for old `end` before writing `cmd:start`!
+    expect(procs[0]!.stdin.write).not.toHaveBeenCalledWith(expect.stringContaining('"cmd":"start"'));
+    // Queued pre-abort partial AND terminating old `end` arrive together in one stdout chunk:
+    procs[0]!.stdout.emit('data', '{"type":"result","text":"旧取消残留","isFinal":false}\n{"type":"end"}\n');
+    expect(await restartP).toEqual({ ok: true });
+    expect(procs).toHaveLength(1);
+    expect(procs[0]!.stdin.write).toHaveBeenCalledWith('{"cmd":"start","locale":"zh-CN"}\n');
+    // New session starts, decodes final, and ends:
+    procs[0]!.stdout.emit('data', '{"type":"start"}\n{"type":"result","text":"新会话终解","isFinal":true}\n{"type":"end"}\n');
+    expect(sentEvents).toEqual([
+      { type: 'start' },
+      { type: 'result', text: '新会话终解', isFinal: true },
+      { type: 'end' },
+    ]);
+
+    // B: rapid double abort while waiting on unconfirmed aborted `end` -> cancels immediately without sending start!
+    // C: no old `end` recovery -> bounded timeout isolates unresponsive w0 & spawns fresh w1!
+    vi.useFakeTimers();
+    try {
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      await voice.stopListening({ abort: true });
+      sentEvents.length = 0;
+      procs[0]!.stdin.write.mockClear();
+      const pendingRestartP = voice.startListening({ locale: 'zh-CN' });
+      await vi.advanceTimersByTimeAsync(10);
+      await voice.stopListening({ abort: true });
+      expect(await pendingRestartP).toEqual({ ok: false, error: 'cancelled' });
+      expect(procs[0]!.stdin.write).not.toHaveBeenCalledWith(expect.stringContaining('"cmd":"start"'));
+
+      sentEvents.length = 0;
+      const recoverP = voice.startListening({ locale: 'zh-CN' });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await recoverP).toEqual({ ok: true });
+      expect(procs).toHaveLength(2);
+      expect(procs[0]!.stdin.write).toHaveBeenCalledWith('{"cmd":"shutdown"}\n');
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"超时旧worker残留","isFinal":true}\n{"type":"end"}\n');
+      procs[1]!.stdout.emit('data', '{"type":"start"}\n{"type":"result","text":"隔离恢复终解","isFinal":true}\n{"type":"end"}\n');
+      expect(sentEvents.filter((e) => e.type !== 'loading')).toEqual([
+        { type: 'start' },
+        { type: 'result', text: '隔离恢复终解', isFinal: true },
+        { type: 'end' },
+      ]);
+
+      // C2 (post-timeout reopen): abort without `end` -> timeout ALREADY fires BEFORE user calls startListening later -> MUST NOT bind old w1!
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      await voice.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(procs[1]!.stdin.write).toHaveBeenCalledWith('{"cmd":"shutdown"}\n');
+      sentEvents.length = 0;
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      expect(procs).toHaveLength(3);
+      procs[1]!.stdout.emit('data', '{"type":"result","text":"过期旧w1残留","isFinal":true}\n{"type":"end"}\n');
+      procs[2]!.stdout.emit('data', '{"type":"start"}\n{"type":"result","text":"超时后重开新final","isFinal":true}\n{"type":"end"}\n');
+      expect(sentEvents.filter((e) => e.type !== 'loading')).toEqual([
+        { type: 'start' },
+        { type: 'result', text: '超时后重开新final', isFinal: true },
+        { type: 'end' },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // D: start -> normal stop (in-flight final) -> abort -> immediate start -> spawns fresh worker w3 & ignores late w2 events
+    sentEvents.length = 0;
+    expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+    const pendingStopP = voice.stopListening({ abort: false });
+    await voice.stopListening({ abort: true });
+    await pendingStopP;
+    expect(procs[2]!.stdin.write).toHaveBeenCalledWith('{"cmd":"shutdown"}\n');
+
+    sentEvents.length = 0;
+    expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+    expect(procs).toHaveLength(4);
+    procs[2]!.stdout.emit('data', '{"type":"result","text":"老worker延迟终解","isFinal":true}\n{"type":"end"}\n');
+    procs[3]!.stdout.emit('data', '{"type":"start"}\n{"type":"result","text":"全新worker终解","isFinal":true}\n{"type":"end"}\n');
+    expect(sentEvents).toEqual([
+      { type: 'start' },
+      { type: 'result', text: '全新worker终解', isFinal: true },
+      { type: 'end' },
+    ]);
+
+    await voice.dispose();
+  });
+
+  it('supports linux ONNX helper with CUDA/CPU probe, resident serve, hotwords, and onnxruntime_unavailable degradation', async () => {
+    const weights = Buffer.from('linux-onnx-weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'csukuangfj2/test-linux-0.6b',
+        revision: 'linux06',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'ilmina/test-linux-1.7b',
+        revision: 'linux17',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+
+    const cudaDir = path.join(tempDir, 'linux-cuda');
+    mkdirSync(path.join(cudaDir, 'speech-models', '0.6b'), { recursive: true });
+    writeFileSync(path.join(cudaDir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+    writeFileSync(path.join(cudaDir, 'speech-models', '0.6b', '.verified-linux06'), '');
+
+    const spawnCalls: Array<{ bin: string; args: string[] }> = [];
+    const spawned: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const voice = createPcAppVoiceController({
+      platform: 'linux',
+      arch: 'x64',
+      userDataDir: cudaDir,
+      linuxSpeechHelperPath: '/opt/imcodes/imcodes-speech-linux',
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      manifests,
+      runHelperAsync: async (_bin, args) => {
+        if (args[0] === 'probe') {
+          return JSON.stringify({
+            ok: true,
+            gpuName: 'NVIDIA A100-SXM4-80GB',
+            vramMb: 81920,
+            provider: 'cuda',
+            cudaEligible: true,
+            localAsrSupported: true,
+          });
+        }
+        if (args[0] === 'devices') {
+          return JSON.stringify([{ uid: 'default', name: 'Pulse Default', transport: 'pulseaudio', isDefault: true, isPhysical: true }]);
+        }
+        return '[]';
+      },
+      spawnHelper: (bin, args) => {
+        spawnCalls.push({ bin, args });
+        const proc = createFakeChildProcess();
+        spawned.push(proc);
+        return proc as unknown as ChildProcess;
+      },
+    });
+
+    const status = await voice.getSpeechModelStatus();
+    expect(status.localAsrSupported).toBe(true);
+    expect(status.executionProvider).toBe('cuda');
+    expect(status.gpuName).toBe('NVIDIA A100-SXM4-80GB');
+    expect(status.vramMb).toBe(81920);
+    expect(await voice.getInputDevices()).toHaveLength(1);
+
+    const startRes = await voice.startRemoteSession({
+      sessionId: 'rem-linux-1',
+      locale: 'zh-CN',
+      hotwords: ['OpenClaw', 'Qwen3'],
+    });
+    expect(startRes).toEqual({ ok: true });
+    expect(spawnCalls[0]).toEqual({
+      bin: '/opt/imcodes/imcodes-speech-linux',
+      args: [
+        'serve',
+        '--model-dir',
+        path.join(cudaDir, 'speech-models', '0.6b'),
+        '--variant',
+        '0.6b',
+        '--provider',
+        'cuda',
+      ],
+    });
+    spawned[0]!.stdout.emit('data', '{"type":"ready","variant":"0.6b","provider":"cpu"}\n');
+    expect(voice.getSpeechModelStatusSync().executionProvider).toBe('cpu');
+    expect(spawned[0]!.stdin.write).toHaveBeenCalledWith(
+      expect.stringContaining('"hotwords":["OpenClaw","Qwen3"]'),
+    );
+
+    spawned[0]!.stdout.emit(
+      'data',
+      '{"type":"error","code":"onnxruntime_unavailable","message":"Built without ONNX Runtime support"}\n',
+    );
+    spawned[0]!.emit('exit', 1, null);
+    expect(voice.getSpeechModelStatusSync().localAsrSupported).toBe(false);
+    expect(voice.getSpeechModelStatusSync().state).toBe('unsupported');
+    expect(await voice.getRemoteProviderInfo()).toBeNull();
+    await voice.dispose();
+  });
+
+  it('forwards probe adapterIndex >= 1 to serve/listen while enforcing explicit CPU & <4GB policies, and passes dynamic hotwords only when present in single-shot ONNX listen', async () => {
+    const weights = Buffer.from('onnx-idx1-weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'csukuangfj2/test-0.6b',
+        revision: 'r1',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'ilmina/test-1.7b',
+        revision: 'r1',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+
+    // 1. Linux non-resident listen with GPU adapterIndex: 1 and back-to-back two utterances (only first has bilingual hotwords)
+    const linuxIdx1Dir = path.join(tempDir, 'linux-idx1');
+    mkdirSync(path.join(linuxIdx1Dir, 'speech-models', '0.6b'), { recursive: true });
+    writeFileSync(path.join(linuxIdx1Dir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+    writeFileSync(path.join(linuxIdx1Dir, 'speech-models', '0.6b', '.verified-r1'), '');
+
+    const linuxSpawns: Array<{ args: string[]; proc: ReturnType<typeof createFakeChildProcess> }> = [];
+    const linuxSingleShot = createPcAppVoiceController({
+      platform: 'linux',
+      arch: 'x64',
+      userDataDir: linuxIdx1Dir,
+      linuxSpeechHelperPath: '/opt/imcodes/imcodes-speech-linux',
+      useResidentMlxWorker: false,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      manifests,
+      runHelperAsync: async (_bin, args) => {
+        if (args[0] === 'probe') {
+          return JSON.stringify({
+            ok: true,
+            gpuName: 'NVIDIA A100-SXM4-80GB',
+            vramMb: 81920,
+            adapterIndex: 1,
+            provider: 'cuda',
+            cudaEligible: true,
+            localAsrSupported: true,
+          });
+        }
+        return '[]';
+      },
+      spawnHelper: (_bin, args) => {
+        const proc = createFakeChildProcess();
+        linuxSpawns.push({ args, proc });
+        return proc as unknown as ChildProcess;
+      },
+    });
+
+    const start1 = await linuxSingleShot.startListening({
+      locale: 'zh-CN',
+      hotwords: ['IM.codes', '陈伟', 'Claude, Code'],
+    });
+    expect(start1).toEqual({ ok: true });
+    expect(linuxSpawns).toHaveLength(1);
+    expect(linuxSpawns[0]!.args).toEqual([
+      'listen',
+      '--model-dir',
+      path.join(linuxIdx1Dir, 'speech-models', '0.6b'),
+      '--variant',
+      '0.6b',
+      '--provider',
+      'cuda',
+      '--device-id',
+      '1',
+      '--locale',
+      'zh-CN',
+      '--hotwords',
+      JSON.stringify(['IM.codes', '陈伟', 'Claude, Code']),
+    ]);
+    // Finish first utterance cleanly
+    const stop1 = linuxSingleShot.stopListening();
+    linuxSpawns[0]!.proc.emit('exit', 0, null);
+    await stop1;
+
+    // Second utterance with NO hotwords must NOT carry stale --hotwords, while still preserving --device-id 1
+    const start2 = await linuxSingleShot.startListening({ locale: 'en-US' });
+    expect(start2).toEqual({ ok: true });
+    expect(linuxSpawns).toHaveLength(2);
+    expect(linuxSpawns[1]!.args).toEqual([
+      'listen',
+      '--model-dir',
+      path.join(linuxIdx1Dir, 'speech-models', '0.6b'),
+      '--variant',
+      '0.6b',
+      '--provider',
+      'cuda',
+      '--device-id',
+      '1',
+      '--locale',
+      'en-US',
+    ]);
+    expect(linuxSpawns[1]!.args).not.toContain('--hotwords');
+    await linuxSingleShot.stopListening({ abort: true });
+    await linuxSingleShot.dispose();
+
+    // 2. Windows resident worker with adapterIndex: 1 & >=4GB -> passes --provider directml --device-id 1
+    const winIdx1Dir = path.join(tempDir, 'win-idx1');
+    mkdirSync(path.join(winIdx1Dir, 'speech-models', '0.6b'), { recursive: true });
+    writeFileSync(path.join(winIdx1Dir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+    writeFileSync(path.join(winIdx1Dir, 'speech-models', '0.6b', '.verified-r1'), '');
+
+    const winIdx1Spawns: string[][] = [];
+    const winIdx1Voice = createPcAppVoiceController({
+      platform: 'win32',
+      arch: 'x64',
+      userDataDir: winIdx1Dir,
+      winSpeechHelperPath: 'C:\\IM.codes\\imcodes-speech-win.exe',
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      manifests,
+      runHelperAsync: async () =>
+        JSON.stringify({
+          ok: true,
+          gpuName: 'AMD Radeon RX 7800 XT',
+          vramMb: 16384,
+          adapterIndex: 1,
+          provider: 'directml',
+          directmlEligible: true,
+          localAsrSupported: true,
+        }),
+      spawnHelper: (_bin, args) => {
+        winIdx1Spawns.push(args);
+        return createFakeChildProcess() as unknown as ChildProcess;
+      },
+    });
+    await winIdx1Voice.warmSelectedSpeechModel();
+    await vi.waitFor(() => {
+      expect(winIdx1Spawns).toHaveLength(1);
+    });
+    expect(winIdx1Spawns[0]).toEqual([
+      'serve',
+      '--model-dir',
+      path.join(winIdx1Dir, 'speech-models', '0.6b'),
+      '--variant',
+      '0.6b',
+      '--provider',
+      'directml',
+      '--device-id',
+      '1',
+    ]);
+    await winIdx1Voice.dispose();
+
+    // 3. Explicit cpu override on A100 adapterIndex: 1 and <4GB winProvider: 'directml' keep --provider cpu (no --device-id)
+    const winLowDir = path.join(tempDir, 'win-low-explicit');
+    mkdirSync(path.join(winLowDir, 'speech-models', '0.6b'), { recursive: true });
+    writeFileSync(path.join(winLowDir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+    writeFileSync(path.join(winLowDir, 'speech-models', '0.6b', '.verified-r1'), '');
+    const winLowSpawns: string[][] = [];
+    const winLowVoice = createPcAppVoiceController({
+      platform: 'win32',
+      arch: 'x64',
+      userDataDir: winLowDir,
+      winSpeechHelperPath: 'C:\\IM.codes\\imcodes-speech-win.exe',
+      winProvider: 'directml',
+      useResidentMlxWorker: false,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      manifests,
+      runHelperAsync: async () =>
+        JSON.stringify({
+          ok: true,
+          gpuName: 'NVIDIA GeForce GT 1030',
+          vramMb: 2048,
+          adapterIndex: 1,
+          provider: 'directml',
+          directmlEligible: false,
+          localAsrSupported: true,
+        }),
+      spawnHelper: (_bin, args) => {
+        winLowSpawns.push(args);
+        return createFakeChildProcess() as unknown as ChildProcess;
+      },
+    });
+    await winLowVoice.startListening({ hotwords: ['IM.codes', '陈伟'] });
+    expect(winLowSpawns[0]).toEqual([
+      'listen',
+      '--model-dir',
+      path.join(winLowDir, 'speech-models', '0.6b'),
+      '--variant',
+      '0.6b',
+      '--provider',
+      'cpu',
+      '--hotwords',
+      'IM.codes, 陈伟',
+    ]);
+    await winLowVoice.stopListening({ abort: true });
+    await winLowVoice.dispose();
+  });
+
+  it('preserves full-utterance finalization up to 44s inside the 45s finalize budget and recovers cleanly after mid-utterance capture disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('linux-ctrl-weights');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-ctrl-0.6b',
+          revision: 'ctrl1',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-ctrl-1.7b',
+          revision: 'ctrl17',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+
+      const dir = path.join(tempDir, 'ctrl-budget');
+      mkdirSync(path.join(dir, 'speech-models', '0.6b'), { recursive: true });
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', '.verified-ctrl1'), '');
+
+      const localEvents: PcAppVoiceEvent[] = [];
+      const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+      const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+
+      const voice = createPcAppVoiceController({
+        platform: 'linux',
+        arch: 'x64',
+        userDataDir: dir,
+        linuxSpeechHelperPath: '/opt/imcodes/imcodes-speech-linux',
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: (_ch, ev) => localEvents.push(ev),
+        manifests,
+        runHelperAsync: async (_bin, args) => {
+          if (args[0] === 'probe') {
+            return JSON.stringify({
+              ok: true,
+              gpuName: 'NVIDIA A100-SXM4-80GB',
+              vramMb: 81151,
+              adapterIndex: 0,
+              provider: 'cuda',
+              cudaEligible: true,
+              localAsrSupported: true,
+            });
+          }
+          return '[]';
+        },
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          procs.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+
+      // A. Remote serve session finalizing at 44s (inside 45s QWEN_LOCAL_FINALIZE_TIMEOUT_MS): must NOT abort/drop
+      expect(await voice.startRemoteSession({ sessionId: 'rem-44s', locale: 'zh-CN' })).toEqual({ ok: true });
+      expect(procs).toHaveLength(1);
+      procs[0]!.stdout.emit('data', '{"type":"ready","variant":"0.6b","provider":"cuda"}\n{"type":"start"}\n');
+      expect(voice.pushRemotePcm({ sessionId: 'rem-44s', pcmBase64: Buffer.alloc(640).toString('base64') })).toEqual({ ok: true });
+
+      const stopRemoteP = voice.stopRemoteSession({ sessionId: 'rem-44s' });
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(procs[0]!.kill).not.toHaveBeenCalled();
+      expect(procs[0]!.stdin.write).not.toHaveBeenCalledWith('{"cmd":"abort"}\n');
+
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"完整无前缀长句终解","isFinal":true}\n{"type":"end"}\n');
+      expect(await stopRemoteP).toEqual({ ok: true });
+      expect(remoteEvents).toContainEqual({
+        type: 'voice.session.result',
+        sessionId: 'rem-44s',
+        text: '完整无前缀长句终解',
+        isFinal: true,
+      });
+      expect(remoteEvents).toContainEqual({ type: 'voice.session.end', sessionId: 'rem-44s' });
+      expect(remoteEvents.some((e) => e.type === 'voice.session.error')).toBe(false);
+
+      // B. Local serve session finalizing at 44s on the SAME resident worker: no abort/drop
+      localEvents.length = 0;
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      expect(procs).toHaveLength(1);
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopLocalP = voice.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(procs[0]!.kill).not.toHaveBeenCalled();
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"本地长句终解","isFinal":true}\n{"type":"end"}\n');
+      await stopLocalP;
+      expect(localEvents).toContainEqual({ type: 'result', text: '本地长句终解', isFinal: true });
+      expect(localEvents).toContainEqual({ type: 'end' });
+
+      // C. Mid-utterance mic disconnect (error + tail final + single end without stop) keeps worker reusable
+      localEvents.length = 0;
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit(
+        'data',
+        '{"type":"start"}\n{"type":"error","code":"audio_capture_failed","stage":"mic","message":"Audio input stream disconnected"}\n{"type":"result","text":"断流前语音","isFinal":true}\n{"type":"end"}\n',
+      );
+      expect(localEvents).toContainEqual(expect.objectContaining({ type: 'error', code: 'audio_capture_failed' }));
+      expect(localEvents).toContainEqual({ type: 'result', text: '断流前语音', isFinal: true });
+      expect(localEvents.filter((e) => e.type === 'end')).toHaveLength(1);
+
+      localEvents.length = 0;
+      expect(await voice.startListening({ locale: 'zh-CN' })).toEqual({ ok: true });
+      expect(procs).toHaveLength(1);
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopNextP = voice.stopListening({ abort: false });
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"恢复后下一句","isFinal":true}\n{"type":"end"}\n');
+      await stopNextP;
+      expect(localEvents).toContainEqual({ type: 'result', text: '恢复后下一句', isFinal: true });
+
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('emits busy=false when local dictation ends and drains stopRequested remote session before busy rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('weights-busy-drain');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-ctrl-0.6b',
+          revision: 'ctrl1',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-ctrl-1.7b',
+          revision: 'ctrl17',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+
+      const dir = path.join(tempDir, 'busy-drain');
+      mkdirSync(path.join(dir, 'speech-models', '0.6b'), { recursive: true });
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', '.verified-ctrl1'), '');
+
+      const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+      const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+
+      const voice = createPcAppVoiceController({
+        platform: 'linux',
+        arch: 'x64',
+        userDataDir: dir,
+        linuxSpeechHelperPath: '/opt/imcodes/imcodes-speech-linux',
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: async () => true,
+        manifests,
+        runHelperAsync: async (_bin, args) => {
+          if (args[0] === 'probe') {
+            return JSON.stringify({
+              ok: true,
+              gpuName: 'NVIDIA A100-SXM4-80GB',
+              vramMb: 81151,
+              adapterIndex: 0,
+              provider: 'cuda',
+              cudaEligible: true,
+              localAsrSupported: true,
+            });
+          }
+          return '[]';
+        },
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          procs.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+      await voice.setSpeechModel('qwen3-0.6b');
+      await voice.getRemoteProviderInfo();
+
+      // 1. Local resident worker start emits busy=true and end emits busy=false
+      remoteEvents.length = 0;
+      expect(await voice.startListening({ source: 'global', onEvent: () => {} })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"ready","variant":"0.6b","provider":"cuda"}\n{"type":"start"}\n');
+      expect(remoteEvents).toContainEqual(
+        expect.objectContaining({ type: 'provider.info', info: expect.objectContaining({ busy: true }) }),
+      );
+      const stopLocalP = voice.stopListening({ abort: false, source: 'global' });
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"本地说完","isFinal":true}\n{"type":"end"}\n');
+      await stopLocalP;
+      expect(remoteEvents).toContainEqual(
+        expect.objectContaining({ type: 'provider.info', info: expect.objectContaining({ busy: false }) }),
+      );
+
+      // 2. While rem-drain-1 has stopRequested=true, rem-drain-2 waits boundedly and succeeds once rem-drain-1 ends
+      expect(await voice.startRemoteSession({ sessionId: 'rem-drain-1' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopDrain1P = voice.stopRemoteSession({ sessionId: 'rem-drain-1' });
+      const startDrain2P = voice.startRemoteSession({ sessionId: 'rem-drain-2' });
+
+      // Finish rem-drain-1 after 120ms (inside 1000ms drain wait window) -> rem-drain-2 must succeed!
+      await vi.advanceTimersByTimeAsync(120);
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"第一句","isFinal":true}\n{"type":"end"}\n');
+      expect(await stopDrain1P).toEqual({ ok: true });
+      expect(await startDrain2P).toEqual({ ok: true });
+
+      // 3. Active non-stopping rem-drain-2 still rejects immediately with busy
+      expect(await voice.startRemoteSession({ sessionId: 'rem-active-reject' })).toEqual({ ok: false, error: 'busy' });
+
+      // 4. Permanently stuck stopRequested remote session times out boundedly (~1000ms) -> busy
+      const stopStuckP = voice.stopRemoteSession({ sessionId: 'rem-drain-2' });
+      const startTimedOutP = voice.startRemoteSession({ sessionId: 'rem-drain-timeout' });
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(await startTimedOutP).toEqual({ ok: false, error: 'busy' });
+
+      procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+      await stopStuckP;
+
+      // 5. Round 1 P0 #2 counterexample: aborting a session while it is awaiting prior stopRequested drain
+      // MUST cancel it immediately so it cannot resurrect and steal the worker from the next legitimate session!
+      expect(await voice.startRemoteSession({ sessionId: 'rem-drain-base' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopBaseP = voice.stopRemoteSession({ sessionId: 'rem-drain-base' });
+
+      // rem-aborted arrives and awaits rem-drain-base finalization
+      const startAbortedP = voice.startRemoteSession({ sessionId: 'rem-aborted' });
+      // Client aborts rem-aborted while rem-drain-base is still draining!
+      expect(await voice.stopRemoteSession({ sessionId: 'rem-aborted', abort: true })).toEqual({ ok: true });
+      // rem-aborted resolves cancelled immediately without waiting for rem-drain-base to end
+      await expect(startAbortedP).resolves.toEqual({ ok: false, error: 'cancelled' });
+
+      // Legitimate rem-next arrives while rem-drain-base is still finishing
+      const writeCallsBeforeFinish = procs[0]!.stdin.write.mock.calls.length;
+      const startNextP = voice.startRemoteSession({ sessionId: 'rem-next' });
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Empty / missing / mismatched abort IDs MUST NOT wildcard-cancel legitimate pending rem-next
+      await expect(voice.stopRemoteSession({ sessionId: '', abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+      await expect(voice.stopRemoteSession({ sessionId: undefined as unknown as string, abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+      await expect(voice.stopRemoteSession({ sessionId: 'rem-unknown', abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+
+      // rem-drain-base finishes: ONLY rem-next starts on the worker, rem-aborted stays dead!
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"基句完成","isFinal":true}\n{"type":"end"}\n');
+      expect(await stopBaseP).toEqual({ ok: true });
+      expect(await startNextP).toEqual({ ok: true });
+      const postFinishWrites = procs[0]!.stdin.write.mock.calls.slice(writeCallsBeforeFinish).map((c) => String(c[0]));
+      expect(postFinishWrites.filter((line) => line.includes('"cmd":"start_pcm"'))).toHaveLength(1);
+      // Confirm rem-next actually owns activeRemoteSession cleanly
+      expect(voice.pushRemotePcm({ sessionId: 'rem-next', pcmBase64: Buffer.alloc(320, 1).toString('base64') })).toEqual({ ok: true });
+      expect(voice.pushRemotePcm({ sessionId: 'rem-aborted', pcmBase64: Buffer.alloc(320, 1).toString('base64') })).toEqual({ ok: false, error: 'session_not_found' });
+
+      // Also test local dictation preemption while rem-preempt-wait is awaiting stopRequested drain
+      const stopNextP = voice.stopRemoteSession({ sessionId: 'rem-next' });
+      const startPreemptedWaitP = voice.startRemoteSession({ sessionId: 'rem-preempt-wait' });
+      const localPreemptP = voice.startListening({ source: 'global', onEvent: () => {} });
+      await expect(startPreemptedWaitP).resolves.toEqual({ ok: false, error: 'cancelled' });
+      expect(await stopNextP).toEqual({ ok: true });
+      expect(await localPreemptP).toEqual({ ok: true });
+      await voice.stopListening({ abort: true, source: 'global' });
+
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('logs bounded non-content remote session lifecycle and chunk counters to voice.log without leaking transcript or audio bytes', async () => {
+    const weights = Buffer.from('weights-remote-log');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'aufklarer/test-log-0.6b',
+        revision: 'log06',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'aufklarer/test-log-1.7b',
+        revision: 'log17',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+    const modelDir = path.join(tempDir, 'speech-models', '1.7b');
+    mkdirSync(modelDir, { recursive: true });
+    writeFileSync(path.join(modelDir, 'config.json'), weights);
+    writeFileSync(path.join(modelDir, '.verified-log17'), '');
+
+    const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: tempDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+      isMlxSupported: () => true,
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://deck.example',
+      getActiveOrigin: () => 'https://deck.example',
+      getTrustedOrigins: () => new Set(['https://deck.example']),
+      getSenderUrl: () => 'https://deck.example',
+      sendToRenderer: vi.fn(),
+      getMediaAccessStatus: () => 'granted',
+      manifests,
+      spawnHelper: () => {
+        const proc = createFakeChildProcess();
+        procs.push(proc);
+        queueMicrotask(() => {
+          proc.stdout.emit('data', '{"type":"ready","variant":"1.7b"}\n');
+        });
+        return proc as unknown as ChildProcess;
+      },
+    });
+    await voice.setSpeechModel('qwen3-1.7b');
+
+    expect(await voice.startRemoteSession({ sessionId: 'rem-log-1' })).toEqual({ ok: true });
+    procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+
+    const silentChunk = Buffer.alloc(320, 0).toString('base64');
+    const nonSilentBuf = Buffer.alloc(320);
+    for (let i = 0; i < 160; i++) nonSilentBuf.writeInt16LE(1500, i * 2);
+    const nonSilentChunk = nonSilentBuf.toString('base64');
+
+    expect(voice.pushRemotePcm({ sessionId: 'rem-log-1', pcmBase64: silentChunk })).toEqual({ ok: true });
+    expect(voice.pushRemotePcm({ sessionId: 'rem-log-1', pcmBase64: nonSilentChunk })).toEqual({ ok: true });
+
+    const secretTranscript = 'PRIVATE_TRANSCRIPT_DO_NOT_LOG_TEXT';
+    procs[0]!.stdout.emit('data', JSON.stringify({ type: 'result', text: secretTranscript, isFinal: false }) + '\n');
+    const stopP = voice.stopRemoteSession({ sessionId: 'rem-log-1' });
+    procs[0]!.stdout.emit('data', JSON.stringify({ type: 'result', text: secretTranscript, isFinal: true }) + '\n');
+    procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+    await stopP;
+
+    const voiceLogPath = path.join(tempDir, 'voice.log');
+    const logContent = readFileSync(voiceLogPath, 'utf8');
+    expect(logContent).toContain('mlx serve remote ready sessionId=rem-log-1');
+    expect(logContent).toContain('remote first audio sessionId=rem-log-1 chunkBytes=320 nonSilent=false');
+    expect(logContent).toContain(`remote first result sessionId=rem-log-1 isFinal=false len=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote final result sessionId=rem-log-1 len=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote stop sessionId=rem-log-1 chunks=2 nonSilentChunks=1 finalLen=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote end sessionId=rem-log-1 chunks=2 nonSilentChunks=1 finalLen=${secretTranscript.length}`);
+    expect(logContent).not.toContain(secretTranscript);
+    expect(logContent).not.toContain(silentChunk);
+    expect(logContent).not.toContain(nonSilentChunk);
+
+    await voice.dispose();
+  });
+
+  it('emits voice.session.error (session_timeout / helper_error) instead of silent end when remote stop times out or worker stdin write fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('weights-remote-err');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-err-0.6b',
+          revision: 'err06',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-err-1.7b',
+          revision: 'err17',
+          files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+      const modelDir = path.join(tempDir, 'speech-models', '1.7b');
+      mkdirSync(modelDir, { recursive: true });
+      writeFileSync(path.join(modelDir, 'config.json'), weights);
+      writeFileSync(path.join(modelDir, '.verified-err17'), '');
+
+      const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+      const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir: tempDir,
+        speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+        mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+        isMlxSupported: () => true,
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://deck.example',
+        getActiveOrigin: () => 'https://deck.example',
+        getTrustedOrigins: () => new Set(['https://deck.example']),
+        getSenderUrl: () => 'https://deck.example',
+        sendToRenderer: vi.fn(),
+        getMediaAccessStatus: () => 'granted',
+        manifests,
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          procs.push(proc);
+          queueMicrotask(() => {
+            proc.stdout.emit('data', '{"type":"ready","variant":"1.7b"}\n');
+          });
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+      await voice.setSpeechModel('qwen3-1.7b');
+
+      // 1. Remote finalize timeout (45s) emits session_timeout before voice.session.end
+      expect(await voice.startRemoteSession({ sessionId: 'rem-timeout-err' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopTimeoutP = voice.stopRemoteSession({ sessionId: 'rem-timeout-err' });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await stopTimeoutP;
+      expect(remoteEvents).toEqual(expect.arrayContaining([
+        { type: 'voice.session.error', sessionId: 'rem-timeout-err', code: 'session_timeout' },
+        { type: 'voice.session.end', sessionId: 'rem-timeout-err' },
+      ]));
+
+      // 2. Broken worker stdin on stopRemoteSession emits helper_error before voice.session.end
+      remoteEvents.length = 0;
+      expect(await voice.startRemoteSession({ sessionId: 'rem-stdin-err' })).toEqual({ ok: true });
+      procs[1]!.stdout.emit('data', '{"type":"start"}\n');
+      procs[1]!.stdin.write.mockImplementationOnce(() => {
+        throw Object.assign(new Error('EPIPE'), { code: 'EPIPE' });
+      });
+      await voice.stopRemoteSession({ sessionId: 'rem-stdin-err' });
+      expect(remoteEvents).toEqual(expect.arrayContaining([
+        { type: 'voice.session.error', sessionId: 'rem-stdin-err', code: 'helper_error' },
+        { type: 'voice.session.end', sessionId: 'rem-stdin-err' },
+      ]));
+
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

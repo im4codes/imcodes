@@ -193,7 +193,7 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('captures ownerMachineAuthority on pair_create, delivers it to executor/auditor/Brain across store reload, and never leaks JWT', async () => {
+  it('captures ownerMachineAuthority in RAM without persisting owner JWTs to SQLite disk, scrubs legacy owner rows, and never leaks JWT', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tp-auth-'));
     tempDirs.push(dir);
     const dbPath = join(dir, 'pairs.sqlite');
@@ -228,13 +228,9 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     expect(audBrief?.metadata.ownerMachineAuthority).toBe(ownerJwt);
     expect(audBrief?.metadata.sharedActor).toBeUndefined();
 
-    // Simulate daemon restart: reopen TaskPairStore from disk.
-    setTaskPairStoreForTests(new TaskPairStore(dbPath));
+    // Same daemon lifetime in RAM: all Brain notices carry ownerMachineAuthority.
     capturedSends.length = 0;
-
-    // NEEDS_INPUT notice to Brain carries ownerMachineAuthority.
     await sendTaskPairMessage(BRAIN, 'tsk_owner_1', 'brain-needs_input', 'Needs Brain ruling');
-    // Non-Brain DECISION recorded by human notifies Brain with ownerMachineAuthority.
     taskPairService.recordDecision({
       project: PROJECT,
       taskId: 'tsk_owner_1',
@@ -246,9 +242,7 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       idempotencyKey: 'dec-1',
     });
     await taskPairService.waitForIdle();
-    // PASS completion notice to Brain carries ownerMachineAuthority.
     await sendTaskPairMessage(BRAIN, 'tsk_owner_1', 'brain-line-pass-done', 'PASS ready');
-    // Aggregate Brain heartbeat carries freshest ownerMachineAuthority.
     await sendTaskPairMessage(
       BRAIN,
       '__aggregate__',
@@ -263,6 +257,79 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     for (const msg of brainDeliveries) {
       expect(msg.metadata.ownerMachineAuthority).toBe(ownerJwt);
       expect(msg.metadata.sharedActor).toBeUndefined();
+    }
+
+    // Verify SQLite on disk stores ZERO JWTs (both owner AND participant rows keep authority=NULL).
+    const inspectDb = new DatabaseSync(dbPath);
+    const ownerRowsBeforeRestart = inspectDb.prepare('SELECT kind, authority FROM task_pair_private_authority').all() as Array<{ kind: string; authority: string | null }>;
+    expect(ownerRowsBeforeRestart.filter((r) => r.kind === 'owner')).toEqual([]);
+    expect(JSON.stringify(ownerRowsBeforeRestart)).not.toContain(ownerJwt);
+    inspectDb.close();
+
+    // Verify participant authority JWT is also RAM-only while participant provenance survives restart and fails closed.
+    const { readFileSync } = await import('node:fs');
+    const partSentinel = 'SENTINEL_PAIR_PARTICIPANT_JWT_DO_NOT_PERSIST';
+    const ownerSentinel = 'SENTINEL_PAIR_OWNER_JWT_DO_NOT_PERSIST';
+    const partStore = getTaskPairStore();
+    partStore.recordPrivateAuthority(PROJECT, 'tsk_part_ram_only', {
+      kind: 'participant',
+      actorUserId: 'part-ram-1',
+      authority: partSentinel,
+    });
+    expect(partStore.getPrivateAuthority(PROJECT, 'tsk_part_ram_only')).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'part-ram-1',
+      authority: partSentinel,
+    });
+    // Force a legacy pre-patch SQLite DB + WAL with both owner & participant sentinel JWTs (including freed page/WAL bytes).
+    partStore.close();
+    const legacyWriter = new DatabaseSync(dbPath);
+    legacyWriter.exec('PRAGMA journal_mode = WAL; PRAGMA secure_delete = OFF;');
+    legacyWriter.prepare('DELETE FROM task_pair_meta WHERE key = ?').run('private_authority_ram_only_scrub_v1');
+    legacyWriter.prepare('INSERT OR REPLACE INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at) VALUES (?, ?, ?, NULL, ?, ?)')
+      .run(PROJECT, 'tsk_legacy_owner', 'owner', ownerSentinel, 1);
+    legacyWriter.prepare('INSERT OR REPLACE INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(PROJECT, 'tsk_legacy_part', 'participant', 'legacy-actor', 'SENTINEL_LEGACY_PART_ON_DISK', 1);
+    legacyWriter.close();
+
+    // Simulate daemon restart: reopen TaskPairStore from disk.
+    const reloaded = new TaskPairStore(dbPath);
+    setTaskPairStoreForTests(reloaded);
+    expect(reloaded.getPrivateAuthority(PROJECT, 'tsk_owner_1')).toBeUndefined();
+    // Participant pair retains actorUserId & kind='participant', drops JWT (authority=null), and cannot upgrade to owner.
+    expect(reloaded.getPrivateAuthority(PROJECT, 'tsk_part_ram_only')).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'part-ram-1',
+      authority: null,
+    });
+    expect(reloaded.getPrivateAuthority(PROJECT, 'tsk_legacy_part')).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'legacy-actor',
+      authority: null,
+    });
+    reloaded.recordPrivateAuthority(PROJECT, 'tsk_part_ram_only', { kind: 'owner', authority: 'upgrade-denied' });
+    expect(reloaded.getPrivateAuthority(PROJECT, 'tsk_part_ram_only')?.kind).toBe('participant');
+
+    const checkScrubbed = new DatabaseSync(dbPath);
+    const remainingOwnerRows = checkScrubbed.prepare("SELECT * FROM task_pair_private_authority WHERE kind != 'participant'").all();
+    const nonNullAuthorities = checkScrubbed.prepare('SELECT * FROM task_pair_private_authority WHERE authority IS NOT NULL').all();
+    checkScrubbed.close();
+    expect(remainingOwnerRows).toEqual([]);
+    expect(nonNullAuthorities).toEqual([]);
+
+    // Verify raw main SQLite file AND -wal file contain ZERO plaintext JWT bytes after VACUUM + checkpoint.
+    const mainBytes = readFileSync(dbPath, 'utf8');
+    expect(mainBytes).not.toContain(partSentinel);
+    expect(mainBytes).not.toContain(ownerSentinel);
+    expect(mainBytes).not.toContain('SENTINEL_LEGACY_PART_ON_DISK');
+    const walPath = `${dbPath}-wal`;
+    try {
+      const walBytes = readFileSync(walPath, 'utf8');
+      expect(walBytes).not.toContain(partSentinel);
+      expect(walBytes).not.toContain(ownerSentinel);
+      expect(walBytes).not.toContain('SENTINEL_LEGACY_PART_ON_DISK');
+    } catch {
+      // Truncated/absent WAL file is equally clean.
     }
 
     // Zero JWT leakage across store state, events, MCP projections, and timeline payloads.
@@ -682,5 +749,651 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     expect(migrated.getPair(PROJECT, 'tsk_old_done')).toBeUndefined();
     expect(migrated.getPrivateAuthority(PROJECT, 'tsk_old_done')).toBeUndefined();
     expect(getResendEntries(BRAIN)).toEqual([]);
+  });
+
+  it('keeps owner pair delivery free of participant poisoning during non-human external-CLI mixed tree while blocking real human participant trees', async () => {
+    const ownerJwt = 'eyJ.owner.nonhuman.mixed';
+    const partJwt = 'eyJ.human.participant.lock';
+    const { bindTreeTurnAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'idle' }));
+    mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+
+    const store = getTaskPairStore();
+    store.savePair(PROJECT, {
+      taskId: 'tsk_owner_nonhuman_mix',
+      title: 'Owner pair with external callback',
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: 'none',
+      status: 'working',
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 30,
+      updatedAt: 30,
+    });
+    store.recordPrivateAuthority(PROJECT, 'tsk_owner_nonhuman_mix', { kind: 'owner', authority: ownerJwt });
+
+    // Simulate active owner executor + local __external_cli__ mixed tree (NO human collaborator)
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerJwt });
+    bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+    capturedSends.length = 0;
+    await sendTaskPairMessage(BRAIN, 'tsk_owner_nonhuman_mix', 'brain-done', 'Worker finished');
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBe(ownerJwt);
+    expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+
+    // Contrast: real human collaborator on tree MUST still force queued participant delivery with NO ownerMachineAuthority
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-p1', authority: partJwt });
+    capturedSends.length = 0;
+    await sendTaskPairMessage(BRAIN, 'tsk_owner_nonhuman_mix', 'brain-done', 'Blocked by real human', 'human-scope');
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({ effectiveActorRole: 'participant', actorUserId: 'human-p1' });
+  });
+
+  it('prevents task-pair delivery & captureTaskPairCallerAuthority from poisoning pairs with "participant" on non-human external-CLI turns', async () => {
+    const { bindTreeTurnAuthority, readActiveTreeAuthorityForSession } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { setDaemonCliControlEnabled, resetDaemonCliControlState } = await import('../../../src/daemon/cli-control-state.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+
+    try {
+      const store = getTaskPairStore();
+      mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+      mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'idle' }));
+      mocks.sessions.set('deck_other_target', sessionRecord('deck_other_target', 'brain', { projectName: 'other', state: 'idle' }));
+      mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+      mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+      mocks.runtimes.set('deck_other_target', makeMockTransportRuntime('deck_other_target', capturedSends));
+
+      // 1. Task-pair delivery during non-human mixed tree WITHOUT stored owner authority must stamp IMCODES_EXTERNAL_CLI_SENDER (not 'participant')
+      store.savePair(PROJECT, {
+        taskId: 'tsk_nonhuman_no_resolved',
+        title: 'Mixed external CLI without resolved owner',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 40,
+        updatedAt: 40,
+      });
+      bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-1' });
+      bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_nonhuman_no_resolved', 'nudge', 'Check progress');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveActorRole: 'participant',
+      });
+      expect(readActiveTreeAuthorityForSession(EXEC)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
+
+      // 2. Bare caller.isParticipantTurn=false must NEVER bypass when CLI control is disabled/unconfirmed/revoked on sharedHost=true;
+      //    only an active confirmed CLI-control (or confirmed unshared host) lease allows non-human bypass.
+      const saveWorkingPair = (taskId: string, createdAt: number) => store.savePair(PROJECT, {
+        taskId,
+        title: taskId,
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      resetDaemonCliControlState();
+      saveWorkingPair('tsk_bare_false_disabled', 41);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_bare_false_disabled', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bare_false_disabled')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // After active CLI-control confirmation, both caller.isParticipantTurn=false and undefined bypass non-human restrictions
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      saveWorkingPair('tsk_bypassed_http', 42);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_bypassed_http', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bypassed_http')).toBeUndefined();
+
+      saveWorkingPair('tsk_cli_enabled_internal', 43);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_enabled_internal', EXEC);
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_enabled_internal')).toBeUndefined();
+
+      // Revoking / disabling CLI control immediately fails closed even if caller passes isParticipantTurn=false
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      saveWorkingPair('tsk_revoked_bare_false', 44);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_revoked_bare_false', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_revoked_bare_false')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // Stale / unconfirmed CLI control (disconnect/refresh failure) also fails closed even if caller passes isParticipantTurn=false
+      const { refreshDaemonCliControlState } = await import('../../../src/daemon/cli-control-state.js');
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      await refreshDaemonCliControlState({ loadCreds: async () => null });
+      saveWorkingPair('tsk_unconfirmed_bare_false', 45);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_unconfirmed_bare_false', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_unconfirmed_bare_false')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // 3. Real human collaborator MUST fail closed even if CLI control is enabled and caller passes isParticipantTurn=false
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      saveWorkingPair('tsk_human_lock', 46);
+      bindTreeTurnAuthority(BRAIN, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'human-p1',
+        authority: 'sma.human.p1',
+      });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_human_lock', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_human_lock')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-p1',
+      });
+
+      // 4. Persisted real-human restriction must stay monotonically locked against later non-human events (in RAM and across SQLite restart)
+      const dir = mkdtempSync(join(tmpdir(), 'tp-human-lock-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'human-lock.sqlite');
+      const diskStore = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(diskStore);
+      diskStore.savePair(PROJECT, {
+        taskId: 'tsk_human_persisted',
+        title: 'Persisted human lock',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 47,
+        updatedAt: 47,
+      });
+      diskStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', {
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: 'sma.human.persisted',
+      });
+
+      // Subsequent non-human external-CLI capture (CLI control disabled) & direct store write must NOT overwrite human attribution
+      resetDaemonCliControlState();
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-1' });
+      bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_human_persisted', EXEC);
+      expect(diskStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+
+      // Delivery during non-human mixed tree keeps locked real-human actorUserId
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_human_persisted', 'nudge', 'Keep human lock');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: 'human-persisted-1',
+        effectiveActorRole: 'participant',
+      });
+
+      // Simulate daemon restart: reopen SQLite, confirm lock survives and still rejects post-restart non-human downgrade
+      diskStore.close();
+      const restartedStore = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(restartedStore);
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', { kind: 'owner', authority: 'owner-never' });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+
+      // Contrast: external-CLI pair monotonically escalates when a real human later participates, and distinct humans lock to 'participant'
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: 'human-escalated-1',
+        authority: 'sma.human.esc',
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_ext_to_human')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-escalated-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: 'human-escalated-2',
+        authority: 'sma.human.esc2',
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_ext_to_human')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'participant',
+        authority: null,
+      });
+
+      // 5. Stored IMCODES_EXTERNAL_CLI_SENDER authority preserves external-CLI provenance across delivery & queuing
+      //    (never stripped to owner), recovers dynamically via live CLI-control verification when active, and
+      //    immediately fails closed if CLI control is revoked/expired/unconfirmed or a real human joins while queued or running.
+      const {
+        CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+        isCliControlExternalTurnBypassable,
+        verifyCliControlExternalTurnBypassable,
+      } = await import('../../../src/daemon/cli-control-state.js');
+      const { bindSdkTurnOriginsAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+      const { readSenderParticipantTurn } = await import('../../../src/daemon/sender-participant-turn.js');
+      const { listSessions } = await import('../../../src/store/session-store.js');
+
+      clearProcessSharedMachineAuthoritiesForTests();
+      const procExec = 'deck_sub_proc_ext_rec';
+      mocks.sessions.set(procExec, sessionRecord(procExec, 'w1', {
+        parentSession: BRAIN,
+        runtimeType: 'process',
+        agentType: 'claude-code',
+        state: 'idle',
+      }));
+      restartedStore.savePair(PROJECT, {
+        taskId: 'tsk_ext_recover',
+        title: 'External CLI delivery recovery',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 48,
+        updatedAt: 48,
+      });
+      restartedStore.savePair(PROJECT, {
+        taskId: 'tsk_ext_proc_recover',
+        title: 'External CLI process delivery recovery',
+        brain: BRAIN,
+        executor: procExec,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 49,
+        updatedAt: 49,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_recover', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_proc_recover', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // Even while CLI control is active at dispatch time, delivery keeps sharedActor=IMCODES_EXTERNAL_CLI_SENDER & queue semantics
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Queued while CLI control active', 'ext-queued');
+      expect(capturedSends[0]?.mode).toBe('send');
+      expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveActorRole: 'participant',
+      });
+
+      // Simulated queued message drains onto EXEC AFTER CLI control was revoked -> preserved provenance forces fail-closed!
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      bindSdkTurnOriginsAuthority(EXEC, [capturedSends[0]!.metadata]);
+      const execTurn = readSenderParticipantTurn(EXEC);
+      expect(execTurn).toMatchObject({ actorUserId: IMCODES_EXTERNAL_CLI_SENDER, pureExternalCli: true });
+      expect(isCliControlExternalTurnBypassable(execTurn, listSessions(), readSenderParticipantTurn)).toBe(false);
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(EXEC),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
+      )).toBe(false);
+
+      // Process session delivery binds IMCODES_EXTERNAL_CLI_SENDER provenance cleanly: allowed when CLI control active,
+      // then fails closed immediately on revocation, lease expiry (stale), unconfirmed, or real human join mid-turn,
+      // and recovers cleanly once CLI control is re-confirmed with zero humans.
+      clearProcessSharedMachineAuthoritiesForTests();
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      await sendTaskPairMessage(procExec, 'tsk_ext_proc_recover', 'nudge', 'Run under active CLI control', 'ext-proc');
+      expect(readSenderParticipantTurn(procExec)).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        pureExternalCli: true,
+      });
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+      )).toBe(true);
+
+      // Mid-turn revocation / expiry / unconfirmed -> immediate fail-closed
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
+      )).toBe(false);
+      setDaemonCliControlEnabled(true, { sharedHost: true, now: 1_000 });
+      expect(isCliControlExternalTurnBypassable(
+        readSenderParticipantTurn(procExec),
+        listSessions(),
+        readSenderParticipantTurn,
+        { now: 1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1 },
+      )).toBe(false);
+      await refreshDaemonCliControlState({ loadCreds: async () => null });
+      expect(isCliControlExternalTurnBypassable(readSenderParticipantTurn(procExec), listSessions(), readSenderParticipantTurn)).toBe(false);
+
+      // Active real human collaborator elsewhere on host -> blocks bypass even with CLI control enabled
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      bindTreeTurnAuthority('deck_other_target', {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'human-other-host',
+        authority: 'sma.other.1',
+      });
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: false }) },
+      )).toBe(false);
+
+      // Real-human stored lock stays monotonically immutable even when cliControlEnabled=true & sharedHost=false with zero live human turns!
+      clearProcessSharedMachineAuthoritiesForTests();
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_human_persisted', 'nudge', 'Human lock never bypassed', 'hum-imm');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: 'human-persisted-1',
+        effectiveActorRole: 'participant',
+      });
+      bindSdkTurnOriginsAuthority(EXEC, [capturedSends[0]!.metadata]);
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(EXEC),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: false }) },
+      )).toBe(false);
+    } finally {
+      resetDaemonCliControlState();
+    }
+  });
+
+  it('retains and advances same-owner live tree authority cleanly across concurrent sub-session pairs and out-of-order token bindings', async () => {
+    const {
+      bindTreeTurnAuthority,
+      readActiveTreeAuthorityForSession,
+    } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const W1 = EXEC;
+    const W2 = AUDIT;
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'idle' }));
+    mocks.sessions.set(W1, sessionRecord(W1, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.sessions.set(W2, sessionRecord(W2, 'w2', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(W1, makeMockTransportRuntime(W1, capturedSends));
+    mocks.runtimes.set(W2, makeMockTransportRuntime(W2, capturedSends));
+
+    const store = getTaskPairStore();
+    const basePair = {
+      brain: BRAIN,
+      auditor: 'none',
+      status: 'working' as const,
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 100,
+      updatedAt: 100,
+    };
+    store.savePair(PROJECT, { ...basePair, taskId: 'tsk_concurrent_1', title: 'Concurrent Pair 1', executor: W1 });
+    store.savePair(PROJECT, { ...basePair, taskId: 'tsk_concurrent_2', title: 'Concurrent Pair 2', executor: W2 });
+    store.recordPrivateAuthority(PROJECT, 'tsk_concurrent_1', { kind: 'owner', authority: 'imta_owner_t1' });
+    store.recordPrivateAuthority(PROJECT, 'tsk_concurrent_2', { kind: 'owner', authority: 'imta_owner_t1' });
+
+    // Pair 1 binds T1 (seq 10), then Pair 2 advances same-owner tree to T2 (seq 20).
+    bindTreeTurnAuthority(W1, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t1' }, { issueSeq: 10 });
+    bindTreeTurnAuthority(W2, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t2' }, { issueSeq: 20 });
+
+    // Out-of-order delayed admission with older T1 (seq 10) on BRAIN/W1 must NOT overwrite live T2.
+    bindTreeTurnAuthority(W1, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t1_stale' }, { issueSeq: 10 });
+
+    expect(readActiveTreeAuthorityForSession(BRAIN)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+    expect(readActiveTreeAuthorityForSession(W1)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+    expect(readActiveTreeAuthorityForSession(W2)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+
+    // Both concurrent owner pairs deliver using live T2 without losing ownerMachineAuthority or poisoning into participant.
+    capturedSends.length = 0;
+    await sendTaskPairMessage(W1, 'tsk_concurrent_1', 'nudge', 'Check concurrent 1', 'c1');
+    await sendTaskPairMessage(W2, 'tsk_concurrent_2', 'nudge', 'Check concurrent 2', 'c2');
+    expect(capturedSends).toHaveLength(2);
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBe('imta_owner_t2');
+    expect(capturedSends[1]?.metadata.ownerMachineAuthority).toBe('imta_owner_t2');
+    expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+    expect(capturedSends[1]?.metadata.sharedActor).toBeUndefined();
+  });
+
+  it('coerces ambiguous caller.isParticipantTurn without authority to external CLI when live tree proves zero human participants', async () => {
+    const { bindTreeTurnAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+    mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+    const store = getTaskPairStore();
+    store.savePair(PROJECT, {
+      taskId: 'tsk_nonhuman_ambig_caller',
+      title: 'Non-human ambiguous caller guard',
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: 'none',
+      status: 'working',
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 101,
+      updatedAt: 101,
+    });
+
+    // Mix owner + external CLI on BRAIN so live tree resolves actorUserId='participant' with hasHumanParticipant=false.
+    bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-am' });
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+    captureTaskPairCallerAuthority(PROJECT, 'tsk_nonhuman_ambig_caller', BRAIN, {
+      caller: {
+        isParticipantTurn: true,
+        userId: 'participant',
+        participantAuthority: null,
+      },
+    });
+
+    expect(store.getPrivateAuthority(PROJECT, 'tsk_nonhuman_ambig_caller')).toMatchObject({
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+    });
+  });
+
+  it('keeps aggregate notices spanning external-CLI and owner/unstamped pairs non-human while failing closed on real humans', async () => {
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    const store = getTaskPairStore();
+    for (const taskId of ['tsk_agg_ext', 'tsk_agg_owner', 'tsk_agg_unstamped', 'tsk_agg_human']) {
+      store.savePair(PROJECT, {
+        taskId,
+        title: `Pair ${taskId}`,
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 102,
+        updatedAt: 102,
+      });
+    }
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_ext', {
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      updatedAt: 102,
+    });
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_owner', {
+      kind: 'owner',
+      authority: 'owner-jwt-agg',
+      updatedAt: 103,
+    });
+
+    // External-CLI + owner + unstamped (e.g. main-checkout-guard) must preserve IMCODES_EXTERNAL_CLI_SENDER and strip owner JWT.
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_owner' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+    });
+
+    capturedSends.length = 0;
+    await sendTaskPairMessage(
+      BRAIN,
+      '__main-checkout__',
+      'main-checkout-guard',
+      'Main checkout changed outside the pair workspace',
+      undefined,
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    );
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+      effectiveActorRole: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+    });
+
+    // Contrast: mixing any real human participant with external-CLI or owner/unstamped must stay fail-closed as 'participant'.
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_human', {
+      kind: 'participant',
+      actorUserId: 'human-agg-1',
+      authority: 'part-jwt-agg',
+      updatedAt: 104,
+    });
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_human' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'participant',
+      authority: null,
+    });
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_human' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'participant',
+      authority: null,
+    });
   });
 });

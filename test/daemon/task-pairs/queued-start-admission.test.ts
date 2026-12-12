@@ -1,4 +1,5 @@
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
+import { createTaskPairGitTemplate, type TaskPairGitTemplate } from '../../helpers/task-pair-git-fixture.js';
 /**
  * A queued pair starts ONLY through the scheduler's admission, which checks
  * capacity, provisions the workspace and delivers the brief that names it
@@ -8,11 +9,10 @@ import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
  * Real git and real directories under temporary roots; the real queue
  * (TaskPairAutomation) with fake busy/limit/pick dependencies.
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -41,8 +41,6 @@ let turn = 0;
 let automation: TaskPairAutomation;
 let projectDir = '';
 const busy = new Set<string>();
-
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
 function session(name: string, role: SessionRecord['role'], dir: string): SessionRecord {
   return {
@@ -99,6 +97,16 @@ const workspaceEvents = (taskId: string, effect: string) => getTaskPairStore().l
 
 describe('a queued pair starts only through admission', () => {
   const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+  let gitTemplate: TaskPairGitTemplate | undefined;
+
+  beforeAll(() => {
+    gitTemplate = createTaskPairGitTemplate('imcodes-pair-qsa-tpl-');
+  });
+
+  afterAll(() => {
+    gitTemplate?.cleanup();
+    gitTemplate = undefined;
+  });
 
   beforeEach(() => {
     process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
@@ -108,22 +116,10 @@ describe('a queued pair starts only through admission', () => {
     busy.clear();
     setTaskPairDeliveryDepsForTests({ send: async (target, text, id) => { sent.push({ target, text, id }); } });
     base = realpathSync(mkdtempSync(join(tmpdir(), 'imcodes-qsa-')));
-    repo = join(base, 'project');
     plainDir = join(base, 'plain');
     worktreesRoot = join(base, 'worktrees');
     worksRoot = join(base, 'works');
-    const origin = join(base, 'origin.git');
-    execFileSync('git', ['init', '-q', '--bare', origin]);
-    execFileSync('git', ['init', '-q', repo]);
-    git(repo, 'config', 'user.email', 'test@example.invalid');
-    git(repo, 'config', 'user.name', 'Test');
-    writeFileSync(join(repo, 'README.md'), 'hello\n');
-    git(repo, 'add', '-A');
-    git(repo, 'commit', '-qm', 'base');
-    git(repo, 'remote', 'add', 'origin', origin);
-    git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
-    git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/dev');
-    git(repo, 'fetch', '-q', 'origin');
+    ({ project: repo } = gitTemplate!.materialize(base));
     mkdirSync(plainDir, { recursive: true });
     useProject(repo);
     automation = newAutomation();

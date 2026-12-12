@@ -106,6 +106,11 @@ export interface SessionIdentityLocalResponse {
   error?: string;
 }
 
+export interface ProtectedCloudDocPushEntry {
+  docId: string;
+  text: string;
+}
+
 export interface SessionIdentityPushMessage {
   type: typeof SESSION_IDENTITY_WS.PUSH;
   scope: 'user';
@@ -113,6 +118,10 @@ export interface SessionIdentityPushMessage {
   contentHash: string;
   revision: number;
   updatedAt: number;
+  authorizedSessionNames?: string[];
+  aclEpoch?: number;
+  protectedCloudDocsOverlay?: string;
+  protectedCloudDocEntries?: ProtectedCloudDocPushEntry[];
 }
 
 /** Daemon -> server: "here are the scope keys I might own; send me any content you still have for them." */

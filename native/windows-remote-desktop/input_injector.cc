@@ -260,6 +260,22 @@ bool WindowsSendInputBackend::PrepareKeyDown(std::string_view key) {
   return true;
 }
 
+bool WindowsSendInputBackend::TemporarilyReleaseKey(std::string_view key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string token(key);
+  if (!SupportsKey(token) || !emitted_keys_.contains(token) ||
+      pending_key_releases_.contains(token)) {
+    return false;
+  }
+  if (!SendKeyLocked(token, false)) {
+    // Key remains physically held and still has an owner in InputLedger, so
+    // never record a pending permanent release on a temporary lift failure.
+    return false;
+  }
+  emitted_keys_.erase(token);
+  return true;
+}
+
 bool WindowsSendInputBackend::PrepareButtonDown(std::string_view button) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string token(button);
@@ -496,6 +512,12 @@ bool WindowsSendInputBackend::IsKeyEmitted(
   return emitted_keys_.contains(std::string(key));
 }
 
+bool WindowsSendInputBackend::IsKeyPendingRelease(
+    std::string_view key) const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pending_key_releases_.contains(std::string(key));
+}
+
 bool WindowsSendInputBackend::IsButtonEmitted(
     std::string_view button) const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -722,13 +744,95 @@ bool InputArbiter::Text(const std::u16string& value) {
          common::InputResult::kApplied;
 }
 
+bool InputArbiter::ClipboardShortcut(const std::string& owner,
+                                     std::string_view key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (owner.empty() || !backend_.SupportsKey(key)) return false;
+
+  // Flush any prior unowned pending releases before starting a synthetic chord.
+  // If any pending release (e.g. a previously released Shift/Alt key that failed
+  // its KEYUP) still cannot be cleared, fail closed before sending Ctrl/C/V so
+  // Windows never receives a corrupted chord like Ctrl+Shift+V or claims success.
+  if (backend_.HasPendingReleases() && !backend_.RetryPendingReleases()) {
+    return false;
+  }
+
+  // Lift held Shift/Alt modifiers around the synthetic Ctrl+C / Ctrl+V chord
+  // (e.g. when the operator triggers Ctrl+Shift+V while Shift is held) without
+  // altering InputLedger ownership, then restore them cleanly afterward.
+  static constexpr std::array<std::string_view, 4> kConflictingModifiers = {
+      "ShiftLeft", "ShiftRight", "AltLeft", "AltRight",
+  };
+  std::vector<std::string_view> temporarily_released;
+  for (const std::string_view modifier : kConflictingModifiers) {
+    if (!backend_.IsKeyEmitted(modifier) ||
+        backend_.IsKeyPendingRelease(modifier)) {
+      continue;
+    }
+    if (!backend_.TemporarilyReleaseKey(modifier)) {
+      for (auto it = temporarily_released.rbegin();
+           it != temporarily_released.rend(); ++it) {
+        if (!backend_.PrepareKeyDown(*it)) {
+          ledger_.ReleaseAll();
+          legacy_stamps_.clear();
+          break;
+        }
+      }
+      return false;
+    }
+    temporarily_released.push_back(modifier);
+  }
+
+  auto restore_modifiers = [&]() -> bool {
+    for (auto it = temporarily_released.rbegin();
+         it != temporarily_released.rend(); ++it) {
+      if (!backend_.PrepareKeyDown(*it)) {
+        // Cannot restore a previously lifted modifier while InputLedger still
+        // holds ownership; drop ledger + remaining OS state fail-closed so
+        // subsequent key presses and releases remain consistent.
+        ledger_.ReleaseAll();
+        legacy_stamps_.clear();
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto apply_legacy = [&](std::string_view code, bool pressed) -> bool {
+    if (pressed) {
+      const bool already_emitted = backend_.IsKeyEmitted(code);
+      if (!backend_.PrepareKeyDown(code)) return false;
+      const common::InputResult result =
+          ledger_.ApplyKey(NextLegacyStamp(owner), 1, code, true);
+      if (result != common::InputResult::kApplied) {
+        if (!already_emitted) (void)backend_.EmitKey(code, false);
+        return false;
+      }
+      return true;
+    }
+    return ledger_.ApplyKey(NextLegacyStamp(owner), 1, code, false) ==
+           common::InputResult::kApplied;
+  };
+
+  const bool control_down = apply_legacy("ControlLeft", true);
+  const bool key_down = control_down && apply_legacy(key, true);
+  const bool key_up = !key_down || apply_legacy(key, false);
+  const bool control_up = !control_down || apply_legacy("ControlLeft", false);
+  const bool released =
+      ledger_.ReleaseController(owner) == common::InputResult::kApplied &&
+      (!backend_.HasPendingReleases() || backend_.RetryPendingReleases());
+  legacy_stamps_.erase(owner);
+  const bool modifiers_restored = restore_modifiers();
+  return control_down && key_down && key_up && control_up && released &&
+         modifiers_restored;
+}
+
 bool InputArbiter::CopyShortcut(const std::string& owner) {
-  const bool control_down = KeyDown(owner, "ControlLeft", false);
-  const bool copy_down = control_down && KeyDown(owner, "KeyC", false);
-  const bool copy_up = !copy_down || KeyUp(owner, "KeyC");
-  const bool control_up = !control_down || KeyUp(owner, "ControlLeft");
-  const bool released = ReleaseOwner(owner);
-  return control_down && copy_down && copy_up && control_up && released;
+  return ClipboardShortcut(owner, "KeyC");
+}
+
+bool InputArbiter::PasteShortcut(const std::string& owner) {
+  return ClipboardShortcut(owner, "KeyV");
 }
 
 bool InputArbiter::ReleaseOwner(const std::string& owner) {

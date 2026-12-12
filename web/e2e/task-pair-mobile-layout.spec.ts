@@ -539,3 +539,132 @@ for (const width of [320, 390, 1280]) {
     await expect(fallback.locator('.task-pair-status-session-model')).toHaveCount(0);
   });
 }
+
+for (const width of [390, 1280]) {
+  test(`merged task-pair events render Two-Row progression layout and expandable history at ${width}px`, async ({ page }) => {
+    await open(page, width, 'zh-CN');
+    const sharedTitle = 'Merged Two-Row Title: ' + SUMMARY;
+    await publish(page, [
+      { ...event('m-1', { taskId: 'merged-pair', title: sharedTitle, writer: 'daemon', verb: 'QUEUE', toStatus: 'queued' }), ts: 1700000001000 },
+      { ...event('m-2', { taskId: 'merged-pair', title: sharedTitle, writer: 'daemon', verb: 'DISPATCH', toStatus: 'working' }), ts: 1700000002000 },
+      { ...event('m-3', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' }), ts: 1700000003000 },
+      { ...event('m-4', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_auditor', verb: 'REWORK', toStatus: 'rework', summary: 'Rework detail line' }), ts: 1700000004000 },
+      { ...event('m-5', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_executor', verb: 'STARTED', toStatus: 'working' }), ts: 1700000005000 },
+    ]);
+
+    const cards = page.locator('.task-pair-event-card');
+    await expect(cards).toHaveCount(1);
+    const card = cards.first();
+    await expect(card).toHaveAttribute('data-task-status', 'working');
+    await expect(card).toHaveAttribute('data-merged-count', '5');
+    await expect(card.locator('.task-pair-card-rework-badge')).toHaveText('R1');
+    await expect(card.locator('.task-pair-progression-step')).toHaveCount(4);
+    await expect(card.locator('.task-pair-chip-status')).toHaveText('执行中');
+
+    const box = await card.evaluate((el) => {
+      const topRow = el.querySelector<HTMLElement>('.task-pair-card-top-row')!.getBoundingClientRect();
+      const titleRow = el.querySelector<HTMLElement>('.task-pair-chip-task')!.getBoundingClientRect();
+      return {
+        topRowBottom: topRow.bottom,
+        titleRowTop: titleRow.top,
+        titleWidth: titleRow.width,
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(box.titleRowTop).toBeGreaterThanOrEqual(box.topRowBottom - 1);
+    expect(box.titleWidth).toBeGreaterThan(box.clientWidth * 0.75);
+    expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+    expect(box.docOverflow).toBe(false);
+
+    await card.locator('.task-pair-card-toggle').click();
+    await expect(card.locator('.task-pair-card-history-item')).toHaveCount(5);
+    if (width <= 720) await expectContained(page);
+    await card.locator('.task-pair-card-toggle').click();
+    await expect(card.locator('.task-pair-card-history')).toHaveCount(0);
+  });
+}
+
+test('multi-round progression keeps latest status pill wholly visible without clipping on narrow 380px desktop and 390px mobile', async ({ page }) => {
+  const manyRoundEvents = [
+    { ...event('r-1', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'daemon', verb: 'QUEUE', toStatus: 'queued', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000001000 },
+    { ...event('r-2', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'daemon', verb: 'DISPATCH', toStatus: 'working', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000002000 },
+    { ...event('r-3', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000003000 },
+    { ...event('r-4', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_auditor', verb: 'REWORK', toStatus: 'rework', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000004000 },
+    { ...event('r-5', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_executor', verb: 'WORKING', toStatus: 'working', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000005000 },
+    { ...event('r-6', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000006000 },
+    { ...event('r-7', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_auditor', verb: 'REWORK', toStatus: 'rework', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000007000 },
+    { ...event('r-8', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_executor', verb: 'WORKING', toStatus: 'working', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000008000 },
+    { ...event('r-9', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000009000 },
+    { ...event('r-10', { taskId: 'many-round-pair', title: 'Many round split progression visibility test', writer: 'deck_fixture_auditor', verb: 'PASS', toStatus: 'passed', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000010000 },
+  ];
+
+  // Narrow desktop card (1280 viewport, ~380px card container)
+  await open(page, 1280, 'en');
+  await publish(page, manyRoundEvents);
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>('.task-pair-status-panel');
+    if (panel && !panel.classList.contains('is-collapsed')) {
+      panel.querySelector<HTMLElement>('.task-pair-status-toggle')?.click();
+    }
+    const harness = document.querySelector<HTMLElement>('#chat-timeline-fixture-harness');
+    const win = document.querySelector<HTMLElement>('.chat-timeline-fixture-window');
+    if (harness) harness.style.width = '404px';
+    if (win) win.style.width = '404px';
+  });
+  await page.waitForTimeout(80);
+  const card = page.locator('.task-pair-event-card');
+  await expect(card).toHaveAttribute('data-merged-count', '10');
+  const assertLatestPillVisible = async () => {
+    const geom = await card.evaluate((el) => {
+      const cardRect = el.getBoundingClientRect();
+      const topRowRect = el.querySelector<HTMLElement>('.task-pair-card-top-row')!.getBoundingClientRect();
+      const progRect = el.querySelector<HTMLElement>('.task-pair-card-progression')!.getBoundingClientRect();
+      const pillRect = el.querySelector<HTMLElement>('.task-pair-chip-status')!.getBoundingClientRect();
+      const timeRect = el.querySelector<HTMLElement>('.task-pair-card-time')!.getBoundingClientRect();
+      return {
+        cardWidth: cardRect.width,
+        cardScroll: el.scrollWidth,
+        cardClient: el.clientWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        pillWidth: pillRect.width,
+        pillLeft: pillRect.left,
+        pillRight: pillRect.right,
+        progLeft: progRect.left,
+        progRight: progRect.right,
+        topRowLeft: topRowRect.left,
+        topRowRight: topRowRect.right,
+        cardRight: cardRect.right,
+        timeWidth: timeRect.width,
+      };
+    });
+    expect(geom.cardWidth).toBeGreaterThanOrEqual(340);
+    expect(geom.cardWidth).toBeLessThanOrEqual(400);
+    expect(geom.pillWidth).toBeGreaterThan(0);
+    expect(geom.timeWidth).toBeGreaterThan(0);
+    expect(geom.pillLeft).toBeGreaterThanOrEqual(geom.progLeft - 1);
+    expect(geom.pillRight).toBeLessThanOrEqual(geom.progRight + 1);
+    expect(geom.pillLeft).toBeGreaterThanOrEqual(geom.topRowLeft - 1);
+    expect(geom.pillRight).toBeLessThanOrEqual(geom.topRowRight + 1);
+    expect(geom.pillRight).toBeLessThanOrEqual(geom.cardRight + 1);
+    expect(geom.cardScroll).toBeLessThanOrEqual(geom.cardClient + 1);
+    expect(geom.docOverflow).toBe(false);
+  };
+  await expect(card.locator('.task-pair-split-btn')).toBeVisible();
+  await assertLatestPillVisible();
+
+  // Reset desktop width override and test 390px mobile
+  await page.evaluate(() => {
+    const harness = document.querySelector<HTMLElement>('#chat-timeline-fixture-harness');
+    const win = document.querySelector<HTMLElement>('.chat-timeline-fixture-window');
+    if (harness) harness.style.width = '';
+    if (win) win.style.width = '';
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(80);
+  await assertLatestPillVisible();
+  await card.locator('.task-pair-card-toggle').click();
+  await expect(card.locator('.task-pair-card-history-item')).toHaveCount(10);
+  await expectContained(page);
+});

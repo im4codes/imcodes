@@ -26,7 +26,16 @@ interface Props {
   serverId?: string;
   sourceSession: SessionInfo;
   sessions?: SessionInfo[];
-  subSessions?: Array<{ sessionName: string; type: string; label?: string | null; state: string; parentSession?: string | null }>;
+  subSessions?: Array<{
+    sessionName: string;
+    type: string;
+    agentType?: string | null;
+    label?: string | null;
+    state: string;
+    parentSession?: string | null;
+    executionCloneKind?: string | null;
+    parentRunId?: string | null;
+  }>;
   onClose: () => void;
 }
 

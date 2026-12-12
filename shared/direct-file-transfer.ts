@@ -149,6 +149,7 @@ const DIRECT_FILE_TRANSFER_RETRYABLE_TRANSPORT_ERRORS = new Set<DirectFileTransf
   DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED,
   DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED,
   DIRECT_FILE_TRANSFER_ERROR.STALE_DAEMON_GENERATION,
+  DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED,
   DIRECT_FILE_TRANSFER_ERROR.NEGOTIATION_TIMEOUT,
   DIRECT_FILE_TRANSFER_ERROR.CONNECTION_FAILED,
   DIRECT_FILE_TRANSFER_ERROR.ICE_RESTART_FAILED,
@@ -200,6 +201,32 @@ export function classifyDirectFileTransferFailure(
   return attemptsUsed < DIRECT_FILE_TRANSFER_LIMITS.MAX_ATTEMPTS
     ? DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.RETRY_DIRECT
     : DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.HTTP_FALLBACK;
+}
+
+/**
+ * Determine whether a preview/attachment download error indicates a stale preview
+ * handle that should re-request `fs.read` / show `download_expired`, without
+ * misclassifying direct-transfer `authority_expired` / `lease_expired` via an
+ * overly broad `"expired"` substring check.
+ */
+export function isPreviewHandleRefreshableFailure(
+  error: unknown,
+  isDirectStaleHandle: (err: unknown) => boolean,
+): boolean {
+  if (isDirectStaleHandle(error)) return true;
+  const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+    ? (error as { code: string }).code
+    : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  if (
+    code === DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED
+    || code === DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED
+    || msg === DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED
+    || msg === DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED
+  ) {
+    return false;
+  }
+  return msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
 }
 
 export const DIRECT_FILE_TRANSFER_LIMITS = {

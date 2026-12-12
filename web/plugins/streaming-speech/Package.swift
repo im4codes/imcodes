@@ -48,6 +48,7 @@ let package = Package(
             exclude: [
                 "android",
                 "models",
+                "ios-models",
                 "package.json",
                 "README.md",
                 "ios/Sources/AudioCommon",
@@ -56,7 +57,7 @@ let package = Package(
                 "ios/Tests"
             ],
             sources: ["ios/Sources/StreamingSpeechPlugin"],
-            resources: [.copy("ios-models")]
+            resources: [.copy("ios/Resources")]
         ),
         .testTarget(
             name: "StreamingSpeechPluginTests",

@@ -79,9 +79,11 @@ export function clearSharedTabRestoreMarker(): void {
 export function findRememberedSharedEntry(
   entries: readonly SharedEntrySummary[],
   marker: SharedTabRestoreMarker,
+  excludedEntryIds?: ReadonlySet<string>,
 ): SharedEntrySummary | null {
   return entries.find((entry) => (
     entry.status === 'active'
+    && !excludedEntryIds?.has(entry.id)
     && entry.id === marker.entryId
     && entry.serverId === marker.serverId
     && shareTargetKey(entry.target) === marker.targetKey

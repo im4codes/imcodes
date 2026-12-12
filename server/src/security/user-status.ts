@@ -30,6 +30,8 @@ export interface UserAccess {
   status: string;
   /** Login tokens issued before this instant (ms) were ended by an admin; 0 = none. */
   sessionsValidAfter: number;
+  /** True when the user must change their password before accessing general routes. */
+  passwordMustChange?: boolean;
 }
 
 export type UserAccessDecision =
@@ -37,11 +39,23 @@ export type UserAccessDecision =
   | { ok: false; code: AuthErrorCode };
 
 export async function loadUserAccess(db: Database, userId: string): Promise<UserAccess | null> {
-  const row = await db.queryOne<{ status: string; sessions_valid_after: string | number }>(
-    'SELECT status, sessions_valid_after FROM users WHERE id = $1',
+  const row = await db.queryOne<{ status: string; sessions_valid_after: string | number; password_must_change?: boolean | null }>(
+    'SELECT status, sessions_valid_after, password_must_change FROM users WHERE id = $1',
     [userId],
   );
-  return row ? { status: row.status, sessionsValidAfter: Number(row.sessions_valid_after ?? 0) || 0 } : null;
+  return row
+    ? {
+        status: row.status,
+        sessionsValidAfter: Number(row.sessions_valid_after ?? 0) || 0,
+        passwordMustChange: Boolean(row.password_must_change),
+      }
+    : null;
+}
+
+/** Check whether this user has an unfulfilled forced password change. */
+export async function isPasswordChangeRequired(db: Database, userId: string): Promise<boolean> {
+  const access = await loadUserAccess(db, userId);
+  return Boolean(access?.passwordMustChange);
 }
 
 /**
@@ -100,6 +114,31 @@ export async function findInactiveUsers(db: Database, userIds: readonly string[]
   if (unique.length === 0) return new Set();
   const active = await filterActiveUsers(db, unique);
   return new Set(unique.filter((id) => !active.has(id)));
+}
+
+/** Load `sessions_valid_after` epochs (> 0) for active connected users across all replicas. */
+export async function loadUserSessionValidAfters(
+  db: Database,
+  userIds: readonly string[],
+): Promise<Map<string, number>> {
+  const unique = [...new Set(userIds)];
+  if (unique.length === 0) return new Map();
+  try {
+    const rows = await db.query<{ id: string; sessions_valid_after: string | number | null }>(
+      `SELECT u.id, u.sessions_valid_after
+         FROM users u
+        WHERE u.id = ANY($1::text[]) AND ${ACTIVE_USER_SQL} AND u.sessions_valid_after > 0`,
+      [unique],
+    );
+    const out = new Map<string, number>();
+    for (const row of rows) {
+      const validAfter = Number(row.sessions_valid_after ?? 0) || 0;
+      if (row.id && validAfter > 0) out.set(row.id, validAfter);
+    }
+    return out;
+  } catch {
+    return new Map();
+  }
 }
 
 /**

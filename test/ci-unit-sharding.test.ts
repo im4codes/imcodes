@@ -1,9 +1,19 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile as execFileCb, execFileSync } from 'node:child_process';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import rootVitestConfig from '../vitest.config.js';
+import macosVitestConfig from '../vitest.macos.config.js';
+// @ts-expect-error ESM script module
+import { computeAndroidInputsHash } from '../scripts/android-inputs-hash.mjs';
+
+const execFile = promisify(execFileCb);
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 type Job = {
   name?: string;
@@ -12,8 +22,25 @@ type Job = {
   needs?: string | string[];
   'timeout-minutes'?: number;
   'continue-on-error'?: boolean;
-  strategy?: { 'fail-fast'?: boolean; 'max-parallel'?: number; matrix: { node?: string[] | string; shard: number[] } };
-  steps: Array<{ name?: string; run?: string; uses?: string; with?: Record<string, unknown>; 'continue-on-error'?: boolean }>;
+  strategy?: {
+    'fail-fast'?: boolean;
+    'max-parallel'?: number;
+    matrix: {
+      node?: string[] | string;
+      shard: number[];
+      include?: Array<{ target?: string; runner?: string; rust_target?: string }>;
+    };
+  };
+  steps: Array<{
+    id?: string;
+    name?: string;
+    run?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    env?: Record<string, string>;
+    'timeout-minutes'?: number;
+    'continue-on-error'?: boolean;
+  }>;
 };
 const ci = () => parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
   concurrency: { group: string; 'cancel-in-progress': string };
@@ -21,20 +48,53 @@ const ci = () => parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
 };
 
 describe('bounded parallel daemon CI, with unchanged release safety', () => {
-  it.each([['unit-tests', 4], ['macos-unit-tests', 3]] as const)(
+  it.each([['unit-tests', 4], ['macos-unit-tests', 2]] as const)(
     '%s executes every contiguous shard once, without masking failures', (id, count) => {
       const job = ci().jobs[id]!;
       expect(job.name).toContain(`shard \${{ matrix.shard }}/${count}`);
       expect(job.strategy?.matrix.shard).toEqual(Array.from({ length: count }, (_, i) => i + 1));
       expect(job.strategy?.['fail-fast']).toBe(false);
-      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 3);
-      const script = id === 'macos-unit-tests' ? 'test:unit:macos' : 'test:unit';
+      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 2);
+      const script = id === 'macos-unit-tests' ? 'test:unit:macos:core' : 'test:unit';
       expect(job.steps.filter((step) => step.run?.includes('npm run test:unit')).map((step) => step.run))
         .toEqual([`npm run ${script} -- --shard=\${{ matrix.shard }}/${count}`]);
       expect(job['continue-on-error']).not.toBe(true);
       expect(job.steps.find((step) => step.run?.includes('npm run test:unit'))?.['continue-on-error']).not.toBe(true);
     },
   );
+
+  it('decomposes macos-remote-desktop-tests cleanly and proves disjoint exhaustive coverage of daemon', () => {
+    const rdTests = ci().jobs['macos-remote-desktop-tests']!;
+    expect(rdTests['runs-on']).toBe('macos-15-intel');
+    expect(rdTests['timeout-minutes']).toBe(45);
+    expect(rdTests['continue-on-error']).not.toBe(true);
+    expect(rdTests.steps.some((step) => (step.run ?? '').includes('tmux') || step.name === 'Install tmux')).toBe(false);
+    expect(rdTests.steps.filter((step) => step.run?.includes('npm run test:unit')).map((step) => step.run))
+      .toEqual(['npm run test:unit:macos:remote-desktop']);
+
+    const daemonProj = rootVitestConfig.test!.projects![0] as { test: { include: string[]; exclude: string[] } };
+    const macProjects = macosVitestConfig.test!.projects! as Array<{
+      test: { name: string; include: string[]; exclude: string[] };
+    }>;
+    const coreProj = macProjects.find((p) => p.test.name === 'daemon-macos-core')!;
+    const rdProj = macProjects.find((p) => p.test.name === 'daemon-macos-remote-desktop')!;
+    expect(coreProj).toBeDefined();
+    expect(rdProj).toBeDefined();
+
+    const collect = (proj: { include: string[]; exclude: string[] }) =>
+      globSync(proj.include, { cwd: REPO_ROOT, exclude: proj.exclude })
+        .map((f) => f.replaceAll('\\', '/'))
+        .sort();
+    const daemonFiles = collect(daemonProj.test);
+    const coreFiles = collect(coreProj.test);
+    const rdFiles = collect(rdProj.test);
+
+    expect(rdFiles.length).toBeGreaterThanOrEqual(36);
+    const coreSet = new Set(coreFiles);
+    const overlap = rdFiles.filter((f) => coreSet.has(f));
+    expect(overlap).toEqual([]);
+    expect([...coreFiles, ...rdFiles].sort()).toEqual(daemonFiles);
+  });
 
   it('configures coverage-shard across 1..4 shards with 30-minute timeout and aggregates all 4 shard artifacts in coverage', () => {
     const jobs = ci().jobs;
@@ -92,6 +152,10 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts;
     expect(scripts['test:unit']).toContain('--maxWorkers=3 --project daemon');
     expect(scripts['test:unit:macos']).toContain('--maxWorkers=2 --project daemon');
+    expect(scripts['test:unit:macos:core']).toContain('--config vitest.macos.config.ts');
+    expect(scripts['test:unit:macos:core']).toContain('--maxWorkers=2 --project daemon-macos-core');
+    expect(scripts['test:unit:macos:remote-desktop']).toContain('--config vitest.macos.config.ts');
+    expect(scripts['test:unit:macos:remote-desktop']).toContain('--maxWorkers=2 --project daemon-macos-remote-desktop');
   });
 
   it('rejects invalid job-level if contexts and invalid/cyclic needs across all GitHub workflow files', () => {
@@ -144,23 +208,54 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     for (const id of ['docker', 'android-release', 'publish']) {
       expect(jobs[id]!.needs).toEqual(expect.arrayContaining(['unit-tests', 'e2e-tests', 'release_version']));
     }
-    expect(jobs.docker!.needs).toContain('macos-unit-tests');
-    expect(jobs.publish!.needs).toContain('macos-unit-tests');
+    expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
+    expect(jobs.publish!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
+    expect(String(jobs.docker!.if ?? '')).toContain("needs.macos-unit-tests.result == 'success'");
+    expect(String(jobs.docker!.if ?? '')).toContain("needs.macos-remote-desktop-tests.result == 'success'");
     expect(jobs.publish!.needs).not.toContain('docker');
     expect(jobs['android-release']!.if).toContain("needs.release_version.outputs.android_changed == 'true'");
     expect(jobs['android-release']!.if).toContain("github.ref == 'refs/heads/master'");
     expect(jobs['android-release']!.if).toContain("github.event_name == 'workflow_dispatch'");
   });
 
-  it('builds docker once into local daemon, skips GHA cache upload on dev, and pushes verified tags with fail-closed digest output', () => {
+  it('builds docker once into local daemon, uses scoped GHA cache on dev plus release cache on main/master, and pushes verified tags with fail-closed digest output', () => {
     const jobs = ci().jobs;
     const dockerSteps = jobs.docker!.steps;
     const buildActions = dockerSteps.filter((s) => s.uses === 'docker/build-push-action@v6');
     expect(buildActions).toHaveLength(1);
     expect(buildActions[0]!.with?.load).toBe(true);
     expect(buildActions[0]!.with?.push).toBe(false);
-    expect(String(buildActions[0]!.with?.['cache-to'] ?? '')).toContain("github.ref == 'refs/heads/master'");
-    expect(String(buildActions[0]!.with?.['cache-to'] ?? '')).not.toContain("refs/heads/dev");
+    const cacheFromRaw = String(buildActions[0]!.with?.['cache-from'] ?? '');
+    const cacheToRaw = String(buildActions[0]!.with?.['cache-to'] ?? '');
+    expect(cacheFromRaw).toContain("github.ref == 'refs/heads/dev'");
+    expect(cacheFromRaw).toContain('type=gha,scope=docker-dev');
+    expect(cacheFromRaw).toContain('type=gha');
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/master'");
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/main'");
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/dev'");
+    expect(cacheToRaw).toContain('type=gha,mode=max,scope=docker-dev');
+
+    const evalExpr = (expr: string, ref: string) => {
+      const jsExpr = expr
+        .replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+        .replace(/github\.ref/g, JSON.stringify(ref));
+      return new Function(`return (${jsExpr});`)() as string;
+    };
+    const resolveCacheFrom = (ref: string) =>
+      cacheFromRaw
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => (line.startsWith('${{') ? evalExpr(line, ref) : line))
+        .filter(Boolean);
+
+    expect(resolveCacheFrom('refs/heads/dev')).toEqual(['type=gha,scope=docker-dev', 'type=gha']);
+    expect(resolveCacheFrom('refs/heads/master')).toEqual(['type=gha']);
+    expect(resolveCacheFrom('refs/heads/main')).toEqual(['type=gha']);
+    expect(evalExpr(cacheToRaw, 'refs/heads/dev')).toBe('type=gha,mode=max,scope=docker-dev');
+    expect(evalExpr(cacheToRaw, 'refs/heads/master')).toBe('type=gha,mode=max');
+    expect(evalExpr(cacheToRaw, 'refs/heads/main')).toBe('type=gha,mode=max');
+    expect(evalExpr(cacheToRaw, 'refs/pull/42/merge')).toBe('');
 
     const smokeIdx = dockerSteps.findIndex((s) => s.name === 'Container startup smoke test');
     const pushStepIdx = dockerSteps.findIndex((s) => s.name === 'Push verified image');
@@ -173,10 +268,30 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(pushStep.run).toContain('echo "digest=${digest}" >> "$GITHUB_OUTPUT"');
   });
 
-  it('does not cancel an in-progress dev release to reduce the queue', () => {
+  it('cancels superseded in-progress runs on PRs, dev pushes, and repro/** pushes without cancelling main, master, tags, or manual runs', () => {
     expect(ci().concurrency.group).toBe('ci-${{ github.ref }}');
-    expect(ci().concurrency['cancel-in-progress']).not.toMatch(/refs\/heads\/dev/);
-    expect(ci().concurrency['cancel-in-progress']).toContain("startsWith(github.ref, 'refs/heads/repro/')");
+    const expr = ci().concurrency['cancel-in-progress'];
+    expect(expr).toContain("github.event_name == 'pull_request'");
+    expect(expr).toContain("github.ref == 'refs/heads/dev'");
+    expect(expr).toContain("startsWith(github.ref, 'refs/heads/repro/')");
+
+    const evalCancelInProgress = (github: { event_name: string; ref: string }) => {
+      const inner = expr.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
+      const jsExpr = inner
+        .replace(/github\.event_name/g, JSON.stringify(github.event_name))
+        .replace(/github\.ref/g, JSON.stringify(github.ref))
+        .replace(/startsWith\(([^,]+),\s*'([^']+)'\)/g, '($1).startsWith("$2")');
+      return Boolean(new Function(`return (${jsExpr});`)());
+    };
+
+    expect(evalCancelInProgress({ event_name: 'pull_request', ref: 'refs/pull/42/merge' })).toBe(true);
+    expect(evalCancelInProgress({ event_name: 'push', ref: 'refs/heads/dev' })).toBe(true);
+    expect(evalCancelInProgress({ event_name: 'push', ref: 'refs/heads/repro/macos-ci' })).toBe(true);
+    expect(evalCancelInProgress({ event_name: 'push', ref: 'refs/heads/main' })).toBe(false);
+    expect(evalCancelInProgress({ event_name: 'push', ref: 'refs/heads/master' })).toBe(false);
+    expect(evalCancelInProgress({ event_name: 'push', ref: 'refs/tags/v0.1.2' })).toBe(false);
+    expect(evalCancelInProgress({ event_name: 'workflow_dispatch', ref: 'refs/heads/dev' })).toBe(false);
+    expect(evalCancelInProgress({ event_name: 'workflow_dispatch', ref: 'refs/heads/master' })).toBe(false);
   });
 
   it('caps simultaneous macOS jobs on dev pushes below GitHub 5-runner limit while keeping PR/repro RD builds and Windows dev exclusion', () => {
@@ -184,8 +299,11 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const jobs = workflow.jobs;
     const rd = jobs['macos-remote-desktop-components']!;
     expect(rd.if).toBe("github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'");
-    expect(rd['runs-on']).toBe('macos-26');
+    expect(rd['runs-on']).toBe('macos-15-intel');
     expect(rd['timeout-minutes']).toBe(60);
+    const rdBuildRun = rd.steps.find((s) => s.name === 'Install and build from the pinned libwebrtc SDKs (x64 & arm64)')?.run ?? '';
+    expect(rdBuildRun).toContain('for arch in x64 arm64; do');
+    expect(rdBuildRun).toContain('--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host"');
 
     const isRdEnabledForRef = (ref: string) =>
       ref !== 'refs/heads/master' && ref !== 'refs/heads/main' && ref !== 'refs/heads/dev';
@@ -197,12 +315,35 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     const macUnit = jobs['macos-unit-tests']!;
     expect(macUnit['runs-on']).toBe('macos-15-intel');
-    expect(macUnit.strategy?.matrix.shard).toEqual([1, 2, 3]);
-    expect(macUnit.strategy?.['max-parallel']).toBe(3);
+    expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
+    expect(macUnit.strategy?.['max-parallel']).toBe(2);
     expect(macUnit['timeout-minutes']).toBe(45);
-    expect(jobs.docker!.needs).toContain('macos-unit-tests');
-    const tmuxInstallRun = macUnit.steps.find((s) => s.name === 'Install tmux')?.run ?? '';
+    const macRdTests = jobs['macos-remote-desktop-tests']!;
+    expect(macRdTests['runs-on']).toBe('macos-15-intel');
+    expect(macRdTests['timeout-minutes']).toBe(45);
+    expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
+    const tmuxCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache bundled macOS tmux');
+    const tmuxInstallIdx = macUnit.steps.findIndex((s) => s.name === 'Install tmux');
+    expect(tmuxCacheIdx).toBeGreaterThan(-1);
+    expect(tmuxInstallIdx).toBeGreaterThan(tmuxCacheIdx);
+    const tmuxCacheStep = macUnit.steps[tmuxCacheIdx]!;
+    expect(tmuxCacheStep.id).toBe('tmux_cache');
+    expect(tmuxCacheStep.uses).toBe('actions/cache@v4');
+    expect(tmuxCacheStep.with?.path).toBe('${{ runner.temp }}/imcodes-tmux');
+    expect(tmuxCacheStep.with?.key).toBe(
+      "macos-bundled-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-macos-bundled-tmux.mjs') }}-v1",
+    );
+    const tmuxInstallStep = macUnit.steps[tmuxInstallIdx]!;
+    expect(tmuxInstallStep['timeout-minutes']).toBeLessThanOrEqual(15);
+    expect(tmuxInstallStep.env?.HOMEBREW_CACHE).toBeUndefined();
+    const tmuxInstallRun = tmuxInstallStep.run ?? '';
+    expect(tmuxInstallRun).not.toMatch(/\bbrew\b|HOMEBREW_/);
     expect(tmuxInstallRun).toContain('command -v tmux >/dev/null 2>&1');
+    expect(tmuxInstallRun).toContain('node scripts/build-macos-bundled-tmux.mjs');
+    expect(tmuxInstallRun).toContain('--out-dir "${{ runner.temp }}/imcodes-tmux"');
+    expect(tmuxInstallRun).toContain('--src-cache "${{ runner.temp }}/imcodes-tmux-src"');
+    expect(tmuxInstallRun).toContain('echo "${{ runner.temp }}/imcodes-tmux/bin" >> "$GITHUB_PATH"');
+    expect(tmuxInstallRun).toContain('"${{ runner.temp }}/imcodes-tmux/bin/tmux" -V');
 
     // Sibling mobile-speech workflow triggers on speech paths for both push and pull_request.
     const mobileSpeech = parse(readFileSync('.github/workflows/mobile-speech.yml', 'utf8')) as {
@@ -216,16 +357,109 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(mobileSpeech.on?.push?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
     expect(mobileSpeech.on?.pull_request?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
 
+    // Sibling edge workflow also triggers on edge paths across push, pull_request, workflow_dispatch, and tags.
+    const buildEdgeNode = parse(readFileSync('.github/workflows/build-edge-node.yml', 'utf8')) as {
+      concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
+      jobs: Record<string, {
+        if?: string;
+        needs?: string | string[];
+        strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string; target?: string; rust_targets?: string; rust_target?: string }> } };
+      }>;
+    };
+    const edgeGroupExpr = buildEdgeNode.concurrency?.group ?? '';
+    // Keep branch push and PR deduplicated by event+ref/PR#, while giving tags and workflow_dispatch
+    // unique run_id groups so GitHub's pending-run replacement never silently drops manual/tag runs.
+    expect(edgeGroupExpr).toBe(
+      "build-edge-node-${{ github.event_name }}-${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && github.run_id || (github.event.pull_request.number || github.ref) }}",
+    );
+    const buildEdgeCancelExpr = String(buildEdgeNode.concurrency?.['cancel-in-progress'] ?? '');
+    expect(buildEdgeCancelExpr).toBe(
+      "${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}",
+    );
+    const resolveEdgeConcurrency = (ev: string, ref: string, prNumber: number | undefined, runId: number) => ({
+      group: `build-edge-node-${ev}-${
+        (ref.startsWith('refs/tags/') || ev === 'workflow_dispatch') ? runId : (prNumber || ref)
+      }`,
+      cancelInProgress: !ref.startsWith('refs/tags/') && ev !== 'workflow_dispatch',
+    });
+    expect(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 101))
+      .not.toEqual(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 102));
+    expect(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 101).cancelInProgress).toBe(false);
+    expect(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 201))
+      .not.toEqual(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 202));
+    expect(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 201).cancelInProgress).toBe(false);
+    expect(resolveEdgeConcurrency('push', 'refs/heads/dev', undefined, 301))
+      .toEqual({ group: 'build-edge-node-push-refs/heads/dev', cancelInProgress: true });
+    expect(resolveEdgeConcurrency('pull_request', 'refs/pull/42/merge', 42, 401))
+      .toEqual({ group: 'build-edge-node-pull_request-42', cancelInProgress: true });
+
+    const edgeTestMatrix = buildEdgeNode.jobs['test-edge']!.strategy!.matrix!.include!;
+    const edgeTestMac = edgeTestMatrix.find((entry) => entry.rust_targets?.includes('apple-darwin'));
+    expect(edgeTestMac?.os).toBe('macos-15-intel');
+    expect(edgeTestMac?.rust_targets).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest')).toBe(false);
+
+    const edgeBuildJob = buildEdgeNode.jobs['build-edge']!;
+    expect(edgeBuildJob.needs).toEqual(['test-edge']);
+    expect(edgeBuildJob.if).toBe("github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/edge-node-v')");
+    const edgeBuildMatrix = edgeBuildJob.strategy!.matrix!.include!;
+    const edgeBuildMac = edgeBuildMatrix.find((entry) => entry.target === 'macos');
+    expect(edgeBuildMac?.runner).toBe('macos-15-intel');
+    expect(edgeBuildMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeBuildMatrix.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+
+    const edgeExecutablesJob = jobs['controlled-node-edge-executables']!;
+    expect(edgeExecutablesJob.needs).toEqual(['release_version', 'macos-unit-tests', 'macos-remote-desktop-tests']);
+    const edgeExecInclude = edgeExecutablesJob.strategy!.matrix.include!;
+    const edgeExecMac = edgeExecInclude.find((entry) => entry.target === 'macos');
+    expect(edgeExecMac?.runner).toBe('macos-15-intel');
+    expect(edgeExecMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+
     // Total simultaneous repo-wide macOS jobs (Intel + arm64) must stay <= GitHub's 5-runner cap
-    // even when a push or PR touches speech paths and overlaps with mobile-speech.yml:
-    // - dev/main push touching web/ios/**: 3 macos-15-intel + 1 controlled-node-executables (macos-26) + 1 mobile-speech (macos-26) = 5 <= 5
-    // - PR touching web/ios/**: 3 macos-15-intel + 1 macos-remote-desktop-components (macos-26) + 1 mobile-speech (macos-26) = 5 <= 5
+    // across BOTH Wave 1 (macOS unit + remote-desktop specs + independent workflows) AND Wave 2
+    // (post-unit macOS jobs + worst-case overlap from edge/speech), even when one push or PR
+    // changes BOTH edge and speech:
+    const asNeeds = (needs?: string | string[]) => (Array.isArray(needs) ? needs : needs ? [needs] : []);
+    const waitsForMacUnit = (job: { needs?: string | string[] }) => {
+      const deps = asNeeds(job.needs);
+      return deps.includes('macos-unit-tests') && deps.includes('macos-remote-desktop-tests');
+    };
+    const cneJob = jobs['controlled-node-executables']!;
+    expect(waitsForMacUnit(cneJob)).toBe(true);
+    expect(waitsForMacUnit(rd)).toBe(true);
+    expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
+
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
+    const ciWave1MacCount = macUnitMaxParallel + 1; // 2 general shards + 1 remote-desktop spec job
+    expect(ciWave1MacCount).toBeLessThanOrEqual(3);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
-    const speechOverlapOnPush = macUnitMaxParallel + 1 + mobileMacJobs.length;
-    const speechOverlapOnPr = macUnitMaxParallel + (isRdEnabledForRef('refs/pull/42/merge') ? 1 : 0) + mobileMacJobs.length;
-    expect(speechOverlapOnPush).toBeLessThanOrEqual(5);
-    expect(speechOverlapOnPr).toBeLessThanOrEqual(5);
+    const edgeTestMacCount = edgeTestMac ? 1 : 0;
+
+    const wave1PushWithEdgeAndSpeech =
+      ciWave1MacCount +
+      (waitsForMacUnit(cneJob) ? 0 : 1) +
+      (waitsForMacUnit(edgeExecutablesJob) ? 0 : 1) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave2PushWithEdgeAndSpeech =
+      (waitsForMacUnit(cneJob) ? 1 : 0) +
+      (waitsForMacUnit(edgeExecutablesJob) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave1PrWithEdgeAndSpeech =
+      ciWave1MacCount +
+      (isRdEnabledForRef('refs/pull/42/merge') && !waitsForMacUnit(rd) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave2PrWithEdgeAndSpeech =
+      (isRdEnabledForRef('refs/pull/42/merge') && waitsForMacUnit(rd) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave2PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave1PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave2PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
 
     const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
       jobs: Record<string, { strategy?: { matrix?: { os?: string[] } }; steps?: Array<{ if?: string; run?: string }> }>;
@@ -236,32 +470,39 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(smokeOs).not.toContain('macos-15');
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
 
-    // Peak simultaneous macOS arm64 jobs on a dev push or PR touching speech paths:
-    // macos-unit-tests runs on macos-15-intel (0 arm64) + 1 CI macos-26 leg + 1 mobile-speech macos-26 = 2 (<= 2).
+    // Peak simultaneous macOS arm64 jobs across ci.yml, build-edge-node.yml, and mobile-speech.yml:
+    // macos-unit-tests, macos-remote-desktop-tests, controlled-node-executables, macos-remote-desktop-components,
+    // controlled-node-edge-executables, and test-edge all run on macos-15-intel (0 arm64);
+    // only mobile-speech uses macos-26.
     const devPlannedMacosArm64Concurrency =
       (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
-      1 + // controlled-node-executables macos-26 leg
+      (isArm64MacRunner(macRdTests['runs-on']) ? 1 : 0) +
       (isRdEnabledForRef('refs/heads/dev') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
+      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
+      (isArm64MacRunner(edgeExecMac?.runner) ? 1 : 0) +
       mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
     const prPlannedMacosArm64Concurrency =
       (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
+      (isArm64MacRunner(macRdTests['runs-on']) ? 1 : 0) +
       (isRdEnabledForRef('refs/pull/42/merge') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
+      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
       mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
     expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
     expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
 
-    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-26.
+    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-15-intel (x86_64).
     const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
     expect(releaseVersionScript).toMatch(
-      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-26"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
+      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-15-intel"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
     );
     expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
+    expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
 
     const buildNodeExe = parse(readFileSync('.github/workflows/build-node-exe.yml', 'utf8')) as {
       jobs: { build: { strategy: { matrix: { include: Array<{ os: string; artifact: string }> } } } };
     };
     const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
-    expect(macBuildEntry?.os).toBe('macos-26');
+    expect(macBuildEntry?.os).toBe('macos-15-intel');
   });
 
   it('parallelizes macOS dual-arch daemon-runtime and .pkg notarization safely with shared build once and sequential sign-pkg', () => {
@@ -280,62 +521,235 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(macPkgRun.indexOf('sign-pkg "$PKG"')).toBeLessThan(macPkgRun.indexOf('notarize "$PKG"'));
   });
 
-  it('computes release_version.outputs.android_changed fail-open while skipping android-release on unrelated dev pushes', () => {
+  it('computes release_version.outputs.android_changed fail-open while skipping android-release on unrelated dev pushes', async () => {
     const versionStep = ci().jobs.release_version!.steps.find((s) => (s as { id?: string }).id === 'version');
     expect(versionStep?.run).toBeTruthy();
 
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-ci-android-gate-'));
+    let remoteAndroidHash = '';
+    const server = createServer((req, res) => {
+      if (req.url === '/android/latest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.0.0',
+          version: '1.0.0',
+          inputHash: remoteAndroidHash,
+        }));
+        return;
+      }
+      if (req.url === '/android/invalid.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ schemaVersion: 1, tag: 'android-v1.0.0' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+    const addr = server.address();
+    const baseUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    // Bind and immediately close an ephemeral socket to obtain a fast-failing unreachable URL.
+    const deadServer = createServer();
+    await new Promise<void>((resolvePromise) => deadServer.listen(0, '127.0.0.1', () => resolvePromise()));
+    const deadAddr = deadServer.address();
+    const deadPort = typeof deadAddr === 'object' && deadAddr ? deadAddr.port : 1;
+    await new Promise<void>((resolvePromise) => deadServer.close(() => resolvePromise()));
+    const unreachableUrl = `http://127.0.0.1:${deadPort}/android/latest.json`;
+
     try {
       const repo = join(dir, 'repo');
       mkdirSync(join(repo, 'src'), { recursive: true });
       mkdirSync(join(repo, 'web', 'android'), { recursive: true });
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'scripts', 'controlled-node-inputs-hash.mjs'), join(repo, 'scripts', 'controlled-node-inputs-hash.mjs'));
+      copyFileSync(join(REPO_ROOT, 'scripts', 'android-inputs-hash.mjs'), join(repo, 'scripts', 'android-inputs-hash.mjs'));
+
       const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
       git(['init']);
       git(['config', 'user.email', 'test@example.com']);
       git(['config', 'user.name', 'Test']);
       writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'base\n');
       git(['add', '.']);
       git(['commit', '-m', 'base']);
       const baseSha = git(['rev-parse', 'HEAD']);
+      const baseAndroidHash = computeAndroidInputsHash({ repoRoot: repo });
 
-      // Commit 2: change only src/
+      // Commit 2: change only src/ (does not affect Android inputs hash)
       writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
       git(['add', '.']);
       git(['commit', '-m', 'daemon only']);
       const daemonSha = git(['rev-parse', 'HEAD']);
+      const daemonAndroidHash = computeAndroidInputsHash({ repoRoot: repo });
+      expect(daemonAndroidHash).toBe(baseAndroidHash);
 
-      // Commit 3: change web/android/
-      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'change\n');
-      git(['add', '.']);
-      git(['commit', '-m', 'android change']);
-      const androidSha = git(['rev-parse', 'HEAD']);
-
-      const evalAndroidChanged = (params: { ref: string; eventName: string; before: string; sha: string }) => {
+      const evalVersionOutputs = async (params: {
+        ref: string;
+        eventName: string;
+        before: string;
+        sha: string;
+        androidCompareUrl?: string;
+      }) => {
         const out = join(dir, `out-${Math.random().toString(36).slice(2)}.txt`);
         writeFileSync(out, '');
-        execFileSync('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
+        await execFile('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
           cwd: repo,
           env: {
             ...process.env,
+            GITHUB_ACTIONS: '',
             GITHUB_REF: params.ref,
             GITHUB_EVENT_NAME: params.eventName,
             GITHUB_EVENT_BEFORE: params.before,
             GITHUB_SHA: params.sha,
             GITHUB_RUN_NUMBER: '10',
             GITHUB_OUTPUT: out,
+            CONTROLLED_NODE_COMPARE_URL_OVERRIDE: '',
+            ANDROID_COMPARE_URL_OVERRIDE: params.androidCompareUrl ?? '',
           },
-          stdio: 'pipe',
         });
-        const line = readFileSync(out, 'utf8').trim().split('\n').find((l) => l.startsWith('android_changed='));
-        return line?.slice('android_changed='.length);
+        const outputs: Record<string, string> = {};
+        for (const line of readFileSync(out, 'utf8').trim().split('\n')) {
+          const eq = line.indexOf('=');
+          if (eq > 0) outputs[line.slice(0, eq)] = line.slice(eq + 1);
+        }
+        return outputs;
       };
 
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha })).toBe('false');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: daemonSha, sha: androidSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'workflow_dispatch', before: baseSha, sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: '0'.repeat(40), sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: 'f'.repeat(40), sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/master', eventName: 'push', before: baseSha, sha: daemonSha })).toBe('true');
+      remoteAndroidHash = baseAndroidHash;
+      // Unchanged Android hash on dev (including after src/-only change) skips Android release
+      const devDaemon = await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(devDaemon.android_changed).toBe('false');
+      expect(devDaemon.android_input_hash).toBe(daemonAndroidHash);
+
+      // Matching hash on master also skips Android release
+      const masterUnchanged = await evalVersionOutputs({
+        ref: 'refs/heads/master',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(masterUnchanged.android_changed).toBe('false');
+
+      // Fail-open when compare metadata is empty, 404, invalid, or unreachable
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: `${baseUrl}/missing.json` })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: `${baseUrl}/android/invalid.json` })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: unreachableUrl })).android_changed).toBe('true');
+
+      // Force true on workflow_dispatch and non-dev/master refs even when hashes match
+      expect((await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'workflow_dispatch',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({
+        ref: 'refs/heads/feature/android-gate',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      })).android_changed).toBe('true');
+
+      // Commit 3: change web/android/ -> local hash changes and flips android_changed to true
+      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'change\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'android change']);
+      const androidSha = git(['rev-parse', 'HEAD']);
+      const androidShaHash = computeAndroidInputsHash({ repoRoot: repo });
+      expect(androidShaHash).not.toBe(baseAndroidHash);
+
+      const devAndroid = await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'push',
+        before: daemonSha,
+        sha: androidSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(devAndroid.android_changed).toBe('true');
+      expect(devAndroid.android_input_hash).toBe(androidShaHash);
+    } finally {
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('resolves Install tmux from PATH, bundled cache hit, or bundled build fallback cleanly', async () => {
+    const tmuxStep = ci().jobs['macos-unit-tests']!.steps.find((s) => s.name === 'Install tmux')!;
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-bundled-tmux-step-'));
+    try {
+      const repoDir = join(dir, 'repo');
+      const scriptsDir = join(repoDir, 'scripts');
+      const runnerTemp = join(dir, 'runner-temp');
+      const emptyBin = join(dir, 'empty-bin');
+      const pathTmuxBin = join(dir, 'path-tmux-bin');
+      const githubPath = join(dir, 'github-path');
+      const buildInvoked = join(dir, 'build-invoked');
+      mkdirSync(scriptsDir, { recursive: true });
+      mkdirSync(runnerTemp, { recursive: true });
+      mkdirSync(emptyBin, { recursive: true });
+      mkdirSync(pathTmuxBin, { recursive: true });
+
+      const script = tmuxStep.run!.replaceAll('${{ runner.temp }}', runnerTemp);
+      writeFileSync(join(scriptsDir, 'build-macos-bundled-tmux.mjs'), [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const args = process.argv.slice(2);',
+        'const outIdx = args.indexOf("--out-dir");',
+        'const outDir = args[outIdx + 1];',
+        `writeFileSync(${JSON.stringify(buildInvoked)}, JSON.stringify(args));`,
+        'mkdirSync(join(outDir, "bin"), { recursive: true });',
+        'writeFileSync(join(outDir, "bin", "tmux"), "#!/bin/bash\\necho \\"tmux 3.5a (built)\\"\\n", { mode: 0o755 });',
+      ].join('\n'));
+
+      const nodeDir = dirname(process.execPath);
+
+      // 1. Cache miss: builds via scripts/build-macos-bundled-tmux.mjs and adds bin to GITHUB_PATH.
+      writeFileSync(githubPath, '');
+      const missRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${emptyBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(missRes.stdout).toContain('tmux 3.5a (built)');
+      expect(JSON.parse(readFileSync(buildInvoked, 'utf8'))).toEqual([
+        '--out-dir',
+        join(runnerTemp, 'imcodes-tmux'),
+        '--src-cache',
+        join(runnerTemp, 'imcodes-tmux-src'),
+      ]);
+      expect(readFileSync(githubPath, 'utf8').trim()).toBe(join(runnerTemp, 'imcodes-tmux', 'bin'));
+
+      // 2. Cache hit: executable cached bin/tmux skips build script and still exports GITHUB_PATH.
+      rmSync(buildInvoked, { force: true });
+      writeFileSync(join(runnerTemp, 'imcodes-tmux', 'bin', 'tmux'), '#!/bin/bash\necho "tmux 3.5a (cached)"\n', { mode: 0o755 });
+      writeFileSync(githubPath, '');
+      const hitRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${emptyBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(hitRes.stdout).toContain('tmux 3.5a (cached)');
+      expect(() => readFileSync(buildInvoked, 'utf8')).toThrow();
+      expect(readFileSync(githubPath, 'utf8').trim()).toBe(join(runnerTemp, 'imcodes-tmux', 'bin'));
+
+      // 3. System tmux already on PATH: exits immediately without building or mutating GITHUB_PATH.
+      writeFileSync(join(pathTmuxBin, 'tmux'), '#!/bin/bash\necho "tmux 3.5a (system)"\n', { mode: 0o755 });
+      writeFileSync(githubPath, '');
+      const sysRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${pathTmuxBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(sysRes.stdout).toContain('tmux 3.5a (system)');
+      expect(readFileSync(githubPath, 'utf8')).toBe('');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

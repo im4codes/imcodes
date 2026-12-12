@@ -28,16 +28,16 @@ vi.mock('../../src/cost-tracker.js', () => ({
 
 vi.mock('../../src/hooks/usePref.js', () => ({
   parseBooleanish: (raw: unknown) => (raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : null),
-  usePref: () => ({
-    value: toolPref.value,
-    rawValue: toolPref.value,
+  usePref: (key?: string) => ({
+    value: key === 'show_tool_calls' ? toolPref.value : false,
+    rawValue: key === 'show_tool_calls' ? toolPref.value : false,
     loaded: true,
     loading: false,
     stale: false,
     error: null,
-    save: toolPref.save,
+    save: key === 'show_tool_calls' ? toolPref.save : vi.fn(async () => undefined),
     set: () => undefined,
-    reload: async () => toolPref.value,
+    reload: async () => (key === 'show_tool_calls' ? toolPref.value : false),
   }),
 }));
 

@@ -1,4 +1,5 @@
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
   isControlledNodeAbiTarget, enrollmentAbiDigest, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
@@ -6,8 +7,13 @@ import { activeUserExistsSql } from '../security/user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { enforceDaemonTokenRoute } from '../security/daemon-token-policy.js';
 import { Hono, type Context } from 'hono';
-import { isAllowedServerUrl } from '../security/server-url.js';
-import { controlledNodeInstallCommand } from '../services/controlled-node-install-command.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+} from '../enterprise-host.js';
+import { allowedServerOrigins, isAllowedServerUrl, isCanonicalServerOrigin } from '../security/server-url.js';
+import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import { compress } from 'hono/compress';
 import { z } from 'zod';
 import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
@@ -15,13 +21,17 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { join } from 'node:path';
 import type { Env, EnvConfig } from '../env.js';
 import type { Database } from '../db/client.js';
+import { isControlledNodeTargetGroupRedeemReady } from '../db/queries.js';
 import {
+  controlledNodeArtifactConnectOrigins,
   extractArtifactDistributionEnv,
   resolveControlledNodeExternalArtifact,
+  resolveControlledNodeExternalArtifactCandidates,
   type VerifyExternalArtifactIdentity,
 } from '../services/controlled-node-artifact-distribution.js';
 import { randomHex, sha256Hex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
+import { scheduleDeviceBindNotification } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import logger from '../util/logger.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
@@ -44,7 +54,7 @@ import {
   type ControlledNodeInstallPayloadResponse,
 } from '../../../shared/controlled-node-install.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../../shared/remote-desktop.js';
-import { buildWindowsAuthenticodeEnrollmentPlan } from '../../../shared/windows-authenticode-enrollment.js';
+import { buildWindowsAuthenticodeEnrollmentPlan, WINDOWS_PE_ENROLLMENT_HEADER_BYTES } from '../../../shared/windows-authenticode-enrollment.js';
 import {
   MACHINE_HOST_LINK_ERROR,
   classifyMachineTarget,
@@ -58,14 +68,18 @@ import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
   CONTROLLED_NODE_ARTIFACT_HEADERS,
   CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
-  CONTROLLED_NODE_ARCH_ARM64,
   CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
   CONTROLLED_NODE_ENROLL_AUDIT_ACTION,
   CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
+  CONTROLLED_NODE_REMOTE_LINKS_SUBPATH,
+  CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
+  CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
   CONTROLLED_NODE_TICKET_DELIVERY,
   CONTROLLED_NODE_TICKET_DELIVERY_VALUES,
+  controlledNodeArtifactFilename,
+  controlledNodeArtifactFilenameForEdition,
   controlledNodeComputerUseHelperFilename,
   controlledNodeTicketTtlMs,
   controlledNodeTicketMaxConsumes,
@@ -83,9 +97,12 @@ import {
   isRemoteDesktopArtifactAsset,
   controlledNodeDaemonRuntimeTarget,
   normalizeControlledNodeArtifactPair,
+  resolveControlledNodeRuntimeArch,
   type AideskLocalUiArtifactAsset,
   type ControlledNodeArtifactArch,
   type ControlledNodeOs,
+  type ControlledNodeRemoteLinkMetadata,
+  type ControlledNodeRemoteLinkTeamStatus,
 } from '../../../shared/controlled-node-artifacts.js';
 import {
   AIDESK_LOCAL_UI_MANIFEST_FILENAME,
@@ -105,21 +122,20 @@ import {
   encodeRemoteDesktopMacosComponentSetPrefix,
   remoteDesktopMacosComponentSetFilename,
   remoteDesktopMacosComponentSetSize,
-  REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
-  REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
-  REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR,
-  REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
   validateRemoteDesktopWorkerReleaseManifest,
   type RemoteDesktopMacosArchitecture,
   type RemoteDesktopMacosWorkerManifest,
-  validateRemoteDesktopLinuxWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
   createArtifactCatalog,
   defaultArtifactCatalog,
   openDaemonRuntimeArtifact,
   openDesktopReleaseManifestArtifact,
+  openLinuxRemoteDesktopWorkerArtifact,
   openRemoteDesktopWorkerArtifact,
+  resolveControlledNodeArtifactBridge,
+  verifyControlledNodeWorkerCompatibilityForUpgrade,
+  verifyDesktopReleaseManifestForNodeArtifact,
   type ArtifactCatalog,
   type ArtifactDescriptor,
 } from '../services/controlled-node-artifact-catalog.js';
@@ -183,6 +199,18 @@ export function resolveCanonicalServerUrl(c: { req: { url: string }; env: Env })
   }
 }
 
+export function resolveRequestServerUrl(c: { req: { url: string }; env: Env; get(key: string): unknown }): string | null {
+  const canonical = resolveCanonicalServerUrl(c);
+  if (!canonical) return null;
+
+  const requestUrl = new URL(c.req.url);
+  const host = c.get('resolvedHost') ?? requestUrl.host;
+  const protocol = c.env.NODE_ENV === 'production' ? 'https:' : requestUrl.protocol;
+  const origin = `${protocol}//${host}`;
+  return isCanonicalServerOrigin(origin) && allowedServerOrigins(c.env).has(origin)
+    ? origin : canonical;
+}
+
 function checkOrigin(c: { req: { url: string }; env: Env }): { ok: true } | { ok: false; reason: string } {
   return resolveCanonicalServerUrl(c)
     ? { ok: true }
@@ -191,6 +219,18 @@ function checkOrigin(c: { req: { url: string }; env: Env }): { ok: true } | { ok
 
 
 // ── POST /api/enroll/v2/ticket ──────────────────────────────────────────────
+
+const OPTIONAL_TEAM_ID = z.preprocess(
+  (value) => {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed.length === 0 ? undefined : trimmed;
+    }
+    return value;
+  },
+  z.string().min(1).max(128).optional(),
+);
 
 const TICKET_BODY = z
   .object({
@@ -205,23 +245,118 @@ const TICKET_BODY = z
      * single entry.
      */
     /**
-     * Accepted and ignored.
-     *
-     * Enrolment binds a device to a user; a group is an association made
-     * afterwards. Nothing sends this any more, but the body schema is strict,
-     * so rejecting it would 400 every browser still running the previous
-     * bundle -- the server ships before the tab is reloaded, and that ordering
-     * is exactly how the last install outage happened.
+     * Optional machine group (`teams.id`) to automatically add newly enrolled
+     * controlled nodes into upon redemption. Normalized so empty, blank, or
+     * null values are treated as omitted; validated for live `owner`/`admin` +
+     * enterprise authorization at mint time and re-verified inside SAVEPOINT at
+     * redeem time.
      */
-    teamId: z.string().trim().min(1).max(128).optional(),
+    teamId: OPTIONAL_TEAM_ID,
     hostServerId: z.string().min(1).max(128).optional(),
     /**
      * Omitted means the historical behaviour: a browser standing at the machine,
      * with the short exposure window that allows.
      */
     delivery: z.enum(CONTROLLED_NODE_TICKET_DELIVERY_VALUES as readonly [string, ...string[]]).optional(),
+    /**
+     * Linux x64 only: opt into installing the Remote Desktop worker alongside
+     * the controlled-node agent during one-line install. Windows and macOS
+     * always include Remote Desktop (`false` is rejected there).
+     */
+    withRemoteDesktop: z.boolean().optional(),
   })
   .strict();
+
+const REVOKE_BY_ID_BODY = z
+  .object({
+    version: z.literal(2),
+    delivery: z.literal(CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK),
+    ticketId: z.string().uuid(),
+    os: z.string().optional(),
+    arch: z.string().optional(),
+    abiProfile: z.string().optional(),
+    hostServerId: z.string().min(1).max(128).optional(),
+    withRemoteDesktop: z.boolean().optional(),
+  })
+  .strict();
+
+function resolveWithRemoteDesktopFlag(
+  os: string,
+  arch: string,
+  flag: boolean | undefined,
+): { ok: true; value: boolean } | { ok: false } {
+  if ((os === CONTROLLED_NODE_OS_WIN || os === CONTROLLED_NODE_OS_MAC) && flag === false) {
+    return { ok: false };
+  }
+  if (os === CONTROLLED_NODE_OS_LINUX && arch !== 'x64' && flag === true) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    value: os === CONTROLLED_NODE_OS_LINUX && arch === 'x64' && flag === true,
+  };
+}
+
+async function verifyTargetTeamAuthorizationInTx(
+  tx: Database,
+  params: {
+    teamId: string;
+    actorUserId: string;
+    ownerUserId: string;
+    serverId: string;
+    lockRows?: boolean;
+  },
+): Promise<{ allowed: true } | { allowed: false; status: 403 | 409 | 503; error: string }> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+
+  if (params.lockRows) {
+    const teamLock = await tx.queryOne<{ id: string }>(
+      'SELECT id FROM teams WHERE id = $1 FOR KEY SHARE',
+      [params.teamId],
+    );
+    if (!teamLock) {
+      return { allowed: false, status: 403, error: 'forbidden' };
+    }
+  }
+
+  const teamAuth = await tx.queryOne<{ role: string }>(
+    `SELECT tm.role
+       FROM team_members tm
+       JOIN teams t ON t.id = tm.team_id
+      WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')${params.lockRows ? ' FOR SHARE OF tm' : ''}`,
+    [params.teamId, params.actorUserId],
+  );
+  if (!teamAuth) {
+    return { allowed: false, status: 403, error: 'forbidden' };
+  }
+
+  if (plugin?.applyMachineDeskBindingInTx) {
+    let teamEnterpriseId: string | null = null;
+    const colRow = await tx.queryOne<{ exists?: boolean }>(
+      "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'teams' AND column_name = 'enterprise_id') AS exists",
+    );
+    if (colRow?.exists) {
+      const teamRow = await tx.queryOne<{ enterprise_id?: string | null }>(
+        'SELECT enterprise_id FROM teams WHERE id = $1',
+        [params.teamId],
+      );
+      teamEnterpriseId = teamRow?.enterprise_id ?? null;
+    }
+    const decision = await plugin.applyMachineDeskBindingInTx(tx, {
+      teamId: params.teamId,
+      serverId: params.serverId,
+      actorUserId: params.actorUserId,
+      machineOwnerUserId: params.ownerUserId,
+      teamEnterpriseId,
+      member: true,
+    });
+    if (!decision.allowed) {
+      return { allowed: false, status: decision.status, error: decision.error };
+    }
+  }
+  return { allowed: true };
+}
 
 export function createEnrollRoutes(
   artifactCatalog: ArtifactCatalog = createArtifactCatalog(),
@@ -242,7 +377,7 @@ export function createEnrollRoutes(
   enrollRoutes.use('/v2/node-artifact', compressArtifactDownload);
   enrollRoutes.use(CONTROLLED_NODE_INSTALL_EXECUTABLE_SUBPATH, compressArtifactDownload);
 
-enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
+enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   const originCheck = checkOrigin(c);
   if (!originCheck.ok) return c.json({ error: originCheck.reason }, 403);
 
@@ -261,14 +396,22 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = TICKET_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
-  const { os, arch, hostServerId } = parsed.data;
-  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  const { os, arch, hostServerId, teamId } = parsed.data;
+  const targetTeamId = teamId;
+  const abiProfile = parsed.data.abiProfile === undefined
+    ? CONTROLLED_NODE_ABI_EDGE
+    : normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
   const delivery = parsed.data.delivery && isControlledNodeTicketDelivery(parsed.data.delivery)
     ? parsed.data.delivery
     : CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
   if (!isControlledNodeOs(os) || !isControlledNodeArtifactArch(arch) || !isCanonicalControlledNodePair(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
+  const rdCheck = resolveWithRemoteDesktopFlag(os, arch, parsed.data.withRemoteDesktop);
+  if (!rdCheck.ok) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  const withRemoteDesktop = rdCheck.value;
   if (hostServerId !== undefined) {
     // Only over a daemon this same user owns: the host link decides which entry
     // a browser will steer remote control to, so it must not be assignable to
@@ -287,29 +430,49 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   // A stable remote link keeps the original owner/OS/CPU binding (including
   // old servers' conflict target). Its explicitly requested ABI is a verified
   // variant, not a new permission, fake arch or replacement of its old URL.
-  const ticketProfile = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
-    ? CONTROLLED_NODE_ABI_MODERN : abiProfile;
-  const v = await artifactCatalog.ensureVerified(dir, os, arch, ticketProfile);
-  if (!v.ok) return c.json({ error: 'executable_not_built', os, arch }, 503);
+  const isRemoteLink = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK;
+  let ticketProfile: ControlledNodeAbiProfile = abiProfile;
+  let v = await artifactCatalog.ensureVerified(dir, os, arch, ticketProfile);
+  if (!v.ok) {
+    return c.json(
+      abiProfile === CONTROLLED_NODE_ABI_MODERN
+        ? { error: 'executable_not_built', os, arch }
+        : { error: 'executable_not_built', os, arch, abiProfile },
+      503,
+    );
+  }
+  const requestedDescriptor = v.descriptor;
+  const abiVariants: Partial<Record<ControlledNodeAbiProfile, string>> = {};
+  if (isRemoteLink) {
+    // Always record the selected ABI digest on stable remote links so conflict
+    // reuse works in any artifact release order without overwriting primary abi_profile.
+    abiVariants[abiProfile] = requestedDescriptor.sha256;
+    if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217 && !(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
+      const modernCandidate = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_MODERN);
+      if (modernCandidate.ok) {
+        ticketProfile = CONTROLLED_NODE_ABI_MODERN;
+        v = modernCandidate;
+      }
+    }
+  }
   // Persist the descriptor so /v2/availability and downstream tooling can
   // read it without re-hashing. Best-effort; not on the critical mint path.
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
+  if (requestedDescriptor.sha256 !== v.descriptor.sha256) {
+    await artifactCatalog.persistDescriptor(c.env.DB as Database, requestedDescriptor).catch(() => {});
+  }
 
-  const abiVariants: Partial<Record<ControlledNodeAbiProfile, string>> = {};
-  let requestedDescriptor = v.descriptor;
   if (os === CONTROLLED_NODE_OS_LINUX && arch === 'x64'
-    && (delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
-      || delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK)
+    && (delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND || isRemoteLink)
     && ticketProfile === CONTROLLED_NODE_ABI_MODERN) {
     const legacy = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_GLIBC217);
     if (legacy.ok) {
       abiVariants[CONTROLLED_NODE_ABI_GLIBC217] = legacy.descriptor.sha256;
-      if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217) requestedDescriptor = legacy.descriptor;
-    } else if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217) {
-      return c.json({ error: 'executable_not_built', os, arch, abiProfile }, 503);
     }
   }
-  const serverUrl = resolveCanonicalServerUrl(c);
+  const serverUrl = delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
+    ? resolveRequestServerUrl(c)
+    : resolveCanonicalServerUrl(c);
   if (!serverUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
 
   const enrollCode = randomHex(32);
@@ -326,7 +489,14 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const installCodeHash = installCode ? sha256Hex(installCode) : null;
   const encryptionKey = resolveTicketEncryptionKey(c);
   const encryptedCode = encryptBotConfig(
-    { enrollCode, codeHash, os, arch, serverUrl },
+    {
+      enrollCode,
+      codeHash,
+      os,
+      arch,
+      serverUrl,
+      ...(withRemoteDesktop ? { withRemoteDesktop: 'true' } : {}),
+    },
     encryptionKey,
   );
 
@@ -338,41 +508,134 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const encryptedTicket = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     ? encryptBotConfig({ ticket: rawTicket }, encryptionKey)
     : null;
-  const inserted = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
-    ? await (c.env.DB as Database).queryOne<{
-      id: string; ticket_hash: string; encrypted_ticket: string;
-    }>(
+  type InsertedTicketRow = {
+    id: string;
+    ticket_hash: string;
+    issued_encrypted_ticket: string | null;
+  };
+  const insertTicketRow = async (dbConn: Database): Promise<InsertedTicketRow | null> => {
+    if (delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK) {
+      if (withRemoteDesktop) {
+        return dbConn.queryOne<InsertedTicketRow>(
+          `INSERT INTO controlled_node_enrollments_v2
+             (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, $15, $16, TRUE)
+           ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')), (COALESCE(stable_remote_binding_team_key, '')))
+             WHERE delivery = 'remote_link'
+               AND revoked_at IS NULL
+               AND encrypted_desktop_ticket IS NOT NULL
+           DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+               target_team_id = COALESCE(EXCLUDED.target_team_id, controlled_node_enrollments_v2.target_team_id),
+               abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
+           RETURNING id, ticket_hash, encrypted_desktop_ticket AS issued_encrypted_ticket`,
+          [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
+           encryptedCode, encryptedTicket, delivery, maxConsumes, now,
+           hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
+           targetTeamId ?? null, targetTeamId ?? null],
+        );
+      }
+      return targetTeamId !== undefined
+        ? dbConn.queryOne<InsertedTicketRow>(
+          `INSERT INTO controlled_node_enrollments_v2
+             (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, NULL, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, $15, $16, FALSE)
+           ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)
+             WHERE delivery = 'remote_link'
+               AND revoked_at IS NULL
+               AND encrypted_group_ticket IS NOT NULL
+           DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+               target_team_id = EXCLUDED.target_team_id,
+               abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
+           RETURNING id, ticket_hash, encrypted_group_ticket AS issued_encrypted_ticket`,
+          [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
+           encryptedCode, encryptedTicket, delivery, maxConsumes, now,
+           hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
+           targetTeamId, targetTeamId],
+        )
+        : dbConn.queryOne<InsertedTicketRow>(
+          `INSERT INTO controlled_node_enrollments_v2
+             (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, NULL, NULL, FALSE)
+           ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
+             WHERE delivery = 'remote_link'
+               AND revoked_at IS NULL
+               AND encrypted_ticket IS NOT NULL
+           DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+               abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
+           RETURNING id, ticket_hash, encrypted_ticket AS issued_encrypted_ticket`,
+          [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
+           encryptedCode, encryptedTicket, delivery, maxConsumes, now,
+           hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants)],
+        );
+    }
+    return dbConn.queryOne<InsertedTicketRow>(
       `INSERT INTO controlled_node_enrollments_v2
          (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
-          encrypted_code, encrypted_ticket, delivery, consumed_count,
+          encrypted_code, encrypted_ticket, encrypted_group_ticket, delivery, consumed_count,
           max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-          host_server_id, install_code_hash, abi_profile, abi_variants)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, NULL, NULL, TRUE, $11, $12, NULL, $13, $14::jsonb)
-       ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
-         WHERE delivery = 'remote_link'
-           AND revoked_at IS NULL
-           AND encrypted_ticket IS NOT NULL
-       DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
-           abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
-       RETURNING id, ticket_hash, encrypted_ticket`,
-      [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
-       encryptedCode, encryptedTicket, delivery, maxConsumes, now,
-       hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants)],
-    )
-    : await (c.env.DB as Database).queryOne<{
-      id: string; ticket_hash: string; encrypted_ticket: string | null;
-    }>(
-      `INSERT INTO controlled_node_enrollments_v2
-         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
-          encrypted_code, encrypted_ticket, delivery, consumed_count,
-          max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-          host_server_id, install_code_hash, abi_profile, abi_variants)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb)
-       RETURNING id, ticket_hash, encrypted_ticket`,
+          host_server_id, install_code_hash, abi_profile, abi_variants,
+          target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb, $16, NULL, $17)
+       RETURNING id, ticket_hash, NULL::text AS issued_encrypted_ticket`,
       [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
        encryptedCode, delivery, maxConsumes, ticketExpiresAt, now,
-       hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants)],
+       hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants),
+       targetTeamId ?? null, withRemoteDesktop],
     );
+  };
+
+  let inserted: InsertedTicketRow | null = null;
+  if (targetTeamId !== undefined) {
+    let mintTxResult:
+      | { kind: 'denied'; status: 403 | 409 | 503; error: string }
+      | { kind: 'ok'; row: InsertedTicketRow | null };
+    try {
+      mintTxResult = await (c.env.DB as Database).transaction(async (tx) => {
+        const authz = await verifyTargetTeamAuthorizationInTx(tx, {
+          teamId: targetTeamId,
+          actorUserId: userId,
+          ownerUserId: userId,
+          serverId: '',
+          lockRows: true,
+        });
+        if (!authz.allowed) {
+          return { kind: 'denied' as const, status: authz.status, error: authz.error };
+        }
+        // Hold FOR SHARE on the singleton rollout row through INSERT commit so a concurrent
+        // disable+revoke rollback serializes with this transaction and never misses in-flight mints.
+        if (!(await isControlledNodeTargetGroupRedeemReady(tx, c.env, { lockForShare: true }))) {
+          return { kind: 'denied' as const, status: 503 as const, error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING };
+        }
+        const row = await insertTicketRow(tx);
+        return { kind: 'ok' as const, row };
+      });
+    } catch (err) {
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+      throw err;
+    }
+    if (mintTxResult.kind === 'denied') {
+      return c.json({ error: mintTxResult.error }, mintTxResult.status);
+    }
+    inserted = mintTxResult.row;
+  } else {
+    inserted = await insertTicketRow(c.env.DB as Database);
+  }
   if (!inserted) {
     return c.json({ error: 'ticket_mint_failed' }, 500);
   }
@@ -380,8 +643,8 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   let issuedTicket = rawTicket;
   if (delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK) {
     try {
-      if (!inserted.encrypted_ticket) throw new Error('stable_remote_ticket_missing');
-      const decrypted = decryptBotConfig(inserted.encrypted_ticket, encryptionKey);
+      if (!inserted.issued_encrypted_ticket) throw new Error('stable_remote_ticket_missing');
+      const decrypted = decryptBotConfig(inserted.issued_encrypted_ticket, encryptionKey);
       if (!/^[a-f0-9]{64}$/.test(decrypted.ticket ?? '')
         || sha256Hex(decrypted.ticket) !== inserted.ticket_hash) {
         throw new Error('stable_remote_ticket_corrupt');
@@ -403,6 +666,21 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     },
   }, c.env.DB).catch(() => {});
 
+  const installScriptSha256 = installCode
+    ? sha256Hex(
+      renderControlledNodeInstallScript({
+        serverUrl,
+        installCode,
+        os,
+        arch,
+        abiProfile,
+        windowsAuthenticodeSignerSha256: os === 'win' ? requestedDescriptor.authenticodeSignerSha256 : undefined,
+        withRemoteDesktop,
+      }).body,
+    )
+    : null;
+
+  const responseFilename = controlledNodeArtifactFilenameForEdition(requestedDescriptor.filename, withRemoteDesktop);
   return c.json({
     ticketId: inserted.id,
     ticket: issuedTicket,
@@ -410,20 +688,101 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     os,
     arch,
     ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
-    filename: requestedDescriptor.filename,
+    ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
+    filename: responseFilename,
     sizeBytes: requestedDescriptor.sizeBytes,
     sha256: requestedDescriptor.sha256,
     maxConsumes,
     expiresAt: ticketExpiresAt,
     delivery,
     ownerUserId: userId,
+    targetTeamId: targetTeamId ?? null,
     ...(installCode
       ? {
         installCode,
         installCommand: controlledNodeInstallCommand(serverUrl, installCode, os),
+        installScriptSha256,
       }
       : {}),
   });
+});
+
+enrollRoutes.get(CONTROLLED_NODE_REMOTE_LINKS_SUBPATH, requireAuth(), async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const hostServerId = c.req.query('hostServerId')?.trim() || null;
+  const rows = await (c.env.DB as Database).query<{
+    id: string;
+    os: string;
+    arch: string;
+    abi_profile: unknown;
+    with_remote_desktop: boolean;
+    host_server_id: string | null;
+    target_team_id: string | null;
+    stable_remote_binding_team_key: string | null;
+    team_name: string | null;
+    member_role: string | null;
+    created_at: string | number;
+  }>(
+    `SELECT e.id, e.os, e.arch, e.abi_profile, e.with_remote_desktop, e.host_server_id,
+            e.target_team_id, e.stable_remote_binding_team_key,
+            t.name AS team_name, tm.role AS member_role, e.created_at
+       FROM controlled_node_enrollments_v2 e
+       LEFT JOIN teams t ON t.id = e.target_team_id
+       LEFT JOIN team_members tm ON tm.team_id = e.target_team_id AND tm.user_id = $1
+      WHERE e.owner_user_id = $1
+        AND e.delivery = 'remote_link'
+        AND e.revoked_at IS NULL
+        AND (e.encrypted_ticket IS NOT NULL OR e.encrypted_group_ticket IS NOT NULL OR e.encrypted_desktop_ticket IS NOT NULL)
+        AND e.host_server_id IS NOT DISTINCT FROM $2
+      ORDER BY e.created_at ASC`,
+    [userId, hostServerId],
+  );
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const links: ControlledNodeRemoteLinkMetadata[] = [];
+  for (const row of rows) {
+    let teamStatus: ControlledNodeRemoteLinkTeamStatus;
+    if (!row.stable_remote_binding_team_key) {
+      teamStatus = CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.UNGROUPED;
+    } else if (!row.target_team_id || !row.team_name) {
+      teamStatus = CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED;
+    } else if (row.member_role !== 'owner' && row.member_role !== 'admin') {
+      teamStatus = CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.UNAUTHORIZED;
+    } else {
+      let enterpriseAllowed = true;
+      if (plugin?.applyMachineDeskBindingInTx) {
+        try {
+          const authz = await (c.env.DB as Database).transaction((tx) =>
+            verifyTargetTeamAuthorizationInTx(tx, {
+              teamId: row.target_team_id!,
+              actorUserId: userId,
+              ownerUserId: userId,
+              serverId: '',
+            }),
+          );
+          enterpriseAllowed = authz.allowed;
+        } catch {
+          enterpriseAllowed = false;
+        }
+      }
+      teamStatus = enterpriseAllowed
+        ? CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.ACTIVE
+        : CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.UNAUTHORIZED;
+    }
+    const isVisibleActiveTeam = teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.ACTIVE;
+    links.push({
+      ticketId: row.id,
+      os: row.os,
+      arch: row.arch,
+      abiProfile: normalizeControlledNodeAbiProfile(row.abi_profile) ?? CONTROLLED_NODE_ABI_MODERN,
+      withRemoteDesktop: Boolean(row.with_remote_desktop),
+      hostServerId: row.host_server_id,
+      targetTeamId: isVisibleActiveTeam ? row.target_team_id : null,
+      teamName: isVisibleActiveTeam ? row.team_name : null,
+      teamStatus,
+      createdAt: Number(row.created_at),
+    });
+  }
+  return c.json({ links });
 });
 
 enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
@@ -439,29 +798,107 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
     return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
   }
   const body = await c.req.json().catch(() => null);
+  const byIdParsed = REVOKE_BY_ID_BODY.safeParse(body);
+  const now = Date.now();
+  if (byIdParsed.success) {
+    const { ticketId, os, arch, hostServerId, abiProfile, withRemoteDesktop } = byIdParsed.data;
+    if (os !== undefined && !isControlledNodeOs(os)) return c.json({ error: 'invalid_body' }, 400);
+    if (arch !== undefined && !isControlledNodeArtifactArch(arch)) return c.json({ error: 'invalid_body' }, 400);
+    if (os !== undefined && arch !== undefined) {
+      const normalizedAbi = abiProfile === undefined
+        ? CONTROLLED_NODE_ABI_EDGE
+        : normalizeControlledNodeAbiProfile(abiProfile);
+      if (!isCanonicalControlledNodePair(os, arch, normalizedAbi)) {
+        return c.json({ error: 'invalid_body' }, 400);
+      }
+      if (!resolveWithRemoteDesktopFlag(os, arch, withRemoteDesktop).ok) {
+        return c.json({ error: 'invalid_body' }, 400);
+      }
+    }
+    const revoked = await (c.env.DB as Database).queryOne<{ id: string; os: string; arch: string; host_server_id: string | null }>(
+      `UPDATE controlled_node_enrollments_v2
+          SET revoked_at = $1
+        WHERE id = $2
+          AND owner_user_id = $3
+          AND delivery = 'remote_link'
+          AND (encrypted_ticket IS NOT NULL OR encrypted_group_ticket IS NOT NULL OR encrypted_desktop_ticket IS NOT NULL)
+          AND revoked_at IS NULL
+          AND ($4::text IS NULL OR os = $4)
+          AND ($5::text IS NULL OR arch = $5)
+          AND ($6::text IS NULL OR host_server_id IS NOT DISTINCT FROM $6)
+          AND ($7::boolean IS NULL OR with_remote_desktop = $7)
+        RETURNING id, os, arch, host_server_id`,
+      [now, ticketId, userId, os ?? null, arch ?? null, hostServerId ?? null, withRemoteDesktop ?? null],
+    );
+    if (revoked) {
+      await logAudit({
+        userId,
+        action: CONTROLLED_NODE_ENROLL_AUDIT_ACTION.TICKET_REVOKE,
+        ip: (c.get('clientIp' as never) as string) ?? 'unknown',
+        details: { ticketId: revoked.id, os: revoked.os, arch: revoked.arch, hostServerId: revoked.host_server_id },
+      }, c.env.DB);
+    }
+    return c.json({ revoked: revoked !== null });
+  }
+
   const parsed = TICKET_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
-  const { os, arch, hostServerId } = parsed.data;
+  const { os, arch, hostServerId, teamId } = parsed.data;
+  const deleteAbiProfile = parsed.data.abiProfile === undefined
+    ? CONTROLLED_NODE_ABI_EDGE
+    : normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  const deleteRdCheck = resolveWithRemoteDesktopFlag(os, arch, parsed.data.withRemoteDesktop);
   if (parsed.data.delivery !== CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     || !isControlledNodeOs(os)
     || !isControlledNodeArtifactArch(arch)
-    || !isCanonicalControlledNodePair(os, arch, normalizeControlledNodeAbiProfile(parsed.data.abiProfile))) {
+    || !isCanonicalControlledNodePair(os, arch, deleteAbiProfile)
+    || !deleteRdCheck.ok) {
     return c.json({ error: 'invalid_body' }, 400);
   }
+  const deleteWithRemoteDesktop = deleteRdCheck.value;
 
-  const now = Date.now();
   const revoked = await (c.env.DB as Database).queryOne<{ id: string }>(
-    `UPDATE controlled_node_enrollments_v2
-        SET revoked_at = $1
-      WHERE owner_user_id = $2
-        AND os = $3
-        AND arch = $4
-        AND host_server_id IS NOT DISTINCT FROM $5
-        AND delivery = 'remote_link'
-        AND encrypted_ticket IS NOT NULL
-        AND revoked_at IS NULL
-      RETURNING id`,
-    [now, userId, os, arch, hostServerId ?? null],
+    deleteWithRemoteDesktop
+      ? `UPDATE controlled_node_enrollments_v2
+            SET revoked_at = $1
+          WHERE owner_user_id = $2
+            AND os = $3
+            AND arch = $4
+            AND host_server_id IS NOT DISTINCT FROM $5
+            AND stable_remote_binding_team_key IS NOT DISTINCT FROM $6
+            AND with_remote_desktop = TRUE
+            AND delivery = 'remote_link'
+            AND encrypted_desktop_ticket IS NOT NULL
+            AND revoked_at IS NULL
+          RETURNING id`
+      : teamId !== undefined
+        ? `UPDATE controlled_node_enrollments_v2
+              SET revoked_at = $1
+            WHERE owner_user_id = $2
+              AND os = $3
+              AND arch = $4
+              AND host_server_id IS NOT DISTINCT FROM $5
+              AND stable_remote_binding_team_key = $6
+              AND with_remote_desktop = FALSE
+              AND delivery = 'remote_link'
+              AND encrypted_group_ticket IS NOT NULL
+              AND revoked_at IS NULL
+            RETURNING id`
+        : `UPDATE controlled_node_enrollments_v2
+              SET revoked_at = $1
+            WHERE owner_user_id = $2
+              AND os = $3
+              AND arch = $4
+              AND host_server_id IS NOT DISTINCT FROM $5
+              AND stable_remote_binding_team_key IS NULL
+              AND with_remote_desktop = FALSE
+              AND delivery = 'remote_link'
+              AND encrypted_ticket IS NOT NULL
+              AND revoked_at IS NULL
+            RETURNING id`,
+    deleteWithRemoteDesktop || teamId !== undefined
+      ? [now, userId, os, arch, hostServerId ?? null, teamId ?? null]
+      : [now, userId, os, arch, hostServerId ?? null],
   );
   if (revoked) {
     await logAudit({
@@ -521,6 +958,7 @@ interface DownloadCommit {
   abiProfile?: unknown;
   abiVariants?: unknown;
   delivery: string;
+  withRemoteDesktop: boolean;
   encryptedCode: string;
   attemptId: string;
   ip: string;
@@ -540,12 +978,13 @@ async function reserveAttempt(
     // Lock the parent row.
     const candidate = await tx.queryOne<{
       id: string; owner_user_id: string; os: string; arch: string;
-      artifact_sha256: string; encrypted_code: string; delivery: string; abi_profile?: unknown; abi_variants?: unknown;
+      artifact_sha256: string; encrypted_code: string; delivery: string;
+      abi_profile?: unknown; abi_variants?: unknown; with_remote_desktop?: boolean;
     }>(
       // Either credential resolves the same row: the download ticket, or the
       // short install code from a pasted command. Both are sha256 of a
       // high-entropy secret and each column is unique, so they cannot collide.
-      `SELECT id, owner_user_id, os, arch, artifact_sha256, encrypted_code, delivery, abi_profile, abi_variants
+      `SELECT id, owner_user_id, os, arch, artifact_sha256, encrypted_code, delivery, abi_profile, abi_variants, with_remote_desktop
          FROM controlled_node_enrollments_v2
         WHERE (ticket_hash = $1 OR install_code_hash = $1)
           AND revoked_at IS NULL
@@ -594,6 +1033,7 @@ async function reserveAttempt(
       abiProfile: candidate.abi_profile,
       abiVariants: candidate.abi_variants,
       delivery: candidate.delivery,
+      withRemoteDesktop: Boolean(candidate.with_remote_desktop),
       encryptedCode: candidate.encrypted_code,
       attemptId: attemptInsert.attempt_id,
       ip,
@@ -836,6 +1276,7 @@ interface PreparedEnrollmentConsume {
   downloadArch: ControlledNodeArtifactArch;
   reservation: DownloadCommit;
   descriptor: ArtifactDescriptor;
+  filename: string;
   encryptionKey: string;
   enrollmentBlob: EnrollmentBlob;
 }
@@ -922,10 +1363,20 @@ async function prepareVerifiedEnrollmentConsume(
   }
   let enrollCode: string;
   let serverUrl: string;
+  let withRemoteDesktop = false;
   try {
     const decrypted = decryptBotConfig(reservation.encryptedCode, encryptionKey);
     enrollCode = decrypted.enrollCode;
     serverUrl = decrypted.serverUrl;
+    const isLinuxX64 = downloadOs === CONTROLLED_NODE_OS_LINUX && downloadArch === 'x64';
+    const payloadWithRemoteDesktop = decrypted.withRemoteDesktop === 'true';
+    if ((reservation.withRemoteDesktop || payloadWithRemoteDesktop) && !isLinuxX64) {
+      throw new Error('decrypted_ticket_edition_invalid');
+    }
+    if (reservation.withRemoteDesktop !== payloadWithRemoteDesktop) {
+      throw new Error('decrypted_ticket_edition_mismatch');
+    }
+    withRemoteDesktop = isLinuxX64 && reservation.withRemoteDesktop;
     if (!enrollCode || !serverUrl || !isAllowedServerUrl(serverUrl)) {
       throw new Error('decrypted_ticket_payload_invalid');
     }
@@ -969,12 +1420,14 @@ async function prepareVerifiedEnrollmentConsume(
     downloadArch,
     reservation,
     descriptor: v.descriptor,
+    filename: controlledNodeArtifactFilenameForEdition(v.descriptor.filename, withRemoteDesktop),
     encryptionKey,
     enrollmentBlob: {
       serverUrl,
       enrollToken: enrollCode,
       ...(profile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile: profile } : {}),
       ...(ownerName ? { ownerName } : {}),
+      ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     },
   };
 }
@@ -1041,8 +1494,7 @@ async function consumeAndStream(c: Context, rawTicket: string, rawProfile?: unkn
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
 
-  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, enrollmentBlob } = prepared;
-  const filename = descriptor.filename;
+  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, filename, enrollmentBlob } = prepared;
   const actualSize = descriptor.sizeBytes;
   let trailer: Buffer;
   try {
@@ -1062,7 +1514,7 @@ async function consumeAndStream(c: Context, rawTicket: string, rawProfile?: unkn
   let streamSuffix = trailer;
   let streamPatch: { offset: number; bytes: Buffer } | undefined;
   if (downloadOs === CONTROLLED_NODE_OS_WIN) {
-    const header = Buffer.alloc(Math.min(actualSize, 4096));
+    const header = Buffer.alloc(Math.min(actualSize, WINDOWS_PE_ENROLLMENT_HEADER_BYTES));
     const { bytesRead } = await opened.handle.read(header, 0, header.length, 0);
     const personalization = bytesRead === header.length
       ? buildWindowsAuthenticodeEnrollmentPlan(header, actualSize, trailer)
@@ -1161,13 +1613,13 @@ async function maybeExternalArtifactRedirect(
 }
 
 async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?: unknown): Promise<Response> {
-  const canonicalServerUrl = resolveCanonicalServerUrl(c);
-  if (!canonicalServerUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
+  const serverUrl = resolveRequestServerUrl(c);
+  if (!serverUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
 
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
 
-  const { now, ip, profile, downloadOs, downloadArch, reservation, descriptor, encryptionKey, enrollmentBlob } = prepared;
+  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, filename, encryptionKey, enrollmentBlob } = prepared;
   try {
     const committed = await commitAttempt(c.env.DB as Database, reservation, now);
     if (!committed) throw new Error('download_attempt_not_reserved');
@@ -1176,44 +1628,39 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
     return c.json({ error: 'ticket_consume_unavailable' }, 503);
   }
 
-  const exeDir = process.env.IMCODES_NODE_EXE_DIR;
-  const external = exeDir
-    ? await resolveControlledNodeExternalArtifact(exeDir, artifactDistributionEnv(c), {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+  const external = await resolveControlledNodeExternalArtifactCandidates(dir, artifactDistributionEnv(c), {
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+    os: downloadOs,
+    arch: downloadArch,
+    abiProfile: profile,
+    sha256: descriptor.sha256,
+    sizeBytes: descriptor.sizeBytes,
+    version: descriptor.version,
+    authenticodeSignerSha256: descriptor.authenticodeSignerSha256,
+  });
+  const token = mintInstallExecutableToken(
+    {
       os: downloadOs,
       arch: downloadArch,
       abiProfile: profile,
       sha256: descriptor.sha256,
-      sizeBytes: descriptor.sizeBytes,
-      version: descriptor.version,
-      authenticodeSignerSha256: descriptor.authenticodeSignerSha256,
-    })
-    : null;
-  let artifactUrl: string;
-  if (external) {
-    artifactUrl = external.url;
-  } else {
-    const token = mintInstallExecutableToken(
-      {
-        os: downloadOs,
-        arch: downloadArch,
-        abiProfile: profile,
-        sha256: descriptor.sha256,
-        exp: now + CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_TTL_MS,
-      },
-      encryptionKey,
-    );
-    artifactUrl = `${canonicalServerUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
-  }
+      exp: now + CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_TTL_MS,
+    },
+    encryptionKey,
+  );
+  const originUrl = `${serverUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
+  const [artifactUrl, ...fallbackArtifactUrls] = [...external.map(({ url }) => url), originUrl];
   const payload: ControlledNodeInstallPayloadResponse = {
     artifactUrl,
+    filename,
+    ...(fallbackArtifactUrls.length ? { fallbackArtifactUrls } : {}),
     sha256: descriptor.sha256,
     sizeBytes: descriptor.sizeBytes,
     abiProfile: profile,
     ...(descriptor.authenticodeSignerSha256
       ? { windowsAuthenticodeSignerSha256: descriptor.authenticodeSignerSha256 }
       : {}),
-    enrollment: enrollmentBlob,
+    enrollment: { ...enrollmentBlob, serverUrl },
   };
   c.header('Cache-Control', 'private, no-store');
   c.header('Referrer-Policy', 'no-referrer');
@@ -1405,115 +1852,6 @@ async function openAideskLocalUiArtifact(dir: string, asset: AideskLocalUiArtifa
       ? AIDESK_LOCAL_UI_MANIFEST_MAX_BYTES
       : AIDESK_LOCAL_UI_NOTICES_MAX_BYTES;
   return await openPinnedArtifactFile(join(dir, aideskLocalUiArtifactRelativeDirectory(os, arch), filename), filename, maxBytes);
-}
-
-/**
- * The Linux equivalent of openRemoteDesktopWorkerArtifact above, much
- * smaller for the same reason downloadControlledNodeLinuxRemoteDesktopWorker
- * (src/node/self-upgrade.ts) is: no code-signing authority to pin, no
- * virtual-display sidecar, no legacy v1 manifest to serve. Same safety
- * property kept: lstat (reject symlinks) -> open -> re-fstat and compare
- * identity to the lstat result, so a swap between the two calls is refused
- * rather than silently served.
- */
-async function openLinuxRemoteDesktopWorkerArtifact(
-  dir: string,
-  asset: typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-    | typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
-): Promise<{
-  handle?: FileHandle;
-  bytes?: Buffer;
-  close: () => Promise<void>;
-  filename: string;
-  sizeBytes: number;
-  sha256: string;
-  version: string;
-} | null> {
-  const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
-  const executablePath = join(workerDir, REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-  const manifestFilename = `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`;
-  const manifestPath = join(workerDir, manifestFilename);
-  let executable: FileHandle | null = null;
-  let manifestHandle: FileHandle | null = null;
-  let requested: FileHandle | null = null;
-  try {
-    const [executablePathStat, manifestPathStat] = await Promise.all([
-      lstat(executablePath),
-      lstat(manifestPath),
-    ]);
-    if (!executablePathStat.isFile() || executablePathStat.isSymbolicLink()
-      || !manifestPathStat.isFile() || manifestPathStat.isSymbolicLink()
-      || manifestPathStat.size <= 0 || manifestPathStat.size > 64 * 1024) return null;
-    manifestHandle = await open(manifestPath, 'r');
-    const manifestStat = await manifestHandle.stat();
-    if (!manifestStat.isFile() || manifestStat.size !== manifestPathStat.size
-      || manifestStat.mtimeMs !== manifestPathStat.mtimeMs
-      || manifestStat.ctimeMs !== manifestPathStat.ctimeMs) return null;
-    const rawManifest = await manifestHandle.readFile();
-    await manifestHandle.close();
-    manifestHandle = null;
-    const manifest = validateRemoteDesktopLinuxWorkerManifest(JSON.parse(rawManifest.toString('utf8')));
-    if (!manifest || manifest.artifact.size !== executablePathStat.size) return null;
-
-    executable = await open(executablePath, 'r');
-    const executableStat = await executable.stat();
-    if (!executableStat.isFile() || executableStat.size !== executablePathStat.size
-      || executableStat.mtimeMs !== executablePathStat.mtimeMs
-      || executableStat.ctimeMs !== executablePathStat.ctimeMs) return null;
-    const executableHash = createHash('sha256');
-    const executableBuffer = Buffer.alloc(64 * 1024);
-    let executablePosition = 0;
-    while (executablePosition < executableStat.size) {
-      const { bytesRead } = await executable.read(
-        executableBuffer,
-        0,
-        Math.min(executableBuffer.length, executableStat.size - executablePosition),
-        executablePosition,
-      );
-      if (bytesRead <= 0) return null;
-      executableHash.update(executableBuffer.subarray(0, bytesRead));
-      executablePosition += bytesRead;
-    }
-    if (executableHash.digest('hex') !== manifest.artifact.sha256) return null;
-
-    const requestedPath = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executablePath : manifestPath;
-    const requestedPathStat = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executablePathStat : manifestPathStat;
-    requested = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executable
-      : await open(requestedPath, 'r');
-    if (requested === executable) executable = null;
-    const requestedStat = await requested.stat();
-    if (!requestedStat.isFile() || requestedStat.size !== requestedPathStat.size
-      || requestedStat.mtimeMs !== requestedPathStat.mtimeMs
-      || requestedStat.ctimeMs !== requestedPathStat.ctimeMs) return null;
-    const requestedHash = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? manifest.artifact.sha256
-      : createHash('sha256').update(rawManifest).digest('hex');
-    let closed = false;
-    const pinned = requested;
-    requested = null;
-    return {
-      handle: pinned,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await pinned.close().catch(() => {});
-      },
-      filename: asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-        ? REMOTE_DESKTOP_LINUX_WORKER_FILENAME : manifestFilename,
-      sizeBytes: requestedStat.size,
-      sha256: requestedHash,
-      version: manifest.build.version,
-    };
-  } catch {
-    return null;
-  } finally {
-    await executable?.close().catch(() => {});
-    await manifestHandle?.close().catch(() => {});
-    await requested?.close().catch(() => {});
-  }
 }
 
 interface OpenedMacosRemoteDesktopComponentSet {
@@ -1717,8 +2055,9 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     && requestedMacosComponentArch === null) {
     return c.json({ error: 'invalid_query' }, 400);
   }
+  if ((c.req.queries(CONTROLLED_NODE_ABI_PROFILE_FIELD) ?? []).length > 1) return c.json({ error: 'invalid_query' }, 400);
   const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if ((c.req.queries(CONTROLLED_NODE_ABI_PROFILE_FIELD) ?? []).length > 1 || !abiProfile) return c.json({ error: 'invalid_query' }, 400);
+  if (!abiProfile) return c.json({ error: 'invalid_query' }, 400);
   const releaseTarget =
     isDaemonRuntimeArtifactAsset(asset) || isDesktopReleaseManifestAsset(asset)
       ? controlledNodeDaemonRuntimeTarget(os, arch)
@@ -1819,9 +2158,13 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       return c.json({ error: 'abi_profile_mismatch' }, 409);
     }
   } else {
-    if ((server.os && server.arch
-        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, server.os, server.arch))
-      || (server.os && !server.arch && server.os !== artifactTarget!.os)
+    const compatServerArch = artifactTarget!.os === CONTROLLED_NODE_OS_MAC
+      && artifactTarget!.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
+      ? resolveControlledNodeRuntimeArch(server.arch)
+      : server.arch;
+    if ((server.os && compatServerArch
+        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, server.os, compatServerArch, abiProfile))
+      || (server.os && !compatServerArch && server.os !== artifactTarget!.os)
       || (!server.os && server.arch)) {
       return c.json({ error: 'platform_mismatch' }, 403);
     }
@@ -2201,53 +2544,68 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       : buildBareArtifactStream(openedWorker.handle!, openedWorker.sizeBytes, openedWorker.close);
     return c.body(stream as unknown as ReadableStream, 200);
   }
-  const v = await artifactCatalog.ensureVerified(dir, artifactTarget.os, artifactTarget.arch, abiProfile);
-  if (!v.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
-  if (artifactTarget.os === CONTROLLED_NODE_OS_WIN && artifactTarget.arch === 'x64') {
-    // Old deployed upgraders download the main executable first and used to
-    // treat a missing worker as optional. Refuse to publish the executable
-    // until the complete same-version Windows release unit is available, so
-    // those clients cannot converge the Node version while leaving stale media
-    // sidecars behind.
-    const workerRelease = await openRemoteDesktopWorkerArtifact(
-      dir,
-      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+  const bridge = await resolveControlledNodeArtifactBridge({
+    dir,
+    os: artifactTarget.os,
+    arch: artifactTarget.arch,
+    requestedAbiProfile: abiProfile,
+    artifactCatalog,
+    allowEdgeBridge: server.node_role === NODE_ROLE.CONTROLLED,
+  });
+  if (!bridge.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
+  const v = { ok: true as const, descriptor: bridge.descriptor };
+  const servedPair = bridge.servedPair;
+  const servedAbiProfile = bridge.servedAbiProfile;
+  const responseFilename = bridge.bridgedToEdge
+    ? (controlledNodeArtifactFilename(artifactTarget.os, artifactTarget.arch, abiProfile) ?? v.descriptor.filename)
+    : v.descriptor.filename;
+  const workerCompat = await verifyControlledNodeWorkerCompatibilityForUpgrade({
+    dir,
+    os: servedPair.os,
+    arch: servedPair.arch,
+    requestedAbiProfile: abiProfile,
+    bridgedToEdge: bridge.bridgedToEdge,
+    descriptorVersion: v.descriptor.version,
+  });
+  if (!workerCompat.ok) {
+    return c.json(
+      workerCompat.reason === 'remote_desktop_worker_not_built'
+        ? { error: workerCompat.reason, os: servedPair.os, arch: servedPair.arch }
+        : { error: workerCompat.reason },
+      503,
     );
-    if (!workerRelease) {
-      return c.json({ error: 'remote_desktop_worker_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
-    }
-    const workerVersionMatches = workerRelease.version === v.descriptor.version;
-    await workerRelease.close();
-    if (!workerVersionMatches) {
-      return c.json({ error: 'windows_release_version_mismatch' }, 503);
-    }
   }
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
+  const isUniversalMacNode = servedPair.os === CONTROLLED_NODE_OS_MAC
+    && servedPair.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL;
   let nodeReleaseManifestSha256: string | undefined;
-  if (abiProfile === CONTROLLED_NODE_ABI_MODERN) {
-    const nodeReleaseTarget = controlledNodeDaemonRuntimeTarget(
+  if (!bridge.bridgedToEdge && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
+    const runtimeArch = isUniversalMacNode
+      ? resolveControlledNodeRuntimeArch(
+          c.req.header(CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH),
+          server.arch,
+        )
+      : null;
+    const manifestCheck = await verifyDesktopReleaseManifestForNodeArtifact(
+      dir,
       artifactTarget.os,
-      artifactTarget.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL ? CONTROLLED_NODE_ARCH_ARM64 : artifactTarget.arch,
+      artifactTarget.arch,
+      v.descriptor,
+      runtimeArch,
     );
-    const releaseCheck = await openDesktopReleaseManifestArtifact(dir, nodeReleaseTarget);
-    if (releaseCheck.status === 'invalid') {
-      return c.json({ error: 'desktop_release_manifest_invalid', reason: releaseCheck.reason }, 503);
+    if (!manifestCheck.ok) {
+      return c.json(
+        manifestCheck.reason
+          ? { error: manifestCheck.error, reason: manifestCheck.reason }
+          : { error: manifestCheck.error },
+        503,
+      );
     }
-    if (releaseCheck.status === 'ok') {
-      await releaseCheck.close();
-      const targetForCheck = nodeReleaseTarget;
-      if (targetForCheck) {
-        const entry = releaseCheck.manifest.targets[targetForCheck]?.components['imcodes-node'];
-        if (entry && (entry.sha256 !== v.descriptor.sha256 || entry.sizeBytes !== v.descriptor.sizeBytes || entry.version !== v.descriptor.version)) {
-          return c.json({ error: 'desktop_release_manifest_mismatch' }, 503);
-        }
-      }
-      nodeReleaseManifestSha256 = releaseCheck.sha256;
-    }
+    nodeReleaseManifestSha256 = manifestCheck.releaseManifestSha256;
   }
   const opened = isHead ? null : await artifactCatalog.openPinned(dir, v.descriptor);
   if (!isHead && !opened) {
-    artifactCatalog.invalidate(dir, artifactTarget.os, artifactTarget.arch, abiProfile);
+    artifactCatalog.invalidate(dir, servedPair.os, servedPair.arch, servedAbiProfile);
     return c.json({ error: 'artifact_digest_mismatch' }, 503);
   }
   const nodeRedirect = await maybeExternalArtifactRedirect(
@@ -2257,36 +2615,40 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     opened ? opened.close : async () => {},
     {
       asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
-      os: artifactTarget.os,
-      arch: artifactTarget.arch,
-      abiProfile,
+      os: servedPair.os,
+      arch: servedPair.arch,
+      abiProfile: servedAbiProfile,
       sha256: v.descriptor.sha256,
       sizeBytes: v.descriptor.sizeBytes,
       version: v.descriptor.version,
       authenticodeSignerSha256: v.descriptor.authenticodeSignerSha256,
     },
     {
-      filename: v.descriptor.filename,
+      filename: responseFilename,
       sha256: v.descriptor.sha256,
       sizeBytes: v.descriptor.sizeBytes,
       version: v.descriptor.version,
       abiProfile,
       authenticodeSignerSha256: v.descriptor.authenticodeSignerSha256,
       releaseManifestSha256: nodeReleaseManifestSha256,
+      ...(isUniversalMacNode ? { extraVary: CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH } : {}),
     },
   );
   if (nodeRedirect) return nodeRedirect;
 
   c.header('Content-Length', String(v.descriptor.sizeBytes));
   c.header('Content-Type', 'application/octet-stream');
-  c.header('Content-Disposition', `attachment; filename="${v.descriptor.filename}"`);
+  c.header('Content-Disposition', `attachment; filename="${responseFilename}"`);
   c.header('Cache-Control', 'private, no-store');
+  if (isUniversalMacNode) {
+    c.header('Vary', CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH);
+  }
   c.header('Referrer-Policy', 'no-referrer');
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Accept-Ranges', 'none');
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256, v.descriptor.sha256);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES, String(v.descriptor.sizeBytes));
-  c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME, v.descriptor.filename);
+  c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME, responseFilename);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION, v.descriptor.version);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE, abiProfile);
   if (nodeReleaseManifestSha256) {
@@ -2319,7 +2681,7 @@ enrollRoutes.get('/v2/bootstrap', async (c) => {
     `default-src 'none'; ` +
     `script-src 'nonce-${nonce}'; ` +
     `style-src 'nonce-${nonce}'; ` +
-    `connect-src 'self'; ` +
+    `connect-src 'self' ${controlledNodeArtifactConnectOrigins(artifactDistributionEnv(c)).join(' ')}; ` +
     `form-action 'self'; ` +
     `base-uri 'none'; ` +
     `frame-ancestors 'none'; ` +
@@ -2390,17 +2752,41 @@ enrollRoutes.post('/v2/redeem', async (c) => {
   const parsed = REDEEM_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const { enrollToken, installId, nodeTokenHash, hostname, os, arch } = parsed.data;
-  if (!isControlledNodeOs(os) || !isControlledNodeArch(arch) || !isControlledNodeRuntimePair(os, arch)) {
+  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  if (!abiProfile || !isControlledNodeOs(os) || !isControlledNodeArch(arch)
+    || !isControlledNodeRuntimePair(os, arch, abiProfile)
+    || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
-  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if (!abiProfile || !isControlledNodeAbiTarget(os, arch, abiProfile)) return c.json({ error: 'invalid_body' }, 400);
   const codeHash = sha256Hex(enrollToken);
 
   const now = Date.now();
   let result: RedeemResult;
   try {
     result = await c.env.DB.transaction(async (tx) => {
+      // Read target_team_id + owner before locking enrollments_v2 so we can acquire
+      // locks in canonical order (teams -> team_members -> controlled_node_enrollments_v2),
+      // avoiding AB-BA deadlocks with team delete / role change and serializing membership.
+      const candidate = await tx.queryOne<{ owner_user_id: string; target_team_id: string | null }>(
+        `SELECT owner_user_id, target_team_id
+           FROM controlled_node_enrollments_v2
+          WHERE code_hash = $1`,
+        [codeHash],
+      );
+      if (candidate?.target_team_id) {
+        await tx.queryOne<{ id: string }>(
+          'SELECT id FROM teams WHERE id = $1 FOR KEY SHARE',
+          [candidate.target_team_id],
+        );
+        await tx.queryOne<{ role: string }>(
+          `SELECT role
+             FROM team_members
+            WHERE team_id = $1 AND user_id = $2
+            FOR SHARE`,
+          [candidate.target_team_id, candidate.owner_user_id],
+        );
+      }
+
       const row = await tx.queryOne<{
         id: string;
         owner_user_id: string;
@@ -2414,13 +2800,14 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         os: string;
         arch: string;
         host_server_id: string | null;
+        target_team_id: string | null;
         abi_profile?: unknown;
         abi_variants?: unknown;
         artifact_sha256: string;
         delivery: string;
       }>(
         `SELECT id, owner_user_id, expires_at, reusable, revoked_at,
-                used_at, redeemed_server_id, host_server_id,
+                used_at, redeemed_server_id, host_server_id, target_team_id,
                 install_id, node_token_hash, os, arch, abi_profile, abi_variants, artifact_sha256, delivery
            FROM controlled_node_enrollments_v2
           WHERE code_hash = $1
@@ -2430,23 +2817,6 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       );
       // A ticket stands for its owner: a disabled (or pending) owner's tickets redeem nothing, whatever their expiry.
       if (!row) return { kind: 'denied' as const };
-      if (row.revoked_at != null) return { kind: 'denied' as const };
-      // A ticket with no group is the normal case: a machine belongs to whoever
-      // installs it, and groups are a later, separate decision. Denying here
-      // rejected every freshly minted link with a 401 -- the mint stopped
-      // requiring a group, and this gate was left behind.
-      if (!row.reusable && (row.expires_at == null || Number(row.expires_at) <= now)) {
-        return { kind: 'denied' as const };
-      }
-      if (!isControlledNodeArtifactCompatibleWithRuntime(row.os, row.arch, os, arch)) {
-        return { kind: 'mismatch' as const, ticketId: row.id };
-      }
-
-      if (normalizeControlledNodeAbiProfile(row.abi_profile) !== abiProfile && !enrollmentAbiDigest({
-        os: row.os, arch: row.arch, abiProfile: row.abi_profile, sha256: row.artifact_sha256,
-        variants: row.abi_variants, allowVariants: row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
-          || row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
-      }, abiProfile)) return { kind: 'mismatch' as const, ticketId: row.id };
       const existing = await tx.queryOne<{
         node_token_hash: string;
         redeemed_server_id: string;
@@ -2454,18 +2824,35 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         ref_name: string | null;
         display_name: string | null;
         abi_profile?: unknown;
+        server_revoked_at: number | null;
+        server_token_hash: string;
       }>(
         `SELECT install.node_token_hash, install.redeemed_server_id,
-                server.node_id, server.ref_name, server.display_name, server.abi_profile
+                server.node_id, server.ref_name, server.display_name, server.abi_profile,
+                server.revoked_at AS server_revoked_at, server.token_hash AS server_token_hash
            FROM controlled_node_enrollment_installs AS install
            JOIN servers AS server ON server.id = install.redeemed_server_id
           WHERE install.enrollment_id = $1 AND install.install_id = $2`,
         [row.id, installId],
       );
-      if (existing) {
-        if (existing.node_token_hash !== nodeTokenHash || normalizeControlledNodeAbiProfile(existing.abi_profile) !== abiProfile) {
-          return { kind: 'mismatch' as const, ticketId: row.id };
-        }
+      const runtimeMatchesTicket = isControlledNodeArtifactCompatibleWithRuntime(row.os, row.arch, os, arch, abiProfile)
+        && (normalizeControlledNodeAbiProfile(row.abi_profile) === abiProfile || enrollmentAbiDigest({
+          os: row.os, arch: row.arch, abiProfile: row.abi_profile, sha256: row.artifact_sha256,
+          variants: row.abi_variants, allowVariants: row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
+            || row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        }, abiProfile));
+      if (
+        existing
+        && existing.server_revoked_at == null
+        && runtimeMatchesTicket
+        && existing.node_token_hash === nodeTokenHash
+        && existing.server_token_hash === nodeTokenHash
+        && normalizeControlledNodeAbiProfile(existing.abi_profile) === abiProfile
+      ) {
+        // Exact idempotent replay of an active node whose current live credential
+        // still matches this install (allowed even if the ticket was later
+        // revoked or expired; owner, node revocation, and live token match are
+        // all enforced).
         const existingNodeId = parseControlledNodeId(existing.node_id);
         if (!existingNodeId) throw new Error('controlled_node_redeem_stored_node_id_invalid');
         const legacyTarget = existing.ref_name == null
@@ -2483,6 +2870,24 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           ...(legacyTarget ? { refName: legacyTarget.value } : {}),
           displayName: existing.display_name ?? '',
         };
+      }
+
+      if (row.revoked_at != null) return { kind: 'denied' as const };
+      // A ticket with no group is the normal case: a machine belongs to whoever
+      // installs it, and groups are a later, separate decision. Denying here
+      // rejected every freshly minted link with a 401 -- the mint stopped
+      // requiring a group, and this gate was left behind.
+      if (!row.reusable && (row.expires_at == null || Number(row.expires_at) <= now)) {
+        return { kind: 'denied' as const };
+      }
+      if (!runtimeMatchesTicket) {
+        return { kind: 'mismatch' as const, ticketId: row.id };
+      }
+      if (existing) {
+        if (existing.server_revoked_at != null || existing.server_token_hash !== existing.node_token_hash) {
+          return { kind: 'denied' as const };
+        }
+        return { kind: 'mismatch' as const, ticketId: row.id };
       }
 
       // A legacy package remains single-use. Migration 059 backfills its
@@ -2517,6 +2922,9 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         dependencies.controlledNodeIdRandomBytes,
       );
       await tx.execute('UPDATE servers SET abi_profile = $2 WHERE id = $1', [serverId, abiProfile]);
+      if (row.target_team_id) {
+        await tx.execute("SELECT set_config('imcodes.enroll_v2_target_group_redeem', 'on', true)");
+      }
       await tx.execute(
         `INSERT INTO controlled_node_enrollment_installs
            (enrollment_id, install_id, node_token_hash, redeemed_server_id, created_at)
@@ -2539,6 +2947,38 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           [row.id, now, installId, nodeTokenHash, serverId],
         );
         if (upd.changes !== 1) throw new Error('concurrent_legacy_redeem');
+      }
+
+      // Optional auto-group assignment: only when creating a new server (never
+      // re-added on idempotent replay) and only if the target group still exists
+      // and the ticket owner retains owner/admin (+ enterprise) permission.
+      // Runs inside SAVEPOINT enroll_auto_group with teams + team_members already
+      // locked before enrollments_v2 so deletion/demotion races or plugin denials
+      // cannot deadlock or fail the node enrollment.
+      if (row.target_team_id && row.target_team_id === candidate?.target_team_id) {
+        await tx.execute('SAVEPOINT enroll_auto_group');
+        try {
+          const authz = await verifyTargetTeamAuthorizationInTx(tx, {
+            teamId: row.target_team_id,
+            actorUserId: row.owner_user_id,
+            ownerUserId: row.owner_user_id,
+            serverId,
+          });
+          if (authz.allowed) {
+            await tx.execute(
+              `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
+               ON CONFLICT (server_id, team_id) DO NOTHING`,
+              [serverId, row.target_team_id, now],
+            );
+            await tx.execute('RELEASE SAVEPOINT enroll_auto_group');
+          } else {
+            await tx.execute('ROLLBACK TO SAVEPOINT enroll_auto_group');
+            await tx.execute('RELEASE SAVEPOINT enroll_auto_group');
+          }
+        } catch {
+          await tx.execute('ROLLBACK TO SAVEPOINT enroll_auto_group').catch(() => {});
+          await tx.execute('RELEASE SAVEPOINT enroll_auto_group').catch(() => {});
+        }
       }
       return {
         kind: 'created' as const,
@@ -2574,6 +3014,15 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       os, arch, installId,
     },
   }, c.env.DB).catch(() => {});
+  if (result.kind === 'created') {
+    scheduleDeviceBindNotification(c.env.DB, c.env, {
+      userId: result.userId,
+      serverId: result.serverId,
+      deviceName: result.displayName,
+      source: 'controlled_node',
+      clientIp: ip,
+    });
+  }
   return c.json({
     serverId: result.serverId,
     nodeId: result.nodeId,
@@ -2595,9 +3044,11 @@ enrollRoutes.post('/v2/redeem', async (c) => {
 // deliberately omitted — availability is a supply-chain trust boundary.
 
 enrollRoutes.get('/v2/availability', requireAuth(), async (c) => {
+  const targetGroupReady = await isControlledNodeTargetGroupRedeemReady(c.env.DB as Database, c.env);
   const dir = process.env.IMCODES_NODE_EXE_DIR;
-  if (!dir) return c.json({ available: [], artifacts: [] });
-  const descriptors = await artifactCatalog.listAvailable(dir, c.env.DB as Database);
+  if (!dir) return c.json({ available: [], artifacts: [], targetGroupReady });
+  const descriptors = (await artifactCatalog.listAvailable(dir, c.env.DB as Database))
+    .filter((d) => d.abiProfile === CONTROLLED_NODE_ABI_EDGE);
   return c.json({
     available: [...new Set(descriptors.map((d) => d.os))],
     artifacts: descriptors.map((d) => ({
@@ -2608,6 +3059,7 @@ enrollRoutes.get('/v2/availability', requireAuth(), async (c) => {
       sizeBytes: d.sizeBytes,
       sha256: d.sha256,
     })),
+    targetGroupReady,
   });
 });
 
@@ -2623,17 +3075,16 @@ const DIRECT_ENROLL_BODY = z
   })
   .strict();
 
-enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = DIRECT_ENROLL_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
 
   const { installId, nodeTokenHash, hostname, os, arch, hostServerId } = parsed.data;
-  if (!isControlledNodeOs(os) || !isControlledNodeArch(arch) || !isControlledNodeRuntimePair(os, arch)) {
-    return c.json({ error: 'invalid_body' }, 400);
-  }
   const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if (!abiProfile || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
+  if (!abiProfile || !isControlledNodeOs(os) || !isControlledNodeArch(arch)
+    || !isControlledNodeRuntimePair(os, arch, abiProfile)
+    || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
   if (hostServerId && !isPlausibleServerId(hostServerId)) {
@@ -2793,6 +3244,16 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true }), a
       hostServerId: result.hostServerId,
     },
   }, c.env.DB);
+  if (result.kind === 'created') {
+    scheduleDeviceBindNotification(c.env.DB, c.env, {
+      userId,
+      serverId: result.serverId,
+      deviceName: result.displayName,
+      source: 'controlled_node',
+      keyId,
+      clientIp: ip,
+    });
+  }
 
   return c.json({
     ok: true as const,

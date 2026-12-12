@@ -145,6 +145,56 @@ bool ShouldAcceptUnlockRequest(bool secret_configured,
                                bool input_ready,
                                bool session_locked);
 
+inline constexpr int64_t kPendingUnlockWindowMs = 3000;
+
+enum class PendingUnlockDecision {
+  kNone,
+  kWait,
+  kExecute,
+};
+
+struct PendingUnlockState {
+  std::string session_id;
+  int input_epoch = -1;
+  int64_t deadline_ms = 0;
+
+  bool active() const noexcept {
+    return deadline_ms > 0 && !session_id.empty() && input_epoch > 0;
+  }
+
+  void clear() noexcept {
+    session_id.clear();
+    input_epoch = -1;
+    deadline_ms = 0;
+  }
+};
+
+/**
+ * Whether an explicit unlock request arriving during a transient desktop
+ * switch (`!input_ready`) should be held briefly instead of rejected.
+ */
+bool ShouldQueuePendingUnlockRequest(bool secret_configured,
+                                     bool controller_present,
+                                     bool session_locked);
+
+/**
+ * Resolve a queued manual unlock request bound to its requesting session's
+ * control authority (`session_id`, `input_epoch`, grant/lease expiry) on a
+ * later maintenance tick.
+ */
+PendingUnlockDecision EvaluatePendingUnlock(
+    const PendingUnlockState& pending,
+    int64_t now_monotonic_ms,
+    int64_t now_unix_ms,
+    bool secret_configured,
+    bool session_found_and_open,
+    bool session_controlling,
+    int session_input_epoch,
+    int64_t session_expires_at_unix_ms,
+    int64_t session_lease_expires_at_unix_ms,
+    bool input_ready,
+    bool session_locked);
+
 // The clipboard belongs to the signed-in user's own desktop and must never be
 // readable while the sign-in/lock desktop is up, whatever launched the worker.
 bool ClipboardAllowedOnDesktop(const std::wstring& desktop);

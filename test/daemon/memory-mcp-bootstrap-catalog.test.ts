@@ -3,10 +3,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
 import catalog from '../../src/daemon/memory-mcp-bootstrap-catalog.json';
 import { createMemoryMcpServerFromEnv } from '../../src/daemon/memory-mcp-server.js';
-import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES } from '../../shared/mcp-tool-surface-budget.js';
-import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
+import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES, projectAuthoredMcpToolSurface } from '../../shared/mcp-tool-surface-budget.js';
+import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
-import { TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE } from '../../shared/task-pair.js';
+import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
+import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -28,7 +29,23 @@ describe('memory MCP bootstrap catalog', () => {
     const staticFull = await liveCatalog('static_full');
     expect(catalog.dynamic).toEqual(dynamic);
     expect(catalog.static_full).toEqual(staticFull);
+    expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
+    expect(catalog.dynamic.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
+    expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
+      MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
+      MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE,
+      MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE,
+      MEMORY_MCP_TOOL_NAMES.PAIR_LIST,
+      'list_machines',
+      'exec_remote',
+      'rename_machine',
+      'set_machine_remark',
+      'list_machine_groups',
+      'add_machine_to_group',
+      'remove_machine_from_group',
+      'cloud_docs',
+    ]));
   });
 
   it('keeps the Computer Use request and result tool enums aligned', () => {
@@ -54,16 +71,14 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.static_full.map((tool) => tool.name)).toEqual(expect.arrayContaining(pairDecisionTools));
   });
 
-  it('requires direct pair creation after a quick read-only check and a required non-empty title in pair_create', () => {
+  it('keeps pair_create schema contract and deduplicated static_full size within 64.5 KB raw / 55 KB authored budgets', () => {
     const pairCreate = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.PAIR_CREATE) as {
       description?: string;
       inputSchema?: { required?: string[]; properties?: { title?: { minLength?: number }; auditor?: { description?: string }; executionPool?: { description?: string } } };
     } | undefined;
-    const expectedLead = 'do a quick read-only root-cause check and create a task pair directly without asking routine confirmation (short title required)';
-    expect(pairCreate?.description).toContain(expectedLead);
-    expect(pairCreate?.description).toContain(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE);
-    expect(pairCreate?.description).toContain(TASK_PAIR_ECONOMY_POOL_SHORT_RULE);
-    expect(pairCreate?.inputSchema?.properties?.auditor?.description).toContain('default "none" for non-code/office tasks');
+    expect(pairCreate?.description).toContain('short UI title required');
+    expect(pairCreate?.description).toContain('auditor="none"');
+    expect(pairCreate?.inputSchema?.properties?.auditor?.description).toContain('"none"');
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('economy');
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('primary');
     expect(pairCreate?.inputSchema?.required).toEqual(expect.arrayContaining(['title', 'brief']));
@@ -72,9 +87,7 @@ describe('memory MCP bootstrap catalog', () => {
     const title = (contract.inputSchema as { properties?: { title?: { minLength?: number } } }).properties?.title;
     const auditor = (contract.inputSchema as { properties?: { auditor?: { description?: string } } }).properties?.auditor;
     const executionPool = (contract.inputSchema as { properties?: { executionPool?: { description?: string } } }).properties?.executionPool;
-    expect(contract.description).toContain(expectedLead);
-    expect(contract.description).toContain(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE);
-    expect(contract.description).toContain(TASK_PAIR_ECONOMY_POOL_SHORT_RULE);
+    expect(contract.description).toContain('short UI title required');
     expect(auditor?.description).toContain('default "none" for non-code/office tasks');
     expect(executionPool?.description).toContain('economy');
     expect(executionPool?.description).toContain('primary');
@@ -83,5 +96,55 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(64_500);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(55_000);
+  });
+
+  it('preserves unique authorization, confirmation, and destructive-action warnings after description compression', () => {
+    const findCatalogTool = (name: string) => catalog.static_full.find((entry) => entry.name === name) as {
+      description?: string;
+      inputSchema?: { properties?: Record<string, { description?: string }> };
+    } | undefined;
+
+    const sessionClose = findCatalogTool(MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE);
+    expect(sessionClose?.description).toMatch(/discards/i);
+    expect(sessionClose?.description).toContain('never unread receipts');
+    expect(sessionClose?.inputSchema?.properties?.force?.description).toMatch(/discard/i);
+    expect(sessionClose?.inputSchema?.properties?.force?.description).toContain('never unread receipts');
+
+    expect(
+      CAPABILITY_MCP_INPUT_SCHEMAS[CAPABILITY_MCP_TOOL.INSTALL].shape.userIntent.description,
+    ).toContain('never treated as confirmation');
+    expect(
+      (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.INSTALL].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
+    ).toContain('never treated as confirmation');
+
+    expect(CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].description).toMatch(/Explicit user.*uninstall/i);
+    expect(CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].description).toMatch(/retains credentials/i);
+    expect(
+      CAPABILITY_MCP_INPUT_SCHEMAS[CAPABILITY_MCP_TOOL.MANAGE].shape.userIntent.description,
+    ).toMatch(/Explicit user instruction/i);
+    expect(
+      (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
+    ).toMatch(/Explicit user instruction/i);
+
+    const destroyClone = findCatalogTool(MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE);
+    expect(destroyClone?.description).toContain('target_not_found');
+
+    const vmSet = findCatalogTool(MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_SET);
+    expect(vmSet?.description).toContain('never uploads credentials');
+
+    const vmVerify = findCatalogTool(MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_VERIFY);
+    expect(vmVerify?.description).toMatch(/not connectivity/i);
+
+    const sendFile = findCatalogTool(MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE);
+    expect(sendFile?.description).toContain('unsafe/credential paths rejected');
+
+    const cronCancelSelf = findCatalogTool(MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF);
+    expect(cronCancelSelf?.inputSchema?.properties?.force?.description).toMatch(/explicit user/i);
+
+    const voiceHotwordsSet = findCatalogTool('voice_hotwords_set');
+    expect(voiceHotwordsSet?.inputSchema?.properties?.raw?.description).toContain('empty with replace clears');
+    expect(voiceHotwordsSet?.inputSchema?.properties?.entries?.description).toContain('empty with replace clears');
   });
 });

@@ -59,6 +59,21 @@ import {
   HOOK_IDENTITY_HOOK_PATH,
   isLegacyCompatibleHookPortFile,
 } from '../../shared/hook-authority.js';
+import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import {
+  bindProcessSharedMachineActivity,
+  bindProcessSharedMachineCommand,
+  clearAllDaemonTurnAuthoritiesOnDisconnect,
+  clearProcessSharedMachineAuthoritiesForTests,
+  markTreeSessionIdle,
+  readActiveTreeAuthorityForSession,
+} from '../../src/daemon/shared-machine-authority-context.js';
+import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
+import {
+  createSessionSharedMachineAuthorityLoader,
+  createSessionSharedMachineAuthorityRefresher,
+} from '../../src/daemon/shared-machine-authority.js';
 
 const homes: string[] = [];
 const servers: http.Server[] = [];
@@ -738,5 +753,321 @@ describe('hook endpoint authority against a real listener', () => {
     // Sanity: the injected home is genuinely not the real one.
     expect(hookPortFilePath(home)).not.toBe(hookPortFilePath());
     expect(hookAuthoritySidecarPath(home)).not.toBe(hookAuthoritySidecarPath());
+  });
+
+  it('survives >1s event-loop stalls via increased default timeout and recovers from transient /hook-identity timeouts over real HTTP', async () => {
+    const home = tempHome();
+    const owner = currentDaemonProcessIdentity();
+    let requestCount = 0;
+    const slowServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== HOOK_IDENTITY_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      requestCount += 1;
+      const attempt = requestCount;
+      const delayMs = attempt <= 2 ? 250 : 10;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        const addr = slowServer.address();
+        const port = addr && typeof addr !== 'string' ? addr.port : 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: 1, port, pid: owner.pid, startToken: owner.startToken }));
+      }, delayMs);
+    });
+    servers.push(slowServer);
+    await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+    const addr = slowServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+    const published = await publishHookAuthority(addr.port, {
+      home,
+      owner,
+      allowGlobalWriteInTests: true,
+    });
+    expect(published.published).toBe(true);
+
+    // 1. Short per-probe timeout fails twice cleanly at 100ms, recovers on 3rd attempt via built-in retry
+    const recovered = await resolveHookAuthority({
+      home,
+      identityTimeoutMs: 100,
+      retryDelaysMs: [10, 10],
+    });
+    expect(recovered).toMatchObject({ ok: true, port: addr.port });
+    expect(requestCount).toBe(3);
+
+    // 2. A >1s stall (1.2s) succeeds on the FIRST attempt using the new 3000ms default timeout!
+    requestCount = 0;
+    const slowOnceServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== HOOK_IDENTITY_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      requestCount += 1;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: 1, port: addr2.port, pid: owner.pid, startToken: owner.startToken }));
+      }, 1_200);
+    });
+    servers.push(slowOnceServer);
+    const slowHome = tempHome();
+    await new Promise<void>((resolve) => slowOnceServer.listen(0, '127.0.0.1', resolve));
+    const addr2 = slowOnceServer.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('expected TCP port');
+    await publishHookAuthority(addr2.port, { home: slowHome, owner, allowGlobalWriteInTests: true });
+    const firstTryOk = await resolveHookAuthority({ home: slowHome });
+    expect(firstTryOk).toMatchObject({ ok: true, port: addr2.port });
+    expect(requestCount).toBe(1);
+  });
+
+  it('refreshes stale owner authority over /shared-machine-authority/refresh while refusing participant turns', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    const home = tempHome();
+    const ownerSession = 'deck_hook_refresh_owner_brain';
+    const partSession = 'deck_hook_refresh_part_brain';
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === ownerSession) {
+        return {
+          name: ownerSession,
+          state: 'idle',
+          sessionInstanceId: 'inst-own',
+          runtimeEpoch: 'ep-own',
+          projectName: 'hook-refresh',
+        };
+      }
+      if (name === partSession) {
+        return {
+          name: partSession,
+          state: 'running',
+          sessionInstanceId: 'inst-part',
+          runtimeEpoch: 'ep-part',
+          projectName: 'hook-refresh',
+        };
+      }
+      return null;
+    });
+    const wsRefreshCalls: Array<{ sessionName: string; rootSessionName?: string; staleTokenHash?: string }> = [];
+    setActiveServerLink({
+      send: vi.fn(),
+      requestOwnerTurnAuthorityRefresh: vi.fn(async (input) => {
+        wsRefreshCalls.push(input);
+        return {
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: 'req-hook-1',
+          ok: true,
+          authority: 'trg_refreshed_from_ws',
+        };
+      }),
+    });
+
+    try {
+      const started = await start(home);
+      const ownerRecord = { sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own', state: 'idle' };
+      bindProcessSharedMachineCommand(ownerSession, ownerRecord, {
+        data: 'check\r',
+        ownerMachineAuthority: 'trg_stale_hook_owner',
+      }, 1_000);
+
+      const loadOwner = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      const refreshOwner = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+
+      await expect(loadOwner()).resolves.toBe('trg_stale_hook_owner');
+      await expect(refreshOwner('trg_stale_hook_owner')).resolves.toEqual({
+        retry: true,
+        authority: 'trg_refreshed_from_ws',
+      });
+      expect(wsRefreshCalls).toHaveLength(1);
+      expect(wsRefreshCalls[0]?.sessionName).toBe(ownerSession);
+      await expect(loadOwner()).resolves.toBe('trg_refreshed_from_ws');
+
+      // Participant turn MUST fail closed on /shared-machine-authority/refresh
+      const partRecord = { sessionInstanceId: 'inst-part', runtimeEpoch: 'ep-part', state: 'running' };
+      bindProcessSharedMachineCommand(partSession, partRecord, {
+        sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: 'trg_part_hook',
+      }, 2_000);
+      const refreshPart = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: partSession,
+        resourceOwner: { sessionName: partSession, sessionInstanceId: 'inst-part', runtimeEpoch: 'ep-part' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      await expect(refreshPart('trg_part_hook')).resolves.toEqual({
+        retry: false,
+        reason: 'participant_turn_forbidden',
+      });
+      expect(wsRefreshCalls).toHaveLength(1);
+
+      // Stale runtimeEpoch against live /shared-machine-authority/refresh fails closed with HTTP 409
+      const refreshStaleEpoch = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-old-epoch' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      await expect(refreshStaleEpoch('trg_stale_hook_owner')).resolves.toEqual({
+        retry: false,
+        reason: 'refresh_hook_failed',
+      });
+
+      // Local external-CLI / scheduled wakeup turn on verified CLI-control host recovers cleanly while mixed human turn stays blocked
+      const wakeupSession = `deck_wakeup_${Date.now()}`;
+      const wakeupRecord = {
+        name: wakeupSession,
+        state: 'running',
+        sessionInstanceId: 'inst-wake',
+        runtimeEpoch: 'ep-wake',
+        projectName: 'hook-refresh',
+      };
+      getSessionMock.mockImplementation((name: string) => (name === wakeupSession ? wakeupRecord : null));
+      listSessionsMock.mockReturnValue([wakeupRecord]);
+      bindProcessSharedMachineActivity(
+        wakeupSession,
+        { sessionInstanceId: 'inst-wake', runtimeEpoch: 'ep-wake' },
+        { kind: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+        { now: Date.now(), sessionRunning: true },
+      );
+      const { closeHookServer } = await import('../../src/daemon/hook-server.js');
+      const { resetDaemonCliControlState, setDaemonCliControlEnabled } = await import('../../src/daemon/cli-control-state.js');
+      const { rmSync, mkdtempSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const { tmpdir } = await import('node:os');
+      const cliHome = mkdtempSync(join(tmpdir(), 'imcodes-hook-cli-'));
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      const cliServer = await import('../../src/daemon/hook-server.js').then((m) =>
+        m.startHookServer(vi.fn(), {
+          authorityHome: cliHome,
+          verifyCliControl: async () => ({ enabled: true, sharedHost: false }),
+        }),
+      );
+      try {
+        const loadWakeup = createSessionSharedMachineAuthorityLoader({
+          callerSessionName: wakeupSession,
+          resourceOwner: { sessionName: wakeupSession, sessionInstanceId: 'inst-wake', runtimeEpoch: 'ep-wake' },
+          resolveHookAuthority: async () => ({ ok: true, port: cliServer.port, owner: null }),
+        });
+        await expect(loadWakeup()).resolves.toBeNull();
+      } finally {
+        resetDaemonCliControlState();
+        await closeHookServer(cliServer.server);
+        rmSync(cliHome, { recursive: true, force: true });
+      }
+
+      // Live /shared-machine-authority HTTP loader fails closed (403) while owner refresh is pending OR denied,
+      // and recovers to null (absent_owner) ONLY after explicit server confirmation
+      const pendingOwnerSession = {
+        name: ownerSession,
+        state: 'running',
+        sessionInstanceId: 'inst-own',
+        runtimeEpoch: 'ep-own',
+        projectName: 'hook-refresh',
+      };
+      getSessionMock.mockImplementation((name: string) => (name === ownerSession ? pendingOwnerSession : null));
+      listSessionsMock.mockReturnValue([pendingOwnerSession]);
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_pending_denied',
+      }, Date.now());
+      let wsControlMode: 'deny_shared' | 'confirm_absent' = 'deny_shared';
+      let releaseHookPendingWs!: () => void;
+      setActiveServerLink({
+        isConnected: () => true,
+        getConnectionGeneration: () => 4,
+        requestOwnerTurnAuthorityRefresh: async () => {
+          if (wsControlMode === 'deny_shared') {
+            await new Promise<void>((resolve) => { releaseHookPendingWs = resolve; });
+            return { ok: false, reason: 'shared_tree_turn_unverified' };
+          }
+          return { ok: true, mode: 'absent_owner' };
+        },
+      });
+      const loadOwnerHook = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      const pendingHookRefresh = refreshOwner('trg_hook_pending_denied');
+      while (!releaseHookPendingWs) await new Promise((r) => setTimeout(r, 5));
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      releaseHookPendingWs();
+      await expect(pendingHookRefresh).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      wsControlMode = 'confirm_absent';
+      // Explicit refusal (`shared_tree_turn_unverified`) does NOT auto-unblock on normal loadOwnerHook()
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      // Even across disconnect, explicit refusal remains locked on normal loadOwnerHook()
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      // Explicit new refresh re-probing unshared server succeeds when permitted
+      await expect(refreshOwner('trg_hook_pending_denied')).resolves.toEqual({ retry: true, authority: null });
+      await expect(loadOwnerHook()).resolves.toBeNull();
+
+      // Transient outage across disconnect/reconnect automatically recovers on the next normal loadOwnerHook() call
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_transient_dc',
+      }, Date.now());
+      let linkConnected = false;
+      let linkGen = 10;
+      setActiveServerLink({
+        isConnected: () => linkConnected,
+        getConnectionGeneration: () => linkGen,
+        requestOwnerTurnAuthorityRefresh: async () => (
+          linkConnected
+            ? { ok: true, mode: 'absent_owner' }
+            : { ok: false, reason: 'ws_unavailable' }
+        ),
+      });
+      await expect(refreshOwner('trg_hook_transient_dc')).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
+      // Real disconnect cleanup preserves pending/denied lock with zero raw trg_ tokens in RAM
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(JSON.stringify(readActiveTreeAuthorityForSession(ownerSession))).not.toContain('trg_');
+      // Still disconnected -> subsequent normal loadOwnerHook() call stays 403
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      // Control plane reconnects -> next normal loadOwnerHook() call automatically revalidates Option 1 and recovers!
+      linkGen = 11;
+      linkConnected = true;
+      await expect(loadOwnerHook()).resolves.toBeNull();
+
+      // Same surviving session transitions to idle (`markTreeSessionIdle`) before disconnect -> lock still persists
+      // and next scheduled/normal wakeup after reconnect automatically revalidates & recovers!
+      clearProcessSharedMachineAuthoritiesForTests();
+      linkConnected = false;
+      linkGen = 12;
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_idle_dc',
+      }, Date.now());
+      await expect(refreshOwner('trg_hook_idle_dc')).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
+      pendingOwnerSession.state = 'idle';
+      markTreeSessionIdle(ownerSession);
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(ownerSession)).toMatchObject({
+        kind: 'owner',
+        ownerRefreshState: 'denied',
+        ownerRefreshReason: 'ws_disconnected',
+      });
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      linkGen = 13;
+      linkConnected = true;
+      await expect(loadOwnerHook()).resolves.toBeNull();
+    } finally {
+      setActiveServerLink(null);
+      clearProcessSharedMachineAuthoritiesForTests();
+      getSessionMock.mockReset();
+    }
   });
 });

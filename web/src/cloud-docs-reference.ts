@@ -6,10 +6,12 @@ import {
   sanitizeCloudDocQuoteName,
 } from '../../shared/cloud-docs.js';
 import {
-  formatRemoteDesktopCitation,
   sanitizeRemoteDesktopCitationId,
   sanitizeRemoteDesktopCitationName,
 } from '../../shared/remote-desktop-reference.js';
+import {
+  formatMachineComposerReference,
+} from '../../shared/machine-reference.js';
 
 export { sanitizeCloudDocQuoteName, sanitizeRemoteDesktopCitationName };
 
@@ -71,7 +73,10 @@ export function formatCloudDocQuoteBadge(target: CloudDocQuoteTarget): string {
     return formatCloudDocCitation(target.name, target.docId);
   }
   if (target.kind === 'remote_desktop') {
-    return formatRemoteDesktopCitation(target.name, target.id);
+    const cleanId = sanitizeRemoteDesktopCitationId(target.id);
+    const cleanName = sanitizeRemoteDesktopCitationName(typeof target.name === 'string' ? target.name : '');
+    if (!cleanId) return cleanName;
+    return formatMachineComposerReference(cleanId, cleanName);
   }
   const cleanPath = sanitizeCloudDocCitationId(target.path);
   return cleanPath.startsWith('@') ? cleanPath : `@${cleanPath}`;

@@ -17,10 +17,12 @@ import type {
   ProviderError,
   ProviderModelList,
   ProviderStatusUpdate,
+  ProviderUsageUpdate,
   ProviderDelegationNotification,
   SessionConfig,
   SessionInfoUpdate,
   ToolCallEvent,
+  ToolExecutionGuard,
   TransportProvider,
 } from '../transport-provider.js';
 import {
@@ -50,6 +52,7 @@ import {
 import { normalizeTransportCwd } from '../transport-paths.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { NativeAgentFenceSlot, QODER_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
 import {
   NATIVE_AGENT_ADMISSION_MODES,
@@ -94,6 +97,14 @@ interface ActiveToolBlock {
   input?: unknown;
 }
 
+interface UsageRequestTracker {
+  messageId?: string;
+  requestId?: string;
+  model?: string;
+  streamOpen: boolean;
+  sealedByAssistant: boolean;
+}
+
 interface QoderSessionState {
   routeId: string;
   sessionName?: string;
@@ -122,6 +133,11 @@ interface QoderSessionState {
   activeTurnSettled: Promise<void> | null;
   resolveActiveTurnSettled: (() => void) | null;
   activeNotificationAdmissions: Map<string, Promise<AgentDelegationNotificationResult>>;
+  usageTracker?: UsageRequestTracker;
+  lastAssistantUsage?: NonNullable<ProviderUsageUpdate['usage']>;
+  sawSubagentActivityInTurn: boolean;
+  mainRequestCountInTurn: number;
+  compacting: boolean;
   /**
    * The native-agent fence the in-flight query was started with. Qoder
    * appends later messages into that live query, so it governs them too.
@@ -231,6 +247,88 @@ function normalizeUsage(usage: unknown): AgentMessage['metadata'] {
   return Object.keys(metadata).length ? { usage: metadata } : undefined;
 }
 
+function readNonNegativeTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+}
+
+function extractModelContextWindow(modelUsage: unknown, activeModel?: string): number | undefined {
+  if (!isRecord(modelUsage) || !activeModel) return undefined;
+  const trimmed = activeModel.trim();
+  if (!trimmed) return undefined;
+  const candidate = modelUsage[trimmed];
+  if (!isRecord(candidate)) return undefined;
+  const windowSize = readNumber(candidate.contextWindow);
+  return windowSize !== undefined && windowSize > 0 ? Math.round(windowSize) : undefined;
+}
+
+function normalizeProviderUsage(
+  usage: unknown,
+  modelUsage?: unknown,
+  activeModel?: string,
+): NonNullable<ProviderUsageUpdate['usage']> | undefined {
+  const out: NonNullable<ProviderUsageUpdate['usage']> = {};
+  if (isRecord(usage)) {
+    const input = readNonNegativeTokenCount(usage.input_tokens);
+    const output = readNonNegativeTokenCount(usage.output_tokens);
+    const cacheRead = readNonNegativeTokenCount(usage.cache_read_input_tokens);
+    const cacheCreation = readNonNegativeTokenCount(usage.cache_creation_input_tokens);
+    const cachedInput = readNonNegativeTokenCount(usage.cached_input_tokens);
+    const explicitWindow = readNonNegativeTokenCount(usage.model_context_window)
+      ?? readNonNegativeTokenCount(usage.contextWindow);
+    if (input !== undefined) out.input_tokens = input;
+    if (output !== undefined) out.output_tokens = output;
+    if (cacheRead !== undefined) out.cache_read_input_tokens = cacheRead;
+    if (cacheCreation !== undefined) out.cache_creation_input_tokens = cacheCreation;
+    if (cachedInput !== undefined) out.cached_input_tokens = cachedInput;
+    if (explicitWindow !== undefined && explicitWindow > 0) out.model_context_window = explicitWindow;
+  }
+  const modelContextWindow = extractModelContextWindow(modelUsage, activeModel);
+  if (modelContextWindow !== undefined && out.model_context_window === undefined) {
+    out.model_context_window = modelContextWindow;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mergeProviderUsage(
+  previous: NonNullable<ProviderUsageUpdate['usage']> | undefined,
+  next: NonNullable<ProviderUsageUpdate['usage']>,
+): NonNullable<ProviderUsageUpdate['usage']> {
+  if (!previous) return { ...next };
+  return {
+    ...previous,
+    ...(next.input_tokens !== undefined ? { input_tokens: next.input_tokens } : {}),
+    ...(next.output_tokens !== undefined ? { output_tokens: next.output_tokens } : {}),
+    ...(next.cache_read_input_tokens !== undefined ? { cache_read_input_tokens: next.cache_read_input_tokens } : {}),
+    ...(next.cache_creation_input_tokens !== undefined ? { cache_creation_input_tokens: next.cache_creation_input_tokens } : {}),
+    ...(next.cached_input_tokens !== undefined ? { cached_input_tokens: next.cached_input_tokens } : {}),
+    ...(next.model_context_window !== undefined ? { model_context_window: next.model_context_window } : {}),
+  };
+}
+
+function usageDiffersFromTotal(
+  exactUsage: NonNullable<ProviderUsageUpdate['usage']> | undefined,
+  totalUsage: NonNullable<ProviderUsageUpdate['usage']> | undefined,
+): boolean {
+  if (!totalUsage) return false;
+  if (!exactUsage) return true;
+  return (
+    exactUsage.input_tokens !== totalUsage.input_tokens
+    || exactUsage.output_tokens !== totalUsage.output_tokens
+    || exactUsage.cache_read_input_tokens !== totalUsage.cache_read_input_tokens
+    || exactUsage.cache_creation_input_tokens !== totalUsage.cache_creation_input_tokens
+    || exactUsage.cached_input_tokens !== totalUsage.cached_input_tokens
+  );
+}
+
+function hasOtherModelInModelUsage(modelUsage: unknown, activeModel?: string): boolean {
+  if (!isRecord(modelUsage)) return false;
+  const trimmedActive = activeModel?.trim();
+  const keys = Object.keys(modelUsage).map((key) => key.trim()).filter(Boolean);
+  if (keys.length === 0) return false;
+  if (!trimmedActive) return keys.length > 1;
+  return keys.some((key) => key !== trimmedActive);
+}
+
 function mcpStatusFromQoder(statuses: QoderMcpServerStatus[] | undefined): MemoryMcpProviderStatusView {
   const memory = statuses?.find((status) => status.name === IMCODES_MEMORY_MCP_SERVER_NAME);
   if (!memory) {
@@ -325,6 +423,7 @@ export class QoderSdkProvider implements TransportProvider {
   private approvalCallbacks: Array<(sessionId: string, req: ApprovalRequest) => void> = [];
   private sessionInfoCallbacks: Array<(sessionId: string, info: SessionInfoUpdate) => void> = [];
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
+  private usageCallbacks: Array<(sessionId: string, update: ProviderUsageUpdate) => void> = [];
 
   async connect(config: ProviderConfig): Promise<void> {
     this.config = config;
@@ -441,6 +540,9 @@ export class QoderSdkProvider implements TransportProvider {
       activeTurnSettled: null,
       resolveActiveTurnSettled: null,
       activeNotificationAdmissions: new Map(),
+      sawSubagentActivityInTurn: false,
+      mainRequestCountInTurn: 0,
+      compacting: false,
     };
     this.sessions.set(routeId, state);
     if (state.effectiveModel) this.emitSessionInfo(routeId, { model: state.effectiveModel });
@@ -472,7 +574,7 @@ export class QoderSdkProvider implements TransportProvider {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Qoder session is already busy', true);
     }
     await this.assertSendReady(state);
-    const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    const payload = rematerializeOutboundPayload(normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt));
     const generation = state.activeGeneration + 1;
     this.settleActiveTurn(state);
     state.activeGeneration = generation;
@@ -485,6 +587,11 @@ export class QoderSdkProvider implements TransportProvider {
     state.completedGeneration = null;
     state.currentMessageId = null;
     state.currentText = '';
+    state.usageTracker = undefined;
+    state.lastAssistantUsage = undefined;
+    state.sawSubagentActivityInTurn = false;
+    state.mainRequestCountInTurn = 0;
+    state.compacting = false;
     state.activeTools.clear();
     state.toolBlocksByIndex.clear();
     const queryOptions = this.buildSendOptions(state, payload);
@@ -651,6 +758,17 @@ export class QoderSdkProvider implements TransportProvider {
     this.toolCallCallbacks.push(cb);
   }
 
+  private toolExecutionGuard?: ToolExecutionGuard;
+  private participantTurnResolver?: (sessionId: string) => boolean;
+
+  setToolExecutionGuard(guard: ToolExecutionGuard): void {
+    this.toolExecutionGuard = guard;
+  }
+
+  setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.participantTurnResolver = resolver;
+  }
+
   onApprovalRequest(cb: (sessionId: string, req: ApprovalRequest) => void): void {
     this.approvalCallbacks.push(cb);
   }
@@ -663,6 +781,11 @@ export class QoderSdkProvider implements TransportProvider {
   onStatus(cb: (sessionId: string, status: ProviderStatusUpdate) => void): () => void {
     this.statusCallbacks.push(cb);
     return () => { this.statusCallbacks = this.statusCallbacks.filter((entry) => entry !== cb); };
+  }
+
+  onUsage(cb: (sessionId: string, update: ProviderUsageUpdate) => void): () => void {
+    this.usageCallbacks.push(cb);
+    return () => { this.usageCallbacks = this.usageCallbacks.filter((entry) => entry !== cb); };
   }
 
   async respondApproval(sessionId: string, requestId: string, approved: boolean): Promise<void> {
@@ -978,6 +1101,25 @@ export class QoderSdkProvider implements TransportProvider {
   ): Promise<{ behavior: 'allow' } | { behavior: 'deny'; message: string; interrupt?: boolean }> {
     if (state.cancelled) return { behavior: 'deny', message: 'Qoder turn is cancelling', interrupt: true };
     const toolUseId = readString(options.toolUseID) ?? randomUUID();
+    if (this.toolExecutionGuard) {
+      try {
+        const decision = await this.toolExecutionGuard(state.routeId, {
+          toolName,
+          input,
+          cwd: state.cwd,
+          toolUseId,
+        });
+        if (!decision.allow) {
+          return { behavior: 'deny', message: decision.reason, interrupt: false };
+        }
+      } catch (err) {
+        if (this.participantTurnResolver?.(state.routeId) === true) {
+          logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed during participant turn; failing closed');
+          return { behavior: 'deny', message: 'Sensitive path policy: verification failed', interrupt: false };
+        }
+        logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed; allowing approval flow');
+      }
+    }
     const approvalId = `qoder:${state.routeId}:${state.activeGeneration}:${toolUseId}`;
     const description = options.description
       ?? options.title
@@ -1040,21 +1182,26 @@ export class QoderSdkProvider implements TransportProvider {
   }
 
   private handleMessage(sessionId: string, state: QoderSessionState, generation: number, msg: QoderSdkMessage): void {
-    if (!isRecord(msg)) return;
+    if (!isRecord(msg) || this.isStale(state, generation)) return;
     const qoderSessionId = readString(msg.session_id);
     if (qoderSessionId && !state.qoderSessionId) {
       state.qoderSessionId = qoderSessionId;
       this.emitSessionInfo(sessionId, { resumeId: undefined, model: state.effectiveModel });
+    }
+    const parentToolUseId = 'parent_tool_use_id' in msg ? readString(msg.parent_tool_use_id) : undefined;
+    const isSubagent = parentToolUseId !== undefined;
+    if (isSubagent && (msg.type === 'stream_event' || msg.type === 'assistant')) {
+      state.sawSubagentActivityInTurn = true;
     }
     switch (msg.type) {
       case 'system':
         this.handleSystemMessage(sessionId, state, msg);
         return;
       case 'stream_event':
-        this.handleStreamEvent(sessionId, state, generation, msg.event);
+        this.handleStreamEvent(sessionId, state, generation, msg.event, isSubagent, parentToolUseId);
         return;
       case 'assistant':
-        this.handleAssistantMessage(sessionId, state, msg);
+        this.handleAssistantMessage(sessionId, state, generation, msg, isSubagent, parentToolUseId);
         return;
       case 'result':
         this.handleResultMessage(sessionId, state, generation, msg);
@@ -1086,15 +1233,38 @@ export class QoderSdkProvider implements TransportProvider {
       return;
     }
     if (msg.subtype === 'status') {
+      if (msg.status === 'compacting') {
+        state.compacting = true;
+        this.emitStatus(sessionId, { status: 'compacting', label: 'Compacting conversation...' });
+        return;
+      }
+      if (msg.status === null || msg.status === undefined) {
+        state.compacting = false;
+        this.emitStatus(sessionId, { status: null, label: null });
+        return;
+      }
+      if (typeof msg.status === 'string') {
+        const status = readString(msg.status);
+        state.compacting = false;
+        this.emitStatus(sessionId, status ? { status, label: status.replace(/_/g, ' ') } : { status: null, label: null });
+        return;
+      }
       const statusRecord = isRecord(msg.status) ? msg.status : undefined;
-      const status = readString(statusRecord?.status) ?? readString(statusRecord?.type) ?? 'qoder_status';
-      this.emitStatus(sessionId, { status, label: status.replace(/_/g, ' ') });
+      const status = readString(statusRecord?.status) ?? readString(statusRecord?.type);
+      if (status === 'compacting') {
+        state.compacting = true;
+        this.emitStatus(sessionId, { status: 'compacting', label: 'Compacting conversation...' });
+      } else {
+        state.compacting = false;
+        this.emitStatus(sessionId, status ? { status, label: status.replace(/_/g, ' ') } : { status: null, label: null });
+      }
       return;
     }
     if (msg.subtype === 'compact_boundary') {
+      state.compacting = true;
       this.emitStatus(sessionId, {
-        status: 'qoder_compact_boundary',
-        label: 'Qoder context compacted.',
+        status: 'compacting',
+        label: 'Compacting conversation...',
       });
       return;
     }
@@ -1112,13 +1282,78 @@ export class QoderSdkProvider implements TransportProvider {
     this.recordUnknown(state, `system:${String(msg.subtype)}`);
   }
 
-  private handleStreamEvent(sessionId: string, state: QoderSessionState, generation: number, event: unknown): void {
+  private handleStreamEvent(
+    sessionId: string,
+    state: QoderSessionState,
+    generation: number,
+    event: unknown,
+    isSubagent = false,
+    parentToolUseId?: string,
+  ): void {
     if (!isRecord(event)) return;
     const type = readString(event.type);
     if (type === 'message_start') {
+      if (isSubagent) return;
       const message = isRecord(event.message) ? event.message : undefined;
-      state.currentMessageId = readString(message?.id) ?? `${sessionId}:qoder:${generation}`;
+      const rawMessageId = readString(message?.id);
+      const messageId = rawMessageId ?? `${sessionId}:qoder:${generation}`;
+      const model = readString(message?.model);
+      const usage = isRecord(message?.usage) ? message.usage : undefined;
+      const rawRequestId = usage ? readString(usage.request_id) : undefined;
+      state.currentMessageId = messageId;
       state.currentText = '';
+      if (model && model !== state.effectiveModel) {
+        state.effectiveModel = model;
+        this.emitSessionInfo(sessionId, { model });
+      }
+      this.reconcileMainRequest(state, {
+        source: 'message_start',
+        messageId: rawMessageId,
+        requestId: rawRequestId,
+        model: model ?? state.effectiveModel,
+      });
+      if (usage) {
+        this.recordLiveUsage(sessionId, state, usage, {
+          messageId: rawMessageId,
+          model,
+          emitMessageId: messageId,
+        });
+      }
+      return;
+    }
+    if (type === 'message_delta') {
+      if (isSubagent) return;
+      const delta = isRecord(event.delta) ? event.delta : undefined;
+      const usage = isRecord(event.usage) ? event.usage : isRecord(delta?.usage) ? delta.usage : undefined;
+      const deltaMessageId = readString(event.message_id);
+      const deltaRequestId = (usage ? readString(usage.request_id) : undefined) ?? readString(event.request_id);
+      const deltaModel = readString(event.model) ?? readString(delta?.model);
+      const isAnonymous = !deltaMessageId && !deltaRequestId;
+      if (isAnonymous) {
+        if (!state.usageTracker?.streamOpen) return;
+        if (deltaModel && state.usageTracker.model && deltaModel !== state.usageTracker.model) return;
+      } else {
+        this.reconcileMainRequest(state, {
+          source: 'message_delta',
+          messageId: deltaMessageId,
+          requestId: deltaRequestId,
+          model: deltaModel,
+        });
+      }
+      if (usage) {
+        const fallbackMessageId = state.usageTracker?.messageId ?? state.currentMessageId ?? `${sessionId}:qoder:${generation}`;
+        this.recordLiveUsage(sessionId, state, usage, {
+          messageId: deltaMessageId,
+          model: deltaModel,
+          emitMessageId: deltaMessageId ?? fallbackMessageId,
+        });
+      }
+      return;
+    }
+    if (type === 'message_stop') {
+      if (!isSubagent && state.usageTracker) {
+        state.usageTracker.streamOpen = false;
+      }
       return;
     }
     if (type === 'content_block_start') {
@@ -1148,6 +1383,17 @@ export class QoderSdkProvider implements TransportProvider {
       const deltaType = readString(delta.type);
       if (deltaType === 'text_delta') {
         const text = readString(delta.text) ?? '';
+        if (isSubagent) {
+          this.emitDelta(sessionId, {
+            messageId: parentToolUseId
+              ? `${state.currentMessageId ?? `${sessionId}:qoder:${generation}`}:subagent:${parentToolUseId}`
+              : `${state.currentMessageId ?? `${sessionId}:qoder:${generation}`}:subagent`,
+            type: 'text',
+            delta: text,
+            role: 'assistant',
+          });
+          return;
+        }
         state.currentText += text;
         const messageId = state.currentMessageId ?? `${sessionId}:qoder:${generation}`;
         state.currentMessageId = messageId;
@@ -1206,17 +1452,52 @@ export class QoderSdkProvider implements TransportProvider {
     this.recordUnknown(state, `stream_event:${type ?? 'unknown'}`);
   }
 
-  private handleAssistantMessage(sessionId: string, state: QoderSessionState, msg: Record<string, unknown>): void {
+  private handleAssistantMessage(
+    sessionId: string,
+    state: QoderSessionState,
+    generation: number,
+    msg: Record<string, unknown>,
+    isSubagent = false,
+    parentToolUseId?: string,
+  ): void {
+    if (msg.isVisibleInTranscriptOnly === true) return;
     const message = isRecord(msg.message) ? msg.message : undefined;
+    const model = readString(message?.model);
+    const usage = !isSubagent && isRecord(message?.usage) ? message.usage : undefined;
+    const asstMessageId = readString(message?.id);
+    const asstRequestId = usage ? readString(usage.request_id) : undefined;
+    if (!isSubagent) {
+      if (model && model !== state.effectiveModel) {
+        state.effectiveModel = model;
+        this.emitSessionInfo(sessionId, { model });
+      }
+      this.reconcileMainRequest(state, {
+        source: 'assistant',
+        messageId: asstMessageId,
+        requestId: asstRequestId,
+        model: model ?? state.effectiveModel,
+      });
+    }
     const content = Array.isArray(message?.content) ? message.content : [];
     for (const block of content) {
       if (!isRecord(block)) continue;
       if (block.type === 'text') {
         const text = readString(block.text) ?? '';
-        if (!text || text === state.currentText) continue;
+        if (!text) continue;
+        if (isSubagent) {
+          this.emitDelta(sessionId, {
+            messageId: readString(msg.uuid)
+              ?? `${state.currentMessageId ?? `${sessionId}:qoder:${generation}`}:subagent:${parentToolUseId ?? 'sub'}`,
+            type: 'text',
+            delta: text,
+            role: 'assistant',
+          });
+          continue;
+        }
+        if (text === state.currentText) continue;
         state.currentText = text;
         this.emitDelta(sessionId, {
-          messageId: state.currentMessageId ?? readString(msg.uuid) ?? `${sessionId}:qoder:${state.activeGeneration}`,
+          messageId: state.currentMessageId ?? readString(msg.uuid) ?? `${sessionId}:qoder:${generation}`,
           type: 'text',
           delta: state.currentText,
           role: 'assistant',
@@ -1238,20 +1519,146 @@ export class QoderSdkProvider implements TransportProvider {
         });
       }
     }
-    const usage = isRecord(message?.usage) ? message.usage : undefined;
     if (usage) {
-      this.emitSessionInfo(sessionId, {
-        model: state.effectiveModel,
+      this.recordLiveUsage(sessionId, state, usage, {
+        messageId: asstMessageId,
+        model,
+        emitMessageId: asstMessageId ?? readString(msg.uuid) ?? state.currentMessageId ?? `${sessionId}:qoder:${generation}`,
       });
     }
   }
 
+  private reconcileMainRequest(
+    state: QoderSessionState,
+    meta: {
+      source: 'message_start' | 'message_delta' | 'assistant';
+      messageId?: string;
+      requestId?: string;
+      model?: string;
+    },
+  ): boolean {
+    const tracker = state.usageTracker;
+    const targetModel = meta.model ?? state.effectiveModel;
+    const modelMatches = !meta.model || !tracker?.model || meta.model === tracker.model;
+    let sameRequest = false;
+
+    if (tracker && modelMatches) {
+      if (meta.source === 'message_start') {
+        sameRequest = false;
+      } else if (meta.requestId && tracker.requestId) {
+        sameRequest = meta.requestId === tracker.requestId;
+      } else if (meta.messageId && tracker.messageId) {
+        sameRequest = meta.messageId === tracker.messageId;
+      } else if (meta.source === 'message_delta') {
+        sameRequest = tracker.streamOpen
+          && (!meta.requestId || !tracker.requestId)
+          && (!meta.messageId || !tracker.messageId);
+      } else if (meta.source === 'assistant') {
+        sameRequest = !tracker.sealedByAssistant
+          && (!meta.requestId || !tracker.requestId)
+          && (!meta.messageId || !tracker.messageId);
+      }
+    }
+
+    if (sameRequest && tracker) {
+      if (meta.requestId && !tracker.requestId) tracker.requestId = meta.requestId;
+      if (meta.messageId && !tracker.messageId) tracker.messageId = meta.messageId;
+      if (meta.model && !tracker.model) tracker.model = meta.model;
+      if (meta.source === 'assistant') tracker.sealedByAssistant = true;
+      return true;
+    }
+
+    state.mainRequestCountInTurn += 1;
+    state.lastAssistantUsage = undefined;
+    state.usageTracker = {
+      messageId: meta.messageId,
+      requestId: meta.requestId,
+      model: targetModel,
+      streamOpen: meta.source === 'message_start',
+      sealedByAssistant: meta.source === 'assistant',
+    };
+    return false;
+  }
+
+  private recordLiveUsage(
+    sessionId: string,
+    state: QoderSessionState,
+    rawUsage: unknown,
+    meta: {
+      messageId?: string;
+      model?: string;
+      emitMessageId?: string;
+    },
+  ): void {
+    const emitModel = meta.model ?? state.effectiveModel;
+    const normalized = normalizeProviderUsage(rawUsage, undefined, emitModel);
+    if (!normalized) return;
+
+    const effective = mergeProviderUsage(state.lastAssistantUsage, normalized);
+    state.lastAssistantUsage = effective;
+    this.emitUsage(sessionId, {
+      ...(meta.emitMessageId ? { messageId: meta.emitMessageId } : {}),
+      usage: { ...effective },
+      ...(emitModel ? { model: emitModel } : {}),
+    });
+  }
+
+  private finalizeTurnUsage(
+    sessionId: string,
+    state: QoderSessionState,
+    msg: Record<string, unknown>,
+    messageId: string,
+  ): NonNullable<ProviderUsageUpdate['usage']> | undefined {
+    const numTurns = readNumber(msg.num_turns);
+    const resultUsage = normalizeProviderUsage(msg.usage, msg.modelUsage, state.effectiveModel);
+    const resultAttributionSafe = !state.sawSubagentActivityInTurn
+      && state.mainRequestCountInTurn <= 1
+      && (numTurns === undefined || numTurns <= 1)
+      && !hasOtherModelInModelUsage(msg.modelUsage, state.effectiveModel);
+    const matchedWindow = (state.effectiveModel || resultAttributionSafe ? resultUsage?.model_context_window : undefined)
+      ?? extractModelContextWindow(msg.modelUsage, state.effectiveModel);
+    const previous = state.lastAssistantUsage;
+    let exactUsage: NonNullable<ProviderUsageUpdate['usage']> | undefined;
+    if (previous) {
+      const explicitOrMatchedWindow = previous.model_context_window ?? matchedWindow;
+      exactUsage = {
+        ...previous,
+        ...(resultAttributionSafe && previous.output_tokens === undefined && resultUsage?.output_tokens !== undefined
+          ? { output_tokens: resultUsage.output_tokens }
+          : {}),
+        ...(explicitOrMatchedWindow !== undefined ? { model_context_window: explicitOrMatchedWindow } : {}),
+      };
+    } else if (resultAttributionSafe) {
+      exactUsage = resultUsage
+        ? {
+            ...resultUsage,
+            ...(matchedWindow !== undefined ? { model_context_window: matchedWindow } : {}),
+          }
+        : undefined;
+    } else if (matchedWindow !== undefined) {
+      exactUsage = { model_context_window: matchedWindow };
+    }
+    if (!exactUsage) return undefined;
+    this.emitUsage(sessionId, {
+      messageId,
+      finalized: true,
+      usage: { ...exactUsage },
+      ...(state.effectiveModel ? { model: state.effectiveModel } : {}),
+    });
+    return exactUsage;
+  }
+
   private handleResultMessage(sessionId: string, state: QoderSessionState, generation: number, msg: Record<string, unknown>): void {
     if (state.completedGeneration === generation) return;
+    const messageId = readString(msg.uuid) ?? state.currentMessageId ?? `${sessionId}:qoder-result:${generation}`;
     if (msg.subtype === 'success') {
       const content = readString(msg.result) ?? state.currentText;
+      const rawTotalMeta = normalizeUsage(msg.usage);
+      const rawTotalUsage = normalizeProviderUsage(msg.usage);
+      const finalizedUsage = this.finalizeTurnUsage(sessionId, state, msg, messageId);
+      const hasDistinctTotal = Boolean(rawTotalMeta?.usage && usageDiffersFromTotal(finalizedUsage, rawTotalUsage));
       this.finishWithComplete(sessionId, state, generation, {
-        id: readString(msg.uuid) ?? state.currentMessageId ?? `${sessionId}:qoder-result:${generation}`,
+        id: messageId,
         sessionId,
         kind: 'text',
         role: 'assistant',
@@ -1261,12 +1668,14 @@ export class QoderSdkProvider implements TransportProvider {
         metadata: {
           provider: this.id,
           ...(state.effectiveModel ? { model: state.effectiveModel } : {}),
-          ...normalizeUsage(msg.usage),
+          ...(finalizedUsage ? { usage: { ...finalizedUsage } } : {}),
+          ...(hasDistinctTotal ? { totalUsage: rawTotalMeta!.usage } : {}),
           ...(isSessionControlCommandText(content, 'compact') ? { [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact' } : {}),
         },
       });
       return;
     }
+    this.finalizeTurnUsage(sessionId, state, msg, messageId);
     const errors = Array.isArray(msg.errors) ? msg.errors.map(redactQoderDiagnostic) : [];
     this.finishWithError(sessionId, state, generation, this.makeError(
       PROVIDER_ERROR_CODES.PROVIDER_ERROR,
@@ -1277,7 +1686,7 @@ export class QoderSdkProvider implements TransportProvider {
   }
 
   private finishWithComplete(sessionId: string, state: QoderSessionState, generation: number, message: AgentMessage): void {
-    if (this.isStale(state, generation) || state.completedGeneration === generation) return;
+    if (this.isStale(state, generation)) return;
     state.completedGeneration = generation;
     this.settleActiveTurn(state);
     state.activeInput?.close();
@@ -1285,6 +1694,11 @@ export class QoderSdkProvider implements TransportProvider {
     state.activeNotificationAdmissions.clear();
     state.inFlight = false;
     state.cancelled = false;
+    state.compacting = false;
+    state.usageTracker = undefined;
+    state.lastAssistantUsage = undefined;
+    state.sawSubagentActivityInTurn = false;
+    state.mainRequestCountInTurn = 0;
     state.activeQuery = undefined;
     this.denyPendingApprovals(state, 'Qoder turn completed');
     this.emitComplete(sessionId, message);
@@ -1299,6 +1713,11 @@ export class QoderSdkProvider implements TransportProvider {
     state.activeInput = undefined;
     state.activeNotificationAdmissions.clear();
     state.inFlight = false;
+    state.compacting = false;
+    state.usageTracker = undefined;
+    state.lastAssistantUsage = undefined;
+    state.sawSubagentActivityInTurn = false;
+    state.mainRequestCountInTurn = 0;
     state.activeQuery = undefined;
     this.denyPendingApprovals(state, error.message);
     this.emitError(sessionId, error);
@@ -1306,6 +1725,7 @@ export class QoderSdkProvider implements TransportProvider {
   }
 
   private async cleanupState(state: QoderSessionState, reason: string): Promise<void> {
+    const wasActive = state.inFlight || state.compacting;
     this.settleActiveTurn(state);
     state.activeInput?.close();
     state.activeInput = undefined;
@@ -1316,8 +1736,16 @@ export class QoderSdkProvider implements TransportProvider {
     await state.activeQuery?.close?.().catch(() => {});
     state.activeQuery = undefined;
     state.inFlight = false;
+    state.compacting = false;
+    state.usageTracker = undefined;
+    state.lastAssistantUsage = undefined;
+    state.sawSubagentActivityInTurn = false;
+    state.mainRequestCountInTurn = 0;
     state.activeTools.clear();
     state.toolBlocksByIndex.clear();
+    if (wasActive) {
+      this.emitStatus(state.routeId, { status: null, label: null });
+    }
   }
 
   private denyPendingApprovals(state: QoderSessionState, _reason: string): void {
@@ -1329,7 +1757,7 @@ export class QoderSdkProvider implements TransportProvider {
   }
 
   private isStale(state: QoderSessionState, generation: number): boolean {
-    return state.activeGeneration !== generation || state.cancelled;
+    return state.activeGeneration !== generation || state.cancelled || state.completedGeneration === generation;
   }
 
   private normalizeQoderError(err: unknown): ProviderError {
@@ -1393,5 +1821,9 @@ export class QoderSdkProvider implements TransportProvider {
 
   private emitStatus(sessionId: string, status: ProviderStatusUpdate): void {
     for (const cb of this.statusCallbacks) cb(sessionId, status);
+  }
+
+  private emitUsage(sessionId: string, update: ProviderUsageUpdate): void {
+    for (const cb of this.usageCallbacks) cb(sessionId, update);
   }
 }

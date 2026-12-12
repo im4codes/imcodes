@@ -14,8 +14,10 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
-import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey } from '../../src/components/TaskPairStatusPanel.js';
+import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
+import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
+import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
 import { SupervisionTaskPairSnapshotBridge, taskConsoleStateToPairSnapshot } from '../../src/components/SupervisionTaskConsole.js';
 import { formatElapsedDuration } from '../../src/util/tool-duration.js';
@@ -730,8 +732,8 @@ describe('TaskPairStatusPanel', () => {
     expect(rows).toBeTruthy();
     expect(rows?.className).toContain('task-pair-status-rows');
     expect(view.container.querySelectorAll('.task-pair-status-row')).toHaveLength(30);
-    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('1');
-    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('30');
+    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('R0');
+    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('R0');
     expect(screen.getByText('Scrollable task 30')).toBeTruthy();
   });
   it('does not mount responsive panel effects for an ordinary chat, then activates on pair snapshot data', async () => {
@@ -1013,6 +1015,8 @@ describe('TaskPairStatusPanel', () => {
     const originalRaf = window.requestAnimationFrame;
     const originalObserver = globalThis.ResizeObserver;
     const originalViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const originalInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 650 });
     Object.defineProperty(window.navigator, 'maxTouchPoints', { configurable: true, value: 5 });
     Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: true, media: '', addEventListener: () => {}, removeEventListener: () => {} }) });
     const frames: FrameRequestCallback[] = [];
@@ -1056,6 +1060,7 @@ describe('TaskPairStatusPanel', () => {
       globalThis.ResizeObserver = originalObserver;
       if (originalViewport) Object.defineProperty(window, 'visualViewport', originalViewport);
       else delete (window as { visualViewport?: unknown }).visualViewport;
+      if (originalInnerWidth) Object.defineProperty(window, 'innerWidth', originalInnerWidth);
     }
   });
 
@@ -1205,8 +1210,10 @@ describe('TaskPairStatusPanel', () => {
       payload: { taskId: 'Q-none', title: 'Queued no audit', toStatus: 'queued', auditor: 'none', executorModel: 'gpt-6-luna' },
     }] as never} />);
     expect(screen.getAllByText(/taskPair\.panel_unassigned/).length).toBe(3);
-    expect(screen.getAllByText(/gpt-6-luna/).length).toBe(2);
-    expect(screen.getByText(/gpt-6-sol/)).toBeTruthy();
+    expect(screen.getAllByText(/6-luna/).length).toBe(2);
+    expect(screen.getByText(/6-sol/)).toBeTruthy();
+    expect(screen.getAllByTitle('gpt-6-luna').length).toBe(2);
+    expect(screen.getByTitle('gpt-6-sol')).toBeTruthy();
     expect(screen.getByText('taskPair.panel_no_audit')).toBeTruthy();
   });
 
@@ -1330,9 +1337,11 @@ describe('TaskPairStatusPanel', () => {
     expect(screen.getByText('Cx1')).toBeTruthy();
     expect(screen.queryByText('deck_sub_exec')).toBeNull();
     expect(document.querySelector('[data-session-name="deck_sub_exec"]')).toBeTruthy();
-    expect(screen.getByText('gpt-6-sol')).toBeTruthy();
-    expect(screen.getByText('gpt-6-astra')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /Cx1.*gpt-6-sol/ }));
+    expect(screen.getByText('6-sol')).toBeTruthy();
+    expect(screen.getByText('6-astra')).toBeTruthy();
+    expect(screen.getByTitle('gpt-6-sol')).toBeTruthy();
+    expect(screen.getByTitle('gpt-6-astra')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Cx1.*6-sol/ }));
     expect(navigate).toHaveBeenCalledWith('deck_sub_exec');
     window.removeEventListener('deck:navigate', listener);
   });
@@ -1360,15 +1369,12 @@ describe('TaskPairStatusPanel', () => {
     expect(document.querySelector('[data-session-name="deck_sub_exec"]')).toBeTruthy();
   });
 
-  const readCss = () => {
-    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    return readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
-  };
   const cssRule = (css: string, selector: string) =>
     new RegExp(`${selector.replace(/[.:]/g, '\\$&')} \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
 
   it('shrinks a collapsed titlebar panel to its strip instead of keeping the expanded height', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     const desktop = cssRule(css, '.chat-titlebar > .task-pair-status-panel.is-collapsed');
     expect(desktop).toMatch(/height:\s*auto/);
     expect(desktop).toMatch(/max-height:\s*none/);
@@ -1378,7 +1384,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('keeps the collapsed mobile strip borderless and no taller than the titlebar line', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     // Keyed on .is-mobile, not a width query: wide mobile WebViews must match too.
     const mobile = css.slice(0, css.indexOf('@media (max-width: 720px) {\n  .task-pair-status-panel {'));
     const container = cssRule(mobile, '.task-pair-status-panel.is-mobile.is-collapsed');
@@ -1392,7 +1399,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('fills its parent height with the rows list owning the scroll, not a fixed height on the panel', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     const panelRule = cssRule(css, '.task-pair-status-panel');
     expect(panelRule).toMatch(/bottom:\s*0/);
     expect(panelRule).toMatch(/display:\s*flex/);
@@ -1405,7 +1413,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('anchors the expanded panel to chat-main and reserves scroll room for the final row', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     const directPanel = /\.chat-main > \.task-pair-status-panel:not\(\.is-collapsed\) \{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(directPanel).toMatch(/top:\s*40px/);
     expect(directPanel).toMatch(/bottom:\s*0/);
@@ -1417,7 +1426,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('starts below the sidebar toolbar cluster instead of z-index-stacking over it (which would still block its clicks)', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     // .chat-top-actions floats at top:6px, its tallest button is 24px, and the
     // count badge extends 4px above that -- roughly y=2..30. The panel must
     // start at or below that band so the toolbar's buttons stay reachable
@@ -1429,7 +1439,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('keeps the desktop collapsed toolbar in titlebar flow while expanding below controls', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*position:\s*static/);
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*margin:\s*0 0 0 auto/);
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*max-width:\s*100%/);
@@ -1441,7 +1452,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('gives the panel an opaque background from tokens that are actually defined, so it never renders transparent over the toolbar or chat text', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     const rootVars = new Set(
       [...cssRule(css, ':root').matchAll(/--([\w-]+):/g)].map((match) => match[1]),
     );
@@ -1540,7 +1552,8 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('derives the panel width, .chat-view padding-right, and the pinned "last sent" margin-right from one shared token, so they can never drift apart again', () => {
-    const css = readCss();
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
     const varRef = (rule: string) => /var\(\s*(--[\w-]+)/.exec(rule)?.[1];
     const panelRule = cssRule(css, '.task-pair-status-panel');
     // Both the panel's own max-width and its min()-clamped width must read the
@@ -1550,26 +1563,29 @@ describe('TaskPairStatusPanel', () => {
     // how wide the panel actually renders.
     expect(varRef(/max-width:\s*([^;]+);/.exec(panelRule)?.[1] ?? '')).toBe('--task-pair-panel-width');
     expect(varRef(/width:\s*([^;]+);/.exec(panelRule)?.[1] ?? '')).toBe('--task-pair-panel-width');
-    const chatViewRule = /\.chat-view-wrap:has\(\.task-pair-status-panel\) \.chat-view \{([^}]*)\}/.exec(css)?.[1] ?? '';
-    const lastSentRule = /\.chat-view-wrap:has\(\.task-pair-status-panel\) \.chat-pinned-last-sent \{([^}]*)\}/.exec(css)?.[1] ?? '';
-    const scrollBtnRule = /\.chat-view-wrap:has\(\.task-pair-status-panel\) \.chat-scroll-btn \{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const hostPrefix = '\\.chat-view-wrap > \\.chat-main:has\\(> \\.task-pair-status-panel:not\\(\\.is-collapsed\\):not\\(\\.is-fullscreen\\):not\\(\\.is-overlay\\)\\)';
+    const chatViewRule = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-view,[\\s\\S]*?${hostPrefix} > \\.chat-view \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
+    const lastSentRule = new RegExp(`${hostPrefix} > \\.chat-pinned-last-sent \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
+    const scrollBtnRule = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-scroll-btn,[\\s\\S]*?${hostPrefix} > \\.chat-scroll-btn \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
     expect(varRef(chatViewRule)).toBe('--task-pair-panel-width');
     expect(varRef(lastSentRule)).toBe('--task-pair-panel-width');
     expect(varRef(scrollBtnRule)).toBe('--task-pair-panel-width');
     expect(scrollBtnRule).toContain('calc(var(--task-pair-panel-width) + 12px)');
     expect(scrollBtnRule).toContain('calc(100% - 48px)');
 
-    // Collapsed, mobile-fullscreen, and mobile media query reset .chat-scroll-btn back to right: 12px.
-    const collapsedScrollBtn = /\.chat-view-wrap:has\(\.task-pair-status-panel\.is-collapsed\) \.chat-scroll-btn \{([^}]*)\}/.exec(css)?.[1] ?? '';
-    const mobileFullscreenScrollBtn = /\.chat-view-wrap:has\(\.task-pair-status-panel\.is-mobile\.is-fullscreen\) \.chat-scroll-btn \{([^}]*)\}/.exec(css)?.[1] ?? '';
-    expect(collapsedScrollBtn).toMatch(/right:\s*12px\s*;/);
-    expect(mobileFullscreenScrollBtn).toMatch(/right:\s*12px\s*;/);
+    // No un-scoped or obsolete .chat-main > .chat-pending-ask-dock sibling reservation rules remain.
+    expect(css).not.toMatch(/\.chat-view-wrap:has\([^)]*\)\s+\.(chat-view|chat-pending-ask-dock|chat-pinned-last-sent|chat-scroll-btn)\b/);
+    expect(css).not.toMatch(/>\s*\.chat-pending-ask-dock\b/);
 
-    const scrollBtnOffsetIdx = css.indexOf('.chat-view-wrap:has(.task-pair-status-panel) .chat-scroll-btn');
+    const scrollBtnOffsetIdx = css.indexOf('.chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn');
     const mobileBlockStart = css.indexOf('@media (max-width: 720px)', scrollBtnOffsetIdx);
     expect(mobileBlockStart).toBeGreaterThan(scrollBtnOffsetIdx);
     const mobileCss = css.slice(mobileBlockStart);
-    const mobileScrollBtn = /\.chat-view-wrap:has\(\.task-pair-status-panel\) \.chat-scroll-btn \{([^}]*)\}/.exec(mobileCss)?.[1] ?? '';
+    const mobileChatView = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-view,[\\s\\S]*?${hostPrefix} > \\.chat-view \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
+    const mobileLastSent = new RegExp(`${hostPrefix} > \\.chat-pinned-last-sent \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
+    const mobileScrollBtn = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-scroll-btn,[\\s\\S]*?${hostPrefix} > \\.chat-scroll-btn \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
+    expect(mobileChatView).toMatch(/padding-right:\s*12px\s*;/);
+    expect(mobileLastSent).toMatch(/margin-right:\s*10px\s*;/);
     expect(mobileScrollBtn).toMatch(/right:\s*12px\s*;/);
 
     const rootVars = new Set([...cssRule(css, ':root').matchAll(/--([\w-]+):/g)].map((match) => match[1]));
@@ -1693,7 +1709,8 @@ describe('TaskPairStatusPanel', () => {
 
       const { container } = render(<TaskPairStatusPanel events={[]} serverId="s1" />);
       const rows = [...container.querySelectorAll('.task-pair-status-row')];
-      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['1', '2', '3', '4']);
+      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['R0', 'R0', 'R0', 'R0']);
+      expect(rows.every((row) => !row.querySelector('.task-pair-status-sequence')?.classList.contains('is-reworked'))).toBe(true);
       expect(rows.map((row) => row.querySelector('.task-pair-status-row-title')?.textContent)).toEqual([
         'No auditor task',
         'Working task',
@@ -1711,12 +1728,152 @@ describe('TaskPairStatusPanel', () => {
     }
   });
 
-  it('has panel_open_split and panel_close_split i18n keys across all seven locales', () => {
+  it('has panel_open_split, panel_close_split, and panel_rework_badge_label i18n keys across all seven locales', () => {
     const WEB = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
       const taskPair = (JSON.parse(readFileSync(join(WEB, 'src/i18n/locales', `${locale}.json`), 'utf8')) as { taskPair: Record<string, string> }).taskPair;
       expect(taskPair.panel_open_split, `${locale}.panel_open_split`).toBeTruthy();
       expect(taskPair.panel_close_split, `${locale}.panel_close_split`).toBeTruthy();
+      expect(taskPair.panel_rework_badge_label, `${locale}.panel_rework_badge_label`).toContain('{{count}}');
+    }
+  });
+
+  it('computes R<n> rework count for corner badges across events and snapshot rounds', () => {
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'queued', auditRound: 0, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 0, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 1, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'passed', auditRound: 1, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 1, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 1, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 2, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 2, deliveryRound: 1 })).toBe(2);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 1, deliveryRound: 2 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 2, deliveryRound: 2 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'queued', auditRound: 2, deliveryRound: 2 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 3, deliveryRound: 2 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 2, status: 'working', auditRound: 0, deliveryRound: 1 })).toBe(2);
+
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'recorded', toStatus: 'in_audit', unusual: true })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict_held', toStatus: 'in_audit', verdictJudgement: 'missing_severity' })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', toStatus: 'in_audit', verdictJudgement: 'inconsistent' })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent' })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent', unusual: true })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'reopened', toStatus: 'rework' })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK' })).toBe(true);
+
+    try {
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+        authoritative: true,
+        serverId: 's-rework',
+        tasks: [
+          { taskId: 't-r0', title: 'Fresh work', status: 'working', updatedAt: 50, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e0', auditor: 'a0' } },
+          { taskId: 't-r0-multi', title: 'Round 2 clean', status: 'working', updatedAt: 40, pair: { status: 'working', round: 1, deliveryRound: 2, executor: 'e1', auditor: 'a1' } },
+          { taskId: 't-r1-next-round', title: 'Round 2 after rework', status: 'working', updatedAt: 35, pair: { status: 'working', round: 2, deliveryRound: 2, executor: 'e4', auditor: 'a4' } },
+          { taskId: 't-r1-snap', title: 'Audited after 1 rework', status: 'in_audit', updatedAt: 20, pair: { status: 'in_audit', round: 2, deliveryRound: 1, executor: 'e2', auditor: 'a2' } },
+          { taskId: 't-r2-ev', title: 'Reworked twice via events', status: 'rework', updatedAt: 10, pair: { status: 'rework', round: 1, deliveryRound: 1, executor: 'e3', auditor: 'a3' } },
+          { taskId: 't-rejected-then-real', title: 'Rejected then real rework', status: 'working', updatedAt: 5, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e5', auditor: 'a5' } },
+        ],
+      };
+      const events = [
+        {
+          eventId: 'ev-rw-1',
+          sessionId: 's-rework',
+          ts: 1,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r2-ev', verb: 'REWORK' },
+        },
+        {
+          eventId: 'ev-rw-2',
+          sessionId: 's-rework',
+          ts: 2,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r2-ev', verb: 'REWORK' },
+        },
+        {
+          eventId: 'ev-unapplied-1',
+          sessionId: 's-rework',
+          ts: 3,
+          seq: 3,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r0', verb: 'REWORK', effect: 'recorded', toStatus: 'working', unusual: true },
+        },
+        {
+          eventId: 'ev-unapplied-2',
+          sessionId: 's-rework',
+          ts: 4,
+          seq: 4,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'verdict_held', toStatus: 'in_audit', verdictJudgement: 'missing_severity' },
+        },
+        {
+          eventId: 'ev-unapplied-3',
+          sessionId: 's-rework',
+          ts: 5,
+          seq: 5,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true },
+        },
+        {
+          eventId: 'ev-applied-real',
+          sessionId: 's-rework',
+          ts: 6,
+          seq: 6,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent' },
+        },
+      ];
+      const { container } = render(<TaskPairStatusPanel events={events} serverId="s-rework" />);
+      const rowByTask = (id: string) => container.querySelector(`.task-pair-status-row[data-task-id="${id}"]`);
+
+      const r0Badge = rowByTask('t-r0')?.querySelector('.task-pair-status-sequence');
+      expect(r0Badge?.textContent).toBe('R0');
+      expect(r0Badge?.classList.contains('is-reworked')).toBe(false);
+
+      const r0MultiBadge = rowByTask('t-r0-multi')?.querySelector('.task-pair-status-sequence');
+      expect(r0MultiBadge?.textContent).toBe('R0');
+      expect(r0MultiBadge?.classList.contains('is-reworked')).toBe(false);
+
+      const r1NextRoundBadge = rowByTask('t-r1-next-round')?.querySelector('.task-pair-status-sequence');
+      expect(r1NextRoundBadge?.textContent).toBe('R1');
+      expect(r1NextRoundBadge?.classList.contains('is-reworked')).toBe(true);
+
+      const r1Badge = rowByTask('t-r1-snap')?.querySelector('.task-pair-status-sequence');
+      expect(r1Badge?.textContent).toBe('R1');
+      expect(r1Badge?.classList.contains('is-reworked')).toBe(true);
+      expect(r1Badge?.getAttribute('aria-label')).toContain('1');
+
+      const r2Row = rowByTask('t-r2-ev');
+      const r2Badge = r2Row?.querySelector('.task-pair-status-sequence');
+      expect(r2Badge?.textContent).toBe('R2');
+      expect(r2Badge?.classList.contains('is-reworked')).toBe(true);
+      expect(r2Row?.querySelector('.task-pair-status-badge')?.textContent).toContain('2');
+
+      const rejectedThenRealBadge = rowByTask('t-rejected-then-real')?.querySelector('.task-pair-status-sequence');
+      expect(rejectedThenRealBadge?.textContent).toBe('R1');
+      expect(rejectedThenRealBadge?.classList.contains('is-reworked')).toBe(true);
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
     }
   });
 });
@@ -1809,29 +1966,596 @@ describe('TaskPairEventChip status colours', () => {
     expect(cards[1]!.classList.contains('is-expanded')).toBe(false);
   });
 
-  it('keeps event metadata ahead of the title so flex wrapping moves the title as one unit', () => {
+  it('keeps Two-Row layout with progression metadata in Row 1 and full-width title in Row 2', () => {
     const { container } = render(<TaskPairEventChip eventId="e-layout" timestamp={Date.UTC(2026, 0, 2, 3, 4, 5)} payload={{
-      taskId: 'layout-task', title: 'A long title that may move to the second row', writer: 'daemon',
+      taskId: 'layout-task', title: 'A long title rendered on its own full-width second row', writer: 'daemon',
       verb: 'PASS', toStatus: 'passed', unusual: false,
     }} />);
     const toggle = container.querySelector('.task-pair-card-toggle')!;
     const children = [...toggle.children] as HTMLElement[];
     expect(children.map((child) => child.className)).toEqual([
-      'task-pair-card-heading', 'task-pair-card-meta', 'task-pair-chip-task',
+      'task-pair-card-top-row', 'task-pair-chip-task',
     ]);
     expect(children[0]!.querySelector('.task-pair-card-kicker')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-chip-status')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-card-time')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-card-chevron')).toBeTruthy();
-    expect(children[2]!.querySelector('strong')?.textContent).toContain('A long title');
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.getAttribute('data-rework-count')).toBe('0');
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(false);
+    expect(children[0]!.querySelector('.task-pair-card-progression .task-pair-chip-status')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-time')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-chevron')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(children[1]!.querySelector('strong')?.textContent).toContain('A long title');
     const toggleRule = /\.task-pair-card-toggle\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const topRowRule = /\.task-pair-card-top-row\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     const titleRule = /\.task-pair-event-card \.task-pair-chip-task\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     const metaRule = /\.task-pair-card-meta\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
-    expect(toggleRule).toContain('flex-wrap: wrap;');
-    expect(titleRule).toContain('order: 3;');
-    expect(titleRule).toContain('min-width: min(100%, 12rem);');
-    expect(metaRule).toContain('order: 2;');
+    expect(toggleRule).toContain('flex-direction: column;');
+    expect(topRowRule).toContain('display: flex;');
+    expect(titleRule).toContain('width: 100%;');
     expect(metaRule).toContain('margin-left: auto;');
+  });
+
+  it('renders R<n> rework badge on timeline cards, deduplicates consecutive progression steps, and expands full merged history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 0, 0);
+    const mergedEvents = [
+      { eventId: 'ev-1', ts: t0, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
+      { eventId: 'ev-2', ts: t0 + 60_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'STARTED', toStatus: 'working', writer: 'exec' } },
+      { eventId: 'ev-3', ts: t0 + 120_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'exec' } },
+      { eventId: 'ev-4', ts: t0 + 180_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'PASS', toStatus: 'passed', writer: 'auditor', noticeText: 'Check Pair tsk_m1 boundary' } },
+    ];
+    const { container } = render(
+      <TaskPairEventChip
+        eventId="ev-4"
+        timestamp={t0 + 180_000}
+        payload={mergedEvents[3].payload}
+        mergedEvents={mergedEvents}
+      />,
+    );
+    const card = container.querySelector('.task-pair-event-card')!;
+    expect(card.getAttribute('data-merged-count')).toBe('4');
+    expect(card.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    const reworkBadge = card.querySelector('.task-pair-card-rework-badge')!;
+    expect(reworkBadge.textContent).toBe('R0');
+    expect(reworkBadge.getAttribute('data-rework-count')).toBe('0');
+    expect(reworkBadge.classList.contains('is-reworked')).toBe(false);
+    expect(reworkBadge.getAttribute('aria-label')).toBe('taskPair.panel_rework_badge_label:{"count":0}');
+    expect(reworkBadge.getAttribute('title')).toBe('taskPair.panel_rework_badge_label:{"count":0}');
+    const pastSteps = [...card.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent);
+    expect(pastSteps).toEqual(['taskPair.status.working', 'taskPair.status.in_audit']);
+    const latestStep = card.querySelectorAll('.task-pair-chip-status');
+    expect(latestStep).toHaveLength(1);
+    expect(latestStep[0]!.textContent).toBe('taskPair.status.passed');
+    expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(2);
+    expect(card.querySelector('.task-pair-card-history')).toBeNull();
+
+    fireEvent.click(card.querySelector('.task-pair-card-toggle')!);
+    const historyItems = [...card.querySelectorAll('.task-pair-card-history-item')];
+    expect(historyItems).toHaveLength(4);
+    expect(historyItems.map((el) => el.querySelector('.task-pair-card-history-status')?.textContent)).toEqual([
+      'taskPair.status.working',
+      'taskPair.status.working',
+      'taskPair.status.in_audit',
+      'taskPair.status.passed',
+    ]);
+    // Raw tsk_... IDs remain redacted in history summary snippets too
+    expect(card.querySelector('.task-pair-card-history-note')?.textContent).not.toContain('tsk_m1');
+    expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
+  });
+
+  it('matches TaskPairStatusPanel R<n> badge across single, merged, held/unusual rework, scheduling, NEXT_ROUND, and omits on aggregate cards', () => {
+    const t0 = Date.UTC(2026, 0, 2, 4, 0, 0);
+    // Single-event R1 (REWORK) and inferred R1 (WORKING with round=1, deliveryRound=1)
+    const singleRework = render(
+      <TaskPairEventChip
+        eventId="single-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_srw', title: 'Single rework', verb: 'REWORK', toStatus: 'rework', round: 1, deliveryRound: 1, writer: 'aud' }}
+      />,
+    );
+    const srwBadge = singleRework.container.querySelector('.task-pair-card-rework-badge')!;
+    expect(srwBadge.textContent).toBe('R1');
+    expect(srwBadge.getAttribute('data-rework-count')).toBe('1');
+    expect(srwBadge.classList.contains('is-reworked')).toBe(true);
+
+    // Held / inconsistent / unusual REWORK events must stay R0
+    const heldChip = render(
+      <TaskPairEventChip
+        eventId="held-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_held', title: 'Held verdict', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1, deliveryRound: 1 }}
+      />,
+    );
+    expect(heldChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    expect(heldChip.container.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(false);
+
+    // Merged R2 + trailing PAUSE/RESUME without round/deliveryRound preserves R2
+    const mergedReworkEvents = [
+      { eventId: 'mr-1', ts: t0, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', round: 1, deliveryRound: 1 } },
+      { eventId: 'mr-2', ts: t0 + 1_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 1, deliveryRound: 1 } },
+      { eventId: 'mr-3', ts: t0 + 2_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'inconsistent', toStatus: 'in_audit', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-4', ts: t0 + 3_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-5', ts: t0 + 4_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'WORKING', toStatus: 'working', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-6', ts: t0 + 5_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'PAUSE', effect: 'scheduled' } },
+      { eventId: 'mr-7', ts: t0 + 6_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'RESUME', effect: 'recorded' } },
+    ];
+    const mergedChip = render(
+      <TaskPairEventChip
+        eventId="mr-7"
+        timestamp={t0 + 6_000}
+        payload={mergedReworkEvents[6]!.payload}
+        mergedEvents={mergedReworkEvents}
+      />,
+    );
+    const mrBadge = mergedChip.container.querySelector('.task-pair-card-rework-badge')!;
+    expect(mrBadge.textContent).toBe('R2');
+    expect(mrBadge.getAttribute('data-rework-count')).toBe('2');
+    expect(mrBadge.classList.contains('is-reworked')).toBe(true);
+
+    // NEXT_ROUND clean (deliveryRound=2, round=1) -> R0; deliveryRound=2, round=2 -> R1
+    const nextRoundClean = render(
+      <TaskPairEventChip
+        eventId="nr-clean"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_nr0', title: 'Round 2 clean', verb: 'NEXT_ROUND', toStatus: 'working', round: 1, deliveryRound: 2 }}
+      />,
+    );
+    expect(nextRoundClean.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    const nextRoundReworked = render(
+      <TaskPairEventChip
+        eventId="nr-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_nr1', title: 'Round 2 after rework', verb: 'NEXT_ROUND', toStatus: 'working', round: 2, deliveryRound: 2 }}
+      />,
+    );
+    expect(nextRoundReworked.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+
+    // Text-parsed REWORK via parseTaskPairNotification: single card -> R1, followed by WORKING -> R1, held mixed -> R0
+    const parsedTextRework = parseTaskPairNotification('[IM.codes task tsk_parsed_rw "Parsed rework"]\nREWORK round=1')!;
+    const parsedTextWorking = parseTaskPairNotification('[IM.codes task tsk_parsed_rw "Parsed rework"]\nWORKING status=working')!;
+    const singleParsedChip = render(
+      <TaskPairEventChip eventId="parsed-1" timestamp={t0} payload={parsedTextRework.payload} />,
+    );
+    expect(singleParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    expect(singleParsedChip.container.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(true);
+    const mergedParsedChip = render(
+      <TaskPairEventChip
+        eventId="parsed-2"
+        timestamp={t0 + 1_000}
+        payload={parsedTextWorking.payload}
+        mergedEvents={[
+          { eventId: 'parsed-1', ts: t0, payload: parsedTextRework.payload },
+          { eventId: 'parsed-2', ts: t0 + 1_000, payload: parsedTextWorking.payload },
+        ]}
+      />,
+    );
+    expect(mergedParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    const mixedHeldParsedChip = render(
+      <TaskPairEventChip
+        eventId="parsed-held"
+        timestamp={t0 + 2_000}
+        payload={{ taskId: 'tsk_parsed_rw', title: 'Parsed rework', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 }}
+        mergedEvents={[
+          { eventId: 'parsed-1', ts: t0, payload: parsedTextRework.payload },
+          { eventId: 'parsed-held', ts: t0 + 2_000, payload: { taskId: 'tsk_parsed_rw', title: 'Parsed rework', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 } },
+        ]}
+      />,
+    );
+    expect(mixedHeldParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+
+    // Truncated deliveryRound=2 window: text REWORK round=2 (before/after, or without round) + structured held round=2 deliveryRound=2 -> R0
+    const parsedTextReworkR2 = parseTaskPairNotification('[IM.codes task tsk_parsed_rw2 "Parsed r2"]\nREWORK round=2')!;
+    const parsedTextReworkNoRound = parseTaskPairNotification('[IM.codes task tsk_parsed_rw2 "Parsed r2"]\nREWORK')!;
+    const heldR2Payload = { taskId: 'tsk_parsed_rw2', title: 'Parsed r2', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 2, deliveryRound: 2 };
+    const heldDelivery2Before = render(
+      <TaskPairEventChip
+        eventId="parsed-held-r2"
+        timestamp={t0 + 3_000}
+        payload={heldR2Payload}
+        mergedEvents={[
+          { eventId: 'parsed-r2-text', ts: t0, payload: parsedTextReworkR2.payload },
+          { eventId: 'parsed-held-r2', ts: t0 + 3_000, payload: heldR2Payload },
+        ]}
+      />,
+    );
+    expect(heldDelivery2Before.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    const heldDelivery2After = render(
+      <TaskPairEventChip
+        eventId="parsed-r2-text-after"
+        timestamp={t0 + 4_000}
+        payload={parsedTextReworkNoRound.payload}
+        mergedEvents={[
+          { eventId: 'parsed-held-r2', ts: t0 + 3_000, payload: heldR2Payload },
+          { eventId: 'parsed-r2-text-after', ts: t0 + 4_000, payload: parsedTextReworkNoRound.payload },
+        ]}
+      />,
+    );
+    expect(heldDelivery2After.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+
+    // Aggregate cards omit .task-pair-card-rework-badge
+    const aggFlag = render(
+      <TaskPairEventChip
+        eventId="agg-flag"
+        timestamp={t0}
+        payload={{ taskId: '__task_pair_digest__', aggregate: true, verb: 'NOTICE', noticeText: 'Digest' }}
+      />,
+    );
+    expect(aggFlag.container.querySelector('.task-pair-card-rework-badge')).toBeNull();
+    const aggLegacy = render(
+      <TaskPairEventChip
+        eventId="agg-pairs"
+        timestamp={t0}
+        payload={{ taskId: 'pairs', verb: 'NOTICE', noticeText: 'Legacy pairs digest' }}
+      />,
+    );
+    expect(aggLegacy.container.querySelector('.task-pair-card-rework-badge')).toBeNull();
+
+    // Verify CSS pill rules for .task-pair-card-rework-badge match TaskPairStatusPanel styling
+    const reworkCss = /\.task-pair-card-rework-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const reworkedCss = /\.task-pair-card-rework-badge\.is-reworked\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(reworkCss).toContain('height: 16px;');
+    expect(reworkCss).toContain('white-space: nowrap;');
+    expect(reworkCss).toContain('flex: 0 0 auto;');
+    expect(reworkCss).toContain('font-variant-numeric: tabular-nums;');
+    expect(reworkedCss).toContain('#fde68a');
+    expect(css).not.toContain('.task-pair-card-merge-badge');
+
+    // Panel agreement on the exact same merged sequence (`tsk_mr2` -> R2)
+    try {
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+        authoritative: true,
+        serverId: 's-agree',
+        tasks: [
+          { taskId: 'tsk_mr2', title: 'Two reworks', status: 'working', updatedAt: t0 + 6_000, pair: { status: 'working', round: 2, deliveryRound: 1, executor: 'e', auditor: 'a' } },
+        ],
+      };
+      const panelEvents = mergedReworkEvents.map((entry, idx) => ({
+        eventId: entry.eventId,
+        sessionId: 's-agree',
+        ts: entry.ts,
+        seq: idx + 1,
+        epoch: 1,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: TASK_PAIR_TIMELINE_EVENT,
+        payload: entry.payload,
+      }));
+      const panelView = render(<TaskPairStatusPanel events={panelEvents} serverId="s-agree" />);
+      const panelBadge = panelView.container.querySelector('.task-pair-status-row[data-task-id="tsk_mr2"] .task-pair-status-sequence');
+      expect(panelBadge?.textContent).toBe(mrBadge.textContent);
+      expect(panelBadge?.classList.contains('is-reworked')).toBe(mrBadge.classList.contains('is-reworked'));
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+      localStorage.clear();
+    }
+  });
+
+  it('collapses middle progression steps with an ellipsis when non-rework distinct steps exceed 3 while keeping full history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 30, 0);
+    const makeStep = (idx: number, verb: string, toStatus: string) => ({
+      eventId: `col-${idx}`,
+      ts: t0 + idx * 60_000,
+      payload: { taskId: 'tsk_col', title: 'Multi-round progression task', verb, toStatus, writer: 'daemon' },
+    });
+
+    // <= 3 distinct steps (1, 2, 3): never collapses
+    for (const [events, expectedPast, expectedLatest, expectedArrows] of [
+      [[makeStep(1, 'DISPATCH', 'working')], [], 'taskPair.status.working', 0],
+      [[makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit')], ['taskPair.status.working'], 'taskPair.status.in_audit', 1],
+      [
+        [makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit'), makeStep(3, 'PASS', 'passed')],
+        ['taskPair.status.working', 'taskPair.status.in_audit'],
+        'taskPair.status.passed',
+        2,
+      ],
+    ] as const) {
+      const { container } = render(
+        <TaskPairEventChip
+          eventId={events[events.length - 1]!.eventId}
+          timestamp={events[events.length - 1]!.ts}
+          payload={events[events.length - 1]!.payload}
+          mergedEvents={[...events]}
+        />,
+      );
+      const card = container.querySelector('.task-pair-event-card')!;
+      expect(card.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe(String(events.length));
+      expect(card.querySelector('.task-pair-progression-ellipsis')).toBeNull();
+      expect([...card.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual(expectedPast);
+      expect(card.querySelector('.task-pair-chip-status')?.textContent).toBe(expectedLatest);
+      expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(expectedArrows);
+    }
+
+    // 4 distinct steps without rework: collapses the 1 middle step
+    const fourSteps = [
+      makeStep(1, 'QUEUE', 'queued'),
+      makeStep(2, 'DISPATCH', 'working'),
+      makeStep(3, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(4, 'PASS', 'passed'),
+    ];
+    const fourView = render(
+      <TaskPairEventChip
+        eventId="col-4"
+        timestamp={fourSteps[3]!.ts}
+        payload={fourSteps[3]!.payload}
+        mergedEvents={fourSteps}
+      />,
+    );
+    const fourCard = fourView.container.querySelector('.task-pair-event-card')!;
+    expect(fourCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('4');
+    expect([...fourCard.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual([
+      'taskPair.status.queued',
+      'taskPair.status.in_audit',
+    ]);
+    expect(fourCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(fourCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.passed');
+    expect(fourCard.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(3);
+
+    // 6+ distinct non-rework steps (with consecutive duplicate statuses included): shows [first] -> ... -> [prev] -> [latest] and keeps all merged events in expanded history
+    const sixPlusEvents = [
+      makeStep(1, 'QUEUE', 'queued'),
+      makeStep(2, 'DISPATCH', 'working'),
+      makeStep(3, 'STARTED', 'working'),
+      makeStep(4, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(5, 'NEEDS_INPUT', 'awaiting_brain_decision'),
+      makeStep(6, 'WORKING', 'working'),
+      makeStep(7, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(8, 'PASS', 'passed'),
+    ];
+    const manyView = render(
+      <TaskPairEventChip
+        eventId="col-8"
+        timestamp={sixPlusEvents[7]!.ts}
+        payload={sixPlusEvents[7]!.payload}
+        mergedEvents={sixPlusEvents}
+      />,
+    );
+    const manyCard = manyView.container.querySelector('.task-pair-event-card')!;
+    expect(manyCard.getAttribute('data-merged-count')).toBe('8');
+    expect(manyCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('7');
+    expect([...manyCard.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual([
+      'taskPair.status.queued',
+      'taskPair.status.in_audit',
+    ]);
+    expect(manyCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(manyCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.passed');
+    expect(manyCard.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(3);
+    expect(manyCard.querySelector('.task-pair-card-progression')?.textContent).toBe(
+      'taskPair.status.queued→…→taskPair.status.in_audit→taskPair.status.passed',
+    );
+    expect(css).toContain('.task-pair-progression-ellipsis');
+
+    fireEvent.click(manyCard.querySelector('.task-pair-card-toggle')!);
+    expect(manyCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(8);
+  });
+
+  it('shows P0 counts, round deltas, and key milestone collapse when rework occurs while preserving full expanded history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 45, 0);
+    const step = (idx: number, verb: string, toStatus: string, extra: Record<string, unknown> = {}) => ({
+      eventId: `rw-${idx}`,
+      ts: t0 + idx * 60_000,
+      payload: { taskId: 'tsk_rw', title: 'Rework delta task', verb, toStatus, writer: 'auditor', ...extra },
+    });
+
+    // 1. Single rework with P0 count omits working/in_audit noise via ellipsis
+    const singleRework = [
+      step(1, 'DISPATCH', 'working'),
+      step(2, 'READY_FOR_AUDIT', 'in_audit'),
+      step(3, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 5, P1: 1, P2: 0, P3: 0, P4: 0 } }),
+    ];
+    const singleView = render(
+      <TaskPairEventChip eventId="rw-3" timestamp={singleRework[2]!.ts} payload={singleRework[2]!.payload} mergedEvents={singleRework} />,
+    );
+    const singleCard = singleView.container.querySelector('.task-pair-event-card')!;
+    expect(singleCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(singleCard.querySelectorAll('.task-pair-progression-step')).toHaveLength(0);
+    expect(singleCard.querySelector('.task-pair-chip-status .task-pair-progression-step-label')?.textContent).toBe('taskPair.status.rework');
+    expect(singleCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":5');
+    expect(singleCard.querySelector('.task-pair-progression-delta')).toBeNull();
+
+    // 2. Multi-round rework (R1 P0:5 -> R2 P0:2 (-3) -> R3 P0:0 (-2) -> passed P0:0 (0) -> done)
+    const multiRound = [
+      step(1, 'QUEUE', 'queued'),
+      step(2, 'DISPATCH', 'working'),
+      step(3, 'READY_FOR_AUDIT', 'in_audit'),
+      step(4, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(5, 'WORKING', 'working'),
+      step(6, 'READY_FOR_AUDIT', 'in_audit'),
+      step(7, 'REWORK', 'rework', { round: 2, severityCounts: { P0: 2, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(8, 'WORKING', 'working'),
+      step(9, 'READY_FOR_AUDIT', 'in_audit'),
+      step(10, 'REWORK', 'rework', { round: 3, severityCounts: { P0: 0, P1: 1, P2: 0, P3: 0, P4: 0 } }),
+      step(11, 'WORKING', 'working'),
+      step(12, 'READY_FOR_AUDIT', 'in_audit'),
+      step(13, 'PASS', 'passed', { severityCounts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(14, 'DONE', 'done', { severityCounts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+    ];
+    const multiView = render(
+      <TaskPairEventChip eventId="rw-14" timestamp={multiRound[13]!.ts} payload={multiRound[13]!.payload} mergedEvents={multiRound} />,
+    );
+    const multiCard = multiView.container.querySelector('.task-pair-event-card')!;
+    expect(multiCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    const pastPills = [...multiCard.querySelectorAll('.task-pair-progression-step')];
+    expect(pastPills).toHaveLength(4);
+    expect(pastPills.map((el) => el.querySelector('.task-pair-progression-step-label')?.textContent)).toEqual([
+      'taskPair.status.rework',
+      'taskPair.status.rework',
+      'taskPair.status.rework',
+      'taskPair.status.passed',
+    ]);
+    expect(pastPills[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":5');
+    expect(pastPills[0]!.querySelector('.task-pair-progression-delta')).toBeNull();
+    expect(pastPills[1]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":2');
+    expect(pastPills[1]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":3');
+    expect(pastPills[2]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(pastPills[2]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":2');
+    expect(pastPills[3]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(pastPills[3]!.querySelector('.task-pair-progression-delta.is-unchanged')?.textContent).toBe('taskPair.progression_delta_unchanged');
+    expect(multiCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.done');
+    fireEvent.click(multiCard.querySelector('.task-pair-card-toggle')!);
+    expect(multiCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(14);
+
+    // 3. 4+ rework rounds + worsened P0 (+1) + P0 >= 100 boundary
+    const fourPlus = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 105, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(3, 'WORKING', 'working'),
+      step(4, 'REWORK', 'rework', { round: 2, severityCounts: { P0: 50, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(5, 'WORKING', 'working'),
+      step(6, 'REWORK', 'rework', { round: 3, severityCounts: { P0: 10, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(7, 'WORKING', 'working'),
+      step(8, 'REWORK', 'rework', { round: 4, severityCounts: { P0: 11, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(9, 'PASS', 'passed'),
+    ];
+    const fourPlusView = render(
+      <TaskPairEventChip eventId="rw-9" timestamp={fourPlus[8]!.ts} payload={fourPlus[8]!.payload} mergedEvents={fourPlus} />,
+    );
+    const fourPlusCard = fourPlusView.container.querySelector('.task-pair-event-card')!;
+    expect(fourPlusCard.querySelectorAll('.task-pair-progression-ellipsis')).toHaveLength(2);
+    const cappedReworks = [...fourPlusCard.querySelectorAll('.task-pair-progression-step')];
+    expect(cappedReworks).toHaveLength(3);
+    expect(cappedReworks[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":105');
+    expect(cappedReworks[1]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":10');
+    expect(cappedReworks[1]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":40');
+    expect(cappedReworks[2]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":11');
+    expect(cappedReworks[2]!.querySelector('.task-pair-progression-delta.is-worsened')?.textContent).toContain('"count":1');
+    expect(fourPlusCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(fourPlusCard.querySelector('.task-pair-chip-status .task-pair-progression-delta.is-improved')?.textContent).toContain('"count":11');
+
+    // 4. Legacy rework without severityCounts + identical consecutive rework echoes
+    const legacyEcho = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { noticeText: 'Check Pair tsk_legacy boundary' }),
+      step(3, 'REWORK', 'rework', { noticeText: 'Check Pair tsk_legacy boundary' }),
+    ];
+    const legacyView = render(
+      <TaskPairEventChip eventId="rw-leg" timestamp={legacyEcho[2]!.ts} payload={legacyEcho[2]!.payload} mergedEvents={legacyEcho} />,
+    );
+    const legacyCard = legacyView.container.querySelector('.task-pair-event-card')!;
+    expect(legacyCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('2');
+    expect(legacyCard.querySelector('.task-pair-progression-p0')).toBeNull();
+    expect(legacyCard.querySelector('.task-pair-progression-delta')).toBeNull();
+    expect(legacyCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.rework');
+    expect(css).toContain('.task-pair-progression-p0');
+    expect(css).toContain('.task-pair-progression-delta.is-improved');
+    expect(css).toContain('.task-pair-progression-delta.is-worsened');
+    expect(css).toContain('.task-pair-progression-delta.is-unchanged');
+    expect(css).toContain('.task-pair-progression-step.status-paused');
+    expect(css).toContain('.task-pair-chip-status.status-paused');
+
+    // 5. Text-only PASS with explicit blocking=P1 and non-zero p0=2 + PAUSE/RESUME across rework rounds
+    const pauseAndTextPass = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { noticeText: 'Audited pair rework status=rework blocking=P1 p0=4' }),
+      step(3, 'PAUSE', 'rework', {
+        fromStatus: 'rework',
+        effect: 'scheduled',
+        severityCounts: { P0: 4, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: [] },
+      }),
+      step(4, 'RESUME', 'rework', {
+        fromStatus: 'rework',
+        effect: 'recorded',
+        severityCounts: { P0: 4, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 2, manual: false, resumePending: true, dependsOn: [] },
+      }),
+      step(5, 'PASS', 'passed', { noticeText: 'Audited pair PASS status=passed blocking=P1 p0=2' }),
+    ];
+    const pausePassView = render(
+      <TaskPairEventChip
+        eventId="rw-pp"
+        timestamp={pauseAndTextPass[4]!.ts}
+        payload={pauseAndTextPass[4]!.payload}
+        mergedEvents={pauseAndTextPass}
+      />,
+    );
+    const pausePassCard = pausePassView.container.querySelector('.task-pair-event-card')!;
+    const pausePassSteps = [...pausePassCard.querySelectorAll('.task-pair-progression-step')];
+    expect(pausePassSteps.map((el) => el.querySelector('.task-pair-progression-step-label')?.textContent ?? el.textContent)).toEqual([
+      'taskPair.status.rework',
+      'taskPair.status.paused',
+    ]);
+    expect(pausePassSteps[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":4');
+    expect(pausePassSteps[1]!.querySelector('.task-pair-progression-p0')).toBeNull();
+    expect(pausePassCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":2');
+    expect(pausePassCard.querySelector('.task-pair-chip-status .task-pair-progression-delta.is-improved')?.textContent).toContain('"count":2');
+
+    // When PAUSE is the latest event during rework, latest pill shows Paused (not rework/working)
+    const pausedTail = pauseAndTextPass.slice(0, 3);
+    const pausedTailView = render(
+      <TaskPairEventChip
+        eventId="rw-pt"
+        timestamp={pausedTail[2]!.ts}
+        payload={pausedTail[2]!.payload}
+        mergedEvents={pausedTail}
+      />,
+    );
+    const pausedTailCard = pausedTailView.container.querySelector('.task-pair-event-card')!;
+    expect(pausedTailCard.querySelector('.task-pair-chip-status.status-paused')?.textContent).toBe('taskPair.status.paused');
+  });
+
+  it('applies display redaction to structured auditDetails summaries/reasons/validation in merged history when noticeText is absent', () => {
+    const t0 = Date.UTC(2026, 0, 2, 4, 0, 0);
+    const mergedEvents = [
+      {
+        eventId: 'red-1',
+        ts: t0,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'REWORK',
+          toStatus: 'rework',
+          writer: 'auditor',
+          auditDetails: { summary: 'Failed in /Users/alice/private and /home/alice/repo for Pair tsk_secret_99 with token=super-secret' },
+        },
+      },
+      {
+        eventId: 'red-2',
+        ts: t0 + 60_000,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'BLOCKED',
+          toStatus: 'awaiting_brain_decision',
+          writer: 'exec',
+          auditDetails: { reason: 'Authorization Bearer secret-bearer in C:\\Users\\alice\\work api_key=my-key' },
+        },
+      },
+      {
+        eventId: 'red-3',
+        ts: t0 + 120_000,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'PASS',
+          toStatus: 'passed',
+          writer: 'auditor',
+          auditDetails: { validation: 'Verified in /home/alice/sandbox after tsk_other_77 check' },
+        },
+      },
+    ];
+    const { container } = render(
+      <TaskPairEventChip
+        eventId="red-3"
+        timestamp={t0 + 120_000}
+        payload={mergedEvents[2].payload}
+        mergedEvents={mergedEvents}
+      />,
+    );
+    fireEvent.click(container.querySelector('.task-pair-card-toggle')!);
+    const notes = [...container.querySelectorAll('.task-pair-card-history-note')].map((el) => el.textContent ?? '');
+    expect(notes).toHaveLength(3);
+    expect(notes[0]).toContain('<user-home>');
+    expect(notes[0]).toContain('•••');
+    expect(notes[1]).toContain('<user-home>');
+    expect(notes[1]).toContain('•••');
+    expect(notes[2]).toContain('<user-home>');
+    expect(notes[2]).toContain('[task]');
+    const combined = notes.join('\n');
+    expect(combined).not.toContain('alice');
+    expect(combined).not.toContain('super-secret');
+    expect(combined).not.toContain('secret-bearer');
+    expect(combined).not.toContain('my-key');
+    expect(combined).not.toContain('tsk_secret_99');
+    expect(combined).not.toContain('tsk_other_77');
   });
 
   it('adds no status class to an event that changed no status', () => {
@@ -1970,12 +2694,12 @@ describe('TaskPairEventChip status colours', () => {
 describe('TaskPairSettingsSection', () => {
   afterEach(() => cleanup());
 
-  it('retires the supervision engine selector and edits max parallel pairs from default 5', () => {
+  it('retires the supervision engine selector and edits max parallel pairs from default 10', () => {
     let value: TaskPairSettingsValue = {};
     const onChange = vi.fn((next: TaskPairSettingsValue) => { value = next; });
     render(<TaskPairSettingsSection value={value} onChange={onChange} />);
     expect(screen.queryByTestId('task-pair-engine')).toBeNull();
-    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('5');
+    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('10');
     expect(screen.queryByTestId(/task-pair-allowlist-row-/)).toBeNull();
 
     fireEvent.input(screen.getByTestId('task-pair-max-concurrency'), { target: { value: '8' } });
@@ -1989,6 +2713,7 @@ describe('TaskPairSettingsSection', () => {
       const onChange = vi.fn((next: TaskPairSettingsValue) => { value = next; });
       render(<TaskPairSettingsSection value={value} onChange={onChange} />);
       expect(screen.queryByTestId('task-pair-engine')).toBeNull();
+      expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('3');
 
       fireEvent.input(screen.getByTestId('task-pair-max-concurrency'), { target: { value: '6' } });
       expect(onChange).toHaveBeenCalledWith({ pairEngine: persistedEngine, pairMaxConcurrency: 6 });
@@ -3096,5 +3821,567 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
       vi.unstubAllGlobals();
       localStorage.clear();
     }
+  });
+
+  it('auto-collapses narrow desktop scoped sub-session panes without overwriting serverWideChoice, overlays when manually opened, and preserves wide main chat and jsdom 0px', () => {
+    localStorage.clear();
+    localStorage.setItem(collapsedStorageKey('srv-narrow', false), '0');
+    const events = [{
+      eventId: 'narrow-1',
+      type: TASK_PAIR_TIMELINE_EVENT,
+      ts: 1_000,
+      payload: { taskId: 't-narrow', title: 'Narrow pane task', toStatus: 'working', executor: 'deck_sub_narrow' },
+    }] as unknown as TimelineEvent[];
+
+    // 1. Narrow desktop .chat-main (480px) with scopeSessionId auto-collapses without mutating localStorage.
+    let currentWidth = 480;
+    const resizeCallbacks: Array<() => void> = [];
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    globalThis.ResizeObserver = class {
+      constructor(cb: () => void) { resizeCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as never;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList?.contains('chat-main')) {
+        return { width: currentWidth, height: 600, top: 0, left: 0, right: currentWidth, bottom: 600, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return origGetRect.call(this);
+    };
+
+    try {
+      const host = document.createElement('div');
+      host.className = 'chat-view-wrap';
+      const mainEl = document.createElement('div');
+      mainEl.className = 'chat-main';
+      const titlebar = document.createElement('div');
+      titlebar.className = 'chat-titlebar';
+      const mountPoint = document.createElement('div');
+      mainEl.appendChild(titlebar);
+      mainEl.appendChild(mountPoint);
+      host.appendChild(mainEl);
+      document.body.appendChild(host);
+
+      const scopedView = render(
+        <TaskPairStatusPanel events={events} serverId="srv-narrow" scopeSessionId="deck_sub_narrow" mobileAnchor={titlebar} />,
+        { container: mountPoint },
+      );
+      let panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+      expect(panel.parentElement).toBe(titlebar);
+      expect(localStorage.getItem(collapsedStorageKey('srv-narrow', false))).toBe('0');
+
+      // 2. Clicking the collapsed toggle opens it as an overlay in .chat-main without crushing .chat-view or mutating localStorage.
+      fireEvent.click(panel.querySelector('.task-pair-status-toggle') as HTMLElement);
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(true);
+      expect(panel.parentElement).toBe(mountPoint);
+      expect(localStorage.getItem(collapsedStorageKey('srv-narrow', false))).toBe('0');
+
+      // 3. Widening >= 680px restores desktop docked mode (non-overlay, non-collapsed from serverWideChoice='0').
+      currentWidth = 900;
+      act(() => { resizeCallbacks.forEach((cb) => cb()); });
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+      expect(panel.parentElement).toBe(mountPoint);
+
+      // 4. Shrinking back below 680px auto-collapses again.
+      currentWidth = 520;
+      act(() => { resizeCallbacks.forEach((cb) => cb()); });
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+
+      // 5. jsdom 0px measurement must NOT trigger narrow auto-collapse.
+      currentWidth = 0;
+      act(() => { resizeCallbacks.forEach((cb) => cb()); });
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+
+      scopedView.unmount();
+      host.remove();
+
+      // 6. Wide desktop main chat (scopeSessionId === undefined) stays docked & expanded even if .chat-main < 680px.
+      currentWidth = 600;
+      const mainHost = document.createElement('div');
+      mainHost.className = 'chat-view-wrap';
+      const mainPane = document.createElement('div');
+      mainPane.className = 'chat-main';
+      mainHost.appendChild(mainPane);
+      document.body.appendChild(mainHost);
+      const mainView = render(<TaskPairStatusPanel events={events} serverId="srv-narrow" />, { container: mainPane });
+      const mainPanel = mainPane.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(mainPanel.classList.contains('is-collapsed')).toBe(false);
+      expect(mainPanel.classList.contains('is-overlay')).toBe(false);
+      mainView.unmount();
+      mainHost.remove();
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      localStorage.clear();
+    }
+  });
+
+  it('applies narrow scoped protection on 820px touch tablet and under 125% UI zoom (550px layout / 687.5px rect) without overwriting main-chat choice', async () => {
+    const { applyUiScale } = await import('../../src/ui-scale.js');
+    localStorage.clear();
+    localStorage.setItem(collapsedStorageKey('srv-tablet', true), '0');
+    localStorage.setItem(collapsedStorageKey('srv-tablet', false), '0');
+    const events = [{
+      eventId: 'tablet-narrow-1',
+      type: TASK_PAIR_TIMELINE_EVENT,
+      ts: 1_000,
+      payload: { taskId: 't-tablet', title: 'Tablet narrow task', toStatus: 'working', executor: 'deck_sub_tablet' },
+    }] as unknown as TimelineEvent[];
+
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origMatchMedia = window.matchMedia;
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 820 });
+    Object.defineProperty(window, 'matchMedia', { configurable: true, value: (media: string) => ({ matches: media.includes('coarse'), media, addEventListener: () => {}, removeEventListener: () => {} }) });
+    let currentRectWidth = 480;
+    const resizeCallbacks: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(cb: () => void) { resizeCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as never;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList?.contains('chat-main')) {
+        return { width: currentRectWidth, height: 600, top: 0, left: 0, right: currentRectWidth, bottom: 600, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return origGetRect.call(this);
+    };
+
+    try {
+      const host = document.createElement('div');
+      host.className = 'layout layout-mobile layout-mobile-expanded';
+      const wrap = document.createElement('div');
+      wrap.className = 'chat-view-wrap';
+      const mainEl = document.createElement('div');
+      mainEl.className = 'chat-main';
+      const titlebar = document.createElement('div');
+      titlebar.className = 'chat-titlebar';
+      const mountPoint = document.createElement('div');
+      mainEl.appendChild(titlebar);
+      mainEl.appendChild(mountPoint);
+      wrap.appendChild(mainEl);
+      host.appendChild(wrap);
+      document.body.appendChild(host);
+
+      // 1. 820px touch tablet + 480px scoped pane -> defaults collapsed even with mobile serverWideChoice='0'
+      const tabletView = render(
+        <TaskPairStatusPanel events={events} serverId="srv-tablet" scopeSessionId="deck_sub_tablet" mobileAnchor={titlebar} />,
+        { container: mountPoint },
+      );
+      let panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-mobile')).toBe(true);
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+      expect(localStorage.getItem(collapsedStorageKey('srv-tablet', true))).toBe('0');
+
+      // 2. Clicking opens it as an overlay (.is-mobile.is-overlay) inside titlebar without mutating localStorage
+      fireEvent.click(panel.querySelector('.task-pair-status-compact') as HTMLElement);
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(true);
+      expect(localStorage.getItem(collapsedStorageKey('srv-tablet', true))).toBe('0');
+      tabletView.unmount();
+
+      // 3. Desktop under 125% UI scale: 550px layout width has rect.width = 687.5 (would fail >= 680 without scale conversion)
+      uaSpy.mockReturnValue('Mozilla/5.0 (X11; Linux x86_64)');
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, media: '', addEventListener: () => {}, removeEventListener: () => {} }) });
+      applyUiScale(125);
+      currentRectWidth = 687.5;
+      const zoomedView = render(
+        <TaskPairStatusPanel events={events} serverId="srv-tablet" scopeSessionId="deck_sub_tablet" mobileAnchor={titlebar} />,
+        { container: mountPoint },
+      );
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-desktop')).toBe(true);
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      fireEvent.click(panel.querySelector('.task-pair-status-toggle') as HTMLElement);
+      panel = mainEl.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(true);
+      expect(localStorage.getItem(collapsedStorageKey('srv-tablet', false))).toBe('0');
+      zoomedView.unmount();
+      host.remove();
+    } finally {
+      applyUiScale(100);
+      uaSpy.mockRestore();
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
+      globalThis.ResizeObserver = origResizeObserver;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      localStorage.clear();
+    }
+  });
+
+  it('in real Chromium never crushes narrow desktop .chat-view/.chat-pinned-last-sent/.chat-scroll-btn while preserving wide docked spacing and nested-pane isolation', { timeout: 30000 }, async () => {
+    const { createRequire } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const require = createRequire(import.meta.url);
+    let chromium: (typeof import('playwright'))['chromium'];
+    try {
+      ({ chromium } = require('playwright') as typeof import('playwright'));
+    } catch {
+      return;
+    }
+    if (!existsSync(chromium.executablePath())) return;
+
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+      <div class="layout" data-testid="layout">
+        <div class="chat-view-wrap" data-testid="wrap" style="--task-pair-panel-width:300px;width:480px;height:600px;">
+          <div class="chat-main" data-testid="main">
+            <div class="chat-titlebar" data-testid="titlebar" style="height:40px;">titlebar</div>
+            <div class="chat-pinned-last-sent" data-testid="pinned">last sent</div>
+            <div class="chat-scroll-region">
+              <div class="chat-view" data-testid="chat-view">
+                <div class="chat-event" data-testid="msg">hello</div>
+                <div class="chat-view-wrap" data-testid="nested-wrap" style="--task-pair-panel-width:300px;width:480px;height:200px;">
+                  <div class="chat-main" data-testid="nested-main">
+                    <div class="chat-titlebar" style="height:30px;">nested</div>
+                    <div class="chat-pinned-last-sent" data-testid="nested-pinned">nested pinned</div>
+                    <div class="chat-scroll-region">
+                      <div class="chat-view" data-testid="nested-chat-view">
+                        <div>nested msg</div>
+                        <div class="chat-pending-ask-dock" data-testid="nested-ask-dock">nested ask</div>
+                      </div>
+                      <button class="chat-scroll-btn" data-testid="nested-scroll-btn" type="button">↓</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="chat-pending-ask-dock" data-testid="ask-dock">ask</div>
+              </div>
+              <button class="chat-scroll-btn" data-testid="scroll-btn" type="button">↓</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`;
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      await page.setContent(html);
+
+      const measure = (prefix = '') => page.evaluate((p) => {
+        const q = (id: string) => document.querySelector(`[data-testid="${p}${id}"]`)!;
+        return {
+          chatViewPadRight: parseFloat(getComputedStyle(q('chat-view')).paddingRight),
+          askDockPadRight: Math.round(q('chat-view').getBoundingClientRect().right - q('ask-dock').getBoundingClientRect().right),
+          pinnedMarginRight: parseFloat(getComputedStyle(q('pinned')).marginRight),
+          scrollBtnRight: parseFloat(getComputedStyle(q('scroll-btn')).right),
+        };
+      }, prefix);
+
+      // 1. Panel collapsed inside .chat-titlebar -> no 312px padding anywhere
+      await page.evaluate(() => {
+        const panel = document.createElement('aside');
+        panel.className = 'task-pair-status-panel is-desktop is-collapsed';
+        panel.setAttribute('data-testid', 'panel');
+        document.querySelector('[data-testid="titlebar"]')!.appendChild(panel);
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+
+      // 2. Narrow desktop overlay (.is-overlay inside .chat-main) -> no 312px padding anywhere
+      await page.evaluate(() => {
+        document.querySelector('[data-testid="panel"]')?.remove();
+        const panel = document.createElement('aside');
+        panel.className = 'task-pair-status-panel is-desktop is-overlay';
+        panel.setAttribute('data-testid', 'panel');
+        document.querySelector('[data-testid="main"]')!.appendChild(panel);
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+
+      // 3. Mobile fullscreen (.is-mobile.is-fullscreen) -> no 312px padding anywhere
+      await page.evaluate(() => {
+        document.querySelector('[data-testid="panel"]')?.remove();
+        const panel = document.createElement('aside');
+        panel.className = 'task-pair-status-panel is-mobile is-fullscreen';
+        panel.setAttribute('data-testid', 'panel');
+        document.querySelector('[data-testid="main"]')!.appendChild(panel);
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+
+      // 4. Parent 810px docked panel + nested 480px pane with ZERO panel -> parent reserves 312px, nested pane stays 12/12/10/12
+      await page.evaluate(() => {
+        (document.querySelector('[data-testid="wrap"]') as HTMLElement).style.width = '810px';
+        const panel = document.querySelector('[data-testid="panel"]')!;
+        panel.className = 'task-pair-status-panel is-desktop';
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 312, askDockPadRight: 312, pinnedMarginRight: 312, scrollBtnRight: 312 });
+      expect(await measure('nested-')).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+
+      // 5. Expanded mobile (820px) scoped narrow 480px overlay in .chat-titlebar -> no 312px/372px padding; wide docked main panel -> reserves space
+      await page.setViewportSize({ width: 820, height: 900 });
+      await page.evaluate(() => {
+        document.querySelector('[data-testid="layout"]')!.className = 'layout layout-mobile layout-mobile-expanded';
+        (document.querySelector('[data-testid="wrap"]') as HTMLElement).style.width = '480px';
+        document.querySelector('[data-testid="panel"]')?.remove();
+        const panel = document.createElement('aside');
+        panel.className = 'task-pair-status-panel is-mobile is-overlay';
+        panel.setAttribute('data-testid', 'panel');
+        document.querySelector('[data-testid="titlebar"]')!.appendChild(panel);
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+
+      await page.evaluate(() => {
+        (document.querySelector('[data-testid="wrap"]') as HTMLElement).style.width = '820px';
+        document.querySelector('[data-testid="panel"]')?.remove();
+        const panel = document.createElement('aside');
+        panel.className = 'task-pair-status-panel is-mobile';
+        panel.setAttribute('data-testid', 'panel');
+        document.querySelector('[data-testid="main"]')!.appendChild(panel);
+      });
+      expect(await measure()).toEqual({ chatViewPadRight: 312, askDockPadRight: 312, pinnedMarginRight: 312, scrollBtnRight: 312 });
+      expect(await measure('nested-')).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('transitions timeline-backed TaskPairStatusPanel cleanly across pause, resuming, dependency unlock, settlement, and older-daemon PAUSE without toStatus', () => {
+    const basePayload = {
+      taskId: 'tsk_resume_sync',
+      title: 'Pause Resume Sync',
+      executor: 'deck_sub_exec',
+      auditor: 'deck_sub_aud',
+      round: 1,
+    };
+    const mkEvent = (id: string, ts: number, extra: Record<string, unknown>) => ({
+      eventId: id,
+      sessionId: 'deck_brain',
+      type: TASK_PAIR_TIMELINE_EVENT,
+      seq: ts,
+      ts,
+      epoch: 1,
+      source: 'daemon' as const,
+      confidence: 'high' as const,
+      payload: { ...basePayload, ...extra },
+    });
+
+    const eStarted = mkEvent('ev-start', 100, { verb: 'STARTED', toStatus: 'working' });
+    const ePaused = mkEvent('pause:tsk_resume_sync:1', 200, {
+      verb: 'PAUSE',
+      fromStatus: 'working',
+      toStatus: 'working',
+      scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: [], note: 'hold' },
+    });
+    const eResuming = mkEvent('resume:tsk_resume_sync:2', 300, {
+      verb: 'RESUME',
+      fromStatus: 'working',
+      toStatus: 'working',
+      scheduling: { epoch: 2, manual: false, resumePending: true, dependsOn: [] },
+    });
+    const eSettled = mkEvent('resume-settled:tsk_resume_sync:2', 400, {
+      verb: 'RESUME',
+      fromStatus: 'working',
+      toStatus: 'working',
+      scheduling: { epoch: 2, manual: false, resumePending: false, dependsOn: [] },
+    });
+
+    // 1. Step-by-step live panel transitions: working -> paused -> resuming -> working
+    const { container, rerender } = render(<TaskPairStatusPanel events={[eStarted, ePaused]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-paused')).not.toBeNull();
+    expect(container.querySelector('.task-pair-status-group-working')).toBeNull();
+
+    rerender(<TaskPairStatusPanel events={[eStarted, ePaused, eResuming]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-resuming')).not.toBeNull();
+    expect(container.querySelector('.task-pair-status-group-paused')).toBeNull();
+
+    rerender(<TaskPairStatusPanel events={[eStarted, ePaused, eResuming, eSettled]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-working')).not.toBeNull();
+    expect(container.querySelector('.task-pair-status-group-paused')).toBeNull();
+    expect(container.querySelector('.task-pair-status-group-resuming')).toBeNull();
+
+    // 2. Dependency + manual wait -> manual resume keeps waiting_dependencies -> deps-cleared -> resuming -> settled
+    const eAudit = mkEvent('ev-audit', 100, { verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' });
+    const eDepPause = mkEvent('pause:tsk_resume_sync:1', 200, {
+      verb: 'PAUSE',
+      fromStatus: 'in_audit',
+      toStatus: 'in_audit',
+      scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: ['tsk_up'] },
+    });
+    const eManualResumedWithDep = mkEvent('resume:tsk_resume_sync:2', 300, {
+      verb: 'RESUME',
+      fromStatus: 'in_audit',
+      toStatus: 'in_audit',
+      scheduling: { epoch: 2, manual: false, resumePending: false, dependsOn: ['tsk_up'] },
+    });
+    const eDepsCleared = mkEvent('deps-cleared:tsk_resume_sync:2', 400, {
+      verb: 'RESUME',
+      fromStatus: 'in_audit',
+      toStatus: 'in_audit',
+      scheduling: { epoch: 2, manual: false, resumePending: true, dependsOn: [] },
+    });
+    const eDepSettled = mkEvent('resume-settled:tsk_resume_sync:2', 500, {
+      verb: 'RESUME',
+      fromStatus: 'in_audit',
+      toStatus: 'in_audit',
+      scheduling: { epoch: 2, manual: false, resumePending: false, dependsOn: [] },
+    });
+
+    expect(resolveOrderedTaskPairRows({ snapshot: null, events: [eAudit, eDepPause, eManualResumedWithDep], serverId: 'srv-sync' })[0]?.payload).toMatchObject({
+      toStatus: 'in_audit',
+      scheduling: expect.objectContaining({ manual: false, dependsOn: ['tsk_up'] }),
+    });
+    rerender(<TaskPairStatusPanel events={[eAudit, eDepPause, eManualResumedWithDep]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-waiting_dependencies')).not.toBeNull();
+
+    rerender(<TaskPairStatusPanel events={[eAudit, eDepPause, eManualResumedWithDep, eDepsCleared]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-resuming')).not.toBeNull();
+
+    rerender(<TaskPairStatusPanel events={[eAudit, eDepPause, eManualResumedWithDep, eDepsCleared, eDepSettled]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-audit')).not.toBeNull();
+    expect(container.querySelector('.task-pair-status-group-waiting_dependencies')).toBeNull();
+    expect(container.querySelector('.task-pair-status-group-paused')).toBeNull();
+    expect(container.querySelector('.task-pair-status-group-resuming')).toBeNull();
+
+    // 3. Version-skew fallback: older daemon PAUSE event omitting toStatus still keeps prior valid toStatus
+    const eOldDaemonPause = mkEvent('pause:tsk_resume_sync:9', 600, {
+      verb: 'PAUSE',
+      scheduling: { epoch: 9, manual: true, resumePending: false, dependsOn: [] },
+    });
+    const skewRows = resolveOrderedTaskPairRows({ snapshot: null, events: [eStarted, eOldDaemonPause], serverId: 'srv-sync' });
+    expect(skewRows).toHaveLength(1);
+    expect(skewRows[0]?.payload.toStatus).toBe('working');
+    rerender(<TaskPairStatusPanel events={[eStarted, eOldDaemonPause]} serverId="srv-sync" />);
+    expect(container.querySelector('.task-pair-status-group-paused')).not.toBeNull();
+  });
+
+  it('streamlines taskPair.card_kicker consistently across all 7 locale files', () => {
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const expectedKickers: Record<string, string> = {
+      en: 'Pair',
+      'zh-CN': '任务对',
+      'zh-TW': '任務對',
+      ja: 'ペア',
+      ko: '페어',
+      es: 'Par',
+      ru: 'Пара',
+    };
+    for (const [locale, expected] of Object.entries(expectedKickers)) {
+      const json = JSON.parse(readFileSync(join(webRoot, `src/i18n/locales/${locale}.json`), 'utf8')) as {
+        taskPair?: { card_kicker?: string };
+      };
+      expect(json.taskPair?.card_kicker, `locale ${locale} taskPair.card_kicker`).toBe(expected);
+    }
+  });
+
+  it('keeps status badges single-line without squeezing progression trails on narrow viewports', () => {
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(webRoot, 'src/styles.css'), 'utf8');
+
+    const progressionRule = /\.task-pair-card-progression\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(progressionRule).not.toContain('flex: 1 1 0%');
+    expect(progressionRule).toContain('flex: 1 1 auto;');
+    expect(progressionRule).toContain('min-width: 0;');
+
+    const stepRule = /\.task-pair-progression-step,\s*\.task-pair-card-history-status\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(stepRule).toContain('flex-wrap: nowrap;');
+    expect(stepRule).toContain('white-space: nowrap;');
+    expect(stepRule).not.toContain('flex-wrap: wrap;');
+    expect(stepRule).not.toContain('overflow-wrap: anywhere;');
+
+    const chipStatusRule = /\.task-pair-event-card \.task-pair-chip-status\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(chipStatusRule).toContain('flex-wrap: nowrap;');
+    expect(chipStatusRule).toContain('white-space: nowrap;');
+    expect(chipStatusRule).not.toContain('flex-wrap: wrap;');
+    expect(chipStatusRule).not.toContain('overflow-wrap: anywhere;');
+
+    const stepLabelRule = /\.task-pair-progression-step-label\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(stepLabelRule).toContain('white-space: nowrap;');
+    expect(stepLabelRule).toContain('text-overflow: ellipsis;');
+
+    const panelBadgeRule = /\.task-pair-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(panelBadgeRule).toContain('flex-shrink: 0;');
+    expect(panelBadgeRule).toContain('white-space: nowrap;');
+
+    const panelRoundBadgeRule = /\.task-pair-status-round-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(panelRoundBadgeRule).toContain('flex-shrink: 0;');
+    expect(panelRoundBadgeRule).toContain('white-space: nowrap;');
+
+    const controlsBadgeRule = /\.controls-task-pair-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(controlsBadgeRule).not.toContain('width: 80px;');
+    expect(controlsBadgeRule).toContain('flex: 0 0 auto;');
+    expect(controlsBadgeRule).toContain('white-space: nowrap;');
+
+    const globalStatusRule = /\.global-task-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(globalStatusRule).toContain('flex-shrink: 0;');
+    expect(globalStatusRule).toContain('white-space: nowrap;');
+
+    const mobile640Match = /@media\s*\(max-width:\s*640px\)\s*\{\s*\.task-pair-event-card\s*\{[\s\S]*?\.task-pair-event-card\s+\.task-pair-chip-status\s*\{[^}]*\}\s*\}/.exec(css);
+    expect(mobile640Match?.[0]).not.toBeUndefined();
+    expect(mobile640Match?.[0]).not.toContain('.task-pair-card-heading');
+    expect(mobile640Match?.[0]).not.toContain('.task-pair-card-meta');
+    expect(mobile640Match?.[0]).not.toMatch(/order:\s*[123]/);
+    expect(mobile640Match?.[0]).not.toContain('flex: 1 0 100%');
+    expect(mobile640Match?.[0]).not.toContain('width: 100%');
+    expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/);
+  });
+
+  it('renders bottom-left collapse buttons only when expanded and collapses TaskPairEventChip and TaskPairBrief cleanly', () => {
+    // 1. TaskPairEventChip bottom collapse button
+    const { container: chipContainer } = render(
+      <TaskPairEventChip
+        eventId="ev-bottom-collapse"
+        payload={{
+          taskId: 'tsk_bottom_chip',
+          title: 'Bottom collapse chip',
+          writer: 'brain',
+          verb: 'DISPATCH',
+          toStatus: 'working',
+          noticeText: 'Expanded detail body',
+        }}
+      />,
+    );
+    expect(chipContainer.querySelector('.task-pair-card-collapse-bottom')).toBeNull();
+    const topToggle = chipContainer.querySelector('.task-pair-card-toggle') as HTMLButtonElement;
+    fireEvent.click(topToggle);
+    expect(chipContainer.querySelector('.task-pair-card-body')).not.toBeNull();
+    const chipBottomCollapse = chipContainer.querySelector('.task-pair-card-collapse-bottom') as HTMLButtonElement;
+    expect(chipBottomCollapse).not.toBeNull();
+    expect(chipBottomCollapse.textContent).toContain('taskPair.card_collapse');
+    expect(chipBottomCollapse.closest('.task-pair-card-bottom-actions')).not.toBeNull();
+    fireEvent.click(chipBottomCollapse);
+    expect(chipContainer.querySelector('.task-pair-card-body')).toBeNull();
+    expect(chipContainer.querySelector('.task-pair-card-collapse-bottom')).toBeNull();
+
+    // 2. TaskPairBrief bottom collapse button (stops propagation to outer wrapper)
+    const parentClicks = vi.fn();
+    const { container: briefContainer } = render(
+      <div onClick={parentClicks}>
+        <TaskPairBrief
+          taskId="tsk_bottom_brief"
+          brief={'Goal:\nVerify bottom collapse\n\n- [ ][ ] 1. Check collapse'}
+        />
+      </div>,
+    );
+    expect(briefContainer.querySelector('.task-pair-brief-collapse-bottom')).toBeNull();
+    const briefToggle = briefContainer.querySelector('.task-pair-brief-toggle') as HTMLButtonElement;
+    fireEvent.click(briefToggle);
+    expect(briefContainer.querySelector('.task-pair-brief-content')).not.toBeNull();
+    const briefBottomCollapse = briefContainer.querySelector('.task-pair-brief-collapse-bottom') as HTMLButtonElement;
+    expect(briefBottomCollapse).not.toBeNull();
+    expect(briefBottomCollapse.textContent).toContain('taskPair.brief_collapse');
+    parentClicks.mockClear();
+    fireEvent.click(briefBottomCollapse);
+    expect(parentClicks).not.toHaveBeenCalled();
+    expect(briefContainer.querySelector('.task-pair-brief-content')).toBeNull();
+    expect(briefToggle.getAttribute('aria-expanded')).toBe('false');
   });
 });

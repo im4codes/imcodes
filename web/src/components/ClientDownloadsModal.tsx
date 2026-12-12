@@ -2,11 +2,10 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   buildQrMatrixPath,
-  openExternalDownloadUrl,
+  handleClientDownloadClick,
   resolveClientDownloadUrls,
   type AndroidVariant,
 } from '../client-downloads.js';
-import { isNative } from '../native.js';
 
 interface Props {
   open: boolean;
@@ -62,12 +61,6 @@ function QrCodeSvg({ value, label, testId }: { value: string; label: string; tes
       </svg>
     </div>
   );
-}
-
-function handleExternalClick(e: MouseEvent, url: string) {
-  if (!isNative()) return;
-  e.preventDefault();
-  void openExternalDownloadUrl(url);
 }
 
 export function ClientDownloadsModal({ open, onClose }: Props) {
@@ -137,7 +130,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="download-link-mac-arm64"
-                    onClick={(e) => handleExternalClick(e, urls.macArm64)}
+                    onClick={(e) => handleClientDownloadClick(e, urls.macArm64)}
                   >
                     {t('client_downloads.mac_arm64')}
                   </a>
@@ -147,7 +140,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="download-link-mac-intel"
-                    onClick={(e) => handleExternalClick(e, urls.macIntel)}
+                    onClick={(e) => handleClientDownloadClick(e, urls.macIntel)}
                   >
                     {t('client_downloads.mac_intel')}
                   </a>
@@ -168,7 +161,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="download-link-win"
-                    onClick={(e) => handleExternalClick(e, urls.windows)}
+                    onClick={(e) => handleClientDownloadClick(e, urls.windows)}
                   >
                     {t('client_downloads.win_installer')}
                   </a>
@@ -189,7 +182,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="download-link-linux-deb"
-                    onClick={(e) => handleExternalClick(e, urls.linuxDeb)}
+                    onClick={(e) => handleClientDownloadClick(e, urls.linuxDeb)}
                   >
                     {t('client_downloads.linux_deb')}
                   </a>
@@ -199,7 +192,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="download-link-linux-sh"
-                    onClick={(e) => handleExternalClick(e, urls.linuxSh)}
+                    onClick={(e) => handleClientDownloadClick(e, urls.linuxSh)}
                   >
                     {t('client_downloads.linux_sh')}
                   </a>
@@ -252,7 +245,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                   target="_blank"
                   rel="noopener noreferrer"
                   data-testid="download-link-android"
-                  onClick={(e) => handleExternalClick(e, androidUrl)}
+                  onClick={(e) => handleClientDownloadClick(e, androidUrl)}
                 >
                   {t('client_downloads.android_download_apk')}
                 </a>
@@ -279,7 +272,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                   target="_blank"
                   rel="noopener noreferrer"
                   data-testid="download-link-ios"
-                  onClick={(e) => handleExternalClick(e, urls.iosAppStore)}
+                  onClick={(e) => handleClientDownloadClick(e, urls.iosAppStore)}
                 >
                   {t('client_downloads.ios_open_store')}
                 </a>
@@ -294,7 +287,7 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
               target="_blank"
               rel="noopener noreferrer"
               data-testid="download-link-github-releases"
-              onClick={(e) => handleExternalClick(e, urls.githubReleases)}
+              onClick={(e) => handleClientDownloadClick(e, urls.githubReleases)}
             >
               {t('client_downloads.archive_link')}
             </a>

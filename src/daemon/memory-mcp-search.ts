@@ -5,9 +5,19 @@ import { MEMORY_MCP_DEGRADED_REASON } from '../../shared/memory-ws.js';
 import type { MemorySearchQuery, MemorySearchResultItem } from '../context/memory-search.js';
 import { searchLocalMemoryForManagement, searchLocalMemorySemanticForManagement } from '../context/memory-recall-client.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
+import {
+  createSharedMemoryAclSignal,
+  getSharedMemoryAclEpoch,
+  isEnterpriseSharedScope,
+} from './shared-context-acl-state.js';
 
 export type MemoryMcpListProjectionClass = Extract<ProcessedContextClass, 'recent_summary' | 'durable_memory_candidate'>;
 
@@ -62,6 +72,7 @@ export interface MemoryMcpSearchOptions {
   } | null;
   loadCredentials?: () => Promise<MemoryMcpSearchOptions['credentials']>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   /** Fail closed on cloud calls when true and no shared-machine authority header is present (e.g. participant turns). */
   requireSharedMachineAuthority?: boolean;
 }
@@ -136,6 +147,10 @@ function cloudRecallUrl(workerUrl: string, serverId: string): string {
   return `${cleanBaseUrl(workerUrl)}/api/shared-context/${encodeURIComponent(serverId)}/shared-context/memory/recall`;
 }
 
+function cloudSharedMemorySearchUrl(workerUrl: string): string {
+  return `${cleanBaseUrl(workerUrl)}/api/shared-context/memory/search`;
+}
+
 function cloudPersonalMemoryUrl(workerUrl: string, query: {
   projectId: string;
   projectionClass?: MemoryMcpListProjectionClass;
@@ -155,71 +170,112 @@ function currentProjectId(query: { repo?: string; namespace?: Pick<ContextNamesp
   return namespaceProjectId || undefined;
 }
 
-async function resolveCredentialsOnce(options: MemoryMcpSearchOptions): Promise<MemoryMcpSearchOptions['credentials']> {
+export async function resolveMemoryMcpCredentials(options: MemoryMcpSearchOptions): Promise<MemoryMcpSearchOptions['credentials']> {
   if (options.credentials !== undefined) return options.credentials;
   return (options.loadCredentials ?? defaultLoadCredentials)();
+}
+
+async function fetchCloudMemoryWithAuthorityRetry(
+  credentials: NonNullable<MemoryMcpSearchOptions['credentials']>,
+  options: MemoryMcpSearchOptions,
+  url: string,
+  init: { method: 'GET' | 'POST'; body?: string; signal: AbortSignal },
+): Promise<Response | null> {
+  try {
+    return await withSharedMachineAuthorityRetry(
+      {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        if (init.signal.aborted) return { result: null, authorityInvalidated: false };
+        if (options.requireSharedMachineAuthority && !authority) {
+          return { result: null, authorityInvalidated: false };
+        }
+        const headers = daemonServerAuthHeaders(
+          { serverId: credentials.serverId, token: credentials.token, sharedMachineAuthority: authority },
+          init.method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        );
+        const response = await (options.fetchImpl ?? fetch)(url, {
+          method: init.method,
+          headers,
+          ...(init.body !== undefined ? { body: init.body } : {}),
+          signal: init.signal,
+        });
+        return {
+          result: response,
+          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(response),
+        };
+      },
+    );
+  } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) return null;
+    throw err;
+  }
 }
 
 async function searchCloudMemoryRecall(
   query: MemorySearchQuery,
   options: MemoryMcpSearchOptions,
   credentials: NonNullable<MemoryMcpSearchOptions['credentials']>,
-): Promise<MemoryMcpSearchHit[]> {
-  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token || !query.query?.trim()) return [];
+): Promise<MemoryMcpSearchHit[] | null> {
+  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token || !query.query?.trim()) return null;
   const requestedProjectId = currentProjectId(query);
   if (!requestedProjectId) return [];
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  let sharedMachineAuthority: string | null = null;
-  if (options.loadSharedMachineAuthority) {
-    try {
-      sharedMachineAuthority = await options.loadSharedMachineAuthority();
-    } catch {
-      return [];
-    }
+  const aclSelector = {
+    actorUserId: query.userId,
+    scope: query.namespace?.scope,
+    enterpriseId: query.namespace?.enterpriseId,
+  };
+  const acl = createSharedMemoryAclSignal(undefined, aclSelector);
+  try {
+    const response = await fetchCloudMemoryWithAuthorityRetry(
+      credentials,
+      options,
+      cloudRecallUrl(credentials.workerUrl, credentials.serverId),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          query: query.query,
+          projectId: requestedProjectId,
+          limit: clampLimit(query.limit),
+          mode: 'search',
+        }),
+        signal: acl.signal,
+      },
+    );
+    if (!response) return null;
+    if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => null) as CloudRecallResponse | null;
+    if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+    if (!Array.isArray(body?.results)) return [];
+    return body.results
+      .filter((item): item is Required<Pick<NonNullable<CloudRecallResponse['results']>[number], 'id' | 'summary'>> & NonNullable<CloudRecallResponse['results']>[number] => (
+        typeof item?.id === 'string'
+        && item.id.trim().length > 0
+        && typeof item.summary === 'string'
+        && item.summary.trim().length > 0
+      ))
+      .filter((item) => item.projectId === requestedProjectId)
+      .map((item) => ({
+        projectionId: item.id,
+        summary: item.summary,
+        projectionClass: item.class,
+        matchKind: item.matchKind,
+        projectId: item.projectId,
+        updatedAt: item.updatedAt,
+        relevanceScore: item.score,
+        scope: item.source === 'enterprise' ? 'project_shared' : 'personal',
+        source: 'cloud' as const,
+        ...(typeof item.originServerId === 'string' && item.originServerId.trim()
+          ? { originServerId: item.originServerId.trim() }
+          : {}),
+      }));
+  } finally {
+    acl.cleanup();
   }
-  if (options.requireSharedMachineAuthority && !sharedMachineAuthority) {
-    return [];
-  }
-  const response = await fetchImpl(cloudRecallUrl(credentials.workerUrl, credentials.serverId), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...daemonServerAuthHeaders(credentials),
-      ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-    },
-    body: JSON.stringify({
-      query: query.query,
-      projectId: requestedProjectId,
-      limit: clampLimit(query.limit),
-      mode: 'search',
-    }),
-  });
-  if (!response.ok) return [];
-  const body = await response.json().catch(() => null) as CloudRecallResponse | null;
-  if (!Array.isArray(body?.results)) return [];
-  return body.results
-    .filter((item): item is Required<Pick<NonNullable<CloudRecallResponse['results']>[number], 'id' | 'summary'>> & NonNullable<CloudRecallResponse['results']>[number] => (
-      typeof item?.id === 'string'
-      && item.id.trim().length > 0
-      && typeof item.summary === 'string'
-      && item.summary.trim().length > 0
-    ))
-    .filter((item) => item.projectId === requestedProjectId)
-    .map((item) => ({
-      projectionId: item.id,
-      summary: item.summary,
-      projectionClass: item.class,
-      matchKind: item.matchKind,
-      projectId: item.projectId,
-      updatedAt: item.updatedAt,
-      relevanceScore: item.score,
-      scope: item.source === 'enterprise' ? 'project_shared' : 'personal',
-      source: 'cloud' as const,
-      ...(typeof item.originServerId === 'string' && item.originServerId.trim()
-        ? { originServerId: item.originServerId.trim() }
-        : {}),
-    }));
 }
 
 async function listCloudMemorySummaries(
@@ -227,57 +283,119 @@ async function listCloudMemorySummaries(
   options: MemoryMcpSearchOptions,
   credentials: NonNullable<MemoryMcpSearchOptions['credentials']>,
   limit: number,
-): Promise<MemoryMcpSearchHit[]> {
-  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) return [];
+): Promise<MemoryMcpSearchHit[] | null> {
+  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) return null;
   const requestedProjectId = currentProjectId(query);
   if (!requestedProjectId) return [];
   const projectionClass = query.projectionClass ?? 'recent_summary';
-  const fetchImpl = options.fetchImpl ?? fetch;
-  let sharedMachineAuthority: string | null = null;
-  if (options.loadSharedMachineAuthority) {
-    try {
-      sharedMachineAuthority = await options.loadSharedMachineAuthority();
-    } catch {
-      return [];
+  const requestedScope = query.namespace?.scope;
+  const aclSelector = {
+    actorUserId: query.userId,
+    scope: requestedScope,
+    enterpriseId: query.namespace?.enterpriseId,
+  };
+  const acl = createSharedMemoryAclSignal(undefined, aclSelector);
+  try {
+    if (isEnterpriseSharedScope(requestedScope)) {
+      const response = await fetchCloudMemoryWithAuthorityRetry(
+        credentials,
+        options,
+        cloudSharedMemorySearchUrl(credentials.workerUrl),
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: 'list',
+            scope: requestedScope,
+            projectId: requestedProjectId,
+            projectionClass,
+            limit,
+          }),
+          signal: acl.signal,
+        },
+      );
+      if (!response) return null;
+      if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+      if (!response.ok) return null;
+      const body = await response.json().catch(() => null) as {
+        results?: Array<{
+          id?: string;
+          scope?: string;
+          class?: string;
+          projectionClass?: string;
+          preview?: string;
+          originServerId?: string;
+          projectId?: string;
+          updatedAt?: number;
+        }>;
+      } | null;
+      if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+      if (!Array.isArray(body?.results)) return [];
+      return body.results
+        .filter((item): item is Required<Pick<NonNullable<typeof body.results>[number], 'id' | 'preview'>> & NonNullable<typeof body.results>[number] => (
+          typeof item?.id === 'string'
+          && item.id.trim().length > 0
+          && typeof item.preview === 'string'
+          && item.preview.trim().length > 0
+        ))
+        .filter((item) => item.projectId === requestedProjectId)
+        .map((item) => ({
+          recordKind: 'projection' as const,
+          projectionId: item.id,
+          summary: item.preview,
+          projectionClass: item.projectionClass ?? item.class ?? projectionClass,
+          matchKind: 'exact' as const,
+          projectId: item.projectId,
+          updatedAt: item.updatedAt,
+          scope: (item.scope ?? requestedScope) as NonNullable<MemoryMcpSearchHit['scope']>,
+          source: 'cloud' as const,
+          ...(typeof item.originServerId === 'string' && item.originServerId.trim()
+            ? { originServerId: item.originServerId.trim() }
+            : {}),
+        }));
     }
+
+    const response = await fetchCloudMemoryWithAuthorityRetry(
+      credentials,
+      options,
+      cloudPersonalMemoryUrl(credentials.workerUrl, {
+        projectId: requestedProjectId,
+        projectionClass,
+        limit,
+      }),
+      {
+        method: 'GET',
+        signal: acl.signal,
+      },
+    );
+    if (!response) return null;
+    if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => null) as CloudMemoryListResponse | null;
+    if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
+    if (!Array.isArray(body?.records)) return [];
+    return body.records
+      .filter((item): item is Required<Pick<NonNullable<CloudMemoryListResponse['records']>[number], 'id' | 'summary'>> & NonNullable<CloudMemoryListResponse['records']>[number] => (
+        typeof item?.id === 'string'
+        && item.id.trim().length > 0
+        && typeof item.summary === 'string'
+        && item.summary.trim().length > 0
+      ))
+      .filter((item) => item.projectId === requestedProjectId)
+      .filter((item) => !item.projectionClass || item.projectionClass === projectionClass)
+      .map((item) => ({
+        recordKind: 'projection' as const,
+        projectionId: item.id,
+        summary: item.summary,
+        projectionClass: item.projectionClass ?? projectionClass,
+        matchKind: 'exact' as const,
+        projectId: item.projectId,
+        updatedAt: item.updatedAt,
+        scope: 'personal',
+        source: 'cloud' as const,
+      }));
+  } finally {
+    acl.cleanup();
   }
-  if (options.requireSharedMachineAuthority && !sharedMachineAuthority) {
-    return [];
-  }
-  const response = await fetchImpl(cloudPersonalMemoryUrl(credentials.workerUrl, {
-    projectId: requestedProjectId,
-    projectionClass,
-    limit,
-  }), {
-    method: 'GET',
-    headers: {
-      ...daemonServerAuthHeaders(credentials),
-      ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-    },
-  });
-  if (!response.ok) return [];
-  const body = await response.json().catch(() => null) as CloudMemoryListResponse | null;
-  if (!Array.isArray(body?.records)) return [];
-  return body.records
-    .filter((item): item is Required<Pick<NonNullable<CloudMemoryListResponse['records']>[number], 'id' | 'summary'>> & NonNullable<CloudMemoryListResponse['records']>[number] => (
-      typeof item?.id === 'string'
-      && item.id.trim().length > 0
-      && typeof item.summary === 'string'
-      && item.summary.trim().length > 0
-    ))
-    .filter((item) => item.projectId === requestedProjectId)
-    .filter((item) => !item.projectionClass || item.projectionClass === projectionClass)
-    .map((item) => ({
-      recordKind: 'projection' as const,
-      projectionId: item.id,
-      summary: item.summary,
-      projectionClass: item.projectionClass ?? projectionClass,
-      matchKind: 'exact' as const,
-      projectId: item.projectId,
-      updatedAt: item.updatedAt,
-      scope: 'personal',
-      source: 'cloud' as const,
-    }));
 }
 
 async function searchLocalRecall(
@@ -430,40 +548,57 @@ export async function searchMcpMemoryRecall(query: MemorySearchQuery, options: M
       ? { ...query.namespace, projectId: requestedProjectId }
       : query.namespace,
   };
+  const aclSelector = {
+    actorUserId: scopedQuery.userId,
+    scope: scopedQuery.namespace?.scope,
+    enterpriseId: scopedQuery.namespace?.enterpriseId,
+  };
+  const startAclEpoch = getSharedMemoryAclEpoch(aclSelector);
   // Resolve credentials once so cloud and local paths share the same
   // serverId view of the world. The cloud path consumes workerUrl + token;
   // the local path only needs `serverId` to stamp `originServerId` on hits.
   // If credentials are unavailable (offline / unbound daemon), local hits
   // simply omit `originServerId` — backward-compatible with older clients.
-  const credentials = await resolveCredentialsOnce(options).catch(() => null);
+  const credentials = await resolveMemoryMcpCredentials(options).catch(() => null);
   const localServerId = credentials?.serverId && credentials.serverId.trim()
     ? credentials.serverId.trim()
     : undefined;
   let localUnavailable = false;
   const degradedReasons = new Set<string>();
-  const [cloud, local] = await Promise.all([
+  const [cloud, rawLocal] = await Promise.all([
     credentials
-      ? searchCloudMemoryRecall(scopedQuery, options, credentials).catch(() => [])
-      : Promise.resolve([] as MemoryMcpSearchHit[]),
+      ? searchCloudMemoryRecall(scopedQuery, options, credentials).catch(() => null)
+      : Promise.resolve(null),
     searchLocalRecall(scopedQuery, localServerId).catch((error) => {
       localUnavailable = true;
       degradedReasons.add(localMemoryDegradedReason(error));
       return [] as MemoryMcpSearchHit[];
     }),
   ]);
-  const items = dedupeAndLimit([...cloud, ...local].filter((item) => item.projectId === requestedProjectId), limit);
-  // Populate the projection-owner LRU. This is what makes
-  // `get_memory_sources` skip the cloud projection-owner round trip for
-  // any projectionId the agent just received from search_memory. Local
-  // hits stamp the local serverId so cache lookups are uniformly
-  // populated — keeps the orchestrator's branch decision purely on the
-  // map without needing a "did this come from cloud or local" check.
-  for (const item of items) {
-    if (item.recordKind !== 'observation' && item.projectionId && item.originServerId) {
-      projectionOwnerCache.set(item.projectionId, item.originServerId);
+  const aclChanged = getSharedMemoryAclEpoch(aclSelector) !== startAclEpoch;
+  // Shared enterprise projections MUST come strictly from server-confirmed active cloud hits
+  // (and never merge unconfirmed local shared SQLite rows, even when cloud returns 200 empty []).
+  // Personal and user_private scopes remain offline-capable via local SQLite.
+  const cloudVerified = credentials !== null && cloud !== null && !aclChanged;
+  const effectiveCloud = cloudVerified ? cloud : [];
+  const local = rawLocal.filter((item) => !isEnterpriseSharedScope(item.scope));
+  if (!cloudVerified && isEnterpriseSharedScope(scopedQuery.namespace?.scope)) {
+    degradedReasons.add('shared_scope_unavailable');
+  }
+  const items = dedupeAndLimit([...effectiveCloud, ...local].filter((item) => item.projectId === requestedProjectId), limit);
+  // Populate the projection-owner LRU ONLY when ACL epoch is unchanged.
+  if (!aclChanged) {
+    for (const item of items) {
+      if (item.recordKind !== 'observation' && item.projectionId && item.originServerId) {
+        projectionOwnerCache.set(item.projectionId, item.originServerId);
+      }
     }
   }
-  return { items, ...(localUnavailable ? { localUnavailable: true, degradedReasons: [...degradedReasons] } : {}) };
+  return {
+    items,
+    ...(localUnavailable ? { localUnavailable: true } : {}),
+    ...(degradedReasons.size > 0 ? { degradedReasons: [...degradedReasons] } : {}),
+  };
 }
 
 export async function listMcpMemorySummaries(query: MemoryMcpListSummariesQuery, options: MemoryMcpSearchOptions = {}): Promise<MemoryMcpSearchResult> {
@@ -478,27 +613,46 @@ export async function listMcpMemorySummaries(query: MemoryMcpListSummariesQuery,
       ? { ...query.namespace, projectId: requestedProjectId }
       : query.namespace,
   };
-  const credentials = await resolveCredentialsOnce(options).catch(() => null);
+  const aclSelector = {
+    actorUserId: scopedQuery.userId,
+    scope: scopedQuery.namespace?.scope,
+    enterpriseId: scopedQuery.namespace?.enterpriseId,
+  };
+  const startAclEpoch = getSharedMemoryAclEpoch(aclSelector);
+  const credentials = await resolveMemoryMcpCredentials(options).catch(() => null);
   const localServerId = credentials?.serverId && credentials.serverId.trim()
     ? credentials.serverId.trim()
     : undefined;
   let localUnavailable = false;
   const degradedReasons = new Set<string>();
-  const [cloud, local] = await Promise.all([
+  const [cloud, rawLocal] = await Promise.all([
     credentials
-      ? listCloudMemorySummaries(scopedQuery, options, credentials, limit).catch(() => [])
-      : Promise.resolve([] as MemoryMcpSearchHit[]),
+      ? listCloudMemorySummaries(scopedQuery, options, credentials, limit).catch(() => null)
+      : Promise.resolve(null),
     listLocalMemorySummaries(scopedQuery, localServerId, limit).catch((error) => {
       localUnavailable = true;
       degradedReasons.add(localMemoryDegradedReason(error));
       return [] as MemoryMcpSearchHit[];
     }),
   ]);
-  const items = dedupeSummaryListAndLimit([...cloud, ...local].filter((item) => item.projectId === requestedProjectId), limit);
-  for (const item of items) {
-    if (item.recordKind !== 'observation' && item.projectionId && item.originServerId) {
-      projectionOwnerCache.set(item.projectionId, item.originServerId);
+  const aclChanged = getSharedMemoryAclEpoch(aclSelector) !== startAclEpoch;
+  const cloudVerified = credentials !== null && cloud !== null && !aclChanged;
+  const effectiveCloud = cloudVerified ? cloud : [];
+  const local = rawLocal.filter((item) => !isEnterpriseSharedScope(item.scope));
+  if (!cloudVerified && isEnterpriseSharedScope(scopedQuery.namespace?.scope)) {
+    degradedReasons.add('shared_scope_unavailable');
+  }
+  const items = dedupeSummaryListAndLimit([...effectiveCloud, ...local].filter((item) => item.projectId === requestedProjectId), limit);
+  if (!aclChanged) {
+    for (const item of items) {
+      if (item.recordKind !== 'observation' && item.projectionId && item.originServerId) {
+        projectionOwnerCache.set(item.projectionId, item.originServerId);
+      }
     }
   }
-  return { items, ...(localUnavailable ? { localUnavailable: true, degradedReasons: [...degradedReasons] } : {}) };
+  return {
+    items,
+    ...(localUnavailable ? { localUnavailable: true } : {}),
+    ...(degradedReasons.size > 0 ? { degradedReasons: [...degradedReasons] } : {}),
+  };
 }

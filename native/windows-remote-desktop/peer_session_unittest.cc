@@ -44,7 +44,10 @@ class PeerSessionTestAccessor {
       std::vector<Json::Value>* sent_control_frames,
       const char* mode = kControlMode,
       int input_epoch = 1,
-      AudioEnabledCallback on_audio_enabled_changed = {}) {
+      AudioEnabledCallback on_audio_enabled_changed = {},
+      bool layout_acknowledged = true,
+      RequestUnlock request_unlock = {},
+      bool channels_ready = true) {
     Authority authority;
     authority.request_id = "req-1";
     authority.session_id = "session-1";
@@ -74,7 +77,7 @@ class PeerSessionTestAccessor {
         input,
         std::move(clipboard_sequence),
         std::move(read_clipboard_text),
-        /*request_unlock=*/{},
+        std::move(request_unlock),
         /*signaling_thread=*/nullptr,
         [](const Json::Value&) {},
         std::move(on_audio_enabled_changed));
@@ -101,15 +104,27 @@ class PeerSessionTestAccessor {
     for (const auto channel : {common::DataChannelKind::kControl,
                                common::DataChannelKind::kKeyboard,
                                common::DataChannelKind::kPointer}) {
+      if (!channels_ready && channel == common::DataChannelKind::kPointer) {
+        continue;
+      }
       EXPECT_TRUE(session->transport_core_.OnDataChannelState(
           session->CallbackStamp(), channel, common::DataChannelState::kOpen));
     }
-    session->layout_acknowledged_ = true;
-    if (std::string(mode) == kControlMode) {
+    session->layout_acknowledged_ = layout_acknowledged;
+    if (layout_acknowledged && channels_ready &&
+        std::string(mode) == kControlMode) {
       EXPECT_TRUE(session->InputReady());
     }
-    EXPECT_TRUE(session->ChannelsReady());
+    EXPECT_EQ(session->ChannelsReady(), channels_ready);
     return session;
+  }
+
+  static bool InputReady(const PeerSession& session) {
+    return session.InputReady();
+  }
+
+  static bool ChannelsReady(const PeerSession& session) {
+    return session.ChannelsReady();
   }
 
   static void ReceiveControlData(PeerSession& session,
@@ -687,6 +702,82 @@ TEST(PeerSessionTest,
   worker_thread->Stop();
   network_thread->Stop();
   webrtc::CleanupSSL();
+}
+
+TEST(PeerSessionTest,
+     UnlockAcceptedBeforeFramePresentedWhenControllingAndRejectedWithoutControl) {
+  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                     []() { return true; });
+  int64_t clock_ms = 10'000;
+  std::vector<Json::Value> sent_frames;
+  int unlock_calls = 0;
+
+  auto control_session = PeerSessionTestAccessor::CreateReadySession(
+      /*expires_at_ms=*/60'000,
+      /*lease_expires_at_ms=*/30'000, &input,
+      []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kControlMode, /*input_epoch=*/1, {},
+      /*layout_acknowledged=*/false,
+      [&unlock_calls]() {
+        ++unlock_calls;
+        return true;
+      });
+  ASSERT_FALSE(PeerSessionTestAccessor::InputReady(*control_session));
+  ASSERT_TRUE(PeerSessionTestAccessor::ChannelsReady(*control_session));
+
+  Json::Value unlock_before_frame = BaseControlFrame(1, "unlock");
+  PeerSessionTestAccessor::ReceiveControlData(*control_session,
+                                              unlock_before_frame);
+  EXPECT_EQ(unlock_calls, 1);
+  EXPECT_TRUE(sent_frames.empty());
+
+  auto unready_channels_session = PeerSessionTestAccessor::CreateReadySession(
+      /*expires_at_ms=*/60'000,
+      /*lease_expires_at_ms=*/30'000, &input,
+      []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kControlMode, /*input_epoch=*/1, {},
+      /*layout_acknowledged=*/false,
+      [&unlock_calls]() {
+        ++unlock_calls;
+        return true;
+      },
+      /*channels_ready=*/false);
+  ASSERT_FALSE(
+      PeerSessionTestAccessor::ChannelsReady(*unready_channels_session));
+  PeerSessionTestAccessor::ReceiveControlData(*unready_channels_session,
+                                              BaseControlFrame(1, "unlock"));
+  EXPECT_EQ(unlock_calls, 1);
+  ASSERT_EQ(sent_frames.size(), 1u);
+  EXPECT_EQ(sent_frames[0]["type"].asString(), kControlRejectedType);
+  EXPECT_EQ(sent_frames[0]["kind"].asString(), "unlock");
+  EXPECT_EQ(sent_frames[0]["reason"].asString(), kRejectNotPermitted);
+
+  sent_frames.clear();
+  auto view_session = PeerSessionTestAccessor::CreateReadySession(
+      /*expires_at_ms=*/60'000,
+      /*lease_expires_at_ms=*/30'000, &input,
+      []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kViewMode, /*input_epoch=*/0, {},
+      /*layout_acknowledged=*/false,
+      [&unlock_calls]() {
+        ++unlock_calls;
+        return true;
+      });
+  ASSERT_FALSE(PeerSessionTestAccessor::InputReady(*view_session));
+  Json::Value view_unlock = BaseControlFrame(1, "unlock");
+  view_unlock["inputEpoch"] = 0;
+  PeerSessionTestAccessor::ReceiveControlData(*view_session, view_unlock);
+  EXPECT_EQ(unlock_calls, 1);
+  ASSERT_EQ(sent_frames.size(), 1u);
+  EXPECT_EQ(sent_frames[0]["type"].asString(), kControlRejectedType);
+  EXPECT_EQ(sent_frames[0]["kind"].asString(), "unlock");
+  EXPECT_EQ(sent_frames[0]["reason"].asString(), kRejectNotPermitted);
 }
 
 }  // namespace

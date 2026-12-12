@@ -5,11 +5,22 @@ vi.mock('@capgo/capacitor-speech-recognition', () => ({ SpeechRecognition: bridg
 vi.mock('@capacitor/core', () => ({ registerPlugin: bridges.register.mockReturnValue(bridges.streaming) }));
 afterEach(() => { localStorage.clear(); vi.unstubAllGlobals(); vi.resetModules(); });
 describe('shared native voice bridge', () => {
-  it.each(['android', 'ios'])('uses offline streaming on a new %s shell', async platform => {
-    vi.stubGlobal('Capacitor', { getPlatform: () => platform, isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
-    const { getNativeSpeechRecognition, getVoiceRecognitionEngine } = await import('../src/voice-recognition-backend.js');
-    expect(getVoiceRecognitionEngine()).toBe('builtin');
-    expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
+  it('defaults to Apple built-in SpeechRecognition on iOS and Qwen3-ASR offline streaming on Android', async () => {
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
+    const iosMod = await import('../src/voice-recognition-backend.js');
+    expect(iosMod.getVoiceRecognitionEngine()).toBe('system');
+    expect(iosMod.getNativeSpeechRecognition()).toBe(bridges.legacy);
+    expect(iosMod.isNativeTranscribePcmSupported()).toBe(false);
+
+    localStorage.setItem(iosMod.VOICE_ENGINE_STORAGE_KEY, 'unexpected');
+    expect(iosMod.getVoiceRecognitionEngine()).toBe('system');
+
+    vi.resetModules();
+    localStorage.clear();
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
+    const androidMod = await import('../src/voice-recognition-backend.js');
+    expect(androidMod.getVoiceRecognitionEngine()).toBe('builtin');
+    expect(androidMod.getNativeSpeechRecognition()).toBe(bridges.streaming);
     expect(bridges.register).toHaveBeenCalledWith('StreamingSpeech');
   });
   it.each(['android', 'ios'])('switches between builtin and system/Apple recognizer on %s when persisted', async platform => {
@@ -22,17 +33,23 @@ describe('shared native voice bridge', () => {
       setVoiceRecognitionEngine,
     } = await import('../src/voice-recognition-backend.js');
     expect(isIosNativePlatform()).toBe(platform === 'ios');
+    if (platform === 'ios') {
+      expect(getVoiceRecognitionEngine()).toBe('system');
+      expect(getNativeSpeechRecognition()).toBe(bridges.legacy);
+    } else {
+      expect(getVoiceRecognitionEngine()).toBe('builtin');
+      expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
+    }
+
+    setVoiceRecognitionEngine('builtin');
+    expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('builtin');
+    expect(getVoiceRecognitionEngine()).toBe('builtin');
     expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
 
     setVoiceRecognitionEngine('system');
     expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('system');
     expect(getVoiceRecognitionEngine()).toBe('system');
     expect(getNativeSpeechRecognition()).toBe(bridges.legacy);
-
-    setVoiceRecognitionEngine('builtin');
-    expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('builtin');
-    expect(getVoiceRecognitionEngine()).toBe('builtin');
-    expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
   });
   it.each(['en-US', 'ja-JP', 'zh-TW', 'fr-FR', 'ru-RU'])('uses multilingual offline recognition for %s', async language => {
     vi.stubGlobal('navigator', { language });
@@ -186,6 +203,52 @@ describe('shared native voice bridge', () => {
     }
   });
 
+  it('dispatches isNativeTranscribePcmSupported and transcribeNativePcm by engine and rejects old shells missing transcribeSystemPcm on iOS default', async () => {
+    const transcribePcm = vi.fn(async () => ({ text: 'qwen result' }));
+    const transcribeSystemPcm = vi.fn(async () => ({ text: 'apple result' }));
+    Object.assign(bridges.streaming, { transcribePcm, transcribeSystemPcm });
+    try {
+      // 1. iOS default ('system') on older shell exposing ONLY transcribePcm -> does NOT claim support or call Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }] }],
+      });
+      const oldIos = await import('../src/voice-recognition-backend.js');
+      expect(oldIos.getVoiceRecognitionEngine()).toBe('system');
+      expect(oldIos.isNativeTranscribePcmSupported()).toBe(false);
+      await expect(oldIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toMatchObject({ ok: false, unimplemented: true });
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).not.toHaveBeenCalled();
+
+      // 2. iOS default ('system') on updated shell exposing transcribeSystemPcm -> calls transcribeSystemPcm without hotwords or Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }, { name: 'transcribeSystemPcm' }] }],
+      });
+      const newIos = await import('../src/voice-recognition-backend.js');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'AAA=', language: 'zh-Hans' });
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. Explicit 'builtin' on iOS (and default Android) dispatches to transcribePcm with hotwords
+      newIos.setVoiceRecognitionEngine('builtin');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'qwen result' });
+      expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).transcribePcm;
+      delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;
+    }
+  });
+
   it('exposes openNativeAppSettings when StreamingSpeech provides openAppSettings and declares MODIFY_AUDIO_SETTINGS in AndroidManifest', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
@@ -276,9 +339,194 @@ describe('shared native voice bridge', () => {
     }
   });
 
+  it('dispatches isNativeTranscribePcmSupported and transcribeNativePcm by engine and rejects old shells missing transcribeSystemPcm on iOS default', async () => {
+    const transcribePcm = vi.fn(async () => ({ text: 'qwen result' }));
+    const transcribeSystemPcm = vi.fn(async () => ({ text: 'apple result' }));
+    Object.assign(bridges.streaming, { transcribePcm, transcribeSystemPcm });
+    try {
+      // 1. iOS default ('system') on older shell exposing ONLY transcribePcm -> does NOT claim support or call Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }] }],
+      });
+      const oldIos = await import('../src/voice-recognition-backend.js');
+      expect(oldIos.getVoiceRecognitionEngine()).toBe('system');
+      expect(oldIos.isNativeTranscribePcmSupported()).toBe(false);
+      await expect(oldIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toMatchObject({ ok: false, unimplemented: true });
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).not.toHaveBeenCalled();
+
+      // 2. iOS default ('system') on updated shell exposing transcribeSystemPcm -> calls transcribeSystemPcm without hotwords or Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }, { name: 'transcribeSystemPcm' }] }],
+      });
+      const newIos = await import('../src/voice-recognition-backend.js');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'AAA=', language: 'zh-Hans' });
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. Explicit 'builtin' on iOS (and default Android) dispatches to transcribePcm with hotwords
+      newIos.setVoiceRecognitionEngine('builtin');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'qwen result' });
+      expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).transcribePcm;
+      delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;
+    }
+  });
+
   it('allowlists ws_open_timeout alongside ready_timeout in formatRemoteVoiceFallbackReason', async () => {
     const { formatRemoteVoiceFallbackReason } = await import('../src/voice-recognition-backend.js');
     expect(formatRemoteVoiceFallbackReason('ws_open_timeout')).toBe('ws_open_timeout');
     expect(formatRemoteVoiceFallbackReason('ready_timeout')).toBe('ready_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_ticket_timeout')).toBe('ws_ticket_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_heartbeat_timeout')).toBe('ws_heartbeat_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_send_stalled')).toBe('ws_send_stalled');
+    expect(formatRemoteVoiceFallbackReason('network_offline')).toBe('network_offline');
+  });
+
+  it.each(['ios', 'android'] as const)(
+    'exposes getNativeHapticFeedback from StreamingSpeech on %s even when system speech engine is selected',
+    async (platform) => {
+      const performHaptic = vi.fn().mockResolvedValue(undefined);
+      Object.assign(bridges.streaming, { performHaptic });
+      try {
+        // When system engine is selected, speech recognizer points to @capgo/legacy while haptics stay on StreamingSpeech.
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => platform,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        });
+        const mod = await import('../src/voice-recognition-backend.js');
+        mod.setVoiceRecognitionEngine('system');
+        expect(mod.getNativeSpeechRecognition()).toBe(bridges.legacy);
+        expect(mod.getNativeHapticFeedback()).toBe(bridges.streaming);
+
+        // Web platform or missing StreamingSpeech plugin disables the bridge.
+        vi.resetModules();
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => 'web',
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        });
+        const webMod = await import('../src/voice-recognition-backend.js');
+        expect(webMod.getNativeHapticFeedback()).toBeNull();
+
+        vi.resetModules();
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => platform,
+          isPluginAvailable: () => false,
+        });
+        const noPluginMod = await import('../src/voice-recognition-backend.js');
+        expect(noPluginMod.getNativeHapticFeedback()).toBeNull();
+
+        // Older shell PluginHeaders omitting performHaptic must return null cleanly.
+        vi.resetModules();
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => platform,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'start' }, { name: 'stop' }] }],
+        });
+        const oldHeaderMod = await import('../src/voice-recognition-backend.js');
+        expect(oldHeaderMod.getNativeHapticFeedback()).toBeNull();
+      } finally {
+        delete (bridges.streaming as Record<string, unknown>).performHaptic;
+      }
+    },
+  );
+
+  it('calls StreamingSpeech.releaseAudioSession safely (including onlyIfIdle forwarding) and ignores UNIMPLEMENTED', async () => {
+    const releaseAudioSession = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('is not implemented'));
+    Object.assign(bridges.streaming, { releaseAudioSession });
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      const mod = await import('../src/voice-recognition-backend.js');
+      await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenNthCalledWith(1);
+
+      await expect(mod.releaseNativeAudioSession({ onlyIfIdle: true })).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenNthCalledWith(2, { onlyIfIdle: true });
+
+      await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenCalledTimes(3);
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).releaseAudioSession;
+    }
+  });
+
+  it('guards @capgo patch permission-pending start-stop-start lifecycle with per-start sessionToken', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const patchPath = path.resolve(import.meta.dirname, '../patches/@capgo+capacitor-speech-recognition+8.0.10.patch');
+    const patch = fs.readFileSync(patchPath, 'utf8');
+    // Busy guard covers permission-pending activeSessionToken
+    expect(patch).toContain('self.audioEngine.isRunning || self.recognitionTask != nil || self.usingSpeechAnalyzer || self.activeSessionToken != nil');
+    // Token allocated synchronously on main at start(), before requestRecordPermission
+    expect(patch).toContain('let sessionToken = UUID()');
+    expect(patch).toContain('self.activeSessionToken = sessionToken');
+    // stop() clears activeSessionToken on main before cleanup
+    expect(patch).toContain('self.isStoppingManually = true\n+            self.activeSessionToken = nil');
+    // Both permission denied & granted callbacks validate activeSessionToken == sessionToken before mutating/cleaning
+    expect(patch).toContain('guard self.activeSessionToken == sessionToken else');
+    expect(patch).toContain('guard self.activeSessionToken == sessionToken, !self.isStoppingManually else');
+    // Normal final / manual stop / silence / interruption emit explicit reason markers upon deactivation settlement
+    expect(patch).toContain('stopReason: "user_stop"');
+    expect(patch).toContain('stopReason: "final"');
+    expect(patch).toContain('stopReason: "no_speech"');
+    expect(patch).toContain('reason: "interrupted"');
+    expect(patch).toContain('"reason": "error"');
+    // Engine identity re-verified on main, fresh AVAudioEngine assigned before reset, foreground + Apple isBusy immediate deactivation semantics
+    expect(patch).toContain('self.audioEngine = AVAudioEngine()');
+    expect(patch).toContain('previousEngine.reset()');
+    expect(patch).toContain('UIApplication.willResignActiveNotification');
+    expect(patch).toContain('UIApplication.didEnterBackgroundNotification');
+    expect(patch).toContain('UIApplication.didBecomeActiveNotification');
+    expect(patch).toContain('AVAudioSession.interruptionNotification');
+    expect(patch).toContain('.AVAudioEngineConfigurationChange');
+    expect(patch).toContain('self.isAppBackgrounded');
+    expect(patch).toContain('deactivationNeedsConfirm');
+    expect(patch).toContain('AVAudioSession.ErrorCode.isBusy.rawValue');
+    expect(patch).not.toContain('DispatchWorkItem');
+    expect(patch).toContain('BackgroundTaskLease');
+    expect(patch).toContain('deactivateAudioSessionOnMain');
+    expect(patch).toContain('isNoSpeechError');
+    expect(patch).toContain('emitAudioLevel');
+  });
+
+  it('bounds releaseNativeAudioSession with timeout when native releaseAudioSession stalls', async () => {
+    vi.useFakeTimers();
+    const releaseAudioSession = vi.fn(() => new Promise<void>(() => {}));
+    Object.assign(bridges.streaming, { releaseAudioSession });
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      const mod = await import('../src/voice-recognition-backend.js');
+      let settled = false;
+      const p = mod.releaseNativeAudioSession(undefined, 200).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await p;
+      expect(settled).toBe(true);
+      expect(releaseAudioSession).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      delete (bridges.streaming as Record<string, unknown>).releaseAudioSession;
+    }
   });
 });

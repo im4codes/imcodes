@@ -12,7 +12,8 @@ describe('iOS AuthSessionPlugin ASWebAuthenticationSession hardening', () => {
   it('resolves active UIWindowScene key window fallback and rejects failed session.start()', () => {
     const source = readFileSync(AUTH_PLUGIN_PATH, 'utf8');
 
-    expect(source).toContain('session.prefersEphemeralWebBrowserSession = true');
+    expect(source).toContain('let prefersEphemeral = call.getBool("prefersEphemeral") ?? false');
+    expect(source).toContain('session.prefersEphemeralWebBrowserSession = prefersEphemeral');
     expect(source).toContain('if !session.start()');
     expect(source).toContain('self.session = nil');
     expect(source).toContain('call.reject("Failed to start authentication session")');
@@ -50,6 +51,8 @@ public protocol CAPBridgedPlugin {
 }
 public class CAPPluginCall: NSObject {
     public func getString(_ key: String) -> String? { nil }
+    public func getBool(_ key: String) -> Bool? { nil }
+    public func getDouble(_ key: String) -> Double? { nil }
     public func resolve(_ data: [String: Any] = [:]) {}
     public func reject(_ message: String) {}
 }
@@ -58,6 +61,7 @@ public protocol CAPBridgeProtocol: AnyObject {
 }
 open class CAPPlugin: NSObject {
     public var bridge: CAPBridgeProtocol?
+    public override init() { super.init() }
     public func notifyListeners(_ eventName: String, data: [String: Any]?) {}
 }
 `);

@@ -41,18 +41,30 @@ import { getTaskPairStore } from './store.js';
  * automation instead of staying inert.
  */
 export function resolveTaskPairEngineState(project: string | undefined, env: NodeJS.ProcessEnv = process.env): TaskPairEngineState {
+  const envOverride = env[TASK_PAIR_ENGINE_ENV]?.trim();
+  if (envOverride === 'pairs') return TASK_PAIR_DEFAULT_ENGINE;
+  if (envOverride === 'legacy') return 'off';
+  if (!project) return 'off';
+  const brainSettings = brainSupervisionSettings(project);
+  if (brainSettings?.nonDeveloperAutoCollaboration === 'off') {
+    return 'off';
+  }
+  if (brainSettings?.nonDeveloperAutoCollaboration === 'on') {
+    return (brainSettings.mode === SUPERVISION_MODE.SUPERVISED || brainSettings.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)
+      ? TASK_PAIR_DEFAULT_ENGINE
+      : 'off';
+  }
   const choice = explicitTaskPairEngineChoice(project, env);
   if (choice === 'pairs') return TASK_PAIR_DEFAULT_ENGINE;
   // A persisted/global legacy value is migration input only. It resolves to
   // inert/off rather than silently opting the project into marker supervision.
   if (choice === 'legacy') return 'off';
-  if (!project) return 'off';
   // No explicit engine choice anywhere: `pairs` only when the Brain has
   // explicitly turned automatic supervision on (mode supervised or
   // supervised_audit) -- that is the project opting in, even if only to
   // supervision and not to pairs by name. No saved snapshot, no Brain
   // session, or an explicit mode=off snapshot are all inert.
-  const mode = brainSupervisionSettings(project)?.mode;
+  const mode = brainSettings?.mode;
   if (mode === SUPERVISION_MODE.SUPERVISED || mode === SUPERVISION_MODE.SUPERVISED_AUDIT) {
     return TASK_PAIR_DEFAULT_ENGINE;
   }
@@ -92,10 +104,57 @@ export function resolveTaskPairEngine(project: string | undefined, env: NodeJS.P
 }
 
 /** The pair settings the owner saved on the project Brain's supervision settings, if any. */
-export function brainSupervisionSettings(project: string): Pick<SessionSupervisionSnapshot, 'mode' | 'pairEngine' | 'pairMaxConcurrency'> | undefined {
+export function brainSupervisionSettings(project: string): Pick<SessionSupervisionSnapshot, 'mode' | 'pairEngine' | 'pairMaxConcurrency' | 'nonDeveloperAutoCollaboration'> | undefined {
   const brain = listSessions().find((session: SessionRecord) => session.projectName === project && session.role === 'brain');
   const snapshot = brain ? extractSessionSupervisionSnapshot(brain.transportConfig ?? null) : null;
   return snapshot ?? undefined;
+}
+
+/**
+ * Authoritative pair-availability check for a known initiator Brain session
+ * record when the caller already loaded it (including lightweight unit-test
+ * harnesses where `listSessions()` may not be mocked). Enforces the exact
+ * canonical precedence: env override -> explicit Non-Developer ON intent ->
+ * Brain supervision snapshot `pairEngine` -> stored per-project setting ->
+ * available by default for a Brain session.
+ */
+export function isTaskPairsAvailableForBrainSession(
+  project: string | undefined,
+  brainSessionRecord?: Pick<SessionRecord, 'transportConfig'> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const envOverride = env[TASK_PAIR_ENGINE_ENV]?.trim();
+  if (envOverride === 'legacy') return false;
+  if (envOverride === 'pairs') return true;
+  const directSnapshot = brainSessionRecord
+    ? extractSessionSupervisionSnapshot(brainSessionRecord.transportConfig ?? null)
+    : null;
+  if (directSnapshot?.nonDeveloperAutoCollaboration === 'on'
+    && (directSnapshot.mode === SUPERVISION_MODE.SUPERVISED || directSnapshot.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)) {
+    return true;
+  }
+  if (directSnapshot?.pairEngine === 'legacy') return false;
+  if (directSnapshot?.pairEngine === 'pairs') return true;
+  if (!project) return true;
+  try {
+    const storeBrainSnapshot = brainSupervisionSettings(project);
+    if (storeBrainSnapshot?.nonDeveloperAutoCollaboration === 'on'
+      && (storeBrainSnapshot.mode === SUPERVISION_MODE.SUPERVISED || storeBrainSnapshot.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)) {
+      return true;
+    }
+    if (storeBrainSnapshot?.pairEngine === 'legacy') return false;
+    if (storeBrainSnapshot?.pairEngine === 'pairs') return true;
+  } catch {
+    // Store/session-list helper may be unavailable in lightweight mocked tests.
+  }
+  try {
+    const stored = getTaskPairStore().getProjectSettings(project).engine;
+    if (stored === 'legacy') return false;
+    if (stored === 'pairs') return true;
+  } catch {
+    // Store may not be initialized in lightweight unit tests.
+  }
+  return true;
 }
 
 /**
@@ -147,9 +206,13 @@ export function isPairsEngineProject(project: string | undefined): boolean {
  */
 export function isTaskPairsAvailable(project: string | undefined): boolean {
   if (!project) return false;
+  const envOverride = process.env[TASK_PAIR_ENGINE_ENV]?.trim();
+  if (envOverride === 'legacy') return false;
+  if (envOverride === 'pairs') return true;
+  if (resolveTaskPairEngineState(project) === 'pairs') return true;
   const choice = explicitTaskPairEngineChoice(project, process.env);
   if (choice === 'legacy') return false; // the owner explicitly rolled this project back: no pairs
-  if (choice === 'pairs' || resolveTaskPairEngineState(project) === 'pairs') return true;
+  if (choice === 'pairs') return true;
   return listSessions().some((session: SessionRecord) => session.projectName === project && session.role === 'brain');
 }
 

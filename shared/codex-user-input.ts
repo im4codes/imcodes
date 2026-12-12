@@ -2,8 +2,12 @@
 export const CODEX_USER_INPUT_METHOD = 'item/tool/requestUserInput';
 export const CODEX_DEFAULT_USER_INPUT_CONFIG = 'features.default_mode_request_user_input=true';
 export const INTERACTIVE_QUESTION_TOOL_NAME = 'AskUserQuestion';
+export const CODEX_ASYNC_QUESTION_PREFIX = 'codex-async-question:';
+export function isCodexAsyncQuestionId(id: unknown): id is string {
+  return typeof id === 'string' && id.startsWith(CODEX_ASYNC_QUESTION_PREFIX) && id.length > CODEX_ASYNC_QUESTION_PREFIX.length;
+}
 export const CODEX_USER_INPUT_INVALID_PARAMS = -32602;
-export const CODEX_USER_INPUT_GUIDANCE = 'When a user decision or clarification is needed, use request_user_input to present the question and choices in the IM.codes question dialog instead of asking only in plain text. Do not ask for confirmation when you can proceed safely without it.';
+export const CODEX_USER_INPUT_GUIDANCE = 'When a user decision or clarification is needed, use request_user_input (or request_user_input_async when you can continue without the answer) to present the question and choices in the IM.codes question dialog instead of asking only in plain text. Do not ask for confirmation when you can proceed safely without it.';
 
 export interface CodexUserInputQuestion {
   id: string;

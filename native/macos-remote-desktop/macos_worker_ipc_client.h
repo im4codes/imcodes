@@ -2,6 +2,7 @@
 #define IMCODES_MACOS_REMOTE_DESKTOP_MACOS_WORKER_IPC_CLIENT_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -320,6 +321,37 @@ struct PrivacyRequestFrame {
 
 /** Strict base64url (no padding) decode; false on any non-alphabet byte. */
 [[nodiscard]] bool DecodeBase64Url(std::string_view encoded, std::string* out);
+
+enum class UnlockReplyResolution {
+  kConfiguredOnly,
+  kTypeSecret,
+  kConsumedNoType,
+};
+
+/**
+ * Per-route unlock state correlating manual reveal replies by request_id so
+ * concurrent configuration queries (`reveal=false`) update availability without
+ * clearing or hijacking an in-flight manual unlock request.
+ */
+struct RouteUnlockState {
+  bool configured = false;
+  std::optional<std::uint64_t> pending_request_id;
+  std::optional<int> pending_input_epoch;
+  bool typed = false;
+  std::int64_t typed_at_ms = 0;
+  bool typed_succeeded = false;
+  std::vector<std::int64_t> attempts_ms;
+
+  bool ApplyConfigured(bool next_configured) noexcept;
+  void BeginManualAttempt(std::uint64_t request_id, int input_epoch,
+                          std::int64_t now_ms);
+  void CancelPending() noexcept;
+  [[nodiscard]] UnlockReplyResolution ResolveUnlockReply(
+      std::uint64_t reply_request_id, bool reply_configured,
+      bool reply_has_secret, bool has_control_authority,
+      int current_input_epoch, bool authority_alive, bool on_lock_screen,
+      bool* configured_changed) noexcept;
+};
 
 }  // namespace imcodes::remote_desktop::macos
 

@@ -743,13 +743,13 @@ describe('WsClient', () => {
     firstWs.send.mockClear();
 
     client.probeConnection();
-    // First watchdog window (8s): no pong yet — still on the same socket.
-    await vi.advanceTimersByTimeAsync(8_000);
+    // First watchdog window (2s): no pong yet — still on the same socket.
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(firstWs.readyState).toBe(MockWebSocket.OPEN);
     expect(lastWs).toBe(firstWs);
 
     // Second watchdog window also misses → force reconnect.
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(2_000);
     for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0);
 
     expect(firstWs.readyState).toBe(MockWebSocket.CLOSED);
@@ -757,6 +757,54 @@ describe('WsClient', () => {
 
     client.disconnect();
     vi.useRealTimers();
+  });
+
+  it('resumeConnection(true) forces reconnect after >10s stale pong and keeps healthy sockets alive when probe pong arrives within 2s', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Pong age <= 10s probes and stays connected when pong answers within 2s
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      const socket = lastWs!;
+      socket.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      client.resumeConnection(true);
+      expect(socket.readyState).toBe(MockWebSocket.OPEN);
+      expect(lastWs).toBe(socket);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      socket.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(socket.readyState).toBe(MockWebSocket.OPEN);
+      expect(lastWs).toBe(socket);
+
+      // 2. Pong age > 10s forces immediate reconnect on resumeConnection(true)
+      await vi.advanceTimersByTimeAsync(10_500);
+      client.resumeConnection(true);
+      expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastWs).not.toBe(socket);
+      client.disconnect();
+
+      // 3. probeConnection immediately tears down when pong age > 20s (2 * RESUME_FORCE_STALE_PONG_MS)
+      const client2 = new WsClient('http://localhost:8787', 'srv-1');
+      client2.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      const socket2 = lastWs!;
+      socket2.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+      await vi.advanceTimersByTimeAsync(20_500);
+      client2.probeConnection();
+      expect(socket2.readyState).toBe(MockWebSocket.CLOSED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastWs).not.toBe(socket2);
+      client2.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('probeConnection short-circuits when a recent pong already proved liveness', async () => {
@@ -2112,6 +2160,35 @@ describe('WsClient', () => {
       vi.useRealTimers();
     });
 
+    it('forwards includeSymlinkNames and isolates its single-flight key from plain fs.ls', async () => {
+      vi.useFakeTimers();
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      lastWs!.send.mockClear();
+
+      const plainId = client.fsListDir('~/.imcodes/projects', true, false);
+      const symId = client.fsListDir('~/.imcodes/projects', true, false, { includeSymlinkNames: true });
+      expect(symId).not.toBe(plainId);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const lsCalls = lastWs!.send.mock.calls
+        .map(([raw]) => JSON.parse(String(raw)))
+        .filter((msg) => msg.type === 'fs.ls');
+      expect(lsCalls).toHaveLength(2);
+      expect(lsCalls[0].includeSymlinkNames).toBeUndefined();
+      expect(lsCalls[1]).toMatchObject({
+        type: 'fs.ls',
+        path: '~/.imcodes/projects',
+        includeFiles: true,
+        includeMetadata: false,
+        includeSymlinkNames: true,
+      });
+      client.disconnect();
+      vi.useRealTimers();
+    });
+
     it('returns a unique UUID as requestId', async () => {
       const client = await connectClient();
       const id1 = client.fsListDir('/home/user/a');
@@ -2494,75 +2571,158 @@ describe('WsClient', () => {
   });
 
   describe('eager probe on interaction (zombie-socket recovery)', () => {
+    const BASE_SYSTEM_TIME = 1_700_000_000_000;
     const hasPingFrame = (ws: MockWebSocket) =>
       ws.send.mock.calls.some(([raw]) => (JSON.parse(String(raw)) as { type?: string }).type === 'ping');
+    const connectWithFakeTimers = async (): Promise<WsClient> => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_SYSTEM_TIME);
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      return client;
+    };
 
     it('probes the socket when subscribing after the liveness window lapses', async () => {
-      const client = await connectClient();
-      const events: Array<{ event?: string }> = [];
-      client.onMessage((m) => events.push(m as { event?: string }));
-      // Saw a pong long ago, socket still reports OPEN → classic zombie.
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        // Saw a pong inside the [18s, 20s] soft-probe window, socket still reports OPEN → classic zombie.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_zombie', false);
+        client.subscribeTerminal('deck_sub_zombie', false);
 
-      // A verification ping fires immediately instead of stalling until the
-      // heartbeat watchdog (~36s) or a manual tab switch.
-      expect(hasPingFrame(lastWs!)).toBe(true);
-      // And it's surfaced as a soft "probing", not a hard disconnect.
-      expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        // A verification ping fires immediately instead of stalling until the
+        // heartbeat watchdog (~36s) or a manual tab switch.
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        // And it's surfaced as a soft "probing", not a hard disconnect.
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does NOT probe when a recent pong already proved the socket alive', async () => {
-      const client = await connectClient();
-      const events: Array<{ event?: string }> = [];
-      client.onMessage((m) => events.push(m as { event?: string }));
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now(); // fresh
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now(); // fresh
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_healthy', false);
+        client.subscribeTerminal('deck_sub_healthy', false);
 
-      expect(hasPingFrame(lastWs!)).toBe(false);
-      expect(events.some((e) => e?.event === 'probing')).toBe(false);
+        expect(hasPingFrame(lastWs!)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does NOT probe immediately after connect (no pong observed yet)', async () => {
-      const client = await connectClient(); // _lastPongAt is still 0
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers(); // _lastPongAt is still 0
+      try {
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_fresh', false);
+        client.subscribeTerminal('deck_sub_fresh', false);
 
-      expect(hasPingFrame(lastWs!)).toBe(false);
+        expect(hasPingFrame(lastWs!)).toBe(false);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('holdTerminalRaw also recovers a stalled socket', async () => {
-      const client = await connectClient();
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      const release = client.holdTerminalRaw('deck_sub_shell');
-      expect(hasPingFrame(lastWs!)).toBe(true);
-      release();
+        const release = client.holdTerminalRaw('deck_sub_shell');
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
+        release();
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('sendTimelineHistoryRequest also recovers a stalled socket', async () => {
-      const client = await connectClient();
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      client.sendTimelineHistoryRequest('deck_sub_chat');
-      expect(hasPingFrame(lastWs!)).toBe(true);
+        client.sendTimelineHistoryRequest('deck_sub_chat');
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('enforces the [18_000, 20_000] soft-probe window and hard-reconnects past 20_000 ms without clock race', async () => {
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        const sock1 = lastWs!;
+
+        // Just below INTERACTION_PROBE_STALE_MS (18_000): no probe.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 17_999;
+        sock1.send.mockClear();
+        client.subscribeTerminal('deck_boundary_fresh', false);
+        expect(hasPingFrame(sock1)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
+
+        // At lower bound (18_000) and upper inclusive bound (20_000): soft-probes on the same socket.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 18_000;
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_lower', false);
+        expect(hasPingFrame(sock1)).toBe(true);
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(sock1.readyState).toBe(MockWebSocket.OPEN);
+
+        // Reset in-flight probe state, then check upper inclusive boundary (20_000) vs 1 ms past (20_001).
+        sock1.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_upper', false);
+        expect(hasPingFrame(sock1)).toBe(true);
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(sock1.readyState).toBe(MockWebSocket.OPEN);
+
+        // Advancing 1 ms past 20_000 reaches age 20_001 > 2 * RESUME_FORCE_STALE_PONG_MS → immediate teardown.
+        sock1.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
+        vi.setSystemTime(Date.now() + 1);
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_past', false);
+        expect(hasPingFrame(sock1)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
+        expect(sock1.readyState).toBe(MockWebSocket.CLOSED);
+
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('is a safe no-op when never connected', async () => {
@@ -2704,6 +2864,38 @@ describe('WsClient', () => {
       const client = await connectClient();
       lastWs!.send.mockClear();
       client.consumeCodexResetCredit('req-3', '');
+      expect(lastWs!.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('agy banked resets', () => {
+    it('sends agy.banked_resets.list, consume, and set_opt_in messages', async () => {
+      const client = await connectClient();
+      lastWs!.send.mockClear();
+
+      client.setAgyBankedResetsOptIn(true);
+      expect(JSON.parse(lastWs!.send.mock.calls[0]![0] as string)).toEqual({
+        type: 'agy.banked_resets.set_opt_in',
+        enabled: true,
+      });
+
+      client.listAgyBankedResets('agy-req-1');
+      expect(JSON.parse(lastWs!.send.mock.calls[1]![0] as string)).toEqual({
+        type: 'agy.banked_resets.list',
+        requestId: 'agy-req-1',
+      });
+
+      client.consumeAgyBankedReset('agy-req-2', 'rst_1', 'idem-agy-1');
+      expect(JSON.parse(lastWs!.send.mock.calls[2]![0] as string)).toEqual({
+        type: 'agy.banked_resets.consume',
+        requestId: 'agy-req-2',
+        creditId: 'rst_1',
+        idempotencyKey: 'idem-agy-1',
+      });
+
+      lastWs!.send.mockClear();
+      client.consumeAgyBankedReset('agy-req-3', '', 'idem-x');
+      client.consumeAgyBankedReset('agy-req-4', 'rst_1', '');
       expect(lastWs!.send).not.toHaveBeenCalled();
     });
   });
@@ -3334,7 +3526,9 @@ describe('WsClient', () => {
           } else {
             clientResume.notifyBackgrounded();
           }
-          await vi.advanceTimersByTimeAsync(25_000);
+          // Stay within 2 * RESUME_FORCE_STALE_PONG_MS (20s) while still crossing
+          // multiple RESUME_PROBE_TIMEOUT_MS (2s) and HEARTBEAT_MS (10s) windows.
+          await vi.advanceTimersByTimeAsync(12_000);
           setDocumentVisibility('visible');
           if (mode === 'native_backgrounded_visible_dom') {
             clientResume.notifyForegrounded();
@@ -3942,5 +4136,257 @@ describe('WsClient', () => {
         vi.useRealTimers();
       }
     });
+  });
+
+  describe('share ticket coverage snapshot', () => {
+    it('emits authoritative viewer role from /api/shares/ws-ticket claims on initial open and reconnect', async () => {
+      vi.useFakeTimers();
+      try {
+        const target = { kind: 'main' as const, serverId: 'srv-1', sessionName: 'deck_shared_brain' };
+        let ticketIndex = 0;
+        const responses = [
+          {
+            ticket: 't-init-viewer',
+            claims: {
+              type: 'share-ws-ticket',
+              sub: 'user-2',
+              jti: 'jti-1',
+              serverId: 'srv-1',
+              target,
+              snapshot: {
+                target,
+                effectiveRole: 'viewer',
+                historyCutoffAt: 0,
+                nextCoverageRecheckAt: null,
+                coveringShareIds: ['s-viewer'],
+                primaryShareId: 's-viewer',
+                authorizedAt: 1000,
+              },
+              issuedAt: 1000,
+              expiresAt: 31_000,
+            },
+          },
+          {
+            ticket: 't-reconnect-participant',
+            claims: {
+              type: 'share-ws-ticket',
+              sub: 'user-2',
+              jti: 'jti-2',
+              serverId: 'srv-1',
+              target,
+              snapshot: {
+                target,
+                effectiveRole: 'participant',
+                historyCutoffAt: 0,
+                nextCoverageRecheckAt: null,
+                coveringShareIds: ['s-part'],
+                primaryShareId: 's-part',
+                authorizedAt: 2000,
+              },
+              issuedAt: 2000,
+              expiresAt: 32_000,
+            },
+          },
+          {
+            ticket: 't-reconnect-downgraded-viewer',
+            claims: {
+              type: 'share-ws-ticket',
+              sub: 'user-2',
+              jti: 'jti-3',
+              serverId: 'srv-1',
+              target,
+              snapshot: {
+                target,
+                effectiveRole: 'viewer',
+                historyCutoffAt: 0,
+                nextCoverageRecheckAt: null,
+                coveringShareIds: ['s-viewer'],
+                primaryShareId: 's-viewer',
+                authorizedAt: 3000,
+              },
+              issuedAt: 3000,
+              expiresAt: 33_000,
+            },
+          },
+        ];
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => ({
+            ok: true,
+            json: async () => responses[Math.min(ticketIndex++, responses.length - 1)],
+          })),
+        );
+
+        const client = new WsClient('http://localhost:8787', 'srv-1', { shareTarget: target });
+        const roleEvents: Array<{ reason?: string; effectiveRole: string; target: unknown }> = [];
+        client.onMessage((msg) => {
+          if (msg.type === 'share.role_changed') {
+            roleEvents.push({ reason: msg.reason, effectiveRole: msg.effectiveRole, target: msg.target });
+          }
+        });
+
+        client.connect();
+        await vi.advanceTimersByTimeAsync(0);
+        const sock1 = lastWs!;
+        sock1.emit('open');
+        expect(client.getShareCoverageSnapshot()?.effectiveRole).toBe('viewer');
+        expect(roleEvents).toHaveLength(1);
+        expect(roleEvents[0]).toMatchObject({ reason: 'share-ticket-snapshot', effectiveRole: 'viewer', target });
+
+        // Reconnect #1 gets participant ticket -> open emits participant
+        sock1.emit('close', { code: 1006, reason: 'drop-1' });
+        await vi.advanceTimersByTimeAsync(2_000);
+        const sock2 = lastWs!;
+        expect(sock2).not.toBe(sock1);
+        sock2.emit('open');
+        expect(client.getShareCoverageSnapshot()?.effectiveRole).toBe('participant');
+        expect(roleEvents[1]).toMatchObject({ reason: 'share-ticket-snapshot', effectiveRole: 'participant', target });
+
+        // Reconnect #2 during participant->viewer downgrade gets viewer ticket -> emits viewer even without WsBridge share.role_changed
+        sock2.emit('close', { code: 1006, reason: 'drop-2' });
+        await vi.advanceTimersByTimeAsync(2_000);
+        const sock3 = lastWs!;
+        expect(sock3).not.toBe(sock2);
+        sock3.emit('open');
+        expect(client.getShareCoverageSnapshot()?.effectiveRole).toBe('viewer');
+        expect(roleEvents[2]).toMatchObject({ reason: 'share-ticket-snapshot', effectiveRole: 'viewer', target });
+
+        client.disconnect();
+        expect(client.getShareCoverageSnapshot()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ignores mismatched or legacy ws-ticket responses lacking matching claims.snapshot', async () => {
+      vi.useFakeTimers();
+      try {
+        const target = { kind: 'main' as const, serverId: 'srv-1', sessionName: 'deck_shared_brain' };
+        let call = 0;
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => ({
+            ok: true,
+            json: async () => (call++ === 0
+              ? { ticket: 't-legacy' }
+              : {
+                  ticket: 't-mismatch',
+                  claims: {
+                    type: 'share-ws-ticket',
+                    sub: 'user-2',
+                    jti: 'jti-x',
+                    serverId: 'srv-other',
+                    target: { kind: 'main', serverId: 'srv-other', sessionName: 'deck_shared_brain' },
+                    snapshot: {
+                      target: { kind: 'main', serverId: 'srv-other', sessionName: 'deck_shared_brain' },
+                      effectiveRole: 'participant',
+                      historyCutoffAt: 0,
+                      nextCoverageRecheckAt: null,
+                      coveringShareIds: ['s-x'],
+                      primaryShareId: 's-x',
+                      authorizedAt: 1000,
+                    },
+                    issuedAt: 1000,
+                    expiresAt: 31_000,
+                  },
+                }),
+          })),
+        );
+
+        const client = new WsClient('http://localhost:8787', 'srv-1', { shareTarget: target });
+        const roleEvents: unknown[] = [];
+        client.onMessage((msg) => {
+          if (msg.type === 'share.role_changed') roleEvents.push(msg);
+        });
+
+        client.connect();
+        await vi.advanceTimersByTimeAsync(0);
+        lastWs!.emit('open');
+        expect(client.getShareCoverageSnapshot()).toBeNull();
+        expect(roleEvents).toEqual([]);
+
+        lastWs!.emit('close', { code: 1006, reason: 'drop' });
+        await vi.advanceTimersByTimeAsync(2_000);
+        lastWs!.emit('open');
+        expect(client.getShareCoverageSnapshot()).toBeNull();
+        expect(roleEvents).toEqual([]);
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it('delivers decoded terminal.raw_replay bytes to matching session listeners', async () => {
+    const client = await connectClient();
+    const received: string[] = [];
+    const emptyCalls: number[] = [];
+    const unsub = client.onTerminalRawReplay('deck_shell_1', (bytes) => {
+      emptyCalls.push(bytes.byteLength);
+      received.push(new TextDecoder().decode(bytes));
+    });
+
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_1',
+        data: btoa('HELLO_REPLAY\r\n'),
+        requestId: 'req-1',
+      }),
+    });
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_other',
+        data: btoa('WRONG_SESSION'),
+      }),
+    });
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_1',
+        data: '',
+      }),
+    });
+
+    expect(received).toEqual(['HELLO_REPLAY\r\n', '']);
+    expect(emptyCalls).toEqual([14, 0]);
+    unsub();
+    client.disconnect();
+  });
+
+  it('flushes pending staggered terminal.subscribe BEFORE terminal.snapshot_request on multi-window reconnect (P0 #2)', async () => {
+    const client = await connectClient();
+    vi.useFakeTimers();
+    try {
+      client.subscribeTerminal('deck_reconn_1', true);
+      client.subscribeTerminal('deck_reconn_2', true);
+      client.subscribeTerminal('deck_reconn_3', true);
+      await vi.advanceTimersByTimeAsync(200);
+
+      // Simulate socket drop + reconnect
+      lastWs!.emit('close', { code: 1006, reason: 'network_drop' });
+      await vi.advanceTimersByTimeAsync(2_000);
+      lastWs!.emit('open');
+      lastWs!.send.mockClear();
+
+      // Reconnecting views immediately ask for snapshots (governed by 60ms stagger vs 90ms subscribe stagger)
+      client.sendSnapshotRequest('deck_reconn_1');
+      client.sendSnapshotRequest('deck_reconn_2');
+      client.sendSnapshotRequest('deck_reconn_3');
+      await vi.advanceTimersByTimeAsync(300);
+
+      const sent = lastWs!.send.mock.calls.map((c) => JSON.parse(c[0] as string) as { type: string; session?: string; sessionName?: string; raw?: boolean });
+      for (const s of ['deck_reconn_1', 'deck_reconn_2', 'deck_reconn_3']) {
+        const subIdx = sent.findIndex((m) => m.type === 'terminal.subscribe' && m.session === s && m.raw === true);
+        const snapIdx = sent.findIndex((m) => m.type === 'terminal.snapshot_request' && m.sessionName === s);
+        expect(subIdx).toBeGreaterThan(-1);
+        expect(snapIdx).toBeGreaterThan(subIdx);
+      }
+
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

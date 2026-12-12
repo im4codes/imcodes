@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,20 +15,129 @@ describe('release workflows use the validated notarization result once', () => {
       const workflow = parse(readSource(file));
       const steps = Object.values(workflow.jobs as Record<string, { steps?: Array<{ name?: string; run?: string }> }>)
         .flatMap((job) => job.steps ?? [])
-        .filter((step) => step.name === 'Build and notarize the aiDesk application bundle'
-          || step.name === 'Build, sign and notarize the aiDesk disk image');
-      expect(steps).toHaveLength(2);
+        .filter((step) => typeof step.run === 'string'
+          && /^\s*node scripts\/macos-release-signing\.mjs notarize "\$(APP|DMG)"$/m.test(step.run));
+      expect(steps.length).toBeGreaterThanOrEqual(1);
       for (const step of steps) {
         expect(step.run).toMatch(/^\s*set -euo pipefail$/m);
-        expect(step.run).toMatch(/^\s*node scripts\/macos-release-signing\.mjs notarize "\$(APP|DMG)"$/m);
         // That command returns only after acceptance, staple AND validation.
         // A second, un-retried validate crosses CloudKit again and can fail an
         // already validated release with NSURLErrorDomain -1005 / exit 68.
         expect(step.run).not.toMatch(/^\s*xcrun stapler validate\b/m);
         expect(step.run).not.toMatch(/\|\|\s*true|continue-on-error/);
       }
+      const combinedRun = steps.map((step) => step.run ?? '').join('\n');
+      expect(combinedRun).toMatch(/^\s*node scripts\/macos-release-signing\.mjs notarize "\$APP"$/m);
+      expect(combinedRun).toMatch(/^\s*node scripts\/macos-release-signing\.mjs notarize "\$DMG"$/m);
+      const appIdx = combinedRun.indexOf('notarize "$APP"');
+      const dmgBuildIdx = combinedRun.indexOf('build-aidesk-app.mjs dmg');
+      const dmgNotarizeIdx = combinedRun.indexOf('notarize "$DMG"');
+      expect(appIdx).toBeGreaterThanOrEqual(0);
+      expect(dmgBuildIdx).toBeGreaterThan(appIdx);
+      expect(dmgNotarizeIdx).toBeGreaterThan(dmgBuildIdx);
     },
   );
+
+  it('ci.yml overlaps standalone imcodes-node-macos notarization through DMG and joins both on failure', async () => {
+    const { spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const workflow = parse(readSource('.github/workflows/ci.yml'));
+    const steps = Object.values(workflow.jobs as Record<string, { steps?: Array<{ name?: string; run?: string }> }>)
+      .flatMap((job) => job.steps ?? [])
+      .filter((step) => typeof step.run === 'string'
+        && /^\s*node scripts\/macos-release-signing\.mjs notarize "\$(APP|DMG)"$/m.test(step.run));
+    expect(steps).toHaveLength(1);
+    const stepRun = steps[0].run!;
+
+    const runScenario = (mode: 'overlap' | 'app_fail' | 'dmg_fail' | 'node_fail') => {
+      const root = mkdtempSync(join(tmpdir(), `imcodes-ci-notary-shell-${mode}-`));
+      try {
+        const binDir = join(root, 'bin');
+        mkdirSync(binDir, { recursive: true });
+        const traceFile = join(root, 'trace.log');
+        const dmgStartedFlag = join(root, 'dmg-started');
+        const nodeJoinedFlag = join(root, 'node-joined');
+        const stubNode = join(binDir, 'node');
+        writeFileSync(
+          stubNode,
+          `#!/usr/bin/env bash
+set -euo pipefail
+cmd="$*"
+if [[ "$cmd" == *"build-aidesk-app.mjs dmg"* ]]; then
+  echo "dmg-build" >> "${traceFile}"
+  echo "dist-node-exe/aiDesk.dmg"
+  exit 0
+fi
+if [[ "$cmd" == *"dist-node-exe/imcodes-node-macos"* ]]; then
+  echo "node-start" >> "${traceFile}"
+  if [[ "${mode}" == "overlap" ]]; then
+    for _ in $(seq 1 100); do
+      [[ -f "${dmgStartedFlag}" ]] && break
+      sleep 0.01
+    done
+    [[ -f "${dmgStartedFlag}" ]] || { echo "node finished before dmg started" >&2; exit 9; }
+  else
+    sleep 0.12
+  fi
+  echo "joined" > "${nodeJoinedFlag}"
+  echo "node-end" >> "${traceFile}"
+  [[ "${mode}" == "node_fail" ]] && exit 3
+  exit 0
+fi
+if [[ "$cmd" == *"aiDesk.to by IM.codes.app"* ]]; then
+  echo "app-notarize" >> "${traceFile}"
+  [[ "${mode}" == "app_fail" ]] && exit 1
+  exit 0
+fi
+if [[ "$cmd" == *"aiDesk.dmg"* ]]; then
+  : > "${dmgStartedFlag}"
+  echo "dmg-notarize" >> "${traceFile}"
+  [[ "${mode}" == "dmg_fail" ]] && exit 2
+  exit 0
+fi
+exit 99
+`,
+          'utf8',
+        );
+        chmodSync(stubNode, 0o755);
+        const result = spawnSync('bash', ['-c', stepRun], {
+          cwd: root,
+          env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+          encoding: 'utf8',
+        });
+        return {
+          status: result.status,
+          trace: readSource(traceFile).trim().split('\n'),
+          nodeJoined: mkdtempSync !== undefined && (() => {
+            try { readFileSync(nodeJoinedFlag); return true; } catch { return false; }
+          })(),
+        };
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    const overlap = runScenario('overlap');
+    expect(overlap.status).toBe(0);
+    expect(overlap.nodeJoined).toBe(true);
+    expect(overlap.trace.indexOf('app-notarize')).toBeLessThan(overlap.trace.indexOf('dmg-build'));
+    expect(overlap.trace.indexOf('dmg-build')).toBeLessThan(overlap.trace.indexOf('dmg-notarize'));
+    expect(overlap.trace.indexOf('dmg-notarize')).toBeLessThan(overlap.trace.indexOf('node-end'));
+
+    const appFail = runScenario('app_fail');
+    expect(appFail.status).toBe(1);
+    expect(appFail.nodeJoined).toBe(true);
+    expect(appFail.trace).not.toContain('dmg-build');
+    expect(appFail.trace).not.toContain('dmg-notarize');
+
+    const dmgFail = runScenario('dmg_fail');
+    expect(dmgFail.status).toBe(2);
+    expect(dmgFail.nodeJoined).toBe(true);
+
+    const nodeFail = runScenario('node_fail');
+    expect(nodeFail.status).toBe(3);
+    expect(nodeFail.nodeJoined).toBe(true);
+    expect(nodeFail.trace).toContain('dmg-notarize');
+  });
 });
 
 describe('notarization gate under CloudKit validation failures', () => {

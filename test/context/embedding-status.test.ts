@@ -94,7 +94,7 @@ describe('getEmbeddingStatus — local sticky-disabled', () => {
 
     const status = getEmbeddingStatus();
     expect(status.state).toBe('unavailable');
-    expect(status.reason).toBe('MODULE_NOT_FOUND');
+    expect(status.reason).toBe('MODULE_NOT_FOUND: @huggingface/transformers');
   });
 
   it('reports `fallback` with the local reason when local is dead but server fallback is still eligible', async () => {

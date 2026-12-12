@@ -16,18 +16,24 @@ import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { MEMORY_WS } from '../../shared/memory-ws.js';
+import { activeUserAnswer, isActorOwnerQuery } from './helpers/user-status.js';
 
 // ── Hoisted auth mock ────────────────────────────────────────────────────
 
 const mockResolveServerRole = vi.fn<() => Promise<string>>();
 const mockResolveServerMemberAccessOrShareDeny = vi.fn();
+const mockResolveAuthOutcomeFresh = vi.fn<() => Promise<{ auth: { userId: string; role: string } | null; denied?: string }>>();
 
 vi.mock('../src/security/authorization.js', () => ({
+  authFailureResponse: (c: { json: (body: unknown, status: number) => Response }, res: { denied?: string }) => (
+    res.denied ? c.json({ error: res.denied }, 403) : c.json({ error: 'unauthorized' }, 401)
+  ),
   requireAuth: () => async (c: { set: (key: string, value: string) => void }, next: () => Promise<void>) => {
     c.set('userId', 'user-1');
     c.set('role', 'member');
     await next();
   },
+  resolveAuthOutcomeFresh: (...args: unknown[]) => mockResolveAuthOutcomeFresh(...args as []),
   resolveServerRole: (...args: unknown[]) => mockResolveServerRole(...args as []),
 }));
 
@@ -61,13 +67,22 @@ class MockWs extends EventEmitter {
 // ── Test scaffolding ─────────────────────────────────────────────────────
 
 function makeDb(overrides: Partial<Database> = {}): Database {
+  const customQueryOne = overrides.queryOne;
   return {
-    queryOne: async () => null,
     query: async () => [],
     execute: async () => ({ changes: 0 }),
     exec: async () => {},
     close: async () => {},
     ...overrides,
+    queryOne: async <T>(sql: string, params?: unknown[]) => {
+      if (customQueryOne) {
+        const res = await customQueryOne<T>(sql, params);
+        if (res !== null && res !== undefined) return res;
+      }
+      const statusAns = activeUserAnswer(sql);
+      if (statusAns !== undefined) return statusAns as T;
+      return null as T;
+    },
   } as unknown as Database;
 }
 
@@ -75,6 +90,8 @@ function makeProjectionRow(input: {
   id: string;
   serverId: string;
   projectId?: string;
+  scope?: string;
+  userId?: string;
   summary?: string | null;
   contentJson?: Record<string, unknown>;
   sourceEventIds?: string[];
@@ -82,6 +99,8 @@ function makeProjectionRow(input: {
   return {
     id: input.id,
     server_id: input.serverId,
+    scope: input.scope ?? 'personal',
+    user_id: input.userId ?? 'user-1',
     project_id: input.projectId ?? 'repo-1',
     source_event_ids_json: input.sourceEventIds ?? [`evt-${input.id}`],
     summary: input.summary === undefined ? `authorized projection ${input.id}` : input.summary,
@@ -157,6 +176,7 @@ describe('GET /api/memory/projection-owner', () => {
     vi.clearAllMocks();
     mockResolveServerRole.mockResolvedValue('owner');
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveAuthOutcomeFresh.mockResolvedValue({ auth: { userId: 'user-1', role: 'member' } });
   });
   afterEach(() => WsBridge.getAll().clear());
 
@@ -200,6 +220,36 @@ describe('GET /api/memory/projection-owner', () => {
     const body = await res.json() as { error: string };
     expect(body.error).toBe('not_found');
   });
+
+  it('404s when the actor or origin server owner is disabled', async () => {
+    const db = makeDb({
+      queryOne: async <T>(sql: string) => {
+        if (isActorOwnerQuery(sql)) {
+          return { actor_status: 'active', owner_status: 'disabled' } as T;
+        }
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          return {
+            id: 'proj-shared-disabled-owner',
+            server_id: 'srv-owner',
+            scope: 'project_shared',
+            enterprise_id: 'team-1',
+            workspace_id: 'ws-1',
+            user_id: 'other-user',
+            project_id: 'repo-1',
+            status: 'active',
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'member' } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+    const res = await app.request('/api/memory/projection-owner?projectionId=proj-shared-disabled-owner&projectId=repo-1');
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'not_found' });
+  });
 });
 
 // ── memory/sources (pod-sticky proxy) ─────────────────────────────────────
@@ -211,6 +261,7 @@ describe('GET /api/memory/sources', () => {
     vi.clearAllMocks();
     mockResolveServerRole.mockResolvedValue('owner');
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveAuthOutcomeFresh.mockResolvedValue({ auth: { userId: 'user-1', role: 'member' } });
     serverId = `test-mem-${Math.random().toString(36).slice(2)}`;
   });
   afterEach(() => WsBridge.getAll().clear());
@@ -231,32 +282,296 @@ describe('GET /api/memory/sources', () => {
     expect(body.error).toBe('projection_id_required');
   });
 
-  it('403s when the caller does not own the serverId', async () => {
+  it('403s when the caller does not own the serverId for a personal projection', async () => {
     mockResolveServerRole.mockResolvedValue('none');
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
-    const app = await buildTestApp(makeDb());
+    const app = await buildTestApp(makeDbWithProjection(makeProjectionRow({ id: 'proj-1', serverId })));
     const res = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-1&projectId=repo-1`);
     expect(res.status).toBe(403);
   });
 
-  it('403s with share-direct-surface-denied for share-only callers before daemon/projection lookup', async () => {
+  it('403s with share-direct-surface-denied for share-only callers on a personal projection before daemon dispatch', async () => {
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({
       ok: false,
       reason: 'share-direct-surface-denied',
     });
-    const queryOne = vi.fn();
     const bridge = WsBridge.get(serverId);
     const daemon = new MockWs();
     await authDaemon(bridge, daemon, makeDb());
     daemon.sent.length = 0;
-    const app = await buildTestApp(makeDb({ queryOne }));
+    const app = await buildTestApp(makeDbWithProjection(makeProjectionRow({ id: 'proj-1', serverId })));
 
     const res = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-1&projectId=repo-1`);
 
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ error: 'forbidden', reason: 'share-direct-surface-denied' });
-    expect(queryOne).not.toHaveBeenCalled();
     expect(daemon.sent.some((message) => message.includes(MEMORY_WS.GET_SOURCES_REQUEST))).toBe(false);
+  });
+
+  it('returns uniform 404 for missing, mismatched, or unauthorized projections even without device access', async () => {
+    mockResolveServerRole.mockResolvedValue('none');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    await authDaemon(bridge, daemon, makeDb());
+    daemon.sent.length = 0;
+    const app = await buildTestApp(makeDbWithProjection(makeProjectionRow({
+      id: 'proj-shared-only',
+      serverId,
+      projectId: 'repo-1',
+      scope: 'project_shared',
+      userId: 'other-colleague',
+    })));
+
+    const missingRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=does-not-exist&projectId=repo-1`);
+    const wrongProjectRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-only&projectId=repo-other`);
+    const wrongServerRes = await app.request(`/api/memory/sources?serverId=${serverId}-other&projectionId=proj-shared-only&projectId=repo-1`);
+    const unauthSharedRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-only&projectId=repo-1`);
+
+    for (const r of [missingRes, wrongProjectRes, wrongServerRes, unauthSharedRes]) {
+      expect(r.status).toBe(404);
+      expect(await r.json()).toEqual({ error: 'not_found' });
+    }
+    expect(daemon.sent.some((message) => message.includes(MEMORY_WS.GET_SOURCES_REQUEST))).toBe(false);
+  });
+
+  it('rejects private/personal rows when caller lacks server access and 404s unrecognized user_private scope without WS dispatch', async () => {
+    mockResolveServerRole.mockResolvedValue('none');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    await authDaemon(bridge, daemon, makeDb());
+    daemon.sent.length = 0;
+    const db = makeDb({
+      queryOne: async <T>(sql: string, params: unknown[] = []) => {
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          const scope = params[0] === 'proj-personal-priv' ? 'personal' : 'user_private';
+          return {
+            id: String(params[0]),
+            server_id: serverId,
+            scope,
+            user_id: 'user-1',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-up-1'],
+            summary: 'Private summary',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 123,
+          } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+
+    const personalRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-personal-priv&projectId=repo-1`);
+    expect(personalRes.status).toBe(403);
+    const legacyPrivRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-user-priv&projectId=repo-1`);
+    expect(legacyPrivRes.status).toBe(404);
+    expect(daemon.sent.some((m) => m.includes(MEMORY_WS.GET_SOURCES_REQUEST))).toBe(false);
+  });
+
+  it('routes authorized non-personal shared projections across servers without device ownership (online, share-only, offline fallback, and mid-flight revocation)', async () => {
+    mockResolveServerRole.mockResolvedValue('none');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    await authDaemon(bridge, daemon, makeDb());
+    expect(bridge.isDaemonConnected()).toBe(true);
+
+    let activePhase: 'authorized' | 'revoked' | 'downgraded_personal' = 'authorized';
+    const db = makeDb({
+      queryOne: async <T>(sql: string, params: unknown[] = []) => {
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          if (activePhase === 'revoked') return null as T;
+          if (params[0] !== 'proj-shared-xdev' || params[1] !== 'repo-1' || params[2] !== serverId) return null as T;
+          return {
+            id: 'proj-shared-xdev',
+            server_id: serverId,
+            scope: activePhase === 'downgraded_personal' ? 'personal' : 'project_shared',
+            enterprise_id: 'team-xdev',
+            workspace_id: 'ws-xdev',
+            user_id: 'other-colleague',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-sx-1'],
+            summary: 'Shared architectural decision',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 456,
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'member' } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+
+    // 1. Authorized non-personal shared projection routes to colleague originServerId and returns sources
+    const waitReq = () => new Promise<{ requestId: string; expectedScope?: string; expectedUserId?: string; expectedEnterpriseId?: string }>((resolve) => {
+      const idx = daemon.sent.length;
+      const tick = () => {
+        const sent = daemon.sent.slice(idx).find((s) => s.includes(MEMORY_WS.GET_SOURCES_REQUEST));
+        if (sent) resolve(JSON.parse(sent));
+        else setImmediate(tick);
+      };
+      tick();
+    });
+
+    let reqPromise = waitReq();
+    let resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    let sentFrame = await reqPromise;
+    expect(sentFrame.expectedScope).toBe('project_shared');
+    expect(sentFrame.expectedUserId).toBe('other-colleague');
+    expect(sentFrame.expectedEnterpriseId).toBe('team-xdev');
+
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'cross-daemon shared raw source', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const okRes = await resPromise;
+    expect(okRes.status).toBe(200);
+    await expect(okRes.json()).resolves.toMatchObject({
+      status: 'ok',
+      originServerId: serverId,
+      projectionId: 'proj-shared-xdev',
+      sources: [expect.objectContaining({ content: 'cross-daemon shared raw source' })],
+    });
+
+    // 2. Also permitted when caller happens to hold a collaborative tab share on origin server
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'share-direct-surface-denied' });
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'tab-share plus shared-team allowed', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    expect((await resPromise).status).toBe(200);
+
+    // 3. Mid-flight downgrade to personal scope without device access fails closed with 404 (leaks zero sources)
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    activePhase = 'downgraded_personal';
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'MUST_NOT_LEAK', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const downgradedRes = await resPromise;
+    expect(downgradedRes.status).toBe(404);
+    expect(await downgradedRes.json()).toEqual({ error: 'not_found' });
+
+    // 4. Mid-flight revocation fails closed with 404 (leaks zero sources)
+    activePhase = 'authorized';
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    activePhase = 'revoked';
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'MUST_NOT_LEAK_REVOKED', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const revokedRes = await resPromise;
+    expect(revokedRes.status).toBe(404);
+    expect(await revokedRes.json()).toEqual({ error: 'not_found' });
+
+    // 5. Mid-flight credential / user disable while awaiting WS reply fails closed (uncached auth re-check)
+    activePhase = 'authorized';
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`, {
+      headers: { Authorization: 'Bearer fake-jwt' },
+    });
+    sentFrame = await reqPromise;
+    mockResolveAuthOutcomeFresh.mockResolvedValueOnce({ auth: null, denied: 'account_disabled' });
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'MUST_NOT_LEAK_DISABLED_CRED', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const credDeniedRes = await resPromise;
+    expect(credDeniedRes.status).toBe(403);
+    const credDeniedBody = await credDeniedRes.text();
+    expect(credDeniedBody).toContain('account_disabled');
+    expect(credDeniedBody).not.toContain('MUST_NOT_LEAK_DISABLED_CRED');
+  });
+
+  it('blocks disabled origin-server owners on both online dispatch and offline fallback summary', async () => {
+    WsBridge.get(serverId);
+    const db = makeDb({
+      queryOne: async <T>(sql: string, params: unknown[] = []) => {
+        if (isActorOwnerQuery(sql)) {
+          return { actor_status: 'active', owner_status: 'disabled' } as T;
+        }
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          if (params[0] !== 'proj-disabled-owner' || params[2] !== serverId) return null as T;
+          return {
+            id: 'proj-disabled-owner',
+            server_id: serverId,
+            scope: 'project_shared',
+            enterprise_id: 'team-xdev',
+            workspace_id: 'ws-xdev',
+            user_id: 'other-colleague',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-do-1'],
+            summary: 'MUST_NOT_RETURN_OFFLINE_FALLBACK',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 456,
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'member' } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+
+    const offlineRes = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-disabled-owner&projectId=repo-1`);
+    expect(offlineRes.status).toBe(404);
+    const offlineText = await offlineRes.text();
+    expect(offlineText).not.toContain('MUST_NOT_RETURN_OFFLINE_FALLBACK');
   });
 
   it('409s when no daemon is connected for the target serverId', async () => {
@@ -290,11 +605,26 @@ describe('GET /api/memory/sources', () => {
   });
 
   it('does not allow team membership to authorize personal projection rows', async () => {
-    let projectionSql = '';
     const db = makeDb({
       queryOne: async <T>(sql: string) => {
         if (sql.toLowerCase().includes('from shared_context_projections')) {
-          projectionSql = sql;
+          return {
+            id: 'foreign-personal-proj',
+            server_id: serverId,
+            scope: 'personal',
+            enterprise_id: 'ent-1',
+            user_id: 'other-user',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-foreign'],
+            summary: 'Private note',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 123,
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'owner' } as T;
         }
         return null as T;
       },
@@ -303,7 +633,6 @@ describe('GET /api/memory/sources', () => {
 
     const res = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=foreign-personal-proj&projectId=repo-1`);
     expect(res.status).toBe(404);
-    expect(projectionSql).toContain("OR (scope <> 'personal' AND EXISTS");
   });
 
   it('proxies the request to the daemon and returns the response', async () => {

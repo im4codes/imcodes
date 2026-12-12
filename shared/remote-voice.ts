@@ -1,4 +1,10 @@
 import { maskTtsApiKey, validateTtsBaseUrl, type TtsBaseUrlValidationResult } from './tts-config.js';
+import {
+  formatVoiceHotwordsContext,
+  sanitizeRemoteVoiceHotwords,
+  stripVoiceHotwordHallucination,
+  type CompiledVoiceHotwords,
+} from './voice-hotwords.js';
 
 export const REMOTE_VOICE_WS_PATH = '/api/ws/voice-relay';
 export const REMOTE_VOICE_API_PREFIX = '/api/voice';
@@ -64,6 +70,8 @@ export interface RemoteVoiceProviderInfo {
   isOwnDevice: boolean;
   customNickname?: string | null;
 }
+
+export { formatVoiceHotwordsContext, sanitizeRemoteVoiceHotwords };
 
 export type RemoteVoiceServerAsrSource = 'admin' | 'env';
 
@@ -147,6 +155,8 @@ export type RemoteVoiceSessionStartFrame = {
   targetDeviceId: string;
   locale?: string;
   sampleRate: number;
+  hotwords?: string[];
+  allowSharedHotwords?: boolean;
 };
 
 export type RemoteVoiceSessionAudioFrame = {
@@ -189,7 +199,7 @@ export type RemoteVoiceInboundFrame =
   | RemoteVoicePingFrame;
 
 export type RemoteVoiceForwardedToProviderFrame =
-  | { type: 'voice.session.start'; sessionId: string; locale?: string; sampleRate: number }
+  | { type: 'voice.session.start'; sessionId: string; locale?: string; sampleRate: number; hotwords?: string[] }
   | RemoteVoiceSessionAudioFrame
   | RemoteVoiceSessionStopFrame
   | RemoteVoiceSessionAbortFrame;
@@ -544,6 +554,13 @@ export function parseRemoteVoiceInboundFrame(
         }
         locale = cleanLocale;
       }
+      const parsedHotwords = sanitizeRemoteVoiceHotwords(rec.hotwords);
+      if (!parsedHotwords.ok) {
+        return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: parsedHotwords.message };
+      }
+      if (rec.allowSharedHotwords !== undefined && typeof rec.allowSharedHotwords !== 'boolean') {
+        return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid allowSharedHotwords' };
+      }
       return {
         ok: true,
         frame: {
@@ -552,6 +569,8 @@ export function parseRemoteVoiceInboundFrame(
           targetDeviceId,
           ...(locale ? { locale } : {}),
           sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+          ...(parsedHotwords.hotwords ? { hotwords: parsedHotwords.hotwords } : {}),
+          ...(rec.allowSharedHotwords === true ? { allowSharedHotwords: true } : {}),
         },
       };
     }
@@ -851,17 +870,105 @@ function collapseRunsForPeriod(chars: string[], period: number): { next: string[
   return { next: out, changed: true };
 }
 
+const ASR_CONTROL_TAG_RE = /(?:(?<![A-Za-z0-9_])language[ \t\r\n]+[A-Za-z0-9_-]+[ \t\r\n]*)?<asr_text>|<\|[^|>\r\n]{1,48}\|>/g;
+
+/**
+ * Strip Qwen3-ASR control prefixes/tags (e.g. `language None<asr_text>`,
+ * `language\nChinese<asr_text>`, standalone `<asr_text>`, `<|endoftext|>`)
+ * while leaving ordinary words such as `"the language model"` untouched.
+ */
+export function stripAsrControlTags(text: string): string {
+  if (!text) return '';
+  return text.replace(ASR_CONTROL_TAG_RE, '').trim();
+}
+
+/**
+ * Sanitize an ASR transcript with control-tag removal, pre-loop hotword hallucination
+ * stripping, runaway repetition collapse, and a post-loop hotword hallucination check.
+ */
+export function sanitizeVoiceTranscriptWithHotwords(
+  rawText: string,
+  hotwords?: Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'> | readonly string[] | null,
+  options?: { silentAudio?: boolean },
+): string {
+  const tagsStripped = stripAsrControlTags(rawText);
+  if (!tagsStripped) return '';
+  let hasHotwords = false;
+  if (Array.isArray(hotwords)) {
+    hasHotwords = hotwords.length > 0;
+  } else if (hotwords) {
+    const compiled = hotwords as Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'>;
+    hasHotwords = (compiled.terms?.length ?? 0) > 0
+      || (compiled.asrTerms?.length ?? 0) > 0
+      || (compiled.replacements?.length ?? 0) > 0;
+  }
+  const preHallucination = hasHotwords
+    ? stripVoiceHotwordHallucination(tagsStripped, hotwords, options)
+    : tagsStripped;
+  if (!preHallucination) return '';
+  const loopSanitized = sanitizeAsrRepetitionLoop(preHallucination);
+  if (!loopSanitized) return '';
+  return hasHotwords
+    ? stripVoiceHotwordHallucination(loopSanitized, hotwords, options)
+    : loopSanitized;
+}
+
+/**
+ * Sanitize an incoming ASR transcript result and preserve the session's last
+ * non-empty sanitized transcript when a terminal `isFinal` frame collapses to
+ * empty (e.g. `language None<asr_text>` or a pure repetition/hallucination burst).
+ */
+export function resolveSessionTranscriptResult(
+  rawText: string,
+  isFinal: boolean,
+  lastNonEmptyText: string,
+  hotwords?: Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'> | readonly string[] | null,
+): { emit: boolean; text: string; nextLastNonEmptyText: string } {
+  const sanitized = sanitizeVoiceTranscriptWithHotwords(rawText, hotwords);
+  if (sanitized.trim().length > 0) {
+    let hasHotwords = false;
+    if (Array.isArray(hotwords)) {
+      hasHotwords = hotwords.length > 0;
+    } else if (hotwords) {
+      const compiled = hotwords as Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'>;
+      hasHotwords = (compiled.terms?.length ?? 0) > 0
+        || (compiled.asrTerms?.length ?? 0) > 0
+        || (compiled.replacements?.length ?? 0) > 0;
+    }
+    // An isolated single hotword stays provisional rather than emitted as an interim or
+    // cached into fallback history, so legacy clients, end-only paths, and subsequent
+    // echo/empty finals cannot resurrect it as final text.
+    const isTrusted = !hasHotwords || stripVoiceHotwordHallucination(sanitized, hotwords, { silentAudio: true }).length > 0;
+    if (!isFinal && !isTrusted) {
+      return {
+        emit: false,
+        text: '',
+        nextLastNonEmptyText: lastNonEmptyText,
+      };
+    }
+    return {
+      emit: true,
+      text: sanitized,
+      nextLastNonEmptyText: isTrusted ? sanitized : lastNonEmptyText,
+    };
+  }
+  if (!isFinal) {
+    return { emit: false, text: '', nextLastNonEmptyText: lastNonEmptyText };
+  }
+  return { emit: true, text: lastNonEmptyText, nextLastNonEmptyText: lastNonEmptyText };
+}
+
 /**
  * Remove runaway consecutive ASR repetition loops (e.g. Qwen3-ASR greedy loop bursts
  * such as `"想，他".repeat(60)`) in bounded O(n) time while preserving normal repeated
  * speech expressions (`哈哈哈哈`, `对对对`, `10000000`, `yes yes yes`, `...`).
  */
 export function sanitizeAsrRepetitionLoop(text: string): string {
-  if (!text) return '';
-  if (!text.trim()) return '';
-  if (text.length < ASR_SINGLE_CHAR_REPEAT_THRESHOLD) return text;
+  const stripped = stripAsrControlTags(text);
+  if (!stripped) return '';
+  if (stripped.length < ASR_SINGLE_CHAR_REPEAT_THRESHOLD) return stripped;
 
-  let chars = Array.from(text);
+  let chars = Array.from(stripped);
   let removedAny = false;
 
   for (let round = 0; round < 2; round += 1) {
@@ -884,7 +991,7 @@ export function sanitizeAsrRepetitionLoop(text: string): string {
     if (!changedInRound) break;
   }
 
-  if (!removedAny) return text;
+  if (!removedAny) return stripped;
 
   const cleaned = chars.join('').trim();
   if (!cleaned || !ASR_MEANINGFUL_CHAR_RE.test(cleaned)) {

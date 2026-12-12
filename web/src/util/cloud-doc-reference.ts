@@ -16,14 +16,16 @@ export interface CloudDocReferenceItem {
   mimeType?: string;
 }
 
-const INLINE_CLOUD_DOC_PREFIX = String.raw`(?:^|[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFFEF])`;
-const INLINE_CLOUD_DOC_TRIGGER_RE = new RegExp(`${INLINE_CLOUD_DOC_PREFIX}&([^\\s&]*)$`, 'u');
-const INLINE_CLOUD_DOC_REPLACE_RE = new RegExp(`(${INLINE_CLOUD_DOC_PREFIX})&[^\\s&]*$`, 'u');
+// Exclude fullwidth ampersand (\uFF06) from the fullwidth punctuation boundary class so
+// repeated fullwidth triggers (`＆＆` / `＆&`) are rejected just like `&&` / `&＆`.
+const INLINE_CLOUD_DOC_PREFIX = String.raw`(?:^|[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFF05\uFF07-\uFFEF])`;
+const INLINE_CLOUD_DOC_TRIGGER_RE = new RegExp(`${INLINE_CLOUD_DOC_PREFIX}[&\uFF06]([^\\s&\uFF06]*)$`, 'u');
+const INLINE_CLOUD_DOC_REPLACE_RE = new RegExp(`(${INLINE_CLOUD_DOC_PREFIX})[&\uFF06][^\\s&\uFF06]*$`, 'u');
 
 /**
- * Match a trailing inline `&query` trigger at start of text, after whitespace,
- * or after CJK / fullwidth punctuation. Rejects `&&`, ASCII-adjacent `&`
- * (`R&D`, `?a=1&b=2`), and queries followed by whitespace.
+ * Match a trailing inline `&query` or fullwidth `＆query` trigger at start of text,
+ * after whitespace, or after CJK / fullwidth punctuation. Rejects `&&`, `＆＆`,
+ * `&＆`, `＆&`, ASCII-adjacent `&`/`＆` (`R&D`, `?a=1&b=2`), and queries followed by whitespace.
  */
 export function matchInlineCloudDocTrigger(text: string): string | null {
   const match = INLINE_CLOUD_DOC_TRIGGER_RE.exec(text);

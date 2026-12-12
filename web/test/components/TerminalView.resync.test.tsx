@@ -17,6 +17,7 @@ global.ResizeObserver = vi.fn().mockImplementation(() => ({ observe: vi.fn(), un
 
 import { Terminal } from 'xterm';
 import { TerminalView } from '../../src/components/TerminalView.js';
+import { createWsTerminalTransport } from '../../src/ws-terminal-transport.js';
 import type { TerminalDiff } from '../../src/types.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 
@@ -232,5 +233,103 @@ describe('TerminalView — the full frame restores what the following raw bytes 
     const view = mount();
     view.applyDiff()({ rows: 2, lines: [[0, 'a'], [1, 'b']], fullFrame: true, cursor: { x: 9e9, y: 9e9, visible: true } });
     expect(text(view.writes.at(-1)!.data)).toMatch(/\x1b\[2;2049H/);
+  });
+});
+
+describe('TerminalView — Rust PTY TerminalTransport replay, control recovery, and legacy daemon fallback (P0 #2)', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('requests replay on mount/reopen, resets xterm before writing replay, keeps STREAM_RESET/RECOVERY_EXHAUSTED active, and supports legacy terminal.diff fallback', () => {
+    const writes: Array<{ data: Uint8Array | string; done?: () => void }> = [];
+    const resets: number[] = [];
+    (Terminal as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: vi.fn((data: Uint8Array | string, done?: () => void) => {
+        writes.push({ data, done });
+        done?.();
+      }),
+      reset: vi.fn(() => { resets.push(writes.length); }),
+      loadAddon: vi.fn(), dispose: vi.fn(), options: {}, attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false), getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(), onResize: vi.fn(), onScroll: vi.fn(), focus: vi.fn(), scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } }, cols: 80, rows: 24,
+    }));
+
+    const rawHandlers = new Set<(data: Uint8Array) => void>();
+    const replayHandlers = new Set<(data: Uint8Array) => void>();
+    const msgHandlers = new Set<(msg: Record<string, unknown>) => void>();
+    const sendSnapshotRequest = vi.fn();
+    let applyDiff: ((diff: TerminalDiff) => void) | undefined;
+
+    const ws = {
+      onTerminalRaw: vi.fn((_s: string, h: (data: Uint8Array) => void) => { rawHandlers.add(h); return () => rawHandlers.delete(h); }),
+      onTerminalRawReplay: vi.fn((_s: string, h: (data: Uint8Array) => void) => { replayHandlers.add(h); return () => replayHandlers.delete(h); }),
+      onMessage: vi.fn((h: (msg: Record<string, unknown>) => void) => { msgHandlers.add(h); return () => msgHandlers.delete(h); }),
+      sendSnapshotRequest,
+      sendResize: vi.fn(),
+      sendInput: vi.fn(),
+    };
+    const transport = createWsTerminalTransport(ws as never, 'deck_sub_shell_1');
+
+    const view1 = render(
+      <TerminalView
+        sessionName="deck_sub_shell_1"
+        ws={ws as never}
+        connected={true}
+        transport={transport}
+        active={true}
+        onDiff={(fn) => { applyDiff = fn; }}
+      />,
+    );
+
+    expect(sendSnapshotRequest).toHaveBeenCalledTimes(1);
+    const replayPayload = new TextEncoder().encode('PROMPT> ls\r\nfile.txt\r\n');
+    for (const h of replayHandlers) h(replayPayload);
+    expect(resets).toHaveLength(1);
+    expect(text(writes.at(-1)!.data)).toBe('PROMPT> ls\r\nfile.txt\r\n');
+
+    // Unmount and reopen quickly (inside unsubscribe debounce): sends snapshot again and resets cleanly
+    view1.unmount();
+    const view2 = render(
+      <TerminalView
+        sessionName="deck_sub_shell_1"
+        ws={ws as never}
+        connected={true}
+        transport={transport}
+        active={true}
+        onDiff={(fn) => { applyDiff = fn; }}
+      />,
+    );
+    expect(sendSnapshotRequest).toHaveBeenCalledTimes(2);
+    for (const h of replayHandlers) h(replayPayload);
+    expect(resets).toHaveLength(2);
+
+    // STREAM_RESET resets terminal and resync watchdog keeps asking until replay arrives
+    for (const h of msgHandlers) h({ type: TERMINAL_CONTROL.STREAM_RESET, session: 'deck_sub_shell_1', reason: 'backpressure' });
+    expect(resets).toHaveLength(3);
+    vi.advanceTimersByTime(1_500);
+    expect(sendSnapshotRequest).toHaveBeenCalledTimes(3);
+    for (const h of replayHandlers) h(new TextEncoder().encode('RECOVERED\r\n'));
+    expect(text(writes.at(-1)!.data)).toBe('RECOVERED\r\n');
+
+    // Legacy daemon fallback: terminal.diff fullFrame paints even with transport attached
+    applyDiff!({ rows: 2, lines: [[0, 'LEGACY_OK'], [1, '']], fullFrame: true });
+    expect(text(writes.at(-1)!.data)).toContain('LEGACY_OK');
+
+    // RECOVERY_EXHAUSTED UI error renders instead of blank pane
+    for (const h of msgHandlers) h({ type: TERMINAL_CONTROL.RECOVERY_EXHAUSTED, session: 'deck_sub_shell_1', reason: 'restart_limit' });
+    view2.rerender(
+      <TerminalView
+        sessionName="deck_sub_shell_1"
+        ws={ws as never}
+        connected={true}
+        transport={transport}
+        active={true}
+        onRestart={vi.fn()}
+      />,
+    );
+    expect(view2.container.textContent).toContain('session.terminal_recovery_exhausted');
+    view2.unmount();
   });
 });

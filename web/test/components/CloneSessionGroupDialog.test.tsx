@@ -546,4 +546,41 @@ describe('CloneSessionGroupDialog', () => {
     expect(secondKey).toBeDefined();
     expect(secondKey).not.toBe(firstKey);
   });
+
+  it('allows shared participants to submit group clone even when group has active shell or script members', () => {
+    const ws = makeWs();
+    render(
+      <CloneSessionGroupDialog
+        ws={ws as never}
+        serverId="srv-1"
+        sourceSession={{
+          name: 'deck_cd_brain',
+          project: 'cd',
+          role: 'brain',
+          agentType: 'claude-code-sdk',
+          state: 'idle',
+        }}
+        subSessions={[
+          {
+            sessionName: 'deck_sub_sh1',
+            type: 'shell',
+            state: 'idle',
+            parentSession: 'deck_cd_brain',
+          },
+          {
+            sessionName: 'deck_sub_sc1',
+            type: 'script',
+            state: 'running',
+            parentSession: 'deck_cd_brain',
+          },
+        ]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const submit = screen.getByRole('button', { name: 'Copy group' });
+    expect(submit.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(submit);
+    expect(ws.cloneSessionGroup).toHaveBeenCalledTimes(1);
+  });
 });

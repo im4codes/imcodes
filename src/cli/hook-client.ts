@@ -17,11 +17,19 @@ export interface HookPostOptions {
 export class HookPostError extends Error {
   readonly kind: SendCommandFailureKind;
   readonly statusCode?: number;
-  constructor(kind: SendCommandFailureKind, message: string, statusCode?: number, cause?: unknown) {
+  readonly responseBody?: Record<string, unknown>;
+  constructor(
+    kind: SendCommandFailureKind,
+    message: string,
+    statusCode?: number,
+    cause?: unknown,
+    responseBody?: Record<string, unknown>,
+  ) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = 'HookPostError';
     this.kind = kind;
     if (statusCode !== undefined) this.statusCode = statusCode;
+    if (responseBody !== undefined) this.responseBody = responseBody;
   }
 }
 
@@ -56,11 +64,13 @@ export async function postToHookServer(
           const statusCode = res.statusCode ?? 0;
           if (options.strictStatus && (statusCode < 200 || statusCode > 299)) {
             let detail = `HTTP ${statusCode}`;
+            let parsedBody: Record<string, unknown> | undefined;
             try {
-              const parsed = JSON.parse(responseBody) as { error?: unknown };
+              const parsed = JSON.parse(responseBody) as Record<string, unknown>;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) parsedBody = parsed;
               if (typeof parsed.error === 'string' && parsed.error) detail += `: ${parsed.error}`;
             } catch { /* not JSON: the status alone names the cause */ }
-            reject(new HookPostError(SEND_COMMAND_FAILURE_KINDS.HTTP_STATUS, detail, statusCode));
+            reject(new HookPostError(SEND_COMMAND_FAILURE_KINDS.HTTP_STATUS, detail, statusCode, undefined, parsedBody));
             return;
           }
           try {

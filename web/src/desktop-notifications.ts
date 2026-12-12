@@ -1,6 +1,7 @@
 import type { GlobalTaskNotificationEvent } from '@shared/global-task-mode.js';
 import {
   isPushEnabledForServer,
+  isPushTypeAllowedForPayload,
   shouldBypassServerPushMute,
 } from '@shared/push-notifications.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
@@ -154,9 +155,13 @@ export function shouldShowDesktopNotification(
   if (!canReceiveDesktopNotifications()) return false;
   if (!event.eventId || !event.title) return false;
 
-  if (event.notificationType) {
-    const allowedTypes = getLocalPushNotificationPreferences();
-    if (!allowedTypes.includes(event.notificationType)) return false;
+  const allowedTypes = getLocalPushNotificationPreferences();
+  if (!isPushTypeAllowedForPayload(allowedTypes, {
+    type: event.notificationType,
+    session: event.session,
+    eventType: event.eventType,
+  })) {
+    return false;
   }
 
   if (event.serverId && !shouldBypassServerPushMute(event.notificationType)) {

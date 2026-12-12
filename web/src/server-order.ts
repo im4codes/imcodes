@@ -140,3 +140,26 @@ export function toggleServerPin(pinned: readonly string[], serverId: string): st
   const current = [...new Set((Array.isArray(pinned) ? pinned : []).filter((id) => typeof id === 'string'))];
   return current.includes(serverId) ? current.filter((id) => id !== serverId) : [...current, serverId];
 }
+
+export function partitionServersByFold<T extends ServerOrderEntry>(
+  servers: readonly T[],
+  foldedIds: ReadonlySet<string>,
+): { unfolded: T[]; folded: T[] } {
+  const unfolded: T[] = [];
+  const folded: T[] = [];
+  for (const server of servers) {
+    (foldedIds.has(server.id) ? folded : unfolded).push(server);
+  }
+  return { unfolded, folded };
+}
+
+/** Update only the selected ID, including when some devices are absent from inventory. */
+export function setServerListMembership(
+  ids: string[],
+  serverId: string,
+  included: boolean,
+): string[] {
+  const current = Array.isArray(ids) ? ids : [];
+  if (current.includes(serverId) === included) return current;
+  return included ? [...current, serverId] : current.filter((id) => id !== serverId);
+}

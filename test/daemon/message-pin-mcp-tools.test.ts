@@ -173,4 +173,53 @@ describe('message pin MCP tools', () => {
       'https://example.test/api/message-pins?sessionName=deck_project_brain&limit=200&serverId=srv-1',
     ]);
   });
+
+  it('recovers stale owner trg_ once on 403 turn_authority_invalidated and skips retry on permission_denied', async () => {
+    let attempts = 0;
+    const refreshCalls: Array<string | null> = [];
+    const fetchImpl = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'x-imcodes-authority-denial': 'turn_authority_invalidated',
+          },
+        });
+      }
+      return new Response(JSON.stringify({ pins: [pin()] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const ok = await messagePinMcpList({ sessionName: 'deck_project_brain' }, {
+      endpoint: ENDPOINT,
+      fetchImpl,
+      loadSharedMachineAuthority: async () => 'trg_stale_pin',
+      refreshSharedMachineAuthority: async (used) => {
+        refreshCalls.push(used);
+        return { retry: true, authority: null };
+      },
+    });
+    expect(ok.status).toBe('ok');
+    expect(refreshCalls).toEqual(['trg_stale_pin']);
+    expect(attempts).toBe(2);
+
+    const noRetry = vi.fn(async () => ({ retry: true as const, authority: null }));
+    const deniedFetch = vi.fn(async () => new Response(JSON.stringify({ reason: 'permission_denied' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+    })) as unknown as typeof fetch;
+    const denied = await messagePinMcpList({ sessionName: 'deck_project_brain' }, {
+      endpoint: ENDPOINT,
+      fetchImpl: deniedFetch,
+      loadSharedMachineAuthority: async () => 'trg_valid_pin',
+      refreshSharedMachineAuthority: noRetry,
+    });
+    expect(denied.status).toBe('error');
+    expect(noRetry).not.toHaveBeenCalled();
+    expect(deniedFetch).toHaveBeenCalledTimes(1);
+  });
 });

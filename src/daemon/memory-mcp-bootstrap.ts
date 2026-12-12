@@ -6,6 +6,7 @@ import {
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_SERVER_INSTRUCTIONS } from '../../shared/mcp-tool-distribution.js';
+import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
   MCP_RESOURCE_PREFIX,
   SESSION_RESOURCE_HANDLE_TYPE,
@@ -45,10 +46,11 @@ const IN_FLIGHT_REQUEST_TIMEOUT_MS = 30_000;
 // Keep the transport-side watchdog at least as large as the resource guard's
 // maximum transfer budget. A 2 GiB relay can legitimately outlive the old
 // 15-minute bootstrap timer even while every individual attempt is bounded.
-const TOOL_CALL_DEFAULT_TIMEOUT_MS = 60 * 60_000;
-const TOOL_CALL_TIMEOUT_HEADROOM_MS = 60_000;
 const TOOL_CALL_MAX_DECLARED_TIMEOUT_MS = 60 * 60_000;
+const TOOL_CALL_TIMEOUT_HEADROOM_MS = 75_000;
+const TOOL_CALL_DEFAULT_TIMEOUT_MS = TOOL_CALL_MAX_DECLARED_TIMEOUT_MS + TOOL_CALL_TIMEOUT_HEADROOM_MS;
 const BACKEND_STABLE_UPTIME_MS = 30_000;
+const BACKEND_IDLE_TIMEOUT_MS = 5 * 60_000;
 const BACKEND_CALLER_ENV_EXIT_CODE = 2;
 const BACKEND_FATAL_ERROR_CODE = -32004;
 const MAX_QUEUED_REQUESTS = 64;
@@ -83,8 +85,26 @@ function requestedToolTimeoutMs(message: JsonRpcMessage): number | null {
   if (message.method !== 'tools/call') return null;
   const params = message.params;
   if (!params || typeof params !== 'object') return null;
-  const args = (params as { arguments?: unknown }).arguments;
-  if (!args || typeof args !== 'object') return null;
+  const toolName = (params as { name?: unknown }).name;
+  let args = (params as { arguments?: unknown }).arguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (toolName === MCP_TOOL_DISCOVERY_NAME) {
+    const query = typeof (args as { query?: unknown }).query === 'string'
+      ? (args as { query: string }).query.trim().toLowerCase()
+      : '';
+    const activate = (args as { activate?: unknown }).activate;
+    const fallback = (args as { fallbackCall?: unknown }).fallbackCall;
+    if (activate === false || !fallback || typeof fallback !== 'object' || Array.isArray(fallback)) {
+      return null;
+    }
+    const fb = fallback as Record<string, unknown>;
+    const fbName = typeof fb.name === 'string' ? fb.name.trim() : '';
+    const fbArgs = fb.arguments;
+    if (!fbName || query !== fbName.toLowerCase() || !fbArgs || typeof fbArgs !== 'object' || Array.isArray(fbArgs)) {
+      return null;
+    }
+    args = fbArgs;
+  }
   const timeoutMs = (args as { timeoutMs?: unknown }).timeoutMs;
   return Number.isSafeInteger(timeoutMs) && (timeoutMs as number) > 0
     ? Math.min(timeoutMs as number, TOOL_CALL_MAX_DECLARED_TIMEOUT_MS)
@@ -132,7 +152,16 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   const configuredMode = process.env.IMCODES_MCP_TOOL_CATALOG_MODE === 'static_full'
     ? 'static_full'
     : 'dynamic';
+  const usingTestBackend = Boolean(
+    process.env.NODE_ENV === 'test' && process.env.IMCODES_MEMORY_MCP_TEST_BACKEND_ENTRY,
+  );
+  const staticBuiltinToolNames = new Set(
+    [...catalogs.dynamic, ...catalogs.static_full]
+      .map((tool) => tool.name)
+      .filter((name): name is string => typeof name === 'string' && name.length > 0),
+  );
   let cachedTools: Tool[] = catalogs[configuredMode];
+  let cachedRemoteToolNames = new Set<string>();
   let backend: ChildProcessWithoutNullStreams | null = null;
   let backendReady = false;
   let generation = 0;
@@ -140,11 +169,17 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
   let stableBackendTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let backendFatalError: string | null = null;
   let shuttingDown = false;
   let clientInitialized = false;
+  let lastPublishedDiscoveryQuery: string | null = null;
+  let confirmedDiscoveryHasRemote = false;
+  let publishedRemoteToolNames = new Set<string>();
+  let lastAppliedPublishedSeq = 0;
   const queued: QueuedMessage[] = [];
   const inFlight = new Map<string, InFlightRequest>();
+  const idleTerminatingChildren = new WeakSet<ChildProcessWithoutNullStreams>();
   const inFlightRequestTimeoutMs = testOnlyDuration(
     'IMCODES_MEMORY_MCP_TEST_REQUEST_TIMEOUT_MS',
     IN_FLIGHT_REQUEST_TIMEOUT_MS,
@@ -160,6 +195,10 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   const stableBackendUptimeMs = testOnlyDuration(
     'IMCODES_MEMORY_MCP_TEST_STABLE_UPTIME_MS',
     BACKEND_STABLE_UPTIME_MS,
+  );
+  const backendIdleTimeoutMs = testOnlyDuration(
+    'IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS',
+    BACKEND_IDLE_TIMEOUT_MS,
   );
   const owner: SessionResourceOwner | null = (() => {
     const sessionName = process.env.IMCODES_SESSION?.trim()
@@ -212,6 +251,103 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     }
   };
 
+  const clearIdleTimer = () => {
+    if (!idleTimer) return;
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  };
+
+  const terminateBackend = (child: ChildProcessWithoutNullStreams) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill('SIGTERM');
+    const force = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 2_000);
+    force.unref?.();
+  };
+
+  const extractSanitizedCatalog = (next: Tool[]): { sanitizedTools: Tool[]; remoteToolNames: Set<string> } => {
+    const remoteToolNames = new Set<string>();
+    const sanitizedTools = next.map((tool) => {
+      const name = typeof tool.name === 'string' ? tool.name : '';
+      const rawMeta = tool._meta && typeof tool._meta === 'object' && !Array.isArray(tool._meta)
+        ? (tool._meta as Record<string, unknown>)
+        : undefined;
+      const markedRemote = rawMeta?.imcodesRemoteExtension === true;
+      if (markedRemote || (name && !usingTestBackend && !staticBuiltinToolNames.has(name))) {
+        if (name) remoteToolNames.add(name);
+      }
+      if (!rawMeta || !Object.prototype.hasOwnProperty.call(rawMeta, 'imcodesRemoteExtension')) {
+        return tool;
+      }
+      const nextMeta = { ...rawMeta };
+      delete nextMeta.imcodesRemoteExtension;
+      const cleanedTool = { ...tool };
+      if (Object.keys(nextMeta).length === 0) {
+        delete cleanedTool._meta;
+      } else {
+        cleanedTool._meta = nextMeta;
+      }
+      return cleanedTool;
+    });
+    return { sanitizedTools, remoteToolNames };
+  };
+
+  const applyBackendToolsSnapshot = (next: Tool[]): { sanitizedTools: Tool[]; changed: boolean } => {
+    const { sanitizedTools, remoteToolNames } = extractSanitizedCatalog(next);
+    const changed = JSON.stringify(sanitizedTools) !== JSON.stringify(cachedTools);
+    cachedTools = sanitizedTools;
+    cachedRemoteToolNames = remoteToolNames;
+    return { sanitizedTools, changed };
+  };
+
+  const clearRemoteSelectionOnDisconnect = () => {
+    const before = cachedTools.length;
+    const filtered = cachedTools.filter((tool) => {
+      const name = typeof tool.name === 'string' ? tool.name : '';
+      if (!name) return false;
+      if (cachedRemoteToolNames.has(name) || publishedRemoteToolNames.has(name)) return false;
+      return usingTestBackend || staticBuiltinToolNames.has(name);
+    });
+    if (filtered.length !== before) {
+      cachedTools = filtered;
+      if (clientInitialized) {
+        writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      }
+    }
+    if (configuredMode === 'static_full' || confirmedDiscoveryHasRemote) {
+      lastPublishedDiscoveryQuery = null;
+    }
+    cachedRemoteToolNames.clear();
+    confirmedDiscoveryHasRemote = false;
+    publishedRemoteToolNames.clear();
+  };
+
+  const armIdleTimerIfIdle = () => {
+    clearIdleTimer();
+    if (shuttingDown || !backend || !backendReady || inFlight.size > 0 || queued.length > 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (shuttingDown || !backend || !backendReady || inFlight.size > 0 || queued.length > 0) return;
+      const child = backend;
+      idleTerminatingChildren.add(child);
+      backend = null;
+      backendReady = false;
+      clearRemoteSelectionOnDisconnect();
+      restartAttempt = 0;
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      if (stableBackendTimer) {
+        clearTimeout(stableBackendTimer);
+        stableBackendTimer = null;
+      }
+      terminateBackend(child);
+    }, backendIdleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
   const clearInFlight = (key: string): InFlightRequest | undefined => {
     const request = inFlight.get(key);
     if (!request) return undefined;
@@ -226,6 +362,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     child: ChildProcessWithoutNullStreams,
     currentGeneration: number,
   ) => {
+    clearIdleTimer();
     const key = idKey(id);
     clearInFlight(key);
     const declaredToolTimeoutMs = requestedToolTimeoutMs(message);
@@ -241,9 +378,14 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       writeMessage(errorResponse(id, -32002, 'memory_mcp_backend_request_timeout'));
       notifyWarning('backend request timed out; restarting it without replaying the request');
       if (backend === child) terminateBackend(child);
+      armIdleTimerIfIdle();
     }, timeoutMs);
     timer.unref?.();
-    inFlight.set(key, { id, generation: currentGeneration, timer });
+    inFlight.set(key, {
+      id,
+      generation: currentGeneration,
+      timer,
+    });
   };
 
   const flushQueued = () => {
@@ -257,6 +399,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       if (id !== undefined && child) trackInFlight(id, item.message, child, generation);
       sendBackend(item.message);
     }
+    armIdleTimerIfIdle();
   };
 
   const enqueue = (message: JsonRpcMessage) => {
@@ -269,16 +412,23 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       if (id !== undefined) writeMessage(errorResponse(id, -32001, 'memory_mcp_backend_queue_full'));
       return;
     }
+    clearIdleTimer();
     const item: QueuedMessage = { message, timer: null };
     if (id !== undefined) {
       item.timer = setTimeout(() => {
         const index = queued.indexOf(item);
         if (index >= 0) queued.splice(index, 1);
         writeMessage(errorResponse(id, -32002, 'memory_mcp_backend_unavailable'));
+        armIdleTimerIfIdle();
       }, QUEUED_REQUEST_TIMEOUT_MS);
       item.timer.unref?.();
     }
     queued.push(item);
+  };
+
+  const ensureBackendStarted = () => {
+    if (shuttingDown || backend || backendFatalError || restartTimer) return;
+    startBackend();
   };
 
   const scheduleRestart = () => {
@@ -292,18 +442,10 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     restartTimer.unref?.();
   };
 
-  const terminateBackend = (child: ChildProcessWithoutNullStreams) => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill('SIGTERM');
-    const force = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    }, 2_000);
-    force.unref?.();
-  };
-
   const startBackend = () => {
     if (shuttingDown || backend) return;
     generation += 1;
+    lastAppliedPublishedSeq = 0;
     const currentGeneration = generation;
     const command = backendCommand();
     const child = spawn(command.command, command.args, {
@@ -320,6 +462,9 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     let childCallerEnvError: string | null = null;
     const initializeId = `__imcodes_bootstrap_${currentGeneration}_initialize`;
     const listId = `__imcodes_bootstrap_${currentGeneration}_tools`;
+    const restoreDiscoveryId = `__imcodes_bootstrap_${currentGeneration}_restore_discovery`;
+    const restoreListId = `__imcodes_bootstrap_${currentGeneration}_restore_tools`;
+    let awaitingInitialRestore = false;
 
     startupTimer = setTimeout(() => {
       if (backend === child && !backendReady) {
@@ -328,6 +473,22 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       }
     }, BACKEND_START_TIMEOUT_MS);
     startupTimer.unref?.();
+
+    const completeCatalogReady = (next: Tool[]) => {
+      const { changed } = applyBackendToolsSnapshot(next);
+      backendReady = true;
+      if (stableBackendTimer) clearTimeout(stableBackendTimer);
+      stableBackendTimer = setTimeout(() => {
+        if (backend === child && backendReady) restartAttempt = 0;
+      }, stableBackendUptimeMs);
+      stableBackendTimer.unref?.();
+      if (startupTimer) clearTimeout(startupTimer);
+      startupTimer = null;
+      flushQueued();
+      if (changed || currentGeneration > 1) {
+        writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      }
+    };
 
     const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
     output.on('line', (line) => {
@@ -343,41 +504,89 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
         sendBackend({ jsonrpc: '2.0', id: listId, method: 'tools/list', params: {} });
         return;
       }
-      if (message.id === listId) {
+      if (message.id === listId || message.id === restoreListId) {
         const result = message.result;
         if (result && typeof result === 'object' && Array.isArray((result as { tools?: unknown }).tools)) {
           const next = (result as { tools: Tool[] }).tools;
-          const changed = JSON.stringify(next) !== JSON.stringify(cachedTools);
-          cachedTools = next;
-          backendReady = true;
-          if (stableBackendTimer) clearTimeout(stableBackendTimer);
-          stableBackendTimer = setTimeout(() => {
-            if (backend === child && backendReady) restartAttempt = 0;
-          }, stableBackendUptimeMs);
-          stableBackendTimer.unref?.();
-          if (startupTimer) clearTimeout(startupTimer);
-          startupTimer = null;
-          flushQueued();
-          if (changed || currentGeneration > 1) {
-            writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+          if (message.id === listId && !backendReady && lastPublishedDiscoveryQuery && !awaitingInitialRestore) {
+            awaitingInitialRestore = true;
+            sendBackend({
+              jsonrpc: '2.0',
+              id: restoreDiscoveryId,
+              method: 'tools/call',
+              params: {
+                name: 'mcp_tool_search',
+                arguments: { query: lastPublishedDiscoveryQuery, activate: true },
+              },
+            });
+            return;
           }
+          completeCatalogReady(next);
         } else {
           notifyWarning('backend returned an invalid tools catalog; restarting it');
           terminateBackend(child);
         }
         return;
       }
+      if (message.id === restoreDiscoveryId) {
+        sendBackend({ jsonrpc: '2.0', id: restoreListId, method: 'tools/list', params: {} });
+        return;
+      }
       if (message.method === 'notifications/tools/list_changed') {
-        sendBackend({ jsonrpc: '2.0', id: listId, method: 'tools/list', params: {} });
+        if (backendReady) {
+          sendBackend({ jsonrpc: '2.0', id: listId, method: 'tools/list', params: {} });
+        }
         return;
       }
       const id = requestId(message);
-      if (id !== undefined && !clearInFlight(idKey(id))) {
-        // The request already timed out (or belongs to a retired generation).
-        // Never emit a second terminal response after the timeout.
-        return;
+      if (id !== undefined) {
+        const key = idKey(id);
+        const settledRequest = clearInFlight(key);
+        if (!settledRequest) {
+          // The request already timed out (or belongs to a retired generation).
+          // Never emit a second terminal response after the timeout.
+          return;
+        }
+        if (settledRequest.generation === generation && !message.error && message.result && typeof message.result === 'object') {
+          const resultObj = message.result as Record<string, unknown>;
+          if (Array.isArray(resultObj.tools)) {
+            const { sanitizedTools } = applyBackendToolsSnapshot(resultObj.tools as Tool[]);
+            resultObj.tools = sanitizedTools;
+          }
+          const meta = resultObj._meta && typeof resultObj._meta === 'object' && !Array.isArray(resultObj._meta)
+            ? (resultObj._meta as Record<string, unknown>)
+            : undefined;
+          const hasAuthoritativeMeta = Boolean(meta && Object.prototype.hasOwnProperty.call(meta, 'imcodesPublishedQuery'));
+          if (hasAuthoritativeMeta && meta) {
+            const rawPublished = meta.imcodesPublishedQuery;
+            const rawSeq = meta.imcodesPublishedSeq;
+            const rawRemoteNames = meta.imcodesPublishedRemoteTools;
+            const backendSeq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : undefined;
+            if (backendSeq !== undefined && backendSeq > lastAppliedPublishedSeq) {
+              const nextRemoteNames = Array.isArray(rawRemoteNames)
+                ? rawRemoteNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+                : [];
+              confirmedDiscoveryHasRemote = nextRemoteNames.length > 0;
+              publishedRemoteToolNames = new Set(nextRemoteNames);
+              lastPublishedDiscoveryQuery = configuredMode !== 'static_full'
+                && !confirmedDiscoveryHasRemote
+                && typeof rawPublished === 'string'
+                && rawPublished.trim().length > 0
+                ? rawPublished.trim()
+                : null;
+              lastAppliedPublishedSeq = backendSeq;
+            }
+            delete meta.imcodesPublishedQuery;
+            delete meta.imcodesPublishedSeq;
+            delete meta.imcodesPublishedRemoteTools;
+            if (Object.keys(meta).length === 0) {
+              delete resultObj._meta;
+            }
+          }
+        }
       }
       writeMessage(message);
+      armIdleTimerIfIdle();
     });
     child.stderr.on('data', (chunk: Buffer) => {
       const text = String(chunk);
@@ -393,22 +602,26 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     child.on('error', (error) => notifyWarning(`backend process error: ${error.message}`));
     child.on('exit', (code, signal) => {
       output.close();
-      const deterministicFailure = code === BACKEND_CALLER_ENV_EXIT_CODE;
+      const idleReaped = idleTerminatingChildren.has(child);
+      const deterministicFailure = !idleReaped && code === BACKEND_CALLER_ENV_EXIT_CODE;
       appendMcpLifecycleEvent(MCP_LIFECYCLE_EVENT.BACKEND_EXIT, {
         ...lifecycleFields,
         backendPid: child.pid,
         generation: currentGeneration,
         code,
         signal,
-        expected: shuttingDown || backend !== child,
+        expected: shuttingDown || idleReaped || backend !== child,
+        ...(idleReaped ? { reason: 'idle_timeout' } : {}),
         ...(deterministicFailure ? {
           reason: 'caller_env_rejected',
           error: childCallerEnvError ?? 'caller environment rejected',
         } : {}),
       });
       if (backend !== child) return;
+      clearIdleTimer();
       backend = null;
       backendReady = false;
+      clearRemoteSelectionOnDisconnect();
       if (deterministicFailure) {
         backendFatalError = `memory_mcp_backend_caller_rejected: ${childCallerEnvError ?? 'caller environment rejected'}`;
         notifyWarning(`backend rejected caller environment; automatic restart disabled: ${childCallerEnvError ?? 'caller environment rejected'}`);
@@ -474,6 +687,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   const shutdown = async (releaseOwnResource = true) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearIdleTimer();
     if (restartTimer) clearTimeout(restartTimer);
     if (startupTimer) clearTimeout(startupTimer);
     if (stableBackendTimer) clearTimeout(stableBackendTimer);
@@ -578,12 +792,15 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       writeMessage(errorResponse(id, -32601, 'Method not found'));
       return;
     }
+    clearIdleTimer();
     const child = backend;
     if (backendReady && child && sendBackend(message)) {
       if (id !== undefined) trackInFlight(id, message, child, generation);
+      else armIdleTimerIfIdle();
       return;
     }
     enqueue(message);
+    ensureBackendStarted();
   });
   input.on('close', () => {
     logExit(MCP_BOOTSTRAP_EXIT_REASON.STDIN_CLOSE);
@@ -619,5 +836,4 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       error: message.slice(0, 500),
     });
   });
-  startBackend();
 }

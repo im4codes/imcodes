@@ -1,14 +1,21 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AsyncSemaphore,
   SUPERVISION_WORKTREE_GC_MAX_ASSIGNMENTS,
   SUPERVISION_WORKTREE_GC_REASONS,
+  countTaskPairCommitsNotInAnyBranch,
+  createTaskPairBranchPatchCache,
   inspectSupervisionGitWorktree,
+  listTaskPairCommitsNotInAnyBranch,
+  resetTaskPairCommitCacheForTests,
   runSupervisionWorktreeGc,
+  setTaskPairCacheBoundsForTests,
+  setTaskPairGitObserverForTests,
   type SupervisionWorktreeGitInspection,
   type SupervisionWorktreeMetadata,
   type SupervisionWorktreeRegistryReference,
@@ -23,6 +30,8 @@ const execFileAsync = promisify(execFile);
 const roots: string[] = [];
 
 afterEach(async () => {
+  setTaskPairGitObserverForTests(undefined);
+  resetTaskPairCommitCacheForTests();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -1196,5 +1205,589 @@ describe('bounded supervision worktree GC', () => {
     await expect(realpath(external)).rejects.toThrow();
     const registrations = (await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: source })).stdout;
     expect(registrations).not.toContain(external);
+  });
+
+  it('uses shared patchIndex for rebased worktrees across 50+ branches, ignores pair/* cherry targets, and bounds concurrency <= 2', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-rebased-50-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'root\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'root']);
+    const rootCommit = git(['rev-parse', 'HEAD']);
+
+    // Create a diverged base commit (simulating an old baseRevision no longer in rebased HEAD's ancestry)
+    git(['checkout', '-q', '-b', 'old-side', rootCommit]);
+    await writeFile(join(repo, 'side.txt'), 'side\n');
+    git(['add', 'side.txt']);
+    git(['commit', '-q', '-m', 'diverged base']);
+    const oldBase = git(['rev-parse', 'HEAD']);
+
+    git(['checkout', '-q', 'dev']);
+    await writeFile(join(repo, 'dev.txt'), 'moved dev\n');
+    git(['add', 'dev.txt']);
+    git(['commit', '-q', '-m', 'dev moved ahead']);
+    const devTip = git(['rev-parse', 'HEAD']);
+
+    // Populate 55 integration branches + 20 ephemeral pair/* branches via fast-import.
+    const stream: string[] = [];
+    for (let i = 1; i <= 55; i += 1) {
+      const msg = `branch-${i}`;
+      stream.push(`commit refs/heads/feat/b-${String(i).padStart(2, '0')}`, `committer t <t@t> ${1_700_000_000 + i} +0000`, `data ${msg.length}`, msg, `from ${devTip}`, '');
+    }
+    for (let i = 1; i <= 20; i += 1) {
+      const msg = `pair-branch-${i}`;
+      stream.push(`commit refs/heads/pair/tsk_${i}`, `committer t <t@t> ${1_700_001_000 + i} +0000`, `data ${msg.length}`, msg, `from ${devTip}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    // Create 20 detached worktrees whose HEAD is based on devTip (so oldBase is NOT an ancestor of HEAD!).
+    const worktrees: Array<{ path: string; commit: string }> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const wtPath = join(repo, '.wt', `wt-${i}`);
+      git(['worktree', 'add', '--detach', '-q', wtPath, devTip]);
+      await writeFile(join(wtPath, `work-${i}.txt`), `unique-work-${i}\n`);
+      git(['add', `work-${i}.txt`], wtPath);
+      git(['commit', '-q', '-m', `feat: worktree ${i}`], wtPath);
+      const wtHead = git(['rev-parse', 'HEAD'], wtPath);
+      worktrees.push({ path: wtPath, commit: wtHead });
+    }
+
+    // Cherry-pick worktree 0 onto real branch feat/b-30, and worktree 1 ONLY onto ephemeral refs/heads/pair/tsk_1.
+    git(['checkout', '-q', 'feat/b-30']);
+    git(['cherry-pick', worktrees[0]!.commit]);
+    git(['checkout', '-q', 'pair/tsk_1']);
+    git(['cherry-pick', worktrees[1]!.commit]);
+    git(['checkout', '-q', 'dev']);
+
+    // Prove oldBase is indeed not an ancestor of rebased worktree HEAD.
+    await expect(execFileAsync('git', ['merge-base', '--is-ancestor', oldBase, worktrees[2]!.commit], { cwd: repo })).rejects.toThrow();
+
+    let inFlightCherry = 0;
+    let maxConcurrentCherry = 0;
+    let cherryCalls = 0;
+    let inFlightPatchId = 0;
+    let maxConcurrentPatchId = 0;
+    const cherryArgs: string[][] = [];
+
+    setTaskPairGitObserverForTests((event) => {
+      if (event.subcommand === 'cherry') {
+        if (event.phase === 'start') {
+          cherryCalls += 1;
+          inFlightCherry += 1;
+          maxConcurrentCherry = Math.max(maxConcurrentCherry, inFlightCherry);
+          cherryArgs.push([...event.args]);
+        } else {
+          inFlightCherry -= 1;
+        }
+      } else if (event.subcommand === 'patch-id') {
+        if (event.phase === 'start') {
+          inFlightPatchId += 1;
+          maxConcurrentPatchId = Math.max(maxConcurrentPatchId, inFlightPatchId);
+        } else {
+          inFlightPatchId -= 1;
+        }
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    const cache = createTaskPairBranchPatchCache();
+    for (const wt of worktrees) {
+      cache.registerWorktreeBase(wt.path, oldBase);
+    }
+
+    const results = await Promise.all(
+      worktrees.map((wt) => listTaskPairCommitsNotInAnyBranch(wt.path, oldBase, { cache })),
+    );
+
+    // Worktree 0 (cherry-picked to feat/b-30) is integrated ([]).
+    expect(results[0]).toEqual([]);
+    // Worktree 1 (cherry-picked ONLY to ephemeral pair/tsk_1) must remain protected ([commit])!
+    expect(results[1]).toEqual([worktrees[1]!.commit]);
+    // Worktrees 2..19 remain protected ([commit]).
+    for (let i = 2; i < 20; i += 1) {
+      expect(results[i]).toEqual([worktrees[i]!.commit]);
+    }
+
+    // No brute-force O(W * B) cherry storm and zero git cherry calls against refs/heads/pair/*.
+    expect(cherryCalls).toBeLessThanOrEqual(3);
+    expect(maxConcurrentCherry).toBeLessThanOrEqual(2);
+    expect(maxConcurrentPatchId).toBeLessThanOrEqual(2);
+    expect(cherryArgs.some((args) => args.some((a) => a.startsWith('refs/heads/pair/')))).toBe(false);
+  });
+
+  it('caps global git cherry concurrency at <= 2 even across parallel small-branch worktree scans', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-cherry-cap-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // 5 branches with distinct tips (<= 8 -> enters checkRefsWithCherry directly across multiple tips)
+    const stream: string[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const msg = `small-tip-${i}`;
+      stream.push(`commit refs/heads/feat/small-${i}`, `committer t <t@t> ${1_700_000_000 + i} +0000`, `data ${msg.length}`, msg, `from ${base}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    const worktrees: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const wt = join(repo, '.wt', `w-${i}`);
+      git(['worktree', 'add', '--detach', '-q', wt, base]);
+      await writeFile(join(wt, `f-${i}.txt`), `content-${i}\n`);
+      git(['add', `f-${i}.txt`], wt);
+      git(['commit', '-q', '-m', `work-${i}`], wt);
+      worktrees.push(wt);
+    }
+
+    let inFlightCherry = 0;
+    let maxConcurrentCherry = 0;
+    let totalCherry = 0;
+    setTaskPairGitObserverForTests((event) => {
+      if (event.subcommand === 'cherry') {
+        if (event.phase === 'start') {
+          totalCherry += 1;
+          inFlightCherry += 1;
+          maxConcurrentCherry = Math.max(maxConcurrentCherry, inFlightCherry);
+        } else {
+          inFlightCherry -= 1;
+        }
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    const counts = await Promise.all(
+      worktrees.map((wt) => countTaskPairCommitsNotInAnyBranch(wt, base)),
+    );
+    expect(counts).toEqual(Array(10).fill(1));
+    expect(totalCherry).toBe(60);
+    expect(maxConcurrentCherry).toBeLessThanOrEqual(2);
+  });
+
+  it('reuses cached worktree check across repeated sweeps and invalidates immediately on HEAD or branch tip changes', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-cache-invalidation-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // Add 12 branches with distinct tips so patchIndex path (> 8 unique tips) is exercised.
+    const stream: string[] = [];
+    for (let i = 1; i <= 12; i += 1) {
+      const msg = `cache-tip-${i}`;
+      stream.push(`commit refs/heads/feat/c-${i}`, `committer t <t@t> ${1_700_000_000 + i} +0000`, `data ${msg.length}`, msg, `from ${base}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    const wt = join(repo, '.wt', 'cache-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'a.txt'), 'alpha\n');
+    git(['add', 'a.txt'], wt);
+    git(['commit', '-q', '-m', 'feat: alpha'], wt);
+    const c1 = git(['rev-parse', 'HEAD'], wt);
+
+    let counts = { cherry: 0, revList: 0, patchId: 0, contains: 0 };
+    const resetCounts = () => { counts = { cherry: 0, revList: 0, patchId: 0, contains: 0 }; };
+    setTaskPairGitObserverForTests((event) => {
+      if (event.phase !== 'start') return;
+      if (event.subcommand === 'cherry') counts.cherry += 1;
+      else if (event.subcommand === 'rev-list') counts.revList += 1;
+      else if (event.subcommand === 'patch-id') counts.patchId += 1;
+      else if (event.subcommand === 'for-each-ref' && event.args.includes('--contains')) counts.contains += 1;
+    });
+
+    resetTaskPairCommitCacheForTests();
+    // Sweep 1 (uncached): computes and caches [c1].
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([c1]);
+    expect(counts.revList).toBeGreaterThan(0);
+
+    // Sweep 2 (no cache arg passed, unchanged HEAD & branch tips): zero heavy git calls.
+    resetCounts();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([c1]);
+    expect(counts).toEqual({ cherry: 0, revList: 0, patchId: 0, contains: 0 });
+
+    // Mutation 1: new local commit in worktree invalidates cache immediately.
+    await writeFile(join(wt, 'b.txt'), 'beta\n');
+    git(['add', 'b.txt'], wt);
+    git(['commit', '-q', '-m', 'feat: beta'], wt);
+    const c2 = git(['rev-parse', 'HEAD'], wt);
+    resetCounts();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([c1, c2]);
+    expect(counts.revList).toBeGreaterThan(0);
+
+    // Mutation 2: cherry-pick both commits onto dev moves branch tip -> invalidates cache immediately and marks integrated.
+    git(['cherry-pick', c1, c2]);
+    resetCounts();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+    expect(counts.revList).toBeGreaterThan(0);
+  });
+
+  it('gracefully returns undefined without throwing on missing, non-git, unborn, or invalid-base worktrees', async () => {
+    const missing = join(await makeRoot('supervision-worktree-gc-missing-'), 'absent');
+    expect(await listTaskPairCommitsNotInAnyBranch(missing, 'a'.repeat(40))).toBeUndefined();
+
+    const nonGit = await makeRoot('supervision-worktree-gc-nongit-');
+    expect(await listTaskPairCommitsNotInAnyBranch(nonGit, 'a'.repeat(40))).toBeUndefined();
+
+    const unborn = await makeRoot('supervision-worktree-gc-unborn-');
+    execFileSync('git', ['init', '-q', '-b', 'dev'], { cwd: unborn });
+    expect(await listTaskPairCommitsNotInAnyBranch(unborn, 'a'.repeat(40))).toBeUndefined();
+
+    await writeFile(join(unborn, 'x.txt'), 'x\n');
+    execFileSync('git', ['config', 'user.email', 'gc@example.test'], { cwd: unborn });
+    execFileSync('git', ['config', 'user.name', 'GC Test'], { cwd: unborn });
+    execFileSync('git', ['add', 'x.txt'], { cwd: unborn });
+    execFileSync('git', ['commit', '-q', '-m', 'x'], { cwd: unborn });
+    expect(await listTaskPairCommitsNotInAnyBranch(unborn, 'f'.repeat(40))).toBeUndefined();
+  });
+
+  it('excludes ephemeral pair/* and remote */pair/* commits from patchIndex diff-tree/patch-id inputs', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-exclude-pair-patch-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // 10 distinct real branches so patchIndex (> 8 tips) is built.
+    const stream: string[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      const msg = `real-tip-${i}`;
+      stream.push(`commit refs/heads/feat/p-${i}`, `committer t <t@t> ${1_700_000_000 + i} +0000`, `data ${msg.length}`, msg, `from ${base}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    // Create pair-only commits on refs/heads/pair/tsk_only and refs/remotes/origin/pair/tsk_remote.
+    git(['checkout', '-q', '-b', 'pair/tsk_only', base]);
+    await writeFile(join(repo, 'pair-only.txt'), 'pair-only\n');
+    git(['add', 'pair-only.txt']);
+    git(['commit', '-q', '-m', 'pair only commit']);
+    const pairLocalSha = git(['rev-parse', 'HEAD']);
+
+    git(['checkout', '-q', 'dev']);
+    git(['update-ref', 'refs/remotes/origin/pair/tsk_remote', pairLocalSha]);
+
+    const wt = join(repo, '.wt', 'target');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'wt.txt'), 'wt\n');
+    git(['add', 'wt.txt'], wt);
+    git(['commit', '-q', '-m', 'wt commit'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    const diffTreeInputs: string[] = [];
+    const revListArgs: string[][] = [];
+    setTaskPairGitObserverForTests((event) => {
+      if (event.phase !== 'start') return;
+      if (event.subcommand === 'diff-tree' && event.stdin) diffTreeInputs.push(event.stdin);
+      if (event.subcommand === 'rev-list') revListArgs.push([...event.args]);
+    });
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+    expect(revListArgs.some((args) => args.includes('--exclude=pair/*') && args.includes('--exclude=*/pair/*'))).toBe(true);
+    expect(diffTreeInputs.some((stdin) => stdin.includes(pairLocalSha))).toBe(false);
+    expect(diffTreeInputs.some((stdin) => stdin.includes(wtCommit))).toBe(true);
+  });
+
+  it('retains cached result across 15m reminder and 60m hourly sweep cadences when unchanged', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-ttl-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    const wt = join(repo, '.wt', 'ttl-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'w.txt'), 'ttl\n');
+    git(['add', 'w.txt'], wt);
+    git(['commit', '-q', '-m', 'ttl commit'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    let heavyCalls = 0;
+    setTaskPairGitObserverForTests((event) => {
+      if (event.phase === 'start' && (event.subcommand === 'cherry' || event.subcommand === 'rev-list')) {
+        heavyCalls += 1;
+      }
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-12T00:00:00Z'));
+      resetTaskPairCommitCacheForTests();
+      expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+      expect(heavyCalls).toBeGreaterThan(0);
+
+      // Workspace-kept reminder retry interval (15 minutes) + margin must still hit cache.
+      heavyCalls = 0;
+      vi.setSystemTime(new Date('2026-12-12T00:16:00Z'));
+      expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+      expect(heavyCalls).toBe(0);
+
+      // Hourly workspace sweep interval (60 minutes) must also still hit cache when refs/HEAD are unchanged.
+      vi.setSystemTime(new Date('2026-12-12T01:05:00Z'));
+      expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+      expect(heavyCalls).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disables result caching when branch ref enumeration is truncated and detects deleted holding branches', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-truncated-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    const wt = join(repo, '.wt', 'detached-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'w.txt'), 'detached-work\n');
+    git(['add', 'w.txt'], wt);
+    git(['commit', '-q', '-m', 'detached work'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    // Create an older branch holding wtCommit, then 5 newer branches so oldest falls outside top-5 sort.
+    const stream: string[] = [
+      `commit refs/heads/oldest-holder`,
+      `committer t <t@t> 1700000001 +0000`,
+      `data 6`,
+      `oldest`,
+      `from ${wtCommit}`,
+      ``,
+    ];
+    for (let i = 1; i <= 5; i += 1) {
+      const msg = `newer-${i}`;
+      stream.push(`commit refs/heads/newer-${i}`, `committer t <t@t> ${1_700_000_100 + i} +0000`, `data ${msg.length}`, msg, `from ${base}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    // Case 1: Truncated enumeration (> limit=5) must skip caching so deleting oldest-holder is immediately seen.
+    resetTaskPairCommitCacheForTests();
+    setTaskPairCacheBoundsForTests({ branchRefLimit: 5 });
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+
+    git(['branch', '-D', 'oldest-holder']);
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+
+    // Case 2: Untruncated default limit (all refs included in digest) also invalidates immediately when oldest ref is removed.
+    git(['branch', 'oldest-holder', wtCommit]);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+    git(['branch', '-D', 'oldest-holder']);
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+  });
+
+  it('preserves real patch IDs even when uncached commit count exceeds LRU cache capacity', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-lru-eviction-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    const wt = join(repo, '.wt', 'lru-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'cherry-target.txt'), 'unique patch content\n');
+    git(['add', 'cherry-target.txt'], wt);
+    git(['commit', '-q', '-m', 'feat: target'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    // Create 15 distinct real branches; cherry-pick wtCommit onto feat/l-01 (oldest).
+    git(['checkout', '-q', '-b', 'feat/l-01', base]);
+    git(['cherry-pick', wtCommit]);
+    git(['checkout', '-q', 'dev']);
+    const stream: string[] = [];
+    for (let i = 2; i <= 15; i += 1) {
+      const msg = `lru-branch-${i}`;
+      stream.push(`commit refs/heads/feat/l-${String(i).padStart(2, '0')}`, `committer t <t@t> ${1_700_000_000 + i} +0000`, `data ${msg.length}`, msg, `from ${base}`, '');
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: `${stream.join('\n')}\n` });
+
+    // Bound commitPatchIdCache LRU to 3 entries (< 15 uncached branch commits) so earlier batches are evicted.
+    resetTaskPairCommitCacheForTests();
+    setTaskPairCacheBoundsForTests({ commitPatchIdMax: 3 });
+
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+  });
+
+  it('transfers AsyncSemaphore slots directly to queued waiters without microtask preemption exceeding limit', async () => {
+    const sem = new AsyncSemaphore(2);
+    let active = 0;
+    let maxActive = 0;
+    const completed: number[] = [];
+
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+
+    const d1 = deferred();
+    const d2 = deferred();
+    const d3 = deferred();
+    const d4 = deferred();
+
+    const runSlot = (id: number, gate: Promise<void>) => sem.run(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await gate;
+      active -= 1;
+      completed.push(id);
+    });
+
+    const p1 = runSlot(1, d1.promise);
+    const p2 = runSlot(2, d2.promise);
+    const p3 = runSlot(3, d3.promise);
+
+    expect(active).toBe(2);
+
+    let p4: Promise<void> | undefined;
+    d1.resolve();
+    // Attempt microtask preemption between release and waiter resumption.
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        p4 = runSlot(4, d4.promise);
+      });
+    });
+
+    await p1;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(maxActive).toBe(2);
+    expect(active).toBe(2);
+
+    d2.resolve();
+    d3.resolve();
+    d4.resolve();
+    await Promise.all([p2, p3, p4!]);
+
+    expect(maxActive).toBe(2);
+    expect(completed.sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('never caches stale [] under old branchTipsDigest when a temporary ref appears between listing and --contains', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-toctou-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    const wt = join(repo, '.wt', 'toctou-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'w.txt'), 'detached work\n');
+    git(['add', 'w.txt'], wt);
+    git(['commit', '-q', '-m', 'detached work'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    // Case A: temp ref created after listing and before --contains, then deleted before next sweep.
+    let injectedTemp = false;
+    setTaskPairGitObserverForTests((event) => {
+      if (
+        !injectedTemp
+        && event.phase === 'start'
+        && event.subcommand === 'for-each-ref'
+        && event.args.includes('--contains')
+      ) {
+        injectedTemp = true;
+        git(['branch', 'temp-holder', wtCommit]);
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+    expect(injectedTemp).toBe(true);
+
+    setTaskPairGitObserverForTests(undefined);
+    git(['branch', '-D', 'temp-holder']);
+
+    // Next sweep MUST miss cache and protect wtCommit rather than returning stale [].
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+
+    // Case B (ABA): temp ref created right before --contains and deleted right after --contains (before refresh).
+    let abaStarted = false;
+    let abaEnded = false;
+    setTaskPairGitObserverForTests((event) => {
+      if (event.subcommand === 'for-each-ref' && event.args.includes('--contains')) {
+        if (event.phase === 'start' && !abaStarted) {
+          abaStarted = true;
+          git(['branch', 'temp-aba', wtCommit]);
+        } else if (event.phase === 'end' && abaStarted && !abaEnded) {
+          abaEnded = true;
+          git(['branch', '-D', 'temp-aba']);
+        }
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+    expect(abaEnded).toBe(true);
   });
 });

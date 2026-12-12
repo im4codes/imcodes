@@ -1,5 +1,124 @@
+import type { LiveActivityContentState } from './live-activity.js';
+
 export const TIMELINE_SUPPRESS_PUSH_FIELD = 'suppressPush';
 export const PUSH_TIMELINE_EVENT_MAX_AGE_MS = 2 * 60 * 1000;
+
+export const LIVE_ACTIVITY_TOKEN_KIND_UPDATE = 'update' as const;
+export const LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START = 'push_to_start' as const;
+export const LIVE_ACTIVITY_TOKEN_KINDS = [
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
+] as const;
+export type LiveActivityTokenKind = (typeof LIVE_ACTIVITY_TOKEN_KINDS)[number];
+
+export function isLiveActivityTokenKind(value: unknown): value is LiveActivityTokenKind {
+  return typeof value === 'string' && (LIVE_ACTIVITY_TOKEN_KINDS as readonly string[]).includes(value);
+}
+
+export const LIVE_ACTIVITY_TOKEN_RE = /^[0-9a-f]{64,512}$/i;
+
+export function isValidLiveActivityToken(token: unknown): token is string {
+  return typeof token === 'string' && LIVE_ACTIVITY_TOKEN_RE.test(token);
+}
+
+export const LIVE_ACTIVITY_OP_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const LIVE_ACTIVITY_MAX_FENCED_OP_IDS = 32;
+export const LIVE_ACTIVITY_FENCE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function normalizeLiveActivityOpId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return LIVE_ACTIVITY_OP_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeLiveActivityFencedOpIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > LIVE_ACTIVITY_MAX_FENCED_OP_IDS) {
+    return null;
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    const normalized = normalizeLiveActivityOpId(item);
+    if (!normalized) return null;
+    seen.add(normalized);
+  }
+  return [...seen];
+}
+
+export function isLiveActivityFenceConfirmed(payload: unknown, requiredOpIds: readonly string[]): boolean {
+  if (requiredOpIds.length === 0) return true;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const rawList = (payload as { fencedOpIds?: unknown }).fencedOpIds;
+  if (!Array.isArray(rawList)) return false;
+  const echoed = new Set<string>();
+  for (const item of rawList) {
+    const normalized = normalizeLiveActivityOpId(item);
+    if (normalized) echoed.add(normalized);
+  }
+  return requiredOpIds.every((id) => echoed.has(id));
+}
+
+export const DEFAULT_LIVE_ACTIVITY_BUNDLE_ID = 'com.im.codes' as const;
+export const ALLOWED_APNS_BUNDLE_IDS = ['com.im.codes', 'app.imcodes'] as const;
+export const APNS_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,200}$/;
+export const LIVE_ACTIVITY_APNS_TOPIC_SUFFIX = '.push-type.liveactivity' as const;
+export const APNS_PUSH_TYPE_ALERT = 'alert' as const;
+export const APNS_PUSH_TYPE_LIVE_ACTIVITY = 'liveactivity' as const;
+export const PUSH_RELAY_KIND_LIVE_ACTIVITY = 'liveactivity' as const;
+export const LIVE_ACTIVITY_ATTRIBUTES_TYPE = 'IMCodesProLiveAttributes' as const;
+export const LIVE_ACTIVITY_STALE_SECONDS = 3600 as const;
+export const LIVE_ACTIVITY_END_DISMISSAL_SECONDS = 120 as const;
+export const LIVE_ACTIVITY_REGISTER_PATH = '/api/push/live-activity/register' as const;
+export const LIVE_ACTIVITY_UNREGISTER_PATH = '/api/push/live-activity/unregister' as const;
+export const PUSH_RELAY_PATH = '/api/push/relay' as const;
+
+export function resolveAllowedApnsBundleIds(configuredBundleId?: string | null): string[] {
+  const allowed = new Set<string>(ALLOWED_APNS_BUNDLE_IDS);
+  const trimmed = typeof configuredBundleId === 'string' ? configuredBundleId.trim() : '';
+  if (trimmed && APNS_BUNDLE_ID_RE.test(trimmed)) {
+    allowed.add(trimmed);
+  }
+  return [...allowed];
+}
+
+export function resolveDefaultLiveActivityBundleId(configuredBundleId?: string | null): string {
+  const trimmed = typeof configuredBundleId === 'string' ? configuredBundleId.trim() : '';
+  if (trimmed && APNS_BUNDLE_ID_RE.test(trimmed)) return trimmed;
+  return DEFAULT_LIVE_ACTIVITY_BUNDLE_ID;
+}
+
+export function normalizeAndValidateLiveActivityBundleId(
+  rawBundleId: unknown,
+  configuredBundleId?: string | null,
+): string | null {
+  if (rawBundleId === undefined || rawBundleId === null) {
+    return resolveDefaultLiveActivityBundleId(configuredBundleId);
+  }
+  if (typeof rawBundleId !== 'string') return null;
+  const trimmed = rawBundleId.trim();
+  if (!trimmed) return resolveDefaultLiveActivityBundleId(configuredBundleId);
+  return resolveAllowedApnsBundleIds(configuredBundleId).includes(trimmed) ? trimmed : null;
+}
+
+export interface LiveActivityApnsAlert {
+  title: string;
+  body: string;
+  sound?: string;
+}
+
+export interface LiveActivityApnsAps {
+  timestamp: number;
+  event: 'start' | 'update' | 'end';
+  'content-state': LiveActivityContentState;
+  'stale-date'?: number;
+  'dismissal-date'?: number;
+  'attributes-type'?: string;
+  attributes?: Record<string, unknown>;
+  alert?: LiveActivityApnsAlert;
+}
+
+export interface LiveActivityApnsPayload {
+  aps: LiveActivityApnsAps;
+}
 
 // ── Device platform values stored in push_tokens.platform ──────────────────
 // Each value identifies BOTH the device OS and the push transport channel,
@@ -41,6 +160,9 @@ export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE = 'task_pair_done';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED = 'task_pair_paused';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT = 'task_pair_audit';
 export const PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP = 'remote_desktop';
+export const PUSH_NOTIFICATION_TYPE_DEVICE_BIND = 'device_bind';
+export const PUSH_NOTIFICATION_TYPE_SUBSESSION = 'subsession';
+export const PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION = 'live_activity_subsession';
 
 export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
@@ -49,7 +171,10 @@ export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
-  | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+  | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+  | typeof PUSH_NOTIFICATION_TYPE_DEVICE_BIND
+  | typeof PUSH_NOTIFICATION_TYPE_SUBSESSION
+  | typeof PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION;
 
 export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -59,24 +184,129 @@ export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
 ] as const;
 
 export function isPushNotificationType(value: unknown): value is PushNotificationType {
   return typeof value === 'string' && (PUSH_NOTIFICATION_TYPES as readonly string[]).includes(value as PushNotificationType);
 }
 
+/** True when a session identifier represents a sub-session (`deck_sub_*`). */
+export function isSubSessionName(sessionName?: string | null): boolean {
+  return typeof sessionName === 'string' && sessionName.trim().startsWith('deck_sub_');
+}
+
+/**
+ * True when a push payload represents a session-level notification originating
+ * from a sub-session (`deck_sub_*`), excluding lifecycle/security alerts.
+ */
+export function isSubSessionPushEvent(payload: {
+  type?: PushNotificationType | string | null;
+  data?: Record<string, string> | null;
+  session?: string | null;
+  eventType?: string | null;
+}): boolean {
+  const sessionName = typeof payload.session === 'string' && payload.session.trim()
+    ? payload.session
+    : payload.data?.session;
+  if (!isSubSessionName(sessionName)) return false;
+
+  const rawEventType = payload.eventType ?? payload.data?.type;
+  if (rawEventType === 'task_pair.event') return false;
+
+  if (
+    payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
+    || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
+    || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
+    || payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+    || payload.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+export interface PushTypeFilterPayload {
+  type?: PushNotificationType | string | null;
+  mandatory?: boolean | null;
+  data?: Record<string, string> | null;
+  session?: string | null;
+  eventType?: string | null;
+}
+
+/** True when a push payload is a non-dismissible mandatory security alert. */
+export function isMandatorySecurityPush(payload: {
+  type?: PushNotificationType | string | null;
+  mandatory?: boolean | null;
+}): boolean {
+  return payload.mandatory === true || payload.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND;
+}
+
+/** Evaluate whether `allowedTypes` permits dispatching `payload` (type + sub-session opt-in). */
+export function isPushTypeAllowedForPayload(
+  allowedTypes: readonly string[],
+  payload: PushTypeFilterPayload,
+): boolean {
+  if (isMandatorySecurityPush(payload)) return true;
+  if (payload.type && !allowedTypes.includes(payload.type)) return false;
+  if (isSubSessionPushEvent(payload) && !allowedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Evaluate user-global notification preferences identically across
+ * dispatchPush and Live Activity push filtering:
+ * - Explicit `userTypes` (`Array.isArray(userTypes)`) always governs globally across all devices.
+ * - Only legacy `userTypes == null` rows fall back to the newest token list
+ *   (`tokenTypeLists[0]`, when an array), or `DEFAULT_PUSH_NOTIFICATION_TYPES`.
+ */
+export function isPushTypeAllowedForUserAndTokens(
+  userTypes: readonly string[] | null | undefined,
+  tokenTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
+  payload: PushTypeFilterPayload,
+): boolean {
+  if (Array.isArray(userTypes)) {
+    return isPushTypeAllowedForPayload(userTypes, payload);
+  }
+  const effectiveTokenTypes = tokenTypeLists.length > 0 && Array.isArray(tokenTypeLists[0])
+    ? tokenTypeLists[0]
+    : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  return isPushTypeAllowedForPayload(effectiveTokenTypes, payload);
+}
+
+/** APNs interactive notification category IDs and action identifiers for ask.question. */
+export const APNS_CATEGORY_ASK_QUESTION = 'IMCODES_ASK_QUESTION' as const;
+export const APNS_CATEGORY_ASK_QUESTION_REPLY = 'IMCODES_ASK_QUESTION_REPLY' as const;
+export const APNS_ACTION_APPROVE_RECOMMENDED = 'IMCODES_APPROVE_RECOMMENDED' as const;
+export const APNS_ACTION_DIRECT_REPLY = 'IMCODES_DIRECT_REPLY' as const;
+
+export const ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES = 512;
+export const ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS = 80;
+export const ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS = 512;
+export const APNS_MAX_PAYLOAD_BYTES = 4096;
+export const PUSH_REPLY_ACTION_JWT_TYPE = 'ask-reply-action' as const;
+
 /** High-priority security alerts that must bypass per-server mute allowlists. */
-export function shouldBypassServerPushMute(type?: PushNotificationType | null): boolean {
-  return type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+export function shouldBypassServerPushMute(
+  type?: PushNotificationType | string | null,
+  mandatory?: boolean | null,
+): boolean {
+  return mandatory === true
+    || type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+    || type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND;
 }
 
 /**
  * Default enabled notification types:
- * - Basic: task_complete, waiting_input, session_error
+ * - Basic: task_complete, waiting_input, session_error (main sessions only by default)
  * - Task Lifecycle: task_pair_done (DONE), task_pair_paused (PAUSED)
  * - Security: remote_desktop (Highest Security Alert)
  *
- * NOTE: task_pair_audit (intermediate audit/rework steps) is DISABLED by default.
+ * NOTE: task_pair_audit and subsession notifications are DISABLED by default.
  */
 export const DEFAULT_PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -220,28 +450,42 @@ export function classifyTaskPairNotificationType(
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE;
   }
 
-  // Task paused / awaiting decision:
-  if (v === 'PAUSE' || scheduling?.manual === true) {
-    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
+  // Task resume / scheduling-clear projections never trigger push notifications:
+  if (v === 'RESUME') {
+    return null;
   }
-  if (s === 'awaiting_brain_decision' && fs !== 'awaiting_brain_decision') {
-    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
-  }
-  if (v === 'NEEDS_DECISION') {
+
+  // Explicit PAUSE event notifies (even when the pair is in rework or in_audit).
+  if (v === 'PAUSE') {
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 
-  // Task audit & intermediate steps:
+  // Audit rework is an internal executor-auditor loop and must never fire user push notifications,
+  // even when carrying scheduling.manual=true from an active manual pause.
+  if (v === 'REWORK' || s === 'rework') {
+    return null;
+  }
+
+  // Internal Brain-decision wait states never prompt the user, even if carrying scheduling.manual=true.
+  if (v === 'BLOCKED' || v === 'NEEDS_INPUT' || v === 'NEEDS_DECISION' || s === 'awaiting_brain_decision') {
+    return null;
+  }
+
+  // Task audit & intermediate steps (before legacy scheduling.manual fallback so in-flight
+  // READY_FOR_AUDIT / PASS events carrying scheduling.manual=true are never misclassified as PAUSE):
   if (
     v === 'READY_FOR_AUDIT' ||
     s === 'in_audit' ||
     v === 'PASS' ||
-    s === 'passed' ||
-    v === 'REWORK' ||
-    s === 'rework'
+    s === 'passed'
   ) {
     if (s && fs && s === fs) return null;
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT;
+  }
+
+  // Legacy pure-scheduling manual pause projection (no verb/transition):
+  if (!v && scheduling?.manual === true && (!s || !fs || s === fs)) {
+    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 
   return null;

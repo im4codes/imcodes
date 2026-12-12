@@ -19,6 +19,12 @@ import {
   validateRemoteDesktopWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_MODERN,
+  normalizeControlledNodeAbiProfile,
+} from '../../../shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_COMPUTER_USE_HELPER_FILENAMES,
   CONTROLLED_NODE_OS_WIN,
 } from '../../../shared/controlled-node-artifacts.js';
@@ -85,49 +91,104 @@ function utf16leBase64(value: string): string {
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const RELEASE_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
 
+const LEGACY_WIN_MAIN_MANIFEST_SPECS = [
+  {
+    fileName: 'imcodes-edge.exe',
+    expectedAbiProfile: CONTROLLED_NODE_ABI_EDGE,
+    requireExplicitAbiProfile: true,
+  },
+  {
+    fileName: 'imcodes-node.exe',
+    expectedAbiProfile: CONTROLLED_NODE_ABI_MODERN,
+    requireExplicitAbiProfile: false,
+  },
+] as const;
+
+type MainReleaseManifestSpec = (typeof LEGACY_WIN_MAIN_MANIFEST_SPECS)[number];
+
+async function readOptionalManifestJson(
+  manifestPath: string,
+  read: typeof readFile,
+): Promise<{ present: false } | { present: true; parsed: unknown }> {
+  let raw: string;
+  try {
+    raw = await read(manifestPath, 'utf8');
+  } catch {
+    return { present: false };
+  }
+  try {
+    return { present: true, parsed: JSON.parse(raw) as unknown };
+  } catch {
+    throw new Error('windows_release_artifact_manifest_unavailable');
+  }
+}
+
+function isValidMainReleaseManifest(
+  raw: unknown,
+  spec: MainReleaseManifestSpec,
+  expectedVersion: string,
+  signer: string,
+): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const main = raw as {
+    schemaVersion?: unknown;
+    artifact?: Record<string, unknown>;
+    build?: Record<string, unknown>;
+  };
+  if (main.schemaVersion !== 1 || !main.artifact || typeof main.artifact !== 'object') return false;
+  const abiProfile = main.artifact.abiProfile;
+  const abiOk = spec.requireExplicitAbiProfile
+    ? normalizeControlledNodeAbiProfile(abiProfile) === spec.expectedAbiProfile
+    : abiProfile === undefined || normalizeControlledNodeAbiProfile(abiProfile) === spec.expectedAbiProfile;
+  return main.artifact.fileName === spec.fileName
+    && (main.artifact.os === CONTROLLED_NODE_OS_WIN || main.artifact.os === 'win32')
+    && main.artifact.arch === CONTROLLED_NODE_ARCH_X64
+    && main.artifact.authenticodeSignerSha256 === signer
+    && main.build?.version === expectedVersion
+    && abiOk;
+}
+
 export async function resolveLegacyWindowsUpgradePublisherSignerSha256(
   expectedVersion: string,
   artifactDir = process.env.IMCODES_NODE_EXE_DIR,
   read: typeof readFile = readFile,
 ): Promise<string> {
-  if (!artifactDir || !expectedVersion) throw new Error('windows_release_artifact_context_unavailable');
+  if (!artifactDir?.trim() || !expectedVersion?.trim()) {
+    throw new Error('windows_release_artifact_context_unavailable');
+  }
   const workerManifestPath = join(
     artifactDir,
     'remote-desktop-worker',
     'win32-x64',
     `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`,
   );
-  const mainManifestPath = join(artifactDir, 'imcodes-node.exe.manifest.json');
   let workerRaw: unknown;
-  let mainRaw: unknown;
   try {
-    [workerRaw, mainRaw] = await Promise.all([
-      read(workerManifestPath, 'utf8').then((value) => JSON.parse(value)),
-      read(mainManifestPath, 'utf8').then((value) => JSON.parse(value)),
-    ]);
+    workerRaw = JSON.parse(await read(workerManifestPath, 'utf8'));
   } catch {
     throw new Error('windows_release_artifact_manifest_unavailable');
   }
+  const mainResults = await Promise.all(
+    LEGACY_WIN_MAIN_MANIFEST_SPECS.map(async (spec) => ({
+      spec,
+      result: await readOptionalManifestJson(join(artifactDir, `${spec.fileName}.manifest.json`), read),
+    })),
+  );
+  const presentMains = mainResults.filter(
+    (entry): entry is { spec: MainReleaseManifestSpec; result: { present: true; parsed: unknown } } =>
+      entry.result.present,
+  );
+  if (presentMains.length === 0) {
+    throw new Error('windows_release_artifact_manifest_unavailable');
+  }
   const worker = validateRemoteDesktopWorkerManifest(workerRaw);
-  const main = mainRaw as {
-    schemaVersion?: unknown;
-    artifact?: Record<string, unknown>;
-    build?: Record<string, unknown>;
-  } | null;
   const signer = worker?.authenticodeSignerSha256;
   if (!worker
     || worker.protocolVersion !== REMOTE_DESKTOP_PROTOCOL_VERSION
     || worker.workerVersion !== expectedVersion
     || !signer
     || !SHA256_RE.test(signer)
-    || !main
-    || typeof main !== 'object'
-    || main.schemaVersion !== 1
-    || main.artifact?.fileName !== 'imcodes-node.exe'
-    || main.artifact?.os !== 'win32'
-    || main.artifact?.arch !== 'x64'
-    || main.artifact?.authenticodeSignerSha256 !== signer
-    || main.build?.version !== expectedVersion) {
+    || presentMains.some(({ spec, result }) => !isValidMainReleaseManifest(result.parsed, spec, expectedVersion, signer))) {
     throw new Error('windows_release_artifact_signer_manifest_mismatch');
   }
   return signer;

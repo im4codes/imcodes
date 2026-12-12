@@ -270,10 +270,55 @@ const childProcessMock = vi.hoisted(() => {
   };
 });
 
+const hookPortMock = vi.hoisted(() => ({ port: null as number | null }));
+const fsStatGate = vi.hoisted(() => ({
+  active: false,
+  entered: false,
+  promise: null as Promise<void> | null,
+  resolve: null as (() => void) | null,
+  reset() {
+    this.active = false;
+    this.entered = false;
+    this.promise = null;
+    this.resolve = null;
+  },
+  arm() {
+    this.active = true;
+    this.entered = false;
+    this.promise = new Promise<void>((res) => {
+      this.resolve = res;
+    });
+  },
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    stat: async (...args: Parameters<typeof actual.stat>) => {
+      const target = String(args[0] ?? '');
+      if (fsStatGate.active && target.endsWith('auth.json')) {
+        fsStatGate.entered = true;
+        fsStatGate.active = false;
+        await fsStatGate.promise;
+      }
+      return actual.stat(...args);
+    },
+  };
+});
+
 vi.mock('node:child_process', () => ({
   spawn: childProcessMock.spawn,
   execFile: childProcessMock.execFile,
 }));
+
+vi.mock('../../src/daemon/hook-server-state.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/hook-server-state.js')>();
+  return {
+    ...actual,
+    getActiveHookServerPort: () => hookPortMock.port,
+  };
+});
 
 vi.mock('../../src/util/logger.js', () => ({
   default: loggerMock,
@@ -318,6 +363,7 @@ import {
   buildCodexMcpThreadConfig,
 } from '../../src/agent/providers/codex-sdk.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
+import { HOOK_SESSION_CREDENTIAL_ENV, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import {
   PROVIDER_ERROR_CODES,
   type AgentMessage,
@@ -363,7 +409,11 @@ import {
   type SessionIdentityProfile,
 } from '../../shared/session-identity.js';
 import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js';
-import { compileAgentContextArtifact } from '../../src/agent/transport-runtime-assembly.js';
+import {
+  compileAgentContextArtifact,
+  dispatchSharedContextSend,
+  SharedContextDispatchError,
+} from '../../src/agent/transport-runtime-assembly.js';
 import { REAL_DEVICE_TESTING_SYSTEM_GUIDANCE } from '../../shared/transport-runtime-prompts.js';
 
 const activeCodexProviders = new Set<CodexSdkProvider>();
@@ -659,7 +709,7 @@ describe('CodexSdkProvider', () => {
       );
     });
 
-    it('normalizes AsyncUserInputQuestion[] and emits AskUserQuestion after onComplete for agentMessage.questions', async () => {
+    it('normalizes AsyncUserInputQuestion[] and publishes nonblocking agentMessage.questions immediately and deduplicates completion', async () => {
       expect(normalizeCodexAsyncQuestions([
         null,
         { title: '   ', options: ['a'] },
@@ -689,6 +739,7 @@ describe('CodexSdkProvider', () => {
           item: {
             id: 'msg-async-1',
             type: 'agentMessage',
+            delivery: 'async',
             text: 'Which target should we deploy?',
             questions: [
               { title: 'Target environment', options: ['staging', 'prod'] },
@@ -697,22 +748,34 @@ describe('CodexSdkProvider', () => {
           },
         },
       });
-      // Must remain buffered until turn completes (onComplete fires first).
-      expect(tools).toHaveLength(0);
+      expect(tools).toHaveLength(1);
+      expect(provider.hasPendingQuestion(sid)).toBe(false);
+      expect(order).toEqual(['tool:AskUserQuestion:codex-async-question:msg-async-1']);
 
       child.emits({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-1', turnId: 'turn-1',
+          item: { id: 'msg-async-1', type: 'agentMessage', delivery: 'async', text: 'Which target should we deploy?', questions: [{ title: 'Target environment' }] },
+        },
+      });
+      expect(tools).toHaveLength(1);
+      child.emits({
         method: 'turn/completed',
-        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [
+          { id: 'msg-async-1', type: 'agentMessage', delivery: 'async', text: 'Which target should we deploy?', questions: [{ title: 'Target environment' }] },
+        ], error: null } },
       });
       await waitForCondition(() => order.length >= 2);
 
       expect(order).toEqual([
+        'tool:AskUserQuestion:codex-async-question:msg-async-1',
         'complete:Which target should we deploy?',
-        'tool:AskUserQuestion:msg-async-1:questions',
       ]);
       expect(tools).toEqual([
         expect.objectContaining({
-          id: 'msg-async-1:questions',
+          id: 'codex-async-question:msg-async-1',
+          nonBlocking: true,
           name: 'AskUserQuestion',
           status: 'complete',
           input: {
@@ -724,7 +787,7 @@ describe('CodexSdkProvider', () => {
         }),
       ]);
 
-      // Interrupted/cancelled turn must NOT emit buffered agentMessage.questions, and next turn must not inherit them.
+      // Already-published async questions survive interruption; later turns do not republish them.
       await provider.send(sid, 'second turn');
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === 'turn-1');
       tools.length = 0;
@@ -748,8 +811,10 @@ describe('CodexSdkProvider', () => {
         params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', items: [], error: null } },
       });
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === undefined && errors.length >= 1);
-      expect(tools).toHaveLength(0);
-      expect(order).toHaveLength(0);
+      expect(tools).toHaveLength(1);
+      expect(order).toEqual(['tool:AskUserQuestion:codex-async-question:msg-async-2']);
+      tools.length = 0;
+      order.length = 0;
 
       await provider.send(sid, 'third turn');
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === 'turn-1');
@@ -769,6 +834,26 @@ describe('CodexSdkProvider', () => {
       expect(order).toEqual(['complete:Done with no questions.']);
       expect(tools).toHaveLength(0);
     });
+    it('keeps distinct async items and recovers additional final-only items from older app-servers', async () => {
+      const { provider, sid, child } = await setupQuestion();
+      const tools: any[] = [];
+      provider.onToolCall((_sid, tool) => tools.push(tool));
+      const makeItem = (id: string) => ({ type: 'agentMessage', id, text: id, questions: [{ title: id }] });
+      const item1 = makeItem('q1');
+      const item2 = makeItem('q2');
+      const item3 = makeItem('q3');
+      for (const item of [item1, item2, item1]) {
+        child.emits({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item } });
+      }
+      expect(tools.map(tool => tool.id)).toEqual(['codex-async-question:q1', 'codex-async-question:q2']);
+      expect(provider.hasPendingQuestion(sid)).toBe(false);
+      child.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: {
+        id: 'turn-1', status: 'completed', items: [item1, item2, item3], error: null,
+      } } });
+      await waitForCondition(() => tools.length === 3);
+      expect(tools.map(tool => tool.id)).toEqual(['codex-async-question:q1', 'codex-async-question:q2', 'codex-async-question:q3']);
+    });
+
   });
 
   beforeEach(() => {
@@ -3240,6 +3325,168 @@ describe('CodexSdkProvider', () => {
     expect(methods).not.toContain('mcpServer/tool/call');
   });
 
+  it('restarts idle app-server and resumes the thread with the new /mcp port or stdio fallback when the hook listener changes', async () => {
+    hookPortMock.port = 52101;
+    try {
+      const provider = createCodexProvider();
+      await provider.connect({ binaryPath: 'codex' });
+      await provider.createSession({
+        sessionKey: 'c1-http-rebind',
+        cwd: '/tmp/project',
+        sessionName: 'deck_rebind_w1',
+        sessionInstanceId: 'inst-rebind-1',
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rebind-1' },
+      });
+
+      const flush = () => new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+      await provider.send('c1-http-rebind', { ...brainPayload('c1-http-rebind'), sessionRole: 'w1' as const });
+      expect(childProcessMock.children).toHaveLength(1);
+      const firstChild = childProcessMock.children[0]!;
+      const firstStart = firstChild.requests.find((r) => r.method === 'thread/start');
+      expect(firstStart?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBe('http://127.0.0.1:52101/mcp');
+      expect(firstStart?.params?.config?.mcp_servers?.['imcodes-memory']?.http_headers?.[HOOK_SESSION_CREDENTIAL_HEADER]).toBe('cred-rebind-1');
+      firstChild.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } });
+      await flush();
+
+      // Simulate listener rebind onto a new ephemeral port.
+      hookPortMock.port = 52102;
+      await provider.send('c1-http-rebind', { ...brainPayload('c1-http-rebind'), sessionRole: 'w1' as const, userMessage: 'after rebind', assembledMessage: 'after rebind' });
+      expect(childProcessMock.children).toHaveLength(2);
+      const secondChild = childProcessMock.children[1]!;
+      const resumed = secondChild.requests.find((r) => r.method === 'thread/resume');
+      expect(resumed?.params?.threadId).toBe('thread-1');
+      expect(resumed?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBe('http://127.0.0.1:52102/mcp');
+      secondChild.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-2', status: 'completed' } } });
+      await flush();
+
+      // Closing the hook server falls back to stdio command/args on the same existing thread.
+      hookPortMock.port = null;
+      await provider.send('c1-http-rebind', { ...brainPayload('c1-http-rebind'), sessionRole: 'w1' as const, userMessage: 'after close', assembledMessage: 'after close' });
+      expect(childProcessMock.children).toHaveLength(3);
+      const stdioResumed = childProcessMock.children[2]!.requests.find((r) => r.method === 'thread/resume');
+      expect(stdioResumed?.params?.threadId).toBe('thread-1');
+      expect(stdioResumed?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBeUndefined();
+      expect(stdioResumed?.params?.config?.mcp_servers?.['imcodes-memory']?.command).toBeDefined();
+    } finally {
+      hookPortMock.port = null;
+    }
+  });
+
+  it('recovers after observed Streamable HTTP 404 / transport failure by switching idle channel to the new port', async () => {
+    hookPortMock.port = 52201;
+    try {
+      const provider = createCodexProvider();
+      await provider.connect({ binaryPath: 'codex' });
+      await provider.createSession({
+        sessionKey: 'c1-http-404',
+        cwd: '/tmp/project',
+        sessionName: 'deck_404_w1',
+        sessionInstanceId: 'inst-404-1',
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-404-1' },
+      });
+
+      const flush = () => new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+      mcpStatusPages = [connectedPage];
+      const payload = { ...brainPayload('c1-http-404'), sessionRole: 'w1' as const };
+      await provider.send('c1-http-404', payload);
+      const firstChild = childProcessMock.children[0]!;
+      // Emit a Streamable HTTP 404 Session not found MCP tool failure mid-turn, then fail turn.
+      firstChild.emits({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-1', turnId: 'turn-1',
+          item: {
+            id: 'mcp-404', type: 'mcpToolCall', status: 'failed',
+            server: 'imcodes-memory', tool: 'search_memory',
+            arguments: { query: 'x' },
+            error: { message: 'Transport send error: unexpected server response: HTTP 404 Not Found: Session not found' },
+          },
+        },
+      });
+      firstChild.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed', error: { message: 'turn failed' } } },
+      });
+      await flush();
+
+      hookPortMock.port = 52202;
+      await provider.send('c1-http-404', { ...payload, userMessage: 'retry after 404', assembledMessage: 'retry after 404' });
+      expect(childProcessMock.children).toHaveLength(2);
+      const resumed = childProcessMock.children[1]!.requests.find((r) => r.method === 'thread/resume');
+      expect(resumed?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBe('http://127.0.0.1:52202/mcp');
+    } finally {
+      hookPortMock.port = null;
+    }
+  });
+
+  it('keeps pending /mcp port migration when another thread on the shared channel is busy and migrates safely once idle', async () => {
+    hookPortMock.port = 52301;
+    try {
+      const provider = createCodexProvider();
+      await provider.connect({ binaryPath: 'codex' });
+      await provider.createSession({
+        sessionKey: 'c1-busy-A',
+        cwd: '/tmp/project',
+        resumeId: 'thread-busy-A',
+        sessionName: 'deck_busy_w1',
+        sessionInstanceId: 'inst-busy-a',
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-busy-a' },
+      });
+      await provider.createSession({
+        sessionKey: 'c1-busy-B',
+        cwd: '/tmp/project',
+        resumeId: 'thread-busy-B',
+        sessionName: 'deck_busy_w2',
+        sessionInstanceId: 'inst-busy-b',
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-busy-b' },
+      });
+
+      const flush = () => new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+      // Warm up B and leave it idle; start A and keep A actively busy on child 1.
+      await provider.send('c1-busy-B', { ...brainPayload('c1-busy-B'), sessionRole: 'w1' as const });
+      const child1 = childProcessMock.children[0]!;
+      child1.emits({ method: 'turn/completed', params: { threadId: 'thread-busy-B', turn: { id: 'turn-1', status: 'completed' } } });
+      await flush();
+
+      await provider.send('c1-busy-A', { ...brainPayload('c1-busy-A'), sessionRole: 'w1' as const });
+      expect(childProcessMock.children).toHaveLength(1);
+
+      // Rebind hook server while A is actively running a turn.
+      hookPortMock.port = 52302;
+
+      // Sending a turn on B while A is busy MUST NOT interrupt A or kill child 1,
+      // and MUST NOT falsely mark loadedMcpConfigJson as migrated on child 1.
+      await provider.send('c1-busy-B', { ...brainPayload('c1-busy-B'), sessionRole: 'w1' as const, userMessage: 'during-busy', assembledMessage: 'during-busy' });
+      expect(childProcessMock.children).toHaveLength(1);
+      child1.emits({ method: 'turn/completed', params: { threadId: 'thread-busy-B', turn: { id: 'turn-2', status: 'completed' } } });
+      await flush();
+
+      // Finish A uninterrupted on child 1.
+      child1.emits({ method: 'turn/completed', params: { threadId: 'thread-busy-A', turn: { id: 'turn-3', status: 'completed' } } });
+      await flush();
+
+      // Now channel is idle: next turn on B MUST detect pending port change and restart app-server to child 2!
+      await provider.send('c1-busy-B', { ...brainPayload('c1-busy-B'), sessionRole: 'w1' as const, userMessage: 'after-idle-b', assembledMessage: 'after-idle-b' });
+      expect(childProcessMock.children).toHaveLength(2);
+      const child2 = childProcessMock.children[1]!;
+      const resumedB = child2.requests.find((r) => r.method === 'thread/resume');
+      expect(resumedB?.params?.threadId).toBe('thread-busy-B');
+      expect(resumedB?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBe('http://127.0.0.1:52302/mcp');
+      child2.emits({ method: 'turn/completed', params: { threadId: 'thread-busy-B', turn: { id: 'turn-4', status: 'completed' } } });
+      await flush();
+
+      // Subsequent turn on A resumes directly onto child 2 (no extra child 3 spawn) with port 52302.
+      await provider.send('c1-busy-A', { ...brainPayload('c1-busy-A'), sessionRole: 'w1' as const, userMessage: 'after-idle-a', assembledMessage: 'after-idle-a' });
+      expect(childProcessMock.children).toHaveLength(2);
+      const resumeCalls2 = child2.requests.filter((r) => r.method === 'thread/resume');
+      expect(resumeCalls2).toHaveLength(2);
+      expect(resumeCalls2[1]?.params?.threadId).toBe('thread-busy-A');
+      expect(resumeCalls2[1]?.params?.config?.mcp_servers?.['imcodes-memory']?.url).toBe('http://127.0.0.1:52302/mcp');
+    } finally {
+      hookPortMock.port = null;
+    }
+  });
+
   // E: model-agnostic matrix.
   //
   // Model naming, stated exactly:
@@ -5146,6 +5393,59 @@ describe('CodexSdkProvider', () => {
       base_url: 'https://api.minimax.io/v1',
       experimental_bearer_token: 'test-api-key',
       wire_api: 'responses',
+    });
+  });
+
+  it('forwards Codex provider options on thread/start and rejects explicit wireApi=chat before session creation', async () => {
+    const provider = createCodexProvider();
+    await provider.connect({ binaryPath: 'codex' });
+    await expect(
+      provider.createSession({
+        sessionKey: 'route-invalid-chat',
+        cwd: '/tmp/project',
+        agentId: 'gpt-chat',
+        settings: {
+          codexModelProvider: {
+            providerId: 'my_chat_relay',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'chat',
+          },
+        },
+      }),
+    ).rejects.toThrow(/OpenAI Responses/i);
+
+    await provider.createSession({
+      sessionKey: 'route-custom-headers',
+      cwd: '/tmp/project',
+      agentId: 'gpt-5.4',
+      settings: {
+        codexModelProvider: {
+          providerId: 'my_relay',
+          baseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-relay',
+          wireApi: 'responses',
+          httpHeaders: { 'X-Custom-Relay': 'enabled' },
+          modelCatalogUrl: 'https://relay.example.com/models',
+          reviewModel: 'gpt-5.4-mini',
+          disableResponseStorage: true,
+          requiresOpenaiAuth: true,
+        },
+      },
+    });
+    await provider.send('route-custom-headers', 'hello');
+    const child = childProcessMock.children[0];
+    const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
+    expect(threadStartReq?.params?.modelProvider).toBe('my_relay');
+    expect(threadStartReq?.params?.config?.review_model).toBe('gpt-5.4-mini');
+    expect(threadStartReq?.params?.config?.disable_response_storage).toBe(true);
+    expect(threadStartReq?.params?.config?.model_providers?.my_relay).toEqual({
+      name: 'my_relay',
+      base_url: 'https://relay.example.com/v1',
+      experimental_bearer_token: 'sk-relay',
+      wire_api: 'responses',
+      http_headers: { 'X-Custom-Relay': 'enabled' },
+      model_catalog_url: 'https://relay.example.com/models',
+      requires_openai_auth: true,
     });
   });
 
@@ -8815,5 +9115,240 @@ describe('Codex context budget protects IM.codes system and supervision instruct
     expect(tail).toContain(identityPrompt);
     expect(tail).not.toContain('agent identity truncated');
     expect(tail).not.toContain('injected context truncated');
+  });
+});
+
+describe('CodexSdkProvider normalChannel startup serialization', () => {
+  afterEach(async () => {
+    fsStatGate.reset();
+    childProcessMock.setHoldInitialize(false);
+    childProcessMock.releaseHeldInitializes();
+    await disconnectActiveCodexProviders();
+  });
+
+  it('serializes concurrent connect() calls on the same CodexSdkProvider without leaking child processes', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    childProcessMock.setHoldInitialize(true);
+
+    const p1 = provider.connect({ binaryPath: 'codex' });
+    const p2 = provider.connect({ binaryPath: 'codex' });
+
+    await waitForCondition(() => childProcessMock.children.length === startIdx + 1);
+    await new Promise<void>((r) => realSetImmediate(r));
+    expect(childProcessMock.children.slice(startIdx)).toHaveLength(1);
+
+    childProcessMock.setHoldInitialize(false);
+    childProcessMock.releaseHeldInitializes();
+    await Promise.all([p1, p2]);
+
+    const spawned = childProcessMock.children.slice(startIdx);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]!.child.killed).toBe(true);
+    expect(spawned[1]!.child.killed).toBe(false);
+  });
+
+  it('serializes concurrent restartAppServerPreservingSessions against in-flight connect() on normalChannel', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    childProcessMock.setHoldInitialize(true);
+
+    const connectPromise = provider.connect({ binaryPath: 'codex' });
+    await waitForCondition(() => childProcessMock.children.length === startIdx + 1);
+
+    (provider as unknown as { config: Record<string, unknown> }).config = { binaryPath: 'codex' };
+    const restartPromise = (provider as unknown as {
+      restartAppServerPreservingSessions(reason: string): Promise<void>;
+    }).restartAppServerPreservingSessions('concurrent-connect-restart');
+
+    await new Promise<void>((r) => realSetImmediate(r));
+    expect(childProcessMock.children.slice(startIdx)).toHaveLength(1);
+
+    childProcessMock.setHoldInitialize(false);
+    childProcessMock.releaseHeldInitializes();
+    await Promise.all([connectPromise, restartPromise]);
+
+    const spawned = childProcessMock.children.slice(startIdx);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]!.child.killed).toBe(true);
+    expect(spawned[1]!.child.killed).toBe(false);
+  });
+
+  it('aborts queued connect() without spawning when disconnect() interrupts an in-flight connect()', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    childProcessMock.setHoldInitialize(true);
+
+    const p1 = provider.connect({ binaryPath: 'codex' });
+    const p2 = provider.connect({ binaryPath: 'codex' });
+
+    await waitForCondition(() => childProcessMock.children.length === startIdx + 1);
+    await provider.disconnect();
+
+    await expect(p1).rejects.toThrow(/disconnected/i);
+    await expect(p2).rejects.toThrow(/disconnected/i);
+    const spawned = childProcessMock.children.slice(startIdx);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.child.killed).toBe(true);
+    expect(provider.getMemoryMcpStatus().connected).toBe(false);
+  });
+
+  it('aborts in-flight connect() before spawn when disconnect() fires during pre-spawn auth stat and preserves subsequent reconnect config/process', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    fsStatGate.arm();
+
+    const connect1 = provider.connect({
+      binaryPath: 'codex',
+      env: { CODEX_HOME: '/tmp/codex-prespawn-gate-test' },
+    });
+    await waitForCondition(() => fsStatGate.entered);
+    expect(childProcessMock.children.slice(startIdx)).toHaveLength(0);
+
+    // Trigger disconnect while connect1 is paused before spawn, then also enqueue a new
+    // active connect2 immediately while disconnect is still draining connect1.
+    const disconnectPromise = provider.disconnect();
+    const connect2 = provider.connect({
+      binaryPath: 'codex',
+      env: { CODEX_HOME: '/tmp/codex-prespawn-gate-test' },
+    });
+
+    // Release pre-spawn stat gate: connect1 must abort BEFORE spawning any child or starting timers.
+    fsStatGate.resolve!();
+
+    await expect(connect1).rejects.toThrow(/disconnected/i);
+    await Promise.all([disconnectPromise, connect2]);
+
+    // Exactly 1 child was spawned (solely from connect2; connect1 never spawned).
+    const spawned = childProcessMock.children.slice(startIdx);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.child.killed).toBe(false);
+    expect(provider.getMemoryMcpStatus().connected).toBe(true);
+    expect((provider as unknown as { config: unknown }).config).not.toBeNull();
+    expect((provider as unknown as { idleThreadSweepTimer: unknown }).idleThreadSweepTimer).not.toBeNull();
+  });
+
+  it('spawns ~/.codex/bin/codex when PATH is sparse on non-elevated connect()', async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), 'codex-sdk-home-bin-'));
+    const origHome = process.env.HOME;
+    const origPath = process.env.PATH;
+    const provider = createCodexProvider();
+    try {
+      const homeBinDir = join(tmpHome, '.codex', 'bin');
+      const homeBin = join(homeBinDir, 'codex');
+      await mkdir(homeBinDir, { recursive: true });
+      await writeFile(homeBin, '#!/bin/sh\necho 0.172.0\n', { mode: 0o755 });
+
+      process.env.HOME = tmpHome;
+      process.env.PATH = '/nonexistent-sparse-dir';
+
+      await provider.connect({
+        binaryPath: 'codex',
+        env: { CODEX_HOME: '/tmp/codex-home-fallback-test' },
+      });
+      expect(childProcessMock.spawn.mock.lastCall?.[0]).toBe(homeBin);
+      await provider.disconnect();
+    } finally {
+      if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+      if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+      await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('R5 P0 #1: rethrows SharedContextDispatchError without emitting onError or sending turn/start or thread/compact/start on pre-RPC invalidation', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    await provider.connect({ binaryPath: 'codex' });
+    const child = childProcessMock.children[startIdx]!;
+    const sid = await provider.createSession({ sessionKey: 'codex-r5-p0-1', cwd: '/tmp/proj', agentId: 'gpt-5.4' });
+
+    const errors: ProviderError[] = [];
+    provider.onError((_id, err) => errors.push(err));
+
+    const assemblyInput = {
+      providerId: provider.id,
+      userMessage: 'hello codex',
+      systemPrompt: 'sys',
+    };
+
+    // 1) Normal startTurn path: suspend during pre-RPC prompt lookup, invalidate before turn/start -> must reject with SharedContextDispatchError, zero onError, zero turn/start!
+    let releasePromptGate!: () => void;
+    const promptGate = new Promise<void>((res) => { releasePromptGate = res; });
+    let holdOnce = true;
+    const origGetBase = (await import('../../src/agent/codex-runtime-config.js')).getCodexBaseInstructions as ReturnType<typeof vi.fn>;
+    const prevImpl = origGetBase.getMockImplementation();
+    origGetBase.mockImplementation(async (model?: string) => {
+      if (holdOnce) {
+        holdOnce = false;
+        await promptGate;
+      }
+      return prevImpl ? prevImpl(model) : undefined;
+    });
+
+    try {
+      let cloudDocsValid = true;
+      const sendPromise = dispatchSharedContextSend(provider, sid, assemblyInput, {
+        resolveCloudSkillDocsBeforeSend: () => (
+          cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+        ),
+      });
+      await waitForCondition(() => holdOnce === false);
+      cloudDocsValid = false;
+      releasePromptGate();
+
+      await expect(sendPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+      expect(errors).toEqual([]);
+      expect(child.requests.filter((r) => r.method === 'turn/start')).toHaveLength(0);
+
+      // Clean retry after invalidation works normally (turnStartInFlight was cleared)
+      cloudDocsValid = true;
+      await dispatchSharedContextSend(provider, sid, {
+        providerId: provider.id,
+        userMessage: 'hello codex clean retry',
+        systemPrompt: 'sys',
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => ({ valid: true }),
+      });
+      expect(child.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+      expect(errors).toEqual([]);
+
+      // Complete turn-1 so compact can run next
+      child.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } } });
+      await new Promise((r) => realSetTimeout(r, 15));
+
+      // 2) startCompact path (/compact): suspend pre-RPC base instructions on loaded=false -> invalidate -> must reject with SharedContextDispatchError, zero onError, zero thread/compact/start!
+      const state = (provider as unknown as { sessions: Map<string, { loaded: boolean }> }).sessions.get(sid)!;
+      state.loaded = false;
+      let releaseCompactGate!: () => void;
+      const compactGate = new Promise<void>((res) => { releaseCompactGate = res; });
+      holdOnce = true;
+      origGetBase.mockImplementation(async (model?: string) => {
+        if (holdOnce) {
+          holdOnce = false;
+          await compactGate;
+        }
+        return prevImpl ? prevImpl(model) : undefined;
+      });
+      cloudDocsValid = true;
+      const compactPromise = dispatchSharedContextSend(provider, sid, {
+        providerId: provider.id,
+        userMessage: '/compact',
+        systemPrompt: 'sys',
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => (
+          cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+        ),
+      });
+      await waitForCondition(() => holdOnce === false);
+      cloudDocsValid = false;
+      releaseCompactGate();
+
+      await expect(compactPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+      expect(errors).toEqual([]);
+      expect(child.requests.filter((r) => r.method === 'thread/compact/start')).toHaveLength(0);
+    } finally {
+      origGetBase.mockImplementation(prevImpl);
+      await provider.disconnect();
+    }
   });
 });

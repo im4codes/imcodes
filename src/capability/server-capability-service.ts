@@ -25,8 +25,13 @@ import {
   type CapabilitySummary,
 } from '../../shared/capability-management.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from '../daemon/shared-machine-authority.js';
 
 export interface ServerCapabilityCredentials {
   serverId: string;
@@ -39,6 +44,7 @@ export interface ServerCapabilityServiceOptions {
   fetchImpl?: typeof fetch;
   loadCredentials?: () => Promise<ServerCapabilityCredentials | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   requestTimeoutMs?: number;
   activateSkill?: (
     capability: CapabilitySummary,
@@ -308,7 +314,10 @@ export class ServerCapabilityService implements CapabilityService {
     return matches[0];
   }
 
-  private async request(path: string, init: RequestInit = {}): Promise<Record<string, unknown> | CapabilityErrorResult> {
+  private async request(
+    path: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> } = {},
+  ): Promise<Record<string, unknown> | CapabilityErrorResult> {
     let credentials: ServerCapabilityCredentials | null;
     try {
       credentials = await this.loadCredentials();
@@ -318,32 +327,44 @@ export class ServerCapabilityService implements CapabilityService {
     if (!credentials || credentials.serverId !== this.options.serverId) {
       return errorResult(CAPABILITY_ERROR.FORBIDDEN, 'Caller server identity does not match daemon credentials');
     }
-    let sharedMachineAuthority: string | null = null;
-    if (this.options.loadSharedMachineAuthority) {
-      try {
-        sharedMachineAuthority = await this.options.loadSharedMachineAuthority();
-      } catch {
-        return errorResult(CAPABILITY_ERROR.FORBIDDEN, 'shared machine authority unavailable');
-      }
-    }
     const controller = new AbortController();
     const timeoutMs = Math.max(1, Math.min(this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 60_000));
     const timer = setTimeout(() => controller.abort(new Error('Capability server request timed out')), timeoutMs);
     try {
-      const response = await this.fetchImpl(daemonApiUrl(credentials.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, path), {
-        ...init,
-        signal: controller.signal,
-        headers: {
-          ...daemonServerAuthHeaders(credentials),
-          ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-          ...init.headers,
+      return await withSharedMachineAuthorityRetry(
+        {
+          loadSharedMachineAuthority: this.options.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: this.options.refreshSharedMachineAuthority,
         },
-      });
-      const body = await response.json().catch(() => null) as unknown;
-      if (!response.ok) return errorForResponse(response.status, body);
-      return isRecord(body) ? body : errorResult(CAPABILITY_ERROR.INTERNAL_ERROR);
-    } catch {
+        async (authority) => {
+          const headers = await resolveDaemonServerAuthHeaders(
+            authority !== null || this.options.loadSharedMachineAuthority
+              ? { ...credentials, sharedMachineAuthority: authority }
+              : credentials,
+            { extraHeaders: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers } },
+          );
+          const response = await this.fetchImpl(daemonApiUrl(credentials.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, path), {
+            ...init,
+            signal: controller.signal,
+            headers,
+          });
+          const body = await response.json().catch(() => null) as unknown;
+          if (!response.ok) {
+            return {
+              result: errorForResponse(response.status, body),
+              authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(response, body),
+            };
+          }
+          return {
+            result: isRecord(body) ? body : errorResult(CAPABILITY_ERROR.INTERNAL_ERROR),
+            authorityInvalidated: false,
+          };
+        },
+      );
+    } catch (err) {
+      if (err instanceof DaemonSharedMachineAuthorityError) {
+        return errorResult(CAPABILITY_ERROR.FORBIDDEN, err.message);
+      }
       return errorResult(CAPABILITY_ERROR.RUNTIME_PENDING, 'Capability server is offline', true);
     } finally {
       clearTimeout(timer);

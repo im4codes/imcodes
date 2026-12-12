@@ -386,4 +386,25 @@ describe('render-stability invariants (stack-level)', () => {
     expect(stack.bringToFront(sub)).toBe(true);
     expect(stack.getZIndex(sub)!).toBeGreaterThan(stack.getZIndex(remote)!);
   });
+
+  it('never ties order after bringToFront -> removeWindow -> ensureWindow -> bringToFront', () => {
+    const stack = new MutableDesktopWindowStack();
+    const aiDesk = DESKTOP_WINDOW_IDS.controlledNodes;
+    const term = DESKTOP_WINDOW_IDS.machineTerminal;
+
+    stack.ensureWindow(aiDesk, { kind: DESKTOP_WINDOW_KINDS.controlledNodes });
+    stack.ensureWindow(term, { kind: DESKTOP_WINDOW_KINDS.machineTerminal });
+    stack.bringToFront(aiDesk);
+    expect(stack.getZIndex(aiDesk)).toBe(7020);
+    expect(stack.getZIndex(term)).toBe(7010);
+
+    stack.removeWindow(term);
+    stack.ensureWindow(term, { kind: DESKTOP_WINDOW_KINDS.machineTerminal });
+    expect(stack.getZIndex(term)).toBe(7020);
+    expect(stack.getZIndex(aiDesk)).toBe(7010);
+
+    expect(stack.bringToFront(aiDesk)).toBe(true);
+    expect(stack.getZIndex(aiDesk)).toBe(7020);
+    expect(stack.getZIndex(term)).toBe(7010);
+  });
 });

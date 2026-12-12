@@ -1,0 +1,2758 @@
+mod config;
+mod enrollment;
+mod exec;
+mod extension;
+mod file_transfer;
+mod install_report;
+mod local_panel;
+mod local_panel_window;
+mod port_forward;
+mod remote_desktop;
+mod service;
+mod terminal;
+mod terminal_screen;
+mod upgrade;
+mod ws_client;
+
+use crate::config::{
+    default_credential_path, now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION,
+};
+use crate::enrollment::{
+    extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
+    redeem_enrollment_v2, validate_enrollment_payload, ControlledNodeCredential, EnrollmentPayload,
+};
+use crate::extension::RemoteDesktopBridge;
+use crate::install_report::{
+    classify_install_failure, clear_stale_health_lease, controlled_node_install_declined,
+    controlled_node_install_status, detect_installer_locale, format_install_failure,
+    format_install_success, format_port_forward_identity_line, hold_console_for_reader,
+    init_installer_console, is_installer_launch, requires_elevation_before_writes,
+    wait_for_online_lease, warn_before_install, InstallConsentFacts, InstallFailureCause,
+    InstallPlatform, InstallSuccessFacts,
+};
+use crate::remote_desktop::bridge::EdgeRemoteDesktopBridge;
+use crate::port_forward::crypto::{
+    compute_port_forward_identity_fingerprint, list_trusted_peer_public_keys,
+    load_or_create_port_forward_identity, remove_trusted_peer_public_key,
+    upsert_trusted_peer_public_key, PORT_FORWARD_IDENTITY_BASENAME,
+    PORT_FORWARD_TRUSTED_PEERS_BASENAME,
+};
+use crate::service::install_service_definition;
+use crate::ws_client::{run_ws_loop_with_state, ConnectionExitReason};
+use std::future::Future;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallOutcome {
+    Declined,
+    CompletedInteractive {
+        success_block: String,
+        port_forward_line: String,
+    },
+    CompletedJson {
+        binary_path: String,
+        service_path: String,
+        remote_desktop_installed: bool,
+    },
+}
+
+fn parse_truthy_env_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn env_install_remote_desktop_opt_in() -> bool {
+    parse_truthy_env_flag(std::env::var("IMCODES_INSTALL_REMOTE_DESKTOP").ok().as_deref())
+}
+
+fn should_install_remote_desktop_on_install(
+    os: &str,
+    arch: &str,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+    payload_with_rd: Option<bool>,
+) -> bool {
+    if !feature_enabled || no_rd_flag {
+        return false;
+    }
+    match (os, arch) {
+        ("win" | "windows", "x64") => true,
+        ("mac" | "macos" | "darwin", "arm64" | "x64") => true,
+        ("linux", "x64") => with_rd_flag || env_opt_in || payload_with_rd == Some(true),
+        _ => false,
+    }
+}
+
+fn emit_install_status_to<FOut, FErr>(
+    json_output: bool,
+    interactive_console: bool,
+    msg: &str,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) where
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
+    if json_output {
+        return;
+    }
+    if interactive_console {
+        on_stdout(msg);
+    } else {
+        on_stderr(msg);
+    }
+}
+
+fn emit_install_warning_to<FOut, FErr>(
+    json_output: bool,
+    interactive_console: bool,
+    msg: &str,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) where
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
+    if interactive_console && !json_output {
+        on_stdout(msg);
+    } else {
+        // In both non-interactive and --json modes, surface warnings on stderr so stdout stays clean.
+        on_stderr(msg);
+    }
+}
+
+fn format_install_linux_desktop_warning(
+    reason: remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
+    detail: Option<&str>,
+) -> String {
+    use remote_desktop::linux_desktop::LinuxDesktopProvisionFailure;
+
+    match (reason, detail) {
+        (LinuxDesktopProvisionFailure::SudoRequired, Some(cmd)) if !cmd.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({}): passwordless sudo required; install manually with: {cmd}",
+            reason.as_str()
+        ),
+        (LinuxDesktopProvisionFailure::UnsupportedDistro, None) => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({}): unsupported package manager or missing systemd; install a desktop environment (XFCE + Xvfb) manually.",
+            reason.as_str()
+        ),
+        (LinuxDesktopProvisionFailure::NoDesktopUser, None) => format!(
+            "IM.codes: warning: headless Linux desktop provisioning failed ({}): no non-root desktop user available; create a desktop user or install manually.",
+            reason.as_str()
+        ),
+        (LinuxDesktopProvisionFailure::TerminationUnconfirmed, Some(d)) if !d.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning ({}): {d}",
+            reason.as_str()
+        ),
+        (_, Some(d)) if !d.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning failed ({}): {d}",
+            reason.as_str()
+        ),
+        (_, _) => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({})",
+            reason.as_str()
+        ),
+    }
+}
+
+async fn run_worker_install_attempt<F, Fut>(
+    cred: ControlledNodeCredential,
+    timeout: std::time::Duration,
+    install_fn: &mut F,
+) -> Result<remote_desktop::artifact::WorkerInstallOutcome, String>
+where
+    F: FnMut(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+{
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline = std::time::Instant::now() + timeout;
+    let cancel_on_drop = remote_desktop::artifact::CancelOnDrop(cancel_flag.clone());
+    let timeout_res =
+        tokio::time::timeout(timeout, install_fn(cred, cancel_flag, deadline)).await;
+    drop(cancel_on_drop);
+    timeout_res.map_err(|_| {
+        format!(
+            "remote desktop installation timed out after {}s",
+            timeout.as_secs()
+        )
+    })
+}
+
+fn format_install_json_value(
+    binary_path: &str,
+    service_path: &str,
+    remote_desktop_installed: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "binaryPath": binary_path,
+        "servicePath": service_path,
+        "remoteDesktopInstalled": remote_desktop_installed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_desktop_on_install_with_desktop<
+    F,
+    Fut,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+>(
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    os: &str,
+    arch: &str,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+    payload_with_rd: Option<bool>,
+    timeout: std::time::Duration,
+    install_fn: F,
+    ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+) -> Result<bool, String>
+where
+    F: FnMut(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FutEnsureDesktop:
+        std::future::Future<Output = Option<remote_desktop::linux_desktop::LinuxDesktopProvisionResult>>,
+    FDiscoverExe: FnOnce() -> Option<PathBuf>,
+{
+    install_remote_desktop_on_install_with_desktop_io(
+        cred,
+        locale,
+        interactive_console,
+        json_output,
+        os,
+        arch,
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+        payload_with_rd,
+        timeout,
+        install_fn,
+        ensure_linux_desktop,
+        discover_worker_exe,
+        &mut |msg| println!("{msg}"),
+        &mut |msg| eprintln!("{msg}"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_desktop_on_install_with_desktop_io<
+    F,
+    Fut,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+    FOut,
+    FErr,
+>(
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    os: &str,
+    arch: &str,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+    payload_with_rd: Option<bool>,
+    timeout: std::time::Duration,
+    mut install_fn: F,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) -> Result<bool, String>
+where
+    F: FnMut(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FutEnsureDesktop:
+        std::future::Future<Output = Option<remote_desktop::linux_desktop::LinuxDesktopProvisionResult>>,
+    FDiscoverExe: FnOnce() -> Option<PathBuf>,
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
+    use remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
+
+    if !should_install_remote_desktop_on_install(
+        os,
+        arch,
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+        payload_with_rd,
+    ) {
+        return Ok(false);
+    }
+    let Some(cred) = cred else {
+        return Ok(false);
+    };
+    emit_install_status_to(
+        json_output,
+        interactive_console,
+        &crate::install_report::remote_desktop_install_status(locale),
+        on_stdout,
+        on_stderr,
+    );
+
+    let mut outcome = match run_worker_install_attempt(cred.clone(), timeout, &mut install_fn).await
+    {
+        Ok(o) => o,
+        Err(msg) => {
+            emit_install_warning_to(
+                json_output,
+                interactive_console,
+                &format!(
+                    "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
+                ),
+                on_stdout,
+                on_stderr,
+            );
+            return Err(msg);
+        }
+    };
+
+    let mut desktop_provisioned_on_retry = false;
+    if os == "linux" && outcome.reason == "linux_worker_missing_shared_libs" {
+        match ensure_linux_desktop(None).await {
+            Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                emit_install_status_to(
+                    json_output,
+                    interactive_console,
+                    &format!(
+                        "IM.codes: configured headless Linux desktop session for user {user}; retrying remote desktop worker installation."
+                    ),
+                    on_stdout,
+                    on_stderr,
+                );
+                desktop_provisioned_on_retry = true;
+                match run_worker_install_attempt(cred, timeout, &mut install_fn).await {
+                    Ok(retry_outcome) => outcome = retry_outcome,
+                    Err(msg) => {
+                        emit_install_warning_to(
+                            json_output,
+                            interactive_console,
+                            &format!(
+                                "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
+                            ),
+                            on_stdout,
+                            on_stderr,
+                        );
+                        return Err(msg);
+                    }
+                }
+            }
+            Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
+                emit_install_warning_to(json_output, interactive_console, &warn, on_stdout, on_stderr);
+            }
+            None => {}
+        }
+    }
+
+    if outcome.install_error_code.is_none() {
+        if os == "linux" && !desktop_provisioned_on_retry {
+            let worker_exe = discover_worker_exe();
+            match ensure_linux_desktop(worker_exe).await {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    emit_install_status_to(
+                        json_output,
+                        interactive_console,
+                        &format!(
+                            "IM.codes: configured headless Linux desktop session for user {user}."
+                        ),
+                        on_stdout,
+                        on_stderr,
+                    );
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
+                    emit_install_warning_to(
+                        json_output,
+                        interactive_console,
+                        &warn,
+                        on_stdout,
+                        on_stderr,
+                    );
+                }
+                None => {}
+            }
+        }
+        return Ok(true);
+    }
+
+    let code = outcome.install_error_code.unwrap_or("unknown");
+    let msg = if outcome.reason.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {}", outcome.reason)
+    };
+    emit_install_warning_to(
+        json_output,
+        interactive_console,
+        &format!(
+            "IM.codes: warning: remote desktop installation failed ({msg}); you can install it from the IM.codes web UI."
+        ),
+        on_stdout,
+        on_stderr,
+    );
+    Err(msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_desktop_on_install(
+    cfg: &EdgeConfig,
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+    payload_with_rd: Option<bool>,
+) -> Result<bool, String> {
+    let install_state_dir = cfg.state_dir.clone();
+    let discover_state_dir = cfg.state_dir.clone();
+    install_remote_desktop_on_install_with_desktop(
+        cred,
+        locale,
+        interactive_console,
+        json_output,
+        crate::config::runtime_os(),
+        crate::config::runtime_arch(),
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+        payload_with_rd,
+        std::time::Duration::from_secs(120),
+        move |c, cancel_flag, deadline| {
+            let state_dir = install_state_dir.clone();
+            async move {
+                remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
+                    &state_dir,
+                    &c,
+                    None,
+                    cancel_flag,
+                    deadline,
+                )
+                .await
+            }
+        },
+        move |worker_path| async move {
+            #[cfg(target_os = "linux")]
+            {
+                remote_desktop::linux_desktop::ensure_linux_desktop_if_needed(
+                    worker_path.as_deref(),
+                )
+                .await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = worker_path;
+                None
+            }
+        },
+        move || {
+            remote_desktop::artifact::discover_installed_worker_state(
+                &discover_state_dir,
+                feature_enabled,
+                None,
+            )
+            .executable_path
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallError {
+    raw_error: String,
+    cause: InstallFailureCause,
+}
+
+impl InstallError {
+    fn classified(raw_error: impl Into<String>) -> Self {
+        let raw_error = raw_error.into();
+        let cause = classify_install_failure(&raw_error);
+        Self { raw_error, cause }
+    }
+
+    fn with_cause(raw_error: impl Into<String>, cause: InstallFailureCause) -> Self {
+        Self {
+            raw_error: raw_error.into(),
+            cause,
+        }
+    }
+}
+
+fn persist_trust_peers(state_dir: &Path, trust_peers: &[(String, String)]) -> Result<(), String> {
+    if trust_peers.is_empty() {
+        return Ok(());
+    }
+    let trust_path = state_dir.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
+    for (id, key) in trust_peers {
+        upsert_trusted_peer_public_key(&trust_path, id, key)
+            .map_err(|e| format!("failed to store --trust-peer {id}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn is_interactive_console(
+    installer_launch: bool,
+    no_os_register: bool,
+    json_output: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    installer_launch && !no_os_register && !json_output && stdout_is_tty
+}
+
+fn should_wait_for_online_lease(interactive_console: bool, platform: InstallPlatform) -> bool {
+    interactive_console && matches!(platform, InstallPlatform::Windows | InstallPlatform::Darwin)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_with<
+    FWarn,
+    FElev,
+    FRedeem,
+    FutRedeem,
+    FPersistTrust,
+    FPersistCred,
+    FCopyBin,
+    FMigrate,
+    FInstallRd,
+    FutInstallRd,
+    FClearLease,
+    FInstallSvc,
+    FWaitLease,
+    FutWaitLease,
+    FLoadCred,
+    FLoadPf,
+>(
+    cfg: &EdgeConfig,
+    platform: InstallPlatform,
+    locale: &str,
+    interactive_console: bool,
+    target_bin: &Path,
+    trust_peers: &[(String, String)],
+    explicit_payload: Option<&EnrollmentPayload>,
+    embedded_payload: Option<&EnrollmentPayload>,
+    warn: &mut FWarn,
+    check_requires_elevation: &FElev,
+    redeem: FRedeem,
+    persist_trust: &FPersistTrust,
+    persist_cred: &FPersistCred,
+    copy_bin: &FCopyBin,
+    migrate_legacy: &FMigrate,
+    install_rd: FInstallRd,
+    clear_lease: &FClearLease,
+    install_svc: &FInstallSvc,
+    wait_lease: FWaitLease,
+    load_cred: &FLoadCred,
+    load_pf_identity: &FLoadPf,
+) -> Result<InstallOutcome, InstallError>
+where
+    FWarn: FnMut(&InstallConsentFacts<'_>) -> bool,
+    FElev: Fn() -> bool,
+    FRedeem: FnOnce(EnrollmentPayload) -> FutRedeem,
+    FutRedeem: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersistTrust: Fn(&[(String, String)]) -> Result<(), String>,
+    FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
+    FCopyBin: Fn() -> Result<(), String>,
+    FMigrate: Fn(),
+    FInstallRd: FnOnce(Option<ControlledNodeCredential>) -> FutInstallRd,
+    FutInstallRd: Future<Output = Result<bool, String>>,
+    FClearLease: Fn(),
+    FInstallSvc: Fn() -> Result<PathBuf, String>,
+    FWaitLease: FnOnce(u64) -> FutWaitLease,
+    FutWaitLease: Future<Output = Result<(), String>>,
+    FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
+    FLoadPf: Fn(&str) -> (String, Option<String>),
+{
+    let enrollment_payload = explicit_payload.cloned().or_else(|| embedded_payload.cloned());
+
+    if interactive_console && !cfg.credential_path.exists() && enrollment_payload.is_none() {
+        return Err(InstallError::with_cause(
+            "missing enrollment trailer or certificate in executable",
+            InstallFailureCause::EnrollmentMissing,
+        ));
+    }
+
+    // Security warning and cancelable countdown MUST run BEFORE any protected write,
+    // --trust-peer persistence, or one-time token redemption.
+    if interactive_console {
+        if let Some(ref payload) = enrollment_payload {
+            let facts = InstallConsentFacts {
+                server_url: Some(payload.server_url.as_str()),
+                owner_name: payload.owner_name.as_deref(),
+            };
+            if !warn(&facts) {
+                return Ok(InstallOutcome::Declined);
+            }
+        }
+    }
+
+    if check_requires_elevation() {
+        let msg = match platform {
+            InstallPlatform::Windows => {
+                "requires administrator / elevated privileges to install Windows service"
+            }
+            InstallPlatform::Darwin | InstallPlatform::Linux => {
+                "requires elevated privileges (root) for target system install path"
+            }
+        };
+        return Err(InstallError::with_cause(msg, InstallFailureCause::NotElevated));
+    }
+
+    if interactive_console {
+        println!("{}", controlled_node_install_status(locale));
+    }
+
+    persist_trust(trust_peers).map_err(InstallError::classified)?;
+
+    let mut redeemed_cred: Option<ControlledNodeCredential> = None;
+    let should_redeem = explicit_payload.is_some()
+        || (!cfg.credential_path.exists() && embedded_payload.is_some());
+    if should_redeem {
+        if let Some(payload) = enrollment_payload {
+            let cred = redeem(payload)
+                .await
+                .map_err(InstallError::classified)?;
+            persist_cred(&cred)
+                .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+            redeemed_cred = Some(cred);
+        }
+    }
+
+    copy_bin()
+        .map_err(|e| InstallError::classified(format!("failed to copy clean executable: {e}")))?;
+    migrate_legacy();
+
+    let rd_cred = if redeemed_cred.is_some() {
+        redeemed_cred.clone()
+    } else {
+        load_cred().ok()
+    };
+    let (remote_desktop_installed, remote_desktop_warning) = match install_rd(rd_cred).await {
+        Ok(installed) => (installed, None),
+        Err(warn_msg) => (false, Some(warn_msg)),
+    };
+
+    let not_before_ms = now_epoch_ms();
+    clear_lease();
+
+    let service_path = install_svc()
+        .map_err(|e| InstallError::classified(format!("service installation failed: {e}")))?;
+
+    if should_wait_for_online_lease(interactive_console, platform) {
+        wait_lease(not_before_ms)
+            .await
+            .map_err(|e| InstallError::with_cause(e, InstallFailureCause::ServiceOffline))?;
+    }
+
+    if interactive_console {
+        let cred = match redeemed_cred {
+            Some(c) => c,
+            None => load_cred()
+                .map_err(|e| InstallError::classified(format!("credential error after install: {e}")))?,
+        };
+        let success_block = format_install_success(
+            locale,
+            &InstallSuccessFacts {
+                display_name: cred.display_name.as_deref(),
+                node_id: cred.node_id.as_deref(),
+                ref_name: cred.ref_name.as_deref(),
+                server_url: &cred.server_url,
+                publisher_trust_error: None,
+                remote_desktop_warning: remote_desktop_warning.as_deref(),
+            },
+        );
+        let (pub_key, fp) = load_pf_identity(&cred.server_id);
+        let port_forward_line =
+            format_port_forward_identity_line(&cred.server_id, &pub_key, fp.as_deref());
+        Ok(InstallOutcome::CompletedInteractive {
+            success_block,
+            port_forward_line,
+        })
+    } else {
+        Ok(InstallOutcome::CompletedJson {
+            binary_path: target_bin.to_string_lossy().into_owned(),
+            service_path: service_path.to_string_lossy().into_owned(),
+            remote_desktop_installed,
+        })
+    }
+}
+
+fn fail_install(
+    locale: &str,
+    platform: InstallPlatform,
+    interactive_console: bool,
+    raw_error: &str,
+    cause: Option<InstallFailureCause>,
+) -> ! {
+    if interactive_console {
+        println!(
+            "{}",
+            format_install_failure(locale, platform, raw_error, cause)
+        );
+        hold_console_for_reader(true, locale);
+    } else {
+        eprintln!("imcodes-edge: {raw_error}");
+    }
+    std::process::exit(1);
+}
+
+fn read_explicit_enrollment_payload(
+    enroll_stdin: bool,
+    enroll_file: Option<&PathBuf>,
+) -> Result<EnrollmentPayload, String> {
+    if enroll_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("read stdin failed: {e}"))?;
+        let parsed: EnrollmentPayload =
+            serde_json::from_str(buf.trim()).map_err(|e| format!("invalid enrollment JSON: {e}"))?;
+        validate_enrollment_payload(&parsed)
+            .map_err(|e| format!("invalid enrollment payload: {e}"))
+    } else if let Some(path) = enroll_file {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read enroll file failed: {e}"))?;
+        let parsed: EnrollmentPayload =
+            serde_json::from_str(raw.trim()).map_err(|e| format!("parse enroll file failed: {e}"))?;
+        validate_enrollment_payload(&parsed)
+            .map_err(|e| format!("invalid enrollment payload: {e}"))
+    } else {
+        Err("missing enrollment input".to_string())
+    }
+}
+
+fn usage_text() -> String {
+    format!(
+        "imcodes-edge {DAEMON_VERSION}\n\
+USAGE:\n\
+  imcodes-edge --version\n\
+  imcodes-edge --pty-host [--max-sessions N]\n\
+  imcodes-edge --open-local-panel [--state-dir DIR]\n\
+  imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
+  imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
+  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
+  imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
+  imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
+    )
+}
+
+fn print_usage() {
+    println!("{}", usage_text());
+}
+
+fn parse_trust_peer_spec(spec: &str) -> Result<(String, String), String> {
+    let Some((id, key)) = spec.split_once('=') else {
+        return Err("expected <peerServerId>=<publicKey>".to_string());
+    };
+    let id = id.trim();
+    let key = key.trim();
+    if id.is_empty() || key.is_empty() {
+        return Err("expected <peerServerId>=<publicKey>".to_string());
+    }
+    Ok((id.to_string(), key.to_string()))
+}
+
+fn handle_port_forward_cli(args: &[String]) -> i32 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut cred_path: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" if i + 1 < args.len() => {
+                state_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--credential" if i + 1 < args.len() => {
+                cred_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                positionals.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let (resolved_state, _) = resolve_default_edge_paths(state_dir, cred_path);
+    let trust_path = resolved_state.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
+
+    match positionals.first().map(|s| s.as_str()) {
+        Some("identity") => {
+            let id = load_or_create_port_forward_identity(
+                &resolved_state.join(PORT_FORWARD_IDENTITY_BASENAME),
+            );
+            let fp = compute_port_forward_identity_fingerprint(&id.public_key_b64)
+                .unwrap_or_default();
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "publicKeyB64": id.public_key_b64,
+                        "fingerprint": fp,
+                        "stateDir": resolved_state.to_string_lossy(),
+                    })
+                );
+            } else {
+                println!("publicKeyB64: {}", id.public_key_b64);
+                println!("fingerprint: {fp}");
+            }
+            0
+        }
+        Some("trust") => match positionals.get(1).map(|s| s.as_str()) {
+            Some("list") => {
+                let items = list_trusted_peer_public_keys(&trust_path);
+                if json_output {
+                    let arr: Vec<_> = items
+                        .into_iter()
+                        .map(|(server_id, pub_k, fp)| {
+                            serde_json::json!({
+                                "serverId": server_id,
+                                "publicKeyB64": pub_k,
+                                "fingerprint": fp,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::json!({ "peers": arr }));
+                } else {
+                    for (server_id, _pub_k, fp) in items {
+                        println!("{server_id}\t{fp}");
+                    }
+                }
+                0
+            }
+            Some("add") => {
+                let pair = match (positionals.get(2), positionals.get(3)) {
+                    (Some(spec), None) => parse_trust_peer_spec(spec),
+                    (Some(id), Some(key)) => Ok((id.clone(), key.clone())),
+                    _ => Err("usage: port-forward trust add <peerServerId> <publicKeyB64>".to_string()),
+                };
+                match pair.and_then(|(id, key)| upsert_trusted_peer_public_key(&trust_path, &id, &key))
+                {
+                    Ok((id, pub_k, fp, created)) => {
+                        if json_output {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "serverId": id,
+                                    "publicKeyB64": pub_k,
+                                    "fingerprint": fp,
+                                    "created": created,
+                                })
+                            );
+                        } else {
+                            println!("trusted {id} ({fp})");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("imcodes-edge: {e}");
+                        1
+                    }
+                }
+            }
+            Some("remove") => {
+                let Some(id) = positionals.get(2) else {
+                    eprintln!("usage: port-forward trust remove <peerServerId>");
+                    return 2;
+                };
+                match remove_trusted_peer_public_key(&trust_path, id) {
+                    Ok(removed) => {
+                        if json_output {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "serverId": id,
+                                    "removed": removed,
+                                })
+                            );
+                        } else {
+                            println!("removed={removed}");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("imcodes-edge: {e}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!("usage: imcodes-edge port-forward trust <list|add|remove>");
+                2
+            }
+        },
+        _ => {
+            eprintln!("usage: imcodes-edge port-forward <identity|trust>");
+            2
+        }
+    }
+}
+
+pub fn resolve_open_local_panel_cli_state_dir_with<FExists, FWritable>(
+    explicit_state: Option<PathBuf>,
+    explicit_cred: Option<PathBuf>,
+    is_windows: bool,
+    is_service: bool,
+    local_app_data: Option<&Path>,
+    default_resolved_state: PathBuf,
+    has_file: FExists,
+    can_write_dir: FWritable,
+) -> PathBuf
+where
+    FExists: Fn(&Path) -> bool,
+    FWritable: Fn(&Path) -> bool,
+{
+    if explicit_state.is_some() || explicit_cred.is_some() {
+        return resolve_default_edge_paths(explicit_state, explicit_cred).0;
+    }
+    if is_windows && !is_service {
+        if let Some(lad) = local_app_data {
+            let desktop_dir = lad.join("IM.codes").join("node");
+            let desktop_has_cred = has_file(&default_credential_path(&desktop_dir));
+            let service_has_cred = has_file(&default_credential_path(&default_resolved_state));
+            // Align with the service default directory whenever the caller can share it,
+            // falling back to LOCALAPPDATA only for user-mode installs or unprivileged fallback.
+            if (desktop_has_cred && !service_has_cred) || !can_write_dir(&default_resolved_state) {
+                return desktop_dir;
+            }
+        }
+    }
+    default_resolved_state
+}
+
+fn dir_appears_writable_for_lock(dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    let probe = dir.join(format!(".imcodes-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{DAEMON_VERSION}");
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return;
+    }
+    if args.first().map(|s| s.as_str()) == Some("--pty-host") {
+        let mut max_sessions: usize = terminal::PTY_HOST_DEFAULT_MAX_TERMINALS;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--max-sessions" if i + 1 < args.len() => {
+                    match args[i + 1].parse::<usize>() {
+                        Ok(n) if n > 0 && n <= terminal::PTY_HOST_MAX_TERMINALS_CAP => {
+                            max_sessions = n;
+                            i += 2;
+                        }
+                        _ => {
+                            eprintln!(
+                                "imcodes-edge: invalid --max-sessions value: {}",
+                                args[i + 1]
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("imcodes-edge: unrecognized --pty-host option: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        terminal::run_pty_host_stdio(max_sessions).await;
+        return;
+    }
+    if args.first().map(|s| s.as_str()) == Some("port-forward") {
+        let code = handle_port_forward_cli(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    let is_install_cmd = args.first().map(|s| s.as_str()) == Some("install");
+    let open_local_panel = args.iter().any(|a| a == "--open-local-panel");
+    let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
+    let no_os_register = args.iter().any(|a| a == "--no-os-register");
+    let json_output = args.iter().any(|a| a == "--json");
+    let health_watchdog = args.iter().any(|a| a == "--health-watchdog");
+    let with_remote_desktop = args.iter().any(|a| a == "--with-remote-desktop");
+    let no_remote_desktop = args.iter().any(|a| a == "--no-remote-desktop");
+    let headless =
+        args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog && !open_local_panel);
+
+    let mut state_dir: Option<PathBuf> = None;
+    let mut credential_path: Option<PathBuf> = None;
+    let mut enroll_file: Option<PathBuf> = None;
+    let mut bin_dest: Option<PathBuf> = None;
+    let mut service_dir: Option<PathBuf> = None;
+    let mut trust_peers: Vec<(String, String)> = Vec::new();
+    let mut log_level = "info".to_string();
+
+    let mut idx = if is_install_cmd { 1 } else { 0 };
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--state-dir" if idx + 1 < args.len() => {
+                state_dir = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--credential" if idx + 1 < args.len() => {
+                credential_path = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--enroll-file" if idx + 1 < args.len() => {
+                enroll_file = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--bin-dest" if idx + 1 < args.len() => {
+                bin_dest = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--service-dir" if idx + 1 < args.len() => {
+                service_dir = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--trust-peer" if idx + 1 < args.len() => {
+                match parse_trust_peer_spec(&args[idx + 1]) {
+                    Ok(pair) => trust_peers.push(pair),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --trust-peer: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 2;
+            }
+            s if s.starts_with("--trust-peer=") => {
+                match parse_trust_peer_spec(&s["--trust-peer=".len()..]) {
+                    Ok(pair) => trust_peers.push(pair),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --trust-peer: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 1;
+            }
+            "--log-level" if idx + 1 < args.len() => {
+                log_level = args[idx + 1].clone();
+                idx += 2;
+            }
+            "--enroll-stdin"
+            | "--open-local-panel"
+            | "--headless"
+            | "--no-os-register"
+            | "--foreground"
+            | "--json"
+            | "--health-watchdog"
+            | "--with-remote-desktop"
+            | "--no-remote-desktop" => {
+                idx += 1;
+            }
+            other => {
+                eprintln!("imcodes-edge: unrecognized option: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if open_local_panel {
+        if is_install_cmd {
+            eprintln!("imcodes-edge: --open-local-panel cannot be combined with install");
+            std::process::exit(2);
+        }
+        let default_resolved = resolve_default_edge_paths(None, None).0;
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(windows)]
+        let is_service = crate::remote_desktop::windows_session::is_service_process();
+        #[cfg(not(windows))]
+        let is_service = false;
+        let user_state = resolve_open_local_panel_cli_state_dir_with(
+            state_dir,
+            credential_path,
+            cfg!(windows),
+            is_service,
+            local_app_data.as_deref(),
+            default_resolved,
+            |p| p.is_file(),
+            dir_appears_writable_for_lock,
+        );
+        let _outcome = local_panel_window::open_local_panel_cli(&user_state).await;
+        return;
+    }
+
+    let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
+    if health_watchdog {
+        if is_install_cmd {
+            eprintln!("imcodes-edge: --health-watchdog cannot be combined with install");
+            std::process::exit(2);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = resolved_state;
+            eprintln!("imcodes-edge: --health-watchdog is macOS-only");
+            std::process::exit(1);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match crate::service::run_macos_health_watchdog(&resolved_state) {
+                Ok(_res) => return,
+                Err(e) => {
+                    eprintln!("imcodes-edge: health watchdog failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    let cfg = EdgeConfig {
+        credential_path: resolved_cred,
+        state_dir: resolved_state,
+        binary_path: bin_dest.clone(),
+        log_level,
+        headless,
+    };
+
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
+    let embedded_payload = if is_install_cmd || args.is_empty() {
+        extract_enrollment_from_executable(&current_exe)
+            .ok()
+            .flatten()
+            .map(|(payload, _, _)| payload)
+    } else {
+        None
+    };
+
+    let platform = InstallPlatform::current();
+    let installer_launch = is_installer_launch(
+        &args,
+        &current_exe,
+        &cfg.state_dir,
+        embedded_payload.is_some(),
+        platform,
+    );
+    let is_install = is_install_cmd || installer_launch;
+    let interactive_console = is_interactive_console(
+        installer_launch,
+        no_os_register,
+        json_output,
+        std::io::stdout().is_terminal(),
+    );
+
+    let locale = if interactive_console {
+        init_installer_console();
+        detect_installer_locale()
+    } else {
+        String::new()
+    };
+
+    let explicit_payload = if enroll_stdin || enroll_file.is_some() {
+        match read_explicit_enrollment_payload(enroll_stdin, enroll_file.as_ref()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                fail_install(
+                    &locale,
+                    platform,
+                    interactive_console && is_install,
+                    &e,
+                    Some(InstallFailureCause::EnrollmentMissing),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    if !is_install {
+        if let Err(e) = persist_trust_peers(&cfg.state_dir, &trust_peers) {
+            eprintln!("imcodes-edge: {e}");
+            std::process::exit(1);
+        }
+        if let Some(payload) = explicit_payload {
+            let mut cred = match redeem_enrollment_v2(&payload).await {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("imcodes-edge: enroll v2 redeem failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if cred.bound_user.is_none() {
+                cred.bound_user = enrollment::detect_binding_user();
+            }
+            if let Err(e) = persist_credential_and_identity(&cfg, &cred) {
+                eprintln!("imcodes-edge: failed to persist credential: {e}");
+                std::process::exit(1);
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "serverId": cred.server_id,
+                    "nodeId": cred.node_id,
+                    "abiProfile": cred.abi_profile,
+                })
+            );
+            return;
+        }
+    }
+
+    if is_install {
+        let target_bin = bin_dest.unwrap_or_else(|| {
+            cfg.state_dir.join(
+                current_exe
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("imcodes-edge")),
+            )
+        });
+        let target_bin_for_entry = target_bin.clone();
+        let target_bin_dir = if target_bin != current_exe {
+            target_bin.parent()
+        } else {
+            None
+        };
+        let service_dir_ref = service_dir.as_deref();
+        let cfg_for_rd = cfg.clone();
+        let cfg_for_wait = cfg.clone();
+        let locale_for_rd = locale.clone();
+        let feature_enabled = remote_desktop::is_remote_desktop_feature_enabled();
+        let env_opt_in = env_install_remote_desktop_opt_in();
+        let payload_with_rd = explicit_payload
+            .as_ref()
+            .or(embedded_payload.as_ref())
+            .and_then(|p| p.with_remote_desktop);
+        let outcome = execute_install_with(
+            &cfg,
+            platform,
+            &locale,
+            interactive_console,
+            &target_bin,
+            &trust_peers,
+            explicit_payload.as_ref(),
+            embedded_payload.as_ref(),
+            &mut |facts| warn_before_install(&locale, facts),
+            &|| {
+                requires_elevation_before_writes(
+                    platform,
+                    !no_os_register,
+                    &cfg.state_dir,
+                    &cfg.credential_path,
+                    target_bin_dir,
+                    service_dir_ref,
+                )
+            },
+            |payload| async move {
+                let mut cred = redeem_enrollment_v2(&payload).await?;
+                if cred.bound_user.is_none() {
+                    cred.bound_user = enrollment::detect_binding_user();
+                }
+                Ok(cred)
+            },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| {
+                if target_bin != current_exe {
+                    enrollment::copy_clean_executable(&current_exe, &target_bin)
+                } else {
+                    Ok(())
+                }
+            },
+            &|| {
+                let _ =
+                    remote_desktop::artifact::migrate_legacy_linux_worker_if_present(&cfg.state_dir);
+            },
+            |cred| async move {
+                install_remote_desktop_on_install(
+                    &cfg_for_rd,
+                    cred,
+                    &locale_for_rd,
+                    interactive_console,
+                    json_output,
+                    feature_enabled,
+                    with_remote_desktop,
+                    no_remote_desktop,
+                    env_opt_in,
+                    payload_with_rd,
+                )
+                .await
+            },
+            &|| {
+                if !no_os_register {
+                    clear_stale_health_lease(&cfg);
+                }
+            },
+            &|| install_service_definition(&cfg, &target_bin, service_dir_ref, !no_os_register),
+            |not_before_ms| async move { wait_for_online_lease(&cfg_for_wait, not_before_ms).await },
+            &|| load_credential(&cfg.credential_path),
+            &|server_id| {
+                let _ = server_id;
+                let pf_id = load_or_create_port_forward_identity(
+                    &cfg.state_dir.join(PORT_FORWARD_IDENTITY_BASENAME),
+                );
+                let fp = compute_port_forward_identity_fingerprint(&pf_id.public_key_b64).ok();
+                (pf_id.public_key_b64, fp)
+            },
+        )
+        .await;
+
+        match outcome {
+            Ok(InstallOutcome::Declined) => {
+                println!("{}", controlled_node_install_declined(&locale));
+                hold_console_for_reader(true, &locale);
+            }
+            Ok(InstallOutcome::CompletedInteractive {
+                success_block,
+                port_forward_line,
+            }) => {
+                if !no_os_register && !cfg.headless {
+                    let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
+                }
+                println!("{success_block}");
+                println!("{port_forward_line}");
+                hold_console_for_reader(true, &locale);
+            }
+            Ok(InstallOutcome::CompletedJson {
+                binary_path,
+                service_path,
+                remote_desktop_installed,
+            }) => {
+                if !no_os_register && !cfg.headless {
+                    let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
+                }
+                println!(
+                    "{}",
+                    format_install_json_value(
+                        &binary_path,
+                        &service_path,
+                        remote_desktop_installed,
+                    )
+                );
+            }
+            Err(err) => {
+                fail_install(
+                    &locale,
+                    platform,
+                    interactive_console,
+                    &err.raw_error,
+                    Some(err.cause),
+                );
+            }
+        }
+        return;
+    }
+
+    let cred = match load_credential(&cfg.credential_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "imcodes-edge: credential error at {}: {e}",
+                cfg.credential_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    let _ = upgrade::cleanup_stale_deleted_upgrade_artifacts(
+        cfg.binary_path.as_deref().unwrap_or(&current_exe),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = signal_tx.send(true);
+    });
+
+    if !service::is_upgrade_probe_process() {
+        service::ensure_linux_systemd_kill_mode_process();
+        service::notify_systemd_ready();
+        service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
+    }
+
+    let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));
+    let (cred_watch_tx, mut cred_watch_rx) = watch::channel(cred.clone());
+    let (ws_state_tx, ws_state_rx) = watch::channel("connecting".to_string());
+    let bridge = Arc::new(EdgeRemoteDesktopBridge::new(
+        cfg.clone(),
+        Arc::clone(&cred_shared),
+    ));
+    let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
+    let panel_callbacks: Arc<dyn local_panel::LocalPanelCallbacks> = Arc::new(
+        local_panel::EdgeLocalPanelCallbacks::new(
+            cfg.state_dir.clone(),
+            cred_watch_rx.clone(),
+            dyn_bridge.clone(),
+            ws_state_rx,
+        ),
+    );
+    let entry_exe = current_exe.clone();
+    tokio::spawn(async move {
+        let res = local_panel_window::ensure_desktop_entry(&entry_exe).await;
+        match res {
+            local_panel_window::DesktopEntryResult::Preserved => {
+                eprintln!("imcodes-edge: warning: existing user-created aiDesk desktop entry was preserved");
+            }
+            local_panel_window::DesktopEntryResult::Created
+            | local_panel_window::DesktopEntryResult::Repaired => {
+                eprintln!("imcodes-edge: aiDesk desktop entry {}", res.as_str());
+            }
+            _ => {}
+        }
+    });
+    let sidecar_task = local_panel_window::spawn_aidesk_local_ui_background_tasks(
+        cred_watch_rx.clone(),
+        current_exe.clone(),
+        shutdown_rx.clone(),
+    );
+    let mut panel_shutdown_rx = shutdown_rx.clone();
+    let panel_task = tokio::spawn(async move {
+        // Wait until a validated public nodeId is available (matching Node's startLocalManagement
+        // semantics: legacy credentials without nodeId stay unready until WS heartbeat_ack adopts it).
+        loop {
+            if *panel_shutdown_rx.borrow() {
+                return;
+            }
+            let ready = cred_watch_rx
+                .borrow()
+                .node_id
+                .as_deref()
+                .is_some_and(crate::enrollment::is_valid_node_id);
+            if ready {
+                break;
+            }
+            tokio::select! {
+                changed = panel_shutdown_rx.changed() => {
+                    if changed.is_err() || *panel_shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                res = cred_watch_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let panel_addr =
+            std::net::SocketAddr::from(([127, 0, 0, 1], local_panel::LOCAL_PANEL_PORT));
+        let server = match local_panel::start_local_panel(
+            panel_addr,
+            panel_callbacks,
+            panel_shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(server) => {
+                eprintln!("imcodes-edge: local panel listening on {}", server.url());
+                server
+            }
+            Err(err) => {
+                eprintln!("imcodes-edge: warning: local panel unavailable on {panel_addr}: {err}");
+                return;
+            }
+        };
+        while !*panel_shutdown_rx.borrow() {
+            if panel_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        server.shutdown().await;
+    });
+    let shutdown_tx_cleanup = shutdown_tx.clone();
+    let bridge_cleanup = Arc::clone(&dyn_bridge);
+    match run_ws_loop_with_state(
+        cfg,
+        cred_shared,
+        dyn_bridge,
+        shutdown_rx,
+        shutdown_tx,
+        Some(cred_watch_tx),
+        Some(ws_state_tx),
+    )
+    .await
+    {
+        ConnectionExitReason::Shutdown => {
+            let _ = shutdown_tx_cleanup.send(true);
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+                let rd = bridge_cleanup.shutdown_for_upgrade();
+                let panel = async {
+                    let _ = panel_task.await;
+                };
+                let sidecar = async {
+                    if let Some(task) = sidecar_task {
+                        let _ = task.await;
+                    }
+                };
+                let (_rd_res, (), ()) = tokio::join!(rd, panel, sidecar);
+            })
+            .await;
+            // Exit explicitly instead of falling into tokio Runtime::drop(), which would block
+            // indefinitely on any lingering spawn_blocking worker thread.
+            std::process::exit(0);
+        }
+        ConnectionExitReason::PermanentClose { code, reason } => {
+            let _ = shutdown_tx_cleanup.send(true);
+            let _ = tokio::time::timeout(
+                tokio::time::Duration::from_secs(2),
+                bridge_cleanup.shutdown_for_upgrade(),
+            )
+            .await;
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
+            if let Some(task) = sidecar_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
+            eprintln!("imcodes-edge: permanent ws close {code}: {reason}");
+            std::process::exit(3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_credential_path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use uuid::Uuid;
+
+    fn sample_payload() -> EnrollmentPayload {
+        EnrollmentPayload {
+            server_url: "https://im.example.com".to_string(),
+            enroll_token: "tok_abc".to_string(),
+            abi_profile: Some("edge".to_string()),
+            owner_name: Some("Alice".to_string()),
+            with_remote_desktop: None,
+        }
+    }
+
+    fn sample_cred() -> ControlledNodeCredential {
+        ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".to_string(),
+            server_url: "https://im.example.com".to_string(),
+            node_id: Some("1234567890".to_string()),
+            token: "node_tok".to_string(),
+            install_id: "inst_1".to_string(),
+            abi_profile: "edge".to_string(),
+            node_role: "controlled".to_string(),
+            ref_name: None,
+            display_name: Some("edge-host".to_string()),
+            enrolled_at: Some(1234),
+            bound_user: None,
+        }
+    }
+
+    #[test]
+    fn interactive_console_mode_matches_acceptance_contract() {
+        assert!(is_interactive_console(true, false, false, true));
+        assert!(!is_interactive_console(false, false, false, true));
+        assert!(!is_interactive_console(true, true, false, true));
+        assert!(!is_interactive_console(true, false, true, true));
+        assert!(!is_interactive_console(true, false, false, false));
+    }
+
+    #[tokio::test]
+    async fn install_decline_or_unix_elevation_failure_writes_zero_files_even_with_trust_peers() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_nowrite_{}", Uuid::new_v4()));
+        let state_dir = dir.join("node");
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&state_dir),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = state_dir.join("imcodes-edge");
+        let trust_peers = vec![("srv_1".to_string(), "PUBKEY_1".to_string())];
+        let payload = sample_payload();
+
+        let redeem_calls = AtomicUsize::new(0);
+        let svc_calls = AtomicUsize::new(0);
+        let wait_calls = AtomicUsize::new(0);
+
+        // 1. Declined at warning countdown -> zero writes (including --trust-peer), zero redeem calls.
+        let declined = execute_install_with(
+            &cfg,
+            InstallPlatform::Linux,
+            "zh-CN",
+            true,
+            &target_bin,
+            &trust_peers,
+            Some(&payload),
+            None,
+            &mut |_| false,
+            &|| false,
+            |_| {
+                redeem_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(sample_cred()) }
+            },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| Ok(()),
+            &|| {},
+            &|_| async { Ok(false) },
+            &|| {},
+            &|| {
+                svc_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(state_dir.join("edge-ctl.service"))
+            },
+            |_| {
+                wait_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await;
+        assert_eq!(declined, Ok(InstallOutcome::Declined));
+        assert_eq!(redeem_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(svc_calls.load(Ordering::SeqCst), 0);
+        assert!(!state_dir.exists());
+
+        // 2. Non-root Unix system-dir elevation check fails BEFORE redeem or --trust-peer write.
+        let sys_state = PathBuf::from("/etc/imcodes/node");
+        let sys_cfg = EdgeConfig {
+            credential_path: default_credential_path(&sys_state),
+            state_dir: sys_state.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let elev_err = execute_install_with(
+            &sys_cfg,
+            InstallPlatform::Linux,
+            "en-US",
+            true,
+            &target_bin,
+            &trust_peers,
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| {
+                crate::install_report::requires_elevation_before_writes_with(
+                    InstallPlatform::Linux,
+                    true,
+                    false,
+                    &sys_state,
+                    &sys_cfg.credential_path,
+                    None,
+                    Some(Path::new("/etc/systemd/system")),
+                    &|p| !p.starts_with("/etc"),
+                )
+            },
+            |_| {
+                redeem_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(sample_cred()) }
+            },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| Ok(()),
+            &|| {},
+            &|_| async { Ok(false) },
+            &|| {},
+            &|| Ok(PathBuf::from("/etc/systemd/system/edge-ctl.service")),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elev_err.cause, InstallFailureCause::NotElevated);
+        assert_eq!(redeem_calls.load(Ordering::SeqCst), 0);
+        assert!(!state_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_interactive_windows_and_macos_skip_online_lease_wait_while_interactive_waits() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_lease_gate_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge.exe");
+        let payload = sample_payload();
+
+        for platform in [InstallPlatform::Windows, InstallPlatform::Darwin] {
+            let wait_calls = AtomicUsize::new(0);
+            let out = execute_install_with(
+                &cfg,
+                platform,
+                "en-US",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                |_| async { Ok(sample_cred()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|_| async { Ok(true) },
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| {
+                    wait_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(wait_calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                out,
+                InstallOutcome::CompletedJson {
+                    remote_desktop_installed: true,
+                    ..
+                }
+            ));
+
+            let interactive_wait_calls = AtomicUsize::new(0);
+            let interactive_out = execute_install_with(
+                &cfg,
+                platform,
+                "zh-CN",
+                true,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                |_| async { Ok(sample_cred()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|_| async { Ok(true) },
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| {
+                    interactive_wait_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(interactive_wait_calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(interactive_out, InstallOutcome::CompletedInteractive { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn install_redeem_errors_preserve_server_unreachable_vs_rejected_vs_unknown() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_errcls_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+
+        let cases = [
+            (
+                "redeem_request_failed:error sending request for url (https://im.example.com)",
+                InstallFailureCause::ServerUnreachable,
+            ),
+            (
+                "redeem_http_401:invalid token",
+                InstallFailureCause::EnrollmentRejected,
+            ),
+            (
+                "redeem_http_500:upstream internal error",
+                InstallFailureCause::Unknown,
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let err = execute_install_with(
+                &cfg,
+                InstallPlatform::Linux,
+                "zh-CN",
+                true,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                move |_| async move { Err(raw.to_string()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|_| async { Ok(false) },
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| async { Ok(()) },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.cause, expected, "raw={}", err.raw_error);
+        }
+    }
+
+    #[test]
+    fn remote_desktop_install_gating_respects_platform_flags_and_env() {
+        // Windows (x64) and macOS (arm64, x64) install RD by default.
+        for (os, arch) in [
+            ("windows", "x64"),
+            ("win", "x64"),
+            ("macos", "arm64"),
+            ("macos", "x64"),
+            ("mac", "arm64"),
+            ("mac", "x64"),
+            ("darwin", "arm64"),
+            ("darwin", "x64"),
+        ] {
+            assert!(
+                should_install_remote_desktop_on_install(os, arch, true, false, false, false, None),
+                "expected default ON for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, true, false, true, false, Some(true)),
+                "expected --no-remote-desktop OFF for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, false, false, false, false, Some(true)),
+                "expected feature disabled OFF for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, false, true, false, true, Some(true)),
+                "expected feature disabled to beat opt-in for {os}/{arch}"
+            );
+        }
+
+        // Linux x64 is optional: OFF by default (and when payload has None/Some(false)),
+        // ON with --with-remote-desktop, env opt-in, or enrollment payload withRemoteDesktop=true,
+        // overridden by --no-remote-desktop / feature_enabled=false.
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, None));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, Some(false)));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, true, false, false, None));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, true, None));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, true, true, true, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", false, true, false, true, Some(true)));
+
+        // Unsupported arch (e.g., linux/arm64) always skips cleanly even when payload sets true.
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, false, false, false, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, true, false, true, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("win", "arm64", true, true, false, true, Some(true)));
+
+        // Env flag parser accepts 1/true/yes/on and rejects 0/false/other.
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_truthy_env_flag(Some(truthy)));
+        }
+        for falsy in ["", "0", "false", "no", "off", "random"] {
+            assert!(!parse_truthy_env_flag(Some(falsy)));
+        }
+        assert!(!parse_truthy_env_flag(None));
+    }
+
+    #[tokio::test]
+    async fn execute_install_runs_rd_after_cred_before_service_and_keeps_failure_non_fatal() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_rd_order_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+
+        // 1. Order check & success in JSON mode: redeem -> persist_cred -> copy_bin -> install_rd (receives cred) -> install_svc
+        let out_ok = execute_install_with(
+            &cfg,
+            InstallPlatform::Darwin,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| {
+                events.lock().unwrap().push("redeem");
+                async { Ok(sample_cred()) }
+            },
+            &|_| Ok(()),
+            &|_| {
+                events.lock().unwrap().push("persist_cred");
+                Ok(())
+            },
+            &|| {
+                events.lock().unwrap().push("copy_bin");
+                Ok(())
+            },
+            &|| {},
+            |cred| {
+                events.lock().unwrap().push("install_rd");
+                assert_eq!(cred.as_ref().and_then(|c| c.node_id.as_deref()), Some("1234567890"));
+                async { Ok(true) }
+            },
+            &|| {},
+            &|| {
+                events.lock().unwrap().push("install_svc");
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["redeem", "persist_cred", "copy_bin", "install_rd", "install_svc"]
+        );
+        assert_eq!(
+            out_ok,
+            InstallOutcome::CompletedJson {
+                binary_path: target_bin.to_string_lossy().into_owned(),
+                service_path: dir.join("svc").to_string_lossy().into_owned(),
+                remote_desktop_installed: true,
+            }
+        );
+
+        // 2. Non-fatal RD failure in JSON mode -> enrollment & service still succeed, single-line valid JSON reports remoteDesktopInstalled: false.
+        let svc_calls_on_rd_err = AtomicUsize::new(0);
+        let out_fail_json = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Err("download_failed: network unreachable".to_string()) },
+            &|| {},
+            &|| {
+                svc_calls_on_rd_err.fetch_add(1, Ordering::SeqCst);
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(svc_calls_on_rd_err.load(Ordering::SeqCst), 1);
+        let InstallOutcome::CompletedJson {
+            binary_path,
+            service_path,
+            remote_desktop_installed,
+        } = out_fail_json
+        else {
+            panic!("expected CompletedJson");
+        };
+        assert!(!remote_desktop_installed);
+        let line = format_install_json_value(&binary_path, &service_path, remote_desktop_installed).to_string();
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["remoteDesktopInstalled"], serde_json::Value::Bool(false));
+
+        // 3. Non-fatal RD failure in interactive mode -> install succeeds with bilingual warning in success block.
+        let out_fail_interactive = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "zh-CN",
+            true,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Err("not_available: rd artifact missing".to_string()) },
+            &|| {},
+            &|| Ok(dir.join("svc")),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        let InstallOutcome::CompletedInteractive { success_block, .. } = out_fail_interactive else {
+            panic!("expected CompletedInteractive");
+        };
+        assert!(success_block.contains("IM.codes 注册成功"));
+        assert!(success_block.contains("远程桌面组件安装失败"));
+        assert!(success_block.contains("not_available: rd artifact missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_help_retains_single_line_install_json_contract_with_rd_flags() {
+        let help = usage_text();
+        let install_line = help
+            .lines()
+            .find(|line| line.contains("imcodes-edge install"))
+            .expect("install line in usage");
+        assert!(install_line.contains("--with-remote-desktop"));
+        assert!(install_line.contains("--no-remote-desktop"));
+        assert!(install_line.contains("--json"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_rd_timeout_fires_on_blocking_subprocess_and_continues_service_creation() {
+        let dir = std::env::temp_dir().join(format!("imcodes_edge_rd_timeout_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+        let svc_calls = AtomicUsize::new(0);
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let staging_dir = dir.join(".staging-unpack");
+        let unpack_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let unpack_done_clone = unpack_done.clone();
+        let staging_clone = staging_dir.clone();
+        let start = std::time::Instant::now();
+
+        let out = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |cred| async move {
+                install_remote_desktop_on_install_with_desktop(
+                    cred,
+                    "en-US",
+                    false,
+                    true,
+                    "win",
+                    "x64",
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                    std::time::Duration::from_millis(80),
+                    move |_c, cancel_flag, deadline| {
+                        let stage_for_blocking = staging_clone.clone();
+                        let done_for_blocking = unpack_done_clone.clone();
+                        async move {
+                            let cancel_ctx =
+                                remote_desktop::artifact::WorkerInstallCancelContext::new(
+                                    cancel_flag,
+                                    Some(deadline),
+                                );
+                            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+                            let entered_for_blocking = entered.clone();
+                            let join_res = tokio::task::spawn_blocking(move || {
+                            {
+                                std::fs::create_dir_all(&stage_for_blocking).unwrap();
+                                let _guard = remote_desktop::artifact::StagingDirGuard::new(
+                                    stage_for_blocking.clone(),
+                                );
+                                std::fs::write(
+                                    stage_for_blocking.join("payload.bin"),
+                                    b"partial",
+                                )
+                                .unwrap();
+                                entered_for_blocking.notify_one();
+                                let cmd_res =
+                                    remote_desktop::artifact::run_bounded_command_with_timeout_cancellable(
+                                        std::ffi::OsStr::new("sh"),
+                                        &[
+                                            std::ffi::OsStr::new("-c"),
+                                            std::ffi::OsStr::new("exec sleep 30"),
+                                        ],
+                                        None,
+                                        std::time::Duration::from_secs(30),
+                                        4096,
+                                        Some(&cancel_ctx),
+                                    );
+                                assert!(cmd_res.is_err());
+                            }
+                            done_for_blocking.notify_one();
+                        });
+                        entered.notified().await;
+                        let _ = join_res.await;
+                        remote_desktop::artifact::WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: None,
+                            artifact_sha256: None,
+                            reason: "windows_vd_unzip_timeout".to_string(),
+                            install_error_code: Some(
+                                remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                        }
+                    },
+                    |_| async { None },
+                    || None,
+                )
+                .await
+            },
+            &|| {},
+            &|| {
+                svc_calls.fetch_add(1, Ordering::SeqCst);
+                events.lock().unwrap().push("install_svc");
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(svc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*events.lock().unwrap(), vec!["install_svc"]);
+        assert_eq!(
+            out,
+            InstallOutcome::CompletedJson {
+                binary_path: target_bin.to_string_lossy().into_owned(),
+                service_path: dir.join("svc").to_string_lossy().into_owned(),
+                remote_desktop_installed: false,
+            }
+        );
+        unpack_done.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!staging_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_install_desktop_provisioning_retries_missing_libs_stays_non_fatal_and_skips_headless() {
+        use remote_desktop::artifact::WorkerInstallOutcome;
+        use remote_desktop::linux_desktop::{
+            LinuxDesktopProvisionFailure, LinuxDesktopProvisionResult,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Linux headless edition (payload None / Some(false), no CLI/env opt-in) installs neither RD worker nor desktop.
+        for payload_rd in [None, Some(false)] {
+            let install_calls = AtomicUsize::new(0);
+            let desktop_calls = AtomicUsize::new(0);
+            let res = install_remote_desktop_on_install_with_desktop(
+                Some(sample_cred()),
+                "en-US",
+                false,
+                true,
+                "linux",
+                "x64",
+                true,
+                false,
+                false,
+                false,
+                payload_rd,
+                std::time::Duration::from_secs(5),
+                |_, _, _| {
+                    install_calls.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                },
+                |_| {
+                    desktop_calls.fetch_add(1, Ordering::SeqCst);
+                    async { None }
+                },
+                || None,
+            )
+            .await;
+            assert_eq!(res, Ok(false));
+            assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(desktop_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Payload withRemoteDesktop=true + --no-remote-desktop also skips everything.
+        let install_calls = AtomicUsize::new(0);
+        let desktop_calls = AtomicUsize::new(0);
+        let opted_out = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            false,
+            "linux",
+            "x64",
+            true,
+            false,
+            true,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                install_calls.fetch_add(1, Ordering::SeqCst);
+                async { unreachable!() }
+            },
+            |_| {
+                desktop_calls.fetch_add(1, Ordering::SeqCst);
+                async { None }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(opted_out, Ok(false));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(desktop_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Payload withRemoteDesktop=true on Linux x64 with linux_worker_missing_shared_libs
+        //    provisions desktop and retries worker install to Ok(true).
+        let install_calls = AtomicUsize::new(0);
+        let seen_worker_paths = std::sync::Mutex::new(Vec::<Option<PathBuf>>::new());
+        let retry_res = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                let attempt = install_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    } else {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            |path| {
+                seen_worker_paths.lock().unwrap().push(path);
+                async {
+                    Some(LinuxDesktopProvisionResult::Ok {
+                        user: "imcodes-desktop".to_string(),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+        )
+        .await;
+        assert_eq!(retry_res, Ok(true));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_worker_paths.lock().unwrap(), vec![None]);
+
+        // 4. Successful RD worker install triggers ensure_linux_desktop(Some(worker_exe));
+        //    failure in desktop provisioning remains non-fatal (returns Ok(true)).
+        let install_calls = AtomicUsize::new(0);
+        let seen_worker_paths = std::sync::Mutex::new(Vec::<Option<PathBuf>>::new());
+        let non_fatal_res = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "zh-CN",
+            true,
+            false,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                install_calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some("1.0.0".to_string()),
+                        target_version: Some("1.0.0".to_string()),
+                        artifact_sha256: None,
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                }
+            },
+            |path| {
+                seen_worker_paths.lock().unwrap().push(path);
+                async {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some("manual install needed".to_string()),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+        )
+        .await;
+        assert_eq!(non_fatal_res, Ok(true));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_worker_paths.lock().unwrap(),
+            vec![Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_install_desktop_failures_emit_diagnostics_with_manual_hint_in_both_json_and_non_json_modes() {
+        use remote_desktop::artifact::WorkerInstallOutcome;
+        use remote_desktop::linux_desktop::{
+            get_linux_desktop_manual_install_command, LinuxDesktopProvisionFailure,
+            LinuxDesktopProvisionResult, LinuxPackageManager,
+        };
+
+        let manual_cmd = get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt));
+
+        // 1. --json mode: RD worker succeeds, desktop provisioning fails with SudoRequired ->
+        //    returns Ok(true) (non-fatal), emits ZERO stdout prose, and emits exact reason + manual hint on stderr.
+        let mut json_stdout = Vec::<String>::new();
+        let mut json_stderr = Vec::<String>::new();
+        let json_ok = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| json_stdout.push(line.to_string()),
+            &mut |line| json_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(json_ok, Ok(true));
+        assert!(
+            json_stdout.is_empty(),
+            "json mode must never write diagnostics to stdout: {json_stdout:?}"
+        );
+        let joined_json_err = json_stderr.join("\n");
+        assert!(joined_json_err.contains("sudo_required"), "{joined_json_err}");
+        assert!(joined_json_err.contains(&manual_cmd), "{joined_json_err}");
+
+        // 2. --json mode: missing shared libs + UnsupportedDistro -> returns Err (remoteDesktopInstalled=false),
+        //    keeps stdout empty, and delivers both unsupported_distro hint and worker failure on stderr.
+        let mut json_miss_stdout = Vec::<String>::new();
+        let mut json_miss_stderr = Vec::<String>::new();
+        let json_err = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: None,
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "linux_worker_missing_shared_libs".to_string(),
+                    install_error_code: Some(
+                        remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                }
+            },
+            |_| async {
+                Some(LinuxDesktopProvisionResult::Err {
+                    reason: LinuxDesktopProvisionFailure::UnsupportedDistro,
+                    detail: None,
+                })
+            },
+            || None,
+            &mut |line| json_miss_stdout.push(line.to_string()),
+            &mut |line| json_miss_stderr.push(line.to_string()),
+        )
+        .await;
+        assert!(json_err.is_err());
+        assert!(json_miss_stdout.is_empty());
+        let joined_miss_err = json_miss_stderr.join("\n");
+        assert!(joined_miss_err.contains("unsupported_distro"), "{joined_miss_err}");
+        assert!(
+            joined_miss_err.contains("linux_worker_missing_shared_libs"),
+            "{joined_miss_err}"
+        );
+
+        // 3. Non-JSON modes (non-interactive stderr & interactive stdout) deliver exact warning + manual hint.
+        let mut nonjson_stdout = Vec::<String>::new();
+        let mut nonjson_stderr = Vec::<String>::new();
+        let nonjson_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            false,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| nonjson_stdout.push(line.to_string()),
+            &mut |line| nonjson_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(nonjson_res, Ok(true));
+        assert!(nonjson_stdout.is_empty());
+        let joined_nonjson_err = nonjson_stderr.join("\n");
+        assert!(joined_nonjson_err.contains("sudo_required"));
+        assert!(joined_nonjson_err.contains(&manual_cmd));
+
+        let mut interactive_stdout = Vec::<String>::new();
+        let mut interactive_stderr = Vec::<String>::new();
+        let interactive_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "zh-CN",
+            true,
+            false,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| interactive_stdout.push(line.to_string()),
+            &mut |line| interactive_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(interactive_res, Ok(true));
+        assert!(interactive_stderr.is_empty());
+        let joined_interactive_out = interactive_stdout.join("\n");
+        assert!(joined_interactive_out.contains("sudo_required"));
+        assert!(joined_interactive_out.contains(&manual_cmd));
+
+        // 4. --json mode with TerminationUnconfirmed emits explicit non-fatal diagnostic on stderr while keeping stdout empty.
+        let mut unconf_stdout = Vec::<String>::new();
+        let mut unconf_stderr = Vec::<String>::new();
+        let unconf_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| async {
+                Some(LinuxDesktopProvisionResult::Err {
+                    reason: LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+                    detail: Some(
+                        "elevated child EPERM; may still be finishing".to_string(),
+                    ),
+                })
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| unconf_stdout.push(line.to_string()),
+            &mut |line| unconf_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(unconf_res, Ok(true));
+        assert!(unconf_stdout.is_empty());
+        let joined_unconf_err = unconf_stderr.join("\n");
+        assert!(joined_unconf_err.contains("termination_unconfirmed"));
+        assert!(joined_unconf_err.contains("elevated child EPERM"));
+    }
+
+    #[test]
+    fn cli_local_panel_state_dir_aligns_with_service_or_desktop_user_mode() {
+        let svc_dir = PathBuf::from(r"C:\ProgramData\IM.codes\node");
+        let lad = PathBuf::from(r"C:\Users\Alice\AppData\Local");
+        let desktop_dir = lad.join("IM.codes").join("node");
+
+        // 1. Explicit --state-dir overrides default selection.
+        let explicit = PathBuf::from("/tmp/custom-panel-state");
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                Some(explicit.clone()),
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |_| false,
+                |_| false,
+            ),
+            explicit
+        );
+
+        // 2. Service mode uses service default state dir.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                true,
+                Some(&lad),
+                svc_dir.clone(),
+                |_| false,
+                |_| true,
+            ),
+            svc_dir
+        );
+
+        // 3. Desktop shortcut with writable service dir & service cred aligns on service dir.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |p| p == svc_dir.join("credential.json"),
+                |_| true,
+            ),
+            svc_dir
+        );
+
+        // 4. Desktop shortcut with unwritable service dir falls back to LOCALAPPDATA/IM.codes/node.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |p| p == svc_dir.join("credential.json"),
+                |_| false,
+            ),
+            desktop_dir
+        );
+
+        // 5. Desktop user-mode install (LOCALAPPDATA credential only) selects LOCALAPPDATA.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir,
+                |p| p == desktop_dir.join("credential.json"),
+                |_| true,
+            ),
+            desktop_dir
+        );
+    }
+}

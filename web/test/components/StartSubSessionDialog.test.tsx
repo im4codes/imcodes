@@ -27,11 +27,21 @@ vi.mock('../../src/components/FileBrowser.js', () => ({
 
 import { StartSubSessionDialog, resolveDefaultSubSessionType } from '../../src/components/StartSubSessionDialog.js';
 
-const makeWs = () => ({
-  onMessage: vi.fn().mockReturnValue(() => {}),
-  subSessionDetectShells: vi.fn(),
-  send: vi.fn(),
-});
+const makeWs = () => {
+  const handlers = new Set<(msg: unknown) => void>();
+  return {
+    connected: true,
+    send: vi.fn(),
+    onMessage: vi.fn((handler: (msg: unknown) => void) => {
+      handlers.add(handler);
+      return () => handlers.delete(handler);
+    }),
+    emit: (msg: unknown) => {
+      handlers.forEach((h) => h(msg));
+    },
+    subSessionDetectShells: vi.fn(),
+  };
+};
 
 describe('StartSubSessionDialog', () => {
   afterEach(() => {
@@ -251,7 +261,8 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
-    fireEvent.input(screen.getByPlaceholderText('selectModel'), { target: { value: 'gpt-5.5' } });
+    const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+    fireEvent.input(modelSelect, { target: { value: 'gpt-5.5' } });
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
 
     expect(onStart).toHaveBeenCalledWith('codex-sdk', undefined, '/tmp', undefined, {
@@ -276,8 +287,8 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
-    const modelInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    await waitFor(() => expect(modelInput.value).toBe(expectedFallback));
+    const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe(expectedFallback));
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
 
     expect(onStart).toHaveBeenCalledWith('codex-sdk', undefined, '/tmp', undefined, {
@@ -523,10 +534,12 @@ describe('StartSubSessionDialog', () => {
 
     fireEvent.click(screen.getByLabelText(/custom_provider_sdk/i));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /claude_code_sdk/i }).className).toContain('active'));
-    // Non-supported types (e.g., gemini-sdk) are filtered out and no longer rendered.
+    await waitFor(() => expect(screen.getByRole('button', { name: /codex_sdk/i }).className).toContain('active'));
+    // Non-supported and CLI process types (e.g., gemini-sdk, claude-code, codex) are filtered out.
     expect(screen.queryByRole('button', { name: /gemini_sdk/i })).toBeNull();
-    expect(screen.getByRole('button', { name: /codex_sdk/i })).toBeDefined();
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    expect(screen.getByRole('button', { name: /claude_code_sdk/i })).toBeDefined();
     // dsh (deepseek-harness) is now a visible, selectable button when custom provider SDK is on.
     const dshBtn = screen.getByRole('button', { name: /deepseek_harness/i }) as HTMLButtonElement;
     expect(dshBtn.disabled).toBe(false);
@@ -688,19 +701,21 @@ describe('StartSubSessionDialog', () => {
         onClose={vi.fn()}
       />,
     );
+    const subListReq1 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    ws.emit({ type: 'cc.presets.list_response', requestId: subListReq1.requestId, presets: [] });
 
     fireEvent.click(document.querySelector('[data-agent-type="qwen"]') as HTMLButtonElement);
     await waitFor(() => expect(screen.getByText('compatible_api_via_qwen')).toBeDefined());
     fireEvent.click(screen.getByRole('button', { name: /api_provider_add_edit/i }));
 
-    const openaiRadio = screen.getByLabelText(/OpenAI Compatible/i);
+    const openaiRadio = screen.getByLabelText(/protocolOpenAi/i);
     fireEvent.click(openaiRadio);
 
     expect((screen.getByDisplayValue('https://api.minimax.chat/v1') as HTMLInputElement)).toBeDefined();
     expect((screen.getByDisplayValue('MiniMax-Text-01') as HTMLInputElement)).toBeDefined();
 
-    fireEvent.input(screen.getByPlaceholderText('e.g. MiniMax'), { target: { value: 'OpenAI-Sub' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Save$/i }));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'OpenAI-Sub' } });
+    fireEvent.click(screen.getByRole('button', { name: 'saveButton' }));
 
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'cc.presets.save',
@@ -716,6 +731,159 @@ describe('StartSubSessionDialog', () => {
           }),
         }),
       ],
+    }));
+  });
+
+  it('keeps selected PresetB or Default when PresetA discovery completes asynchronously in sub-session dialog', async () => {
+    const ws = makeWs();
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+    const subListReq2 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: subListReq2.requestId,
+      version: 'v1',
+      presets: [
+        { name: 'PresetA', env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' }, defaultModel: 'a1', availableModels: [{ id: 'a1' }] },
+        { name: 'PresetB', env: { ANTHROPIC_BASE_URL: 'https://b.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'b1' }, defaultModel: 'b1', availableModels: [{ id: 'b1' }] },
+      ],
+    });
+
+    fireEvent.click(document.querySelector('[data-agent-type="claude-code-sdk"]') as HTMLButtonElement);
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'PresetB'))!;
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /api_provider_add_edit/i }));
+    const editBtnA = document.querySelector('[data-cc-preset-row="PresetA"] button') as HTMLButtonElement;
+    fireEvent.click(editBtnA);
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+
+    const saveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    ws.emit({ type: 'cc.presets.save_response', requestId: saveCall.requestId, ok: true, version: 'v2', presets: saveCall.presets });
+
+    await waitFor(() => {
+      expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === 'cc.presets.discover_models')).toBe(true);
+    });
+    const discoverCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+    ws.emit({
+      type: 'cc.presets.discover_models_response',
+      requestId: discoverCall.requestId,
+      ok: true,
+      presetName: 'PresetA',
+      preset: {
+        name: 'PresetA',
+        env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a2' },
+        defaultModel: 'a2',
+        availableModels: [{ id: 'a1' }, { id: 'a2' }],
+      },
+    });
+
+    await waitFor(() => {
+      expect(presetSelect.value).toBe('PresetB');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      ccPreset: 'PresetB',
+      requestedModel: 'b1',
+    }));
+  });
+
+  it('preserves switched PresetB across async Save/Delete and explicit model choice during Discovery in sub-session dialog', async () => {
+    const ws = makeWs();
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      version: 'v1',
+      presets: [
+        { name: 'PresetA', env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' }, defaultModel: 'a1', availableModels: [{ id: 'a1' }, { id: 'a2' }] },
+        { name: 'PresetB', env: { ANTHROPIC_BASE_URL: 'https://b.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'b1' }, defaultModel: 'b1', availableModels: [{ id: 'b1' }] },
+      ],
+    });
+
+    fireEvent.click(document.querySelector('[data-agent-type="claude-code-sdk"]') as HTMLButtonElement);
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'PresetB'))!;
+
+    fireEvent.click(screen.getByRole('button', { name: /api_provider_add_edit/i }));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'PresetNew' } });
+    fireEvent.input(screen.getByPlaceholderText('apiKeyPlaceholder'), { target: { value: 'k' } });
+    fireEvent.click(screen.getByRole('button', { name: 'saveButton' }));
+    const saveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+    await act(async () => {
+      ws.emit({ type: 'cc.presets.save_response', requestId: saveCall.requestId, ok: true, version: 'v2', presets: saveCall.presets });
+    });
+    expect(presetSelect.value).toBe('PresetB');
+
+    const newRowButtons = document.querySelectorAll('[data-cc-preset-row="PresetNew"] button');
+    fireEvent.click(newRowButtons[newRowButtons.length - 1]);
+    const deleteCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    await act(async () => {
+      ws.emit({ type: 'cc.presets.save_response', requestId: deleteCall.requestId, ok: true, version: 'v3', presets: deleteCall.presets });
+    });
+    expect(presetSelect.value).toBe('PresetB');
+
+    // Explicit model choice during PresetA discovery must not be overwritten by response
+    fireEvent.input(presetSelect, { target: { value: 'PresetA' } });
+    const editBtnA = document.querySelector('[data-cc-preset-row="PresetA"] button') as HTMLButtonElement;
+    fireEvent.click(editBtnA);
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const discSaveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    ws.emit({ type: 'cc.presets.save_response', requestId: discSaveCall.requestId, ok: true, version: 'v4', presets: discSaveCall.presets });
+    await waitFor(() => {
+      expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === 'cc.presets.discover_models')).toBe(true);
+    });
+    const discCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+    const modelSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .filter((s) => Array.from(s.options).some((o) => o.value === 'a2'))
+      .at(-1)!;
+    fireEvent.input(modelSelect, { target: { value: 'a2' } });
+    expect(modelSelect.value).toBe('a2');
+
+    await act(async () => {
+      ws.emit({
+        type: 'cc.presets.discover_models_response',
+        requestId: discCall.requestId,
+        ok: true,
+        presetName: 'PresetA',
+        preset: {
+          name: 'PresetA',
+          env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' },
+          defaultModel: 'a1',
+          availableModels: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+        },
+        version: 'v5',
+      });
+    });
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      ccPreset: 'PresetA',
+      requestedModel: 'a2',
     }));
   });
 
@@ -832,7 +1000,8 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /copilot_sdk/i }));
-    fireEvent.input(screen.getByPlaceholderText('selectModel'), { target: { value: 'gpt-5.4-mini' } });
+    const modelSelect = document.getElementById('sub-session-model-copilot-sdk') as HTMLSelectElement;
+    fireEvent.input(modelSelect, { target: { value: 'gpt-5.4-mini' } });
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
 
     expect(onStart).toHaveBeenCalledWith('copilot-sdk', undefined, '/tmp', undefined, {
@@ -862,6 +1031,181 @@ describe('StartSubSessionDialog', () => {
     expect(onStart).toHaveBeenCalledWith('kimi-sdk', undefined, '/tmp', undefined, {
       requestedModel: 'moonshot-v1-auto,thinking',
     });
+  });
+
+  it('defaults to opus[1M] for claude-code-sdk and big-pickle for opencode-sdk, preserving manual edits across models_response', async () => {
+    const onStart = vi.fn();
+    const ws = makeWs();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+        allowedAgentTypes={['claude-code-sdk', 'opencode-sdk']}
+      />,
+    );
+
+    // 1. claude-code-sdk clicked -> defaults to opus[1M]
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'opus[1M]',
+    }));
+
+    // 2. opencode-sdk clicked -> defaults to opencode/big-pickle
+    fireEvent.click(screen.getByRole('button', { name: /opencode_sdk/i }));
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('opencode-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'opencode/big-pickle',
+    }));
+
+    // 3. Switch back to claude-code-sdk -> back to opus[1M] without cross contamination
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'opus[1M]',
+    }));
+
+    // 4. Manually edit model to sonnet -> preserved across async catalog response
+    const modelSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'opus[1M]'))!;
+    fireEvent.input(modelSelect, { target: { value: 'sonnet' } });
+    expect(modelSelect.value).toBe('sonnet');
+
+    const request = ws.send.mock.calls
+      .map((c: any) => c[0])
+      .filter((msg: any) => msg?.type === 'transport.list_models' && msg?.agentType === 'claude-code-sdk')
+      .at(-1);
+    act(() => {
+      ws.emit({
+        type: 'transport.models_response',
+        requestId: request?.requestId,
+        agentType: 'claude-code-sdk',
+        models: [
+          { id: 'opus[1M]' },
+          { id: 'sonnet' },
+          { id: 'haiku' },
+          { id: 'custom-claude-sub-model' },
+        ],
+        defaultModel: 'opus[1M]',
+      });
+    });
+
+    await waitFor(() => {
+      expect(Array.from(modelSelect.options).some((o) => o.value === 'custom-claude-sub-model')).toBe(true);
+    });
+    expect(modelSelect.value).toBe('sonnet');
+
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'sonnet',
+    }));
+  });
+
+  it('opencode-sdk sub-session falls back to transport defaultModel or first model when big-pickle is absent', async () => {
+    const onStart = vi.fn();
+    const ws = makeWs();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+        allowedAgentTypes={['claude-code-sdk', 'opencode-sdk']}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /opencode_sdk/i }));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    const request = ws.send.mock.calls.find(([msg]: any) => msg?.type === 'transport.list_models' && msg?.agentType === 'opencode-sdk')?.[0];
+    act(() => {
+      ws.emit({
+        type: 'transport.models_response',
+        requestId: request?.requestId,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'qwen2.5-coder:32b' }, { id: 'deepseek-coder-v2' }],
+        defaultModel: 'qwen2.5-coder:32b',
+      });
+    });
+
+    await waitFor(() => expect((document.getElementById('sub-session-model-opencode-sdk') as HTMLSelectElement)?.value).toBe('qwen2.5-coder:32b'));
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('opencode-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'qwen2.5-coder:32b',
+    }));
+  });
+
+  it('Claude Code preset MiniMax does not block opencode/big-pickle in sub-session, and restores on switch back', async () => {
+    const onStart = vi.fn();
+    const ws = makeWs();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+        allowedAgentTypes={['claude-code-sdk', 'opencode-sdk']}
+      />,
+    );
+
+    const subListReq3 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => {
+      ws.emit({
+        type: 'cc.presets.list_response',
+        requestId: subListReq3.requestId,
+        presets: [{
+          name: 'MiniMax',
+          env: { ANTHROPIC_MODEL: 'MiniMax-M2.7' },
+          availableModels: [{ id: 'MiniMax-M2.7' }],
+        }],
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((select) => Array.from(select.options).some((option) => option.value === 'MiniMax'))!;
+    expect(presetSelect).toBeDefined();
+    fireEvent.input(presetSelect, { target: { value: 'MiniMax' } });
+
+    const getMiniMaxModelSelect = () => {
+      const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+      return selects.find((s) => Array.from(s.options).some((o) => o.value === 'MiniMax-M2.7'));
+    };
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
+
+    // Switch to opencode-sdk -> big-pickle default, no ccPreset
+    fireEvent.click(screen.getByRole('button', { name: /opencode_sdk/i }));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('opencode-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'opencode/big-pickle',
+    }));
+    const ocPayload = onStart.mock.calls.at(-1)?.[4];
+    expect(ocPayload?.ccPreset).toBeUndefined();
+
+    // Switch back to claude-code-sdk -> MiniMax preset restored
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
+
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      ccPreset: 'MiniMax',
+      requestedModel: 'MiniMax-M2.7',
+    }));
   });
 
   it('passes requestedModel for Hermes ACP sub-sessions', () => {
@@ -934,13 +1278,70 @@ describe('StartSubSessionDialog', () => {
     });
   });
 
+  it('preserves whitespace-padded custom model and selects default on whitespace-only input when late live catalog arrives (grok-sdk regression)', async () => {
+    const handlers = new Set<(message: unknown) => void>();
+    const ws = {
+      ...makeWs(),
+      connected: true,
+      onMessage: (cb: (message: unknown) => void) => {
+        handlers.add(cb);
+        return () => handlers.delete(cb);
+      },
+    };
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /grok_sdk/i }));
+    // Before catalog loads, grok-sdk renders text input ModelCombobox
+    const comboboxInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(comboboxInput).not.toBeNull();
+    fireEvent.input(comboboxInput, { target: { value: '  custom-grok  ' } });
+
+    // Late live catalog arrives
+    const req = ws.send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === 'grok-sdk')?.[0];
+    act(() => handlers.forEach((cb) => cb({
+      type: 'transport.models_response',
+      agentType: 'grok-sdk',
+      requestId: req?.requestId,
+      models: [{ id: 'grok-default' }, { id: 'grok-second' }],
+      defaultModel: 'grok-default',
+    })));
+
+    // Dialog transitions to native <select>, matching trimmed custom option without blank display
+    const select = document.getElementById('sub-session-model-grok-sdk') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    expect(select.tagName).toBe('SELECT');
+    expect(select.value).toBe('custom-grok');
+    expect(select.selectedIndex).toBeGreaterThanOrEqual(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenCalledWith('grok-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+      requestedModel: 'custom-grok',
+    }));
+
+    // Counterexample: whitespace-only input selects default model option
+    fireEvent.input(select, { target: { value: '' } });
+    expect(select.value).toBe('');
+    const defaultOption = Array.from(select.options).find((o) => o.value === '');
+    expect(defaultOption).toBeDefined();
+  });
+
   it('shows Antigravity sub-session options while disconnected', async () => {
     render(<StartSubSessionDialog ws={Object.assign(makeWs(), { connected: false }) as any} defaultCwd="/tmp" isProviderConnected={() => false} getRemoteSessions={() => []} refreshSessions={vi.fn()} onStart={vi.fn()} onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /agy_sdk/i }));
-    const input = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    act(() => input.focus());
+    const select = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
     await waitFor(() => expect(screen.getByRole('option', { name: 'gemini-4-hydrogen-high' })).toBeDefined());
-    expect(input.value).toBe('gemini-4-hydrogen-high');
+    expect(select.value).toBe('gemini-4-hydrogen-high');
   });
 
   it('replaces Antigravity sub-session fallback options with the refreshed catalog', async () => {
@@ -951,7 +1352,7 @@ describe('StartSubSessionDialog', () => {
     const request = ws.send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === AGY_SDK_PROVIDER_ID)?.[0];
     expect(request).toBeDefined();
     act(() => handlers.forEach(cb => cb({ type: 'transport.models_response', agentType: AGY_SDK_PROVIDER_ID, requestId: request.requestId, models: [{ id: 'gemini-3.8-flash-high' }, { id: 'new-live-model' }], defaultModel: 'gemini-3.8-flash-high' })));
-    act(() => (screen.getByPlaceholderText('selectModel') as HTMLInputElement).focus());
+    const select = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
     await waitFor(() => expect(screen.getByRole('option', { name: 'new-live-model' })).toBeDefined());
     expect(screen.queryByRole('option', { name: 'gemini-4-argon-medium' })).toBeNull();
   });
@@ -971,11 +1372,12 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /agy_sdk/i }));
-    fireEvent.input(screen.getByPlaceholderText('selectModel'), { target: { value: 'gemini-2.5-pro' } });
+    const select = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
+    fireEvent.input(select, { target: { value: 'gemini-4-carbon-medium' } });
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
 
     expect(onStart).toHaveBeenCalledWith(AGY_SDK_PROVIDER_ID, undefined, '/tmp', undefined, {
-      requestedModel: 'gemini-2.5-pro',
+      requestedModel: 'gemini-4-carbon-medium',
     });
   });
 
@@ -994,11 +1396,12 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /cursor_headless/i }));
-    fireEvent.input(screen.getByPlaceholderText('selectModel'), { target: { value: 'gpt-5.2' } });
+    const select = document.getElementById('sub-session-model-cursor-headless') as HTMLSelectElement;
+    fireEvent.input(select, { target: { value: 'composer-2.5-fast' } });
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
 
     expect(onStart).toHaveBeenCalledWith('cursor-headless', undefined, '/tmp', undefined, {
-      requestedModel: 'gpt-5.2',
+      requestedModel: 'composer-2.5-fast',
     });
   });
 
@@ -1040,7 +1443,7 @@ describe('StartSubSessionDialog', () => {
       isAuthenticated: true,
     })));
 
-    const input1 = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    const input1 = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
     await waitFor(() => expect(input1.value).toBe(AGY_DEFAULT_MODEL_ID));
 
     fireEvent.input(input1, { target: { value: 'claude-opus-5-5-high' } });
@@ -1065,7 +1468,7 @@ describe('StartSubSessionDialog', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: /agy_sdk/i }));
-    const input2 = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    const input2 = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
     await waitFor(() => expect(input2.value).toBe('claude-opus-5-5-high'));
   });
 
@@ -1111,7 +1514,7 @@ describe('StartSubSessionDialog', () => {
     expect(activeBtn?.getAttribute('data-agent-type')).toBe('codex-sdk');
   });
 
-  it('toggles customProviderSdk on (switches to claude-code-sdk) and off (restores agy-sdk)', () => {
+  it('toggles customProviderSdk on (switches to codex-sdk) and off (restores agy-sdk)', () => {
     const { container } = render(
       <StartSubSessionDialog
         ws={makeWs() as any}
@@ -1133,7 +1536,7 @@ describe('StartSubSessionDialog', () => {
     fireEvent.click(toggle);
     expect(toggle.checked).toBe(true);
     const activeBtn2 = container.querySelector('.session-agent-card.active') as HTMLButtonElement | null;
-    expect(activeBtn2?.getAttribute('data-agent-type')).toBe('claude-code-sdk');
+    expect(activeBtn2?.getAttribute('data-agent-type')).toBe('codex-sdk');
 
     fireEvent.click(toggle);
     expect(toggle.checked).toBe(false);
@@ -1197,8 +1600,8 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
-    const modelInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    await waitFor(() => expect(modelInput.value).toBe('gpt-6.2-sol'));
+    const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gpt-6.2-sol'));
 
     const req = ws.send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === 'codex-sdk')?.[0];
     act(() => handlers.forEach((cb) => cb({
@@ -1209,7 +1612,7 @@ describe('StartSubSessionDialog', () => {
       ...(defaultModel ? { defaultModel } : {}),
     })));
 
-    await waitFor(() => expect(modelInput.value).toBe(expected));
+    await waitFor(() => expect(modelSelect.value).toBe(expected));
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
     if (expected) {
       expect(onStart).toHaveBeenCalledWith('codex-sdk', undefined, '/tmp', undefined, {
@@ -1257,10 +1660,10 @@ describe('StartSubSessionDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
-    const modelInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    await waitFor(() => expect(modelInput.value).toBe('gpt-6.2-sol'));
+    const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gpt-6.2-sol'));
 
-    fireEvent.input(modelInput, { target: { value: 'gpt-5.6' } });
+    fireEvent.input(modelSelect, { target: { value: 'gpt-5.6' } });
     const req = ws.send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === 'codex-sdk')?.[0];
     act(() => handlers.forEach((cb) => cb({
       type: 'transport.models_response',
@@ -1269,7 +1672,7 @@ describe('StartSubSessionDialog', () => {
       models: [{ id: 'gpt-6.4-sol' }, { id: 'gpt-6-sol' }],
     })));
 
-    expect(modelInput.value).toBe('gpt-5.6');
+    expect(modelSelect.value).toBe('gpt-5.6');
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
     expect(onStart).toHaveBeenCalledWith('codex-sdk', undefined, '/tmp', undefined, {
       requestedModel: 'gpt-5.6',
@@ -1357,8 +1760,8 @@ describe('StartSubSessionDialog', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
-    const modelInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    await waitFor(() => expect(modelInput.value).toBe('gpt-6.2-sol'));
+    const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gpt-6.2-sol'));
 
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
     expect(onStart2).toHaveBeenLastCalledWith('codex-sdk', undefined, '/tmp', undefined, {
@@ -1373,7 +1776,156 @@ describe('StartSubSessionDialog', () => {
       requestId: req2?.requestId,
       models: [{ id: 'gpt-6.5-sol' }, { id: 'gpt-6-sol' }],
     })));
-    await waitFor(() => expect(modelInput.value).toBe('gpt-6.5-sol'));
+    await waitFor(() => expect(modelSelect.value).toBe('gpt-6.5-sol'));
+  });
+
+  describe('model dropdown mobile UX regression tests', () => {
+    it('renders a native <select> dropdown (no text input) for codex-sdk when suggestions exist', () => {
+      const onStart = vi.fn();
+      render(
+        <StartSubSessionDialog
+          ws={makeWs() as any}
+          defaultCwd="/tmp"
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={onStart}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
+      const modelSelect = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+      expect(modelSelect).not.toBeNull();
+      expect(modelSelect.tagName).toBe('SELECT');
+      expect(screen.queryByPlaceholderText('selectModel')).toBeNull();
+
+      // Verify suggested options are present
+      const optionValues = Array.from(modelSelect.options).map((o) => o.value);
+      expect(optionValues).toContain('gpt-6.2-sol');
+
+      // Change selection cleanly
+      fireEvent.input(modelSelect, { target: { value: 'gpt-5.5' } });
+      fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+      expect(onStart).toHaveBeenCalledWith('codex-sdk', undefined, '/tmp', undefined, expect.objectContaining({
+        requestedModel: 'gpt-5.5',
+      }));
+    });
+
+    it('renders a native <select> dropdown for agy-sdk when suggestions exist', () => {
+      render(
+        <StartSubSessionDialog
+          ws={Object.assign(makeWs(), { connected: false }) as any}
+          defaultCwd="/tmp"
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /agy_sdk/i }));
+      const select = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      expect(select.tagName).toBe('SELECT');
+      expect(screen.queryByPlaceholderText('selectModel')).toBeNull();
+      expect(select.value).toBe(AGY_DEFAULT_MODEL_ID);
+    });
+
+    it('falls back to ModelCombobox text input when modelSuggestions is empty', () => {
+      const onStart = vi.fn();
+      render(
+        <StartSubSessionDialog
+          ws={makeWs() as any}
+          defaultCwd="/tmp"
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={onStart}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /deepseek_harness/i }));
+      // deepseek-harness has empty model suggestions, so it renders ModelCombobox input
+      const comboboxInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+      expect(comboboxInput).not.toBeNull();
+      expect(comboboxInput.tagName).toBe('INPUT');
+      expect(document.querySelector('select#sub-session-model-deepseek-harness')).toBeNull();
+
+      fireEvent.input(comboboxInput, { target: { value: 'deepseek-reasoner' } });
+      fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+      expect(onStart).toHaveBeenCalledWith('deepseek-harness', undefined, '/tmp', undefined, expect.objectContaining({
+        requestedModel: 'deepseek-reasoner',
+      }));
+    });
+
+    it('renders default model option when requestedModel is empty and preserves custom out-of-list model', async () => {
+      const handlers = new Set<(message: unknown) => void>();
+      const ws = {
+        ...makeWs(),
+        connected: true,
+        onMessage: (cb: (message: unknown) => void) => {
+          handlers.add(cb);
+          return () => handlers.delete(cb);
+        },
+      };
+      render(
+        <StartSubSessionDialog
+          ws={ws as any}
+          defaultCwd="/tmp"
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /codex_sdk/i }));
+      const req = ws.send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === 'codex-sdk')?.[0];
+      // Deliver catalog without Sol models so requestedModel resolves to ''
+      act(() => handlers.forEach((cb) => cb({
+        type: 'transport.models_response',
+        agentType: 'codex-sdk',
+        requestId: req?.requestId,
+        models: [{ id: 'gpt-6-luna' }, { id: 'gpt-5.6' }],
+        defaultModel: undefined,
+      })));
+
+      const select = document.getElementById('sub-session-model-codex-sdk') as HTMLSelectElement;
+      expect(select.value).toBe('');
+      const defaultOption = Array.from(select.options).find((o) => o.value === '');
+      expect(defaultOption).toBeDefined();
+
+      // CC preset with an unlisted custom model renders as an option in select
+      const subListReq = ws.send.mock.calls.find(([msg]) => msg?.type === 'cc.presets.list')?.[0];
+      act(() => {
+        handlers.forEach((cb) => cb({
+          type: 'cc.presets.list_response',
+          requestId: subListReq?.requestId,
+          presets: [{
+            name: 'CustomPreset',
+            env: { ANTHROPIC_MODEL: 'custom-unlisted-model' },
+            availableModels: [],
+          }],
+        }));
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+      const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+        .find((s) => Array.from(s.options).some((o) => o.value === 'CustomPreset'));
+      expect(presetSelect).toBeDefined();
+      fireEvent.input(presetSelect!, { target: { value: 'CustomPreset' } });
+
+      await waitFor(() => {
+        const ccSelect = document.getElementById('sub-session-model-claude-code-sdk') as HTMLSelectElement;
+        expect(ccSelect?.value).toBe('custom-unlisted-model');
+        const customOption = Array.from(ccSelect.options).find((o) => o.value === 'custom-unlisted-model');
+        expect(customOption).toBeDefined();
+      });
+    });
   });
 });
 
@@ -1394,5 +1946,155 @@ describe('resolveDefaultSubSessionType', () => {
 
   it('returns agy-sdk when all allowed types are unselectable', () => {
     expect(resolveDefaultSubSessionType(['gemini', 'gemini-sdk'])).toBe(AGY_SDK_PROVIDER_ID);
+  });
+});
+
+describe('StartSubSessionDialog shell and script choices', () => {
+  afterEach(() => {
+    localStorage.clear();
+    __clearTransportModelCacheForTests();
+    cleanup();
+  });
+
+  it('keeps shell and script choices visible and selectable alongside LLM choices', () => {
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={makeWs() as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    for (const id of ['shell', 'script']) {
+      const btn = document.querySelector(`button[data-agent-type="${id}"]`) as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+      expect(btn!.style.display).not.toBe('none');
+    }
+    const shellBtn = document.querySelector('button[data-agent-type="shell"]') as HTMLButtonElement;
+    fireEvent.click(shellBtn);
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenCalledWith('shell', '/bin/bash', '/tmp', undefined, undefined);
+  });
+
+  it('hides CLI options, defaults to codex-sdk from CLI selections, allows other transport SDKs, respects allowedAgentTypes, and restores CLI on uncheck', () => {
+    const { container } = render(
+      <StartSubSessionDialog
+        ws={makeWs() as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const claudeCliBtn = document.querySelector('button[data-agent-type="claude-code"]') as HTMLButtonElement;
+    expect(claudeCliBtn).not.toBeNull();
+    fireEvent.click(claudeCliBtn);
+    expect(claudeCliBtn.className).toContain('active');
+
+    const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
+    fireEvent.click(toggle);
+
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('codex-sdk');
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    const hiddenQwenBtn = document.querySelector('[data-agent-type="qwen"]') as HTMLButtonElement | null;
+    expect(hiddenQwenBtn).not.toBeNull();
+    expect(hiddenQwenBtn!.style.display).toBe('none');
+
+    // Switching to another transport BYOK SDK stays selected without snapping back
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code-sdk');
+    fireEvent.click(screen.getByRole('button', { name: /kimi_sdk/i }));
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('kimi-sdk');
+
+    // Unchecking restores CLI options and prior CLI type
+    fireEvent.click(toggle);
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code');
+    expect(document.querySelector('button[data-agent-type="codex"]')).not.toBeNull();
+  });
+
+  it('falls back to allowed transport BYOK SDK (never CLI) when allowedAgentTypes excludes codex-sdk', () => {
+    const { container } = render(
+      <StartSubSessionDialog
+        ws={makeWs() as any}
+        defaultCwd="/tmp"
+        allowedAgentTypes={['claude-code', 'codex', 'claude-code-sdk']}
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
+    fireEvent.click(toggle);
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code-sdk');
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+  });
+
+  it('warns and disables Launch on codex/codex-sdk sub-session when selected preset uses wireApi=chat', async () => {
+    const ws = makeWs();
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      presets: [
+        {
+          name: 'ChatSubPreset',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: { OPENAI_BASE_URL: 'https://chat.example.com/v1', OPENAI_MODEL: 'deepseek-chat' },
+        },
+        {
+          name: 'RespSubPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: { OPENAI_BASE_URL: 'https://resp.example.com/v1', OPENAI_MODEL: 'gpt-5.4' },
+        },
+      ],
+    }));
+
+    fireEvent.click(document.querySelector('[data-agent-type="codex-sdk"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByText('ChatSubPreset (deepseek-chat)')).toBeDefined());
+    const presetSelect = screen.getByText('ChatSubPreset (deepseek-chat)').closest('select') as HTMLSelectElement;
+    fireEvent.input(presetSelect, { target: { value: 'ChatSubPreset' } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+    });
+    const launchBtn = screen.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+    fireEvent.click(launchBtn);
+    expect(onStart).not.toHaveBeenCalled();
+
+    fireEvent.input(presetSelect, { target: { value: 'RespSubPreset' } });
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    expect((screen.getByRole('button', { name: 'Launch' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

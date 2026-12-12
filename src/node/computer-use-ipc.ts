@@ -30,7 +30,7 @@ import {
 } from './self-upgrade.js';
 import type { ControlledNodeCredential } from './enrollment.js';
 import {
-  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
+  computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   isReadOnlyComputerUseTool,
   validateComputerUseFrame,
@@ -86,7 +86,7 @@ export const COMPUTER_USE_IPC_START_ATTEMPTS = 4;
 
 export function computerUseIpcDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' | 'timeoutMs'>): number {
   return Math.min(
-    frame.timeoutMs ?? COMPUTER_USE_DEFAULT_TIMEOUT_MS,
+    frame.timeoutMs ?? computerUseDefaultTimeoutMs(frame.tool),
     computerUseMaxTimeoutMs(frame.tool),
   ) + 5_000;
 }
@@ -652,34 +652,42 @@ export async function runComputerUseIpcHelper(
     socket.write(`${JSON.stringify({ hello: COMPUTER_USE_IPC_HELPER_HELLO } satisfies IpcHelloWire)}\n`);
     socket.setEncoding('utf8');
     let buffer = '';
-    socket.on('data', (chunk) => {
-      buffer += String(chunk);
+    const writeWire = (wire: IpcResultWire): void => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(`${JSON.stringify(wire)}\n`);
+      }
+    };
+    const dispatchLine = (line: string): void => {
       void (async () => {
-        for (;;) {
-          const newline = buffer.indexOf('\n');
-          if (newline < 0) break;
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          if (!line) continue;
-          let parsed: IpcRequestWire;
-          try { parsed = JSON.parse(line) as IpcRequestWire; } catch { continue; }
-          const id = typeof parsed.id === 'string' ? parsed.id : '';
-          if (!id) continue;
-          const request = validateComputerUseFrame(parsed.request);
-          if (!request.ok) {
-            socket.write(`${JSON.stringify({ id, error: request.error } satisfies IpcResultWire)}\n`);
-            continue;
-          }
+        let parsed: IpcRequestWire;
+        try { parsed = JSON.parse(line) as IpcRequestWire; } catch { return; }
+        const id = typeof parsed.id === 'string' ? parsed.id : '';
+        if (!id) return;
+        const request = validateComputerUseFrame(parsed.request);
+        if (!request.ok) {
+          writeWire({ id, error: request.error });
+          return;
+        }
+        try {
           const result = await runComputerUseTool(request.value);
           const frame: ComputerUseResultFrame = { type: DAEMON_MSG.COMPUTER_USE_RESULT, ...result };
           const validated = validateComputerUseResultFrame(frame);
-          socket.write(`${JSON.stringify(validated.ok ? { id, result: validated.value } : { id, error: validated.error } satisfies IpcResultWire)}\n`);
+          writeWire(validated.ok ? { id, result: validated.value } : { id, error: validated.error });
+        } catch (err) {
+          writeWire({ id, error: err instanceof Error ? err.message : String(err) });
         }
-      })().catch((err) => {
-        if (!socket.destroyed) {
-          socket.write(`${JSON.stringify({ id: 'unknown', error: err instanceof Error ? err.message : String(err) })}\n`);
-        }
-      });
+      })();
+    };
+    socket.on('data', (chunk) => {
+      buffer += String(chunk);
+      for (;;) {
+        const newline = buffer.indexOf('\n');
+        if (newline < 0) break;
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        dispatchLine(line);
+      }
     });
     await closed;
   } finally {

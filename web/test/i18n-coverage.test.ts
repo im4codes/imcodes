@@ -500,6 +500,17 @@ export function findDuplicateJsonKeys(jsonText: string): string[] {
 }
 
 describe('generic i18n coverage guard', () => {
+  it('localizes folded server actions, section and accessible count in every locale', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as unknown;
+      for (const key of ['fold', 'unfold', 'folded_section', 'folded_toggle', 'folded_active']) {
+        const value = readPath(messages, `server.${key}`);
+        expect(value, `${locale}:server.${key}`).toEqual(expect.stringMatching(/\S/));
+        if (key === 'folded_toggle' || key === 'folded_active') expect(value).toContain('{{count}}');
+      }
+    }
+  });
+
   it('keeps delegation objective expand/collapse controls localized in every locale', () => {
     for (const locale of SUPPORTED_LOCALES) {
       const messages = JSON.parse(
@@ -1007,9 +1018,37 @@ describe('generic i18n coverage guard', () => {
     }
   });
 
+  it('keeps settings.shortcuts.actions.toggle_remote_desktop and remote_desktop.shortcut_no_server translated across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const enTitle = String(readPath(enMessages, 'settings.shortcuts.actions.toggle_remote_desktop.title') ?? '');
+    const enDesc = String(readPath(enMessages, 'settings.shortcuts.actions.toggle_remote_desktop.desc') ?? '');
+    const enNoServer = String(readPath(enMessages, 'remote_desktop.shortcut_no_server') ?? '');
+    expect(enTitle.trim().length).toBeGreaterThan(0);
+    expect(enDesc.trim().length).toBeGreaterThan(0);
+    expect(enNoServer.trim().length).toBeGreaterThan(0);
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      const title = readPath(messages, 'settings.shortcuts.actions.toggle_remote_desktop.title');
+      const desc = readPath(messages, 'settings.shortcuts.actions.toggle_remote_desktop.desc');
+      const noServer = readPath(messages, 'remote_desktop.shortcut_no_server');
+      expect(title, `${locale}:toggle_remote_desktop.title`).toEqual(expect.any(String));
+      expect(desc, `${locale}:toggle_remote_desktop.desc`).toEqual(expect.any(String));
+      expect(noServer, `${locale}:remote_desktop.shortcut_no_server`).toEqual(expect.any(String));
+      expect((title as string).trim().length, `${locale}:toggle_remote_desktop.title`).toBeGreaterThan(0);
+      expect((desc as string).trim().length, `${locale}:toggle_remote_desktop.desc`).toBeGreaterThan(0);
+      expect((noServer as string).trim().length, `${locale}:remote_desktop.shortcut_no_server`).toBeGreaterThan(0);
+      if (locale !== 'en') {
+        expect(title, `${locale}:toggle_remote_desktop.title translated`).not.toBe(enTitle);
+        expect(desc, `${locale}:toggle_remote_desktop.desc translated`).not.toBe(enDesc);
+        expect(noServer, `${locale}:remote_desktop.shortcut_no_server translated`).not.toBe(enNoServer);
+      }
+    }
+  });
+
   it('keeps askQuestion source/jump keys present and translated across all 7 locales', () => {
     const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
-    const keys = ['askQuestion.fromTab', 'askQuestion.fromSubSession', 'askQuestion.goToSession'] as const;
+    const keys = ['askQuestion.fromTab', 'askQuestion.fromSubSession', 'askQuestion.goToSession', 'askQuestion.clearSelection'] as const;
     for (const locale of SUPPORTED_LOCALES) {
       const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
       for (const key of keys) {
@@ -1242,6 +1281,331 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'pc_app_update.downloading_body'))).toContain('{{percent}}');
       expect(String(readPath(messages, 'pc_app_update.downloaded_title'))).toContain('{{version}}');
       expect(String(readPath(messages, 'pc_app_update.error_body'))).toContain('{{error}}');
+    }
+  });
+
+  it('keeps android_app_update.* keys translated with matching placeholders across all 7 locales', async () => {
+    const localeResources: Record<string, { translation: Record<string, any> }> = {};
+    for (const locale of SUPPORTED_LOCALES) {
+      localeResources[locale] = {
+        translation: JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>,
+      };
+    }
+    const i18nInstance = i18next.createInstance();
+    await i18nInstance.init({
+      resources: localeResources,
+      lng: 'en',
+      fallbackLng: 'en',
+      interpolation: { escapeValue: false },
+    });
+
+    const keys = [
+      'android_app_update.available_title',
+      'android_app_update.available_body',
+      'android_app_update.update_now',
+      'android_app_update.downloading_title',
+      'android_app_update.downloading_body',
+      'android_app_update.downloaded_title',
+      'android_app_update.downloaded_body',
+      'android_app_update.install_now',
+      'android_app_update.installing',
+      'android_app_update.permission_title',
+      'android_app_update.permission_body',
+      'android_app_update.error_title',
+      'android_app_update.error_body',
+      'android_app_update.retry',
+      'android_app_update.download_apk',
+      'android_app_update.cancel',
+      'android_app_update.later',
+      'android_app_update.dismiss',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = localeResources[locale].translation;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+        expect(i18nInstance.getFixedT(locale)(key), `${locale}:i18n(${key})`).toBe(val);
+      }
+      expect(String(readPath(messages, 'android_app_update.available_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.available_body'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.downloading_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.downloading_body'))).toContain('{{percent}}');
+      expect(String(readPath(messages, 'android_app_update.downloaded_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.permission_body'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.error_body'))).toContain('{{error}}');
+    }
+  });
+
+  it('keeps email-auth login.* and settings.* keys localized across all 7 locales', () => {
+    const keys = [
+      'login.username_or_email_placeholder',
+      'login.email_placeholder',
+      'login.email_code_placeholder',
+      'login.send_email_code',
+      'login.resend_email_code',
+      'login.forgot_password',
+      'login.forgot_password_hint',
+      'login.reset_password_btn',
+      'login.password_reset_success',
+      'login.password_register_email_hint',
+      'login.email_auth_disabled',
+      'login.invalid_email',
+      'login.email_taken',
+      'login.email_required',
+      'login.email_code_required',
+      'login.email_code_invalid',
+      'login.email_code_expired',
+      'login.email_code_rate_limited',
+      'login.email_not_verified',
+      'login.email_send_failed',
+      'settings.email_title',
+      'settings.email_verified_badge',
+      'settings.email_unbound_hint',
+      'settings.email_placeholder',
+      'settings.email_code_placeholder',
+      'settings.send_email_code',
+      'settings.resend_email_code',
+      'settings.bind_email_btn',
+      'settings.change_email_btn',
+      'settings.email_bound_success',
+      'settings.email_change_pw_hint',
+      'settings.email_taken',
+      'settings.invalid_email',
+      'settings.email_code_required',
+      'settings.email_code_invalid',
+      'settings.email_code_expired',
+      'settings.email_code_rate_limited',
+      'settings.email_not_verified',
+      'settings.email_already_verified',
+      'settings.email_send_failed',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'login.resend_email_code'))).toContain('{{seconds}}');
+      expect(String(readPath(messages, 'login.email_code_rate_limited'))).toContain('{{seconds}}');
+      expect(String(readPath(messages, 'settings.resend_email_code'))).toContain('{{seconds}}');
+      expect(String(readPath(messages, 'settings.email_code_rate_limited'))).toContain('{{seconds}}');
+      expect(String(readPath(messages, 'settings.email_change_pw_hint'))).toContain('{{email}}');
+    }
+  });
+
+  it('keeps app.document_title defined, localized, and distinct across all 7 locales', () => {
+    const titles: Record<string, string> = {};
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      const val = readPath(messages, 'app.document_title');
+      expect(typeof val, `${locale}:app.document_title`).toBe('string');
+      expect((val as string).trim().length, `${locale}:app.document_title`).toBeGreaterThan(0);
+      expect(val as string).not.toContain('The IM for agents');
+      titles[locale] = val as string;
+    }
+    expect(titles.en).toBe('IM.codes — AI Force Workbench · Your Dedicated AI Squad');
+    expect(titles['zh-CN']).toBe('IM.codes — AI 全栈工作台 · 你的专属 AI 战队');
+    expect(titles['zh-TW']).toBe('IM.codes — AI 全端工作台 · 你的專屬 AI 戰隊');
+    expect(titles.ja).toBe('IM.codes — AI フルスタック・ワークベンチ · あなた専属の AI 部隊');
+    expect(titles.ko).toBe('IM.codes — AI 풀스택 워크벤치 · 나만의 AI 전대');
+    expect(titles.es).toBe('IM.codes — Estación Full-Stack de IA · Tu Escuadrón de IA');
+    expect(titles.ru).toBe('IM.codes — Full-Stack AI-платформа · Твой AI-отряд');
+  });
+
+  it('keeps all r2_relay and upload menu keys present with full parity and no raw R2 branding in upload/download labels across all 7 locales', () => {
+    const keys = [
+      'upload.take_photo',
+      'upload.photo_library',
+      'upload.upload_file',
+      'upload.upload_menu',
+      'upload.choice_title',
+      'upload.choice_hint',
+      'upload.choice_single',
+      'upload.choice_multi',
+      'upload.choice_more',
+      'upload.choice_direct_btn',
+      'upload.choice_remember_label',
+      'upload.choice_remember_hint',
+      'upload.default_active_menu',
+      'upload.upload_menu_with_default',
+      'r2_relay.route',
+      'r2_relay.enable',
+      'r2_relay.hint',
+      'r2_relay.upload_btn',
+      'r2_relay.download_btn',
+      'r2_relay.preparing',
+      'r2_relay.estimating',
+      'r2_relay.eta',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'upload.upload_menu')), `${locale}:upload.upload_menu`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_title')), `${locale}:upload.choice_title`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_hint')), `${locale}:upload.choice_hint`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_direct_btn')), `${locale}:upload.choice_direct_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_remember_label')), `${locale}:upload.choice_remember_label`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_remember_hint')), `${locale}:upload.choice_remember_hint`).not.toMatch(/\bR2\b/i);
+      const longPressWords: Record<string, RegExp> = {
+        en: /long-press/i, es: /mantén pulsado|pulsación larga/i, ja: /長押し/, ko: /길게 눌러/,
+        ru: /удерживайте|долгое нажатие/i, 'zh-CN': /长按/, 'zh-TW': /長按/,
+      };
+      const rightClickWords: Record<string, RegExp> = {
+        en: /right-click/i, es: /clic derecho/i, ja: /右クリック/, ko: /오른쪽 클릭/,
+        ru: /правой кнопкой|правый щелчок/i, 'zh-CN': /右键/, 'zh-TW': /右鍵/,
+      };
+      for (const key of ['upload.choice_remember_hint', 'upload.upload_menu_with_default']) {
+        expect(String(readPath(messages, key)), `${locale}:${key}`).toMatch(longPressWords[locale]);
+        expect(String(readPath(messages, key)), `${locale}:${key}`).toMatch(rightClickWords[locale]);
+      }
+      expect(String(readPath(messages, 'upload.default_active_menu')), `${locale}:upload.default_active_menu`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.upload_menu_with_default')), `${locale}:upload.upload_menu_with_default`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.default_active_menu'))).toContain('{{mode}}');
+      expect(String(readPath(messages, 'upload.upload_menu_with_default'))).toContain('{{mode}}');
+      expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{name}}');
+      expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{size}}');
+      expect(String(readPath(messages, 'upload.choice_multi'))).toContain('{{count}}');
+      expect(String(readPath(messages, 'upload.choice_multi'))).toContain('{{size}}');
+      expect(String(readPath(messages, 'upload.choice_more'))).toContain('{{count}}');
+      expect(String(readPath(messages, 'r2_relay.upload_btn')), `${locale}:r2_relay.upload_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'r2_relay.download_btn')), `${locale}:r2_relay.download_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'r2_relay.eta'))).toContain('{{seconds}}');
+    }
+  });
+
+  it('keeps taskMode, alias, and controlled_nodes quick-cite / direct-link keys present across all 7 locales', () => {
+    const keys = [
+      'taskMode.cite_node',
+      'taskMode.cite_alias',
+      'taskMode.shortcut_hint',
+      'alias.copy_link',
+      'controlled_nodes.cite_action',
+      'controlled_nodes.copy_link_action',
+      'controlled_nodes.link_copied',
+      'controlled_nodes.identity_unavailable',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'taskMode.shortcut_hint'))).toContain('{{shortcut}}');
+      expect(String(readPath(messages, 'controlled_nodes.link_copied'))).toContain('{{name}}');
+    }
+  });
+
+  it('keeps web i18n hardcoded-cleanup keys present with full parity and interpolation across all 7 locales', () => {
+    const keys = [
+      'common.send',
+      'session.stop_plain',
+      'session.send_message_placeholder',
+      'session.composer_resize_top_edge_aria',
+      'session.message_input_aria',
+      'session.create_failed',
+      'p2p.discussions.scroll_bottom',
+      'file_browser.go_up',
+      'remote_desktop.expand_toolbar',
+      'remote_desktop.collapse_toolbar',
+      'openspec.changes_title',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'session.create_failed')), `${locale}:session.create_failed`).toContain('{{error}}');
+    }
+  });
+
+  it('keeps cron ConfirmButton short confirmation keys present across all 7 locales', () => {
+    const keys = [
+      'cron.confirm_trigger_short',
+      'cron.confirm_delete_short',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('keeps share.manage.revokeConfirmShort and full share.manage key parity across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const enManageKeys = Object.keys(enMessages.share?.manage ?? {}).sort();
+    expect(enManageKeys).toContain('revokeConfirmShort');
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      const manageKeys = Object.keys(messages.share?.manage ?? {}).sort();
+      expect(manageKeys, `${locale}:share.manage parity`).toEqual(enManageKeys);
+      const shortVal = messages.share?.manage?.revokeConfirmShort;
+      expect(typeof shortVal, `${locale}:share.manage.revokeConfirmShort`).toBe('string');
+      expect((shortVal as string).trim().length, `${locale}:share.manage.revokeConfirmShort`).toBeGreaterThan(0);
+    }
+  });
+
+  it('keeps full api_key and getting_started key parity and non-empty strings across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const enApiKeyKeys = Object.keys(enMessages.api_key ?? {}).sort();
+    const enGettingStartedKeys = Object.keys(enMessages.getting_started ?? {}).sort();
+
+    expect(enApiKeyKeys).toEqual(
+      expect.arrayContaining([
+        'cli_install_section_title',
+        'desktop_install_title',
+        'desktop_install_hint',
+        'desktop_recommended_badge',
+        'bind_existing_title',
+        'npm_fallback_title',
+        'copy_npm_install_bind',
+        'npm_fallback_mirror_hint',
+        'copy_install_unix',
+        'copy_install_win',
+        'copy_npm_install',
+        'bind_template_replace_hint',
+      ]),
+    );
+    expect(enGettingStartedKeys).toEqual(
+      expect.arrayContaining([
+        'title',
+        'subtitle',
+        'step1_pending',
+        'step1_done',
+        'step2_title',
+        'step2_generate_hint',
+        'existing_key_note',
+        'rebind_hint',
+        'waiting_device',
+      ]),
+    );
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      expect(Object.keys(messages.api_key ?? {}).sort(), `${locale}:api_key parity`).toEqual(enApiKeyKeys);
+      expect(Object.keys(messages.getting_started ?? {}).sort(), `${locale}:getting_started parity`).toEqual(enGettingStartedKeys);
+      for (const k of enApiKeyKeys) {
+        const val = messages.api_key?.[k];
+        expect(typeof val, `${locale}:api_key.${k}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:api_key.${k}`).toBeGreaterThan(0);
+      }
+      for (const k of enGettingStartedKeys) {
+        const val = messages.getting_started?.[k];
+        expect(typeof val, `${locale}:getting_started.${k}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:getting_started.${k}`).toBeGreaterThan(0);
+      }
     }
   });
 });

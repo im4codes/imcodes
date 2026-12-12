@@ -19,10 +19,19 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { restoreSharpAfterPack } from './sharp-pack-stage.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
 const pkgPath = join(repoRoot, 'package.json');
+
+// The tarball was already created; restoring the native packages cannot
+// change it, even during npm publish. No registry or reinstall is needed.
+try {
+  restoreSharpAfterPack(repoRoot);
+} catch (err) {
+  console.warn('[sharp-pack] restore failed; original packages remain in .imcodes-sharp-pack-backup:', err);
+}
 
 if (!existsSync(pkgPath)) {
   console.warn('[restore-package-json-after-pack] package.json not found — nothing to restore');

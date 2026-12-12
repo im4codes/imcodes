@@ -14,6 +14,28 @@ import { useNowTicker } from '../hooks/useNowTicker.js';
 import { formatTaskDuration } from '../util/tool-duration.js';
 import { watchProjectionStore } from '../watch-projection.js';
 import { TaskPairBrief } from './TaskPairBrief.js';
+import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
+import { GlobalTaskBriefModal } from './GlobalTaskBriefModal.js';
+import { ProAiSummaryBadge } from './ProBadge.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
+import { getCachedNativeProTaskSummary, isNativeProTaskSummarySupported } from '../pro-extension.js';
+import {
+  buildTaskProAuditArgs,
+  buildTaskProLiveArgs,
+  prewarmGlobalTaskRows,
+  resolveTaskProSummaryLocale,
+  useTaskProSummaryCacheRevision,
+} from '../task-pro-summary.js';
+import {
+  isNoAuditorSentinel,
+  normalizeGlobalChecklist,
+  normalizeGlobalTaskAuditSummary,
+  type GlobalTaskSummaryRow,
+} from '@shared/global-task-mode.js';
+import { isInternalSessionDisplayValue } from '@shared/session-display.js';
+import { formatLabel } from '../format-label.js';
+import { formatModelPresentation } from '../model-label.js';
+import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { closeServerTaskPair } from '../api.js';
 import type { TaskPairCloseAction } from '@shared/task-pair-close.js';
 import {
@@ -39,19 +61,39 @@ import {
   isAcceptedPanelSnapshot,
   isTaskPairSplittable,
   mergeSnapshotRows,
+  mergeTaskPairTimelinePayload,
   normalizeTaskPairSnapshot,
+  resolveTimelinePayloadBrain,
   type TaskPairConsoleSnapshotDetail,
   type TaskPairPanelRow,
 } from '../task-pair-panel-order.js';
 import {
   cleanLegacyTaskPairPanelKeysOnce,
+  consumePendingTaskPanelCollapse,
+  getPendingTaskPanelCollapse,
+  isCoveringTaskPairPanelLayout,
+  isNarrowScopedPaneWidth,
+  isPendingTaskPanelCollapseConfirmed,
   isPhoneScreen,
+  matchesPendingTaskPanelCollapse,
+  measurePaneLayoutWidth,
+  nextTaskPanelCollapseNonce,
   readServerWideChoice,
+  recordPendingTaskPanelCollapse,
   resolveTaskPairPanelCollapsed,
   serverWideStorageKey,
+  TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
   usesVisitScopedChoice,
   writeServerWideChoice,
+  type PendingTaskPanelCollapseTarget,
 } from '../task-pair-panel-state.js';
+import { UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  isAppliedReworkTimelineEvent,
+  resolveTaskPairReworkCount,
+} from '../task-pair-rework.js';
+
+export { isAppliedReworkTimelineEvent, resolveTaskPairReworkCount };
 
 /** Kept for callers and tests: the server-wide flag's key (see task-pair-panel-state.ts). */
 export const collapsedStorageKey = serverWideStorageKey;
@@ -116,11 +158,13 @@ function resolveSessionModel(
   sessions: readonly SessionLabelEntry[] | undefined,
   projectionSessions: readonly { sessionName: string; title: string; activeModel?: string | null; requestedModel?: string | null }[],
 ): string | undefined {
-  if (typeof payloadModel === 'string' && payloadModel.trim()) return payloadModel.trim();
+  if (typeof payloadModel === 'string' && payloadModel.trim() && !isNoAuditorSentinel(payloadModel)) return payloadModel.trim();
   const session = sessions?.find((entry) => entry.name === id);
-  if (session?.activeModel?.trim() || session?.requestedModel?.trim()) return session.activeModel?.trim() || session.requestedModel?.trim() || undefined;
+  const sessionModel = session?.activeModel?.trim() || session?.requestedModel?.trim();
+  if (sessionModel && !isNoAuditorSentinel(sessionModel)) return sessionModel;
   const projected = projectionSessions.find((entry) => entry.sessionName === id);
-  return projected?.activeModel?.trim() || projected?.requestedModel?.trim() || undefined;
+  const projectedModel = projected?.activeModel?.trim() || projected?.requestedModel?.trim();
+  return projectedModel && !isNoAuditorSentinel(projectedModel) ? projectedModel : undefined;
 }
 
 function hasPairActivity(events: readonly TimelineEvent[], serverId?: string | null): boolean {
@@ -151,8 +195,35 @@ function clampElementScroll(event: { currentTarget: EventTarget | null }): void 
   resetScrollPosition(event.currentTarget);
 }
 
-export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId, collapsedVisitKey, mobileAnchor, visible = true, canCloseTasks = true }: { events: readonly TimelineEvent[]; sessions?: readonly SessionLabelEntry[]; serverId?: string | null; scopeSessionId?: string | null; collapsedVisitKey?: string | null; mobileAnchor?: Element | null; visible?: boolean; canCloseTasks?: boolean }) {
-  const { t } = useTranslation();
+export function TaskPairStatusPanel({
+  events,
+  sessions,
+  serverId,
+  scopeSessionId,
+  collapsedVisitKey,
+  mobileAnchor,
+  visible = true,
+  canCloseTasks = true,
+  sessionName,
+  pendingCollapseOverlay = null,
+  onPendingCollapseConsumed,
+}: {
+  events: readonly TimelineEvent[];
+  sessions?: readonly SessionLabelEntry[];
+  serverId?: string | null;
+  scopeSessionId?: string | null;
+  collapsedVisitKey?: string | null;
+  mobileAnchor?: Element | null;
+  visible?: boolean;
+  canCloseTasks?: boolean;
+  sessionName?: string | null;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const proUnlocked = useNativeProUnlocked();
+  useTaskProSummaryCacheRevision(proUnlocked);
+  const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [isExpandedMobile, setIsExpandedMobile] = useState(isExpandedMobileViewport);
   // A phone sub-session or split-executor visit shows its panel CLOSED every time it is opened and keeps the user's own choice in this component's memory only
@@ -161,19 +232,77 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   const phoneNow = () => isPhoneScreen({ mobile: isMobileLayout(), screenWidth: window.screen?.width, screenHeight: window.screen?.height, innerWidth: window.innerWidth });
   const [phone, setPhone] = useState(phoneNow);
   const visitScoped = usesVisitScopedChoice({ phone, scopeSessionId, collapsedVisitKey });
-  const [choice, setChoice] = useState<boolean | undefined>(() => (usesVisitScopedChoice({ phone: phoneNow(), scopeSessionId, collapsedVisitKey }) ? undefined : readServerWideChoice({ serverId, mobile: isMobileLayout() })));
+  const targetSessionIdentifier = sessionName ?? scopeSessionId ?? undefined;
+  const targetPendingCollapse: PendingTaskPanelCollapseTarget | null = (
+    typeof pendingCollapseOverlay === 'object' && pendingCollapseOverlay !== null
+      ? (matchesPendingTaskPanelCollapse(pendingCollapseOverlay, serverId, targetSessionIdentifier) ? pendingCollapseOverlay : null)
+      : (matchesPendingTaskPanelCollapse(getPendingTaskPanelCollapse(), serverId, targetSessionIdentifier)
+          ? getPendingTaskPanelCollapse()
+          : null)
+  );
+  const activePendingCollapse: PendingTaskPanelCollapseTarget | null = (
+    targetPendingCollapse && !isPendingTaskPanelCollapseConfirmed(targetPendingCollapse.nonce)
+      ? targetPendingCollapse
+      : (pendingCollapseOverlay === true
+          ? { serverId: serverId ?? null, sessionName: targetSessionIdentifier ?? '', nonce: 0 }
+          : null)
+  );
+  const consumedNoncesRef = useRef<Set<number>>(new Set());
+  const [choice, setChoice] = useState<boolean | undefined>(() => {
+    if (usesVisitScopedChoice({ phone: phoneNow(), scopeSessionId, collapsedVisitKey })) {
+      return undefined;
+    }
+    const initialIsMobile = isMobileLayout();
+    const initialIsExpanded = isExpandedMobileViewport();
+    const stored = readServerWideChoice({ serverId, mobile: initialIsMobile });
+    const layoutDecided = !scopeSessionId || (initialIsMobile && !initialIsExpanded);
+    if (layoutDecided && activePendingCollapse) {
+      consumedNoncesRef.current.add(activePendingCollapse.nonce);
+      const initialCovering = isCoveringTaskPairPanelLayout({
+        isMobile: initialIsMobile,
+        isExpandedMobile: initialIsExpanded,
+        scopeSessionId,
+      });
+      const didConsume = consumePendingTaskPanelCollapse({
+        serverId,
+        sessionName: targetSessionIdentifier,
+        nonce: activePendingCollapse.nonce,
+        isCovering: initialCovering,
+        onCollapse: () => {
+          writeServerWideChoice({ serverId, mobile: initialIsMobile, collapsed: true });
+        },
+      });
+      if (didConsume) {
+        onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+      }
+      if (initialCovering) {
+        return true;
+      }
+    }
+    return stored;
+  });
   cleanLegacyTaskPairPanelKeysOnce();
   // The mobile panel is measured against the visible chat area; when too little
   // room is left (landscape phone, keyboard open) the collapsed strip is shown
   // instead, without touching the user's choice.
   const [cramped, setCramped] = useState(false);
+  // Narrow desktop/tablet scoped sub-session panes (< 680px) cannot fit both
+  // a 300px docked sidebar and readable chat bubbles; auto-collapse to the
+  // titlebar strip without overwriting serverWideChoice, and overlay on click.
+  const [narrowScoped, setNarrowScoped] = useState(false);
+  const [narrowVisitChoice, setNarrowVisitChoice] = useState<boolean | undefined>(undefined);
+  const prevNarrowRef = useRef(false);
   const panelRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLElement | null>(null);
   const setToggleNode = useCallback((el: HTMLElement | null) => { toggleRef.current = el; }, []);
   const persistCollapsed = useCallback((next: boolean) => {
+    if (narrowScoped) {
+      setNarrowVisitChoice(next);
+      return;
+    }
     setChoice(next);
     if (!visitScoped) writeServerWideChoice({ serverId, mobile: isMobile, collapsed: next });
-  }, [serverId, isMobile, visitScoped]);
+  }, [narrowScoped, serverId, isMobile, visitScoped]);
   useEffect(() => {
     // Only the layout class is tracked here; the choice is re-read by the effect below when the layout (or the panel's scope) changes.
     const onChange = () => {
@@ -192,8 +321,47 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   useEffect(() => {
     if (lastScopeKey.current === scopeKey) return;
     lastScopeKey.current = scopeKey;
-    setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
-  }, [scopeKey, serverId, isMobile, visitScoped]);
+    const currentCovering = isCoveringTaskPairPanelLayout({
+      isMobile,
+      isExpandedMobile,
+      scopeSessionId,
+      narrowScoped,
+    });
+    if (activePendingCollapse && !consumedNoncesRef.current.has(activePendingCollapse.nonce) && !isPendingTaskPanelCollapseConfirmed(activePendingCollapse.nonce)) {
+      consumedNoncesRef.current.add(activePendingCollapse.nonce);
+      const didConsume = consumePendingTaskPanelCollapse({
+        serverId,
+        sessionName: targetSessionIdentifier,
+        nonce: activePendingCollapse.nonce,
+        isCovering: currentCovering,
+        onCollapse: () => {
+          writeServerWideChoice({ serverId, mobile: isMobile, collapsed: true });
+        },
+      });
+      if (didConsume) {
+        onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+      }
+      if (currentCovering) {
+        setChoice(true);
+      } else {
+        setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
+      }
+    } else {
+      setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
+    }
+    setNarrowVisitChoice(undefined);
+  }, [
+    scopeKey,
+    serverId,
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    visitScoped,
+    activePendingCollapse,
+    targetSessionIdentifier,
+    onPendingCollapseConsumed,
+  ]);
   const lastSnapshotScopeRef = useRef<SnapshotScopeMeta | undefined>((() => {
     const detail = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
     if (!isAcceptedPanelSnapshot(detail, serverId)) return undefined;
@@ -225,12 +393,27 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   const [closeConfirmTarget, setCloseConfirmTarget] = useState<TaskPairCloseConfirmTarget | null>(null);
   const [closeSending, setCloseSending] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
+  const [auditModalTarget, setAuditModalTarget] = useState<{
+    serverId: string;
+    taskId: string;
+    fallback: {
+      task: GlobalTaskSummaryRow;
+      statusLabel: string;
+      executorDisplay: string;
+      auditorDisplay: string;
+    };
+  } | null>(null);
   useEffect(() => {
     setOptimisticClosedRows(new Map());
     setRowContextMenu(null);
     setCloseConfirmTarget(null);
     setCloseError(null);
+    setAuditModalTarget(null);
   }, [serverId]);
+  useEffect(() => {
+    setAuditModalTarget(null);
+    setRowContextMenu(null);
+  }, [serverId, scopeSessionId, collapsedVisitKey]);
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
@@ -288,6 +471,8 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   const {
     reworkCounts,
     taskTitles,
+    taskBrains,
+    allRows,
     groups,
     scopedDefaultTaskId,
     counts,
@@ -297,13 +482,16 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
     const latest = new Map<string, TaskPairPanelRow>();
     const nextReworkCounts = new Map<string, number>();
     const nextTaskTitles = new Map<string, string>();
+    const nextTaskBrains = new Map<string, string>();
     for (const event of events) {
       if (event.type !== TASK_PAIR_TIMELINE_EVENT) continue;
       const eventPayload = event.payload as Record<string, unknown>;
       if (typeof eventPayload.taskId === 'string') {
         const eventTitle = taskPairDisplayTitle(eventPayload.title, eventPayload.taskId, eventPayload.brief);
         if (eventTitle) nextTaskTitles.set(eventPayload.taskId, eventTitle);
-        if (eventPayload.verb === 'REWORK') {
+        const eventBrain = resolveTimelinePayloadBrain(eventPayload);
+        if (eventBrain) nextTaskBrains.set(eventPayload.taskId, eventBrain);
+        if (isAppliedReworkTimelineEvent(eventPayload)) {
           nextReworkCounts.set(eventPayload.taskId, (nextReworkCounts.get(eventPayload.taskId) ?? 0) + 1);
         }
       }
@@ -322,7 +510,11 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
       const payload = event.payload as Record<string, unknown>;
       if (typeof payload.taskId === 'string') {
         const old = latest.get(payload.taskId);
-        latest.set(payload.taskId, { payload, startedAt: old?.startedAt ?? event.ts, updatedAt: event.ts });
+        latest.set(payload.taskId, {
+          payload: mergeTaskPairTimelinePayload(old?.payload, payload),
+          startedAt: old?.startedAt ?? event.ts,
+          updatedAt: event.ts,
+        });
       }
     }
     for (const [id, row] of latest.entries()) {
@@ -342,6 +534,8 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
       const effectiveRow = latest.get(id) ?? row;
       const resolved = taskPairDisplayTitle(effectiveRow.payload.title, id, effectiveRow.payload.brief);
       if (resolved) nextTaskTitles.set(id, resolved);
+      const resolvedBrain = resolveTimelinePayloadBrain(effectiveRow.payload);
+      if (resolvedBrain) nextTaskBrains.set(id, resolvedBrain);
     }
     const grouped = groupAndOrderTaskPairRows(latest.values(), scopeSessionId);
     const nextScopedDefaultTaskId = scopeSessionId
@@ -362,6 +556,8 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
     return {
       reworkCounts: nextReworkCounts,
       taskTitles: nextTaskTitles,
+      taskBrains: nextTaskBrains,
+      allRows: grouped.allRows,
       groups: grouped.groups,
       scopedDefaultTaskId: nextScopedDefaultTaskId,
       counts: nextCounts,
@@ -369,14 +565,154 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
       hasActiveDurationRow: nextHasActiveDurationRow,
     };
   }, [events, snapshotRows, snapshotTitles, scopeSessionId, optimisticClosedRows]);
+  const prevProSigRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!proUnlocked || !isNativeProTaskSummarySupported()) return;
+    const nextSig = new Map<string, string>();
+    const changed: Array<{
+      taskId: string;
+      title: string;
+      lastAudit?: ReturnType<typeof normalizeGlobalTaskAuditSummary>;
+      liveSummary?: string;
+      status: string;
+      flags: string[];
+      round: number;
+      updatedAt: number;
+      isTerminal: boolean;
+    }> = [];
+    const fallbackActive: typeof changed = [];
+    for (const row of allRows) {
+      const p = row.payload;
+      const id = String(p.taskId ?? '');
+      if (!id) continue;
+      const status = String(p.toStatus ?? '');
+      const auditSummary = normalizeGlobalTaskAuditSummary(p.lastAudit);
+      const rawLive = typeof p.liveSummary === 'string' && p.liveSummary.trim()
+        ? p.liveSummary
+        : (typeof p.blockedNote === 'string' && p.blockedNote.trim()
+          ? p.blockedNote
+          : (typeof p.reason === 'string' && p.reason.trim() ? p.reason : undefined));
+      const flags = Array.isArray(p.flags) ? p.flags.filter((f): f is string => typeof f === 'string') : [];
+      const round = Number(p.round ?? 0);
+      const isTerminal = TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus);
+      const sig = `${status}|${round}|${auditSummary?.verb ?? ''}|${auditSummary?.round ?? ''}|${auditSummary?.summary ?? ''}|${rawLive ?? ''}|${flags.join(',')}`;
+      nextSig.set(id, sig);
+      const title = taskPairDisplayTitle(p.title, id, p.brief) ?? '';
+      const entry = {
+        taskId: id,
+        title,
+        lastAudit: auditSummary,
+        liveSummary: rawLive,
+        status,
+        flags,
+        round,
+        updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+        isTerminal,
+      };
+      const prev = prevProSigRef.current.get(id);
+      if (prev !== sig && (prev !== undefined || !isTerminal || status === 'rework')) {
+        if (prev !== undefined) changed.push(entry);
+        else fallbackActive.push(entry);
+      }
+    }
+    const isInitial = prevProSigRef.current.size === 0;
+    prevProSigRef.current = nextSig;
+    const targets = changed.length > 0 ? changed : fallbackActive;
+    if (targets.length > 0) {
+      prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial });
+    }
+  }, [proUnlocked, proLocale, allRows]);
   // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
   // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
   // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.
+  const usesScopedPaneWidth = (!isMobile || isExpandedMobile) && Boolean(scopeSessionId);
   const usesInlineMobileFit = isMobile && Boolean(scopeSessionId);
-  const collapsed = resolveTaskPairPanelCollapsed({ choice, mobile: isMobile, phone, scopeSessionId, collapsedVisitKey }) || (usesInlineMobileFit && cramped);
+  const baseCollapsed = narrowScoped
+    ? (narrowVisitChoice !== undefined ? narrowVisitChoice : true)
+    : resolveTaskPairPanelCollapsed({ choice, mobile: isMobile, phone, scopeSessionId, collapsedVisitKey });
+  const collapsed = baseCollapsed || (usesInlineMobileFit && cramped);
+  useEffect(() => {
+    if ((!visible || collapsed || !hasRows) && (auditModalTarget || rowContextMenu)) {
+      setAuditModalTarget(null);
+      setRowContextMenu(null);
+    }
+  }, [visible, collapsed, hasRows, auditModalTarget, rowContextMenu]);
   const now = useNowTicker(visible && !collapsed && hasRows && hasActiveDurationRow);
   const isExpandedDocked = isMobile && isExpandedMobile && !scopeSessionId && !collapsed;
   const isFullscreen = isMobile && !isExpandedMobile && !scopeSessionId && !collapsed;
+  const isOverlay = narrowScoped && !collapsed && !isFullscreen;
+  useEffect(() => {
+    const onCollapse = () => {
+      const currentCovering = isCoveringTaskPairPanelLayout({
+        isMobile,
+        isExpandedMobile,
+        scopeSessionId,
+        narrowScoped,
+      });
+      if (currentCovering) {
+        persistCollapsed(true);
+      }
+      const pending = getPendingTaskPanelCollapse();
+      if (pending && matchesPendingTaskPanelCollapse(pending, serverId, targetSessionIdentifier)) {
+        if (!isPendingTaskPanelCollapseConfirmed(pending.nonce) && !consumedNoncesRef.current.has(pending.nonce)) {
+          consumedNoncesRef.current.add(pending.nonce);
+          const didConsume = consumePendingTaskPanelCollapse({
+            serverId,
+            sessionName: targetSessionIdentifier,
+            nonce: pending.nonce,
+            isCovering: currentCovering,
+            onCollapse: () => persistCollapsed(true),
+          });
+          if (didConsume) {
+            onPendingCollapseConsumed?.(pending.nonce);
+          }
+        }
+      }
+    };
+    window.addEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+    return () => window.removeEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+  }, [
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    serverId,
+    targetSessionIdentifier,
+    persistCollapsed,
+    onPendingCollapseConsumed,
+  ]);
+  useLayoutEffect(() => {
+    if (!activePendingCollapse || consumedNoncesRef.current.has(activePendingCollapse.nonce) || isPendingTaskPanelCollapseConfirmed(activePendingCollapse.nonce)) {
+      return;
+    }
+    consumedNoncesRef.current.add(activePendingCollapse.nonce);
+    const currentCovering = isCoveringTaskPairPanelLayout({
+      isMobile,
+      isExpandedMobile,
+      scopeSessionId,
+      narrowScoped,
+    });
+    const didConsume = consumePendingTaskPanelCollapse({
+      serverId,
+      sessionName: targetSessionIdentifier,
+      nonce: activePendingCollapse.nonce,
+      isCovering: currentCovering,
+      onCollapse: () => persistCollapsed(true),
+    });
+    if (didConsume) {
+      onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+    }
+  }, [
+    activePendingCollapse,
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    serverId,
+    targetSessionIdentifier,
+    persistCollapsed,
+    onPendingCollapseConsumed,
+  ]);
   const shouldPortalToAnchor = Boolean(mobileAnchor && !isExpandedDocked && (isMobile || collapsed));
   const panelWidth = useTaskPairPanelWidth(panelRef, !isMobile && !collapsed && hasRows, Boolean(scopeSessionId || collapsedVisitKey));
   const syncTopActive = !collapsed && (!isMobile || isExpandedDocked);
@@ -415,6 +751,36 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   }, [syncTopActive, hasRows, mobileAnchor]);
   useLayoutEffect(() => {
     const panel = panelRef.current;
+    const mainEl = usesScopedPaneWidth && hasRows && panel ? panel.closest<HTMLElement>('.chat-main') : null;
+    if (!mainEl) {
+      if (prevNarrowRef.current) {
+        prevNarrowRef.current = false;
+        setNarrowScoped(false);
+        setNarrowVisitChoice(undefined);
+      }
+      return undefined;
+    }
+    const measure = () => {
+      const next = isNarrowScopedPaneWidth(measurePaneLayoutWidth(mainEl));
+      if (prevNarrowRef.current !== next) {
+        prevNarrowRef.current = next;
+        setNarrowScoped(next);
+        setNarrowVisitChoice(undefined);
+      }
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(mainEl);
+    window.addEventListener('resize', measure);
+    window.addEventListener(UI_SCALE_EVENT, measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+      window.removeEventListener(UI_SCALE_EVENT, measure);
+    };
+  }, [usesScopedPaneWidth, hasRows, collapsed, mobileAnchor]);
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
     if (!usesInlineMobileFit || !hasRows || !panel) {
       panel?.style.removeProperty(TASK_PAIR_PANEL_MAX_HEIGHT_VAR);
       setCramped(false);
@@ -439,25 +805,168 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
     toggle();
   };
   const projectionSessions = watchProjectionStore.getSnapshot().sessions;
+  const resolveCompactModel = (rawModel: unknown) => {
+    const trimmed = typeof rawModel === 'string' && rawModel.trim() && !isNoAuditorSentinel(rawModel)
+      ? rawModel.trim()
+      : '';
+    return trimmed ? formatModelPresentation(trimmed) : null;
+  };
+  const buildAuditModalContext = (row: TaskPairPanelRow) => {
+    if (!serverId) return null;
+    const payload = row.payload;
+    const taskIdStr = String(payload.taskId);
+    const taskStatus = String(payload.toStatus);
+    const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled');
+    const auditRound = Math.max(0, Math.floor(Number(payload.round ?? 0) || 0));
+    const flags = Array.isArray(payload.flags)
+      ? payload.flags.filter((f): f is string => typeof f === 'string')
+      : [];
+    const execId = typeof payload.executor === 'string' && payload.executor && !isNoAuditorSentinel(payload.executor)
+      ? payload.executor
+      : undefined;
+    const audRawId = typeof payload.auditor === 'string' ? payload.auditor : undefined;
+    const audId = audRawId && !isNoAuditorSentinel(audRawId) ? audRawId : undefined;
+    const execLabel = execId
+      ? (taskPairResolveDisplaySessionLabel(
+          execId,
+          payload.executorLabel,
+          sessions?.find((entry) => entry.name === execId),
+          projectionSessions.find((entry) => entry.sessionName === execId)?.title,
+        ) || t('taskPair.panel_executor'))
+      : undefined;
+    const audLabel = audId
+      ? (taskPairResolveDisplaySessionLabel(
+          audId,
+          payload.auditorLabel,
+          sessions?.find((entry) => entry.name === audId),
+          projectionSessions.find((entry) => entry.sessionName === audId)?.title,
+        ) || t('taskPair.panel_auditor'))
+      : undefined;
+    const executorDisplay = execLabel ? formatLabel(execLabel) : t('taskPair.card_unassigned');
+    let auditorDisplay: string;
+    if (isNoAuditorSentinel(audRawId)) {
+      auditorDisplay = t('taskMode.auditor_none', 'None');
+    } else if (audLabel) {
+      auditorDisplay = formatLabel(audLabel);
+    } else if (audId && !isInternalSessionDisplayValue(audId)) {
+      auditorDisplay = formatLabel(audId);
+    } else {
+      auditorDisplay = audId ? t('taskPair.panel_auditor') : t('taskPair.card_unassigned');
+    }
+    const rawExecModel = execId
+      ? resolveSessionModel(execId, payload.executorModel, sessions, projectionSessions)
+      : (typeof payload.executorModel === 'string' && payload.executorModel.trim() && !isNoAuditorSentinel(payload.executorModel)
+        ? payload.executorModel.trim()
+        : undefined);
+    const rawPayloadAudModel = typeof payload.auditorModel === 'string' && payload.auditorModel.trim()
+      ? payload.auditorModel.trim()
+      : undefined;
+    const rawAudModel = isNoAuditorSentinel(audRawId) || isNoAuditorSentinel(rawPayloadAudModel)
+      ? undefined
+      : (audId
+        ? resolveSessionModel(audId, rawPayloadAudModel, sessions, projectionSessions)
+        : rawPayloadAudModel);
+    const execCompact = rawExecModel ? formatModelPresentation(rawExecModel).label?.trim() || rawExecModel : undefined;
+    const audCompact = rawAudModel ? formatModelPresentation(rawAudModel).label?.trim() || rawAudModel : undefined;
+    const waitKind = getTaskPairWaitKind(payload);
+    const statusLabel = waitKind
+      ? t(`taskPair.status.${waitKind}`)
+      : flags.includes('blocked')
+        ? t('taskPair.flag.blocked')
+        : flags.includes('needs_input')
+          ? t('taskPair.flag.needs_input')
+          : taskStatus === 'rework' && auditRound > 0
+            ? t('taskPair.status.rework_round', { round: auditRound })
+            : t(`taskPair.status.${taskStatus}`, { defaultValue: taskStatus });
+    const globalState = globalTaskModeStore.getState();
+    const matchedGlobalTask = globalState.tasks.find(
+      (item) => item.serverId === serverId && item.taskId === taskIdStr,
+    );
+    const matchedGlobalServer = globalState.servers.find((item) => item.id === serverId);
+    const rawGlobalSnapshot = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
+    const acceptedRawSnapshot = isAcceptedPanelSnapshot(rawGlobalSnapshot, serverId) && Array.isArray(rawGlobalSnapshot?.tasks)
+      ? rawGlobalSnapshot
+      : null;
+    const matchedRawTask = acceptedRawSnapshot?.tasks?.find((item) => String(item.taskId) === taskIdStr);
+    const matchedRawPair = (matchedRawTask?.pair && typeof matchedRawTask.pair === 'object'
+      ? matchedRawTask.pair
+      : undefined) as Record<string, unknown> | undefined;
+    const snapshotBrain = resolveTimelinePayloadBrain(matchedRawPair) ?? resolveTimelinePayloadBrain(matchedRawTask);
+    const rawBrainCandidate = resolveTimelinePayloadBrain(payload)
+      ?? taskBrains.get(taskIdStr)
+      ?? snapshotBrain
+      ?? matchedGlobalTask?.brainSession;
+    const brainSession = rawBrainCandidate
+      && rawBrainCandidate.trim()
+      && rawBrainCandidate.trim() !== execId
+      && rawBrainCandidate.trim() !== audId
+      ? rawBrainCandidate.trim()
+      : '';
+    const createdAt = Number.isFinite(Number(payload.createdAt))
+      ? Number(payload.createdAt)
+      : (Number.isFinite(row.startedAt) ? row.startedAt : row.updatedAt);
+    const updatedAt = Number.isFinite(row.updatedAt) ? row.updatedAt : 0;
+    const lastAudit = normalizeGlobalTaskAuditSummary(payload.lastAudit);
+    const projectName = typeof payload.projectName === 'string' && payload.projectName.trim()
+      ? payload.projectName.trim()
+      : (matchedGlobalTask?.projectName ?? '');
+    const taskRow: GlobalTaskSummaryRow = {
+      serverId,
+      serverName: matchedGlobalTask?.serverName || matchedGlobalServer?.name || serverId,
+      serverOnline: matchedGlobalTask?.serverOnline ?? matchedGlobalServer?.online ?? true,
+      projectName,
+      brainSession,
+      brainLabel: matchedGlobalTask?.brainLabel ?? '',
+      taskId: taskIdStr,
+      title,
+      status: taskStatus,
+      flags,
+      round: auditRound,
+      checklist: normalizeGlobalChecklist(payload.checklist as { total?: number; implemented?: number; audited?: number } | undefined),
+      ...(execLabel ? { executorLabel: execLabel } : {}),
+      ...(audLabel ? { auditorLabel: audLabel } : {}),
+      ...(execCompact ? { executorModel: execCompact } : {}),
+      ...(audCompact ? { auditorModel: audCompact } : {}),
+      ...(audRawId ? { auditor: audRawId } : {}),
+      ...(lastAudit ? { lastAudit } : {}),
+      ...(Number.isFinite(row.startedAt) ? { startedAt: row.startedAt } : {}),
+      ...(Number.isFinite(Number(payload.endedAt)) ? { endedAt: Number(payload.endedAt) } : {}),
+      createdAt,
+      updatedAt,
+      isTerminal: TASK_PAIR_TERMINAL_STATUSES.includes(taskStatus as TaskPairStatus),
+      needsAttention: flags.includes('blocked') || flags.includes('needs_input') || taskStatus === 'awaiting_brain_decision',
+    };
+    return {
+      task: taskRow,
+      statusLabel,
+      executorDisplay,
+      auditorDisplay,
+    };
+  };
   const session = (id: unknown, label: unknown, model: unknown, _thinking: unknown, role: 'executor' | 'auditor') => {
     // 'none' is a real, deliberate value (auditor=none): there is no session
     // to open, so it must not render as a dangling clickable placeholder.
     if (typeof id !== 'string' || !id || id === 'none') return null;
     const text = taskPairResolveDisplaySessionLabel(id, label, sessions?.find((entry) => entry.name === id), projectionSessions.find((entry) => entry.sessionName === id)?.title) || t(`taskPair.panel_${role}`);
     const resolvedModel = resolveSessionModel(id, model, sessions, projectionSessions);
+    const compactModel = resolveCompactModel(resolvedModel);
     return <button type="button" class="task-pair-status-session" data-session-name={id} onClick={() => {
       if (isFullscreen) persistCollapsed(true);
       window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: id } }));
     }}>
       <span class="task-pair-status-session-main">
         <span class="task-pair-status-session-label">{text}</span>
-        {resolvedModel && <small class="task-pair-status-session-model">{resolvedModel}</small>}
+        {compactModel?.label?.trim() && (
+          <small class="task-pair-status-session-model" title={compactModel.title}>
+            {compactModel.label}
+          </small>
+        )}
       </span>
     </button>;
   };
   const unassigned = (model: unknown, _thinking: unknown) => {
-    const modelText = typeof model === 'string' && model.trim() ? model.trim() : '';
-    return <small class="task-pair-role-unassigned">{t('taskPair.panel_unassigned')}{modelText ? `${t('taskPair.panel_model_separator')}${modelText}` : ''}</small>;
+    const compactModel = resolveCompactModel(model);
+    return <small class="task-pair-role-unassigned" title={compactModel?.title}>{t('taskPair.panel_unassigned')}{compactModel?.label?.trim() ? `${t('taskPair.panel_model_separator')}${compactModel.label}` : ''}</small>;
   };
   const durationUnits = {
     hour: t('taskPair.panel_duration_hour'),
@@ -482,7 +991,7 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
       <span class="task-pair-status-badge task-pair-status-badge--sm task-pair-chip--queued">{t('taskPair.panel_count_queued', { count: counts.queued })}</span>
       <span class="task-pair-status-badge task-pair-status-badge--sm task-pair-chip--awaiting_brain_decision">{t('taskPair.status.awaiting_brain_decision')} ({counts.awaitingBrain})</span>
     </span><span class="task-pair-status-collapse-icon" aria-hidden="true">⌃</span></>;
-  const panelEl = <aside ref={panelRef} class={`task-pair-status-panel${collapsed ? ' is-collapsed' : ''}${isMobile ? ' is-mobile' : ' is-desktop'}${isFullscreen ? ' is-fullscreen' : ''}`} data-testid="task-pair-status-panel" onScroll={clampElementScroll}>
+  const panelEl = <aside ref={panelRef} class={`task-pair-status-panel${collapsed ? ' is-collapsed' : ''}${isMobile ? ' is-mobile' : ' is-desktop'}${isFullscreen ? ' is-fullscreen' : ''}${isOverlay ? ' is-overlay' : ''}`} data-testid="task-pair-status-panel" onScroll={clampElementScroll}>
     {!isMobile && !collapsed && <div class="task-pair-status-resize" role="separator" tabIndex={0}
       aria-label={t('taskPair.panel_resize')} title={t('taskPair.panel_resize')} aria-orientation="vertical"
       aria-valuemin={panelWidth.min} aria-valuemax={panelWidth.max} aria-valuenow={panelWidth.width}
@@ -495,8 +1004,8 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
     {!collapsed && <div key="expanded-body" class="task-pair-status-body"><div class="task-pair-status-rows" data-testid="task-pair-status-rows">
       {(() => { let sequence = 0; return groups.map((group) => {
         const heading = <h4>{TASK_PAIR_WAIT_KINDS.includes(group.key as typeof TASK_PAIR_WAIT_KINDS[number]) ? t(`taskPair.status.${group.key}`) : group.key === 'awaiting_brain_decision' ? t('taskPair.status.awaiting_brain_decision') : t(`taskPair.panel_group_${group.key}`)} <small>({group.rows.length})</small></h4>;
-        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); const sequenceNumber = ++sequence; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const reworkCount = Math.max(1, reworkCounts.get(taskIdStr) ?? 0); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
-          <span class="task-pair-status-sequence" aria-label={`#${sequenceNumber}`}>{sequenceNumber}</span>
+        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); const sequenceNumber = ++sequence; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const reworkCount = resolveTaskPairReworkCount({ eventsCount: reworkCounts.get(taskIdStr) ?? 0, status: taskStatus, auditRound, deliveryRound }); const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount }); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
+          <span class={`task-pair-status-sequence${reworkCount > 0 ? ' is-reworked' : ''}`} title={reworkBadgeLabel} aria-label={reworkBadgeLabel}>{`R${reworkCount}`}</span>
           <div class="task-pair-status-row-head">
             <span class={`task-pair-status-badge task-pair-chip--${taskStatus}`}>
               <span class="task-pair-status-badge-dot" aria-hidden="true" />
@@ -519,6 +1028,61 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
             status: payload.toStatus, flags: payload.flags ?? [], round: payload.round ?? 0,
           } as SupervisionConsolePairInfo} taskTitles={taskTitles} />
           <TaskPairBrief key={JSON.stringify([serverId, scopeSessionId, String(payload.taskId)])} brief={typeof payload.brief === 'string' ? payload.brief : undefined} briefRevision={typeof payload.briefRevision === 'string' ? payload.briefRevision : undefined} checklist={payload.checklist as { total: number; implemented: number; audited: number } | undefined} taskId={String(payload.taskId)} defaultOpen={String(payload.taskId) === String(scopedDefaultTaskId)} />
+          {(() => {
+            const auditSummary = normalizeGlobalTaskAuditSummary(payload.lastAudit);
+            const rawFlags = Array.isArray(payload.flags) ? payload.flags.filter((f): f is string => typeof f === 'string') : [];
+            const rawLive = typeof payload.liveSummary === 'string' && payload.liveSummary.trim()
+              ? payload.liveSummary
+              : (typeof payload.blockedNote === 'string' && payload.blockedNote.trim()
+                ? payload.blockedNote
+                : (typeof payload.reason === 'string' && payload.reason.trim() ? payload.reason : undefined));
+            const auditArgs = proUnlocked && auditSummary
+              ? buildTaskProAuditArgs({ taskId: taskIdStr, title, lastAudit: auditSummary, status: taskStatus, round: auditRound, locale: proLocale })
+              : null;
+            const aiAuditSummary = auditArgs ? getCachedNativeProTaskSummary(auditArgs) : null;
+            const liveArgs = proUnlocked
+              ? buildTaskProLiveArgs({
+                  taskId: taskIdStr,
+                  title,
+                  liveSummary: rawLive,
+                  lastAudit: auditSummary,
+                  status: taskStatus,
+                  flags: rawFlags,
+                  round: auditRound,
+                  locale: proLocale,
+                })
+              : null;
+            const aiLiveSummary = liveArgs ? getCachedNativeProTaskSummary(liveArgs) : null;
+            return (
+              <>
+                {auditSummary && (
+                  <TaskAuditVerdictStrip
+                    audit={auditSummary}
+                    taskId={taskIdStr}
+                    testIdPrefix="task-pair-panel"
+                    displaySummary={aiAuditSummary ?? undefined}
+                    isAiSummary={Boolean(aiAuditSummary)}
+                    interactive={Boolean(serverId)}
+                    onOpenDetails={serverId ? () => {
+                      const ctx = buildAuditModalContext(row);
+                      if (!ctx) return;
+                      setAuditModalTarget({
+                        serverId,
+                        taskId: taskIdStr,
+                        fallback: ctx,
+                      });
+                    } : undefined}
+                  />
+                )}
+                {proUnlocked && aiLiveSummary && (
+                  <div class="global-task-live-summary" title={rawLive ?? aiLiveSummary}>
+                    <ProAiSummaryBadge size={10} testId={`task-pair-panel-live-ai-badge-${taskIdStr}`} />
+                    {aiLiveSummary}
+                  </div>
+                )}
+              </>
+            );
+          })()}
           {duration !== undefined && <small class="task-pair-status-row-meta"><span class="task-pair-status-row-meta-icon" aria-hidden="true">⏱</span>{Number.isFinite(row.startedAt) && <>{t('taskPair.panel_started', { time: new Date(row.startedAt).toLocaleTimeString() })} · </>}{queued ? t('taskPair.panel_queued', { duration }) : t('taskPair.panel_elapsed', { duration })}</small>}
           <div class="task-pair-status-row-roles">
             <span class="task-pair-role-chip" role="group" aria-label={t('taskPair.panel_executor')}><span class={`task-pair-status-dot ${payload.executorState === 'running' ? 'is-running' : ''}`} />{session(payload.executor, payload.executorLabel, payload.executorModel, payload.executorThinking, 'executor') ?? unassigned(payload.executorModel, payload.executorThinking)}</span>
@@ -682,11 +1246,60 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
       }}
       onConfirm={() => void handleConfirmCloseTask()}
     />
+    {visible && !collapsed && hasRows && auditModalTarget && auditModalTarget.serverId === serverId && (() => {
+      const liveRow = allRows.find((r) => String(r.payload.taskId) === auditModalTarget.taskId);
+      const ctx = (liveRow ? buildAuditModalContext(liveRow) : null) ?? auditModalTarget.fallback;
+      return (
+        <GlobalTaskBriefModal
+          task={ctx.task}
+          initialTab="audit"
+          statusLabel={ctx.statusLabel}
+          executorDisplay={ctx.executorDisplay}
+          auditorDisplay={ctx.auditorDisplay}
+          onClose={() => setAuditModalTarget(null)}
+          onJumpToSession={(srvId, targetSession, taskContext) => {
+            setAuditModalTarget(null);
+            if (!targetSession.trim()) return;
+            const currentCovering = isCoveringTaskPairPanelLayout({
+              isMobile,
+              isExpandedMobile,
+              scopeSessionId,
+              narrowScoped,
+            });
+            if (currentCovering) persistCollapsed(true);
+            const collapseNonce = nextTaskPanelCollapseNonce();
+            recordPendingTaskPanelCollapse({ serverId: srvId, sessionName: targetSession, nonce: collapseNonce });
+            window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+            window.dispatchEvent(new CustomEvent('deck:navigate', {
+              detail: {
+                ...(srvId ? { serverId: srvId } : {}),
+                session: targetSession,
+                ...(taskContext ? { taskContext } : {}),
+                taskPanelCollapseNonce: collapseNonce,
+              },
+            }));
+          }}
+        />
+      );
+    })()}
   </>;
 }
 
 /** Avoid mounting responsive panel effects in ordinary chats until pair data exists. */
-export function TaskPairStatusPanelHost(props: { events: readonly TimelineEvent[]; sessions?: readonly SessionLabelEntry[]; serverId?: string | null; scopeSessionId?: string | null; collapsedVisitKey?: string | null; mobileAnchor?: Element | null; mobileAnchorRef?: { current: Element | null }; visible?: boolean; canCloseTasks?: boolean }) {
+export function TaskPairStatusPanelHost(props: {
+  events: readonly TimelineEvent[];
+  sessions?: readonly SessionLabelEntry[];
+  serverId?: string | null;
+  scopeSessionId?: string | null;
+  collapsedVisitKey?: string | null;
+  mobileAnchor?: Element | null;
+  mobileAnchorRef?: { current: Element | null };
+  visible?: boolean;
+  canCloseTasks?: boolean;
+  sessionName?: string | null;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
+}) {
   const initialSnapshot = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
   const [active, setActive] = useState(() => hasPairActivity(props.events, props.serverId));
   const [authorityUnavailable, setAuthorityUnavailable] = useState(() => (

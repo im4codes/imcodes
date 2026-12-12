@@ -8,7 +8,11 @@ import {
   resolveImcodesHome,
   resolveWindowsDefaultHome,
 } from './windows-daemon-lock.js';
-import { parseWatchdogProcessListing, windowsTaskName, normalizeWindowsTaskHome } from './windows-daemon-watchdog.mjs';
+import {
+  parseWatchdogProcessListing, windowsTaskName, normalizeWindowsTaskHome,
+  inspectWindowsDaemonTask, repairWindowsLegacyDaemonTask, hasManagedWindowsLauncher,
+  hasManagedWindowsStartup, type WindowsDaemonTaskStatus,
+} from './windows-daemon-watchdog.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -188,7 +192,7 @@ export function encodeWindowsDaemonScheduledTaskXml(xml: string): Buffer {
 }
 
 /** Replace legacy ONLOGON registrations with the durable task definition. */
-export function installWindowsScheduledTask(paths: LaunchPaths): boolean {
+export function installWindowsScheduledTask(paths: LaunchPaths, replaceExisting = true): boolean {
   assertWindowsLaunchIdentity(paths);
   let taskDir: string | null = null;
   try {
@@ -196,7 +200,7 @@ export function installWindowsScheduledTask(paths: LaunchPaths): boolean {
     const taskXmlPath = join(taskDir, 'imcodes-daemon.xml');
     const xml = windowsDaemonScheduledTaskXml(paths);
     writeFileSync(taskXmlPath, encodeWindowsDaemonScheduledTaskXml(xml), { mode: 0o600 });
-    execFileSync('schtasks', ['/Create', '/TN', windowsDaemonTaskName(paths), '/XML', taskXmlPath, '/F'], {
+    execFileSync('schtasks', ['/Create', '/TN', windowsDaemonTaskName(paths), '/XML', taskXmlPath, ...(replaceExisting ? ['/F'] : [])], {
       stdio: 'ignore',
       windowsHide: true,
       timeout: WINDOWS_COMMAND_TIMEOUT_MS,
@@ -437,24 +441,6 @@ export function encodeVbsAsUtf16(content: string): Buffer {
   return Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(content, 'utf16le')]);
 }
 
-/** Update the existing scheduled task to point at the current VBS launcher.
- *  Returns false if the task doesn't exist. */
-export function updateSchtasks(paths: LaunchPaths): boolean {
-  try {
-    execSync([
-      'schtasks', '/Change',
-      '/TN', windowsDaemonTaskName(paths),
-      '/TR', `wscript "${paths.vbsPath}"`,
-    ].join(' '), {
-      stdio: 'ignore', windowsHide: true,
-      timeout: WINDOWS_COMMAND_TIMEOUT_MS, killSignal: 'SIGKILL',
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Truncate the watchdog log if it exceeds 1 MB. */
 export async function rotateWatchdogLog(paths: LaunchPaths): Promise<void> {
   try {
@@ -479,17 +465,48 @@ export async function rotateWatchdogLog(paths: LaunchPaths): Promise<void> {
  *  Process matching is by command-line pattern via wmic, which is
  *  language-independent — works on en-US, zh-CN, ja-JP and any other Windows
  *  locale. */
-export async function regenerateAllArtifacts(): Promise<void> {
+export interface WindowsWatchdogRepairResult {
+  registration: WindowsDaemonTaskStatus | 'created' | 'repaired' | 'startup' | 'repair_failed';
+  launchMode: 'scheduled' | 'startup' | null;
+}
+
+export async function regenerateAllArtifacts(): Promise<WindowsWatchdogRepairResult> {
   const paths = resolveLaunchPaths();
   assertWindowsLaunchIdentity(paths);
+  const name = windowsDaemonTaskName(paths);
+  const home = path.win32.dirname(paths.watchdogPath);
+  const inspection = inspectWindowsDaemonTask(name, paths.vbsPath);
+  let registration: WindowsWatchdogRepairResult['registration'] = inspection.status;
+  let launchMode: WindowsWatchdogRepairResult['launchMode'] = 'scheduled';
+  switch (inspection.status) {
+    case 'disabled':
+    case 'manual':
+    case 'foreign':
+    case 'unavailable':
+      return { registration, launchMode: null };
+    case 'missing':
+      if (hasManagedWindowsStartup(home, resolveWindowsDefaultHome(), name)) {
+        registration = 'startup';
+        launchMode = 'startup';
+      } else if (hasManagedWindowsLauncher(home)) {
+        // The earlier query is not a lock: never force-overwrite a task
+        // registered by somebody else between inspection and creation.
+        if (!installWindowsScheduledTask(paths, false)) return { registration: 'repair_failed', launchMode: null };
+        registration = 'created';
+      } else {
+        return { registration: 'manual', launchMode: null };
+      }
+      break;
+    case 'legacy':
+      if (!repairWindowsLegacyDaemonTask(name, inspection)) return { registration: 'repair_failed', launchMode: null };
+      registration = 'repaired';
+      break;
+  }
   killAllStaleWatchdogsBeforeRegen();
   await writeWatchdogCmd(paths);
   await writeVbsLauncher(paths);
-  // Re-create the whole registration. `/Change /TR` preserves the legacy
-  // ONLOGON-only trigger and zero-restart settings, which is exactly the
-  // configuration that left real Windows hosts offline after watchdog death.
-  if (!installWindowsScheduledTask(paths)) updateSchtasks(paths);
   await rotateWatchdogLog(paths);
+  return { registration, launchMode };
 }
 
 function killAllStaleWatchdogsBeforeRegen(): void {

@@ -1,4 +1,5 @@
 import type { Database } from './db/client.js';
+import { getEmailConfigStatus } from './services/email.js';
 
 /** Environment config loaded from process.env (no DB, that's injected at runtime). */
 export interface EnvConfig {
@@ -39,12 +40,47 @@ export interface EnvConfig {
   // Auth relay for key-free Google/GitHub login on self-hosted servers (default: https://app.im.codes)
   AUTH_RELAY_URL?: string;
 
+  // Office Engine selector: onlyoffice | collabora | none (unset preserves ONLYOFFICE_ENABLED / COLLABORA_ENABLED)
+  OFFICE_ENGINE?: string;
   // ONLYOFFICE Document Server integration (optional)
   ONLYOFFICE_ENABLED?: string;
   ONLYOFFICE_JWT_SECRET?: string;
   ONLYOFFICE_PUBLIC_URL?: string;
   ONLYOFFICE_INTERNAL_URL?: string;
+  // Collabora Online (WOPI) integration (optional)
+  COLLABORA_ENABLED?: string;
+  COLLABORA_PUBLIC_URL?: string;
+  COLLABORA_INTERNAL_URL?: string;
+  COLLABORA_WOPI_SECRET?: string;
+  COLLABORA_WOPI_HOST_URL?: string;
+  COLLABORA_WOPI_INTERNAL_HOST?: string;
+  COLLABORA_WOPI_INTERNAL_PORT?: string;
   IMCODES_CLOUD_DOCS_DIR?: string;
+  /** Default blob storage backend ('local' | 's3'; 's3_compatible' accepted as alias). Defaults to 'local'. */
+  BLOB_STORAGE_BACKEND?: string;
+  /** Local blob root directory override for the 'local' blob driver. */
+  IMCODES_BLOB_DIR?: string;
+  S3_ENDPOINT?: string;
+  S3_REGION?: string;
+  S3_BUCKET?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  S3_FORCE_PATH_STYLE?: string;
+  S3_ADDRESSING_STYLE?: string;
+  /** AI /ops writes default to enabled when WOPI DB locks are ready. 'false' or '0' disables /ops. */
+  CLOUD_DOC_AI_WRITES_ENABLED?: string;
+  /**
+   * Controlled-node target-group rollout control (defaults to `'true'` when unset):
+   * - Unset / `'true'` / `'1'` (default): single-node and standard deploys allow grouped minting out of the box
+   *   while the migration row is untouched (`updated_at = 0`) or DB `target_group_redeem_ready = TRUE`, unless
+   *   an operator explicitly rolls it back in DB (`target_group_redeem_ready = FALSE`, `updated_at > 0`).
+   * - `'false'` / `'0'`: force-disable grouped minting on this instance (kill-switch or Stage A multi-replica rolling opt-out).
+   */
+  CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string;
+  /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
+  COLLABORA_CALC_L2_VERIFIED?: string;
+  /** Attested Collabora productVersion/hash verified by container preflight for L2 Calc writes. */
+  COLLABORA_CALC_L2_VERIFIED_VERSION?: string;
 
   // Optional server-side OpenAI-compatible TTS defaults
   TTS_BASE_URL?: string;
@@ -60,6 +96,25 @@ export interface EnvConfig {
   ASR_MODEL?: string;
   ASR_NAME?: string;
 
+  // Optional dual-channel transactional email (Amazon SES v2 + Alibaba Cloud DirectMail)
+  AWS_SES_ACCESS_KEY_ID?: string;
+  AWS_SES_SECRET_ACCESS_KEY?: string;
+  AWS_SES_REGION?: string;
+  AWS_SES_FROM?: string;
+  AWS_SES_ENDPOINT?: string;
+
+  ALIYUN_DM_ACCESS_KEY_ID?: string;
+  ALIYUN_DM_ACCESS_KEY_SECRET?: string;
+  /** DirectMail region (default: ap-southeast-1 Singapore, ICP-free). */
+  ALIYUN_DM_REGION?: string;
+  ALIYUN_DM_FROM?: string;
+  ALIYUN_DM_FROM_ALIAS?: string;
+  ALIYUN_DM_ENDPOINT?: string;
+
+  EMAIL_CN_DOMAINS?: string;
+  /** On SES sets ReplyToAddresses; on DirectMail enables ReplyToAddress=true using the console-configured address (ReplyAddress not set). */
+  EMAIL_REPLY_TO?: string;
+
   // Server URL (used to build webhook URLs)
   SERVER_URL: string;
 
@@ -68,6 +123,8 @@ export interface EnvConfig {
    * Required in production. If unset and NODE_ENV=development, all origins are allowed.
    * Example: https://imcodes.example.com */
   ALLOWED_ORIGINS?: string;
+  /** Optional comma-separated explicit browser origins allowed for doc-share relay callbacks (strictly decoupled from ALLOWED_ORIGINS). */
+  DOC_SHARE_RELAY_ORIGINS?: string;
 
   /** Comma-separated trusted proxy CIDRs for X-Forwarded-For IP extraction.
    * Example: 10.0.0.0/8,172.16.0.0/12 */
@@ -138,6 +195,8 @@ export interface EnvConfig {
   // Password auth
   /** Default admin password when auto-creating admin user. Default: 'imcodes' */
   DEFAULT_ADMIN_PASSWORD?: string;
+  /** Deployment toggle for email-verified registration, password change, and forgot-password reset ('true' to enable). */
+  EMAIL_AUTH_ENABLED?: string;
 
   // Landing page
   /** Host that serves the landing page instead of the app (e.g. im.codes). */
@@ -153,15 +212,91 @@ export interface EnvConfig {
   /** PostgreSQL per-statement timeout in ms (default: 15000). */
   DB_STATEMENT_TIMEOUT_MS?: string;
 
+  // Enterprise plugin (optional; closed-source / private extension package)
+  IMCODES_ENTERPRISE_SERVER_ENTRY?: string;
+  IMCODES_ENTERPRISE_MIGRATIONS_DIR?: string;
+
+  /**
+   * Controls whether the server runs pending SQL migrations on startup.
+   * Default: enabled (`true`). Set to `false` or `0` to require out-of-band CLI
+   * migrations (`migrate up`) and verify schema state fail-closed at startup.
+   */
+  IMCODES_AUTO_MIGRATE?: string;
+
+  /** Optional JSON map of trusted server-side SSH alias endpoints ({"alias":{"hostname":"...","port":2222}}). */
+  SSH_ALIAS_ENDPOINTS_JSON?: string;
+
+  /** Comma-separated SHA-256 certificate fingerprints for Android App Links verification (`/.well-known/assetlinks.json`). */
+  ANDROID_APP_SHA256_CERT_FINGERPRINTS?: string;
+
   // Runtime
   NODE_ENV?: string;
   ENVIRONMENT?: string;
 }
 
+export type ServerSshAliasContext = {
+  username?: string;
+  port?: string;
+  hasExplicitPort?: boolean;
+};
+
+export type ServerSshAliasResult = {
+  hostname: string;
+  port?: string | number | null;
+};
+
+export type ServerSshAliasResolver = (
+  alias: string,
+  context?: ServerSshAliasContext,
+) => ServerSshAliasResult | null | Promise<ServerSshAliasResult | null>;
+
 /** Full Env type used in Hono context — includes the injected Database instance. */
 export interface Env extends EnvConfig {
   /** Injected at app startup via createDatabase(). */
   DB: Database;
+  /** Optional server-trusted SSH alias resolver for repository-alias equivalence checks (never client-supplied). */
+  resolveSshAliasEndpoint?: ServerSshAliasResolver;
+}
+
+/** Build a trusted server-side SSH alias resolver from `SSH_ALIAS_ENDPOINTS_JSON` when configured. */
+export function createConfiguredSshAliasResolver(rawJson: string | undefined): ServerSshAliasResolver | undefined {
+  const trimmed = rawJson?.trim();
+  if (!trimmed) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const entries = new Map<string, { hostname: string; port?: string | number | null }>();
+  for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+    const rec = rawVal as Record<string, unknown>;
+    if (typeof rec.hostname !== 'string' || !rec.hostname.trim()) continue;
+    const atIdx = rawKey.indexOf('@');
+    const normalizedKey = atIdx > 0
+      ? `${rawKey.slice(0, atIdx).trim()}@${rawKey.slice(atIdx + 1).trim().toLowerCase()}`
+      : rawKey.trim().toLowerCase();
+    if (!normalizedKey) continue;
+    const portVal = typeof rec.port === 'number' || typeof rec.port === 'string' || rec.port === null
+      ? rec.port
+      : undefined;
+    entries.set(normalizedKey, {
+      hostname: rec.hostname.trim(),
+      ...(portVal !== undefined ? { port: portVal } : {}),
+    });
+  }
+  if (entries.size === 0) return undefined;
+  return (alias: string, context?: ServerSshAliasContext) => {
+    const bare = alias.trim().toLowerCase();
+    const user = context?.username?.trim();
+    if (user) {
+      const userScoped = entries.get(`${user}@${bare}`);
+      if (userScoped) return userScoped;
+    }
+    return entries.get(bare) ?? null;
+  };
 }
 
 /** Parse and validate env from process.env. Exits on missing required vars. */
@@ -194,11 +329,28 @@ export function loadEnv(): EnvConfig {
     GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
     AUTH_RELAY_URL: process.env.AUTH_RELAY_URL ?? 'https://app.im.codes',
+    OFFICE_ENGINE: process.env.OFFICE_ENGINE,
     ONLYOFFICE_ENABLED: process.env.ONLYOFFICE_ENABLED,
     ONLYOFFICE_JWT_SECRET: process.env.ONLYOFFICE_JWT_SECRET,
     ONLYOFFICE_PUBLIC_URL: process.env.ONLYOFFICE_PUBLIC_URL,
     ONLYOFFICE_INTERNAL_URL: process.env.ONLYOFFICE_INTERNAL_URL ?? 'http://onlyoffice:80',
+    COLLABORA_ENABLED: process.env.COLLABORA_ENABLED,
+    COLLABORA_PUBLIC_URL: process.env.COLLABORA_PUBLIC_URL,
+    COLLABORA_INTERNAL_URL: process.env.COLLABORA_INTERNAL_URL ?? 'http://collabora:9980',
+    COLLABORA_WOPI_SECRET: process.env.COLLABORA_WOPI_SECRET,
+    COLLABORA_WOPI_HOST_URL: process.env.COLLABORA_WOPI_HOST_URL,
+    COLLABORA_WOPI_INTERNAL_HOST: process.env.COLLABORA_WOPI_INTERNAL_HOST,
+    COLLABORA_WOPI_INTERNAL_PORT: process.env.COLLABORA_WOPI_INTERNAL_PORT,
     IMCODES_CLOUD_DOCS_DIR: process.env.IMCODES_CLOUD_DOCS_DIR,
+    BLOB_STORAGE_BACKEND: process.env.BLOB_STORAGE_BACKEND,
+    IMCODES_BLOB_DIR: process.env.IMCODES_BLOB_DIR,
+    S3_ENDPOINT: process.env.S3_ENDPOINT,
+    S3_REGION: process.env.S3_REGION,
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
+    S3_ADDRESSING_STYLE: process.env.S3_ADDRESSING_STYLE,
     TTS_BASE_URL: process.env.TTS_BASE_URL,
     TTS_API_KEY: process.env.TTS_API_KEY,
     TTS_MODEL: process.env.TTS_MODEL,
@@ -209,8 +361,23 @@ export function loadEnv(): EnvConfig {
     ASR_API_KEY: process.env.ASR_API_KEY,
     ASR_MODEL: process.env.ASR_MODEL,
     ASR_NAME: process.env.ASR_NAME,
+    AWS_SES_ACCESS_KEY_ID: process.env.AWS_SES_ACCESS_KEY_ID,
+    AWS_SES_SECRET_ACCESS_KEY: process.env.AWS_SES_SECRET_ACCESS_KEY,
+    AWS_SES_REGION: process.env.AWS_SES_REGION || 'us-east-1',
+    AWS_SES_FROM: process.env.AWS_SES_FROM,
+    AWS_SES_ENDPOINT: process.env.AWS_SES_ENDPOINT,
+    ALIYUN_DM_ACCESS_KEY_ID: process.env.ALIYUN_DM_ACCESS_KEY_ID,
+    ALIYUN_DM_ACCESS_KEY_SECRET: process.env.ALIYUN_DM_ACCESS_KEY_SECRET,
+    ALIYUN_DM_REGION: process.env.ALIYUN_DM_REGION || 'ap-southeast-1',
+    ALIYUN_DM_FROM: process.env.ALIYUN_DM_FROM,
+    ALIYUN_DM_FROM_ALIAS: process.env.ALIYUN_DM_FROM_ALIAS,
+    ALIYUN_DM_ENDPOINT: process.env.ALIYUN_DM_ENDPOINT,
+    EMAIL_CN_DOMAINS: process.env.EMAIL_CN_DOMAINS,
+    EMAIL_REPLY_TO: process.env.EMAIL_REPLY_TO,
+    EMAIL_AUTH_ENABLED: process.env.EMAIL_AUTH_ENABLED,
     SERVER_URL: process.env.SERVER_URL ?? `http://localhost:${process.env.PORT ?? 19138}`,
     ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
+    DOC_SHARE_RELAY_ORIGINS: process.env.DOC_SHARE_RELAY_ORIGINS,
     TRUSTED_PROXIES: process.env.TRUSTED_PROXIES,
     REAL_IP_HEADER: process.env.REAL_IP_HEADER,
     ORIGINAL_HOST_HEADER: process.env.ORIGINAL_HOST_HEADER,
@@ -243,7 +410,35 @@ export function loadEnv(): EnvConfig {
     DB_POOL_CONNECTION_TIMEOUT_MS: process.env.DB_POOL_CONNECTION_TIMEOUT_MS,
     DB_POOL_IDLE_TIMEOUT_MS: process.env.DB_POOL_IDLE_TIMEOUT_MS,
     DB_STATEMENT_TIMEOUT_MS: process.env.DB_STATEMENT_TIMEOUT_MS,
+    IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
+    IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
+    CLOUD_DOC_AI_WRITES_ENABLED: process.env.CLOUD_DOC_AI_WRITES_ENABLED?.trim() || 'true',
+    CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim() || 'true',
+    SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
+    ANDROID_APP_SHA256_CERT_FINGERPRINTS: process.env.ANDROID_APP_SHA256_CERT_FINGERPRINTS,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,
   };
+}
+
+/**
+ * True unless `IMCODES_AUTO_MIGRATE` is explicitly disabled (`false` or `0`).
+ */
+export function isAutoMigrateEnabled(env: Partial<EnvConfig>): boolean {
+  const raw = env.IMCODES_AUTO_MIGRATE?.trim().toLowerCase();
+  return raw !== 'false' && raw !== '0';
+}
+
+export function isCloudDocAiWritesEnabled(env: Pick<EnvConfig, 'CLOUD_DOC_AI_WRITES_ENABLED'>): boolean {
+  const flag = env.CLOUD_DOC_AI_WRITES_ENABLED?.trim().toLowerCase();
+  return flag !== 'false' && flag !== '0';
+}
+
+/**
+ * True only when both the deployment opt-in (`EMAIL_AUTH_ENABLED=true`) AND at least
+ * one transactional email provider is validly configured.
+ */
+export function isEmailAuthEnabled(env: Partial<EnvConfig>): boolean {
+  return env.EMAIL_AUTH_ENABLED?.trim().toLowerCase() === 'true' && getEmailConfigStatus(env).configured;
 }

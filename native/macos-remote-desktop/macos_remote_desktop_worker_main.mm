@@ -463,6 +463,7 @@ class DisclosureSupervisor {
               std::uint32_t viewers,
               std::uint32_t controllers) noexcept;
   void Terminate() noexcept;
+  void NotifyInputActivity() noexcept;
   [[nodiscard]] int descriptor() const noexcept { return stdout_read_; }
 
   // Drains available bytes and applies every complete event line. Returns
@@ -483,6 +484,7 @@ class DisclosureSupervisor {
   std::uint64_t generation_ = 0;
   std::uint32_t viewers_ = 0;
   std::uint32_t controllers_ = 0;
+  std::int64_t last_activity_signal_ms_ = 0;
 };
 
 // The one on-screen disclosure, shared by every viewer of this worker. Each
@@ -551,6 +553,12 @@ class DisclosureRoster {
     if (admission_ != nullptr)
       (void)admission_->Apply(macos::DisclosureEvent::kClosed, generation_);
   }
+  void NotifyInputActivity() noexcept {
+    if (supervisor_ != nullptr && admission_ != nullptr &&
+        admission_->route_admissible()) {
+      supervisor_->NotifyInputActivity();
+    }
+  }
 
  private:
   struct RouteCount {
@@ -594,6 +602,7 @@ class RouteDisclosure final : public rd::common::DisclosureAdapter {
     return roster_->Show(this, viewers, controllers);
   }
   bool SetConnected(bool connected) { return roster_->SetConnected(this, connected); }
+  void NotifyInputActivity() noexcept { roster_->NotifyInputActivity(); }
   void Hide() noexcept override { roster_->Hide(this); }
 
  private:
@@ -734,12 +743,19 @@ class WorkerTransportSink final : public macos::MacosTransportCallbackSink {
   void ReleaseInputOfSilentViewer(std::int64_t now_ms);
   void PollClipboardUpdate(const rd::common::TransportTime& now);
   // Unlock: the loop owns the socket, so the sink only asks it to send.
-  void SetUnlockRequester(std::function<bool(bool reveal)> requester) {
+  void SetUnlockRequester(
+      std::function<bool(bool reveal, std::uint64_t* out_request_id)>
+          requester) {
     unlock_requester_ = std::move(requester);
   }
+  void SetUnlockConfigured(bool configured) noexcept {
+    (void)unlock_state_.ApplyConfigured(configured);
+  }
+  void CancelPendingUnlock() noexcept { unlock_state_.CancelPending(); }
   // A reply from the daemon. `secret` is revealed only for a requested unlock
-  // and is wiped here after it has been typed.
-  void OnUnlockReply(bool configured, std::string sign_in);
+  // matching `pending_request_id` and is wiped here after it has been typed.
+  void OnUnlockReply(std::uint64_t request_id, bool configured,
+                     std::string sign_in);
   // Worker-loop tick: after typing the stored sign-in secret, watch for the
   // lock to end within the success window and report it once.
   void ObserveTypedUnlock();
@@ -749,7 +765,10 @@ class WorkerTransportSink final : public macos::MacosTransportCallbackSink {
                        rd::common::QualityTarget target) override;
   void OnTerminal(rd::common::TransportTerminalReason reason) override;
   [[nodiscard]] bool terminal() const noexcept { return terminal_.load(); }
-  [[nodiscard]] bool unlock_pending() const noexcept { return unlock_pending_; }
+  [[nodiscard]] std::optional<std::uint64_t> pending_unlock_request_id()
+      const noexcept {
+    return unlock_state_.pending_request_id;
+  }
  public:
   struct AudioMailbox {
     std::mutex mutex;
@@ -831,13 +850,8 @@ class WorkerTransportSink final : public macos::MacosTransportCallbackSink {
   std::vector<std::function<void()>> events_;
   std::array<int, 2> wake_{-1, -1};
   std::mutex quality_mutex_;
-  bool unlock_configured_ = false;
-  bool unlock_pending_ = false;
-  bool unlock_typed_ = false;
-  std::int64_t unlock_typed_at_ms_ = 0;
-  bool typed_unlock_succeeded_ = false;
-  std::vector<std::int64_t> unlock_attempts_ms_;
-  std::function<bool(bool)> unlock_requester_;
+  macos::RouteUnlockState unlock_state_;
+  std::function<bool(bool, std::uint64_t*)> unlock_requester_;
   std::optional<
       std::pair<rd::common::TransportCallbackStamp, rd::common::QualityTarget>>
       pending_quality_target_;
@@ -1097,6 +1111,16 @@ void DisclosureSupervisor::Terminate() noexcept {
   generation_ = 0;
   viewers_ = 0;
   controllers_ = 0;
+  last_activity_signal_ms_ = 0;
+}
+
+void DisclosureSupervisor::NotifyInputActivity() noexcept {
+  if (child_ <= 0) return;
+  const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now_ms - last_activity_signal_ms_ < 120) return;
+  last_activity_signal_ms_ = now_ms;
+  (void)::kill(child_, SIGUSR1);
 }
 
 bool DisclosureSupervisor::Drain(
@@ -1767,7 +1791,7 @@ bool WorkerTransportSink::EmitStatus() {
       std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                   macos::kNativeSessionStateLocked) == 0;
   root["signInScreen"] = on_lock_screen;
-  root["unlockAvailable"] = on_lock_screen && unlock_configured_;
+  root["unlockAvailable"] = on_lock_screen && unlock_state_.configured;
   root["peerConnected"] = connected;
   root["dataChannelsReady"] = channels_ready;
   root["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
@@ -1798,13 +1822,13 @@ bool WorkerTransportSink::EmitStatus() {
     else
       root["inputBlocked"] = imcodes::rd::kInputBlockedInputUnavailable;
   }
-  if (typed_unlock_succeeded_)
+  if (unlock_state_.typed_succeeded)
     root["autoUnlockSucceeded"] = true;
   return emitter_->Emit(root);
 }
 
 void WorkerTransportSink::ObserveTypedUnlock() {
-  if (!unlock_typed_)
+  if (!unlock_state_.typed)
     return;
   const std::int64_t now_ms = SampleNow().monotonic_ms;
   // Only a signed-in console counts as unlocked; an inactive console (another
@@ -1812,16 +1836,16 @@ void WorkerTransportSink::ObserveTypedUnlock() {
   const bool locked =
       std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                   macos::kNativeSessionStateActiveUnlocked) != 0;
-  if (imcodes::rd::IsTypedUnlockSuccess(true, locked, true, unlock_typed_at_ms_,
-                                       now_ms)) {
-    unlock_typed_ = false;
-    if (!typed_unlock_succeeded_) {
-      typed_unlock_succeeded_ = true;
+  if (imcodes::rd::IsTypedUnlockSuccess(true, locked, true,
+                                       unlock_state_.typed_at_ms, now_ms)) {
+    unlock_state_.typed = false;
+    if (!unlock_state_.typed_succeeded) {
+      unlock_state_.typed_succeeded = true;
       (void)EmitStatus();
     }
-  } else if (now_ms - unlock_typed_at_ms_ >
+  } else if (now_ms - unlock_state_.typed_at_ms >
              imcodes::rd::kTypedUnlockWindowMs) {
-    unlock_typed_ = false;
+    unlock_state_.typed = false;
   }
 }
 
@@ -1904,30 +1928,48 @@ void WorkerTransportSink::OnQualityTarget(
   pending_quality_target_ = std::make_pair(stamp, target);
 }
 
-void WorkerTransportSink::OnUnlockReply(bool configured, std::string sign_in) {
-  const bool changed = configured != unlock_configured_;
-  unlock_configured_ = configured;
-  if (!sign_in.empty()) {
+void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
+                                        bool configured, std::string sign_in) {
+  const rd::common::TransportTime now = SampleNow();
+  const auto authority =
+      emitter_ != nullptr ? emitter_->SnapshotAuthority() : std::nullopt;
+  const bool has_control_authority =
+      !terminal() &&
+      authority.has_value() &&
+      authority->mode == imcodes::rd::kControlMode &&
+      session_ != nullptr &&
+      session_->state() == rd::common::SessionState::kControlling;
+  const int current_input_epoch =
+      authority.has_value() ? authority->input_epoch : -1;
+  const bool authority_alive =
+      !terminal() &&
+      authority.has_value() &&
+      now.unix_ms < authority->expires_at_ms &&
+      now.unix_ms < authority->lease_expires_at_ms;
+  if (terminal()) {
+    unlock_state_.CancelPending();
+  }
+  const bool on_lock_screen =
+      std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
+                  macos::kNativeSessionStateLocked) == 0;
+  bool changed = false;
+  const macos::UnlockReplyResolution resolution =
+      unlock_state_.ResolveUnlockReply(
+          request_id, configured, !sign_in.empty(), has_control_authority,
+          current_input_epoch, authority_alive, on_lock_screen, &changed);
+  // Typed only for a request_id this route asked for, only while the same
+  // control authority epoch and lease hold, and only if the Mac is locked.
+  if (resolution == macos::UnlockReplyResolution::kTypeSecret) {
     std::string decoded;
-    const bool pending = unlock_pending_;
-    unlock_pending_ = false;
-    const bool on_lock_screen =
-        std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
-                    macos::kNativeSessionStateLocked) == 0;
-    // Typed only for an unlock this worker asked for, and only if the Mac is
-    // still locked: a secret typed into an unlocked desktop would land in
-    // whatever window has focus.
-    if (pending && on_lock_screen && macos::DecodeBase64Url(sign_in, &decoded)) {
+    if (macos::DecodeBase64Url(sign_in, &decoded)) {
       TypeSignIn(decoded);
       std::cerr << "macos_remote_desktop_worker_unlock_typed\n";
-      unlock_typed_ = true;
-      unlock_typed_at_ms_ = SampleNow().monotonic_ms;
+      unlock_state_.typed = true;
+      unlock_state_.typed_at_ms = now.monotonic_ms;
     }
     WipeString(&decoded);
-    WipeString(&sign_in);
-  } else if (unlock_pending_) {
-    unlock_pending_ = false;
   }
+  WipeString(&sign_in);
   if (changed)
     (void)EmitStatus();
 }
@@ -2248,22 +2290,35 @@ void WorkerTransportSink::HandleDataChannelMessage(
                                   *message.control.display_id);
       }
     } else if (kind == "unlock") {
+      if (authority->mode != imcodes::rd::kControlMode ||
+          session_->state() != rd::common::SessionState::kControlling) {
+        (void)SendControlRejected(kind, imcodes::rd::kRejectNotPermitted);
+        return;
+      }
       // Same bounds as Windows: only on the lock screen, only with a stored
       // secret, one attempt in flight, at most ten a minute.
-      const std::int64_t now_ms = SampleNow().monotonic_ms;
-      std::erase_if(unlock_attempts_ms_, [now_ms](std::int64_t at) {
+      const rd::common::TransportTime now = SampleNow();
+      const std::int64_t now_ms = now.monotonic_ms;
+      if (now.unix_ms >= authority->expires_at_ms ||
+          now.unix_ms >= authority->lease_expires_at_ms) {
+        (void)SendControlRejected(kind, imcodes::rd::kRejectNotPermitted);
+        return;
+      }
+      std::erase_if(unlock_state_.attempts_ms, [now_ms](std::int64_t at) {
         return now_ms - at >= 60'000;
       });
       const bool on_lock_screen =
           std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                       macos::kNativeSessionStateLocked) == 0;
-      if (!on_lock_screen || !unlock_configured_ || unlock_pending_ ||
-          unlock_attempts_ms_.size() >= 10 || !unlock_requester_ ||
-          !unlock_requester_(true)) {
+      std::uint64_t request_id = 0;
+      if (!on_lock_screen || !unlock_state_.configured ||
+          unlock_state_.pending_request_id.has_value() ||
+          unlock_state_.attempts_ms.size() >= 10 || !unlock_requester_ ||
+          !unlock_requester_(true, &request_id)) {
         (void)SendControlRejected(kind, imcodes::rd::kRejectUnlockUnavailable);
       } else {
-        unlock_attempts_ms_.push_back(now_ms);
-        unlock_pending_ = true;
+        unlock_state_.BeginManualAttempt(request_id, authority->input_epoch,
+                                         now_ms);
       }
       accepted = true;
     }
@@ -2271,6 +2326,11 @@ void WorkerTransportSink::HandleDataChannelMessage(
 
   if (!accepted || !activity())
     return;
+  if (disclosure_ != nullptr &&
+      (message.kind == imcodes::rd::DataChannelMessageKind::kPointer ||
+       message.kind == imcodes::rd::DataChannelMessageKind::kKeyboard)) {
+    disclosure_->NotifyInputActivity();
+  }
   if (acknowledge)
     (void)SendInputAck(message.correlation.sequence);
 }
@@ -2386,11 +2446,18 @@ class SessionSeamAdapter final : public macos::HostCommandSessionSeam {
                                       {now_unix_ms, now_monotonic_ms})) {
       return false;
     }
+    const int previous_input_epoch = authority_.input_epoch;
     authority_ = bound;
     if (emitter_ != nullptr)
       emitter_->BindAuthority(authority_);
-    if (transport_sink_ != nullptr)
+    if (transport_sink_ != nullptr) {
+      if (bound.mode != imcodes::rd::kControlMode ||
+          bound.input_epoch != previous_input_epoch ||
+          session_->state() != rd::common::SessionState::kControlling) {
+        transport_sink_->CancelPendingUnlock();
+      }
       (void)transport_sink_->RefreshStatus();
+    }
     return true;
   }
 
@@ -2398,6 +2465,8 @@ class SessionSeamAdapter final : public macos::HostCommandSessionSeam {
     if (!Matches(imcodes::rd::BindOmittedAuthorityFields(authority_, authority))
         || session_ == nullptr)
       return false;
+    if (transport_sink_ != nullptr)
+      transport_sink_->CancelPendingUnlock();
     session_->Stop();
     active_ = false;
     if (emitter_ != nullptr)
@@ -2587,6 +2656,7 @@ class WorkerRouteTable final : public macos::HostCommandSessionSeam {
       out.push_back(route.get());
     return out;
   }
+  [[nodiscard]] WorkerRoute* spare() const noexcept { return spare_.get(); }
   [[nodiscard]] std::vector<macos::MacosRemoteDesktopSession*> sessions()
       const {
     std::vector<macos::MacosRemoteDesktopSession*> out;
@@ -3048,14 +3118,22 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
                                        kDaemonDisplayTimeoutMs);
   std::uint64_t display_nonce = 0;
 
+  std::optional<bool> cached_unlock_configured;
+  std::int64_t last_unlock_query_ms = -60'000;
   std::uint64_t unlock_request_id = 0;
-  const auto send_unlock_request = [&](bool reveal) {
+  const auto send_unlock_request = [&](bool reveal,
+                                       std::uint64_t* out_request_id = nullptr) {
     std::string frame;
-    if (!macos::BuildUnlockRequestFrame(context.worker_generation,
-                                        ++unlock_request_id, reveal, &frame)) {
+    const std::uint64_t request_id = ++unlock_request_id;
+    if (!macos::BuildUnlockRequestFrame(context.worker_generation, request_id,
+                                        reveal, &frame)) {
       return false;
     }
-    return host_emitter.WriteRaw(frame);
+    if (!host_emitter.WriteRaw(frame))
+      return false;
+    if (out_request_id != nullptr)
+      *out_request_id = request_id;
+    return true;
   };
 
   // One viewer's own composition: its peer connection, capture stream,
@@ -3250,6 +3328,9 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
                       route->disclosure.get());
     route->sink->BindVideo(route->media_binder->raw_video(), video_log);
     route->sink->SetUnlockRequester(send_unlock_request);
+    if (cached_unlock_configured.has_value()) {
+      route->sink->SetUnlockConfigured(*cached_unlock_configured);
+    }
     SessionSeamAdapter::ReadinessAttestor readiness_attestor;
     if (session_binding.session_type == macos::kSessionTypeLoginWindow) {
       if (!authenticated_peer.has_value()) {
@@ -3286,6 +3367,11 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
     route.negotiation_started_ms = SampleNow().monotonic_ms;
     if (privacy_shielded)
       route.session->SetPrivacyShield(true);
+    if (cached_unlock_configured.has_value()) {
+      route.sink->SetUnlockConfigured(*cached_unlock_configured);
+    }
+    last_unlock_query_ms = route.negotiation_started_ms;
+    (void)send_unlock_request(false);
   });
   // The first route is composed now, before anyone asks, exactly as the
   // single-viewer worker always was: the first viewer waits for nothing.
@@ -3336,7 +3422,6 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
   // that DID start but got stuck) while never arming for a worker nothing has
   // ever addressed.
   constexpr std::int64_t kConnectionEstablishTimeoutMs = 60'000;
-  std::int64_t last_unlock_query_ms = -60'000;
   // A lifted shield is proven by a real frame encoded after the lift; the
   // reply waits for it.
   struct PendingPrivacyRelease {
@@ -3375,6 +3460,7 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
       bool ended = false;
       for (WorkerRoute* route : routes.live()) {
         if (route->sink->terminal()) {
+          route->sink->CancelPendingUnlock();
           routes.Retire(route);
           ended = true;
         }
@@ -3561,16 +3647,28 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
           running = false;
           break;
         }
-        // The stored sign-in goes to the one route that asked for it; the
-        // others learn only whether one is configured.
+        cached_unlock_configured = reply.configured;
+        if (WorkerRoute* spare = routes.spare(); spare != nullptr) {
+          spare->sink->SetUnlockConfigured(reply.configured);
+        }
+        // The stored sign-in goes strictly to the route whose pending
+        // request_id matches reply.request_id; config-only replies update
+        // configured without clearing an unrelated in-flight manual attempt.
         bool delivered = false;
         for (WorkerRoute* route : routes.live()) {
-          if (!delivered && route->sink->unlock_pending()) {
+          if (route->sink->terminal()) {
+            route->sink->CancelPendingUnlock();
+            continue;
+          }
+          if (!delivered &&
+              route->sink->pending_unlock_request_id() ==
+                  std::optional<std::uint64_t>(reply.request_id)) {
             delivered = true;
-            route->sink->OnUnlockReply(reply.configured,
+            route->sink->OnUnlockReply(reply.request_id, reply.configured,
                                        std::move(reply.sign_in_base64url));
           } else {
-            route->sink->OnUnlockReply(reply.configured, std::string());
+            route->sink->OnUnlockReply(reply.request_id, reply.configured,
+                                       std::string());
           }
         }
         WipeString(&reply.sign_in_base64url);

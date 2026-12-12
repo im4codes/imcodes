@@ -114,6 +114,7 @@ export function ExpandableTaskObjective(props: {
         <button
           type="button"
           class="expandable-task-objective-toggle"
+          data-copy-ignore="true"
           aria-expanded={expanded}
           aria-controls={textId}
           aria-label={action}

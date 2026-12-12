@@ -197,7 +197,7 @@ export function DelegationClaimBadge({ metadata, liveAssignmentStatuses, message
               to be quoted back exactly when something has gone wrong.
             */}
             <details class="delegation-claim-diagnostics" data-delegation-field="diagnostics">
-              <summary>{t('delegation.claim.diagnostics', 'Diagnostics')}</summary>
+              <summary data-copy-ignore="true">{t('delegation.claim.diagnostics', 'Diagnostics')}</summary>
               <span class="delegation-claim-id" data-delegation-field="dispatchId">
                 {t('delegation.claim.dispatch_id', 'Dispatch ID')}
                 {': '}

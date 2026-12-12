@@ -81,7 +81,7 @@ describe('usage sync worker', () => {
         method: 'POST',
         headers: expect.objectContaining({
           Authorization: 'Bearer secret-token',
-          'x-server-id': 'server_1',
+          'X-Server-Id': 'server_1',
         }),
       }),
     );

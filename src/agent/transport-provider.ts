@@ -24,7 +24,9 @@ import type { TransportAttachment } from '../../shared/transport-attachments.js'
 import type { LocalAuthContext } from './local-auth-context.js';
 import type { MemoryMcpProviderStatusView } from '../../shared/memory-ws.js';
 import type { DshLlmConfig } from '../../shared/deepseek-harness.js';
+import type { HermesPresetConfig, HermesPresetRouteSnapshot } from '../../shared/hermes-agent.js';
 import type { PiLlmConfig } from '../../shared/pi-agent.js';
+import type { KimiLlmConfig } from '../../shared/cc-presets.js';
 import type {
   AgentDelegationActiveNotificationMode,
   AgentDelegationNotificationResult,
@@ -248,6 +250,8 @@ export interface ProviderCapabilities {
   multiTurn: boolean;
   /** Provider can accept file/image attachments in send(). */
   attachments: boolean;
+  /** Provider persists and applies `createSession({ systemPrompt })` across turns natively. */
+  sessionSystemPrompt?: boolean;
   /** Provider supports configurable reasoning/thinking effort. */
   reasoningEffort?: boolean;
   /**
@@ -280,6 +284,9 @@ export interface ProviderCapabilities {
    * host supervised work.
    */
   nativeAgentAdmission: NativeAgentAdmissionMode;
+  /** True ONLY when this provider strictly isolates turn-injected preambles (`messagePreamble`)
+   *  so one actor's private context never persists into another actor's later turns on the same session. */
+  actorHistoryIsolation?: boolean;
 }
 
 export interface ProviderDelegationNotification {
@@ -329,6 +336,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   projectName?: string;
   /** Runtime-bound server id for daemon-dependent managed MCP tools. */
   serverId?: string;
+  /** Authenticated account owner identity for managed Skill bindings. */
+  trustedOwnerId?: string;
   /** Exact provider identity injected into managed MCP authorization context. */
   providerId?: string;
   /** Force a brand-new provider conversation; do not reuse provider-side continuity. */
@@ -351,6 +360,12 @@ export interface SessionConfig extends SessionIncognitoConfig {
   systemPrompt?: string;
   /** Resolved user/project/session Agent identity contract; stable and prefix-cacheable. */
   identityPrompt?: string;
+  /** Non-protected plain baseline of `identityPrompt` used on last-hop ACL revocation fallback. */
+  identityPlainPrompt?: string;
+  /** Opaque authorization snapshot bound to `identityPrompt`. */
+  identityAuthSnapshot?: import('../daemon/session-identity-resolver.js').IdentityAuthorizationSnapshot | null;
+  /** Ephemeral launch credential bridging pre-upsert identity resolution during launch/restart. */
+  identityLaunchToken?: string;
   /** Resolved shared-context namespace for the live send path. */
   contextNamespace?: ProviderContextPayload['authority']['namespace'];
   /** Diagnostics describing how the runtime namespace was derived. */
@@ -376,21 +391,51 @@ export interface SessionConfig extends SessionIncognitoConfig {
   llm?: DshLlmConfig;
   /** Pi coding-agent custom provider route, supplied only to the child process. */
   piLlm?: PiLlmConfig;
+  /** Kimi CLI ACP custom provider route, materialized into an isolated 0600 share config. */
+  kimiLlm?: KimiLlmConfig;
+  /** Hermes Agent CC Preset route, materialized without secrets into a scoped HERMES_HOME. */
+  hermesPreset?: HermesPresetConfig;
   /** Parent session key for sub-sessions. */
   parentSessionKey?: string;
   /** If binding to an already-existing remote session, use this key directly. */
   bindExistingKey?: string;
   /** Provider-specific durable conversation/session identifier used for resume. */
   resumeId?: string;
+  /** Known OpenCode backend owner (`v1-cli`, `v2-cli`, `embedded`) for deterministic resume routing. */
+  openCodeStorageOwner?: 'v1-cli' | 'v2-cli' | 'embedded';
   /** Reasoning/thinking effort for future turns. */
   effort?: TransportEffortLevel;
   /** Skip the sessions.create RPC — session already exists on provider (auto-sync bind). */
   skipCreate?: boolean;
+  /** When true, fail explicitly instead of silently starting a fresh conversation if resume fails. */
+  strictResume?: boolean;
   /** When true, the runtime must NOT re-inject startup memory on the next turn
    *  (session is being restored or restarted without /clear; the provider
    *  already received startup memory in a prior run). The runtime still emits
    *  the timeline status card so the UI knows it was deliberately skipped. */
   startupMemoryAlreadyInjected?: boolean;
+  /** Independent of `startupMemoryAlreadyInjected`: when true, Cloud Skill Docs
+   *  index has already been delivered in a prior run of this provider conversation
+   *  and skips re-injection unless invalidated by an epoch change or compaction. */
+  cloudSkillDocsAlreadyDelivered?: boolean;
+  /** Last delivered Cloud Skill Docs rendered fingerprint (paired with `cloudSkillDocsAlreadyDelivered`). */
+  cloudSkillDocsDeliveredFingerprint?: string;
+  /** Last delivered/verified Cloud Skill Docs cache epoch (paired with `cloudSkillDocsAlreadyDelivered`). */
+  cloudSkillDocsDeliveredEpoch?: string;
+  /** Epoch ms when Cloud Skill Docs state was last verified with server/cache. */
+  cloudSkillDocsLastVerifiedAt?: number;
+  /** Canonical actor/session key for the legacy top-level delivered Cloud Skill Docs fields. */
+  cloudSkillDocsDeliveredActorKey?: string;
+  /** True when the last delivered Cloud Skill Docs catalog was non-empty. */
+  cloudSkillDocsDeliveredHadNonEmpty?: boolean;
+  /** Per-actor persisted Cloud Skill Docs delivery state restored across daemon restarts. */
+  cloudSkillDocsActorStates?: Record<string, import('../../shared/cloud-docs.js').CloudSkillDocsActorDeliveryState>;
+  /** True when the restored persistent thread has previously hosted participant or mixed turns. */
+  cloudSkillDocsSharedHistory?: boolean;
+  /** True once actor_private Cloud Skill Docs have entered this persistent provider thread. */
+  cloudSkillDocsPrivateInThread?: boolean;
+  /** Persistent thread Cloud Skill Docs scope (visibility/audienceDigest/itemIds) for contraction & audience rotation. */
+  cloudSkillDocsThreadScope?: import('../../shared/cloud-docs.js').CloudSkillDocsThreadScope;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }
@@ -484,8 +529,12 @@ export interface ApprovalRequest {
 export interface SessionInfoUpdate extends SessionContextBootstrapState {
   /** Durable session/thread identifier used for restoring continuity. */
   resumeId?: string;
+  /** Known OpenCode backend owner (`v1-cli`, `v2-cli`, `embedded`) when established by provider create/restore. */
+  openCodeStorageOwner?: 'v1-cli' | 'v2-cli' | 'embedded';
   /** Human-readable active model identifier, if known. */
   model?: string;
+  /** Non-secret route snapshot from the running Hermes delegate confirming the model switch. */
+  hermesRouteSnapshot?: HermesPresetRouteSnapshot;
   /** Human-readable plan label, if known. */
   planLabel?: string;
   /** Human-readable quota summary label, if known. */
@@ -520,6 +569,17 @@ export interface ProviderStatusUpdate {
   status: string | null;
   /** Human-readable label shown in the footer/status line. Null clears the label. */
   label?: string | null;
+  /**
+   * Explicit outcome of a provider-reported compaction bracket when the SDK
+   * exposes it (`committed` invalidates runtime injection caches even if the
+   * turn later fails/cancels; `failed` clears optimistic compacting state).
+   */
+  compactionOutcome?: 'committed' | 'failed';
+  /**
+   * Set when the provider verified this `compactionOutcome === 'committed'`
+   * against the active session, connection generation, and tracked compaction ID.
+   */
+  compactionSessionVerified?: boolean;
 }
 
 /** Evidence passed from a transport runtime to a provider rollout backstop. */
@@ -592,9 +652,21 @@ export interface ToolExecutionRequest {
   input: unknown;
   cwd?: string;
   toolUseId?: string;
+  description?: string;
+  inputPreview?: string;
+  providerSessionId?: string;
+  dispatchId?: number | null;
 }
 export type ToolExecutionGuardDecision = { allow: true } | { allow: false; reason: string };
-export type ToolExecutionGuard = (providerSessionId: string, request: ToolExecutionRequest) => ToolExecutionGuardDecision;
+export type ToolExecutionGuard = (
+  providerSessionId: string,
+  request: ToolExecutionRequest,
+) => ToolExecutionGuardDecision | Promise<ToolExecutionGuardDecision>;
+
+export interface ProviderActiveWorkSnapshotOptions {
+  /** When true, sample external background task log/progress sources (diagnostic/health-poll paths only). */
+  sampleBackgroundProgress?: boolean;
+}
 
 export interface TransportProvider {
   /** Unique stable identifier for this provider implementation (e.g. 'openclaw', 'minimax'). */
@@ -688,13 +760,22 @@ export interface TransportProvider {
    */
   onError(cb: (sessionId: string, error: ProviderError) => void): () => void;
 
+  /** True when the session currently has an unanswered interactive question waiting on user input. */
+  hasPendingQuestion?(sessionId: string): boolean;
+
   /**
    * Strongly-typed active-work snapshot for lifecycle gating.
    * This is separate from provider diagnostics: diagnostics are debug JSON,
    * while this snapshot is a small contract that runtimes may use to defer
    * clean idle/queue drain while provider-owned tool or background work is open.
    */
-  getActiveWorkSnapshot?(sessionId: string): ProviderActiveWorkSnapshot | null;
+  getActiveWorkSnapshot?(sessionId: string, options?: ProviderActiveWorkSnapshotOptions): ProviderActiveWorkSnapshot | null;
+
+  /**
+   * Effective provider-side session admission/RPC timeout budget in ms, when
+   * bounded (e.g. ACP session/new, loadSession, resumeSession).
+   */
+  getSessionRpcTimeoutMs?(): number;
 
   /**
    * Create a new session on the provider.
@@ -737,6 +818,13 @@ export interface TransportProvider {
    * honour a refusal; the others rely on the daemon's after-the-fact report.
    */
   setToolExecutionGuard?(guard: ToolExecutionGuard): void;
+
+  /**
+   * Optional resolver indicating whether a provider route's active turn currently
+   * belongs to a shared participant lacking host authority. When true, guard
+   * evaluation errors fail closed instead of falling back to allow.
+   */
+  setParticipantTurnResolver?(resolver: (providerSessionId: string) => boolean): void;
 
   /**
    * Install the daemon's fence resolver: does the IM.codes session served by
@@ -825,6 +913,13 @@ export interface TransportProvider {
   listSessions?(options?: RemoteSessionListOptions): Promise<RemoteSessionInfo[]>;
 
   /**
+   * Optional runtime check indicating whether the provider can enumerate
+   * sessions right now. Returning false triggers permanent unbound restore
+   * backoff rather than treating missing session discovery as transient.
+   */
+  canListSessions?(): boolean;
+
+  /**
    * Return the list of models available for this provider.
    *
    * Providers that support a model picker MUST implement this method.
@@ -848,6 +943,12 @@ export interface TransportProvider {
    * user text, API keys, environment variables, or raw MCP configuration.
    */
   getSessionDiagnostics?(sessionId: string): Record<string, unknown> | null;
+
+  /**
+   * Return effective per-session capability overrides (such as dynamically
+   * advertised slash commands for `/compact`), falling back to `this.capabilities`.
+   */
+  getSessionCapabilities?(sessionId: string): Partial<ProviderCapabilities> | null | undefined;
 }
 
 /** A single model entry returned by listModels(). */
@@ -865,6 +966,8 @@ export interface ProviderModelList {
   defaultModel?: string;
   /** True when the provider is authenticated and returned real model data. */
   isAuthenticated?: boolean;
+  /** Origin of `models` when a provider falls back to a bundled static catalog. */
+  modelCatalogSource?: 'live' | 'static-fallback';
   /** Human-readable probe error — shown in the picker when models is empty. */
   error?: string;
 }

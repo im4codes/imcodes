@@ -64,10 +64,14 @@ webhookRoutes.post('/:platform/:botId', async (c) => {
     config: decryptedConfig,
   };
 
+  const cloneRawRequest = (): Request => (
+    typeof c.req.raw.clone === 'function' ? c.req.raw.clone() : c.req.raw
+  );
+
   // Verify signature / token using per-bot credentials
   let verified: boolean;
   try {
-    verified = await handler.verifyInbound(c.req.raw, botConfig);
+    verified = await handler.verifyInbound(cloneRawRequest(), botConfig);
   } catch (err) {
     logger.error({ platform, botId, err }, 'verifyInbound threw');
     return c.json({ error: 'verification_error' }, 500);
@@ -81,7 +85,7 @@ webhookRoutes.post('/:platform/:botId', async (c) => {
   // Normalize to canonical InboundMessage
   let msg;
   try {
-    msg = await handler.normalizeInbound(c.req.raw, botConfig);
+    msg = await handler.normalizeInbound(cloneRawRequest(), botConfig);
   } catch (err) {
     logger.error({ platform, botId, err }, 'normalizeInbound threw');
     return c.json({ error: 'normalization_error' }, 400);
@@ -92,9 +96,17 @@ webhookRoutes.post('/:platform/:botId', async (c) => {
     return c.json({ type: 1 }); // Discord PONG
   }
   if (platform === 'feishu' && msg.channelId === 'challenge') {
-    const bodyText = await c.req.raw.clone().text().catch(() => '{}');
-    const body = JSON.parse(bodyText) as { challenge?: string };
-    return c.json({ challenge: body.challenge ?? '' });
+    const rawChallenge = (msg.raw as { challenge?: unknown } | undefined)?.challenge;
+    if (typeof rawChallenge === 'string') {
+      return c.json({ challenge: rawChallenge });
+    }
+    try {
+      const bodyText = await cloneRawRequest().text();
+      const body = bodyText ? (JSON.parse(bodyText) as { challenge?: unknown }) : {};
+      return c.json({ challenge: typeof body.challenge === 'string' ? body.challenge : '' });
+    } catch {
+      return c.json({ challenge: '' });
+    }
   }
 
   // Rate limit check (per user, 10 messages per 60s)

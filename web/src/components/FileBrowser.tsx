@@ -31,6 +31,7 @@ import {
 import { FileBrowserListHeader, FileBrowserListToolbar } from './FileBrowserListChrome.js';
 import { useNodeGroupsNav } from './node-groups-nav.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
+import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import {
   areFsPathsEqual,
   buildChildFsPath,
@@ -66,6 +67,7 @@ import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
+import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
 const FilePreviewPane = lazy(() => import('./FilePreviewPane.js'));
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
@@ -92,6 +94,7 @@ import {
   type DirectPreviewDownloadDestination,
 } from '../direct-file-transfer.js';
 import { isElectronPcAppRuntime } from '../download-destination.js';
+import { isServerR2RelayEnabled, subscribeR2RelayState } from '../r2-relay-preference.js';
 import { createDownloadTransferWiring } from '../download-transfer-wiring.js';
 import {
   beginDownloadTransfer,
@@ -751,6 +754,13 @@ export function FileBrowser({
   // value without a declaration-order or stale-closure problem.
   const navigateToRef = useRef<(path: string) => void>(() => {});
   const pickingDownloadDestinationRef = useRef(false);
+  const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
+  useEffect(() => {
+    setR2RelayAvailable(isServerR2RelayEnabled());
+    return subscribeR2RelayState(() => {
+      setR2RelayAvailable(isServerR2RelayEnabled());
+    });
+  }, []);
   const currentLabelRef = useRef(currentLabel);
   useEffect(() => { currentLabelRef.current = currentLabel; }, [currentLabel]);
   // The last root-level location a fetch actually resolved -- distinct from
@@ -787,7 +797,7 @@ export function FileBrowser({
   const [showHidden, setShowHidden] = useState(DEFAULT_SHOW_HIDDEN_FILES);
   const [preview, setPreview] = useState<FileBrowserPreviewState>(() => initialPreview ?? { status: 'idle' });
   const previewRef = useRef<FileBrowserPreviewState>(preview);
-  useEffect(() => { previewRef.current = preview; }, [preview]);
+  previewRef.current = preview;
   const [showDiff, setShowDiff] = useState(() => {
     if (initialPreview?.status === 'ok' && initialPreview.diffHtml && autoPreviewPreferDiff) return true;
     return false;
@@ -805,6 +815,72 @@ export function FileBrowser({
   // path so rapidly switching between previews never shows a stale "Copied!"
   // badge on a file that wasn't the one the user copied.
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [breadcrumbExpanded, setBreadcrumbExpanded] = useState(false);
+  type FileBrowserConfirmScope = {
+    ws: WsClient;
+    serverId?: string;
+    sessionName?: string;
+    scopedSessionName?: string;
+    rootPath: string;
+  };
+  type FileBrowserPendingConfirm = {
+    scope: FileBrowserConfirmScope;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  };
+  const [pendingConfirm, setPendingConfirm] = useState<FileBrowserPendingConfirm | null>(null);
+  const pendingConfirmRef = useRef<FileBrowserPendingConfirm | null>(null);
+  pendingConfirmRef.current = pendingConfirm;
+  const declinedAutoPreviewPathRef = useRef<string | null>(null);
+  const confirmScopeRef = useRef<FileBrowserConfirmScope>({
+    ws,
+    serverId,
+    sessionName,
+    scopedSessionName,
+    rootPath: startPath,
+  });
+  confirmScopeRef.current = {
+    ws,
+    serverId,
+    sessionName,
+    scopedSessionName,
+    rootPath: startPath,
+  };
+  const matchesConfirmScope = useCallback((scope: FileBrowserConfirmScope) => {
+    const live = confirmScopeRef.current;
+    return (
+      scope.ws === live.ws
+      && scope.serverId === live.serverId
+      && scope.sessionName === live.sessionName
+      && scope.scopedSessionName === live.scopedSessionName
+      && scope.rootPath === live.rootPath
+    );
+  }, []);
+  const openConfirmDialog = useCallback((opts: Omit<FileBrowserPendingConfirm, 'scope'>) => {
+    const capturedScope = { ...confirmScopeRef.current };
+    const next: FileBrowserPendingConfirm = {
+      scope: capturedScope,
+      message: opts.message,
+      confirmLabel: opts.confirmLabel,
+      danger: opts.danger,
+      onCancel: opts.onCancel,
+      onConfirm: () => {
+        if (!matchesConfirmScope(capturedScope)) return;
+        opts.onConfirm();
+      },
+    };
+    pendingConfirmRef.current = next;
+    setPendingConfirm(next);
+  }, [matchesConfirmScope]);
+  const dismissConfirmDialog = useCallback(() => {
+    const current = pendingConfirmRef.current;
+    pendingConfirmRef.current = null;
+    setPendingConfirm(null);
+    current?.onCancel?.();
+  }, []);
 
   // Editor state (logic lives in FileEditor component)
   const [isEditing, setIsEditing] = useState(() => {
@@ -816,8 +892,39 @@ export function FileBrowser({
   const [editDirty, setEditDirty] = useState(false);
   const [editContent, setEditContent] = useState('');
   const editDirtyRef = useRef(false);
-  // Keep ref in sync with state
-  useEffect(() => { editDirtyRef.current = editDirty; }, [editDirty]);
+  const editContentRef = useRef(editContent);
+  editContentRef.current = editContent;
+  // Keep refs in sync immediately so fast in-flight edits and saves do not observe stale values
+  useEffect(() => {
+    editDirtyRef.current = editDirty;
+    if (!editDirty) declinedAutoPreviewPathRef.current = null;
+  }, [editDirty]);
+  // Invalidate any pending confirmation when socket, server/session scope, root path, or auto-preview target changes.
+  useEffect(() => {
+    pendingConfirmRef.current = null;
+    setPendingConfirm(null);
+    declinedAutoPreviewPathRef.current = null;
+  }, [ws, serverId, sessionName, scopedSessionName, startPath, autoPreviewPath]);
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editDirtyRef.current = dirty;
+    setEditDirty(dirty);
+  }, []);
+  const handleEditorContentChange = useCallback((next: string) => {
+    editContentRef.current = next;
+    setEditContent(next);
+  }, []);
+  const applyEditorSave = useCallback((newMtime: number | undefined, savedContent: string, targetPath: string) => {
+    const activePreview = previewRef.current;
+    if (activePreview.status === 'ok' && activePreview.path === targetPath) {
+      if (typeof newMtime === 'number' && newMtime > 0) setOriginalMtime(newMtime);
+      const dirtyNow = editContentRef.current !== savedContent;
+      editDirtyRef.current = dirtyNow;
+      setEditDirty(dirtyNow);
+    }
+    setPreview((prev) => prev.status === 'ok' && prev.path === targetPath
+      ? { ...prev, content: savedContent, diff: undefined, diffHtml: undefined }
+      : prev);
+  }, []);
   const [originalMtime, setOriginalMtime] = useState<number | undefined>(undefined);
   // Message handlers registered by FileEditor
   const editorMsgHandlers = useRef(new Set<(msg: ServerMessage) => void>());
@@ -950,10 +1057,13 @@ export function FileBrowser({
     void prewarmOnlyOfficeComponents();
   }, [externalShareToken, mode, serverId, activeSharedDocServerId]);
 
+  const pendingHandleReadCleanupsRef = useRef(new Set<() => void>());
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      for (const cancel of [...pendingHandleReadCleanupsRef.current]) cancel();
+      pendingHandleReadCleanupsRef.current.clear();
       pendingRef.current.clear();
       pendingReadRef.current.clear();
       pendingGitStatusRef.current.clear();
@@ -1355,16 +1465,18 @@ export function FileBrowser({
           }
           const officeErrorFallbackType = pending.forceNativeText ? null : getAutoOfficePreviewType(filePath);
           const errorCodeOrMessage = String(msg.error ?? '');
+          const isForbiddenError = msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH
+            || msg.error === FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN;
           const isMissingFileError = msg.error === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
             || /not[_ -]?found|enoent|no such file/i.test(errorCodeOrMessage);
           const errDlId = msg.downloadId
-            || (!isMissingFileError && msg.error !== FS_READ_ERROR_CODES.FORBIDDEN_PATH ? fallbackNodeDownloadId : undefined);
+            || (!isMissingFileError && !isForbiddenError ? fallbackNodeDownloadId : undefined);
           if (
             officeErrorFallbackType
             && serverId
             && errDlId
             && !isMissingFileError
-            && msg.error !== FS_READ_ERROR_CODES.FORBIDDEN_PATH
+            && !isForbiddenError
             && msg.error !== FS_READ_ERROR_CODES.FILE_TOO_LARGE
           ) {
             void buildAttachmentDownloadUrl(serverId, errDlId, sessionName)
@@ -1383,7 +1495,7 @@ export function FileBrowser({
             return;
           }
           const errKey = msg.error === FS_READ_ERROR_CODES.FILE_TOO_LARGE ? 'file_browser.preview_too_large'
-            : msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH ? 'file_browser.preview_error'
+            : isForbiddenError ? 'file_browser.preview_error'
             : 'file_browser.preview_error';
           finishPreviewError(filePath, t(errKey), errDlId);
           return;
@@ -1745,7 +1857,24 @@ export function FileBrowser({
     previewErrorPathRef.current = null;
     const shouldFetchDiff = nextViewMode !== 'html-render';
     if (editDirtyRef.current) {
-      if (!window.confirm(tRef.current('fileBrowser.unsavedChanges'))) return;
+      const isAutoPreviewPrompt = Boolean(autoPreviewPathRef.current && filePath === autoPreviewPathRef.current);
+      openConfirmDialog({
+        message: tRef.current('fileBrowser.unsavedChanges'),
+        confirmLabel: tRef.current('common.confirm'),
+        danger: true,
+        onConfirm: () => {
+          if (isAutoPreviewPrompt) declinedAutoPreviewPathRef.current = null;
+          editDirtyRef.current = false;
+          setEditDirty(false);
+          fetchPreview(filePath, preferDiff, requestedViewMode, preserveBrowserView, options);
+        },
+        onCancel: isAutoPreviewPrompt
+          ? () => {
+            declinedAutoPreviewPathRef.current = filePath;
+          }
+          : undefined,
+      });
+      return;
     }
     // Keep the left tree in sync with the previewed file without discarding the
     // user's expanded tree. If the file's parent already exists in the current
@@ -1830,7 +1959,7 @@ export function FileBrowser({
       const diffId = scopedSessionName ? ws.fsGitDiff(filePath, scopedSessionName) : ws.fsGitDiff(filePath);
       trackPendingPreviewRequest('diff', diffId, { path: filePath, cycleId, reason: 'interactive' });
     }
-  }, [autoPreviewPath, fetchDir, getActivePreviewCycle, hasPendingPreviewWork, onPreviewFile, onPreviewStateChange, scopedSessionName, trackPendingPreviewRequest, ws]);
+  }, [autoPreviewPath, fetchDir, getActivePreviewCycle, hasPendingPreviewWork, onPreviewFile, onPreviewStateChange, openConfirmDialog, scopedSessionName, trackPendingPreviewRequest, ws]);
 
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
     () => new Set(initialMemoryCache?.expandedPaths.length ? initialMemoryCache.expandedPaths : [startPath]),
@@ -1994,12 +2123,17 @@ export function FileBrowser({
   }, [buildChildPath, readOnly, sessionName, t, ws]);
 
   const requestDelete = useCallback((node: FsNode) => {
-    const confirmed = window.confirm(t('file_browser.delete_confirm', { name: node.name }));
-    if (!confirmed) return;
-    const requestId = sessionName ? ws.fsDelete(node.id, sessionName) : ws.fsDelete(node.id);
-    pendingDeleteRef.current.set(requestId, { parentPath: getParentDir(node.id), targetPath: node.id });
     setContextMenu(null);
-  }, [sessionName, t, ws]);
+    openConfirmDialog({
+      message: t('file_browser.delete_confirm', { name: node.name }),
+      confirmLabel: t('common.delete'),
+      danger: true,
+      onConfirm: () => {
+        const requestId = sessionName ? ws.fsDelete(node.id, sessionName) : ws.fsDelete(node.id);
+        pendingDeleteRef.current.set(requestId, { parentPath: getParentDir(node.id), targetPath: node.id });
+      },
+    });
+  }, [openConfirmDialog, sessionName, t, ws]);
 
   const requestNewEntry = useCallback((nameOverride?: string) => {
     if (!newEntry) return;
@@ -2312,6 +2446,8 @@ export function FileBrowser({
   useEffect(() => {
     if (!autoPreviewPath) return;
     if (dismissedAutoPreviewPathRef.current === autoPreviewPath) return;
+    if (pendingConfirmRef.current) return;
+    if (editDirtyRef.current && declinedAutoPreviewPathRef.current === autoPreviewPath) return;
     const currentPreviewPath = preview.status !== 'idle' ? (preview as { path: string }).path : null;
     if (currentPreviewPath === autoPreviewPath && preview.status !== 'idle') {
       if (preview.status === 'error' && previewErrorPathRef.current !== autoPreviewPath) {
@@ -2332,8 +2468,21 @@ export function FileBrowser({
     fetchPreview(autoPreviewPath, autoPreviewPreferDiff, initialPreviewViewMode);
   }, [autoPreviewPath, autoPreviewPreferDiff, fetchPreview, hasPendingPreviewWork, initialPreview, initialPreviewViewMode, preview, skipAutoPreviewIfLoading]);
 
-  const dismissPreview = useCallback(() => {
-    if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
+  const dismissPreview = useCallback((force?: boolean | Event) => {
+    const shouldForce = force === true;
+    if (!shouldForce && editDirty) {
+      openConfirmDialog({
+        message: t('fileBrowser.unsavedChanges'),
+        confirmLabel: t('common.confirm'),
+        danger: true,
+        onConfirm: () => {
+          editDirtyRef.current = false;
+          setEditDirty(false);
+          dismissPreview(true);
+        },
+      });
+      return;
+    }
     if (autoPreviewPath) dismissedAutoPreviewPathRef.current = autoPreviewPath;
     previewTabOverridePathRef.current = null;
     activePreviewCycleRef.current = null;
@@ -2347,7 +2496,7 @@ export function FileBrowser({
     if (autoPreviewPath && onClose) {
       onClose();
     }
-  }, [autoPreviewPath, clearAllPendingPreviewRequests, editDirty, onClose, t]);
+  }, [autoPreviewPath, clearAllPendingPreviewRequests, editDirty, onClose, openConfirmDialog, t]);
 
   // Auto-refresh preview content periodically when a file is being previewed (paused during editing).
   useEffect(() => {
@@ -2572,7 +2721,11 @@ export function FileBrowser({
     setNewDocType('');
   }, [fetchDir, isAtDrives, readOnly, resolveCreateTargetDir]);
 
-  const startDownloadTransferForPath = useCallback(async (selectedPath: string, initialHandle?: string) => {
+  const startDownloadTransferForPath = useCallback(async (
+    selectedPath: string,
+    initialHandle?: string,
+    downloadOptions?: { preferRelay?: boolean },
+  ) => {
     if (!serverId || pickingDownloadDestinationRef.current) return;
     pickingDownloadDestinationRef.current = true;
     let ownsPickingLock = true;
@@ -2601,12 +2754,52 @@ export function FileBrowser({
         releasePickingLock();
       }
       const fetchHandleFromRead = () => new Promise<string>((resolve, reject) => {
-        const requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
-        const timer = setTimeout(() => reject(new Error('timeout')), 10_000);
-        const off = ws.onMessage((m) => {
+        if (ws.connected === false) {
+          reject(new Error('offline'));
+          return;
+        }
+        let requestId: string;
+        try {
+          requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        let settled = false;
+        let off: (() => void) | undefined;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onUnmount = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          off?.();
+          off = undefined;
+          reject(new Error('unmounted'));
+        };
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          pendingHandleReadCleanupsRef.current.delete(onUnmount);
+          off?.();
+          off = undefined;
+        };
+        pendingHandleReadCleanupsRef.current.add(onUnmount);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('timeout'));
+        }, 10_000);
+        off = ws.onMessage((m) => {
+          if (settled) return;
           if (m.type !== 'fs.read_response' || !('requestId' in m) || m.requestId !== requestId) return;
-          off();
-          clearTimeout(timer);
+          settled = true;
+          cleanup();
           if ('downloadId' in m && typeof m.downloadId === 'string') resolve(m.downloadId);
           else reject(new Error('no_handle'));
         });
@@ -2622,7 +2815,14 @@ export function FileBrowser({
           suggestedName: selectedPath.split(/[/\\]/).pop() || undefined,
           sessionName,
           destination,
-          httpFallback: () => downloadAttachment(serverId, handle, sessionName, signal),
+          ...(downloadOptions?.preferRelay ? { preferRelay: true } : {}),
+          httpFallback: () => downloadAttachment(
+            serverId,
+            handle,
+            sessionName,
+            signal,
+            { skipR2Fallback: true },
+          ),
           signal,
           onSaveReady: wiring.onSaveReady,
           onProgress: wiring.onProgress,
@@ -2638,8 +2838,7 @@ export function FileBrowser({
         } catch (error) {
           let failure = error;
           let msg = failure instanceof Error ? failure.message : String(failure);
-          const staleHandle = isDirectFileTransferStaleHandleError(failure)
-            || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
+          const staleHandle = isPreviewHandleRefreshableFailure(failure, isDirectFileTransferStaleHandleError);
           if (staleHandle && authorizedHandle) {
             let refreshed = false;
             try {
@@ -3030,11 +3229,21 @@ export function FileBrowser({
         navSearchTimerRef.current = null;
       }
       navSearchRequestIdRef.current = null;
+      setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
       return;
     }
     if (navSearchComposingRef.current) return;
     const timer = setTimeout(() => {
       if (navSearchComposingRef.current || !mountedRef.current) return;
+      if (ws.connected === false || typeof ws.send !== 'function') {
+        if (navSearchTimerRef.current !== null) {
+          clearTimeout(navSearchTimerRef.current);
+          navSearchTimerRef.current = null;
+        }
+        navSearchRequestIdRef.current = null;
+        setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
+        return;
+      }
       const basePath = currentLabelRef.current;
       const requestId = `fbs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       navSearchRequestIdRef.current = requestId;
@@ -3482,9 +3691,9 @@ export function FileBrowser({
     setShowDiff(false);
   }, [canRenderHtml, isEditing, isHtmlRenderMode, preview]);
 
-  const downloadCurrentPreview = useCallback(async () => {
+  const downloadCurrentPreview = useCallback(async (downloadOptions?: { preferRelay?: boolean }) => {
     if (!serverId || preview.status === 'idle' || !('downloadId' in preview) || !preview.downloadId || !('path' in preview)) return;
-    await startDownloadTransferForPath(preview.path, preview.downloadId);
+    await startDownloadTransferForPath(preview.path, preview.downloadId, downloadOptions);
   }, [preview, serverId, startDownloadTransferForPath]);
 
   const loadMarkdownImagePreview = useCallback<ChatLocalImagePreviewLoader>((path: string) => (
@@ -3576,21 +3785,28 @@ export function FileBrowser({
               isDirty={editDirty}
               mtime={originalMtime}
               onClose={() => {
-                if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
-                setIsEditing(false);
-                setEditDirty(false);
-                try { localStorage.setItem(PREF_KEY, '0'); } catch {}
+                const closeEditor = () => {
+                  editDirtyRef.current = false;
+                  setIsEditing(false);
+                  setEditDirty(false);
+                  try { localStorage.setItem(PREF_KEY, '0'); } catch {}
+                };
+                if (editDirty) {
+                  openConfirmDialog({
+                    message: t('fileBrowser.unsavedChanges'),
+                    confirmLabel: t('common.confirm'),
+                    danger: true,
+                    onConfirm: closeEditor,
+                  });
+                  return;
+                }
+                closeEditor();
               }}
-              onSaved={(newMtime) => {
-                setOriginalMtime(newMtime);
-                setEditDirty(false);
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
-                  : prev);
-              }}
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
             />
           </Suspense>
@@ -3627,16 +3843,31 @@ export function FileBrowser({
           </button>
         )}
         {(preview.status === 'ok' || preview.status === 'image' || preview.status === 'office' || preview.status === 'video' || preview.status === 'audio' || preview.status === 'error') && serverId && preview.downloadId && (
-          <button
-            class="fb-diff-toggle"
-            title={downloadError || t('upload.download_file')}
-            style={downloadError ? { color: '#ef4444' } : undefined}
-            onClick={() => {
-              void downloadCurrentPreview().catch(() => undefined);
-            }}
-          >
-            {downloadError || t('upload.download_file')}
-          </button>
+          <>
+            <button
+              class="fb-diff-toggle"
+              title={downloadError || t('upload.download_file')}
+              style={downloadError ? { color: '#ef4444' } : undefined}
+              onClick={() => {
+                void downloadCurrentPreview().catch(() => undefined);
+              }}
+            >
+              {downloadError || t('upload.download_file')}
+            </button>
+            {r2RelayAvailable && (
+              <button
+                type="button"
+                class="fb-diff-toggle"
+                data-testid="fb-r2-download-btn"
+                title={t('r2_relay.download_btn')}
+                onClick={() => {
+                  void downloadCurrentPreview({ preferRelay: true }).catch(() => undefined);
+                }}
+              >
+                {t('r2_relay.download_btn')}
+              </button>
+            )}
+          </>
         )}
         {/* Copy path / Insert path — available whenever we know the file path.
             Copy targets the clipboard via navigator.clipboard.writeText; Insert
@@ -3716,7 +3947,7 @@ export function FileBrowser({
               onClick={() => setLightbox({
                 src: preview.dataUrl,
                 fileName: preview.path.split(/[/\\]/).pop() || undefined,
-                onDownload: serverId && preview.downloadId ? downloadCurrentPreview : undefined,
+                onDownload: serverId && preview.downloadId ? () => downloadCurrentPreview() : undefined,
               })}
               style={{ cursor: 'zoom-in' }}
             />
@@ -3778,17 +4009,23 @@ export function FileBrowser({
               currentContent={editContent}
               mtime={originalMtime}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
-              onSaved={(newMtime) => {
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
+              onMtimeUpdate={(newMtime, diskContent) => {
                 setOriginalMtime(newMtime);
-                setEditDirty(false);
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
-                  : prev);
+                if (diskContent !== undefined) {
+                  editContentRef.current = diskContent;
+                  setEditContent(diskContent);
+                  editDirtyRef.current = false;
+                  setEditDirty(false);
+                  setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
+                    ? { ...prev, content: diskContent, diff: undefined, diffHtml: undefined }
+                    : prev);
+                }
               }}
-              onMtimeUpdate={setOriginalMtime}
             />
           </Suspense>
         )}
@@ -3811,7 +4048,7 @@ export function FileBrowser({
     </div>
   ) : null;
 
-  const footer = hideFooter ? null : (
+  const footer = hideFooter || layout === 'panel' ? null : (
     <div class="fb-footer">
       {isMulti && selectedPaths.size > 0 && (
         <span class="fb-count">{t('file_browser.selected_count', { count: selectedPaths.size })}</span>
@@ -3820,13 +4057,6 @@ export function FileBrowser({
       {layout === 'modal' && (
         <button class="btn btn-secondary" onClick={onClose}>{t('common.cancel')}</button>
       )}
-      <button
-        class="btn btn-secondary fb-footer-copy-path"
-        title={currentLabel}
-        onClick={copyCurrentPath}
-      >
-        {copiedPath === currentLabel ? t('fileBrowser.copied') : t('fileBrowser.copyPath')}
-      </button>
       <button
         class="btn btn-primary"
         disabled={mode !== 'dir-only' && selectedPaths.size === 0}
@@ -3993,6 +4223,29 @@ export function FileBrowser({
     return [{ label, path: label }];
   }, [currentLabel]);
 
+  useEffect(() => {
+    setBreadcrumbExpanded(false);
+  }, [currentLabel]);
+
+  const breadcrumbDisplayItems = useMemo(() => {
+    const count = breadcrumbSegments.length;
+    if (breadcrumbExpanded || count <= 3) {
+      return breadcrumbSegments.map((seg, idx) => ({
+        kind: 'segment' as const,
+        seg,
+        isLast: idx === count - 1,
+        isRoot: idx === 0 && count > 1 && seg.label.length <= 4,
+      }));
+    }
+    const hiddenLabels = breadcrumbSegments.slice(1, -2).map((seg) => seg.label).join(' / ');
+    return [
+      { kind: 'segment' as const, seg: breadcrumbSegments[0], isLast: false, isRoot: breadcrumbSegments[0].label.length <= 4 },
+      { kind: 'ellipsis' as const, tooltip: hiddenLabels },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 2], isLast: false, isRoot: false },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 1], isLast: true, isRoot: false },
+    ];
+  }, [breadcrumbSegments, breadcrumbExpanded]);
+
   // Sentinels, not paths: the daemon resolves each to wherever it really lives
   // on the remote machine (a relocated Downloads, a localized XDG directory).
   const quickAccessTargets = [
@@ -4043,7 +4296,7 @@ export function FileBrowser({
       )}
       <div class="fb-nav">
         <button class="fb-nav-btn" disabled={!canGoBack} onClick={goBack}>←</button>
-        <button class="fb-nav-btn" onClick={goUp} title="Go up">⬆</button>
+        <button class="fb-nav-btn" onClick={goUp} title={t('file_browser.go_up')}>⬆</button>
         {looksLikeWindows && !quickAccess && (
           <button
             class="fb-nav-btn"
@@ -4174,17 +4427,31 @@ export function FileBrowser({
         )}
       </div>
       <div class="fb-breadcrumb-row" title={currentLabel}>
-        <div class="fb-breadcrumb-segments">
-          {breadcrumbSegments.map((seg, i) => {
-            const isLast = i === breadcrumbSegments.length - 1;
+        <div class={`fb-breadcrumb-segments${breadcrumbExpanded ? '' : ' is-compact'}`}>
+          {breadcrumbDisplayItems.map((item, i) => {
+            if (item.kind === 'ellipsis') {
+              return (
+                <>
+                  {i > 0 && <span class="fb-breadcrumb-sep">›</span>}
+                  <button
+                    type="button"
+                    class="fb-breadcrumb-ellipsis"
+                    data-testid="fb-breadcrumb-ellipsis"
+                    title={item.tooltip}
+                    aria-label={item.tooltip}
+                    onClick={() => setBreadcrumbExpanded(true)}
+                  >…</button>
+                </>
+              );
+            }
             return (
               <>
                 {i > 0 && <span class="fb-breadcrumb-sep">›</span>}
                 <span
-                  class={`fb-breadcrumb-seg${isLast ? ' active' : ''}`}
-                  title={seg.path}
-                  onClick={isLast ? undefined : () => navigateTo(seg.path)}
-                >{shortenPathSegment(seg.label, isLast ? 26 : 16)}</span>
+                  class={`fb-breadcrumb-seg${item.isRoot ? ' is-root' : ''}${item.isLast ? ' active' : ''}`}
+                  title={item.seg.path}
+                  onClick={item.isLast ? undefined : () => navigateTo(item.seg.path)}
+                >{shortenPathSegment(item.seg.label, item.isLast ? 18 : 12)}</span>
               </>
             );
           })}
@@ -4192,20 +4459,28 @@ export function FileBrowser({
         <div class="fb-breadcrumb-actions">
           <button
             type="button"
-            class="fb-breadcrumb-action"
+            class={`fb-breadcrumb-action${copiedPath === currentLabel ? ' is-copied' : ''}`}
+            data-testid="fb-breadcrumb-copy-btn"
             title={currentLabel}
             aria-label={copiedPath === currentLabel ? t('fileBrowser.copied') : t('fileBrowser.copyPath')}
             onClick={copyCurrentPath}
-          >{copiedPath === currentLabel ? '✓' : '⧉'}</button>
+          >{copiedPath === currentLabel ? <CopiedIcon size={13} /> : <CopyIcon size={13} />}</button>
           {!hideBreadcrumbConfirm && (
             <button
               type="button"
               class="fb-breadcrumb-action is-primary"
+              data-testid="fb-breadcrumb-confirm-btn"
+              title={confirmLabel}
               aria-label={confirmLabel}
               disabled={(mode === 'dir-only' && isAtDrives)
                 || (mode !== 'dir-only' && selectedPaths.size === 0)}
               onClick={handleConfirm}
-            >✓</button>
+            >
+              <QuoteIcon size={13} />
+              {isMulti && selectedPaths.size > 0 && (
+                <span class="fb-breadcrumb-action-count" data-testid="fb-breadcrumb-confirm-count">{selectedPaths.size}</span>
+              )}
+            </button>
           )}
         </div>
       </div>
@@ -4220,9 +4495,9 @@ export function FileBrowser({
           value={newDocType}
           onChange={(e) => setNewDocType((e.target as HTMLSelectElement).value as '' | '.docx' | '.xlsx' | '.pptx' | '.md')}
           style={{
-            background: '#0f172a',
+            background: '#080b10',
             color: '#e2e8f0',
-            border: '1px solid #334155',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
             borderRadius: 4,
             padding: '3px 6px',
             fontSize: 12,
@@ -4266,8 +4541,8 @@ export function FileBrowser({
       data-testid="fb-shared-docs-panel"
       style={{
         padding: '8px 12px',
-        background: '#0f172a',
-        borderBottom: '1px solid #334155',
+        background: '#14181f',
+        borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
         maxHeight: 180,
         overflowY: 'auto',
         fontSize: 12,
@@ -4331,7 +4606,7 @@ export function FileBrowser({
                 justifyContent: 'space-between',
                 padding: '4px 8px',
                 borderRadius: 4,
-                background: '#1e293b',
+                background: 'rgba(255, 255, 255, 0.06)',
                 cursor: 'pointer',
                 color: '#e2e8f0',
               }}
@@ -4351,8 +4626,8 @@ export function FileBrowser({
               style={{
                 marginTop: 6,
                 padding: 8,
-                background: '#020617',
-                border: '1px solid #334155',
+                background: '#080b10',
+                border: '1px solid rgba(255, 255, 255, 0.12)',
                 borderRadius: 4,
                 display: 'flex',
                 flexDirection: 'column',
@@ -4436,12 +4711,12 @@ export function FileBrowser({
                     value={sharedNewName}
                     onInput={(e) => setSharedNewName((e.target as HTMLInputElement).value)}
                     placeholder={t('doc_share.new_file_name', 'Name...')}
-                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, fontSize: 11 }}
+                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
                   />
                   <select
                     value={sharedNewKind}
                     onChange={(e) => setSharedNewKind((e.target as HTMLSelectElement).value as any)}
-                    style={{ padding: '3px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, fontSize: 11 }}
+                    style={{ padding: '3px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
                   >
                     <option value="docx">.docx</option>
                     <option value="xlsx">.xlsx</option>
@@ -4486,7 +4761,7 @@ export function FileBrowser({
                     justifyContent: 'space-between',
                     padding: '3px 6px',
                     borderRadius: 3,
-                    background: '#1e293b',
+                    background: 'rgba(255, 255, 255, 0.055)',
                     cursor: 'pointer',
                     color: '#e2e8f0',
                   }}
@@ -4510,6 +4785,49 @@ export function FileBrowser({
       onClose={() => setShareDialogTarget(null)}
       onOpenNodeGroups={resolvedOnOpenNodeGroups}
     />
+  ) : null;
+
+  const confirmDialogOverlay = pendingConfirm ? (
+    <div
+      class="dialog-overlay"
+      role="dialog"
+      aria-modal="true"
+      data-testid="fb-confirm-dialog"
+      style={{ zIndex: 10050 }}
+      onClick={(e) => { if (e.target === e.currentTarget) dismissConfirmDialog(); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          dismissConfirmDialog();
+        }
+      }}
+    >
+      <div class="dialog" style={{ maxWidth: '400px' }} onClick={(e) => e.stopPropagation()}>
+        <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{pendingConfirm.message}</div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="fb-confirm-cancel"
+              onClick={dismissConfirmDialog}
+            >{t('common.cancel')}</button>
+            <button
+              type="button"
+              class={`btn ${pendingConfirm.danger ? 'btn-danger' : 'btn-primary'}`}
+              data-testid="fb-confirm-accept"
+              autoFocus
+              onClick={() => {
+                const current = pendingConfirmRef.current ?? pendingConfirm;
+                pendingConfirmRef.current = null;
+                setPendingConfirm(null);
+                current.onConfirm();
+              }}
+            >{pendingConfirm.confirmLabel}</button>
+          </div>
+        </div>
+      </div>
+    </div>
   ) : null;
 
   const lightboxOverlay = lightbox ? (
@@ -4539,6 +4857,7 @@ export function FileBrowser({
     if (panelView === 'changes' && changesRootPath) {
       return (
         <>
+          {confirmDialogOverlay}
           {lightboxOverlay}
           {shareDialogOverlay}
           {contextMenuView}
@@ -4559,6 +4878,7 @@ export function FileBrowser({
 
     return (
       <>
+        {confirmDialogOverlay}
         {lightboxOverlay}
         {shareDialogOverlay}
         {contextMenuView}
@@ -4596,6 +4916,7 @@ export function FileBrowser({
 
   return (
     <>
+      {confirmDialogOverlay}
       {lightboxOverlay}
       {shareDialogOverlay}
       {contextMenuView}

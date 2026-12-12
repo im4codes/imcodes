@@ -1,0 +1,2465 @@
+use crate::config::DAEMON_VERSION;
+use crate::enrollment::{is_valid_node_id, ControlledNodeCredential};
+use crate::extension::RemoteDesktopBridge;
+use crate::remote_desktop::{constant_time_eq, LocalPanelConnection, LocalTrafficHistory};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use futures_util::future::BoxFuture;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant};
+
+pub const LOCAL_PANEL_HOST: &str = "127.0.0.1";
+pub const LOCAL_PANEL_PORT: u16 = 43751;
+pub const LOCAL_PANEL_ROOT_PATH: &str = "/";
+pub const LOCAL_PANEL_STATE_PATH: &str = "/api/state";
+pub const LOCAL_PANEL_DAEMON_LOGS_PATH: &str = "/api/daemon/logs";
+pub const LOCAL_PANEL_DAEMON_ACTION_PATH: &str = "/api/daemon/action";
+pub const LOCAL_PANEL_ACTION_PATH: &str = "/api/action";
+pub const LOCAL_PANEL_OPEN_WINDOW_PATH: &str = "/open-window";
+pub const LOCAL_PANEL_OPEN_EXTERNAL_PATH: &str = "/open-external";
+pub const LOCAL_PANEL_OPEN_SETTINGS_PATH: &str = "/open-settings";
+pub const LOCAL_PANEL_COOKIE_NAME: &str = "aidesk-local-session";
+pub const LOCAL_PANEL_CSRF_HEADER: &str = "x-aidesk-csrf";
+pub const LOCAL_PANEL_OPEN_WINDOW_HEADER: &str = "x-aidesk-open-window";
+
+pub const MAX_BODY_BYTES: usize = 4096;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_PANEL_SESSIONS: usize = 8;
+pub const PANEL_SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+pub const OPEN_ANSWER_BUDGET: Duration = Duration::from_millis(8_000);
+pub const DAEMON_LOGS_MAX_CHARS: usize = 65_536;
+pub const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+const LOCAL_PANEL_TEMPLATE_HTML: &str = include_str!("local_panel_template.html");
+const PLACEHOLDER_PUBLIC_NODE_ID: &str = "__EDGE_PUBLIC_NODE_ID__";
+const PLACEHOLDER_MANAGE_URL: &str = "__EDGE_MANAGE_URL__";
+const PLACEHOLDER_SHARE_URL: &str = "__EDGE_SHARE_URL__";
+const PLACEHOLDER_CSRF: &str = "__EDGE_CSRF__";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalTarget {
+    Manage,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPane {
+    ScreenRecording,
+    Accessibility,
+    FullDiskAccess,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    NotImplemented,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonLogs {
+    pub text: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConnectionWarning {
+    pub target: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelState {
+    pub public_node_id: String,
+    pub paused: bool,
+    pub connections: Vec<LocalPanelConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<LocalTrafficHistory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_connection: Option<ServerConnectionWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<Value>,
+}
+
+pub trait LocalPanelCallbacks: Send + Sync {
+    fn public_node_id(&self) -> Option<String>;
+    fn server_url(&self) -> String;
+    fn status(&self) -> BoxFuture<'_, LocalPanelState>;
+    fn set_paused(&self, paused: bool) -> BoxFuture<'_, Result<(), String>>;
+    fn stop_all(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn disconnect(&self, id: &str) -> BoxFuture<'_, Result<bool, String>>;
+
+    fn open_window(&self) -> BoxFuture<'_, Result<(), OpenError>> {
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+
+    fn open_external(&self, _target: ExternalTarget) -> BoxFuture<'_, Result<(), OpenError>> {
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+
+    fn open_settings(&self, _pane: SettingsPane) -> BoxFuture<'_, Result<(), OpenError>> {
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+
+    fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+
+    fn daemon_action(
+        &self,
+        _action: &str,
+        _bind_url: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), OpenError>> {
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+}
+
+pub struct EdgeLocalPanelCallbacks {
+    state_dir: PathBuf,
+    cred_rx: watch::Receiver<ControlledNodeCredential>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    ws_state_rx: watch::Receiver<String>,
+}
+
+impl EdgeLocalPanelCallbacks {
+    pub fn new(
+        state_dir: PathBuf,
+        cred_rx: watch::Receiver<ControlledNodeCredential>,
+        bridge: Arc<dyn RemoteDesktopBridge>,
+        ws_state_rx: watch::Receiver<String>,
+    ) -> Self {
+        Self {
+            state_dir,
+            cred_rx,
+            bridge,
+            ws_state_rx,
+        }
+    }
+}
+
+impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
+    fn public_node_id(&self) -> Option<String> {
+        self.cred_rx
+            .borrow()
+            .node_id
+            .as_deref()
+            .filter(|id| is_valid_node_id(id))
+            .map(str::to_string)
+    }
+
+    fn server_url(&self) -> String {
+        self.cred_rx.borrow().server_url.clone()
+    }
+
+    fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+        let cred = self.cred_rx.borrow().clone();
+        let public_node_id = cred
+            .node_id
+            .as_deref()
+            .filter(|id| is_valid_node_id(id))
+            .unwrap_or("")
+            .to_string();
+        let ws_conn_state = self.ws_state_rx.borrow().clone();
+        let parsed_url = url::Url::parse(&cred.server_url).ok();
+        let server_host = parsed_url
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .map(str::to_string);
+        let server_origin = parsed_url
+            .as_ref()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization());
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move {
+            let snap = bridge.local_status_snapshot().await;
+            let mut daemon = json!({
+                "available": true,
+                "installed": true,
+                "bound": true,
+                "running": true,
+                "connectionState": ws_conn_state,
+                "autostart": "unavailable",
+                "runtimeSource": "none",
+                "version": DAEMON_VERSION,
+                "pid": std::process::id(),
+                "canControl": false,
+                "canBind": false,
+                "canViewLogs": true,
+            });
+            if let Value::Object(ref mut map) = daemon {
+                if let Some(host) = server_host {
+                    map.insert("serverHost".into(), Value::String(host));
+                }
+                if let Some(origin) = server_origin {
+                    map.insert("serverOrigin".into(), Value::String(origin));
+                }
+            }
+            LocalPanelState {
+                public_node_id,
+                paused: snap.paused,
+                connections: snap.connections,
+                traffic: Some(snap.traffic),
+                device_name: detect_device_name(),
+                version: Some(DAEMON_VERSION.to_string()),
+                permissions: None,
+                server_connection: None,
+                daemon: Some(daemon),
+            }
+        })
+    }
+
+    fn set_paused(&self, paused: bool) -> BoxFuture<'_, Result<(), String>> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move { bridge.set_local_access_paused(paused).await })
+    }
+
+    fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move { bridge.stop_all_local_sessions().await })
+    }
+
+    fn disconnect(&self, id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        let bridge = Arc::clone(&self.bridge);
+        let id = id.to_string();
+        Box::pin(async move { bridge.disconnect_local_session(&id).await })
+    }
+
+    fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
+        let state_dir = self.state_dir.clone();
+        Box::pin(async move { read_bounded_tail_log(&state_dir) })
+    }
+
+    fn open_window(&self) -> BoxFuture<'_, Result<(), OpenError>> {
+        let state_dir = self.state_dir.clone();
+        Box::pin(async move {
+            crate::local_panel_window::open_local_panel_window_for_server(&state_dir)
+                .await
+                .map(|_| ())
+                .map_err(OpenError::Failed)
+        })
+    }
+
+    fn open_external(&self, target: ExternalTarget) -> BoxFuture<'_, Result<(), OpenError>> {
+        let cred = self.cred_rx.borrow().clone();
+        Box::pin(async move {
+            let Some(public_node_id) = cred
+                .node_id
+                .as_deref()
+                .filter(|id| is_valid_node_id(id))
+            else {
+                return Err(OpenError::Failed("public_node_id_unavailable".to_string()));
+            };
+            let action = match target {
+                ExternalTarget::Manage => "manage",
+                ExternalTarget::Share => "share",
+            };
+            let url = remote_desktop_management_url(&cred.server_url, public_node_id, action);
+            if url.is_empty() {
+                return Err(OpenError::Failed("management_url_unavailable".to_string()));
+            }
+            crate::local_panel_window::open_default_desktop_browser(&url)
+                .await
+                .map_err(OpenError::Failed)
+        })
+    }
+
+    fn open_settings(&self, pane: SettingsPane) -> BoxFuture<'_, Result<(), OpenError>> {
+        #[cfg(target_os = "macos")]
+        {
+            Box::pin(async move {
+                crate::local_panel_window::open_macos_privacy_pane(pane)
+                    .await
+                    .map_err(OpenError::Failed)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pane;
+            Box::pin(async { Err(OpenError::NotImplemented) })
+        }
+    }
+
+    fn daemon_action(
+        &self,
+        action: &str,
+        _bind_url: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), OpenError>> {
+        // Pure-Rust imcodes-edge has no bundled Node.js Coding Daemon (`canControl: false`, `canBind: false`).
+        // Fail closed cleanly with NotImplemented (501) matching `remote-desktop-local-panel.ts`.
+        let _ = action;
+        Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+}
+
+fn open_safe_contained_regular_file(
+    state_dir: &Path,
+    parts: &[&str],
+) -> Option<(std::fs::File, u64)> {
+    let mut cur = state_dir.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            if !meta.is_file() {
+                return None;
+            }
+            let file = std::fs::File::open(&cur).ok()?;
+            let opened_meta = file.metadata().ok()?;
+            if !opened_meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+                    return None;
+                }
+            }
+            return Some((file, opened_meta.len()));
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+fn read_single_bounded_log(
+    state_dir: &Path,
+    parts: &[&str],
+    max_bytes: usize,
+) -> Option<(String, bool, bool)> {
+    let (mut file, total_bytes) = open_safe_contained_regular_file(state_dir, parts)?;
+    if total_bytes == 0 {
+        return Some((String::new(), false, true));
+    }
+    let max_u64 = max_bytes as u64;
+    let truncated = total_bytes > max_u64;
+    let read_bytes = total_bytes.min(max_u64) as usize;
+    let start_offset = total_bytes.saturating_sub(read_bytes as u64);
+    file.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut buf = Vec::with_capacity(read_bytes);
+    let mut remaining = read_bytes;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(_) => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let slice = if truncated {
+        // Conservatively drop any incomplete leading line (or partial record with no newline
+        // inside the window) so truncated prefixes cannot bypass line/key redaction.
+        match raw.find('\n') {
+            Some(pos) if pos + 1 < raw.len() => &raw[pos + 1..],
+            _ => return Some((String::new(), true, false)),
+        }
+    } else {
+        raw.as_ref()
+    };
+    Some((
+        redact_remote_desktop_local_secrets(slice, true),
+        truncated,
+        false,
+    ))
+}
+
+fn read_bounded_tail_log(state_dir: &Path) -> Result<LocalDaemonLogs, OpenError> {
+    const CANDIDATES: &[(&[&str], &str)] = &[
+        (&["logs", "edge-node.log"], "logs/edge-node.log"),
+        (&["edge-node.log"], "edge-node.log"),
+        (&["edge-node.err.log"], "edge-node.err.log"),
+        (&["logs", "daemon.log"], "logs/daemon.log"),
+        (&["daemon.log"], "daemon.log"),
+    ];
+
+    let mut first_empty_label: Option<String> = None;
+    let mut non_empty: Vec<(&str, String, bool)> = Vec::new();
+    for (parts, label) in CANDIDATES {
+        let Some((text, truncated, is_empty_file)) =
+            read_single_bounded_log(state_dir, parts, DAEMON_LOGS_MAX_CHARS)
+        else {
+            continue;
+        };
+        if is_empty_file {
+            if first_empty_label.is_none() {
+                first_empty_label = Some((*label).to_string());
+            }
+            continue;
+        }
+        non_empty.push((*label, text, truncated));
+    }
+
+    if non_empty.is_empty() {
+        return Ok(LocalDaemonLogs {
+            text: String::new(),
+            truncated: false,
+            source: first_empty_label,
+        });
+    }
+
+    if non_empty.len() == 1 {
+        let (label, text, truncated) = non_empty.into_iter().next().unwrap();
+        let over_limit = text.chars().count() > DAEMON_LOGS_MAX_CHARS;
+        return Ok(LocalDaemonLogs {
+            text: truncate_tail_chars(&text, DAEMON_LOGS_MAX_CHARS),
+            truncated: truncated || over_limit,
+            source: Some(label.to_string()),
+        });
+    }
+
+    let mut sources = Vec::with_capacity(non_empty.len());
+    let mut combined = String::new();
+    let mut any_truncated = false;
+    for (idx, (label, text, truncated)) in non_empty.into_iter().enumerate() {
+        sources.push(label);
+        any_truncated |= truncated;
+        if idx > 0 {
+            combined.push('\n');
+        }
+        combined.push_str("=== ");
+        combined.push_str(label);
+        combined.push_str(" ===\n");
+        combined.push_str(&text);
+    }
+    let over_limit = combined.chars().count() > DAEMON_LOGS_MAX_CHARS;
+    let bounded = if over_limit {
+        let tail = truncate_tail_chars(&combined, DAEMON_LOGS_MAX_CHARS);
+        match tail.find('\n') {
+            Some(pos) if pos + 1 < tail.len() => tail[pos + 1..].to_string(),
+            _ => String::new(),
+        }
+    } else {
+        combined
+    };
+    Ok(LocalDaemonLogs {
+        text: bounded,
+        truncated: any_truncated || over_limit,
+        source: Some(sources.join(", ")),
+    })
+}
+
+#[derive(Clone)]
+struct PanelSession {
+    id: String,
+    csrf: String,
+    created_at: Instant,
+}
+
+type SharedOpenWindowRx = watch::Receiver<Option<Result<(), OpenError>>>;
+
+struct PanelServerState {
+    expected_host: String,
+    expected_origin: String,
+    callbacks: Arc<dyn LocalPanelCallbacks>,
+    sessions: StdMutex<VecDeque<PanelSession>>,
+    open_window_inflight: Mutex<Option<SharedOpenWindowRx>>,
+    open_answer_budget: Duration,
+}
+
+pub struct LocalPanelServer {
+    addr: SocketAddr,
+    stop_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl LocalPanelServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{LOCAL_PANEL_HOST}:{}/", self.addr.port())
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LocalPanelServer {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+pub async fn start_local_panel(
+    bind_addr: SocketAddr,
+    callbacks: Arc<dyn LocalPanelCallbacks>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<LocalPanelServer, std::io::Error> {
+    start_local_panel_with_budget(bind_addr, callbacks, shutdown_rx, OPEN_ANSWER_BUDGET).await
+}
+
+pub async fn start_local_panel_with_budget(
+    bind_addr: SocketAddr,
+    callbacks: Arc<dyn LocalPanelCallbacks>,
+    mut external_shutdown_rx: watch::Receiver<bool>,
+    open_answer_budget: Duration,
+) -> Result<LocalPanelServer, std::io::Error> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let expected_host = format!("{LOCAL_PANEL_HOST}:{}", local_addr.port());
+    let expected_origin = format!("http://{expected_host}");
+    let state = Arc::new(PanelServerState {
+        expected_host,
+        expected_origin,
+        callbacks,
+        sessions: StdMutex::new(VecDeque::with_capacity(MAX_PANEL_SESSIONS)),
+        open_window_inflight: Mutex::new(None),
+        open_answer_budget,
+    });
+
+    let (stop_tx, mut internal_stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = internal_stop_rx.changed() => {
+                    if *internal_stop_rx.borrow() {
+                        break;
+                    }
+                }
+                res = external_shutdown_rx.changed() => {
+                    if res.is_err() || *external_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _peer)) = accept_res else {
+                        break;
+                    };
+                    let conn_state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        handle_connection(stream, conn_state).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(LocalPanelServer {
+        addr: local_addr,
+        stop_tx,
+        task: Some(task),
+    })
+}
+
+pub fn remote_desktop_management_url(
+    server_url: &str,
+    public_node_id: &str,
+    action: &str,
+) -> String {
+    let Ok(mut parsed) = url::Url::parse(server_url) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "aideskNode" && k != "aideskAction")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in existing {
+            pairs.append_pair(&k, &v);
+        }
+        pairs.append_pair("aideskNode", public_node_id);
+        pairs.append_pair("aideskAction", action);
+    }
+    parsed.to_string()
+}
+
+pub fn json_string_inner_escaped(raw: &str) -> String {
+    let serialized = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    let inner = &serialized[1..serialized.len().saturating_sub(1)];
+    let mut out = String::with_capacity(inner.len());
+    for ch in inner.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn render_local_panel_html(public_node_id: &str, server_url: &str, csrf: &str) -> String {
+    let manage_url = remote_desktop_management_url(server_url, public_node_id, "manage");
+    let share_url = remote_desktop_management_url(server_url, public_node_id, "share");
+    LOCAL_PANEL_TEMPLATE_HTML
+        .replace(PLACEHOLDER_PUBLIC_NODE_ID, &json_string_inner_escaped(public_node_id))
+        .replace(PLACEHOLDER_MANAGE_URL, &json_string_inner_escaped(&manage_url))
+        .replace(PLACEHOLDER_SHARE_URL, &json_string_inner_escaped(&share_url))
+        .replace(PLACEHOLDER_CSRF, &json_string_inner_escaped(csrf))
+}
+
+/// Redacts secrets, tokens, bearer headers, and /bind/ links before surfacing logs or errors.
+pub fn redact_remote_desktop_local_secrets(input: &str, preserve_newlines: bool) -> String {
+    let stripped = strip_ansi_and_control(input, preserve_newlines);
+    let step1 = redact_bind_paths(&stripped);
+    let step2 = redact_bearer_and_auth(&step1);
+    redact_secret_kv_pairs(&step2)
+}
+
+fn strip_ansi_and_control(input: &str, preserve_newlines: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        match ch {
+            '\r' => {
+                if !preserve_newlines {
+                    out.push(' ');
+                }
+            }
+            '\n' => {
+                if preserve_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\t' => out.push(' '),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {}
+            c => out.push(c),
+        }
+        i += ch_len;
+    }
+    out
+}
+
+fn redact_bind_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("/bind/") {
+        out.push_str(&rest[..pos]);
+        out.push_str("/bind/[REDACTED]");
+        let after = &rest[pos + "/bind/".len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}' | ';' | '?' | '#')
+            })
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_bearer_and_auth(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        let rest_lower = &lower[idx..];
+        if rest_lower.starts_with("bearer ") {
+            out.push_str("Bearer [REDACTED]");
+            idx += "bearer ".len();
+            while idx < input.len() {
+                let ch = input[idx..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}' | ']') {
+                    break;
+                }
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        if rest_lower.starts_with("authorization:") || rest_lower.starts_with("authorization=") {
+            out.push_str("Authorization: [REDACTED]");
+            idx += "authorization:".len();
+            while idx < input.len() && input.as_bytes()[idx] == b' ' {
+                idx += 1;
+            }
+            let after_ws = &lower[idx..];
+            if after_ws.starts_with("bearer ") || after_ws.starts_with("basic ") {
+                let sp = after_ws.find(' ').unwrap();
+                idx += sp + 1;
+                while idx < input.len() && input.as_bytes()[idx] == b' ' {
+                    idx += 1;
+                }
+            }
+            while idx < input.len() {
+                let ch = input[idx..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}' | ']') {
+                    break;
+                }
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn is_secret_key_name(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "token"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "bind_key"
+            | "bindkey"
+            | "access_token"
+            | "accesstoken"
+            | "refresh_token"
+            | "refreshtoken"
+            | "auth_token"
+            | "authtoken"
+            | "worker_token"
+            | "workertoken"
+            | "client_secret"
+            | "clientsecret"
+            | "password"
+            | "passwd"
+    )
+}
+
+fn redact_secret_kv_pairs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let key = &input[start..i];
+            let key_lower = key.to_ascii_lowercase();
+            if is_secret_key_name(&key_lower) {
+                let prev_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                if prev_ok {
+                    let mut j = i;
+                    let mut closing_quote = None;
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') && start > 0 && bytes[start - 1] == bytes[j] {
+                        closing_quote = Some(bytes[j]);
+                        j += 1;
+                    }
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                        let sep = bytes[j];
+                        j += 1;
+                        while j < bytes.len() && bytes[j] == b' ' {
+                            j += 1;
+                        }
+                        if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                            let vq = bytes[j];
+                            j += 1;
+                            while j < bytes.len() && bytes[j] != vq && bytes[j] != b'\n' {
+                                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                    j += 2;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            if j < bytes.len() && bytes[j] == vq {
+                                j += 1;
+                            }
+                            out.push_str(key);
+                            if let Some(q) = closing_quote {
+                                out.push(q as char);
+                            }
+                            out.push(sep as char);
+                            if sep == b':' {
+                                out.push(' ');
+                            }
+                            out.push(vq as char);
+                            out.push_str("[REDACTED]");
+                            out.push(vq as char);
+                            i = j;
+                            continue;
+                        } else if j < bytes.len() && !matches!(bytes[j], b'\n' | b',' | b'}' | b']') {
+                            while j < bytes.len() {
+                                let vc = input[j..].chars().next().unwrap();
+                                if vc.is_whitespace() || matches!(vc, ',' | ';' | ')' | '}' | ']' | '&') {
+                                    break;
+                                }
+                                j += vc.len_utf8();
+                            }
+                            out.push_str(key);
+                            if let Some(q) = closing_quote {
+                                out.push(q as char);
+                            }
+                            out.push(sep as char);
+                            if sep == b':' {
+                                out.push(' ');
+                            }
+                            out.push_str("[REDACTED]");
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(key);
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_device_name(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn detect_device_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+                return sanitize_device_name(Some(name.to_string()));
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .and_then(|s| sanitize_device_name(Some(s)))
+}
+
+fn random_token_b64url() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn issue_panel_session(state: &PanelServerState) -> PanelSession {
+    let now = Instant::now();
+    let session = PanelSession {
+        id: random_token_b64url(),
+        csrf: random_token_b64url(),
+        created_at: now,
+    };
+    let mut guard = state.sessions.lock().unwrap();
+    guard.retain(|s| now.saturating_duration_since(s.created_at) < PANEL_SESSION_TTL);
+    while guard.len() >= MAX_PANEL_SESSIONS {
+        guard.pop_front();
+    }
+    guard.push_back(session.clone());
+    session
+}
+
+fn validate_panel_session(state: &PanelServerState, cookie_header: Option<&str>) -> Option<PanelSession> {
+    let cookie_raw = cookie_header?;
+    let mut token = None;
+    for part in cookie_raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=') {
+            if name.trim() == LOCAL_PANEL_COOKIE_NAME {
+                token = Some(val.trim());
+                break;
+            }
+        }
+    }
+    let token = token?;
+    if token.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let mut guard = state.sessions.lock().unwrap();
+    guard.retain(|s| now.saturating_duration_since(s.created_at) < PANEL_SESSION_TTL);
+    guard
+        .iter()
+        .find(|s| constant_time_eq(s.id.as_bytes(), token.as_bytes()))
+        .cloned()
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl ParsedHttpRequest {
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        let target = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .filter_map(|(k, v)| (k == &target).then_some(v.as_str()))
+            .collect()
+    }
+
+    fn single_header(&self, name: &str) -> Option<&str> {
+        let vals = self.header_values(name);
+        if vals.len() == 1 {
+            Some(vals[0])
+        } else {
+            None
+        }
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        !self.header_values(name).is_empty()
+    }
+}
+
+enum ReadRequestOutcome {
+    Ok(ParsedHttpRequest),
+    BodyTooLarge(ParsedHttpRequest),
+    Invalid,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<ReadRequestOutcome> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Some(ReadRequestOutcome::Invalid);
+        }
+        let n = match tokio::time::timeout(REQUEST_IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => return None,
+        };
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_HEADER_BYTES {
+            return Some(ReadRequestOutcome::Invalid);
+        }
+    };
+
+    let header_str = match std::str::from_utf8(&buf[..header_end]) {
+        Ok(s) => s,
+        Err(_) => return Some(ReadRequestOutcome::Invalid),
+    };
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next()?.to_string();
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Some(ReadRequestOutcome::Invalid);
+    }
+    let path = target.split('?').next().unwrap_or("/").to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Some(ReadRequestOutcome::Invalid);
+        };
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    if headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"))
+    {
+        return Some(ReadRequestOutcome::Invalid);
+    }
+
+    let content_lengths: Vec<&str> = headers
+        .iter()
+        .filter_map(|(k, v)| (k == "content-length").then_some(v.as_str()))
+        .collect();
+    let content_len = if content_lengths.is_empty() {
+        0usize
+    } else if content_lengths.len() == 1 {
+        match content_lengths[0].parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => return Some(ReadRequestOutcome::Invalid),
+        }
+    } else {
+        return Some(ReadRequestOutcome::Invalid);
+    };
+
+    let already = &buf[header_end + 4..];
+    if content_len > MAX_BODY_BYTES {
+        return Some(ReadRequestOutcome::BodyTooLarge(ParsedHttpRequest {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+        }));
+    }
+
+    let mut body = Vec::with_capacity(content_len);
+    let copy_len = already.len().min(content_len);
+    body.extend_from_slice(&already[..copy_len]);
+    while body.len() < content_len {
+        let n = match tokio::time::timeout(REQUEST_IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => return None,
+        };
+        if n == 0 {
+            return None;
+        }
+        let rem = content_len - body.len();
+        body.extend_from_slice(&chunk[..n.min(rem)]);
+    }
+
+    Some(ReadRequestOutcome::Ok(ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        421 => "Misdirected Request",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {code} {}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Content-Security-Policy: {CSP_HEADER_VALUE}\r\n\
+         Connection: close\r\n",
+        status_reason(code),
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = tokio::time::timeout(REQUEST_IO_TIMEOUT, stream.write_all(head.as_bytes())).await;
+    if !body.is_empty() {
+        let _ = tokio::time::timeout(REQUEST_IO_TIMEOUT, stream.write_all(body)).await;
+    }
+    let _ = stream.shutdown().await;
+}
+
+async fn reply_text(stream: &mut TcpStream, code: u16, body: &str) {
+    write_response(
+        stream,
+        code,
+        "text/plain; charset=utf-8",
+        &[],
+        body.as_bytes(),
+    )
+    .await;
+}
+
+async fn reply_json(stream: &mut TcpStream, code: u16, val: &Value) {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(
+        stream,
+        code,
+        "application/json; charset=utf-8",
+        &[],
+        &bytes,
+    )
+    .await;
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) {
+    let (req, body_too_large) = match read_http_request(&mut stream).await {
+        Some(ReadRequestOutcome::Ok(r)) => (r, false),
+        Some(ReadRequestOutcome::BodyTooLarge(r)) => (r, true),
+        Some(ReadRequestOutcome::Invalid) | None => {
+            reply_text(&mut stream, 400, "bad_request").await;
+            return;
+        }
+    };
+
+    // Strict loopback Host header gate first on every request.
+    if req.single_header("host") != Some(state.expected_host.as_str()) {
+        reply_text(&mut stream, 421, "misdirected").await;
+        return;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RouteKind {
+        Root,
+        OpenWindow,
+        State,
+        DaemonLogs,
+        DaemonAction,
+        Action,
+        OpenExternal,
+        OpenSettings,
+    }
+
+    let route = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", LOCAL_PANEL_ROOT_PATH) => RouteKind::Root,
+        ("POST", LOCAL_PANEL_OPEN_WINDOW_PATH) => RouteKind::OpenWindow,
+        ("GET", LOCAL_PANEL_STATE_PATH) => RouteKind::State,
+        ("GET", LOCAL_PANEL_DAEMON_LOGS_PATH) => RouteKind::DaemonLogs,
+        ("POST", LOCAL_PANEL_DAEMON_ACTION_PATH) => RouteKind::DaemonAction,
+        ("POST", LOCAL_PANEL_ACTION_PATH) => RouteKind::Action,
+        ("POST", LOCAL_PANEL_OPEN_EXTERNAL_PATH) => RouteKind::OpenExternal,
+        ("POST", LOCAL_PANEL_OPEN_SETTINGS_PATH) => RouteKind::OpenSettings,
+        _ => {
+            if body_too_large {
+                reply_text(&mut stream, 413, "payload_too_large").await;
+            } else {
+                reply_text(&mut stream, 404, "not_found").await;
+            }
+            return;
+        }
+    };
+
+    // Route-level auth/Origin/CSRF checks before executing any route or checking body size,
+    // preserving Host/401/403 precedence while still enforcing body size before any handler runs.
+    let session = match route {
+        RouteKind::Root => None,
+        RouteKind::OpenWindow => {
+            if req.has_header("origin")
+                || req.single_header(LOCAL_PANEL_OPEN_WINDOW_HEADER) != Some("1")
+            {
+                reply_text(&mut stream, 403, "forbidden").await;
+                return;
+            }
+            None
+        }
+        RouteKind::State | RouteKind::DaemonLogs => {
+            let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
+                reply_text(&mut stream, 401, "unauthorized").await;
+                return;
+            };
+            Some(session)
+        }
+        RouteKind::DaemonAction
+        | RouteKind::Action
+        | RouteKind::OpenExternal
+        | RouteKind::OpenSettings => {
+            let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
+                reply_text(&mut stream, 401, "unauthorized").await;
+                return;
+            };
+            let origin_ok = req.single_header("origin") == Some(state.expected_origin.as_str());
+            let csrf_ok = req
+                .single_header(LOCAL_PANEL_CSRF_HEADER)
+                .is_some_and(|hdr| constant_time_eq(session.csrf.as_bytes(), hdr.as_bytes()));
+            if !origin_ok || !csrf_ok {
+                reply_text(&mut stream, 403, "forbidden").await;
+                return;
+            }
+            Some(session)
+        }
+    };
+    let _ = session;
+
+    // Unified global request body limit across every route before route execution.
+    if body_too_large {
+        reply_text(&mut stream, 413, "payload_too_large").await;
+        return;
+    }
+
+    match route {
+        RouteKind::Root => {
+            let Some(public_node_id) = state.callbacks.public_node_id() else {
+                reply_text(&mut stream, 503, "not_ready").await;
+                return;
+            };
+            let session = issue_panel_session(&state);
+            let server_url = state.callbacks.server_url();
+            let html = render_local_panel_html(&public_node_id, &server_url, &session.csrf);
+            let set_cookie = format!(
+                "{LOCAL_PANEL_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+                session.id
+            );
+            write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &[("Set-Cookie", &set_cookie)],
+                html.as_bytes(),
+            )
+            .await;
+            return;
+        }
+        RouteKind::OpenWindow => {
+            handle_open_window(&mut stream, &state).await;
+            return;
+        }
+        RouteKind::State => {
+            let Some(public_node_id) = state.callbacks.public_node_id() else {
+                reply_text(&mut stream, 503, "not_ready").await;
+                return;
+            };
+            let mut snapshot = state.callbacks.status().await;
+            snapshot.public_node_id = public_node_id;
+            let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+            reply_json(&mut stream, 200, &val).await;
+            return;
+        }
+        RouteKind::DaemonLogs => {
+            match state.callbacks.daemon_logs().await {
+                Err(OpenError::NotImplemented) => {
+                    reply_text(&mut stream, 501, "not_implemented").await
+                }
+                Err(OpenError::Failed(_)) => reply_text(&mut stream, 500, "logs_failed").await,
+                Ok(logs) => {
+                    let sanitized = redact_remote_desktop_local_secrets(&logs.text, true);
+                    let text = truncate_tail_chars(&sanitized, DAEMON_LOGS_MAX_CHARS);
+                    let resp = LocalDaemonLogs {
+                        text,
+                        truncated: logs.truncated
+                            || sanitized.chars().count() > DAEMON_LOGS_MAX_CHARS,
+                        source: logs
+                            .source
+                            .map(|s| redact_remote_desktop_local_secrets(&s, false)),
+                    };
+                    let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+                    reply_json(&mut stream, 200, &val).await;
+                }
+            }
+            return;
+        }
+        RouteKind::DaemonAction
+        | RouteKind::Action
+        | RouteKind::OpenExternal
+        | RouteKind::OpenSettings => {}
+    }
+
+    let body_json: Option<Value> = serde_json::from_slice(&req.body).ok();
+
+    if req.path == LOCAL_PANEL_OPEN_EXTERNAL_PATH {
+        let target = match body_json
+            .as_ref()
+            .and_then(|v| v.get("target"))
+            .and_then(|v| v.as_str())
+        {
+            Some("manage") => ExternalTarget::Manage,
+            Some("share") => ExternalTarget::Share,
+            _ => {
+                reply_text(&mut stream, 400, "invalid_target").await;
+                return;
+            }
+        };
+        match state.callbacks.open_external(target).await {
+            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            Err(OpenError::NotImplemented) => reply_text(&mut stream, 501, "not_implemented").await,
+            Err(OpenError::Failed(_)) => reply_text(&mut stream, 502, "open_failed").await,
+        }
+        return;
+    }
+
+    if req.path == LOCAL_PANEL_OPEN_SETTINGS_PATH {
+        let pane = match body_json
+            .as_ref()
+            .and_then(|v| v.get("target"))
+            .and_then(|v| v.as_str())
+        {
+            Some("screenRecording") => SettingsPane::ScreenRecording,
+            Some("accessibility") => SettingsPane::Accessibility,
+            Some("fullDiskAccess") => SettingsPane::FullDiskAccess,
+            _ => {
+                reply_text(&mut stream, 400, "invalid_target").await;
+                return;
+            }
+        };
+        match state.callbacks.open_settings(pane).await {
+            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            Err(OpenError::NotImplemented) => reply_text(&mut stream, 501, "not_implemented").await,
+            Err(OpenError::Failed(_)) => reply_text(&mut stream, 502, "open_failed").await,
+        }
+        return;
+    }
+
+    // POST /api/action or POST /api/daemon/action
+    let Some(obj) = body_json.as_ref().and_then(|v| v.as_object()) else {
+        reply_text(&mut stream, 400, "invalid_action").await;
+        return;
+    };
+    let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if route == RouteKind::DaemonAction
+        && !matches!(
+            action,
+            "daemon_start"
+                | "daemon_stop"
+                | "daemon_restart"
+                | "daemon_enable_autostart"
+                | "daemon_disable_autostart"
+                | "daemon_bind"
+        )
+    {
+        reply_text(&mut stream, 400, "invalid_action").await;
+        return;
+    }
+    match action {
+        "pause" => match state.callbacks.set_paused(true).await {
+            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            Err(_) => reply_text(&mut stream, 500, "action_failed").await,
+        },
+        "resume" => match state.callbacks.set_paused(false).await {
+            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            Err(_) => reply_text(&mut stream, 500, "action_failed").await,
+        },
+        "stop_all" => match state.callbacks.stop_all().await {
+            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            Err(_) => reply_text(&mut stream, 500, "action_failed").await,
+        },
+        "disconnect" => {
+            let Some(id) = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+            else {
+                reply_text(&mut stream, 400, "invalid_action").await;
+                return;
+            };
+            match state.callbacks.disconnect(id).await {
+                Ok(true) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+                Ok(false) => reply_text(&mut stream, 404, "not_found").await,
+                Err(_) => reply_text(&mut stream, 500, "action_failed").await,
+            }
+        }
+        "daemon_start"
+        | "daemon_stop"
+        | "daemon_restart"
+        | "daemon_enable_autostart"
+        | "daemon_disable_autostart"
+        | "daemon_bind" => {
+            let bind_url = obj.get("bindUrl").and_then(|v| v.as_str());
+            match state.callbacks.daemon_action(action, bind_url).await {
+                Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+                Err(OpenError::NotImplemented) => {
+                    reply_text(&mut stream, 501, "not_implemented").await
+                }
+                Err(OpenError::Failed(err)) => {
+                    let safe = redact_remote_desktop_local_secrets(&err, false)
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    let msg = if safe.is_empty() {
+                        "action_failed".to_string()
+                    } else {
+                        safe
+                    };
+                    reply_json(&mut stream, 500, &json!({ "ok": false, "error": msg })).await;
+                }
+            }
+        }
+        _ => reply_text(&mut stream, 400, "invalid_action").await,
+    }
+}
+
+async fn handle_open_window(stream: &mut TcpStream, state: &Arc<PanelServerState>) {
+    let mut rx = {
+        let mut guard = state.open_window_inflight.lock().await;
+        if let Some(existing_rx) = guard.as_ref() {
+            existing_rx.clone()
+        } else {
+            let (tx, rx) = watch::channel(None);
+            *guard = Some(rx.clone());
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let res = st.callbacks.open_window().await;
+                let _ = tx.send(Some(res));
+                let mut g = st.open_window_inflight.lock().await;
+                *g = None;
+            });
+            rx
+        }
+    };
+
+    let initial_res = { rx.borrow().clone() };
+    if let Some(res) = initial_res {
+        reply_open_window_result(stream, res).await;
+        return;
+    }
+
+    match tokio::time::timeout(state.open_answer_budget, async {
+        loop {
+            let current = { rx.borrow().clone() };
+            if let Some(res) = current {
+                return Some(res);
+            }
+            if rx.changed().await.is_err() {
+                let final_res = { rx.borrow().clone() };
+                return final_res;
+            }
+        }
+    })
+    .await
+    {
+        Ok(Some(res)) => reply_open_window_result(stream, res).await,
+        Ok(None) => reply_text(stream, 502, "open_failed").await,
+        Err(_elapsed) => {
+            reply_json(stream, 200, &json!({ "ok": true, "reason": "in_progress" })).await;
+        }
+    }
+}
+
+async fn reply_open_window_result(stream: &mut TcpStream, res: Result<(), OpenError>) {
+    match res {
+        Ok(()) => reply_json(stream, 200, &json!({ "ok": true })).await,
+        Err(OpenError::NotImplemented) => reply_text(stream, 501, "not_implemented").await,
+        Err(OpenError::Failed(_)) => reply_text(stream, 502, "open_failed").await,
+    }
+}
+
+fn truncate_tail_chars(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_string();
+    }
+    input.chars().skip(total - max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_desktop::{LocalTrafficBytes, LocalTrafficRecord};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TestCallbacks {
+        public_id: String,
+        server_url: String,
+        paused: Arc<AtomicBool>,
+        stop_all_calls: Arc<AtomicUsize>,
+        open_window_calls: Arc<AtomicUsize>,
+        open_window_delay: Duration,
+        open_window_result: Result<(), OpenError>,
+        open_external_result: Result<(), OpenError>,
+        open_settings_result: Result<(), OpenError>,
+        logs_result: Option<Result<LocalDaemonLogs, OpenError>>,
+    }
+
+    impl Default for TestCallbacks {
+        fn default() -> Self {
+            Self {
+                public_id: "node_pub_1".to_string(),
+                server_url: "https://im.example.test/".to_string(),
+                paused: Arc::new(AtomicBool::new(false)),
+                stop_all_calls: Arc::new(AtomicUsize::new(0)),
+                open_window_calls: Arc::new(AtomicUsize::new(0)),
+                open_window_delay: Duration::ZERO,
+                open_window_result: Ok(()),
+                open_external_result: Err(OpenError::NotImplemented),
+                open_settings_result: Err(OpenError::NotImplemented),
+                logs_result: None,
+            }
+        }
+    }
+
+    impl LocalPanelCallbacks for TestCallbacks {
+        fn public_node_id(&self) -> Option<String> {
+            Some(self.public_id.clone())
+        }
+
+        fn server_url(&self) -> String {
+            self.server_url.clone()
+        }
+
+        fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+            let pid = self.public_id.clone();
+            let paused = self.paused.load(Ordering::Acquire);
+            Box::pin(async move {
+                LocalPanelState {
+                    public_node_id: pid,
+                    paused,
+                    connections: vec![LocalPanelConnection {
+                        id: "conn_pub_1".to_string(),
+                        label: "#1".to_string(),
+                        connected_at: 1_700_000_000_000,
+                        mode: "control".to_string(),
+                        traffic: Some(LocalTrafficBytes {
+                            bytes_sent: 100,
+                            bytes_received: 200,
+                        }),
+                    }],
+                    traffic: Some(LocalTrafficHistory {
+                        total: LocalTrafficBytes {
+                            bytes_sent: 100,
+                            bytes_received: 200,
+                        },
+                        connections: vec![LocalTrafficRecord {
+                            id: "conn_pub_1".to_string(),
+                            label: "#1".to_string(),
+                            connected_at: 1_700_000_000_000,
+                            ended_at: None,
+                            bytes_sent: 100,
+                            bytes_received: 200,
+                            measured: true,
+                        }],
+                        persistence_error: None,
+                    }),
+                    device_name: Some("dev-box".to_string()),
+                    version: Some("0.1.0".to_string()),
+                    permissions: None,
+                    server_connection: None,
+                    daemon: None,
+                }
+            })
+        }
+
+        fn set_paused(&self, paused: bool) -> BoxFuture<'_, Result<(), String>> {
+            let p = Arc::clone(&self.paused);
+            Box::pin(async move {
+                p.store(paused, Ordering::Release);
+                Ok(())
+            })
+        }
+
+        fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+            let calls = Arc::clone(&self.stop_all_calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+        }
+
+        fn disconnect(&self, id: &str) -> BoxFuture<'_, Result<bool, String>> {
+            let found = id == "conn_pub_1";
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn open_window(&self) -> BoxFuture<'_, Result<(), OpenError>> {
+            let calls = Arc::clone(&self.open_window_calls);
+            let delay = self.open_window_delay;
+            let res = self.open_window_result.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                res
+            })
+        }
+
+        fn open_external(&self, _target: ExternalTarget) -> BoxFuture<'_, Result<(), OpenError>> {
+            let res = self.open_external_result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn open_settings(&self, _pane: SettingsPane) -> BoxFuture<'_, Result<(), OpenError>> {
+            let res = self.open_settings_result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
+            let res = self
+                .logs_result
+                .clone()
+                .unwrap_or(Err(OpenError::NotImplemented));
+            Box::pin(async move { res })
+        }
+    }
+
+    async fn send_raw_http(addr: SocketAddr, req_str: &str) -> (u16, Vec<(String, String)>, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req_str.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = txt.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap();
+        let code: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let headers = lines
+            .filter_map(|l| {
+                l.split_once(':')
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            })
+            .collect();
+        (code, headers, body.to_string())
+    }
+
+    fn extract_cookie_and_csrf(headers: &[(String, String)], body: &str) -> (String, String) {
+        let set_cookie = headers
+            .iter()
+            .find(|(k, _)| k == "set-cookie")
+            .unwrap()
+            .1
+            .clone();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+        let marker = "\"csrf\":\"";
+        let start = body.find(marker).unwrap() + marker.len();
+        let end = start + body[start..].find('"').unwrap();
+        (cookie_kv, body[start..end].to_string())
+    }
+
+    #[tokio::test]
+    async fn gates_host_cookie_origin_csrf_and_routes() {
+        let (_tx, rx) = watch::channel(false);
+        let cb = Arc::new(TestCallbacks::default());
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), cb.clone(), rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // 1. Host mismatch -> 421 misdirected
+        let (code, _, body) = send_raw_http(
+            addr,
+            "GET / HTTP/1.1\r\nHost: evil.test:43751\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 421);
+        assert_eq!(body, "misdirected");
+
+        // 2. GET / mints cookie, CSRF, security headers, and escapes bootstrap
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(hdrs.iter().any(|(k, v)| k == "content-security-policy" && v == CSP_HEADER_VALUE));
+        assert!(hdrs.iter().any(|(k, v)| k == "cache-control" && v == "no-store"));
+        assert!(hdrs.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"));
+        assert!(hdrs.iter().any(|(k, v)| k == "referrer-policy" && v == "no-referrer"));
+        assert!(hdrs.iter().any(|(k, v)| k == "cross-origin-resource-policy" && v == "same-origin"));
+        assert!(!html.contains("__EDGE_CSRF__"));
+        assert!(html.contains("aideskNode=node_pub_1"));
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // 3. Unauthenticated /api/state -> 401
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 401);
+        assert_eq!(body, "unauthorized");
+
+        // 4. Authenticated /api/state -> 200 JSON
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_str(&state_body).unwrap();
+        assert_eq!(parsed["publicNodeId"], "node_pub_1");
+        assert_eq!(parsed["paused"], false);
+        assert_eq!(parsed["connections"][0]["id"], "conn_pub_1");
+
+        // 5. Wrong Origin or wrong CSRF -> 403
+        let act_payload = r#"{"action":"pause"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: https://evil.test\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{act_payload}",
+                act_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: wrong_csrf\r\nContent-Length: {}\r\n\r\n{act_payload}",
+                act_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // 6. Valid pause / disconnect / resume / stop_all
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{act_payload}",
+                act_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert!(cb.paused.load(Ordering::Acquire));
+
+        let disc_unknown = r#"{"action":"disconnect","id":"missing"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{disc_unknown}",
+                disc_unknown.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 404);
+
+        let disc_ok = r#"{"action":"disconnect","id":"conn_pub_1"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{disc_ok}",
+                disc_ok.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let stop_all = r#"{"action":"stop_all"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{stop_all}",
+                stop_all.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(cb.stop_all_calls.load(Ordering::Acquire), 1);
+
+        // 7. Unimplemented /open-external, /open-settings, /api/daemon/logs -> 501
+        let ext_ok = r#"{"target":"share"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /open-external HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{ext_ok}",
+                ext_ok.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 501);
+
+        let set_ok = r#"{"target":"accessibility"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /open-settings HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{set_ok}",
+                set_ok.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 501);
+
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 501);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_window_gates_coalesces_and_respects_answer_budget() {
+        let (_tx, rx) = watch::channel(false);
+        let cb = Arc::new(TestCallbacks {
+            open_window_delay: Duration::from_millis(80),
+            ..TestCallbacks::default()
+        });
+        let server = start_local_panel_with_budget(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            cb.clone(),
+            rx,
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // Browser Origin forbidden even with custom header
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /open-window HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_OPEN_WINDOW_HEADER}: 1\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Two concurrent calls coalesce into 1 open_window() invocation and return in_progress after 30ms
+        let req1 = format!(
+            "POST /open-window HTTP/1.1\r\nHost: {host}\r\n{LOCAL_PANEL_OPEN_WINDOW_HEADER}: 1\r\nContent-Length: 0\r\n\r\n"
+        );
+        let req2 = req1.clone();
+        let (r1, r2) = tokio::join!(send_raw_http(addr, &req1), send_raw_http(addr, &req2));
+        assert_eq!(r1.0, 200);
+        assert_eq!(r2.0, 200);
+        assert!(r1.2.contains("in_progress"));
+        assert!(r2.2.contains("in_progress"));
+        assert_eq!(cb.open_window_calls.load(Ordering::Acquire), 1);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_cache_evicts_oldest_above_max_sessions() {
+        let (_tx, rx) = watch::channel(false);
+        let cb = Arc::new(TestCallbacks::default());
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), cb, rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let mut cookies = Vec::new();
+        for _ in 0..=MAX_PANEL_SESSIONS {
+            let (code, hdrs, html) = send_raw_http(
+                addr,
+                &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let (cookie, _) = extract_cookie_and_csrf(&hdrs, &html);
+            cookies.push(cookie);
+        }
+
+        // First cookie evicted -> 401
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {}\r\n\r\n",
+                cookies[0]
+            ),
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // Latest cookie valid -> 200
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {}\r\n\r\n",
+                cookies.last().unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn escapes_bootstrap_json_and_redacts_secrets() {
+        let html = render_local_panel_html(
+            "</script><script>alert(1)",
+            "https://im.example.test/?foo=bar",
+            "csrf\"\\\u{2028}ok",
+        );
+        assert!(!html.contains("</script><script>alert(1)"));
+        assert!(html.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)"));
+        assert!(html.contains("csrf\\\"\\\\\\u2028ok"));
+        assert!(html.contains("aideskAction=manage"));
+        assert!(html.contains("aideskAction=share"));
+
+        assert_eq!(remote_desktop_management_url("javascript:alert(1)", "n1", "manage"), "");
+
+        let dirty = "\x1b[31merror\x1b[0m https://im.codes/bind/secret_bind_key Bearer tok12345 {\"apiKey\":\"mysecret\",\"token\": \"abc\"} password=hunter2";
+        let clean = redact_remote_desktop_local_secrets(dirty, false);
+        assert!(!clean.contains("secret_bind_key"));
+        assert!(!clean.contains("tok12345"));
+        assert!(!clean.contains("mysecret"));
+        assert!(!clean.contains("hunter2"));
+        assert!(!clean.contains('\x1b'));
+        assert!(clean.contains("/bind/[REDACTED]"));
+        assert!(clean.contains("Bearer [REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn edge_callbacks_and_error_redaction_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("imcodes-edge-panel-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred_missing_node = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_internal_secret_id".into(),
+            server_url: "https://im.example.test/".into(),
+            node_id: None,
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
+            crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
+                cfg,
+                Arc::new(Mutex::new(cred_missing_node.clone())),
+            ),
+        );
+        let (cred_tx, cred_rx) = watch::channel(cred_missing_node.clone());
+        let (ws_tx, ws_rx) = watch::channel("connecting".to_string());
+        let callbacks = Arc::new(EdgeLocalPanelCallbacks::new(
+            dir.clone(),
+            cred_rx,
+            bridge.clone(),
+            ws_rx,
+        ));
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // Missing public node_id stays unready (503) and never substitutes server_id
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 503);
+        assert_eq!(body, "not_ready");
+
+        // Adopting public node_id after WS auth makes panel ready with public node_id (not server_id)
+        let mut cred_adopted = cred_missing_node.clone();
+        cred_adopted.node_id = Some("5287571491".into());
+        let _ = cred_tx.send(cred_adopted);
+        let _ = ws_tx.send("connected".to_string());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(html.contains("\"publicNodeId\":\"5287571491\""));
+        assert!(html.contains("aideskNode=5287571491&aideskAction=manage"));
+        assert!(html.contains("aideskNode=5287571491&aideskAction=share"));
+        assert!(!html.contains("srv_internal_secret_id"));
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // /api/state reflects public nodeId + daemon.canViewLogs + live connectionState
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let state_json: Value = serde_json::from_str(&state_body).unwrap();
+        assert_eq!(state_json["publicNodeId"], "5287571491");
+        assert_eq!(state_json["daemon"]["canViewLogs"], true);
+        assert_eq!(state_json["daemon"]["connectionState"], "connected");
+
+        // Production GET /api/daemon/logs: missing log -> empty text
+        let (code, _, empty_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let empty_json: Value = serde_json::from_str(&empty_logs).unwrap();
+        assert_eq!(empty_json["text"], "");
+        assert_eq!(empty_json["truncated"], false);
+
+        // Symlink log file is ignored safely; normal regular log is redacted
+        let log_path = dir.join("edge-node.log");
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.txt");
+            std::fs::write(&outside, b"should_never_be_read\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &log_path).unwrap();
+            let (code, _, sym_logs) = send_raw_http(
+                addr,
+                &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert!(!sym_logs.contains("should_never_be_read"));
+            let _ = std::fs::remove_file(&log_path);
+        }
+
+        std::fs::write(
+            &log_path,
+            b"boot ok\nconnect https://im.codes/bind/secret_bind Bearer tok_abc123\n",
+        )
+        .unwrap();
+        let (code, _, norm_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let norm_json: Value = serde_json::from_str(&norm_logs).unwrap();
+        assert_eq!(norm_json["truncated"], false);
+        assert_eq!(norm_json["source"], "edge-node.log");
+        let norm_text = norm_json["text"].as_str().unwrap();
+        assert!(!norm_text.contains("secret_bind"));
+        assert!(!norm_text.contains("tok_abc123"));
+        assert!(norm_text.contains("/bind/[REDACTED]"));
+        assert!(norm_text.contains("Bearer [REDACTED]"));
+
+        // Oversized log (>65536 bytes) with complete lines returns bounded tail with truncated=true and clean line start
+        let mut large_log = "first-line-should-be-dropped-before-tail\n".to_string();
+        large_log.push_str(&"A".repeat(DAEMON_LOGS_MAX_CHARS + 512));
+        large_log.push_str("\ntail line password=secret_pw_99\n");
+        std::fs::write(&log_path, large_log.as_bytes()).unwrap();
+        let (code, _, trunc_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let trunc_json: Value = serde_json::from_str(&trunc_logs).unwrap();
+        assert_eq!(trunc_json["truncated"], true);
+        let trunc_text = trunc_json["text"].as_str().unwrap();
+        assert!(!trunc_text.contains("first-line-should-be-dropped"));
+        assert!(!trunc_text.contains("secret_pw_99"));
+        assert!(trunc_text.contains("tail line"));
+        assert!(trunc_text.len() <= DAEMON_LOGS_MAX_CHARS);
+
+        // Truncated log without any newline boundary (so prefix could cut inside a secret key)
+        // must conservatively drop the incomplete record instead of returning raw partial bytes.
+        let mut single_line = "B".repeat(DAEMON_LOGS_MAX_CHARS + 256);
+        single_line.push_str("Bearer partial_unredacted_secret");
+        std::fs::write(&log_path, single_line.as_bytes()).unwrap();
+        let (code, _, single_line_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let single_json: Value = serde_json::from_str(&single_line_logs).unwrap();
+        assert_eq!(single_json["truncated"], true);
+        assert_eq!(single_json["text"], "");
+
+        // Empty stdout (edge-node.log) must not mask non-empty stderr (edge-node.err.log),
+        // and coexisting non-empty stdout + stderr logs are both surfaced cleanly.
+        let err_log_path = dir.join("edge-node.err.log");
+        std::fs::write(&log_path, b"").unwrap();
+        std::fs::write(&err_log_path, b"stderr diagnostic Bearer err_secret_1\n").unwrap();
+        let (code, _, err_only_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let err_only_json: Value = serde_json::from_str(&err_only_logs).unwrap();
+        assert_eq!(err_only_json["source"], "edge-node.err.log");
+        let err_only_text = err_only_json["text"].as_str().unwrap();
+        assert!(err_only_text.contains("stderr diagnostic"));
+        assert!(!err_only_text.contains("err_secret_1"));
+
+        std::fs::write(&log_path, b"stdout line token=stdout_tok_1\n").unwrap();
+        let (code, _, both_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let both_json: Value = serde_json::from_str(&both_logs).unwrap();
+        let both_text = both_json["text"].as_str().unwrap();
+        assert!(both_text.contains("stdout line"));
+        assert!(both_text.contains("stderr diagnostic"));
+        assert!(!both_text.contains("stdout_tok_1"));
+        assert!(!both_text.contains("err_secret_1"));
+
+        // Pause via HTTP updates persisted EdgeRemoteDesktopBridge capabilities
+        let pause_body = r#"{"action":"pause"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{pause_body}",
+                pause_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(bridge
+            .capabilities()
+            .contains(&crate::remote_desktop::REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string()));
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // OpenError::Failed -> 502 open_failed & redacted logs
+        let (_tx2, rx2) = watch::channel(false);
+        let cb2 = Arc::new(TestCallbacks {
+            open_external_result: Err(OpenError::Failed("fail".into())),
+            open_settings_result: Err(OpenError::Failed("fail".into())),
+            logs_result: Some(Ok(LocalDaemonLogs {
+                text: "line1 Bearer supersecret_tok".into(),
+                truncated: false,
+                source: Some("/bind/my_bind_secret".into()),
+            })),
+            ..TestCallbacks::default()
+        });
+        let srv2 = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), cb2, rx2)
+            .await
+            .unwrap();
+        let addr2 = srv2.local_addr();
+        let host2 = format!("127.0.0.1:{}", addr2.port());
+        let (_, hdrs2, html2) = send_raw_http(
+            addr2,
+            &format!("GET / HTTP/1.1\r\nHost: {host2}\r\n\r\n"),
+        )
+        .await;
+        let (cookie2, csrf2) = extract_cookie_and_csrf(&hdrs2, &html2);
+
+        let (code, _, log_body) = send_raw_http(
+            addr2,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host2}\r\nCookie: {cookie2}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!log_body.contains("supersecret_tok"));
+        assert!(!log_body.contains("my_bind_secret"));
+        assert!(log_body.contains("Bearer [REDACTED]"));
+
+        let ext = r#"{"target":"manage"}"#;
+        let (code, _, _) = send_raw_http(
+            addr2,
+            &format!(
+                "POST /open-external HTTP/1.1\r\nHost: {host2}\r\nCookie: {cookie2}\r\nOrigin: http://{host2}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf2}\r\nContent-Length: {}\r\n\r\n{ext}",
+                ext.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 502);
+
+        let set = r#"{"target":"screenRecording"}"#;
+        let (code, _, _) = send_raw_http(
+            addr2,
+            &format!(
+                "POST /open-settings HTTP/1.1\r\nHost: {host2}\r\nCookie: {cookie2}\r\nOrigin: http://{host2}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf2}\r\nContent-Length: {}\r\n\r\n{set}",
+                set.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 502);
+
+        srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_body_limit_rejects_oversized_requests_across_all_routes_preserving_auth_precedence() {
+        let (_tx, rx) = watch::channel(false);
+        let cb = Arc::new(TestCallbacks::default());
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), cb.clone(), rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let huge_len = MAX_BODY_BYTES + 1;
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "GET /",
+                format!("GET / HTTP/1.1\r\nHost: {host}\r\nContent-Length: {huge_len}\r\n\r\n"),
+            ),
+            (
+                "POST /open-window",
+                format!(
+                    "POST /open-window HTTP/1.1\r\nHost: {host}\r\n{LOCAL_PANEL_OPEN_WINDOW_HEADER}: 1\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "GET /api/state",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "GET /api/daemon/logs",
+                format!(
+                    "GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /api/action",
+                format!(
+                    "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /api/daemon/action",
+                format!(
+                    "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /open-external",
+                format!(
+                    "POST /open-external HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /open-settings",
+                format!(
+                    "POST /open-settings HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+        ];
+        for (label, req) in cases {
+            let (code, _, body) = send_raw_http(addr, &req).await;
+            assert_eq!(code, 413, "route {label} must reject oversized body with 413");
+            assert_eq!(body, "payload_too_large");
+        }
+        assert_eq!(cb.open_window_calls.load(Ordering::Acquire), 0);
+        assert_eq!(cb.stop_all_calls.load(Ordering::Acquire), 0);
+
+        // Preserve Host (421), cookie (401), and CSRF/Origin (403) precedence even when oversized
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: evil.test:43751\r\nContent-Length: {huge_len}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 421);
+
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nContent-Length: {huge_len}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: bad_csrf\r\nContent-Length: {huge_len}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_action_routes_work_with_csrf_validation_and_redaction() {
+        struct DaemonCallbacks;
+        impl LocalPanelCallbacks for DaemonCallbacks {
+            fn public_node_id(&self) -> Option<String> {
+                Some("1234567890".into())
+            }
+            fn server_url(&self) -> String {
+                "https://im.example.test/".into()
+            }
+            fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+                Box::pin(async {
+                    LocalPanelState {
+                        public_node_id: "1234567890".into(),
+                        paused: false,
+                        connections: vec![],
+                        traffic: None,
+                        device_name: None,
+                        version: None,
+                        permissions: None,
+                        server_connection: None,
+                        daemon: None,
+                    }
+                })
+            }
+            fn set_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self, _id: &str) -> BoxFuture<'_, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn daemon_action(
+                &self,
+                action: &str,
+                bind_url: Option<&str>,
+            ) -> BoxFuture<'_, Result<(), OpenError>> {
+                let action = action.to_string();
+                let bind = bind_url.map(str::to_string);
+                Box::pin(async move {
+                    if action == "daemon_restart" {
+                        Ok(())
+                    } else if action == "daemon_bind" {
+                        Err(OpenError::Failed(format!(
+                            "failed https://im.example/bind/{}",
+                            bind.as_deref().unwrap_or("tok")
+                        )))
+                    } else {
+                        Err(OpenError::NotImplemented)
+                    }
+                })
+            }
+        }
+
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(DaemonCallbacks),
+            rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (_, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // /api/daemon/action rejects non-daemon actions like "pause"
+        let non_daemon = r#"{"action":"pause"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{non_daemon}",
+                non_daemon.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // Valid daemon_restart -> 200 ok
+        let ok_body = r#"{"action":"daemon_restart"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        // Failed daemon_bind redacts /bind/ secret
+        let fail_body = r#"{"action":"daemon_bind","bindUrl":"secret_bind_99"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{fail_body}",
+                fail_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 500);
+        assert!(!body.contains("secret_bind_99"));
+        assert!(body.contains("/bind/[REDACTED]"));
+
+        server.shutdown().await;
+    }
+}

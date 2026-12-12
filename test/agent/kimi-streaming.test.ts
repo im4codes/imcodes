@@ -6,6 +6,10 @@ import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 import { normalizeTransportCwd } from '../../src/agent/transport-paths.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
 import type { AgentMessage } from '../../shared/agent-message.js';
+import {
+  dispatchSharedContextSend,
+  SharedContextDispatchError,
+} from '../../src/agent/transport-runtime-assembly.js';
 
 // Regression lock for the cross-message streaming text-bleed bug class.
 //
@@ -244,5 +248,51 @@ describe('KimiSdkProvider cross-message streaming', () => {
 
     expect((provider as any).acpToRoute.get(oldest.acpSessionId)).toBe(newerState.routeId);
     expect((provider as any).sessions.has(staleState.routeId)).toBe(false);
+  });
+
+  it('R5 P0 #1: rethrows SharedContextDispatchError without emitting onError or sending prompt on pre-RPC invalidation', async () => {
+    const provider = new KimiSdkProvider();
+    const { state } = attachRoute(provider, 'kimi-sdk-r5-p0-1');
+    state.loaded = false;
+    state.acpSessionId = undefined as unknown as string;
+    state.promptInFlight = false;
+    (state as any).turnGeneration = 0;
+    (state as any).settledGeneration = 0;
+    let releaseNewSession!: () => void;
+    let entered = false;
+    const gate = new Promise<void>((res) => { releaseNewSession = res; });
+    const prompt = vi.fn(async () => ({ stopReason: 'end_turn' }));
+    const conn = {
+      newSession: vi.fn(async () => {
+        entered = true;
+        await gate;
+        return { sessionId: 'acp-kimi-r5-1' };
+      }),
+      prompt,
+    };
+    (provider as any).config = { binaryPath: 'kimi' };
+    (provider as any).connection = conn;
+    const errors: unknown[] = [];
+    provider.onError((_sid, err) => errors.push(err));
+
+    let cloudDocsValid = true;
+    const sendPromise = dispatchSharedContextSend(provider, 'kimi-sdk-r5-p0-1', {
+      providerId: provider.id,
+      userMessage: 'hello kimi sdk',
+      systemPrompt: 'sys',
+    }, {
+      resolveCloudSkillDocsBeforeSend: () => (
+        cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+      ),
+    });
+
+    await vi.waitFor(() => expect(entered).toBe(true));
+    cloudDocsValid = false;
+    releaseNewSession();
+
+    await expect(sendPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+    expect(errors).toEqual([]);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(state.promptInFlight).toBe(false);
   });
 });

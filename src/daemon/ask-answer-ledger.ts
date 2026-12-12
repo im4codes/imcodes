@@ -13,6 +13,9 @@
  * process.
  */
 
+import { createHash } from 'node:crypto';
+import { ASK_ANSWER_ACK_ERRORS } from '../../shared/ask-answer.js';
+
 export interface AskAnswerOutcome {
   status: 'accepted' | 'error';
   error?: string;
@@ -20,42 +23,70 @@ export interface AskAnswerOutcome {
 }
 
 const MAX_TRACKED = 512;
-const PENDING = 'pending' as const;
+
+interface TrackedCommandEntry {
+  state: 'pending' | 'done';
+  fingerprint: string;
+  outcome?: AskAnswerOutcome;
+  preserveClaim?: boolean;
+}
 
 export type AskAnswerBegin =
   | { state: 'new' }
   | { state: 'pending' }
-  | { state: 'done'; outcome: AskAnswerOutcome };
+  | { state: 'conflict' }
+  | { state: 'done'; outcome: AskAnswerOutcome; preserveClaim?: boolean };
+
+export function computeAskAnswerFingerprint(input: {
+  sessionName: string;
+  toolUseId?: string;
+  actorKey: string;
+  answer: string;
+}): string {
+  return createHash('sha256')
+    .update(`${input.sessionName}\u0000${input.toolUseId ?? ''}\u0000${input.actorKey}\u0000${input.answer}`)
+    .digest('hex');
+}
 
 export class AskAnswerLedger {
-  private readonly outcomes = new Map<string, AskAnswerOutcome | typeof PENDING>();
+  private readonly outcomes = new Map<string, TrackedCommandEntry>();
   private readonly answered = new Map<string, string>();
+  private readonly asyncQuestions = new Map<string, { prompt: string; answered?: boolean }>();
+  private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
     return `${sessionName}\u0000${toolUseId}`;
   }
 
   /**
-   * Register a command. `new` means this process has not seen the id; the
-   * caller must then `settle` it. `pending` = still being delivered (a bridge
-   * redispatch must wait for the ack that is coming); `done` = replay `outcome`.
+   * Register a command bound to its request `fingerprint` (session + question + actor + answer).
+   * - `new`: first sighting; caller must later `settle`.
+   * - `conflict`: `commandId` already exists (pending or done) with a different fingerprint.
+   * - `pending`: exact-match command still in flight; ack is coming.
+   * - `done`: exact-match command already settled; caller may replay `outcome`.
    */
-  begin(commandId: string): AskAnswerBegin {
+  begin(commandId: string, fingerprint = ''): AskAnswerBegin {
     const known = this.outcomes.get(commandId);
     if (known === undefined) {
-      this.outcomes.set(commandId, PENDING);
+      this.outcomes.set(commandId, { state: 'pending', fingerprint });
       evictOldest(this.outcomes);
       return { state: 'new' };
     }
-    return known === PENDING ? { state: 'pending' } : { state: 'done', outcome: known };
+    if (known.fingerprint !== fingerprint) {
+      return { state: 'conflict' };
+    }
+    return known.state === 'pending'
+      ? { state: 'pending' }
+      : { state: 'done', outcome: known.outcome!, preserveClaim: known.preserveClaim };
   }
 
   /**
    * Claim the question for this command. Returns false when a DIFFERENT command
-   * already holds it (accepted or still being delivered).
+   * already holds it (accepted, in-flight, or unconfirmed).
    */
   claimQuestion(sessionName: string, toolUseId: string, commandId: string): boolean {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.asyncQuestions.get(key)?.answered) return false;
     const holder = this.answered.get(key);
     if (holder !== undefined && holder !== commandId) return false;
     this.answered.set(key, commandId);
@@ -63,19 +94,90 @@ export class AskAnswerLedger {
     return true;
   }
 
-  /** Record the final outcome; a failed delivery releases the question claim. */
-  settle(commandId: string, sessionName: string, toolUseId: string | undefined, outcome: AskAnswerOutcome): void {
-    this.outcomes.set(commandId, outcome);
-    evictOldest(this.outcomes);
-    if (outcome.status !== 'accepted' && toolUseId) {
-      const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-      if (this.answered.get(key) === commandId) this.answered.delete(key);
+  /** Release a held question claim after explicit confirmed delivery failure. */
+  releaseQuestionClaim(sessionName: string, toolUseId: string, commandId: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.answered.get(key) === commandId) {
+      this.answered.delete(key);
     }
+  }
+
+  /**
+   * Upgrade a settled `DELIVERY_UNCONFIRMED` ledger entry to an authoritative outcome
+   * only if `commandId` and `expectedFingerprint` still match the exact original submission.
+   */
+  updateSettledOutcomeIfMatches(
+    commandId: string,
+    expectedFingerprint: string,
+    outcome: AskAnswerOutcome,
+    opts?: { preserveClaim?: boolean },
+  ): boolean {
+    const cur = this.outcomes.get(commandId);
+    if (!cur || cur.state !== 'done' || cur.fingerprint !== expectedFingerprint) {
+      return false;
+    }
+    if (cur.outcome?.error !== ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED) {
+      return false;
+    }
+    cur.outcome = outcome;
+    cur.preserveClaim = outcome.status === 'accepted' || opts?.preserveClaim === true;
+    return true;
+  }
+
+  /** Record the final outcome; release the question claim unless delivery is accepted or held as unconfirmed. */
+  settle(
+    commandId: string,
+    sessionName: string,
+    toolUseId: string | undefined,
+    outcome: AskAnswerOutcome,
+    opts?: { preserveClaim?: boolean },
+  ): void {
+    const prev = this.outcomes.get(commandId);
+    const preserveClaim = outcome.status === 'accepted' || opts?.preserveClaim === true;
+    this.outcomes.set(commandId, {
+      state: 'done',
+      fingerprint: prev?.fingerprint ?? '',
+      outcome,
+      preserveClaim,
+    });
+    evictOldest(this.outcomes);
+    if (outcome.status === 'accepted' && toolUseId) {
+      const question = this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId));
+      if (question) question.answered = true;
+    }
+    if (!preserveClaim && toolUseId) {
+      this.releaseQuestionClaim(sessionName, toolUseId, commandId);
+    }
+  }
+
+  /** Record the newest ask.question toolUseId surfaced for a session so older superseded questions can be rejected. */
+  recordQuestion(sessionName: string, toolUseId: string): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return;
+    this.latestQuestionBySession.set(trimmedSession, trimmedId);
+    evictOldest(this.latestQuestionBySession);
+  }
+
+  recordAsyncQuestion(sessionName: string, toolUseId: string, prompt: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (!this.asyncQuestions.has(key)) this.asyncQuestions.set(key, { prompt });
+    evictOldest(this.asyncQuestions);
+  }
+
+  getAsyncQuestion(sessionName: string, toolUseId: string): string | undefined {
+    return this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId))?.prompt;
+  }
+
+  getLatestQuestion(sessionName: string): string | undefined {
+    return this.latestQuestionBySession.get(sessionName.trim());
   }
 
   clear(): void {
     this.outcomes.clear();
     this.answered.clear();
+    this.latestQuestionBySession.clear();
+    this.asyncQuestions.clear();
   }
 }
 

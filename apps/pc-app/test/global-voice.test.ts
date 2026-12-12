@@ -1,15 +1,22 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildWinOverlayDataUri,
+  computeWinOverlayLayout,
   createPcAppGlobalVoice,
   GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS,
   PcAppGlobalVoiceStore,
   resolveGlobalVoiceOverlayIconPath,
+  WIN_OVERLAY_HEIGHT,
+  WIN_OVERLAY_MAX_HEIGHT,
+  WIN_OVERLAY_MAX_WIDTH,
+  WIN_OVERLAY_WIDTH,
 } from '../src/global-voice.js';
 import { tPcApp } from '../src/i18n.js';
 import type { PcAppVoiceEvent } from '../src/voice-ipc.js';
@@ -546,5 +553,277 @@ describe('createPcAppGlobalVoice', () => {
 
     await controller.dispose();
     expect(destroySpy).toHaveBeenCalled();
+  });
+
+  it('logs sanitized paste outcomes without leaking dictated text and preserves accessibility_denied clipboard fallback', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-log-');
+    const hotkey = createFakeHelper();
+    const overlay = createFakeHelper();
+    const logs: string[] = [];
+    const onAccessibilityDenied = vi.fn();
+    const onError = vi.fn();
+    let pasteResponse: () => Promise<string> = async () => '{"type":"ok","length":17,"trusted":true}\n';
+
+    let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+    const startListening = vi.fn(async (opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => {
+      capturedOnEvent = opts?.onEvent;
+      return { ok: true };
+    });
+    const stopListening = vi.fn(async () => {
+      capturedOnEvent?.({ type: 'end' });
+    });
+
+    let clock = 10_000;
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: { startListening, stopListening },
+      spawnHelper: (_bin, args) => (args[0] === 'hotkey' ? hotkey.proc : overlay.proc),
+      runPasteHelper: async () => {
+        clock += 155;
+        return pasteResponse();
+      },
+      log: (msg) => logs.push(msg),
+      onAccessibilityDenied,
+      onError,
+      now: () => clock,
+    });
+
+    controller.start();
+
+    // 1. Successful paste logs sanitized ok summary with length, enter=0, and elapsedMs
+    hotkey.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'SECRET_OK_DICTATION', isFinal: true });
+    hotkey.stdout.write('{"type":"single_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(logs[0]).toBe('global-voice paste ok len=19 enter=0 elapsedMs=155');
+    expect(logs.join('\n')).not.toContain('SECRET_OK_DICTATION');
+    expect(onAccessibilityDenied).not.toHaveBeenCalled();
+
+    // 2. accessibility_denied triggers clipboard fallback and logs error code without raw text
+    pasteResponse = async () => '{"type":"error","code":"accessibility_denied"}\n';
+    hotkey.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'SECRET_DENIED_TEXT', isFinal: true });
+    hotkey.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(onAccessibilityDenied).toHaveBeenCalledWith('SECRET_DENIED_TEXT');
+    expect(onError).toHaveBeenCalledWith('accessibility_denied', undefined);
+    expect(logs[1]).toBe('global-voice paste error code=accessibility_denied len=18 enter=1 elapsedMs=155');
+    expect(logs.join('\n')).not.toContain('SECRET_DENIED_TEXT');
+
+    // 3. Helper failure logs paste_failed without raw text
+    pasteResponse = async () => {
+      throw new Error('helper exited 1');
+    };
+    hotkey.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'SECRET_THROW_TEXT', isFinal: true });
+    hotkey.stdout.write('{"type":"single_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(onError).toHaveBeenCalledWith('paste_failed', 'helper exited 1');
+    expect(logs[2]).toBe('global-voice paste failed code=paste_failed len=17 enter=0 elapsedMs=155');
+    expect(logs.join('\n')).not.toContain('SECRET_THROW_TEXT');
+
+    await controller.dispose();
+  });
+
+  it('auto-widens and grows Windows overlay bounds across wrapped lines while clamping to workArea and avoiding redundant setBounds on level ticks', async () => {
+    const workArea = { x: 100, y: 50, width: 1920, height: 1040 };
+
+    // 1. Empty and short text keep compact 344x68 pill bounds
+    const emptyLayout = computeWinOverlayLayout('', workArea);
+    expect(emptyLayout).toEqual({
+      width: WIN_OVERLAY_WIDTH,
+      height: WIN_OVERLAY_HEIGHT,
+      x: 100 + Math.round((1920 - 344) / 2),
+      y: 50 + 1040 - 68 - 28,
+      textMaxHeight: 0,
+    });
+    const shortLayout = computeWinOverlayLayout('hello world', workArea);
+    expect(shortLayout.width).toBe(WIN_OVERLAY_WIDTH);
+    expect(shortLayout.height).toBe(WIN_OVERLAY_HEIGHT);
+
+    // 2. Medium-long English text widens progressively before wrapping across lines
+    const wideSingleLine = computeWinOverlayLayout(
+      'This is a wider spoken sentence that expands the floating overlay beyond 344px',
+      workArea,
+    );
+    expect(wideSingleLine.width).toBeGreaterThan(WIN_OVERLAY_WIDTH);
+    expect(wideSingleLine.width).toBeLessThanOrEqual(WIN_OVERLAY_MAX_WIDTH);
+
+    // 3. Long English + CJK multi-sentence transcript hits capped width and expands multi-line height
+    const longEnglish = 'One two three four five six seven eight '.repeat(14);
+    const longLayout = computeWinOverlayLayout(longEnglish, workArea);
+    expect(longLayout.width).toBe(WIN_OVERLAY_MAX_WIDTH);
+    expect(longLayout.height).toBeGreaterThan(WIN_OVERLAY_HEIGHT);
+    expect(longLayout.height).toBeLessThanOrEqual(WIN_OVERLAY_MAX_HEIGHT);
+    expect(longLayout.x).toBe(100 + Math.round((1920 - longLayout.width) / 2));
+    expect(longLayout.y).toBe(50 + 1040 - longLayout.height - 28);
+    expect(longLayout.textMaxHeight).toBeGreaterThan(40);
+
+    const longCjk = '今天我们需要把电脑客户端的全局语音输入浮窗改造成会随着识别文字增多自动加宽并且支持多行换行的样式，这样长句子才不会一直被折叠省略掉。'.repeat(2);
+    const cjkLayout = computeWinOverlayLayout(longCjk, workArea);
+    expect(cjkLayout.width).toBe(WIN_OVERLAY_MAX_WIDTH);
+    expect(cjkLayout.height).toBeGreaterThan(WIN_OVERLAY_HEIGHT);
+    expect(cjkLayout.height).toBeLessThanOrEqual(WIN_OVERLAY_MAX_HEIGHT);
+    expect(cjkLayout.y!).toBeGreaterThanOrEqual(workArea.y);
+
+    // 4. Narrow monitor (400x600) and ultra-small monitor (320x140) stay safely inside workArea
+    const narrow = computeWinOverlayLayout(longCjk, { x: 20, y: 10, width: 400, height: 600 });
+    expect(narrow.width).toBeLessThanOrEqual(400 - 32);
+    expect(narrow.x!).toBeGreaterThanOrEqual(20);
+    expect(narrow.y!).toBeGreaterThanOrEqual(10);
+
+    const tiny = computeWinOverlayLayout(longCjk, { x: 0, y: 0, width: 320, height: 140 });
+    expect(tiny.width).toBeLessThanOrEqual(320 - 32);
+    expect(tiny.x!).toBeGreaterThanOrEqual(0);
+    expect(tiny.y!).toBeGreaterThanOrEqual(0);
+    expect(tiny.y! + tiny.height).toBeLessThanOrEqual(140);
+
+    // 5. HTML template wraps .text cleanly without single-line nowrap/ellipsis truncation
+    const html = decodeURIComponent(buildWinOverlayDataUri(null).replace('data:text/html;charset=utf-8,', ''));
+    const textCssMatch = /\.text\s*\{([^}]+)\}/.exec(html);
+    expect(textCssMatch).not.toBeNull();
+    expect(textCssMatch![1]).toContain('white-space: pre-wrap');
+    expect(textCssMatch![1]).toContain('overflow-wrap: anywhere');
+    expect(textCssMatch![1]).toContain('word-break: break-word');
+    expect(textCssMatch![1]).not.toContain('nowrap');
+    expect(textCssMatch![1]).not.toContain('ellipsis');
+    expect(html).toContain('text.scrollTop = text.scrollHeight');
+
+    // 6. Controller skips redundant setBounds on 66ms level ticks and updates setBounds as text grows
+    const userDataDir = makeTempDir('imcodes-gv-win-resize-');
+    const hotkey = createFakeHelper();
+    const spawnHelper = vi.fn(() => hotkey.proc);
+    let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+    const setBoundsCalls: Array<{ x: number; y: number; width: number; height: number }> = [];
+    const execScripts: string[] = [];
+    let clock = 1000;
+
+    const controller = createPcAppGlobalVoice({
+      platform: 'win32',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => 'C:\\IM.codes\\imcodes-speech-win.exe',
+      voice: {
+        startListening: vi.fn(async (opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => {
+          capturedOnEvent = opts?.onEvent;
+          return { ok: true };
+        }),
+        stopListening: vi.fn(async () => {
+          capturedOnEvent?.({ type: 'end' });
+        }),
+      },
+      getOverlayWorkArea: () => workArea,
+      createOverlayWindow: () => ({
+        loadURL: vi.fn(),
+        showInactive: vi.fn(),
+        hide: vi.fn(),
+        destroy: vi.fn(),
+        setBounds: vi.fn((b) => setBoundsCalls.push(b)),
+        webContents: {
+          isDestroyed: () => false,
+          isLoading: () => false,
+          executeJavaScript: async (code: string) => {
+            execScripts.push(code);
+          },
+        },
+      }),
+      spawnHelper,
+      runPasteHelper: async () => '{"type":"ok"}\n',
+      now: () => clock,
+    });
+
+    controller.start();
+    hotkey.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    expect(setBoundsCalls).toHaveLength(0);
+
+    // High-frequency level events with empty text do not call setBounds needlessly
+    for (let i = 0; i < 4; i += 1) {
+      clock += GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS + 5;
+      capturedOnEvent?.({ type: 'level', level: 0.4 + i * 0.1 });
+    }
+    expect(setBoundsCalls).toHaveLength(0);
+
+    // Long growing partial transcript calls setBounds with expanded width and height
+    capturedOnEvent?.({ type: 'result', text: longCjk, isFinal: false });
+    expect(setBoundsCalls).toHaveLength(1);
+    expect(setBoundsCalls[0]!.width).toBeGreaterThan(WIN_OVERLAY_WIDTH);
+    expect(setBoundsCalls[0]!.height).toBeGreaterThan(WIN_OVERLAY_HEIGHT);
+    expect(execScripts.some((s) => s.includes('"textMaxHeight":'))).toBe(true);
+
+    // Level tick at same long text keeps exact bounds without extra setBounds calls
+    clock += GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS + 5;
+    capturedOnEvent?.({ type: 'level', level: 0.8 });
+    expect(setBoundsCalls).toHaveLength(1);
+
+    await controller.dispose();
+  });
+
+  it('dynamically widens and wraps macOS GlobalVoiceOverlayController panel without hardcoded 364pt/2-line fold', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const swiftPath = resolve(testDir, '../native/imcodes-speech.swift');
+    const swift = readFileSync(swiftPath, 'utf8');
+    const start = swift.indexOf('final class GlobalVoiceOverlayController');
+    const end = swift.indexOf('func runOverlayCommand', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = swift.slice(start, end);
+
+    expect(body).not.toContain('private let panelWidth: CGFloat = 364');
+    expect(body).not.toContain('textLabel.maximumNumberOfLines = 2');
+    expect(body).not.toContain('textLabel.lineBreakMode = .byTruncatingHead');
+    expect(body).not.toContain('let textHeight: CGFloat = hasText ? 34 : 0');
+    expect(body).not.toContain('basePanelHeight + (hasText ? textHeight + 8 : 0)');
+
+    expect(body).toContain('private let minPanelWidth: CGFloat = 364');
+    expect(body).toContain('private let maxPanelWidth: CGFloat = 680');
+    expect(body).toContain('private let compactSingleLineTextHeight: CGFloat = 18');
+    expect(body).toContain('textLabel.maximumNumberOfLines = 0');
+    expect(body).toContain('textLabel.lineBreakMode = .byWordWrapping');
+    expect(body).toContain('textLabel.usesSingleLineMode = false');
+    expect(body).toContain('func measureTextHeight');
+    expect(body).toContain('func fitTailTextIfNeeded');
+    expect(body).toContain('let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0');
+    expect(body).toContain('let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)');
+    expect(body).toContain('reposition(width: currentWidth, height: totalHeight, in: screenFrame)');
+    expect(body).toContain('let barsStartX: CGFloat = currentWidth - 16 - barsWidth');
+
+    // Counterexample invariant check mirroring macOS show() height & non-overlapping header/text frames:
+    const computeMacShowFrames = (textHeight: number, hasText: boolean) => {
+      const basePanelHeight = 56;
+      const compactSingleLineTextHeight = 18;
+      const extraTextHeight = hasText ? Math.max(0, textHeight - compactSingleLineTextHeight) : 0;
+      const totalHeight = Math.max(basePanelHeight, basePanelHeight + extraTextHeight);
+      const clampedTextHeight = hasText ? Math.min(textHeight, Math.max(compactSingleLineTextHeight, totalHeight - 38)) : 0;
+      const topRowY = hasText ? totalHeight - 28 : totalHeight - 36;
+      const textMaxY = hasText ? 8 + clampedTextHeight : 0;
+      return { totalHeight, topRowY, textMaxY, titleMinY: topRowY + 1, barsMinY: topRowY };
+    };
+    const macEmpty = computeMacShowFrames(0, false);
+    const macShortSingleLine = computeMacShowFrames(17, true); // 1 single short word/line
+    const macWrappedTwoLines = computeMacShowFrames(34, true); // wrapped multi-line text
+    expect(macEmpty.totalHeight).toBe(56);
+    expect(macShortSingleLine.totalHeight).toBe(56); // stays compact 56pt without jumping!
+    expect(macShortSingleLine.textMaxY).toBeLessThanOrEqual(macShortSingleLine.barsMinY);
+    expect(macShortSingleLine.textMaxY).toBeLessThan(macShortSingleLine.titleMinY);
+    expect(macWrappedTwoLines.totalHeight).toBeGreaterThan(56);
+    expect(macWrappedTwoLines.textMaxY).toBeLessThanOrEqual(macWrappedTwoLines.barsMinY);
   });
 });

@@ -14,6 +14,7 @@ import {
 } from '../../shared/ack-protocol.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { isAuthenticatedMemoryManagementContext } from '../../shared/memory-management-context.js';
 import {
   MEMORY_MANAGEMENT_REQUEST_TYPES,
   MEMORY_MANAGEMENT_RESPONSE_TYPES,
@@ -23,6 +24,14 @@ import {
 } from '../../shared/memory-ws.js';
 
 describe('shared daemon/server/web wire protocol contracts', () => {
+  it('accepts an optional boolean owner assertion without requiring old servers to send it', () => {
+    const legacy = { actorId: 'owner', userId: 'owner', role: 'user', source: 'server_bridge' };
+    expect(isAuthenticatedMemoryManagementContext(legacy)).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: true })).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: false })).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: 'true' })).toBe(false);
+  });
+
   it('pins ack reliability message names and failure reasons', () => {
     expect([
       MSG_COMMAND_ACK,
@@ -77,6 +86,10 @@ describe('shared daemon/server/web wire protocol contracts', () => {
       CONTROLLED_NODE_AUTO_UNLOCK_RESULT: 'controlled_node.auto_unlock_result',
       CONTROLLED_NODE_LOCAL_DAEMONS: 'controlled_node.local_daemons',
       CONTROLLED_NODE_WORKER_REFRESH_STATUS: 'controlled_node.worker_refresh_status',
+      TURN_AUTHORITY_REVOKE: 'turn_authority.revoke',
+      TURN_AUTHORITY_REFRESH: 'turn_authority.refresh',
+      TURN_AUTHORITY_REFRESH_ACK: 'turn_authority.refresh_ack',
+      CLI_CONTROL_STATUS: 'cli_control.status',
     });
 
     expect(DAEMON_COMMAND_TYPES).toEqual({
@@ -97,6 +110,7 @@ describe('shared daemon/server/web wire protocol contracts', () => {
       PEER_AUDIT_CANCEL: 'peer_audit.cancel',
       PEER_AUDIT_REPLY: 'peer_audit.reply',
       SUPERVISOR_DEFAULTS_CHANGED: 'supervisor_defaults.changed',
+      CLI_CONTROL_POLICY: 'cli_control.policy',
     });
   });
 

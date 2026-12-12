@@ -1,0 +1,223 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+// @ts-expect-error ESM script module
+import {
+  collectAndroidInputFiles,
+  compareAndroidInputsHash,
+  computeAndroidInputsHash,
+  REPO_ROOT,
+} from '../../scripts/android-inputs-hash.mjs';
+
+const tempDirs: string[] = [];
+
+function createFixtureRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'imcodes-android-hash-'));
+  tempDirs.push(root);
+  const files: Record<string, string> = {
+    'web/src/app.tsx': 'export const app = 1;\n',
+    'web/public/icon.png': 'png\n',
+    'web/scripts/build.mjs': 'export {};\n',
+    'web/plugins/speech.ts': 'export {};\n',
+    'web/patches/cap.patch': 'diff\n',
+    'web/android/app/build.gradle': 'versionCode 1\nversionName "1.0.0"\n',
+    'web/android/build.gradle': '// root\n',
+    'web/index.html': '<html></html>\n',
+    'web/package.json': '{"name":"imcodes-web"}\n',
+    'web/package-lock.json': '{"lockfileVersion":3}\n',
+    'web/tsconfig.json': '{}\n',
+    'web/capacitor.config.ts': 'export default {};\n',
+    'web/vite.config.ts': 'export default {};\n',
+    'shared/locale-default-servers.ts': 'export const locales = [];\n',
+    'package.json': '{"name":"imcodes"}\n',
+    'package-lock.json': '{"lockfileVersion":3}\n',
+    '.github/workflows/ci.yml': 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "24"\n',
+    'scripts/ci-npm-ci.sh': '#!/bin/bash\nnpm ci\n',
+    'scripts/ci-retry.sh': '#!/bin/bash\n',
+    // Must be excluded from Android build hash:
+    'web/test/app-shell.test.tsx': 'test();\n',
+    'web/src/components/ChatView.test.tsx': 'test();\n',
+    'web/e2e/smoke.spec.ts': 'spec();\n',
+    'web/docs/notes.md': '# notes\n',
+    'web/android/app/build/outputs/apk/app.apk': 'apk-output\n',
+    'web/android/.gradle/cache.bin': 'gradle-cache\n',
+    'web/android/app/src/main/assets/public/index.html': 'generated-cap-sync\n',
+    'web/android/app/google-services.json': '{"secret":true}\n',
+    'web/android/app/release.keystore': 'keystore-bytes\n',
+    'src/daemon/service.ts': 'export const daemon = 1;\n',
+    'server/src/index.ts': 'export const srv = 1;\n',
+    'crates/imcodes-edge/src/main.rs': 'fn main() {}\n',
+    'apps/pc-app/src/main.ts': 'export const pc = 1;\n',
+    'test/node/unit.test.ts': 'test();\n',
+    'README.md': '# README\n',
+  };
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content, 'utf8');
+  }
+  return root;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('android-inputs-hash', () => {
+  it('hashes only APK build inputs and excludes tests, server, daemon, docs, and generated Android build outputs', () => {
+    const root = createFixtureRepo();
+    const collected = collectAndroidInputFiles(root);
+    expect(collected).toEqual([
+      '.github/workflows/ci.yml',
+      'package-lock.json',
+      'package.json',
+      'scripts/ci-npm-ci.sh',
+      'scripts/ci-retry.sh',
+      'shared/locale-default-servers.ts',
+      'web/android/app/build.gradle',
+      'web/android/build.gradle',
+      'web/capacitor.config.ts',
+      'web/index.html',
+      'web/package-lock.json',
+      'web/package.json',
+      'web/patches/cap.patch',
+      'web/plugins/speech.ts',
+      'web/public/icon.png',
+      'web/scripts/build.mjs',
+      'web/src/app.tsx',
+      'web/tsconfig.json',
+      'web/vite.config.ts',
+    ]);
+
+    const baseline = computeAndroidInputsHash({ repoRoot: root });
+    expect(baseline).toMatch(/^[0-9a-f]{64}$/);
+    expect(computeAndroidInputsHash({ repoRoot: root, extraSeed: '' })).toBe(baseline);
+
+    // Excluded files do not change the hash
+    writeFileSync(join(root, 'web/test/app-shell.test.tsx'), 'test("v2");\n', 'utf8');
+    writeFileSync(join(root, 'web/src/components/ChatView.test.tsx'), 'test("v2");\n', 'utf8');
+    writeFileSync(join(root, 'web/e2e/smoke.spec.ts'), 'spec("v2");\n', 'utf8');
+    writeFileSync(join(root, 'web/docs/notes.md'), '# changed\n', 'utf8');
+    writeFileSync(join(root, 'web/android/app/build/outputs/apk/app.apk'), 'mutated\n', 'utf8');
+    writeFileSync(join(root, 'web/android/.gradle/cache.bin'), 'mutated\n', 'utf8');
+    writeFileSync(join(root, 'web/android/app/src/main/assets/public/index.html'), 'mutated\n', 'utf8');
+    writeFileSync(join(root, 'web/android/app/google-services.json'), '{"secret":"other"}\n', 'utf8');
+    writeFileSync(join(root, 'web/android/app/release.keystore'), 'other-keystore\n', 'utf8');
+    writeFileSync(join(root, 'src/daemon/service.ts'), 'export const daemon = 2;\n', 'utf8');
+    writeFileSync(join(root, 'server/src/index.ts'), 'export const srv = 2;\n', 'utf8');
+    writeFileSync(join(root, 'crates/imcodes-edge/src/main.rs'), 'fn main() { /* v2 */ }\n', 'utf8');
+    writeFileSync(join(root, 'apps/pc-app/src/main.ts'), 'export const pc = 2;\n', 'utf8');
+    writeFileSync(join(root, 'README.md'), '# Changed README\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).toBe(baseline);
+
+    // Extra seed (IMCODES_LOCALE_DEFAULT_SERVERS) changes the hash cleanly
+    const withSeed = computeAndroidInputsHash({ repoRoot: root, extraSeed: 'zh-CN=https://a.example' });
+    expect(withSeed).not.toBe(baseline);
+
+    // Modifying, deleting, or renaming APK inputs changes hash
+    writeFileSync(join(root, 'web/src/app.tsx'), 'export const app = 2;\n', 'utf8');
+    const afterWebSrc = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterWebSrc).not.toBe(baseline);
+
+    writeFileSync(join(root, 'web/android/app/build.gradle'), 'versionCode 2\nversionName "1.0.0"\n', 'utf8');
+    const afterGradle = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterGradle).not.toBe(afterWebSrc);
+
+    rmSync(join(root, 'web/patches/cap.patch'));
+    const afterDelete = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterDelete).not.toBe(afterGradle);
+
+    // Modifying CI build recipes or dependency/retry scripts changes Android hash
+    writeFileSync(join(root, '.github/workflows/ci.yml'), 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "25"\n', 'utf8');
+    const afterCi = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterCi).not.toBe(afterDelete);
+
+    writeFileSync(join(root, 'scripts/ci-npm-ci.sh'), '#!/bin/bash\nnpm ci --offline\n', 'utf8');
+    const afterNpmCi = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterNpmCi).not.toBe(afterCi);
+
+    writeFileSync(join(root, 'scripts/ci-retry.sh'), '#!/bin/bash\nexit 0\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(afterNpmCi);
+  });
+
+  it('compares local hash against remote android/latest.json and fails open when inputHash is absent or unreachable', async () => {
+    const root = createFixtureRepo();
+    const localHash = computeAndroidInputsHash({ repoRoot: root });
+
+    const match = await compareAndroidInputsHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/master/android/latest.json',
+      fetchFn: vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          schemaVersion: 1,
+          tag: 'android-v1.0.0-abc1234',
+          version: '1.0.0',
+          inputHash: localHash.toUpperCase(),
+        }),
+      })) as unknown as typeof fetch,
+    });
+    expect(match).toEqual({
+      changed: false,
+      localHash,
+      remoteHash: localHash,
+      remoteTag: 'android-v1.0.0-abc1234',
+      remoteVersion: '1.0.0',
+    });
+
+    // Legacy latest.json without inputHash fails open
+    const legacyNoHash = await compareAndroidInputsHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/master/android/latest.json',
+      fetchFn: vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ schemaVersion: 1, tag: 'android-v1.0.0-old', version: '1.0.0' }),
+      })) as unknown as typeof fetch,
+    });
+    expect(legacyNoHash).toEqual({
+      changed: true,
+      localHash,
+      remoteHash: null,
+      remoteTag: null,
+      remoteVersion: null,
+    });
+
+    const mismatch = await compareAndroidInputsHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/master/android/latest.json',
+      fetchFn: vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ inputHash: 'e'.repeat(64), tag: 'old', version: '0.9.0' }),
+      })) as unknown as typeof fetch,
+    });
+    expect(mismatch.changed).toBe(true);
+    expect(mismatch.remoteHash).toBe('e'.repeat(64));
+
+    const notFound = await compareAndroidInputsHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/master/android/latest.json',
+      fetchFn: vi.fn(async () => ({ ok: false, status: 404 })) as unknown as typeof fetch,
+    });
+    expect(notFound.changed).toBe(true);
+    expect(notFound.remoteHash).toBeNull();
+  });
+
+  it('runs cleanly as CLI against real repository root', () => {
+    const scriptPath = resolve(REPO_ROOT, 'scripts/android-inputs-hash.mjs');
+    const stdoutHash = execFileSync(process.execPath, [scriptPath], { encoding: 'utf8' }).trim();
+    expect(stdoutHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(stdoutHash).toBe(computeAndroidInputsHash({ repoRoot: REPO_ROOT }));
+
+    const seededHash = execFileSync(
+      process.execPath,
+      [scriptPath, '--extra-seed', 'cn=https://cn.example'],
+      { encoding: 'utf8' },
+    ).trim();
+    expect(seededHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(seededHash).not.toBe(stdoutHash);
+  });
+});

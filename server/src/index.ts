@@ -1,9 +1,26 @@
-import { startR2RelayCleanup } from './services/r2-relay.js';
+import { r2RelayConfig, r2RelayOrigin, startR2RelayCleanup } from './services/r2-relay.js';
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
-import { MachineGroupInvalidationRuntime } from './services/machine-group-invalidation.js';
-import { applyMachineGroupInvalidation, failClosedMachineGroupConnections } from './ws/machine-group-revalidation.js';
+import { SERVER_HEALTH_PATH, type ServerHealthResponse } from '../../shared/daemon-upgrade.js';
+import { ANDROID_RELEASE_CHANNEL_HEADER } from '../../shared/client-downloads.js';
+import {
+  MachineGroupInvalidationRuntime,
+  machineGroupInvalidationReady,
+} from './services/machine-group-invalidation.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamMemberships,
+} from './security/effective-team-membership.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from './security/daemon-scope.js';
+import {
+  applyMachineGroupInvalidation,
+  failClosedMachineGroupConnections,
+  getMachineGroupInvalidationPodEpoch,
+  mutateAndRevalidateMachineGroupAccess,
+} from './ws/machine-group-revalidation.js';
 import { globalTaskHub } from './services/global-task-hub.js';
+import { daemonPodRebalancer } from './ws/daemon-pod-rebalance.js';
+import { pushStreamHub } from './services/push-stream-hub.js';
 import { globalTasksRoutes } from './routes/global-tasks.js';
 import { remoteVoiceHub } from './services/remote-voice-hub.js';
 import { remoteVoiceRoutes } from './routes/remote-voice.js';
@@ -17,12 +34,32 @@ import {
   GLOBAL_TASK_WS_PATH,
   GLOBAL_TASK_WS_TICKET_TYPE,
 } from '../../shared/global-task-mode.js';
+import { ONLYOFFICE_DOC_WS_PATH } from '../../shared/cloud-docs.js';
+import {
+  consumeOnlyOfficeDocWsTicket,
+  verifyLiveDocWsTicketAccess,
+} from './routes/onlyoffice.js';
 /**
  * IM.codes Node.js server entry point.
  * Replaces the Cloudflare Workers deployment.
  */
 
-import { startAccountConnectionWatch } from './ws/account-watch.js';
+import {
+  closeConnectionsOfInactiveUsers,
+  evictStaleUserBrowserSockets,
+  getAccountRevocationPodEpoch,
+  revokeAccountEverywhere,
+  revokeCompanionWsSessions,
+  startAccountConnectionWatch,
+} from './ws/account-watch.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  parseCompanionTicketClaims,
+  verifyCompanionAuthorization,
+  type CompanionCredentialRecord,
+} from './security/companion-ws.js';
+import { ACCOUNT_WS_CLOSE_CODE } from '../../shared/user-status.js';
+import { AUTH_ERROR_CODES } from '../../shared/auth-error-codes.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
@@ -39,13 +76,18 @@ import { promisify } from 'node:util';
 import { gzip as gzipCallback } from 'node:zlib';
 
 const gzipAsync = promisify(gzipCallback);
-import type { IncomingMessage } from 'node:http';
+import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
-import { loadEnv, type Env, type EnvConfig } from './env.js';
+import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
-import { flushAllSessionTextTailCacheWrites } from './db/queries.js';
-import { runMigrations } from './db/migrate.js';
-import { randomHex, hashPassword } from './security/crypto.js';
+import {
+  disableUserEndingSessions,
+  disableUserEndingSessionsTx,
+  flushAllSessionTextTailCacheWrites,
+} from './db/queries.js';
+import { dedupeMigrationDirs, runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
+import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
+import { randomHex, hashPassword, encryptSecret, decryptSecret } from './security/crypto.js';
 import { authRoutes, initializeAuthNonceCleanup } from './routes/auth.js';
 import { githubAuthRoutes } from './routes/github-auth.js';
 import { googleAuthRoutes } from './routes/google-auth.js';
@@ -55,22 +97,29 @@ import { downloadsRoutes } from './routes/downloads.js';
 import { enrollRoutes, runEnrollmentRetention } from './routes/enroll.js';
 import { controlledNodeInstallCommandRoutes } from './routes/controlled-node-install.js';
 import { CONTROLLED_NODE_INSTALL_COMMAND_PATH } from './services/controlled-node-install-command.js';
+import { REMOTE_EXEC_MAX_TIMEOUT_MS } from '../../shared/remote-exec.js';
+import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from '../../shared/computer-use.js';
 import { machinesRoutes } from './routes/machines.js';
 import { machineExecRoutes } from './routes/machine-exec.js';
 import { machineComputerUseRoutes } from './routes/machine-computer-use.js';
+import { portForwardRoutes } from './routes/port-forward.js';
+import { defaultPortForwardRouter } from './ws/port-forward-router.js';
+import { PostgresPortForwardClusterStore } from './ws/port-forward-cluster.js';
+import { PORT_FORWARD_API_PATH } from '../../shared/port-forward.js';
 import { serverRoutes } from './routes/server.js';
 import { webhookRoutes } from './routes/webhook.js';
 import { outboundRoutes } from './routes/outbound.js';
 import { botRoutes } from './routes/bot.js';
 import { teamRoutes } from './routes/team.js';
 import { sharedContextRoutes } from './routes/shared-context.js';
-import { cronApiRoutes } from './routes/cron-api.js';
+import { cronApiRoutes, cronRestrictedApiRoutes } from './routes/cron-api.js';
 import { pushRoutes } from './routes/push.js';
 import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { capabilityRoutes } from './routes/capabilities.js';
 import { memoryRoutes } from './routes/memory.js';
+import { mcpExtensionsRoutes } from './routes/mcp-extensions.js';
 import { agentSkillsRoutes } from './routes/agent-skills.js';
 import { agentMcpRoutes } from './routes/agent-mcp.js';
 import { sessionMgmtRoutes } from './routes/session-mgmt.js';
@@ -79,24 +128,30 @@ import { discussionRoutes } from './routes/discussions.js';
 import { taskPairsRoutes } from './routes/task-pairs.js';
 import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
-import { createCloudDocsRoutes } from './routes/cloud-docs.js';
+import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
+import { createWopiRoutes } from './routes/wopi.js';
+import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
 import {
   LocalCloudDocStorage,
   resolveCloudDocsStorageDir,
   type CloudDocStorage,
 } from './storage/cloud-doc-storage.js';
+import { createBlobStorageFromEnv, type BlobStorageService } from './storage/blob-storage.js';
 import { documentSharingRoutes } from './routes/document-sharing.js';
 import { preferencesRoutes } from './routes/preferences.js';
 import { ttsRoutes } from './routes/tts.js';
+import { voiceHotwordsRoutes } from './routes/voice-hotwords.js';
 import { aliasRoutes } from './routes/aliases.js';
-import { buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { OFFICE_ENGINE_DEFAULTS, resolveCollaboraExternalCspOrigin, resolveOfficeEngine } from '../../shared/office-engine.js';
 import { ALIAS_API_PATH } from '../../shared/alias-types.js';
 import { TTS_API_BASE } from '../../shared/tts-config.js';
+import { VOICE_HOTWORDS_API_PATH } from '../../shared/voice-hotwords.js';
 import { sessionIdentityRoutes } from './routes/session-identities.js';
 import { SESSION_IDENTITY_API_PATH } from '../../shared/session-identity.js';
 import { verificationMachineRoutes } from './routes/verification-machines.js';
 import { VERIFICATION_MACHINE_API_PATH } from '../../shared/verification-machine.js';
-import { CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER, SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER, SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { tokenUsageRoutes } from './routes/token-usage.js';
 import { embeddingRoutes } from './routes/embedding.js';
 import { shutdownEmbeddingPool } from './util/embedding-pool.js';
@@ -111,11 +166,8 @@ import {
   remoteDesktopUnattendedPasswordRoutes,
 } from './routes/remote-desktop-unattended-password.js';
 import { remoteDesktopWallRoutes } from './routes/remote-desktop-wall.js';
-import { localWebPreviewRoutes } from './routes/local-web-preview.js';
-import { resolveLocalPreviewAccess, commitAuthorizedAccess } from './preview/access.js';
-import { sanitizePreviewRequestHeaders, stripPreviewAccessTokenFromUpstreamPath } from '../../shared/preview-policy.js';
-import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM, PREVIEW_LIMITS } from '../../shared/preview-types.js';
-import { COOKIE_SESSION, COOKIE_PREVIEW_ACCESS } from '../../shared/cookie-names.js';
+import { localTcpTunnelRoutes, handleTcpTunnelWsUpgrade } from './routes/local-tcp-tunnel.js';
+import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { healthCheckCron } from './cron/health-check.js';
 import { jobDispatchCron } from './cron/job-dispatch.js';
 import { memoryPruningCron } from './cron/memory-pruning.js';
@@ -139,8 +191,9 @@ import { rateLimiter } from './security/lockout.js';
 import { csrfMiddleware } from './security/csrf.js';
 import { cors } from 'hono/cors';
 import { verifyJwt } from './security/crypto.js';
-import { evaluateUserAccess, loadUserAccess } from './security/user-status.js';
+import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './security/user-status.js';
 import {
+  requireAuth,
   resolveAuth,
   resolveServerWebSocketAccess,
   isAllowedDocCollaboratorRoute,
@@ -167,6 +220,76 @@ import {
 } from './services/remote-desktop-unattended-password.js';
 import { createPostgresRemoteDesktopEndpointEligibility } from './services/remote-desktop-host-identity.js';
 import { isAccountSessionJwt } from './security/account-session-jwt.js';
+import { logAudit } from './security/audit.js';
+import { pauseRevokedSharedCronJobs } from './security/server-share-boundary.js';
+import { revokeAllGuestLinksForOwnerTx } from './services/remote-desktop-guest-links.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseSchemaAtStartup,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseDrainRequested,
+  loadEnterpriseServerPlugin,
+} from './enterprise-host.js';
+import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
+import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
+
+export function buildEnterpriseHostDeps(options: {
+  env?: Partial<EnvConfig>;
+  blobStorage?: BlobStorageService;
+  hub?: typeof globalTaskHub;
+} = {}): EnterpriseHostDeps {
+  const effectiveEnv: Partial<EnvConfig> = options.env ?? process.env;
+  const blobStorage = options.blobStorage ?? createBlobStorageFromEnv(effectiveEnv);
+  const activeHub = options.hub ?? globalTaskHub;
+  return {
+    requireAuth,
+    requireUserStatusChecks: {
+      disableUserEndingSessions,
+      disableUserEndingSessionsTx,
+      closeConnectionsOfInactiveUsers,
+      evictStaleUserBrowserSockets,
+      nextSessionValidAfter,
+    },
+    assertEnterpriseSchemaGuardInTx,
+    hashPassword,
+    randomHex,
+    logAudit,
+    mutateAndRevalidateMachineGroupAccess,
+    pauseRevokedSharedCronJobs,
+    revokeAllGuestLinksForOwnerTx,
+    revokeAccountEverywhere,
+    revokeCompanionWsSessions: (db, opts) => revokeCompanionWsSessions(db, opts),
+    pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
+      WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
+    pushSharedContextRuntimeConfigToUserDaemons: async (db, userId) => {
+      const { publishLatestSharedContextRuntimeConfigForUser } = await import('./routes/server.js');
+      await publishLatestSharedContextRuntimeConfigForUser(db, userId);
+    },
+    syncServerCliControlPolicyLive: async (db, serverId) => {
+      const { syncServerCliControlPolicyLive } = await import('./routes/server.js');
+      await syncServerCliControlPolicyLive(db, serverId);
+    },
+    syncTeamMachineGroupsCliControlPolicyLive: async (db, teamId) => {
+      const { syncTeamMachineGroupsCliControlPolicyLive } = await import('./routes/server.js');
+      await syncTeamMachineGroupsCliControlPolicyLive(db, teamId);
+    },
+    resolveDaemonCallerAuthority,
+    daemonScopeFailure,
+    resolveEffectiveTeamMemberships,
+    broadcastToUserDaemons: (userId, event, data) =>
+      WsBridge.broadcastToUserDaemons(userId, event, data),
+    blobStorage,
+    encryptSecret: (plaintext, aad) =>
+      encryptSecret(plaintext, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
+    decryptSecret: (encoded, aad) =>
+      decryptSecret(encoded, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
+    notifyCloudDocAccessChanged: (db, docIds) =>
+      activeHub.notifyCloudDocAccessChanged(db, docIds),
+    deliverEnterpriseDelegationToDaemon: (db, params) =>
+      WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
+    normalizeCanonicalRepoId: parseAndNormalizeCanonicalRepoId,
+  };
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Docker: /app/dist/index.js → /app/web/dist
@@ -560,12 +683,42 @@ export interface BuildAppOptions {
   unattendedPasswordProofService?: Pick<RemoteDesktopUnattendedPasswordProofService, 'prove'>;
   /** Test seam for Cloud Docs blob persistence (defaults to LocalCloudDocStorage). */
   cloudDocStorage?: CloudDocStorage;
+  /** Test seam for pluggable generic blob storage (defaults to env-backed local/s3 driver). */
+  blobStorage?: BlobStorageService;
   /** Optional static asset cache instance or limits (for focused tests). */
   staticCache?: StaticAssetCache;
+  /** Optional directory containing built web assets (app-build.json, index.html, assets/). Defaults to WEB_DIST. */
+  webDistDir?: string;
+  /** Optional GlobalTaskHub override for focused tests. */
+  globalTaskHub?: typeof globalTaskHub;
+}
+
+/**
+ * Private internal WOPI ingress app (bound only on internal listener port/host;
+ * never exposed through public Caddy ingress or `buildApp`).
+ */
+export function buildInternalWopiApp(
+  env: Env,
+  options: Pick<BuildAppOptions, 'cloudDocStorage' | 'globalTaskHub'> = {},
+): Hono<{ Bindings: Env; Variables: { userId: string; role: string } }> {
+  const wopiApp = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+  wopiApp.use('*', async (c, next) => {
+    c.env = env;
+    await next();
+  });
+  const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
+    resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
+  );
+  wopiApp.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, {
+    trustedWopiIngress: true,
+    hub: options.globalTaskHub ?? globalTaskHub,
+  }));
+  return wopiApp;
 }
 
 export function buildApp(env: Env, options: BuildAppOptions = {}) {
   const app = new Hono<{ Bindings: Env }>();
+  const webDist = options.webDistDir ?? WEB_DIST;
   const staticCache = options.staticCache ?? new StaticAssetCache();
   const durableRemoteDesktopEndpointEligible = createPostgresRemoteDesktopEndpointEligibility({ db: env.DB });
   const unattendedPasswordProofService = options.unattendedPasswordProofService
@@ -581,10 +734,16 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       runtimeAuthorityAvailable: durableRemoteDesktopEndpointEligible,
     });
 
+  const configuredSshAliasResolver = env.resolveSshAliasEndpoint
+    ?? createConfiguredSshAliasResolver(env.SSH_ALIAS_ENDPOINTS_JSON);
+  const effectiveEnv: Env = configuredSshAliasResolver && configuredSshAliasResolver !== env.resolveSshAliasEndpoint
+    ? { ...env, resolveSshAliasEndpoint: configuredSshAliasResolver }
+    : env;
+
   // Inject env into every request context
   app.use('*', async (c, next) => {
     if (!c.env) (c as unknown as { env: Env }).env = {} as Env;
-    Object.assign(c.env, env);
+    Object.assign(c.env, effectiveEnv);
     await next();
   });
 
@@ -653,12 +812,13 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       // Non-whitelisted origins get no Access-Control-Allow-Origin header
       return all.includes(origin) ? origin : '';
     },
-    allowHeaders: ['Authorization', 'Content-Type', 'X-CSRF-Token', 'X-Platform', 'X-App-Version', 'X-Bundle-Version', CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER],
+    allowHeaders: ['Authorization', 'Content-Type', 'X-CSRF-Token', 'X-Platform', 'X-App-Version', 'X-Bundle-Version', CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER],
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposeHeaders: [ANDROID_RELEASE_CHANNEL_HEADER],
     credentials: true,
   });
   app.use('/api/*', corsMiddleware);
-  app.use('/health', corsMiddleware);
+  app.use(SERVER_HEALTH_PATH, corsMiddleware);
 
   // CSRF protection for all API write operations (skips Bearer auth and safe methods)
   app.use('/api/*', csrfMiddleware());
@@ -737,6 +897,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     }
   });
 
+  app.route('/api/server', localTcpTunnelRoutes);
   app.route('/api/auth', authRoutes);
   app.route('/api/auth/github', githubAuthRoutes);
   app.route('/api/auth/google', googleAuthRoutes);
@@ -750,6 +911,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(TASK_PAIR_TITLE_AUTHORITY_PATH, taskPairTitleAuthorityRoutes);
   app.route('/api/machine/exec', machineExecRoutes);
   app.route('/api/machine/computer-use', machineComputerUseRoutes);
+  app.route(PORT_FORWARD_API_PATH, portForwardRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/webhook', webhookRoutes);
   app.route('/api/outbound', outboundRoutes);
@@ -758,6 +920,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/shared-context', sharedContextRoutes);
   app.route('/api/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron', cronApiRoutes);
+  app.route('/api/server/:serverId/cron-restricted', cronRestrictedApiRoutes);
   app.route('/api/push', pushRoutes);
   app.route('/api/quick-data', quickDataRoutes);
   app.route('/api', watchRoutes);
@@ -776,25 +939,35 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );
-  app.route('/api', createCloudDocsRoutes(cloudDocStorage));
+  const activeHub = options.globalTaskHub ?? globalTaskHub;
+  activeHub.configureCloudDocLiveOps({ db: env.DB, storage: cloudDocStorage, env });
+  activeHub.configureLiveActivity({ db: env.DB, env });
+  registerCloudDocSummaryRuntimeDeps(env.DB, {
+    storage: cloudDocStorage,
+    jwtSigningKey: env.JWT_SIGNING_KEY,
+  });
+  app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
+  app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
+  app.route('/collabora/browser', createCollaboraBrowserProxyRoutes());
   app.route('/api', documentSharingRoutes);
   app.route('/api', tokenUsageRoutes);
   // Pod-sticky memory routes: serverId is read from the `?serverId=` query
   // string by the ingress for pod routing; the projection-owner resolver
   // ignores serverId entirely (cloud-only PG lookup).
   app.route('/api', memoryRoutes);
+  app.route('/api', mcpExtensionsRoutes);
   app.route('/api', agentSkillsRoutes);
   app.route('/api', agentMcpRoutes);
-  // fileTransferRoutes MUST be first — its token-auth middleware bypasses requireAuth
-  // for iOS downloads (SFSafariViewController has no cookies/Bearer). If mounted after
-  // sessionMgmtRoutes (which has blanket requireAuth on /*), the token path is shadowed.
+  // fileTransferRoutes MUST be first among remaining `/api/server` routers — its
+  // token-auth middleware bypasses requireAuth for iOS downloads (SFSafariViewController
+  // has no cookies/Bearer).
   app.route('/api/server', fileTransferRoutes);
-  app.route('/api/server', localWebPreviewRoutes);
   app.route('/api/server', sessionMgmtRoutes);
   app.route('/api/server', subSessionRoutes);
   app.route('/api/server', discussionRoutes);
   app.route('/api/server', taskPairsRoutes);
   app.route('/api/preferences', preferencesRoutes);
+  app.route(VOICE_HOTWORDS_API_PATH, voiceHotwordsRoutes);
   app.route(REMOTE_VOICE_API_PREFIX, remoteVoiceRoutes);
   app.route(TTS_API_BASE, ttsRoutes);
   // User-level alias store: flat, pod-independent (no serverId). Mounted under
@@ -809,10 +982,51 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/admin', adminRoutes);
   app.route(GLOBAL_TASK_SNAPSHOT_PATH, globalTasksRoutes);
 
-  app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
+  const enterprisePlugin = getLoadedEnterpriseServerPlugin();
+  if (enterprisePlugin) {
+    enterprisePlugin.registerRoutes(
+      app as unknown as Hono<{ Bindings: Env; Variables: any }>,
+      buildEnterpriseHostDeps({ env, blobStorage: options.blobStorage, hub: activeHub }),
+    );
+  }
+
+  app.get(SERVER_HEALTH_PATH, async (c) => {
+    const appVersion = process.env.APP_VERSION?.trim();
+    const deep = c.req.query('deep') === '1' || c.req.query('db') === '1';
+    if (deep && typeof c.env?.DB?.queryOne === 'function') {
+      try {
+        await c.env.DB.queryOne('SELECT 1');
+      } catch {
+        return c.json<ServerHealthResponse>(
+          { ok: false, ts: Date.now(), ...(appVersion ? { appVersion } : {}) },
+          503,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+    }
+    return c.json<ServerHealthResponse>(
+      { ok: true, ts: Date.now(), ...(appVersion ? { appVersion } : {}) },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  });
+
+  app.get('/readyz', async (c) => {
+    if (isEnterpriseDrainRequested()) {
+      return c.json({ ok: false, status: 'draining' }, 503);
+    }
+    if (typeof c.env?.DB?.queryOne === 'function') {
+      try {
+        await c.env.DB.queryOne('SELECT 1');
+      } catch {
+        return c.json({ ok: false, status: 'db_unavailable' }, 503);
+      }
+    }
+    return c.json({ ok: true, status: 'ready', ts: Date.now() });
+  });
 
   app.get('/api/app-build', async (c) => {
-    const res = await serveStaticFromCache(c, staticCache, join(WEB_DIST, 'app-build.json'), {
+    const res = await serveStaticFromCache(c, staticCache, join(webDist, 'app-build.json'), {
       immutable: false,
       cacheControlOverride: 'no-store',
     });
@@ -822,23 +1036,74 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     });
   });
 
-  // Apple App Site Association — required for iOS Associated Domains (webcredentials) to work.
-  // Allows the Capacitor app (M675E26Q67.app.imcodes) to use passkeys in WKWebView.
+  // Apple App Site Association — required for iOS Associated Domains (applinks & webcredentials).
   app.get('/.well-known/apple-app-site-association', (c) => {
-    return c.json({
-      webcredentials: {
-        apps: ['M675E26Q67.app.imcodes'],
+    const appIds = ['M675E26Q67.com.im.codes', 'M675E26Q67.app.imcodes'];
+    return c.json(
+      {
+        applinks: {
+          apps: [],
+          details: [
+            {
+              appIDs: appIds,
+              components: [
+                { '/': '/open' },
+                { '/': '/open/*' },
+                { '/': '/remote-desktop/app' },
+                { '/': '/remote-desktop/app/*' },
+              ],
+            },
+          ],
+        },
+        webcredentials: {
+          apps: appIds,
+        },
       },
-    });
+      200,
+      { 'Cache-Control': 'public, max-age=300' },
+    );
+  });
+
+  // Android Digital Asset Links — enables verified https://app.im.codes App Links when configured.
+  app.get('/.well-known/assetlinks.json', (c) => {
+    const rawFingerprints = effectiveEnv.ANDROID_APP_SHA256_CERT_FINGERPRINTS
+      ?? process.env.ANDROID_APP_SHA256_CERT_FINGERPRINTS
+      ?? '';
+    const fingerprints = rawFingerprints
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const statements = fingerprints.length > 0
+      ? [
+          {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: 'com.im.codes',
+              sha256_cert_fingerprints: fingerprints,
+            },
+          },
+        ]
+      : [];
+    return c.json(statements, 200, { 'Cache-Control': 'public, max-age=300' });
   });
 
   // Security headers for HTML responses — added here since Caddy is a transparent proxy, not an edge.
+  const cspDirectives = { ...APP_CSP_DIRECTIVES };
+  const collaboraFrameOrigin = resolveCollaboraExternalCspOrigin(env);
+  if (collaboraFrameOrigin) {
+    cspDirectives['frame-src'] = ["'self'", collaboraFrameOrigin];
+  }
+  const relayConfig = r2RelayConfig(env);
+  if (relayConfig) {
+    cspDirectives['connect-src'] = [...APP_CSP_DIRECTIVES['connect-src'], r2RelayOrigin(relayConfig)];
+  }
   const SECURITY_HEADERS: Record<string, string> = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-    'Content-Security-Policy': buildAppContentSecurityPolicy(),
+    'Content-Security-Policy': buildAppContentSecurityPolicy(cspDirectives),
   };
 
   // Landing page — served when request host matches LANDING_HOST env var
@@ -877,7 +1142,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       return c.json({ error: 'not_found' }, 404);
     }
 
-    const filePath = resolveSafeAssetPath(WEB_DIST, reqPath);
+    const filePath = resolveSafeAssetPath(webDist, reqPath);
     if (!filePath) {
       return c.text('Not found', 404);
     }
@@ -897,7 +1162,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     if (isRemoteDesktopAppAssetPath(reqPath)) return c.text('Not found', 404);
 
     // SPA fallback
-    const fallback = await serveStaticFromCache(c, staticCache, join(WEB_DIST, 'index.html'), {
+    const fallback = await serveStaticFromCache(c, staticCache, join(webDist, 'index.html'), {
       immutable: false,
       extraHeaders: { ...SECURITY_HEADERS },
     });
@@ -941,7 +1206,13 @@ async function authenticateUserWsTicketUpgrade(
   url: URL,
   env: Env,
   expectedTicketType: string,
-): Promise<string | null> {
+): Promise<{
+  userId: string;
+  sessionsValidAfter: number;
+  authKind: 'api_key' | 'browser_session';
+  authPodEpoch?: number;
+  companion?: CompanionCredentialRecord;
+} | null> {
   const origin = req.headers['origin'] ?? '';
   if (!validateOrigin(origin, env)) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -960,34 +1231,206 @@ async function authenticateUserWsTicketUpgrade(
     socket.destroy();
     return null;
   }
+  const companionParsed = parseCompanionTicketClaims(payload, payload.sub);
+  if (companionParsed.kind === 'invalid') {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return null;
+  }
   const jti = typeof payload.jti === 'string' ? payload.jti : '';
   if (!jti || !rateLimiter.consumeJti(jti, 30_000)) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return null;
   }
+  let sessionsValidAfter = 0;
+  let authPodEpoch: number | undefined;
+  const targetIat = typeof payload.iat === 'number' ? payload.iat : undefined;
   try {
-    const access = await loadUserAccess(env.DB, payload.sub);
-    const decision = evaluateUserAccess(
-      access,
-      typeof payload.iat === 'number' ? payload.iat : undefined,
-    );
-    const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
-    if (!decision.ok || epochStale) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return null;
+    if (companionParsed.kind === 'companion') {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const beforeEpoch = getAccountRevocationPodEpoch();
+        const check = await verifyCompanionAuthorization(env.DB, {
+          targetUserId: payload.sub,
+          ...companionParsed.provenance,
+          ...(targetIat !== undefined ? { targetIat } : {}),
+        });
+        if (!check.ok) {
+          const statusLine = check.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+            || check.reason === 'plugin_denied'
+            || check.reason === 'slot_denied'
+            ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+            : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+          socket.write(statusLine);
+          socket.destroy();
+          return null;
+        }
+        const epochStale = typeof payload.sva === 'number' && check.targetAccess.sessionsValidAfter > payload.sva;
+        if (epochStale) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return null;
+        }
+        if (getAccountRevocationPodEpoch() !== beforeEpoch) {
+          if (attempt === 0) continue;
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return null;
+        }
+        sessionsValidAfter = check.targetAccess.sessionsValidAfter;
+        authPodEpoch = beforeEpoch;
+        break;
+      }
+    } else {
+      const access = await loadUserAccess(env.DB, payload.sub);
+      const decision = evaluateUserAccess(
+        access,
+        targetIat,
+      );
+      const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
+      if (!decision.ok || epochStale) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return null;
+      }
+      if (access?.passwordMustChange) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return null;
+      }
+      sessionsValidAfter = access?.sessionsValidAfter ?? 0;
     }
   } catch {
     socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
     socket.destroy();
     return null;
   }
-  return payload.sub;
+  return {
+    userId: payload.sub,
+    sessionsValidAfter,
+    authKind: payload.authKind === 'api_key' ? 'api_key' : 'browser_session',
+    ...(authPodEpoch !== undefined ? { authPodEpoch } : {}),
+    ...(companionParsed.kind === 'companion'
+      ? {
+          companion: {
+            provenance: companionParsed.provenance,
+            ...(targetIat !== undefined ? { targetIssuedAt: targetIat } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+const ENTERPRISE_WS_UPGRADE_TIMEOUT_MS = 5_000;
+
+/** Bound plugin-owned authorization without handing over the raw upgrade. */
+async function handleEnterpriseWsUpgrade(
+  req: IncomingMessage,
+  socket: import('node:stream').Duplex,
+  head: Buffer,
+  url: URL,
+  env: Env,
+  wss: WebSocketServer,
+  hook: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean,
+  pending: Set<() => void>,
+): Promise<void> {
+  const controller = new AbortController();
+  let settled = false;
+  let finish!: () => void;
+  const completion = new Promise<void>((resolve) => { finish = resolve; });
+  const settle = (): boolean => {
+    if (settled || controller.signal.aborted || socket.destroyed || socket.writableEnded || socket.readableEnded) return false;
+    settled = true;
+    finish();
+    return true;
+  };
+  const disconnect = () => {
+    if (settled) return;
+    settled = true;
+    controller.abort();
+    socket.destroy();
+    finish();
+  };
+  const reject: EnterpriseWsUpgradeContext['reject'] = (status) => {
+    if (!settle()) return false;
+    // Flush the response before destroying the socket, including on a
+    // backpressured connection. Keep an error handler through that flush.
+    socket.once('error', () => socket.destroy());
+    try {
+      socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    } catch {
+      socket.destroy();
+    }
+    controller.abort();
+    return true;
+  };
+  const failClosed = () => {
+    if (settled) return;
+    if (!reject(503)) disconnect();
+  };
+  const accept: EnterpriseWsUpgradeContext['accept'] = (onConnection) => {
+    if (!settle()) return false;
+    try {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          onConnection(ws);
+        } catch {
+          ws.once('error', () => ws.terminate());
+          try { ws.close(1011); } catch { ws.terminate(); }
+        }
+      });
+    } catch {
+      socket.destroy();
+      controller.abort();
+    }
+    return true;
+  };
+
+  socket.once('close', disconnect);
+  socket.once('error', disconnect);
+  socket.once('end', disconnect);
+  pending.add(disconnect);
+  const timer = setTimeout(failClosed, ENTERPRISE_WS_UPGRADE_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    if (socket.destroyed || socket.writableEnded || socket.readableEnded) {
+      disconnect();
+      return;
+    }
+    // A plugin may settle before its promise completes, or never complete it.
+    // Race settlement as well as hook completion so listeners and the deadline
+    // are released promptly. Observe later hook rejections without retrying.
+    const handling = Promise.resolve().then(() => controller.signal.aborted ? false : hook({
+      request: req,
+      url,
+      db: env.DB,
+      signal: controller.signal,
+      validateOrigin: (origin) => validateOrigin(origin, env),
+      accept,
+      reject,
+    })).then((claimed) => {
+      if (settled) return;
+      if (claimed) failClosed();
+      else disconnect();
+    }, failClosed);
+    await Promise.race([handling, completion]);
+  } finally {
+    clearTimeout(timer);
+    pending.delete(disconnect);
+    socket.off('close', disconnect);
+    socket.off('error', disconnect);
+    socket.off('end', disconnect);
+  }
 }
 
 export function setupWebSocketUpgrade(server: import('node:http').Server, env: Env) {
   const wss = createServerWebSocketServer();
+  const pendingEnterpriseUpgrades = new Set<() => void>();
+  let extensionUpgradesClosed = false;
+  wss.once('close', () => {
+    extensionUpgradesClosed = true;
+    for (const disconnect of pendingEnterpriseUpgrades) disconnect();
+  });
   // Compile trust function once — same proxy-addr library used by HTTP middleware
   const wsTrust = proxyAddr.compile(
     env.TRUSTED_PROXIES
@@ -998,27 +1441,124 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
   server.on('upgrade', async (req: IncomingMessage, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
 
-    // Preview WebSocket tunnel: /api/server/:id/local-web/:previewId/*
-    const previewWsMatch = url.pathname.match(/^\/api\/server\/([^/]+)\/local-web\/([^/]+)(\/.*)?$/);
-    if (previewWsMatch) {
-      await handlePreviewWsUpgrade(previewWsMatch[1]!, previewWsMatch[2]!, previewWsMatch[3] ?? '/', req, socket, head, url, wss, env);
+    // L4 TCP loopback tunnel: /api/server/:id/tcp-tunnel
+    const tcpTunnelWsMatch = url.pathname.match(/^\/api\/server\/([^/]+)\/tcp-tunnel$/);
+    if (tcpTunnelWsMatch) {
+      await handleTcpTunnelWsUpgrade(tcpTunnelWsMatch[1]!, req, socket, head, url, wss, env, validateOrigin);
       return;
     }
 
     if (url.pathname === GLOBAL_TASK_WS_PATH) {
-      const userId = await authenticateUserWsTicketUpgrade(req, socket, url, env, GLOBAL_TASK_WS_TICKET_TYPE);
-      if (!userId) return;
+      const wsAuth = await authenticateUserWsTicketUpgrade(req, socket, url, env, GLOBAL_TASK_WS_TICKET_TYPE);
+      if (!wsAuth) return;
+      if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        void globalTaskHub.handleConnection(ws, userId, env.DB);
+        if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
+        void globalTaskHub.handleConnection(ws, wsAuth.userId, env.DB, wsAuth.sessionsValidAfter, wsAuth.companion);
+      });
+      return;
+    }
+
+    if (url.pathname === ONLYOFFICE_DOC_WS_PATH) {
+      const origin = req.headers['origin'] ?? '';
+      if (!validateOrigin(origin, env)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const ticket = url.searchParams.get('ticket');
+      if (!ticket) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      let claims: Awaited<ReturnType<typeof consumeOnlyOfficeDocWsTicket>> = null;
+      try {
+        claims = await consumeOnlyOfficeDocWsTicket(env.DB, ticket);
+      } catch {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!claims) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const docCompanion = parseCompanionTicketClaims(
+        claims as unknown as Record<string, unknown>,
+        claims.userId ?? null,
+      );
+      if (docCompanion.kind === 'invalid') {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      let allowed = false;
+      let docAuthPodEpoch = 0;
+      let docEpochStabilized = true;
+      try {
+        for (let attempt = 0; attempt < (docCompanion.kind === 'companion' ? 2 : 1); attempt++) {
+          const beforeEpoch = getAccountRevocationPodEpoch();
+          allowed = await verifyLiveDocWsTicketAccess(env.DB, claims);
+          if (!allowed) break;
+          if (docCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeEpoch) {
+            docEpochStabilized = false;
+            continue;
+          }
+          docEpochStabilized = true;
+          docAuthPodEpoch = beforeEpoch;
+          break;
+        }
+      } catch {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!allowed) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (
+        docCompanion.kind === 'companion'
+        && (!docEpochStabilized || getAccountRevocationPodEpoch() !== docAuthPodEpoch)
+      ) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        if (docCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== docAuthPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
+        void globalTaskHub.handleDocWsConnection(ws, claims, env.DB);
       });
       return;
     }
 
     if (url.pathname === REMOTE_VOICE_WS_PATH) {
-      const userId = await authenticateUserWsTicketUpgrade(req, socket, url, env, REMOTE_VOICE_WS_TICKET_TYPE);
-      if (!userId) return;
+      const wsAuth = await authenticateUserWsTicketUpgrade(req, socket, url, env, REMOTE_VOICE_WS_TICKET_TYPE);
+      if (!wsAuth) return;
+      if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        remoteVoiceHub.handleConnection(ws, userId, env.DB, env);
+        if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
+        remoteVoiceHub.handleConnection(ws, wsAuth.userId, env.DB, env, wsAuth.sessionsValidAfter, wsAuth.authKind, wsAuth.companion);
       });
       return;
     }
@@ -1027,7 +1567,18 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     const remoteDesktopServerId = url.pathname === REMOTE_DESKTOP_SIGNALING_PATH
       ? url.searchParams.get(REMOTE_DESKTOP_SERVER_ID_QUERY)
       : null;
-    if (!match && !remoteDesktopServerId) { socket.destroy(); return; }
+    if (!match && !remoteDesktopServerId) {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      const hook = plugin?.handleWsUpgrade;
+      // The reserved path stays owned by its built-in handler even when the
+      // required routing query parameter is absent.
+      if (url.pathname === REMOTE_DESKTOP_SIGNALING_PATH || typeof hook !== 'function' || extensionUpgradesClosed) {
+        socket.destroy();
+        return;
+      }
+      await handleEnterpriseWsUpgrade(req, socket, head, url, env, wss, hook.bind(plugin), pendingEnterpriseUpgrades);
+      return;
+    }
 
     const serverId = remoteDesktopServerId ?? match![1]!;
     const hasBrowserTicket = url.searchParams.has('ticket');
@@ -1150,15 +1701,96 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           socket.destroy();
           return;
         }
-        const coverage = await resolveShareCoverageFromDb({
-          db: env.DB,
-          serverId,
-          userId: shareTicket.sub,
-          target: shareTicket.target,
-          now,
-        });
-        if (!coverage) {
-          socket.write(`HTTP/1.1 403 Forbidden\r\nX-IMCodes-Share-Denial: ${SHARE_REASONS.REVOKED}\r\n\r\n`);
+        const shareCompanion = parseCompanionTicketClaims(
+          shareTicket as unknown as Record<string, unknown>,
+          shareTicket.sub,
+        );
+        if (shareCompanion.kind === 'invalid') {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const shareTargetIat = typeof payload?.iat === 'number' ? payload.iat : undefined;
+        let shareSessionEpoch = shareTicket.sva ?? 0;
+        let coverage: Awaited<ReturnType<typeof resolveShareCoverageFromDb>> = null;
+        let shareAccountPodEpoch = 0;
+        let shareEpochStabilized = true;
+        try {
+          for (let attempt = 0; attempt < (shareCompanion.kind === 'companion' ? 2 : 1); attempt++) {
+            const beforeAccountEpoch = getAccountRevocationPodEpoch();
+            let shareUserAccess: Awaited<ReturnType<typeof loadUserAccess>> = null;
+            if (shareCompanion.kind === 'companion') {
+              const compCheck = await verifyCompanionAuthorization(env.DB, {
+                targetUserId: shareTicket.sub,
+                ...shareCompanion.provenance,
+                ...(shareTargetIat !== undefined ? { targetIat: shareTargetIat } : {}),
+              });
+              if (!compCheck.ok) {
+                const statusLine = compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+                  || compCheck.reason === 'plugin_denied'
+                  || compCheck.reason === 'slot_denied'
+                  ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+                  : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+                socket.write(statusLine);
+                socket.destroy();
+                return;
+              }
+              shareUserAccess = compCheck.targetAccess;
+            } else {
+              shareUserAccess = await loadUserAccess(env.DB, shareTicket.sub);
+              const shareUserDecision = evaluateUserAccess(shareUserAccess);
+              if (!shareUserDecision.ok) {
+                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                socket.destroy();
+                return;
+              }
+              if (shareUserAccess?.passwordMustChange) {
+                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                socket.destroy();
+                return;
+              }
+            }
+            const epochStale = shareUserAccess !== null && shareUserAccess.sessionsValidAfter > 0 && (
+              typeof shareTicket.sva === 'number'
+                ? shareUserAccess.sessionsValidAfter > shareTicket.sva
+                : shareTicket.issuedAt < shareUserAccess.sessionsValidAfter
+            );
+            if (epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+              socket.destroy();
+              return;
+            }
+            shareSessionEpoch = shareUserAccess?.sessionsValidAfter ?? shareSessionEpoch;
+            coverage = await resolveShareCoverageFromDb({
+              db: env.DB,
+              serverId,
+              userId: shareTicket.sub,
+              target: shareTicket.target,
+              now,
+            });
+            if (!coverage) {
+              socket.write(`HTTP/1.1 403 Forbidden\r\nX-IMCodes-Share-Denial: ${SHARE_REASONS.REVOKED}\r\n\r\n`);
+              socket.destroy();
+              return;
+            }
+            if (shareCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+              shareEpochStabilized = false;
+              continue;
+            }
+            shareEpochStabilized = true;
+            shareAccountPodEpoch = beforeAccountEpoch;
+            break;
+          }
+        } catch {
+          socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (
+          shareCompanion.kind === 'companion'
+          && (!shareEpochStabilized || getAccountRevocationPodEpoch() !== shareAccountPodEpoch)
+        ) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;
         }
@@ -1168,18 +1800,38 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         // pins that asymmetry. An audit read the missing `consumeJti` as a
         // replay defect — it is a design decision, and the coverage re-read on
         // every upgrade is what actually bounds a stale ticket.
+        if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+          daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
+        }
+        const shareCompanionRecord: CompanionCredentialRecord | undefined = shareCompanion.kind === 'companion'
+          ? {
+              provenance: shareCompanion.provenance,
+              ...(shareTargetIat !== undefined ? { targetIssuedAt: shareTargetIat } : {}),
+            }
+          : undefined;
         wss.handleUpgrade(req, socket, head, (ws) => {
+          if (shareCompanionRecord && getAccountRevocationPodEpoch() !== shareAccountPodEpoch) {
+            try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+            return;
+          }
           WsBridge.get(serverId).handleShareBrowserConnection(ws, shareTicket.sub, env.DB, {
             ticketId: shareTicket.jti,
             target: shareTicket.target,
-            snapshot: coverage,
+            snapshot: coverage!,
             isMobile,
+            sessionEpoch: shareSessionEpoch,
+            ...(shareCompanionRecord ? { companion: shareCompanionRecord } : {}),
           });
         });
         return;
       }
 
-      if (!payload || payload.type !== 'ws-ticket' || payload.sid !== serverId) {
+      if (!payload || payload.type !== 'ws-ticket' || payload.sid !== serverId || typeof payload.sub !== 'string' || !payload.sub) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+      }
+
+      const compParsed = parseCompanionTicketClaims(payload, payload.sub);
+      if (compParsed.kind === 'invalid') {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 
@@ -1188,26 +1840,131 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 
-      let websocketAccess: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
+      const userId = payload.sub;
+      const targetIat = typeof payload.iat === 'number' ? payload.iat : undefined;
+      let sessionsValidAfter = 0;
+      const recheckTeamAuth = isEffectiveTeamMembershipPluginActive();
+      const maxGroupAuthAttempts = 3;
+      let websocketAccess: Awaited<ReturnType<typeof resolveServerWebSocketAccess>> = null;
+      let authPodEpoch = 0;
+      let authAccountPodEpoch = 0;
+      let epochStabilized = true;
       try {
-        websocketAccess = await resolveServerWebSocketAccess(env.DB, serverId, payload.sub as string);
-        if (!websocketAccess) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+        for (let attempt = 0; attempt < maxGroupAuthAttempts; attempt++) {
+          epochStabilized = true;
+          const beforeEpoch = getMachineGroupInvalidationPodEpoch();
+          const beforeAccountEpoch = getAccountRevocationPodEpoch();
+
+          if (compParsed.kind === 'companion') {
+            const compCheck = await verifyCompanionAuthorization(env.DB, {
+              targetUserId: userId,
+              ...compParsed.provenance,
+              ...(targetIat !== undefined ? { targetIat } : {}),
+            });
+            if (!compCheck.ok) {
+              const statusLine = compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+                || compCheck.reason === 'plugin_denied'
+                || compCheck.reason === 'slot_denied'
+                ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+                : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+              socket.write(statusLine); socket.destroy(); return;
+            }
+            const epochStale = typeof payload.sva === 'number' && compCheck.targetAccess.sessionsValidAfter > payload.sva;
+            if (epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+            }
+            sessionsValidAfter = compCheck.targetAccess.sessionsValidAfter;
+          } else {
+            const access = await loadUserAccess(env.DB, userId);
+            const decision = evaluateUserAccess(access, targetIat);
+            const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
+            if (!decision.ok || epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+            }
+            if (access?.passwordMustChange) {
+              socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+            }
+            sessionsValidAfter = access?.sessionsValidAfter ?? 0;
+          }
+
+          const candidate = await resolveServerWebSocketAccess(env.DB, serverId, userId);
+          if (!candidate) {
+            websocketAccess = null;
+            if (compParsed.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+              epochStabilized = false;
+              continue;
+            }
+            break;
+          }
+          const isStandardGroup = candidate.kind === 'standard' && candidate.role !== 'owner';
+          if (recheckTeamAuth && isStandardGroup) {
+            if (!machineGroupInvalidationReady(env.DB)) {
+              socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+            }
+            if (getMachineGroupInvalidationPodEpoch() !== beforeEpoch) {
+              epochStabilized = false;
+              continue;
+            }
+          }
+          if (compParsed.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+            epochStabilized = false;
+            continue;
+          }
+          websocketAccess = candidate;
+          authPodEpoch = beforeEpoch;
+          authAccountPodEpoch = beforeAccountEpoch;
+          break;
+        }
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
       }
+      if (!epochStabilized) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+      }
+      if (!websocketAccess) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+      }
+      const companionRecord: CompanionCredentialRecord | undefined = compParsed.kind === 'companion'
+        ? {
+            provenance: compParsed.provenance,
+            ...(targetIat !== undefined ? { targetIssuedAt: targetIat } : {}),
+          }
+        : undefined;
+      if (companionRecord && getAccountRevocationPodEpoch() !== authAccountPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+      }
+      const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
 
-      const userId = payload.sub as string;
+      if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+        daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        if (
+          standardGroupAuthorized
+          && recheckTeamAuth
+          && (getMachineGroupInvalidationPodEpoch() !== authPodEpoch || !machineGroupInvalidationReady(env.DB))
+        ) {
+          try { ws.close(1008, 'machine_group_authority_changed'); } catch { /* ignore */ }
+          return;
+        }
+        if (companionRecord && getAccountRevocationPodEpoch() !== authAccountPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
         WsBridge.get(serverId).handleBrowserConnection(
           ws,
           userId,
           env.DB,
           isMobile,
           websocketAccess?.kind === 'controlled',
+          sessionsValidAfter,
+          standardGroupAuthorized,
+          companionRecord,
         );
       });
     }
   });
+  return wss;
 }
 
 function validateOrigin(origin: string, env: Env): boolean {
@@ -1218,157 +1975,6 @@ function validateOrigin(origin: string, env: Env): boolean {
   return env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).includes(origin);
 }
 
-// ── Preview WebSocket upgrade handler ─────────────────────────────────────────
-
-async function handlePreviewWsUpgrade(
-  serverId: string,
-  previewId: string,
-  rawPath: string,
-  req: IncomingMessage,
-  socket: import('node:stream').Duplex,
-  head: Buffer,
-  url: URL,
-  wss: WebSocketServer,
-  env: Env,
-): Promise<void> {
-  // 1. Validate Origin
-  const origin = req.headers['origin'] ?? '';
-  if (!validateOrigin(origin, env)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-
-  // 2. Resolve the preview access token (query param or cookie) and any session
-  //    identity (cookie JWT), then run the SAME pure authorization function the
-  //    HTTP route uses (run 8a975732-23a P0.1/P0.2). This closes the prior gap
-  //    where WS upgrade skipped resolveServerRole — a revoked/downgraded user
-  //    (role === 'none') is now rejected with 403 just like HTTP. No side
-  //    effects (no Set-Cookie — WS upgrade has no Hono Context).
-  const previewAccessToken = url.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)
-    ?? parseCookieHeader(req.headers['cookie'] ?? '', COOKIE_PREVIEW_ACCESS)
-    ?? null;
-
-  let sessionUserId: string | null = null;
-  const sessionCookieToken = parseCookieHeader(req.headers['cookie'] ?? '', COOKIE_SESSION);
-  if (sessionCookieToken && env.JWT_SIGNING_KEY) {
-    const payload = verifyJwt(sessionCookieToken, env.JWT_SIGNING_KEY);
-    if (isAccountSessionJwt(payload) && (payload as Record<string, unknown>).scope !== 'doc_collaborator') {
-      // A disabled user's cookie is no identity (security/user-status.ts): the upgrade proceeds as an anonymous visitor, which the
-      // access resolver below then decides (a preview access token may still be valid on its own).
-      const decision = evaluateUserAccess(await loadUserAccess(env.DB, payload.sub), typeof payload.iat === 'number' ? payload.iat : undefined);
-      if (decision.ok) sessionUserId = payload.sub;
-    }
-  }
-
-  const access = await resolveLocalPreviewAccess({
-    db: env.DB,
-    serverId,
-    previewId,
-    previewAccessToken,
-    session: sessionUserId ? { userId: sessionUserId } : null,
-  });
-  if (!access.ok) {
-    const statusLine = access.status === 401 ? '401 Unauthorized'
-      : access.status === 404 ? '404 Not Found'
-      : '403 Forbidden';
-    socket.write(`HTTP/1.1 ${statusLine}\r\nContent-Length: 0\r\n\r\n`);
-    socket.destroy();
-    return;
-  }
-  const preview = access.preview;
-
-  // 3. Check per-preview and per-server WS tunnel limits
-  const bridge = WsBridge.get(serverId);
-  if (bridge.getPreviewWsCount(previewId) >= PREVIEW_LIMITS.MAX_WS_PER_PREVIEW) {
-    socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  if (bridge.getServerWsCount() >= PREVIEW_LIMITS.MAX_WS_PER_SERVER) {
-    socket.write('HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-
-  // 4. Verify daemon is connected
-  if (!bridge.isDaemonConnected()) {
-    socket.write(`HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n`);
-    socket.destroy();
-    return;
-  }
-
-  // Authorized → commit the TTL slide (commit, not peek). No Set-Cookie here.
-  commitAuthorizedAccess(serverId, previewId);
-
-  // 5. Build the upstream path WITH the access token stripped — the same shared
-  //    single entry point the HTTP getUpstreamPath uses (run 8a975732-23a P0.3).
-  const upstreamPath = rawPath || '/';
-  const upstreamPathWithQuery = stripPreviewAccessTokenFromUpstreamPath(`${upstreamPath}${url.search}`);
-
-  // 6. Sanitize headers for upstream
-  const reqHeaders = new Headers(req.headers as Record<string, string>);
-  const sanitizedHeaders = sanitizePreviewRequestHeaders(reqHeaders, previewId);
-
-  // Extract subprotocols from Sec-WebSocket-Protocol header
-  const protocolHeader = req.headers['sec-websocket-protocol'] ?? '';
-  const protocols = protocolHeader ? protocolHeader.split(',').map((p) => p.trim()).filter(Boolean) : [];
-
-  // 7. Generate wsId (32 hex chars, consistent with requestId format)
-  const wsId = crypto.randomUUID().replace(/-/g, '');
-
-  logger.info({
-    serverId,
-    previewId,
-    wsId,
-    path: upstreamPathWithQuery,
-    protocols,
-  }, 'Preview WS tunnel upgrade');
-
-  // 8. Defer the browser handshake until the daemon reports the upstream-
-  //    negotiated subprotocol (run 8a975732-23a P1.5.1), then complete the
-  //    handshake echoing exactly that protocol so the browser's
-  //    `WebSocket.protocol` matches the upstream end-to-end. The `ws` library
-  //    echoes whatever `Sec-WebSocket-Protocol` the request carries, so we
-  //    overwrite it to the single negotiated value (or delete it for "none").
-  bridge.beginPreviewWsTunnel({
-    wsId,
-    previewId,
-    port: preview.port,
-    path: upstreamPathWithQuery,
-    headers: sanitizedHeaders,
-    protocols,
-    completeUpgrade: (selectedProtocol) => new Promise((resolve) => {
-      if (socket.destroyed || !socket.writable) {
-        resolve(null);
-        return;
-      }
-      if (selectedProtocol) {
-        req.headers['sec-websocket-protocol'] = selectedProtocol;
-      } else {
-        delete req.headers['sec-websocket-protocol'];
-      }
-      try {
-        wss.handleUpgrade(req, socket, head, (ws) => resolve(ws as unknown as import('ws').WebSocket));
-      } catch (err) {
-        logger.warn({ serverId, previewId, wsId, err }, 'Preview WS handleUpgrade failed');
-        try { socket.destroy(); } catch { /* ignore */ }
-        resolve(null);
-      }
-    }),
-  });
-}
-
-/**
- * Simple cookie header parser — extracts a single named cookie value.
- */
-function parseCookieHeader(cookieHeader: string, name: string): string | null {
-  for (const part of cookieHeader.split(';')) {
-    const [k, ...rest] = part.split('=');
-    if (k?.trim() === name) return rest.join('=').trim();
-  }
-  return null;
-}
 
 // ── Cron ──────────────────────────────────────────────────────────────────────
 
@@ -1419,6 +2025,119 @@ async function ensureDefaultAdmin(db: Database, envConfig: EnvConfig): Promise<v
 
 // ── Startup ───────────────────────────────────────────────────────────────────
 
+export interface InternalWopiListenConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+}
+
+/**
+ * Resolve and validate the private internal WOPI listener host & port.
+ * Rejects invalid port values or conflicts with the public HTTP server port.
+ */
+export function resolveInternalWopiListenConfig(
+  env: Pick<
+    Env,
+    'OFFICE_ENGINE' | 'ONLYOFFICE_ENABLED' | 'COLLABORA_ENABLED' | 'COLLABORA_WOPI_INTERNAL_HOST' | 'COLLABORA_WOPI_INTERNAL_PORT'
+  >,
+  publicPort: number,
+  publicHost: string,
+): InternalWopiListenConfig {
+  if (resolveOfficeEngine(env) !== 'collabora') {
+    return { enabled: false, host: '', port: 0 };
+  }
+  const rawPort = env.COLLABORA_WOPI_INTERNAL_PORT?.trim();
+  const portStr = rawPort && rawPort.length > 0
+    ? rawPort
+    : OFFICE_ENGINE_DEFAULTS.COLLABORA_WOPI_INTERNAL_PORT;
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error(`Invalid COLLABORA_WOPI_INTERNAL_PORT "${portStr}": expected integer 1..65535`);
+  }
+  const wopiPort = Number(portStr);
+  if (!Number.isInteger(wopiPort) || wopiPort < 1 || wopiPort > 65535) {
+    throw new Error(`Invalid COLLABORA_WOPI_INTERNAL_PORT "${portStr}": expected integer 1..65535`);
+  }
+  if (wopiPort === publicPort) {
+    throw new Error(`COLLABORA_WOPI_INTERNAL_PORT (${wopiPort}) conflicts with public server port (${publicPort}) on host "${publicHost}"`);
+  }
+  const host = env.COLLABORA_WOPI_INTERNAL_HOST?.trim() || OFFICE_ENGINE_DEFAULTS.COLLABORA_WOPI_INTERNAL_HOST;
+  return { enabled: true, host, port: wopiPort };
+}
+
+type DrainableHttpServer = {
+  close: (cb?: (err?: Error) => void) => unknown;
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
+};
+
+/**
+ * Terminate upgraded WebSocket clients and drain HTTP servers within a bounded grace window
+ * so active daemon/browser sockets never hang shutdown before `db.close()` and `process.exit(0)`.
+ */
+export const SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS =
+  Math.max(REMOTE_EXEC_MAX_TIMEOUT_MS, COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS) + 60_000;
+
+export function configureServerHttpTimeouts(server: { requestTimeout?: number }): void {
+  server.requestTimeout = SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS;
+}
+
+export async function closeHttpServersWithBoundedDrain(params: {
+  httpServer: DrainableHttpServer;
+  wopiHttpServer?: DrainableHttpServer | null;
+  wss?: WebSocketServer | null;
+  drainTimeoutMs?: number;
+}): Promise<void> {
+  const { httpServer, wopiHttpServer, wss } = params;
+  const drainTimeoutMs = params.drainTimeoutMs ?? 1500;
+
+  if (wss) {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch { /* ignore */ }
+    }
+    try {
+      wss.close();
+    } catch { /* ignore */ }
+  }
+
+  const servers: DrainableHttpServer[] = [httpServer, ...(wopiHttpServer ? [wopiHttpServer] : [])];
+  for (const srv of servers) {
+    try {
+      srv.closeIdleConnections?.();
+    } catch { /* ignore */ }
+  }
+
+  const closeAll = Promise.all(
+    servers.map(
+      (srv) =>
+        new Promise<void>((resolve) => {
+          try {
+            srv.close(() => resolve());
+          } catch {
+            resolve();
+          }
+        }),
+    ),
+  ).then(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      for (const srv of servers) {
+        try {
+          srv.closeAllConnections?.();
+        } catch { /* ignore */ }
+      }
+      resolve();
+    }, drainTimeoutMs);
+    timer.unref?.();
+  });
+
+  await Promise.race([closeAll, deadline]);
+  if (timer !== undefined) clearTimeout(timer);
+}
+
 async function main() {
   const envConfig = loadEnv();
 
@@ -1446,7 +2165,20 @@ async function main() {
     logger.warn({}, 'ALLOWED_ORIGINS not set — Origin check disabled (dev mode)');
   }
 
-  await runMigrations(db);
+  const enterprisePlugin = await loadEnterpriseServerPlugin();
+  const migrationOptions = buildStartupMigrationOptions(env, enterprisePlugin);
+  await applyOrVerifyStartupMigrations(db, env, migrationOptions, enterprisePlugin);
+  if (env.BOT_ENCRYPTION_KEY?.trim()) {
+    const aliasMigration = await migratePlaintextAliasesToEncrypted(db, env.BOT_ENCRYPTION_KEY);
+    if (aliasMigration.migrated > 0 || aliasMigration.skipped > 0) {
+      logger.info(
+        { migrated: aliasMigration.migrated, skipped: aliasMigration.skipped },
+        'Migrated plaintext user aliases to encrypted storage',
+      );
+    }
+  } else {
+    logger.warn({}, 'BOT_ENCRYPTION_KEY not set — skipping plaintext user alias encryption migration');
+  }
   await ensureDefaultAdmin(db, envConfig);
   await initializeAuthNonceCleanup(db);
   startR2RelayCleanup(envConfig);
@@ -1457,12 +2189,21 @@ async function main() {
   );
   await machineGroupInvalidation.start();
   await globalTaskHub.start(envConfig.DATABASE_URL, db);
+  // Listener setup runs asynchronously with bounded connect/LISTEN timeouts so
+  // startup HTTP readiness is never delayed if the dedicated LISTEN socket stalls.
+  void daemonPodRebalancer.start(envConfig.DATABASE_URL, db);
   await Promise.all([
     remoteVoiceHub.refreshServerSharedProviders(db),
     remoteVoiceHub.refreshServerAsrServices(db, env),
   ]);
 
   const podId = getPodIdentity();
+  defaultPortForwardRouter.configure({
+    podId,
+    clusterStore: new PostgresPortForwardClusterStore(db, envConfig.DATABASE_URL),
+    lookupBridge: (serverId) => WsBridge.find(serverId),
+  });
+  await defaultPortForwardRouter.startCluster();
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -1522,10 +2263,22 @@ async function main() {
     logger.info({ port: info.port, host: bindHost }, 'IM.codes server started');
     scheduleCrons(env);
   });
+  configureServerHttpTimeouts(httpServer as unknown as { requestTimeout?: number });
 
-  setupWebSocketUpgrade(httpServer as unknown as import('node:http').Server, env);
+  // Start private internal WOPI listener when Collabora is enabled so allowDownload=false
+  // backend GetFile traffic arrives on a non-public ingress never routed by Caddy.
+  let wopiHttpServer: ReturnType<typeof serve> | null = null;
+  const wopiListen = resolveInternalWopiListenConfig(env, port, bindHost);
+  if (wopiListen.enabled) {
+    const internalWopiApp = buildInternalWopiApp(env);
+    wopiHttpServer = serve({ fetch: internalWopiApp.fetch, port: wopiListen.port, hostname: wopiListen.host }, (info) => {
+      logger.info({ port: info.port, host: wopiListen.host }, 'Internal WOPI ingress started');
+    });
+  }
+
+  const wss = setupWebSocketUpgrade(httpServer as unknown as import('node:http').Server, env);
   // Every replica closes the live connections of accounts that were disabled (on any replica) within a few seconds.
-  const stopAccountWatch = startAccountConnectionWatch(db);
+  const stopAccountWatch = startAccountConnectionWatch(db, undefined, env);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
   // the process alive after SIGTERM (k8s rolling restart, docker stop, etc).
@@ -1539,7 +2292,10 @@ async function main() {
     setRemoteDesktopManagementPrivacyDispatcher(null);
     setRemoteDesktopShellLaunchContextDispatcher(null);
     stopAccountWatch();
+    await defaultPortForwardRouter.stopCluster();
     await globalTaskHub.stop();
+    await daemonPodRebalancer.stop();
+    pushStreamHub.stop();
     remoteVoiceHub.stop();
     await machineGroupInvalidation.stop();
     await managementPrivacyWorker.stop();
@@ -1558,6 +2314,11 @@ async function main() {
     } catch (err) {
       logger.warn({ err }, 'Session text tail cache flush failed (non-fatal)');
     }
+    await closeHttpServersWithBoundedDrain({
+      httpServer: httpServer as unknown as DrainableHttpServer,
+      wopiHttpServer: wopiHttpServer as unknown as DrainableHttpServer | null,
+      wss,
+    });
     try {
       await db.close();
     } catch (err) {
@@ -1567,6 +2328,44 @@ async function main() {
   };
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
+}
+
+export function buildStartupMigrationOptions(
+  env: Partial<EnvConfig>,
+  enterprisePlugin: Awaited<ReturnType<typeof loadEnterpriseServerPlugin>>,
+): {
+  extraDirs?: string[];
+  requireEnterpriseMigrations?: boolean;
+} {
+  const extraMigrationDirs = dedupeMigrationDirs([
+    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    enterprisePlugin?.migrationsDir,
+  ]);
+  const requireEnterpriseMigrations = Boolean(
+    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
+  );
+  return {
+    ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
+    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
+  };
+}
+
+export async function applyOrVerifyStartupMigrations(
+  db: Database,
+  env: Partial<EnvConfig>,
+  migrationOptions: {
+    extraDirs?: string[];
+    requireEnterpriseMigrations?: boolean;
+    publicDir?: string;
+  },
+  enterprisePlugin: Awaited<ReturnType<typeof loadEnterpriseServerPlugin>>,
+): Promise<number> {
+  if (isAutoMigrateEnabled(env)) {
+    await runMigrations(db, migrationOptions);
+  } else {
+    await verifyMigrationsUpToDate(db, migrationOptions);
+  }
+  return checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
 }
 
 // Only start the server when run directly (not when imported by tests)

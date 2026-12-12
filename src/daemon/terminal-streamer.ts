@@ -25,11 +25,13 @@ import { isWatching as isCodexWatching } from './codex-watcher.js';
 import logger from '../util/logger.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { timelineEmitter } from './timeline-emitter.js';
+import { readProcessSharedMachineActivityEpoch } from './shared-machine-authority-context.js';
 import { emitSessionInlineError } from './session-error.js';
 import type { TerminalDiff, TerminalHistory } from '../shared/transport/terminal.js';
 import { TERMINAL_MAX_COLS, TERMINAL_MAX_ROWS } from '../shared/transport/terminal.js';
 import { TERMINAL_RAW_HANDOFF_MAX_BYTES } from '../../shared/terminal-limits.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../shared/terminal-protocol.js';
+import { getLiveSessionTerminalBackend } from './rust-pty-host.js';
 
 const IDLE_THRESHOLD_MS = 5_000; // 5s without raw bytes → idle (Stop hook fires immediately; this is fallback)
 const MAX_RAW_BUFFER = TERMINAL_RAW_HANDOFF_MAX_BYTES;
@@ -316,11 +318,11 @@ export class TerminalStreamer {
   subscribe(subscriber: StreamSubscriber): () => void {
     const { sessionName } = subscriber;
 
-    // Transport sessions don't have a tmux pane — every tmux op fails noisily.
+    // Transport or Rust PTY sessions don't have a tmux pane — every tmux op fails noisily.
     // Return a no-op unsubscribe without registering the subscriber so that
     // `bootstrapSubscriber` (snapshot + pipe-pane start) never runs for them.
-    if (isTransportSessionName(sessionName)) {
-      logger.debug({ sessionName }, 'Terminal streamer subscribe skipped for transport session');
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
+      logger.debug({ sessionName }, 'Terminal streamer subscribe skipped for non-tmux session');
       return () => { /* no-op */ };
     }
 
@@ -712,8 +714,8 @@ export class TerminalStreamer {
    * single capture broadcast once is correct for every subscriber.
    */
   requestSnapshot(sessionName: string): void {
-    // Transport sessions have no tmux pane — snapshot requests are no-ops.
-    if (isTransportSessionName(sessionName)) return;
+    // Transport or Rust PTY sessions have no tmux pane — snapshot requests are no-ops.
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') return;
     const subs = this.subscribers.get(sessionName);
     if (!subs || subs.size === 0) return;
 
@@ -950,9 +952,9 @@ export class TerminalStreamer {
     }
     const subs = this.subscribers.get(sessionName);
     if (!subs || subs.size === 0) return;
-    // Transport sessions don't have a pane to rebind — skip rather than
+    // Transport or Rust PTY sessions don't have a pane to rebind — skip rather than
     // trigger the "paneId not available" error on every relaunch.
-    if (isTransportSessionName(sessionName)) return;
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') return;
     // A restarted pane has a new raw stream and cursor state. Tell every
     // browser to discard the old xterm buffer before the replacement snapshot
     // and raw replay arrive; otherwise post-restart bytes can be attached to a
@@ -1360,16 +1362,20 @@ export class TerminalStreamer {
 
   private resetIdleTimer(sessionName: string): void {
     this.clearIdleTimer(sessionName);
+    const idleActivityEpoch = readProcessSharedMachineActivityEpoch(sessionName);
     const timer = setTimeout(() => {
       this.idleTimers.delete(sessionName);
-      const currentlyIdle = this.idleState.get(sessionName) ?? false;
       const sess = getSession(sessionName);
       if (sess?.agentType === 'codex' && isCodexWatching(sessionName)) {
         return; // Codex has stronger structured idle signals via JSONL/hook
       }
+      if (readProcessSharedMachineActivityEpoch(sessionName) !== idleActivityEpoch) {
+        return;
+      }
+      const currentlyIdle = this.idleState.get(sessionName) ?? false;
       if (!currentlyIdle) {
         this.idleState.set(sessionName, true);
-        timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' });
+        timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { activityEpoch: idleActivityEpoch });
         if (sess) upsertSession({ ...sess, state: 'idle', updatedAt: Date.now() });
       }
     }, IDLE_THRESHOLD_MS);

@@ -1,12 +1,12 @@
 import { setSessionIncognito } from '../../shared/session-incognito-context.js';
 import { isIncognitoSession, type SessionIncognitoConfig } from '../../shared/session-incognito-types.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_SESSION_STATE, type AgyNativeSessionState } from '../../shared/agy-agent.js';
-import { statSync } from 'node:fs';
+import { statSync, readdirSync, rmSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { mkdir, readFile, rename, rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { dirname, join } from 'path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { QwenAuthType } from '../../shared/qwen-auth.js';
 import type { TransportEffortLevel } from '../../shared/effort-levels.js';
 import {
@@ -33,7 +33,9 @@ import { emitSessionStateProbeCorrection } from './session-state-probe-events.js
 import {
   SESSION_DB_FILE,
   SESSION_DB_LEGACY_IMPORT_DONE,
+  SESSION_DB_LEGITIMATE_EMPTY_VALUE,
   SESSION_DB_META_LEGACY_IMPORT,
+  SESSION_DB_META_LEGITIMATE_EMPTY,
   EmptyStoreRefusal,
   closeSessionDb,
   commitSessionChanges,
@@ -49,6 +51,7 @@ import {
   readSessionPayloads,
   readSessionStoreSnapshot,
   scrubStoredIdentityRows,
+  scrubTransportHookCredentialRows,
   vacuumSessionDbIfFragmented,
   readSnapshotBlobs,
   readSnapshotPayloads,
@@ -67,13 +70,26 @@ import {
   SESSIONS_JSON_COMPAT_EXPORT_MAX_BYTES,
   SESSION_DB_BACKUP_COUNT,
   SESSION_DB_BACKUP_TMP_SUFFIX,
+  SESSION_DB_META_TRANSPORT_CREDENTIAL_SCRUB,
+  SESSION_HOOK_CREDENTIAL_FIELD,
+  SESSION_HOOK_CREDENTIAL_MARKER,
   SESSION_IDENTITY_PROMPT_FIELD,
   SESSION_IDENTITY_PROMPT_REF_FIELD,
 } from '../../shared/session-store-compat.js';
 import { registerMemoryProbe } from '../daemon/memory-probes.js';
-import { blobHashesOfPayload, externalizeSessionRecord, hasGenericBlobRefs, hydrateSessionRecord, removeStoredIdentity } from './session-record-blobs.js';
+import { blobHashesOfPayload, externalizeSessionRecord, hasGenericBlobRefs, hydrateSessionRecord, isTransportSessionRecord, removeStoredIdentity, removeTransportHookCredential } from './session-record-blobs.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
-import { cleanupIdentityBackups, type IdentityBackupCleanupDeps } from './session-identity-backups.js';
+import { cleanupIdentityBackups, cleanupLegacyCredentialBackups, redactLegacyJsonCredentialFile, type IdentityBackupCleanupDeps } from './session-identity-backups.js';
+import {
+  areClosedSessionRemovalsAuthorized,
+  authorizeClosedSessionRemoval,
+  clearClosedSessionRemovalAuthorizations,
+  isClosedSessionRemovalAuthorized,
+  pruneClosedSessionRemovalAuthorizations,
+  revokeClosedSessionRemovalAuthorization,
+} from './session-removal-auth.js';
+
+export { authorizeClosedSessionRemoval };
 
 const DEBOUNCE_MS = 500;
 const SESSION_STORE_DISK_VERSION = 2;
@@ -90,6 +106,15 @@ const FULL_SWEEP_INTERVAL_MS = 5_000;
 let sweepSliceMs = 2;
 /** An online snapshot of the database is taken at most this often; the newest few are kept. */
 let backupIntervalMs = 60 * 60 * 1000;
+const CREDENTIAL_SCRUB_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const MAX_CREDENTIAL_SCRUB_AUTO_RETRIES = 12;
+let scrubRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let scrubRetryTargetPath: string | null = null;
+let scrubRetryAttempts = 0;
+let scrubRetryInFlight: Promise<void> | null = null;
+let scrubRetryDelayOverrideMs: number | undefined;
+let lastScrubRetryAttemptAt = 0;
+let uncertifiedSnapshotWarnedForPath: string | null = null;
 
 /** Test seams. */
 export function setSessionStoreSweepSliceMsForTests(ms: number | undefined): void {
@@ -97,6 +122,9 @@ export function setSessionStoreSweepSliceMsForTests(ms: number | undefined): voi
 }
 export function setSessionStoreBackupIntervalMsForTests(ms: number | undefined): void {
   backupIntervalMs = ms ?? 60 * 60 * 1000;
+}
+export function setSessionStoreScrubRetryDelayMsForTests(ms: number | undefined): void {
+  scrubRetryDelayOverrideMs = ms;
 }
 
 function storeDir(): string {
@@ -151,6 +179,9 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   /** Opaque backend-specific terminal pane handle (tmux: "%42", WezTerm: numeric pane_id).
    *  Recorded at session creation. Used for pipe-pane streaming (tmux) and name→pane mapping (WezTerm). */
   paneId?: string;
+  /** Terminal backend that owns this session's live PTY (`tmux` or `rust-pty`).
+   *  Recorded at launch so surviving tmux sessions keep using tmux across daemon upgrades. */
+  terminalBackend?: 'tmux' | 'rust-pty';
   /** CC session UUID used with --session-id / --resume for deterministic JSONL path. */
   ccSessionId?: string;
   /** Codex session UUID extracted from rollout filename, used for `codex resume <UUID>`. */
@@ -229,6 +260,8 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   serviceTier?: string;
   /** Provider-specific transport settings that must not expand the top-level schema. */
   transportConfig?: Record<string, unknown>;
+  /** Monotonic server commit version last applied via transport_config updates. */
+  transportConfigVersion?: number;
   /** Parent main session name (e.g. `deck_proj_brain`) — links sub-sessions to their parent. */
   parentSession?: string;
   /** Runtime type — 'process' for tmux, 'transport' for network-backed. Defaults to 'process' for backward compat. */
@@ -270,6 +303,28 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
    *  into an existing conversation. Reset on /clear (fresh conversation) or
    *  genuine new-session creation. */
   startupMemoryInjected?: boolean;
+  /** True once the transport runtime has delivered Cloud Skill Docs startup index
+   *  for this provider conversation. Tracked independently from `startupMemoryInjected`
+   *  so older/404 sessions still deliver cloud docs once and memory-off sessions do
+   *  not repeat cloud docs on cold restore. Reset on `/clear`, `/compact`, or fresh creation. */
+  cloudSkillDocsStartupDelivered?: boolean;
+  /** SHA-256 fingerprint of the last delivered Cloud Skill Docs catalog + actor binding. */
+  cloudSkillDocsDeliveredFingerprint?: string;
+  /** Daemon/server cache epoch when `cloudSkillDocsDeliveredFingerprint` was delivered/verified. */
+  cloudSkillDocsDeliveredEpoch?: string;
+  /** Epoch ms when `cloudSkillDocsDeliveredFingerprint` was last verified against server/cache. */
+  cloudSkillDocsLastVerifiedAt?: number;
+  /** Canonical actor/session ledger key corresponding to `cloudSkillDocsDeliveredFingerprint`. */
+  cloudSkillDocsDeliveredActorKey?: string;
+  /** True when the last delivered Cloud Skill Docs catalog for this actor was non-empty. */
+  cloudSkillDocsDeliveredHadNonEmpty?: boolean;
+  /** Per-actor persisted delivery/verification state for cold-restore isolation. */
+  cloudSkillDocsActorStates?: Record<string, import('../../shared/cloud-docs.js').CloudSkillDocsActorDeliveryState>;
+  /** True once a persistent provider conversation has seen participant or mixed turns. */
+  cloudSkillDocsSharedHistory?: boolean;
+  cloudSkillDocsPrivateInThread?: boolean;
+  /** Persistent thread Cloud Skill Docs scope (visibility/audienceDigest/itemIds) for contraction & audience rotation. */
+  cloudSkillDocsThreadScope?: import('../../shared/cloud-docs.js').CloudSkillDocsThreadScope;
   /** Ring buffer of per-turn memory-ID sets that have been injected into
    *  this session's recall prompts (most recent first, bounded by
    *  RECENT_INJECTION_HISTORY_SIZE). Persisted so daemon restart does not
@@ -341,6 +396,8 @@ let writeTimer: ReturnType<typeof setTimeout> | null = null;
 let writeTimerPath: string | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
 let pendingWrite: Promise<void> | null = null;
+let startupProbeGeneration = 0;
+let authorityResetEpoch = 0;
 let store: SessionStore = { sessions: {} };
 let storeLoaded = false;
 let storeWriteAuthority: SessionStoreWriteAuthority | null = null;
@@ -398,10 +455,18 @@ export function authorizeEmptySessionStoreWrite(): void {
 
 /** Test seam: return to the non-authoritative (consumer) default. */
 export function resetSessionStoreAuthorityForTests(): void {
+  startupProbeGeneration += 1;
+  authorityResetEpoch += 1;
+  if (writeTimer) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+  }
+  writeTimerPath = null;
   storeAuthoritative = false;
   storeWriteAuthority = null;
   storeLoaded = false;
   allowEmptyStoreWrite = false;
+  clearClosedSessionRemovalAuthorizations();
   warnedReadOnlyWrite = false;
   closeSessionDb(writerDb);
   writerDb = null;
@@ -410,6 +475,8 @@ export function resetSessionStoreAuthorityForTests(): void {
   lastFullSweepAt = 0;
   fullSweepRequested = true;
   lastBackupAt = 0;
+  clearCredentialScrubRetry();
+  scrubRetryDelayOverrideMs = undefined;
   resetCompatExportForTests();
   sweepSliceMs = 2;
   backupIntervalMs = 60 * 60 * 1000;
@@ -567,6 +634,7 @@ function hydrateStore(value: unknown): { store: SessionStore; legacy: boolean } 
         ? table[reference] as string
         : undefined;
     removeStoredIdentity(record, text);
+    removeTransportHookCredential(record);
     sessions[name] = record as unknown as SessionRecord;
   }
   return { store: { sessions }, legacy: table === null };
@@ -590,6 +658,8 @@ function writerHandle(targetPath: string): SessionDbHandle {
   knownBlobHashes = new Set();
   blobTextByHash.clear();
   dirtyNames.clear();
+  clearClosedSessionRemovalAuthorizations();
+  clearCredentialScrubRetry();
   fullSweepRequested = true;
   lastBackupAt = 0;
   writerDb = openSessionDbForWrite(targetPath);
@@ -690,17 +760,37 @@ function removeStoredIdentityFromDatabase(handle: SessionDbHandle): { scrubbedRo
   }
 }
 
+/** Remove persisted hook credentials from transport session rows in the database; null on failure so the next start retries. */
+function removeTransportHookCredentialsFromDatabase(handle: SessionDbHandle): { scrubbedRows: number; compacted: boolean } | null {
+  try {
+    const result = scrubTransportHookCredentialRows(handle);
+    if (result.scrubbedRows > 0) {
+      logger.info({ rows: result.scrubbedRows, compacted: result.compacted }, 'Removed persisted hook credentials from transport session database rows');
+    }
+    if (!result.compacted && result.scrubbedRows > 0) {
+      logger.warn('Session database could not be compacted after transport hook credentials were removed; the next start retries');
+    }
+    return result;
+  } catch (error) {
+    logger.error({ err: error }, 'Transport hook credentials could not be removed from the session database; the next start retries');
+    return null;
+  }
+}
+
 /** Databases whose rotation products this process already cleaned (a process never writes a prompt, so once is enough). */
 const identityBackupCleanupStarted = new Set<string>();
 let identityBackupCleanup: Promise<void> = Promise.resolve();
 let identityBackupCleanupDeps: IdentityBackupCleanupDeps = {};
 
 /** In the background: loading must not wait for scanning up to eight old files, and nothing here may fail a start. */
-function startIdentityBackupCleanup(targetPath: string): void {
+function startIdentityBackupCleanup(targetPath: string, opts: { identity: boolean; credential: boolean }): void {
   if (identityBackupCleanupStarted.has(targetPath)) return;
+  if (!opts.identity && !opts.credential) return;
   identityBackupCleanupStarted.add(targetPath);
-  identityBackupCleanup = cleanupIdentityBackups(targetPath, join(dirname(targetPath), LEGACY_JSON_FILE), identityBackupCleanupDeps)
-    .then((result) => {
+  const jsonPath = join(dirname(targetPath), LEGACY_JSON_FILE);
+  identityBackupCleanup = (async () => {
+    if (opts.identity) {
+      const result = await cleanupIdentityBackups(targetPath, jsonPath, identityBackupCleanupDeps);
       if (result.removed.length > 0) {
         // The newest snapshot may be gone: let the next flush write a clean one instead of waiting out the interval.
         if (dbPath() === targetPath) lastBackupAt = 0;
@@ -710,12 +800,23 @@ function startIdentityBackupCleanup(targetPath: string): void {
       if (result.untouched.length > 0 && (result.removed.length > 0 || result.failed.length > 0)) {
         logger.info({ files: result.untouched }, 'Other session files in the state directory were left untouched (not made by the daemon rotation); delete them if they are not needed');
       }
-    })
-    .catch((error) => { logger.warn({ err: error }, 'Cleaning old session backups failed; the next start retries'); });
+    }
+    if (opts.credential) {
+      const credResult = await cleanupLegacyCredentialBackups(targetPath, jsonPath, identityBackupCleanupDeps);
+      if (credResult.removed.length > 0 || credResult.sanitized.length > 0) {
+        if (dbPath() === targetPath) lastBackupAt = 0;
+        logger.info({ removed: credResult.removed, sanitized: credResult.sanitized }, 'Cleaned old session backups that held persisted hook credentials');
+      }
+      if (credResult.failed.length > 0) {
+        logger.warn({ failed: credResult.failed }, 'Old session backups holding persisted hook credentials could not be cleaned; the next start retries');
+      }
+    }
+  })().catch((error) => { logger.warn({ err: error }, 'Cleaning old session backups failed; the next start retries'); });
 }
 
 /** Test seams: wait for the background cleanup; forget which databases were cleaned; inject the file removal. */
 export async function waitForIdentityBackupCleanupForTests(): Promise<void> { await identityBackupCleanup; }
+export const waitForCredentialBackupCleanupForTests = waitForIdentityBackupCleanupForTests;
 export function resetIdentityBackupCleanupForTests(deps: IdentityBackupCleanupDeps = {}): void {
   identityBackupCleanupStarted.clear();
   identityBackupCleanup = Promise.resolve();
@@ -776,6 +877,30 @@ async function readWithoutAuthority(targetPath: string): Promise<Record<string, 
   }
 }
 
+function installFreshTransportCredentials(sessions: Record<string, SessionRecord>): void {
+  for (const session of Object.values(sessions)) {
+    if (isTransportSessionRecord(session as unknown as Record<string, unknown>) && !session.hookCredential?.trim()) {
+      Object.defineProperty(session, 'hookCredential', {
+        value: randomBytes(32).toString('hex'),
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+}
+
+function cleanupStaleBackupStagingDirs(targetPath: string): void {
+  try {
+    const dir = dirname(targetPath);
+    for (const entry of readdirSync(dir)) {
+      if (entry.startsWith('.bak-staging-')) {
+        rmSync(join(dir, entry), { recursive: true, force: true });
+      }
+    }
+  } catch { /* best effort on unreadable/missing dir */ }
+}
+
 export async function loadStore(options: LoadStoreOptions = {}): Promise<SessionStore> {
   // Bind every asynchronous consequence of this load to the same store path.
   // HOME is stable in production, but test workers deliberately rotate it;
@@ -783,33 +908,63 @@ export async function loadStore(options: LoadStoreOptions = {}): Promise<Session
   // authority's database after that rotation.
   const targetPath = dbPath();
   assertNotRealImcodesPathInTests(targetPath, SESSION_DB_FILE);
-  // The authoritative owner already holds the newest state; a read-only refresh
-  // there is a no-op rather than a disk overwrite of live memory.
-  if (options.probe === false && storeAuthoritative) return store;
+  // The authoritative owner already holds the live in-memory state (including
+  // in-memory-only transport credentials); reloading from disk mid-daemon would
+  // wipe live credentials and race background snapshots.
+  if (storeAuthoritative) return store;
   await drainPendingWritesForRead();
   const canWrite = hasWriteAuthority(targetPath);
   let dirty = false;
   try {
     if (canWrite) {
       await mkdir(dirname(targetPath), { recursive: true });
+      cleanupStaleBackupStagingDirs(targetPath);
       const handle = writerHandle(targetPath);
       // An export from an earlier load must finish (bounded) before this one reads and freezes
       // sessions.json, so a late file replacement can never land between its read and its rename.
       await settleCompatExportBeforeMigration();
       await migrateLegacyJson(handle);
-      // The identity prompt is not session state: rows an older build stored it in are cleaned BEFORE they are read.
+      // The identity prompt and persisted transport hook credentials are not durable state: clean BEFORE reading.
       const identityScrub = removeStoredIdentityFromDatabase(handle);
+      const credentialScrub = removeTransportHookCredentialsFromDatabase(handle);
+      if (readSessionDbMeta(handle, SESSION_DB_META_TRANSPORT_CREDENTIAL_SCRUB) !== 'done') {
+        scheduleCredentialScrubRetry(targetPath);
+      }
       let payloads = readSessionPayloads(handle);
-      if (payloads.size === 0) {
+      if (
+        payloads.size === 0
+        && readSessionDbMeta(handle, SESSION_DB_META_LEGITIMATE_EMPTY) !== SESSION_DB_LEGITIMATE_EMPTY_VALUE
+      ) {
         const restored = restoreFromDatabaseSnapshot(handle, targetPath);
         if (restored) { payloads = restored; dirty = true; }
       }
       committedPayloads = payloads;
-      store = { sessions: recordsFromPayloads(payloads, readSessionBlobs(handle)) };
-      // Older processes see the migrated sessions at once -- but only once they ARE migrated.
-      if (legacyImportDone(handle)) scheduleCompatExport(targetPath, true);
+      const loadedSessions = recordsFromPayloads(payloads, readSessionBlobs(handle));
+      // Mint fresh in-memory hookCredentials BEFORE publishing store.sessions so hook handlers enforce
+      // credentials immediately on startup (even before delayed/lazy transport restore connects).
+      installFreshTransportCredentials(loadedSessions);
+      store = { sessions: loadedSessions };
+      // Only after a durable SQLite import: strip any remaining credentials in sessions.json and its
+      // daemon-frozen .migrated-to-sqlite rollback file (independent of compat export sunset or size budget),
+      // then schedule compat export and background backup sanitization.
+      if (legacyImportDone(handle)) {
+        const liveJson = legacyJsonPath();
+        const frozenJson = `${liveJson}${LEGACY_JSON_FROZEN_SUFFIX}`;
+        for (const candidate of [liveJson, frozenJson]) {
+          const redacted = await redactLegacyJsonCredentialFile(candidate);
+          if (redacted.error) {
+            logger.warn({ path: candidate, error: redacted.error }, 'Failed to redact hook credentials in legacy JSON file');
+          }
+        }
+        scheduleCompatExport(targetPath, true);
+      }
       // Only once the live database is clean AND the import of sessions.json is done (those backups are its source until then).
-      if (identityScrub && legacyImportDone(handle)) startIdentityBackupCleanup(targetPath);
+      if (legacyImportDone(handle) && (identityScrub || credentialScrub)) {
+        startIdentityBackupCleanup(targetPath, {
+          identity: Boolean(identityScrub),
+          credential: Boolean(credentialScrub),
+        });
+      }
     } else {
       const sessions = await readWithoutAuthority(targetPath);
       if (sessions) store = { sessions };
@@ -904,6 +1059,7 @@ function reconcilePersistedSessions(): boolean {
 
 /** After loadStore, detect actual state of each session from terminal and emit corrections. */
 async function probeSessionStates(targetPath: string): Promise<void> {
+  const probeGen = startupProbeGeneration;
   // Snapshot loaded non-transport running sessions before any await so sessions
   // upserted immediately after `await loadStore()` are never probed by this pass.
   const candidates = Object.values(store.sessions).filter(
@@ -912,8 +1068,10 @@ async function probeSessionStates(targetPath: string): Promise<void> {
   if (candidates.length === 0) return;
   try {
     const { detectStatusAsync } = await import('../agent/detect.js');
+    if (startupProbeGeneration !== probeGen) return;
     let mutated = false;
     for (const s of candidates) {
+      if (startupProbeGeneration !== probeGen) return;
       if (store.sessions[s.name] !== s || s.state !== 'running') continue;
       let newState: 'idle' | 'running' = 'running';
       try {
@@ -923,6 +1081,7 @@ async function probeSessionStates(targetPath: string): Promise<void> {
         // tmux session may not exist — mark idle
         newState = 'idle';
       }
+      if (startupProbeGeneration !== probeGen) return;
       if (store.sessions[s.name] === s && s.state === 'running' && newState !== s.state) {
         s.state = newState;
         s.updatedAt = Date.now();
@@ -931,7 +1090,7 @@ async function probeSessionStates(targetPath: string): Promise<void> {
         emitSessionStateProbeCorrection(s.name, newState);
       }
     }
-    if (mutated) scheduleWrite(targetPath);
+    if (mutated && startupProbeGeneration === probeGen) scheduleWrite(targetPath);
   } catch { /* probeSessionStates is best-effort — don't crash daemon */ }
 }
 
@@ -982,6 +1141,7 @@ async function findChangedSessions(): Promise<Set<string>> {
  * flushStore() (shutdown) and the periodic full check use.
  */
 async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forceSweep = false, requireWrite = false): Promise<void> {
+  const resetEpoch = authorityResetEpoch;
   // Outside the best-effort catch on purpose: a test reaching the real store
   // must fail loudly, never be swallowed as a lost write.
   if (!hasWriteAuthority(targetPath)) {
@@ -993,9 +1153,17 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
   try {
     const handle = writerHandle(targetPath);
     const swept = sweep ? await findChangedSessions() : new Set<string>();
-    // A strict native-start barrier must not mistake a queued/skipped write
-    // for a commit. The sweep can yield while the daemon loses its lock.
-    if (requireWrite && !hasWriteAuthority(targetPath)) throw new Error('session store write authority changed before commit');
+    if (authorityResetEpoch !== resetEpoch) return;
+    // A strict native-start barrier or yielding sweep must not commit after
+    // another daemon took over the instance lock while findChangedSessions yielded.
+    if (sweep) {
+      if (!hasWriteAuthority(targetPath, Boolean(requireWrite))) {
+        if (requireWrite) throw new Error('session store write authority changed before commit');
+        return;
+      }
+    } else if (requireWrite && !hasWriteAuthority(targetPath)) {
+      throw new Error('session store write authority changed before commit');
+    }
 
     // From here to the commit nothing awaits: the rows reflect one instant, and a
     // mutation made while the sweep yielded is in `dirtyNames` and is included.
@@ -1031,13 +1199,46 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
         }
         if (row.blobs) row.blobs = row.blobs.filter((blob) => !knownBlobHashes.has(blob.hash));
       }
-      commitSessionChanges(handle, { upserts, deletes, allowEmpty: allowEmptyStoreWrite, collectBlobs });
+      const allowEmptyForCommit = allowEmptyStoreWrite || areClosedSessionRemovalsAuthorized(deletes);
+      let committedDeletes = deletes;
+      let refusedUnauthorizedDeletes = false;
+      try {
+        commitSessionChanges(handle, {
+          upserts,
+          deletes,
+          allowEmpty: allowEmptyForCommit,
+          markLegitimateEmpty: allowEmptyForCommit,
+          collectBlobs,
+        });
+      } catch (error) {
+        if (!(error instanceof EmptyStoreRefusal) || upserts.length > 0) {
+          throw error;
+        }
+        const authorizedDeletes = deletes.filter((name) => isClosedSessionRemovalAuthorized(name));
+        if (authorizedDeletes.length === 0 || authorizedDeletes.length === deletes.length) {
+          throw error;
+        }
+        // Mixed delete batch hit empty-store protection: commit only the
+        // confirmed-closed removals while keeping unauthorized rows on disk.
+        commitSessionChanges(handle, {
+          upserts,
+          deletes: authorizedDeletes,
+          allowEmpty: false,
+          markLegitimateEmpty: false,
+          collectBlobs,
+        });
+        committedDeletes = authorizedDeletes;
+        refusedUnauthorizedDeletes = true;
+      }
       for (const row of upserts) {
         committedPayloads.set(row.name, row.payload);
         for (const blob of row.blobs ?? []) knownBlobHashes.add(blob.hash);
       }
-      for (const name of deletes) committedPayloads.delete(name);
-      if (collectBlobs || deletes.length > 0) {
+      for (const name of committedDeletes) {
+        committedPayloads.delete(name);
+        revokeClosedSessionRemovalAuthorization(name);
+      }
+      if (collectBlobs || committedDeletes.length > 0) {
         knownBlobHashes = listSessionBlobHashes(handle);
         pruneBlobTexts();
       }
@@ -1049,7 +1250,11 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
       }
       allowEmptyStoreWrite = false;
       scheduleCompatExport(targetPath);
+      if (refusedUnauthorizedDeletes) {
+        logger.error({ targetPath, sessions: committedPayloads.size }, 'Refusing to overwrite a non-empty session store with an empty snapshot');
+      }
     }
+    pruneClosedSessionRemovalAuthorizations((name) => committedPayloads.has(name) || Boolean(store.sessions[name]));
     if (sweep) { lastFullSweepAt = Date.now(); fullSweepRequested = false; }
     maybeStartSnapshot(handle, targetPath);
   } catch (error) {
@@ -1066,6 +1271,98 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
   }
 }
 
+function clearCredentialScrubRetry(): void {
+  if (scrubRetryTimer) {
+    clearTimeout(scrubRetryTimer);
+    scrubRetryTimer = null;
+  }
+  scrubRetryTargetPath = null;
+  scrubRetryAttempts = 0;
+  lastScrubRetryAttemptAt = 0;
+  uncertifiedSnapshotWarnedForPath = null;
+}
+
+function scheduleCredentialScrubRetry(targetPath: string, fromFlush = false): void {
+  if (scrubRetryTimer || scrubRetryInFlight) return;
+  if (scrubRetryAttempts >= MAX_CREDENTIAL_SCRUB_AUTO_RETRIES) {
+    if (!fromFlush) return;
+    const cooldownMs = scrubRetryDelayOverrideMs ?? CREDENTIAL_SCRUB_RETRY_DELAYS_MS[CREDENTIAL_SCRUB_RETRY_DELAYS_MS.length - 1];
+    if (Date.now() - lastScrubRetryAttemptAt < cooldownMs) return;
+  }
+  const delayMs = scrubRetryDelayOverrideMs
+    ?? CREDENTIAL_SCRUB_RETRY_DELAYS_MS[Math.min(scrubRetryAttempts, CREDENTIAL_SCRUB_RETRY_DELAYS_MS.length - 1)];
+  scrubRetryTargetPath = targetPath;
+  scrubRetryTimer = setTimeout(() => {
+    const scheduledPath = scrubRetryTargetPath ?? dbPath();
+    scrubRetryTimer = null;
+    scrubRetryTargetPath = null;
+    void enqueueCredentialScrubRetry(scheduledPath);
+  }, delayMs);
+  scrubRetryTimer.unref?.();
+}
+
+function enqueueCredentialScrubRetry(targetPath: string): Promise<void> {
+  if (scrubRetryInFlight) return scrubRetryInFlight;
+  let shouldReschedule = false;
+  const queued = writeQueue.then(
+    () => { shouldReschedule = runCredentialScrubRetry(targetPath); },
+    () => { shouldReschedule = runCredentialScrubRetry(targetPath); },
+  );
+  const tracked = queued.finally(() => {
+    if (scrubRetryInFlight === tracked) scrubRetryInFlight = null;
+    if (shouldReschedule && hasWriteAuthority(targetPath) && dbPath() === targetPath && (!writerDb || writerDb.path === targetPath)) {
+      scheduleCredentialScrubRetry(targetPath);
+    }
+  });
+  scrubRetryInFlight = tracked;
+  writeQueue = tracked.catch(() => {});
+  return tracked;
+}
+
+function runCredentialScrubRetry(targetPath: string): boolean {
+  if (!hasWriteAuthority(targetPath)) return false;
+  if (dbPath() !== targetPath) return false;
+  if (writerDb && writerDb.path !== targetPath) return false;
+  lastScrubRetryAttemptAt = Date.now();
+  const handle = writerHandle(targetPath);
+  if (readSessionDbMeta(handle, SESSION_DB_META_TRANSPORT_CREDENTIAL_SCRUB) === 'done') {
+    uncertifiedSnapshotWarnedForPath = null;
+    scrubRetryAttempts = 0;
+    return false;
+  }
+  try {
+    scrubTransportHookCredentialRows(handle);
+  } catch {
+    /* remain uncertified; bounded retry rescheduled after releasing scrubRetryInFlight */
+  }
+  if (readSessionDbMeta(handle, SESSION_DB_META_TRANSPORT_CREDENTIAL_SCRUB) === 'done') {
+    uncertifiedSnapshotWarnedForPath = null;
+    scrubRetryAttempts = 0;
+    maybeStartSnapshot(handle, targetPath);
+    return false;
+  }
+  scrubRetryAttempts += 1;
+  return true;
+}
+
+/** Test seams: inspect automatic retry count and execute any scheduled credential-scrub retry immediately. */
+export function credentialScrubRetryAttemptsForTests(): number {
+  return scrubRetryAttempts;
+}
+
+export async function waitForCredentialScrubRetryForTests(): Promise<void> {
+  if (scrubRetryInFlight) {
+    await scrubRetryInFlight;
+  }
+  if (scrubRetryTimer) {
+    const targetPath = scrubRetryTargetPath ?? dbPath();
+    clearTimeout(scrubRetryTimer);
+    scrubRetryTimer = null;
+    scrubRetryTargetPath = null;
+    await enqueueCredentialScrubRetry(targetPath);
+  }
+}
+
 /**
  * A consistent online snapshot of the database, at most once per interval, the
  * newest few kept. Replaces the five whole-file copies the JSON store rotated
@@ -1074,6 +1371,16 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
  */
 function maybeStartSnapshot(handle: SessionDbHandle, targetPath: string): void {
   if (backupInFlight || committedPayloads.size === 0) return;
+  if (readSessionDbMeta(handle, SESSION_DB_META_TRANSPORT_CREDENTIAL_SCRUB) !== 'done') {
+    // Never block normal flushes with synchronous VACUUM or blocking wal_checkpoint(TRUNCATE);
+    // keep physical snapshots gated until the decoupled bounded retry certifies SCRUB_DONE.
+    if (uncertifiedSnapshotWarnedForPath !== targetPath) {
+      uncertifiedSnapshotWarnedForPath = targetPath;
+      logger.warn({ targetPath }, 'Skipping session database snapshot until transport credential scrub and compaction complete');
+    }
+    scheduleCredentialScrubRetry(targetPath, true);
+    return;
+  }
   if (lastBackupAt === 0) {
     try { lastBackupAt = statSync(`${targetPath}.bak.1`).mtimeMs; } catch { lastBackupAt = 1; }
   }
@@ -1109,7 +1416,8 @@ const COMPAT_WORKER_SOURCE = `
   const fs = require('node:fs');
   parentPort.on('message', (job) => {
     try {
-      fs.writeFileSync(job.tmp, job.head + job.parts.join(',') + job.tail, { mode: 0o600 });
+      fs.writeFileSync(job.tmp, job.head + job.parts.join(',') + job.tail, { flag: 'wx', mode: 0o600 });
+      if (process.platform !== 'win32') fs.chmodSync(job.tmp, 0o600);
       fs.renameSync(job.tmp, job.path);
       parentPort.postMessage({ id: job.id, ok: true });
     } catch (error) {
@@ -1190,14 +1498,21 @@ function scheduleCompatExport(targetPath: string, immediate = false): void {
 
 let lastCompatSkipWarnAt = 0;
 
-/** A payload with blob refs, rebuilt with those fields inline (older readers know no blob table). */
-function compatInlinePayload(name: string, payload: string): string {
+/** Serialize one row for sessions.json compatibility export: inline blob refs and never expose hookCredential. */
+function compatSerializePayload(name: string, payload: string): string | null {
+  const hasBlobs = hasGenericBlobRefs(payload);
+  const hasHookCredential = payload.includes(SESSION_HOOK_CREDENTIAL_MARKER);
+  if (!hasBlobs && !hasHookCredential) return payload;
   try {
     const parsed = JSON.parse(payload) as Record<string, unknown>;
-    return JSON.stringify(hydrateSessionRecord(parsed, (hash) => blobTextByHash.get(hash)));
+    const record = hasBlobs
+      ? hydrateSessionRecord(parsed, (hash) => blobTextByHash.get(hash))
+      : { ...parsed };
+    delete record[SESSION_HOOK_CREDENTIAL_FIELD];
+    return JSON.stringify(record);
   } catch (error) {
     logger.warn({ err: error, session: name }, 'sessions.json compatibility export: row kept as stored');
-    return payload;
+    return hasHookCredential ? null : payload;
   }
 }
 
@@ -1227,11 +1542,12 @@ function runCompatExport(targetPath: string): Promise<void> {
       const parts: string[] = [];
       let estimatedBytes = 0;
       for (const [name, payload] of committedPayloads) {
-        // Rows carry large fields by reference; older readers expect them inline. The identity prompt is in neither
-        // form: it is not stored, so the file an older build reads has no `identityPrompts` table and no prompt.
-        const inline = hasGenericBlobRefs(payload) ? compatInlinePayload(name, payload) : payload;
-        parts.push(`${JSON.stringify(name)}:${inline}`);
-        estimatedBytes += inline.length;
+        // Rows carry large fields by reference; older readers expect them inline. The identity prompt and
+        // hookCredential are never exported to sessions.json.
+        const serialized = compatSerializePayload(name, payload);
+        if (serialized === null) continue;
+        parts.push(`${JSON.stringify(name)}:${serialized}`);
+        estimatedBytes += serialized.length;
       }
       if (estimatedBytes > SESSIONS_JSON_COMPAT_EXPORT_MAX_BYTES) {
         // The file is write-only for older builds; past the budget the main thread is worth more than a fresher copy of it.
@@ -1335,6 +1651,31 @@ export async function waitForSessionStoreSnapshotForTests(): Promise<void> {
   await waitForSessionStoreSnapshot();
 }
 
+/**
+ * Test seam: deterministic teardown barrier. Invalidates pending startup probes,
+ * cancels any un-fired debounced write timer, waits for queued SQLite writes and
+ * credential-scrub retries, then drains compatibility exports and snapshots so
+ * reset/temp-dir removal cannot race background writers.
+ */
+export async function drainSessionStoreForTests(): Promise<void> {
+  startupProbeGeneration += 1;
+  if (writeTimer) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+  }
+  writeTimerPath = null;
+  if (pendingWrite) await pendingWrite.catch(() => undefined);
+  await writeQueue;
+  if (scrubRetryInFlight) await scrubRetryInFlight.catch(() => undefined);
+  if (scrubRetryTimer) {
+    clearTimeout(scrubRetryTimer);
+    scrubRetryTimer = null;
+    scrubRetryTargetPath = null;
+  }
+  await waitForCompatExportForTests().catch(() => undefined);
+  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+}
+
 async function waitForSessionStoreSnapshot(): Promise<void> {
   // A snapshot cannot normally start another snapshot, but loop so a caller
   // remains correct if that invariant changes while a backup is completing.
@@ -1413,6 +1754,7 @@ function didRuntimeAuthorityChange(existing: SessionRecord, incoming: SessionRec
 }
 
 export function upsertSession(record: SessionRecord): void {
+  revokeClosedSessionRemovalAuthorization(record.name);
   const existing = store.sessions[record.name];
   // Sticky execution-clone marker (P0). `upsertSession` REPLACES the whole
   // record, but incidental record rebuilds — sub-session launch, provider-id
@@ -1445,6 +1787,26 @@ export function upsertSession(record: SessionRecord): void {
     ?? (isMarkedSessionLaunchIdentity(record) && isUsableSessionIdentity(record.sessionInstanceId)
       ? record.sessionInstanceId
       : createSessionInstanceId());
+  const sameInstanceExisting = existing && existing.sessionInstanceId === sessionInstanceId ? existing : undefined;
+  const incomingTransportConfigVersion = typeof record.transportConfigVersion === 'number' && Number.isFinite(record.transportConfigVersion)
+    ? record.transportConfigVersion
+    : undefined;
+  const existingTransportConfigVersion = sameInstanceExisting
+    && typeof sameInstanceExisting.transportConfigVersion === 'number'
+    && Number.isFinite(sameInstanceExisting.transportConfigVersion)
+    ? sameInstanceExisting.transportConfigVersion
+    : undefined;
+  // Transport relaunches and incidental SessionRecord rebuilds reconstruct the
+  // record from scratch while carrying `transportConfig`, omitting
+  // `transportConfigVersion`. Keep the applied version sticky across the same
+  // session instance so late stale server frames remain fenced after relaunch.
+  const transportConfigVersion = incomingTransportConfigVersion !== undefined && existingTransportConfigVersion !== undefined
+    ? Math.max(incomingTransportConfigVersion, existingTransportConfigVersion)
+    : (incomingTransportConfigVersion ?? existingTransportConfigVersion);
+  const staleIncomingTransportConfig = sameInstanceExisting !== undefined
+    && incomingTransportConfigVersion !== undefined
+    && existingTransportConfigVersion !== undefined
+    && incomingTransportConfigVersion < existingTransportConfigVersion;
   const runtimeAuthorityChanged = existing ? didRuntimeAuthorityChange(existing, record) : false;
   const runtimeEpoch = !existing
     ? isMarkedSessionLaunchIdentity(record) && isUsableSessionIdentity(record.runtimeEpoch)
@@ -1474,8 +1836,19 @@ export function upsertSession(record: SessionRecord): void {
       ? AGY_NATIVE_SESSION_STATE.STARTED
       : record.agyNativeSessionState ?? (sameAgyRoute ? existing.agyNativeSessionState : undefined)
     : undefined;
-  store.sessions[record.name] = {
+  const incomingHookCredDesc = Object.getOwnPropertyDescriptor(record, 'hookCredential');
+  const explicitClearHookCred = Boolean(incomingHookCredDesc) && record.hookCredential === undefined;
+  const resolvedTransportHookCred = explicitClearHookCred
+    ? undefined
+    : (typeof record.hookCredential === 'string' && record.hookCredential.length > 0
+      ? record.hookCredential
+      : (existing && isTransportSessionRecord(existing as unknown as Record<string, unknown>) && existing.hookCredential
+        ? existing.hookCredential
+        : undefined));
+  const nextSessionRecord: SessionRecord = {
     ...incoming,
+    ...(staleIncomingTransportConfig ? { transportConfig: sameInstanceExisting.transportConfig } : {}),
+    ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
     // Privacy cannot be erased by a metadata rebuild that omits the flag.
     ...(isIncognitoSession(existing) || isIncognitoSession(record) ? { incognito: true } : {}),
     ...(record.agentType === AGY_SDK_PROVIDER_ID ? { providerResumeId: agyResumeId, agyNativeSessionState } : {}),
@@ -1488,6 +1861,17 @@ export function upsertSession(record: SessionRecord): void {
     ...(pairCreatedMetadata !== undefined ? { pairCreatedMetadata } : {}),
     updatedAt: Date.now(),
   };
+  if (explicitClearHookCred) {
+    delete nextSessionRecord.hookCredential;
+  } else if (resolvedTransportHookCred && incomingHookCredDesc?.enumerable !== true) {
+    Object.defineProperty(nextSessionRecord, 'hookCredential', {
+      value: resolvedTransportHookCred,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  store.sessions[record.name] = nextSessionRecord;
   setSessionIncognito(record.name, isIncognitoSession(store.sessions[record.name]));
   sessionValuesCache = null;
   markDirty(record.name);

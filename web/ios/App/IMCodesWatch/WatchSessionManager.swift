@@ -32,6 +32,9 @@ final class WatchSessionManager: NSObject, ObservableObject {
 
     private static let cachedGlobalTasksKey = "imcodes.watch.cachedGlobalTasks.v1"
     private static let cachedGlobalTasksFileName = "imcodes.watch.cachedGlobalTasks.v1.json"
+    private static let cachedSessionsFilePrefix = "imcodes.watch.cachedSessions."
+    nonisolated private static let cacheCoordinator = WatchDiskCacheCoordinator()
+
     private static let selectedServerIdKey = "watchSelectedServerId"
     private static let selectedTaskServerIdsKey = "watchSelectedTaskServerIds"
     private static let manualSessionsKeyPrefix = "watchManualSessions:"
@@ -46,7 +49,16 @@ final class WatchSessionManager: NSObject, ObservableObject {
     private var isLoadingAllPinnedSessions = false
     private var isHydratingAllPinnedSessions = false
     private var allPinnedBatchToken: UInt64 = 0
+    private var activeCredentialScopeKey: String = ""
     private var lastSnapshotRequestAt: Date = .distantPast
+
+    private var accountEpoch: UInt64 {
+        Self.cacheCoordinator.epoch
+    }
+
+    private var currentCacheScopeKey: String? {
+        WatchDiskCacheCoordinator.scopeFingerprint(for: currentApiKey())
+    }
 
     private override init() {
         super.init()
@@ -143,7 +155,7 @@ final class WatchSessionManager: NSObject, ObservableObject {
     }
 
     nonisolated private static func cachedSessionsFileName(for serverId: String) -> String {
-        "imcodes.watch.cachedSessions.\(sanitizedCacheComponent(serverId)).json"
+        "\(cachedSessionsFilePrefix)\(sanitizedCacheComponent(serverId)).json"
     }
 
     nonisolated private static func cacheFileURL(named name: String) -> URL? {
@@ -165,7 +177,62 @@ final class WatchSessionManager: NSObject, ObservableObject {
         try? data.write(to: url, options: .atomic)
     }
 
+    nonisolated private static func removeCacheFile(named name: String) {
+        guard let url = cacheFileURL(named: name) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    nonisolated private static func wipeAllCacheFiles() {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return
+        }
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(cachedGlobalTasksFileName, isDirectory: false))
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for url in files where url.lastPathComponent.hasPrefix(cachedSessionsFilePrefix) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func clearLegacyUserDefaultsCaches() {
+        UserDefaults.standard.removeObject(forKey: cachedGlobalTasksKey)
+        for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix(cachedSessionsKeyPrefix) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    private func enqueueSessionCacheWrites(
+        _ writes: [(fileName: String, rows: [WatchSessionRow], manualNames: Set<String>)],
+        epoch: UInt64,
+        scopeKey: String?
+    ) {
+        guard !writes.isEmpty, let scopeKey else { return }
+        Self.cacheCoordinator.enqueueWrite(epoch: epoch, scopeKey: scopeKey) {
+            for item in writes {
+                let rowsToCache = Self.prepareSessionsForCache(item.rows, manualNames: item.manualNames)
+                if let encoded = Self.cacheCoordinator.encodeScopedPayload(rowsToCache, scopeKey: scopeKey) {
+                    Self.writeCacheData(encoded, named: item.fileName)
+                }
+            }
+        }
+    }
+
+    private func enqueueGlobalTasksCacheWrite(_ tasks: [WatchGlobalTaskRow], epoch: UInt64, scopeKey: String?) {
+        guard let scopeKey else { return }
+        let fileName = Self.cachedGlobalTasksFileName
+        Self.cacheCoordinator.enqueueWrite(epoch: epoch, scopeKey: scopeKey) {
+            if let encoded = Self.cacheCoordinator.encodeScopedPayload(tasks, scopeKey: scopeKey) {
+                Self.writeCacheData(encoded, named: fileName)
+            }
+        }
+    }
+
     private func hydrateCachedSessions(for serverId: String) {
+        let requestEpoch = accountEpoch
+        guard let requestScopeKey = currentCacheScopeKey,
+              Self.cacheCoordinator.canReadCache(epoch: requestEpoch, expectedScopeKey: requestScopeKey) else {
+            return
+        }
         if serverId == Self.allPinnedServerId {
             guard !isHydratingAllPinnedSessions else { return }
             let serverIds = displayServers.map(\.id).filter {
@@ -176,25 +243,39 @@ final class WatchSessionManager: NSObject, ObservableObject {
             isHydratingAllPinnedSessions = true
             Task.detached(priority: .userInitiated) { [weak self] in
                 var decodedByServer: [String: [WatchSessionRow]] = [:]
-                let decoder = JSONDecoder()
                 for id in serverIds {
                     if Task.isCancelled { break }
-                    let fileName = Self.cachedSessionsFileName(for: id)
-                    guard let data = Self.readCacheData(named: fileName),
-                          let decoded = try? decoder.decode([WatchSessionRow].self, from: data) else {
-                        continue
+                    guard Self.cacheCoordinator.canReadCache(epoch: requestEpoch, expectedScopeKey: requestScopeKey) else {
+                        break
                     }
-                    decodedByServer[id] = decoded
+                    let fileName = Self.cachedSessionsFileName(for: id)
+                    guard let data = Self.readCacheData(named: fileName) else { continue }
+                    if let decoded = Self.cacheCoordinator.decodeScopedPayload(
+                        [WatchSessionRow].self,
+                        from: data,
+                        epoch: requestEpoch,
+                        expectedScopeKey: requestScopeKey
+                    ) {
+                        decodedByServer[id] = decoded
+                    } else if Self.cacheCoordinator.canReadCache(epoch: requestEpoch, expectedScopeKey: requestScopeKey) {
+                        Self.removeCacheFile(named: fileName)
+                    }
                 }
                 let snapshot = decodedByServer
                 await MainActor.run { [weak self, snapshot] in
                     guard let self else { return }
                     self.isHydratingAllPinnedSessions = false
-                    guard self.isAllPinnedSelected, self.allPinnedBatchToken == batchToken else { return }
+                    guard self.accountEpoch == requestEpoch,
+                          Self.cacheCoordinator.canReadCache(epoch: requestEpoch, expectedScopeKey: requestScopeKey),
+                          self.isAllPinnedSelected,
+                          self.allPinnedBatchToken == batchToken else { return }
                     if !snapshot.isEmpty {
                         var next = self.sessionsByServerId
+                        let allowAi = self.isAiSummaryAllowed
                         for (id, rows) in snapshot where !self.networkLoadedSessionServers.contains(id) && next[id] == nil {
-                            next[id] = rows
+                            next[id] = allowAi
+                                ? rows
+                                : WatchSessionRow.strippingAiSummaries(rows, fallbackRawRows: self.applicationContext.sessions)
                         }
                         self.sessionsByServerId = next
                         for id in snapshot.keys {
@@ -207,21 +288,27 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
         let fileName = Self.cachedSessionsFileName(for: serverId)
         let legacyKey = Self.cachedSessionsKey(for: serverId)
-        var data = Self.readCacheData(named: fileName)
-        if data == nil, let legacyData = UserDefaults.standard.data(forKey: legacyKey) {
-            data = legacyData
-            Self.writeCacheData(legacyData, named: fileName)
-        }
         if UserDefaults.standard.object(forKey: legacyKey) != nil {
             UserDefaults.standard.removeObject(forKey: legacyKey)
         }
-        guard let data,
-              let decoded = try? JSONDecoder().decode([WatchSessionRow].self, from: data) else {
+        guard let data = Self.readCacheData(named: fileName) else { return }
+        guard let decoded = Self.cacheCoordinator.decodeScopedPayload(
+            [WatchSessionRow].self,
+            from: data,
+            epoch: requestEpoch,
+            expectedScopeKey: requestScopeKey
+        ) else {
+            if Self.cacheCoordinator.canReadCache(epoch: requestEpoch, expectedScopeKey: requestScopeKey) {
+                Self.removeCacheFile(named: fileName)
+            }
             return
         }
-        sessionsByServerId[serverId] = decoded
+        let effectiveRows = isAiSummaryAllowed
+            ? decoded
+            : WatchSessionRow.strippingAiSummaries(decoded, fallbackRawRows: applicationContext.sessions)
+        sessionsByServerId[serverId] = effectiveRows
         if selectedServerId == serverId {
-            sessionRows = decoded
+            sessionRows = effectiveRows
             loadedSessionsServerId = serverId
         }
         seedVisibleHistoriesIfNeeded(serverId: serverId)
@@ -518,12 +605,11 @@ final class WatchSessionManager: NSObject, ObservableObject {
         resolvePendingRouteIfPossible()
     }
 
-    nonisolated private static func fetchAndCacheServerSessions(
+    nonisolated private static func fetchServerSessions(
         restClient: WatchRestClient,
         serverId: String,
         baseUrl: URL,
-        apiKey: String,
-        manualNames: Set<String>
+        apiKey: String
     ) async -> (String, Result<[WatchSessionRow], Error>) {
         do {
             let response = try await restClient.fetchSessions(
@@ -531,10 +617,6 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 serverId: serverId,
                 apiKey: apiKey
             )
-            let rowsToCache = Self.prepareSessionsForCache(response.sessions, manualNames: manualNames)
-            if let encoded = try? JSONEncoder().encode(rowsToCache) {
-                Self.writeCacheData(encoded, named: Self.cachedSessionsFileName(for: serverId))
-            }
             return (serverId, .success(response.sessions))
         } catch {
             return (serverId, .failure(error))
@@ -545,6 +627,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
         guard canUseDirectApi, let apiKey = currentApiKey() else { return }
         guard !isLoadingAllPinnedSessions else { return }
         let batchToken = allPinnedBatchToken
+        let requestEpoch = accountEpoch
+        let requestApiKey = apiKey
         isLoadingAllPinnedSessions = true
         defer {
             if self.allPinnedBatchToken == batchToken {
@@ -555,14 +639,17 @@ final class WatchSessionManager: NSObject, ObservableObject {
         if servers.isEmpty {
             await loadServers(force: false)
         }
-        guard isAllPinnedSelected, allPinnedBatchToken == batchToken else { return }
+        guard accountEpoch == requestEpoch,
+              currentApiKey() == requestApiKey,
+              isAllPinnedSelected,
+              allPinnedBatchToken == batchToken else { return }
 
-        let serverTargets: [(serverId: String, baseUrl: URL, manualNames: Set<String>)] = displayServers.compactMap { server in
+        let serverTargets: [(serverId: String, baseUrl: URL)] = displayServers.compactMap { server in
             if !force && networkLoadedSessionServers.contains(server.id) {
                 return nil
             }
             guard let baseUrl = currentBaseUrl(for: server.id) else { return nil }
-            return (server.id, baseUrl, manualSessionNames(for: server.id))
+            return (server.id, baseUrl)
         }
         guard !serverTargets.isEmpty else { return }
 
@@ -578,12 +665,11 @@ final class WatchSessionManager: NSObject, ObservableObject {
                     let target = serverTargets[nextIndex]
                     nextIndex += 1
                     group.addTask {
-                        await Self.fetchAndCacheServerSessions(
+                        await Self.fetchServerSessions(
                             restClient: restClient,
                             serverId: target.serverId,
                             baseUrl: target.baseUrl,
-                            apiKey: apiKey,
-                            manualNames: target.manualNames
+                            apiKey: apiKey
                         )
                     }
                 }
@@ -603,12 +689,11 @@ final class WatchSessionManager: NSObject, ObservableObject {
                         let target = serverTargets[nextIndex]
                         nextIndex += 1
                         group.addTask {
-                            await Self.fetchAndCacheServerSessions(
+                            await Self.fetchServerSessions(
                                 restClient: restClient,
                                 serverId: target.serverId,
                                 baseUrl: target.baseUrl,
-                                apiKey: apiKey,
-                                manualNames: target.manualNames
+                                apiKey: apiKey
                             )
                         }
                     }
@@ -617,14 +702,35 @@ final class WatchSessionManager: NSObject, ObservableObject {
             return (fetchedByServer, firstError)
         }.value
 
-        guard isAllPinnedSelected, allPinnedBatchToken == batchToken else { return }
+        guard accountEpoch == requestEpoch,
+              currentApiKey() == requestApiKey,
+              isAllPinnedSelected,
+              allPinnedBatchToken == batchToken else { return }
 
         let (fetchedByServer, firstError) = batchResult
         if !fetchedByServer.isEmpty {
+            let allowAi = isAiSummaryAllowed
+            let contextSessionsByServer = Dictionary(grouping: applicationContext.sessions, by: \.serverId)
             var nextSessionsByServer = sessionsByServerId
-            for (serverId, rows) in fetchedByServer {
-                nextSessionsByServer[serverId] = rows
+            var cacheWrites: [(fileName: String, rows: [WatchSessionRow], manualNames: Set<String>)] = []
+            var resolvedByServer: [String: [WatchSessionRow]] = [:]
+
+            for (serverId, rawRows) in fetchedByServer {
+                let effectiveRows: [WatchSessionRow]
+                if allowAi {
+                    let aiCandidates = (contextSessionsByServer[serverId] ?? []) + (nextSessionsByServer[serverId] ?? [])
+                    effectiveRows = WatchSessionRow.mergePreservingAiSummaries(rawRows, aiCandidates: aiCandidates)
+                } else {
+                    effectiveRows = WatchSessionRow.strippingAiSummaries(rawRows)
+                }
+                nextSessionsByServer[serverId] = effectiveRows
+                resolvedByServer[serverId] = effectiveRows
                 networkLoadedSessionServers.insert(serverId)
+                cacheWrites.append((
+                    fileName: Self.cachedSessionsFileName(for: serverId),
+                    rows: effectiveRows,
+                    manualNames: manualSessionNames(for: serverId)
+                ))
                 let legacyKey = Self.cachedSessionsKey(for: serverId)
                 if UserDefaults.standard.object(forKey: legacyKey) != nil {
                     UserDefaults.standard.removeObject(forKey: legacyKey)
@@ -633,7 +739,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
             sessionsByServerId = nextSessionsByServer
             isUsingFallbackSnapshot = false
             lastErrorMessage = nil
-            for (serverId, rows) in fetchedByServer {
+            enqueueSessionCacheWrites(cacheWrites, epoch: requestEpoch, scopeKey: WatchDiskCacheCoordinator.scopeFingerprint(for: requestApiKey))
+            for (serverId, rows) in resolvedByServer {
                 pruneSessionState(for: serverId, keepingSessionNames: Set(rows.map(\.sessionName)))
                 seedVisibleHistoriesIfNeeded(serverId: serverId, pinnedOnly: true)
             }
@@ -768,7 +875,23 @@ final class WatchSessionManager: NSObject, ObservableObject {
         currentApiKey() != nil && currentBaseUrl() != nil
     }
 
+    private var isAiSummaryAllowed: Bool {
+        applicationContext.aiSummaryEnabled != false
+    }
+
     private func bootstrapFromContext(_ context: WatchApplicationContext, triggerReload: Bool) {
+        if context.isAccountResetContext {
+            clearProjectionOnAccountReset(clearCredentialScope: true)
+            return
+        }
+        let nextCredentialScope = context.apiKey ?? currentApiKey() ?? ""
+        if !activeCredentialScopeKey.isEmpty && !nextCredentialScope.isEmpty && activeCredentialScopeKey != nextCredentialScope {
+            clearProjectionOnAccountReset(clearCredentialScope: false, nextApiKey: nextCredentialScope)
+        }
+        if !nextCredentialScope.isEmpty {
+            activeCredentialScopeKey = nextCredentialScope
+            Self.cacheCoordinator.setActiveScopeKey(WatchDiskCacheCoordinator.scopeFingerprint(for: nextCredentialScope))
+        }
         if selectedServerId == nil {
             if let saved = UserDefaults.standard.string(forKey: Self.selectedServerIdKey),
                !saved.isEmpty,
@@ -780,6 +903,68 @@ final class WatchSessionManager: NSObject, ObservableObject {
         } else if selectedServerId != Self.allPinnedServerId && !displayServers.isEmpty && !displayServers.contains(where: { $0.id == selectedServerId }) {
             selectedServerId = displayServers.count == 1 ? displayServers.first?.id : nil
         }
+
+        if context.aiSummaryEnabled == false {
+            var sessionCacheWrites: [(fileName: String, rows: [WatchSessionRow], manualNames: Set<String>)] = []
+            for (serverId, rows) in sessionsByServerId {
+                let stripped = WatchSessionRow.strippingAiSummaries(rows, fallbackRawRows: context.sessions)
+                if stripped != rows {
+                    sessionsByServerId[serverId] = stripped
+                    sessionCacheWrites.append((
+                        fileName: Self.cachedSessionsFileName(for: serverId),
+                        rows: stripped,
+                        manualNames: manualSessionNames(for: serverId)
+                    ))
+                }
+            }
+            if !sessionRows.isEmpty {
+                let strippedRows = WatchSessionRow.strippingAiSummaries(sessionRows, fallbackRawRows: context.sessions)
+                if strippedRows != sessionRows {
+                    sessionRows = strippedRows
+                }
+            }
+            if !globalTasks.isEmpty {
+                let strippedTasks = WatchGlobalTaskRow.strippingAiSummaries(
+                    globalTasks,
+                    fallbackRawRows: context.tasks ?? []
+                )
+                if strippedTasks != globalTasks {
+                    globalTasks = strippedTasks
+                    enqueueGlobalTasksCacheWrite(strippedTasks, epoch: accountEpoch, scopeKey: currentCacheScopeKey)
+                }
+            } else if let contextTasks = context.tasks, !contextTasks.isEmpty {
+                globalTasks = WatchGlobalTaskRow.strippingAiSummaries(contextTasks)
+            }
+            if !sessionCacheWrites.isEmpty {
+                let writes = sessionCacheWrites.map { (fileName: $0.fileName, rows: $0.rows, manualNames: $0.manualNames) }
+                enqueueSessionCacheWrites(writes, epoch: accountEpoch, scopeKey: currentCacheScopeKey)
+            }
+        } else {
+            if !context.sessions.isEmpty {
+                for (serverId, rows) in sessionsByServerId {
+                    sessionsByServerId[serverId] = WatchSessionRow.mergePreservingAiSummaries(
+                        rows,
+                        aiCandidates: context.sessions
+                    )
+                }
+                if !sessionRows.isEmpty {
+                    sessionRows = WatchSessionRow.mergePreservingAiSummaries(
+                        sessionRows,
+                        aiCandidates: context.sessions
+                    )
+                }
+            }
+            if let contextTasks = context.tasks, !contextTasks.isEmpty {
+                if globalTasks.isEmpty {
+                    globalTasks = contextTasks
+                } else {
+                    globalTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(
+                        globalTasks,
+                        aiCandidates: contextTasks
+                    )
+                }
+            }
+        }
         if let selectedServerId, selectedServerId == Self.allPinnedServerId || loadedSessionsServerId != selectedServerId {
             hydrateCachedSessions(for: selectedServerId)
         }
@@ -788,42 +973,69 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
     }
 
+    private func clearProjectionOnAccountReset(clearCredentialScope: Bool, nextApiKey: String? = nil) {
+        let nextScopeKey = clearCredentialScope ? nil : WatchDiskCacheCoordinator.scopeFingerprint(for: nextApiKey)
+        Self.cacheCoordinator.beginAccountReset(nextScopeKey: nextScopeKey) {
+            Self.wipeAllCacheFiles()
+        }
+        Self.clearLegacyUserDefaultsCaches()
+        allPinnedBatchToken &+= 1
+        isLoadingAllPinnedSessions = false
+        isHydratingAllPinnedSessions = false
+        activeCredentialScopeKey = clearCredentialScope ? "" : (nextApiKey ?? "")
+        servers = []
+        sessionsByServerId = [:]
+        sessionRows = []
+        loadedSessionsServerId = nil
+        networkLoadedSessionServers.removeAll()
+        globalTasks = []
+        selectedServerId = nil
+        activeRoute = nil
+        pendingRoute = nil
+        cancelRouteTimeout()
+    }
+
     private func hydrateCachedContext() {
-        var cachedTaskData = Self.readCacheData(named: Self.cachedGlobalTasksFileName)
-        if cachedTaskData == nil, let legacyTaskData = UserDefaults.standard.data(forKey: Self.cachedGlobalTasksKey) {
-            cachedTaskData = legacyTaskData
-            Self.writeCacheData(legacyTaskData, named: Self.cachedGlobalTasksFileName)
-        }
-        if UserDefaults.standard.object(forKey: Self.cachedGlobalTasksKey) != nil {
-            UserDefaults.standard.removeObject(forKey: Self.cachedGlobalTasksKey)
-        }
-        for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix(Self.cachedSessionsKeyPrefix) {
-            let serverId = String(key.dropFirst(Self.cachedSessionsKeyPrefix.count))
-            if let legacyData = UserDefaults.standard.data(forKey: key), !serverId.isEmpty {
-                let fileName = Self.cachedSessionsFileName(for: serverId)
-                if Self.readCacheData(named: fileName) == nil {
-                    Self.writeCacheData(legacyData, named: fileName)
-                }
-            }
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-        if let cachedTaskData,
-           let decodedTasks = try? JSONDecoder().decode([WatchGlobalTaskRow].self, from: cachedTaskData) {
-            globalTasks = decodedTasks
-        }
+        Self.clearLegacyUserDefaultsCaches()
         if let savedServerId = UserDefaults.standard.string(forKey: Self.selectedServerIdKey), !savedServerId.isEmpty {
             selectedServerId = savedServerId
         }
-        guard WCSession.isSupported() else { return }
-        let cached = WCSession.default.receivedApplicationContext
-        guard !cached.isEmpty else { return }
-        if let decoded = decodeContext(cached) {
-            applicationContext = decoded
-            for server in decoded.servers {
-                let stored = UserDefaults.standard.stringArray(forKey: Self.manualSessionsKey(for: server.id)) ?? []
-                if !stored.isEmpty {
-                    manualSessionsByServer[server.id] = Set(stored)
+        if WCSession.isSupported() {
+            let cached = WCSession.default.receivedApplicationContext
+            if !cached.isEmpty, let decoded = decodeContext(cached) {
+                applicationContext = decoded
+                for server in decoded.servers {
+                    let stored = UserDefaults.standard.stringArray(forKey: Self.manualSessionsKey(for: server.id)) ?? []
+                    if !stored.isEmpty {
+                        manualSessionsByServer[server.id] = Set(stored)
+                    }
                 }
+            }
+        }
+        if applicationContext.isAccountResetContext {
+            Self.cacheCoordinator.beginAccountReset(nextScopeKey: nil) {
+                Self.wipeAllCacheFiles()
+            }
+            globalTasks = []
+            return
+        }
+        guard let bootScopeKey = WatchDiskCacheCoordinator.scopeFingerprint(for: applicationContext.apiKey) else {
+            globalTasks = []
+            return
+        }
+        Self.cacheCoordinator.setActiveScopeKey(bootScopeKey)
+        if let cachedTaskData = Self.readCacheData(named: Self.cachedGlobalTasksFileName) {
+            if let decodedTasks = Self.cacheCoordinator.decodeScopedPayload(
+                [WatchGlobalTaskRow].self,
+                from: cachedTaskData,
+                epoch: accountEpoch,
+                expectedScopeKey: bootScopeKey
+            ) {
+                globalTasks = applicationContext.aiSummaryEnabled == false
+                    ? WatchGlobalTaskRow.strippingAiSummaries(decodedTasks, fallbackRawRows: applicationContext.tasks ?? [])
+                    : decodedTasks
+            } else if Self.cacheCoordinator.canReadCache(epoch: accountEpoch, expectedScopeKey: bootScopeKey) {
+                Self.removeCacheFile(named: Self.cachedGlobalTasksFileName)
             }
         }
     }
@@ -845,11 +1057,14 @@ final class WatchSessionManager: NSObject, ObservableObject {
     private func loadServers(force: Bool) async {
         guard canUseDirectApi, let baseUrl = currentBaseUrl(), let apiKey = currentApiKey() else { return }
         if isLoadingServers && !force { return }
+        let requestEpoch = accountEpoch
+        let requestApiKey = apiKey
         isLoadingServers = true
         defer { isLoadingServers = false }
 
         do {
             let nextServers = try await restClient.fetchServers(baseUrl: baseUrl, apiKey: apiKey)
+            guard accountEpoch == requestEpoch, currentApiKey() == requestApiKey else { return }
             servers = nextServers
             for server in nextServers where manualSessionsByServer[server.id] == nil {
                 let stored = UserDefaults.standard.stringArray(forKey: Self.manualSessionsKey(for: server.id)) ?? []
@@ -884,6 +1099,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
     private func loadSessions(serverId: String, force: Bool) async {
         guard canUseDirectApi, let baseUrl = currentBaseUrl(for: serverId), let apiKey = currentApiKey() else { return }
         if loadingSessionServers.contains(serverId) && !force { return }
+        let requestEpoch = accountEpoch
+        let requestApiKey = apiKey
         loadingSessionServers.insert(serverId)
         isLoadingSessions = !loadingSessionServers.isEmpty
         defer {
@@ -893,21 +1110,28 @@ final class WatchSessionManager: NSObject, ObservableObject {
 
         do {
             let response = try await restClient.fetchSessions(baseUrl: baseUrl, serverId: serverId, apiKey: apiKey)
-            sessionsByServerId[serverId] = response.sessions
+            guard accountEpoch == requestEpoch, currentApiKey() == requestApiKey else { return }
+            let fetchedSessions: [WatchSessionRow]
+            if isAiSummaryAllowed {
+                let aiCandidates = applicationContext.sessions + (sessionsByServerId[serverId] ?? [])
+                fetchedSessions = WatchSessionRow.mergePreservingAiSummaries(
+                    response.sessions,
+                    aiCandidates: aiCandidates
+                )
+            } else {
+                fetchedSessions = WatchSessionRow.strippingAiSummaries(response.sessions)
+            }
+            sessionsByServerId[serverId] = fetchedSessions
             if selectedServerId == serverId {
-                sessionRows = response.sessions
+                sessionRows = fetchedSessions
                 loadedSessionsServerId = serverId
             }
             networkLoadedSessionServers.insert(serverId)
-            let fetchedSessions = response.sessions
-            let manualNames = manualSessionNames(for: serverId)
-            let cacheFileName = Self.cachedSessionsFileName(for: serverId)
-            Task.detached(priority: .utility) {
-                let rowsToCache = Self.prepareSessionsForCache(fetchedSessions, manualNames: manualNames)
-                if let encoded = try? JSONEncoder().encode(rowsToCache) {
-                    Self.writeCacheData(encoded, named: cacheFileName)
-                }
-            }
+            enqueueSessionCacheWrites(
+                [(fileName: Self.cachedSessionsFileName(for: serverId), rows: fetchedSessions, manualNames: manualSessionNames(for: serverId))],
+                epoch: requestEpoch,
+                scopeKey: WatchDiskCacheCoordinator.scopeFingerprint(for: requestApiKey)
+            )
             let legacyKey = Self.cachedSessionsKey(for: serverId)
             if UserDefaults.standard.object(forKey: legacyKey) != nil {
                 UserDefaults.standard.removeObject(forKey: legacyKey)
@@ -929,18 +1153,26 @@ final class WatchSessionManager: NSObject, ObservableObject {
     private func loadGlobalTasks(force: Bool) async {
         guard canUseDirectApi, let baseUrl = currentBaseUrl(), let apiKey = currentApiKey() else { return }
         if isLoadingGlobalTasks && !force { return }
+        let requestEpoch = accountEpoch
+        let requestApiKey = apiKey
         isLoadingGlobalTasks = true
         defer { isLoadingGlobalTasks = false }
 
         do {
-            let nextTasks = try await restClient.fetchGlobalTasks(baseUrl: baseUrl, apiKey: apiKey)
-            globalTasks = nextTasks
-            let cacheFileName = Self.cachedGlobalTasksFileName
-            Task.detached(priority: .utility) {
-                if let encoded = try? JSONEncoder().encode(nextTasks) {
-                    Self.writeCacheData(encoded, named: cacheFileName)
-                }
+            let fetchedTasks = try await restClient.fetchGlobalTasks(baseUrl: baseUrl, apiKey: apiKey)
+            guard accountEpoch == requestEpoch, currentApiKey() == requestApiKey else { return }
+            let nextTasks: [WatchGlobalTaskRow]
+            if isAiSummaryAllowed {
+                let aiCandidates = (applicationContext.tasks ?? []) + globalTasks
+                nextTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(
+                    fetchedTasks,
+                    aiCandidates: aiCandidates
+                )
+            } else {
+                nextTasks = WatchGlobalTaskRow.strippingAiSummaries(fetchedTasks)
             }
+            globalTasks = nextTasks
+            enqueueGlobalTasksCacheWrite(nextTasks, epoch: requestEpoch, scopeKey: WatchDiskCacheCoordinator.scopeFingerprint(for: requestApiKey))
             if UserDefaults.standard.object(forKey: Self.cachedGlobalTasksKey) != nil {
                 UserDefaults.standard.removeObject(forKey: Self.cachedGlobalTasksKey)
             }
@@ -959,8 +1191,11 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
 
         updateHistoryState(for: route) { state in
-            if beforeTs == nil { state.isLoading = true }
-            else { state.isLoadingOlder = true }
+            if beforeTs == nil {
+                if state.items.isEmpty { state.isLoading = true }
+            } else {
+                state.isLoadingOlder = true
+            }
             state.errorMessage = nil
         }
 
@@ -970,7 +1205,7 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 serverId: route.serverId,
                 sessionName: route.sessionName,
                 apiKey: apiKey,
-                limit: beforeTs == nil ? 30 : 15,
+                limit: beforeTs == nil ? 20 : 15,
                 beforeTs: beforeTs
             )
             let incoming = response.events.compactMap(WatchConversationItem.fromTimelineEvent)
@@ -983,7 +1218,9 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 state.isLoadingOlder = false
                 state.errorMessage = nil
             }
-            lastErrorMessage = nil
+            if lastErrorMessage != nil {
+                lastErrorMessage = nil
+            }
             resolvePendingRouteIfPossible()
         } catch let error as WatchRestClient.WatchRestError {
             updateHistoryState(for: route) { state in
@@ -1129,9 +1366,12 @@ final class WatchSessionManager: NSObject, ObservableObject {
     }
 
     private func updateHistoryState(for route: WatchRoute, mutate: (inout WatchHistoryViewState) -> Void) {
-        var state = historyByRoute[route.id] ?? seededHistoryState(for: route)
-        mutate(&state)
-        historyByRoute[route.id] = state
+        let current = historyByRoute[route.id] ?? seededHistoryState(for: route)
+        var next = current
+        mutate(&next)
+        if next != current {
+            historyByRoute[route.id] = next
+        }
     }
 
     private func resolvePendingRouteIfPossible() {

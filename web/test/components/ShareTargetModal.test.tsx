@@ -16,6 +16,7 @@ const {
   composerHydrationGate,
   wsSendSessionCommandMock,
   wsSendMock,
+  apiBaseUrlState,
 } = vi.hoisted(() => ({
   uploadFileWithDirectFallbackMock: vi.fn(),
   apiFetchMock: vi.fn(),
@@ -29,6 +30,9 @@ const {
   },
   wsSendSessionCommandMock: vi.fn(),
   wsSendMock: vi.fn(),
+  apiBaseUrlState: {
+    current: 'http://localhost',
+  },
 }));
 
 if (!HTMLElement.prototype.scrollIntoView) {
@@ -89,13 +93,34 @@ vi.mock('../../src/api.js', () => {
     DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS: 15_000,
     apiFetch: (...args: unknown[]) => apiFetchMock(...args),
     clearApiKey: vi.fn(),
-    configure: vi.fn(),
+    configure: vi.fn((baseUrl?: string) => {
+      apiBaseUrlState.current = (baseUrl ?? 'http://localhost').replace(/\/$/, '');
+    }),
     configureExpectedUserId: vi.fn(),
     configureApiKey: vi.fn(),
     discoverSharedEntries: vi.fn(async () => []),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
     getApiKey: vi.fn(() => 'api-key-1'),
+    getApiBaseUrl: vi.fn(() => apiBaseUrlState.current),
     listManagedSharesForServer: vi.fn(async () => []),
+    updateMyServerPrivateDevicePolicy: vi.fn(async () => ({ ok: true, blockPrivateDevices: false })),
+    clearCompanionAccountState: vi.fn(),
+    fetchCompanionTokens: vi.fn(async () => ({ tokens: [] })),
+    setCompanionControlledNodeOwners: vi.fn(),
+    setCompanionServerOwners: vi.fn(),
+    setSelectedServerAccountScope: vi.fn(),
+    getSelectedServerAccountScope: vi.fn(() => null),
+    getServerAccountUserId: vi.fn(() => null),
+    getControlledNodeAccountUserId: vi.fn(() => null),
+    getCloudDocAccountUserId: vi.fn(() => null),
+    hasMultiAccountRoutingContext: vi.fn(() => false),
+    resolveExplicitTargetAccountScope: vi.fn((explicitAccountUserId?: string | null, extraMultiAccountActive?: boolean) => (
+      explicitAccountUserId !== undefined
+        ? { accountUserId: explicitAccountUserId }
+        : (extraMultiAccountActive ? { accountUserId: null } : undefined)
+    )),
+    mergeCompanionCloudDocOwners: vi.fn(),
+    syncWebCookieUserMarker: vi.fn(),
     listP2pRuns: vi.fn(async () => []),
     normalizeLocalWebPreviewPath: (p: string) => (p.startsWith('/') ? p : `/${p}`),
     openSharedEntry: vi.fn(),
@@ -132,10 +157,17 @@ vi.mock('../../src/biometric-auth.js', () => ({
 vi.mock('../../src/push-notifications.js', () => ({
   initPushNotifications: vi.fn(async () => undefined),
   resetPushBadge: vi.fn(async () => undefined),
+  stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
+  clearNativePushReplyAuth: vi.fn(async () => undefined),
+  getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
+  getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
+  subscribePushNotificationPreferences: vi.fn(() => () => {}),
   subscribePushEnabledServers: vi.fn(() => () => {}),
+  syncPushNotificationPreferences: vi.fn(async () => true),
   commitPushEnabledServers: vi.fn(async () => true),
+  hasUnsyncedPushNotificationEdits: vi.fn(() => false),
   hasUnsyncedPushEnabledServerEdits: vi.fn(() => false),
 }));
 
@@ -144,16 +176,31 @@ vi.mock('../../src/ws-client.js', () => ({
     connected = true;
     connectionAttemptInFlight = false;
     private messageHandlers = new Set<(msg: Record<string, unknown>) => void>();
+    private sessionHandlers = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
+    private dispatchMock(msg: Record<string, unknown>): void {
+      for (const handler of [...this.messageHandlers]) handler(msg);
+      const evt = msg.event as { sessionId?: unknown } | undefined;
+      const sessionName = (typeof msg.session === 'string' && msg.session)
+        || (typeof msg.sessionName === 'string' && msg.sessionName)
+        || (evt && typeof evt.sessionId === 'string' && evt.sessionId)
+        || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const handler of handlers) handler(msg);
+    }
     connect = vi.fn(() => {
       this.connected = true;
       queueMicrotask(() => {
         if (!this.connected) return;
-        for (const handler of [...this.messageHandlers]) {
-          handler({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
-        }
+        this.dispatchMock({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
       });
     });
     disconnect = vi.fn(() => { this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
     subscribeTerminal = vi.fn();
@@ -179,6 +226,19 @@ vi.mock('../../src/ws-client.js', () => ({
       this.messageHandlers.add(handler);
       return () => {
         this.messageHandlers.delete(handler);
+      };
+    };
+    onSessionMessage = (sessionName: string, handler: (msg: Record<string, unknown>) => void) => {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(handler);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(handler);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
       };
     };
     onLatency = () => {};
@@ -269,6 +329,11 @@ vi.mock('../../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefresh: vi.fn(),
   dispatchActiveTimelineRefresh: vi.fn(),
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
+  prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
+  flushPendingTimelineSnapshotWrites: vi.fn(),
+  hasSynchronousTimelineSeed: vi.fn(() => false),
+  shouldPrehydrateBeforeServerSwitch: vi.fn(() => false),
+  ensureTimelineSeededBeforeSwitch: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock('../../src/components/ErrorBoundary.js', () => ({
@@ -403,6 +468,7 @@ const makeSession = (overrides: Partial<SessionInfo> & { name: string }): Sessio
 
 describe('ShareTargetModal & shared session attachment upload', () => {
   beforeEach(() => {
+    apiBaseUrlState.current = 'http://localhost';
     uploadFileWithDirectFallbackMock.mockReset();
     sessionStorage.clear();
     localStorage.clear();

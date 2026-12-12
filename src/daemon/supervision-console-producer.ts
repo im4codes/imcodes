@@ -12,7 +12,7 @@
  * the only way to show the transaction actually holds.
  */
 import { getTaskPairStore } from './task-pairs/store.js';
-import { buildDependencyTitleRecord } from '../../shared/task-pair-display.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../shared/task-pair-display.js';
 import {
   buildPairConsoleRow,
   computePairQueuePositions,
@@ -974,13 +974,15 @@ export class SupervisionConsoleProducer {
     for (const stored of pairs) {
       const rawRequest = getTaskPairStore().latestDecisionRequest(projectName, stored.state.taskId, Math.max(1, stored.state.round), stored.state.deliveryRound ?? 1);
       const activeRequest = (rawRequest && !getTaskPairStore().isDecisionResolved(rawRequest)) ? rawRequest : undefined;
+      const lookupDepState = (id: string) => pairById.get(id) ?? getTaskPairStore().getPair(projectName, id)?.state;
       const entry = buildPairConsoleRow(stored, {
         inlineBrief,
         latestDecision: getTaskPairStore().latestDecision(projectName, stored.state.taskId),
         decisionRequest: activeRequest,
         queuePosition: queuePositions.get(stored.state.taskId),
         resolvePresentation: this.#resolveSessionPresentation,
-        dependencyTitles: buildDependencyTitleRecord(stored.state.scheduling?.dependsOn, (id) => pairById.get(id) ?? getTaskPairStore().getPair(projectName, id)?.state),
+        dependencyTitles: buildDependencyTitleRecord(stored.state.scheduling?.dependsOn, lookupDepState),
+        completedDepIds: buildDependencyCompletedIds(stored.state.scheduling?.dependsOn, lookupDepState),
       });
       entries.push(entry);
       tasks.push(entry.task);
@@ -1073,13 +1075,15 @@ export class SupervisionConsoleProducer {
         }
         const rawRequest = store.latestDecisionRequest(scope.projectName, taskId, Math.max(1, stored.state.round), stored.state.deliveryRound ?? 1);
         const activeRequest = (rawRequest && !store.isDecisionResolved(rawRequest)) ? rawRequest : undefined;
+        const lookupDepState = (id: string) => store.getPair(scope.projectName, id)?.state;
         const upsert = buildPairConsoleRow(stored, {
           inlineBrief: false,
           latestDecision: store.latestDecision(scope.projectName, taskId),
           decisionRequest: activeRequest,
           queuePosition: queuePositions.get(taskId),
           resolvePresentation: this.#resolveSessionPresentation,
-          dependencyTitles: buildDependencyTitleRecord(stored.state.scheduling?.dependsOn, (id) => store.getPair(scope.projectName, id)?.state),
+          dependencyTitles: buildDependencyTitleRecord(stored.state.scheduling?.dependsOn, lookupDepState),
+          completedDepIds: buildDependencyCompletedIds(stored.state.scheduling?.dependsOn, lookupDepState),
         });
         const json = pairRowJson(upsert);
         const previous = view.rows.get(taskId);

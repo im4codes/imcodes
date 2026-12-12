@@ -1,16 +1,12 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { apiFetch } from '../api.js';
-
-interface KeyInfo {
-  id: string;
-  label: string | null;
-  createdAt: number;
-  revokedAt: number | null;
-}
+import { API_KEY_SCOPE_BIND_ONLY, buildDaemonBindCommands } from '@shared/api-key-bind.js';
+import { apiFetch, getApiBaseUrl } from '../api.js';
+import type { ApiKeyInfo } from './ApiKeyManager.js';
+import { DaemonInstallGuide } from './DaemonInstallGuide.js';
 
 interface Props {
-  keys: KeyInfo[];
+  keys: ApiKeyInfo[];
   onKeyCreated: () => void;
   onDeviceAppeared: () => void;
 }
@@ -20,7 +16,8 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
   const existingKey = keys.find((k) => !k.revokedAt);
   const [apiKey, setApiKey] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
+  const [copyFallback, setCopyFallback] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const hasBindUrl = !!(apiKey || existingKey);
@@ -39,10 +36,11 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
 
   const handleGenerate = async () => {
     setGenerating(true);
+    setCopyFallback(false);
     try {
       const res = await apiFetch<{ apiKey: string }>('/api/auth/user/me/keys', {
         method: 'POST',
-        body: JSON.stringify({ label: 'first-key' }),
+        body: JSON.stringify({ label: 'first-key', scope: API_KEY_SCOPE_BIND_ONLY }),
       });
       setApiKey(res.apiKey);
       onKeyCreated();
@@ -53,81 +51,99 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
     }
   };
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopy = (target: string, text: string) => {
+    if (!text) return;
+    if (!navigator.clipboard?.writeText) {
+      setCopyFallback(true);
+      return;
+    }
+    void Promise.resolve(navigator.clipboard.writeText(text)).then(() => {
+      setCopyFallback(false);
+      setCopiedTarget(target);
+      setTimeout(() => setCopiedTarget((prev) => (prev === target ? null : prev)), 2000);
+    }).catch(() => {
+      setCopyFallback(true);
+    });
   };
 
-  // Use the server URL (not window.location.origin which is https://localhost on native)
+  // Use the configured server URL (not window.location.origin which is https://localhost on native)
   const serverUrl = (() => {
     try {
       const raw = localStorage.getItem('rcc_auth');
-      if (raw) return (JSON.parse(raw) as { baseUrl: string }).baseUrl;
+      if (raw) {
+        const parsed = (JSON.parse(raw) as { baseUrl?: string }).baseUrl;
+        if (parsed) return parsed;
+      }
     } catch { /* ignore */ }
+    try {
+      if (typeof getApiBaseUrl === 'function') {
+        const apiBase = getApiBaseUrl();
+        if (apiBase) return apiBase;
+      }
+    } catch { /* ignore partial test mocks */ }
     return window.location.origin;
   })();
+
   const bindUrl = apiKey
     ? `${serverUrl}/bind/${apiKey}`
-    : existingKey
-      ? `${serverUrl}/bind/<your-api-key>`
-      : '';
-  const fullCmd = bindUrl
-    ? `curl -fsSL https://im.codes/install.sh | bash && imcodes bind ${bindUrl}`
-    : '';
+    : `${serverUrl}/bind/YOUR_API_KEY`;
+  const commands = buildDaemonBindCommands(bindUrl);
+
+  const pendingHint = !hasBindUrl
+    ? t('getting_started.step2_generate_hint')
+    : !apiKey && existingKey
+      ? t('getting_started.existing_key_note')
+      : null;
 
   return (
-    <div style={{ border: '1px solid #334155', borderRadius: 12, padding: 24, marginBottom: 24 }}>
-      <h2 style={{ fontSize: 20, margin: '0 0 4px' }}>Connect a Device</h2>
-      <p style={{ color: '#94a3b8', marginBottom: 24, fontSize: 14, margin: '0 0 24px' }}>
-        Run the IM.codes daemon on your machine in two steps.
+    <section class="dashboard-card getting-started-card">
+      <h2 class="dashboard-card-title" style={{ marginBottom: 4 }}>{t('getting_started.title')}</h2>
+      <p class="dashboard-card-subtitle" style={{ marginBottom: 20 }}>
+        {t('getting_started.subtitle')}
       </p>
 
       {/* Step 1 */}
-      <div style={{ marginBottom: 24 }}>
+      <div style={{ marginBottom: 20 }}>
         <div style={{ fontWeight: 600, marginBottom: 10, color: hasBindUrl ? '#94a3b8' : '#e2e8f0', fontSize: 15 }}>
           {hasBindUrl ? t('getting_started.step1_done') : t('getting_started.step1_pending')}
         </div>
         {!hasBindUrl && (
-          <button class="btn btn-primary" onClick={handleGenerate} disabled={generating}>
+          <button type="button" class="btn btn-primary" onClick={handleGenerate} disabled={generating}>
             {generating ? t('api_key.generating') : t('api_key.generate')}
           </button>
         )}
       </div>
 
       {/* Step 2 */}
-      <div style={{ opacity: hasBindUrl ? 1 : 0.4 }}>
+      <div>
         <div style={{ fontWeight: 600, marginBottom: 10, color: '#e2e8f0', fontSize: 15 }}>
-          Step 2: Run this command on your machine
+          {t('getting_started.step2_title')}
+        </div>
+        <div class="getting-started-guide-box">
+          {copyFallback && (
+            <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+          )}
+          <DaemonInstallGuide
+            commands={commands}
+            hasRealBindKey={Boolean(apiKey)}
+            downloadBaseUrl={serverUrl}
+            canCopy={true}
+            copiedTarget={copiedTarget}
+            onCopy={handleCopy}
+            unixCopyLabelKey="api_key.copy"
+            compactButtons
+            pendingHint={pendingHint}
+          />
+          <div class="api-key-banner-hint" style={{ marginTop: 12, marginBottom: 0 }}>
+            {t('getting_started.rebind_hint')}
+          </div>
         </div>
         {hasBindUrl && (
-          <div style={{ background: '#0f172a', borderRadius: 8, padding: 14 }}>
-            <pre style={{ margin: 0, color: '#e2e8f0', fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-              {fullCmd}
-            </pre>
-            {apiKey && (
-              <button
-                class="btn btn-secondary"
-                style={{ marginTop: 10, fontSize: 11 }}
-                onClick={() => handleCopy(fullCmd)}
-              >
-                {copied ? t('api_key.copied') : t('api_key.copy')}
-              </button>
-            )}
-            <div style={{ marginTop: 12, fontSize: 12, color: '#64748b' }}>
-              Installs imcodes and binds this machine to your account.
-              Auto-starts on login (macOS/Linux).
-              {'\n'}Windows PowerShell: <code>irm https://im.codes/install.ps1 | iex</code> · Fallback: <code>npm install -g imcodes</code>.
-              {'\n'}Re-binding on the same machine will replace the previous server connection.
-            </div>
-          </div>
-        )}
-        {hasBindUrl && (
-          <div style={{ marginTop: 16, fontSize: 13, color: '#64748b' }}>
-            Waiting for your device to appear...
+          <div style={{ marginTop: 14, fontSize: 13, color: '#94a3b8' }}>
+            {t('getting_started.waiting_device')}
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 }

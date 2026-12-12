@@ -256,7 +256,7 @@ export function ZoomedTextDialog({
       }
       lastSelectionSignature = signature;
 
-      const selectedText = selectionToPlainText(sel) || sel.toString().trim();
+      const selectedText = selectionToPlainText(sel);
       if (!selectedText) {
         setSelectionMenu(null);
         return;

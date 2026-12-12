@@ -23,7 +23,19 @@ import {
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfileQuiet,
+  stripProtectedCloudDocsFromUserIdentity,
 } from './session-identity-local-store.js';
+import {
+  extractProtectedCloudDocEntries,
+  getAclInvalidationSeq,
+  getGlobalAclInvalidationSeq,
+  getInvalidatedPushWatermark,
+  getLastAcceptedPushWatermark,
+  getLastKnownEffectiveAclEpoch,
+  setLiveProtectedUserIdentityOverlay,
+  type ProtectedCloudDocEntry,
+} from './session-identity-resolver.js';
+import { getKnownServerAclEpochWatermark } from './shared-context-acl-state.js';
 import { syncSessionIdentities } from './session-identity-sync.js';
 
 /** Server -> daemon: get/set/delete a PROJECT/SESSION profile on local disk. */
@@ -90,13 +102,91 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
   if (cmd.scope !== 'user') return;
   try {
     if (cmd.deleted === true) {
+      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
+      const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
+        ? Math.trunc(cmd.aclEpoch)
+        : undefined;
+      if (pushEpoch !== undefined && pushEpoch < currentGlobalEpoch) {
+        return;
+      }
+      setLiveProtectedUserIdentityOverlay(null);
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
     } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
       && typeof cmd.revision === 'number' && typeof cmd.updatedAt === 'number') {
+      const { stripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
+      const structuredEntries: ProtectedCloudDocEntry[] = [];
+      if (Array.isArray(cmd.protectedCloudDocEntries)) {
+        for (const rawEntry of cmd.protectedCloudDocEntries) {
+          if (!rawEntry || typeof rawEntry !== 'object') continue;
+          const entry = rawEntry as Record<string, unknown>;
+          const docId = typeof entry.docId === 'string' ? entry.docId.trim() : '';
+          const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+          if (!docId || !text) continue;
+          structuredEntries.push({ docId, docIds: [docId], text });
+        }
+      }
+      const explicitOverlay = typeof cmd.protectedCloudDocsOverlay === 'string' && cmd.protectedCloudDocsOverlay.trim()
+        ? cmd.protectedCloudDocsOverlay.trim()
+        : null;
+      const legacyOverlayText = [protectedOverlay, explicitOverlay].filter(Boolean).join('\n\n').trim();
+      const parsedEntries = structuredEntries.length > 0
+        ? structuredEntries
+        : extractProtectedCloudDocEntries(legacyOverlayText);
+      // Version skew: server not sending authorizedSessionNames keeps previous safe behaviour (no protected content).
+      const hasExplicitTargets = Array.isArray(cmd.authorizedSessionNames);
+      const authorizedSessions = hasExplicitTargets
+        ? new Set((cmd.authorizedSessionNames as unknown[]).filter((item): item is string => typeof item === 'string'))
+        : null;
+      // Compare ONLY against global server epoch (never mixed with local scoped invalidation counters).
+      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
+      const seqBefore = getAclInvalidationSeq();
+      const globalSeqBefore = getGlobalAclInvalidationSeq();
+      const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
+        ? Math.trunc(cmd.aclEpoch)
+        : undefined;
+      const watermark = getInvalidatedPushWatermark();
+      const acceptedWatermark = getLastAcceptedPushWatermark();
+      let isStalePush = false;
+      if (pushEpoch === undefined) {
+        isStalePush = currentGlobalEpoch > 0 || seqBefore > 0;
+      } else if (pushEpoch < currentGlobalEpoch) {
+        isStalePush = true;
+      } else if (watermark && pushEpoch === watermark.globalEpoch) {
+        // After a scoped or same-epoch invalidation, reject delayed pre-invalidation pushes whose server version didn't advance.
+        const versionAdvanced = cmd.revision > watermark.revision || cmd.updatedAt > watermark.updatedAt;
+        if (!versionAdvanced) {
+          isStalePush = true;
+        }
+      }
+      if (!isStalePush && acceptedWatermark && pushEpoch !== undefined && pushEpoch === acceptedWatermark.globalEpoch) {
+        // Reject out-of-order delayed older frames arriving after an already-recovered push.
+        if (cmd.revision < acceptedWatermark.revision || (cmd.revision === acceptedWatermark.revision && cmd.updatedAt < acceptedWatermark.updatedAt)) {
+          isStalePush = true;
+        }
+      }
+      if (isStalePush) {
+        // Ignore stale/delayed frame cleanly WITHOUT wiping an already-recovered or unaffected overlay.
+        return;
+      }
+      setLiveProtectedUserIdentityOverlay(
+        parsedEntries.length > 0 && hasExplicitTargets
+          ? {
+              content: '',
+              entries: parsedEntries,
+              aclEpoch: pushEpoch ?? currentGlobalEpoch,
+              serverRevision: cmd.revision,
+              serverUpdatedAt: cmd.updatedAt,
+              authorizedSessionNames: authorizedSessions!,
+            }
+          : null,
+      );
       await putLocalSessionIdentityProfileExact({
-        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: cmd.content, contentHash: cmd.contentHash,
+        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: cmd.contentHash,
         revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
       });
+      if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
+        setLiveProtectedUserIdentityOverlay(null);
+      }
     } else {
       return;
     }

@@ -32,6 +32,7 @@ describe('PC App electron-builder schema validation', () => {
       },
     });
     expect('zip' in darwinCfg).toBe(false);
+    expect(darwinCfg.protocols).toEqual([{ name: 'IM.codes', schemes: ['imcodes'] }]);
     await new Packager({ projectDir: pcAppDir, config: darwinCfg }, new CancellationToken()).validateConfig();
 
     const winCfg = createPcAppElectronBuilderConfig({
@@ -46,6 +47,7 @@ describe('PC App electron-builder schema validation', () => {
       },
     });
     expect('zip' in winCfg).toBe(false);
+    expect(winCfg.protocols).toEqual([{ name: 'IM.codes', schemes: ['imcodes'] }]);
     await new Packager({ projectDir: pcAppDir, config: winCfg }, new CancellationToken()).validateConfig();
 
     const invalidWithZip = createPcAppElectronBuilderConfig({

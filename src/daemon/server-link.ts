@@ -1,8 +1,9 @@
-import { CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
+import { CRON_DELIVERY_LEDGER_CAPABILITY_V2, CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
 import { R2_RELAY_CAPABILITY } from '../../shared/r2-relay.js';
 import { SESSION_INCOGNITO_CAPABILITY, SESSION_INCOGNITO_SERVER_READY } from '../../shared/session-incognito-types.js';
 import os from 'node:os';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { TimelineEvent } from './timeline-event.js';
 import logger from '../util/logger.js';
@@ -18,6 +19,14 @@ import {
   SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL,
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
+import { invalidateSharedMemoryAclForReconnect } from './shared-context-acl-state.js';
+import {
+  isDaemonCliControlNeedsRecovery,
+  refreshDaemonCliControlState,
+  resetDaemonCliControlState,
+} from './cli-control-state.js';
+import { cleanupTcpTunnelsForLink } from './tcp-tunnel-relay.js';
+import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
 import { flushPendingSubSessionClosedNotices, setActiveServerLink } from './active-server-link.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
@@ -37,7 +46,16 @@ import {
 } from '../../shared/p2p-workflow-constants.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { SESSION_GROUP_CLONE_CAPABILITY_V1 } from '../../shared/session-group-clone.js';
-import { ASK_ANSWER_ACK_CAPABILITY_V1 } from '../../shared/ask-answer.js';
+import {
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  isTurnAuthorityRefreshResponseMessage,
+  type TurnAuthorityRefreshRequestMessage,
+  type TurnAuthorityRefreshResponseMessage,
+} from '../../shared/shared-machine-authority.js';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+} from '../../shared/ask-answer.js';
 import { EXECUTION_CLONE_CAPABILITY_V1 } from '../../shared/execution-clone.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../shared/git-remote-url.js';
 import {
@@ -55,7 +73,9 @@ import { TRANSPORT_MSG } from '../../shared/transport-events.js';
 import {
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
+  FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
 } from '../../shared/transport/file-transfer.js';
+import { FS_CONDITIONAL_WRITE_CAPABILITY_V1 } from '../../shared/office-engine.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTORY_UPLOAD_CAPABILITY,
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
@@ -71,9 +91,11 @@ import {
 } from './latency-tracer.js';
 import { getDaemonBuildInfo } from './build-info.js';
 import { CLOCK_SYNC_FIELD } from '../../shared/clock-sync.js';
+import { isDaemonAutoUpgradeDisabledByEnv } from '../../shared/daemon-upgrade.js';
+import { isDaemonAutoUpgradeDisabledByConfigSync } from '../config.js';
 import { daemonRemoteDesktopCapabilities, refreshDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { incrementCounter } from '../util/metrics.js';
-import { CoreLaneSocket, coreLaneWorkerEnabled } from './core-lane-socket.js';
+import { CoreLaneSocket, coreLaneWorkerEnabled, type CoreLaneConnectionToken } from './core-lane-socket.js';
 import { CORE_LANE_STALL_RESTART_DEFAULT_MS } from '../../shared/core-lane-liveness.js';
 import {
   TIMELINE_DELIVERY_METRICS,
@@ -101,6 +123,8 @@ interface SystemStats {
   shortRefHealth?: MemoryShortRefHealth;
   /** Optional WebRTC addon state; distinct from ICE/network reachability. */
   directConnectivity: DirectConnectivityRuntimeStatus;
+  /** Live automatic-upgrade opt-in status after checking env and config.yaml. */
+  autoUpgradeEnabled: boolean;
 }
 
 /**
@@ -163,6 +187,7 @@ function collectSystemStats(): SystemStats {
     embedding: getEmbeddingStatus(),
     disks: getDiskUsage(),
     directConnectivity: getDirectConnectivityRuntimeStatus(),
+    autoUpgradeEnabled: !isDaemonAutoUpgradeDisabledByEnv() && !isDaemonAutoUpgradeDisabledByConfigSync(),
     ...(shortRefHealth ? { shortRefHealth } : {}),
   };
 }
@@ -223,6 +248,8 @@ type DataPlaneSendQueueItem = {
   msg: unknown;
   msgType?: string;
   requestId?: string;
+  connectionGeneration?: number;
+  coreLaneToken?: CoreLaneConnectionToken;
   enqueuedAt: number;
   deadlineAt: number;
   estimatedBytes: number;
@@ -318,6 +345,16 @@ export function setServerLinkDisconnectSecurityHandler(handler: (() => void) | n
 }
 function clearServerLinkSecurity(reason: string): void {
   try {
+    resetDaemonCliControlState();
+  } catch (err) {
+    logger.warn({ err, reason }, 'ServerLink: CLI control state reset failed');
+  }
+  try {
+    invalidateSharedMemoryAclForReconnect();
+  } catch (err) {
+    logger.warn({ err, reason }, 'ServerLink: ACL state invalidation failed');
+  }
+  try {
     serverLinkDisconnectSecurityHandler?.();
   } catch (err) {
     logger.warn({ err, reason }, 'ServerLink: disconnect security cleanup failed');
@@ -335,8 +372,13 @@ const DAEMON_STATIC_CAPABILITIES = [
   TIMELINE_HISTORY_CANCEL_CAPABILITY,
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
+  FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
   ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
   CRON_EXACT_SEND_CAPABILITY_V1,
+  CRON_DELIVERY_LEDGER_CAPABILITY_V2,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  FS_CONDITIONAL_WRITE_CAPABILITY_V1,
 ] as const;
 
 export function directFileTransferDaemonCapabilities(available: boolean): readonly string[] {
@@ -597,6 +639,31 @@ export class ServerLink {
     P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
   ];
   private lastRuntimeLinkStatusWriteAt = 0;
+  private connectionGeneration = 0;
+  private lastOpenGeneration = 0;
+  private coreLaneConnectionSnapshot: { generation: number; token: CoreLaneConnectionToken } | null = null;
+  private readonly pendingTurnAuthorityRefreshes = new Map<string, {
+    generation: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (res: TurnAuthorityRefreshResponseMessage) => void;
+  }>();
+
+  private clearPendingTurnAuthorityRefreshes(reason: string): void {
+    for (const [requestId, pending] of this.pendingTurnAuthorityRefreshes.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingTurnAuthorityRefreshes.delete(requestId);
+      pending.resolve({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId,
+        ok: false,
+        reason,
+      });
+    }
+  }
+
+  getConnectionGeneration(): number {
+    return this.connectionGeneration;
+  }
 
   constructor(opts: ServerLinkOpts) {
     this.workerUrl = opts.workerUrl;
@@ -620,9 +687,14 @@ export class ServerLink {
 
   connect(): void {
     this.incognitoServerReady = false;
+    this.connectionGeneration += 1;
+    this.coreLaneConnectionSnapshot = null;
+    this.dropExpiredDataPlaneSendItems(performance.now(), 'connect_replacement');
     // A new authentication attempt replaces all authority learned over the
     // prior socket, even if that socket never delivers a close event.
     clearServerLinkSecurity('connect_replacement');
+    cleanupTcpTunnelsForLink(this);
+    void cleanupStagedTempFilesForLink(this).catch(() => {});
     // Clean up previous connection if any
     this.stopHeartbeat();
     this.stopWatchdog();
@@ -664,6 +736,8 @@ export class ServerLink {
         DAEMON_UPGRADE_BLOCKED_SYNC_PROTOCOL.REVISION,
       [SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.AUTH_BACKENDS_FIELD]:
         SHARED_CONTEXT_RUNTIME_BACKENDS,
+      supportsSessionRestartResponse: true,
+      supportsCloudDocSummaryAck: true,
     });
     const ws = useCoreLaneWorker
       ? new CoreLaneSocket(wsUrl, {
@@ -674,6 +748,9 @@ export class ServerLink {
         heartbeatMs: HEARTBEAT_MS,
         connectTimeoutMs: CONNECT_TIMEOUT_MS,
         authorizedSessions: this.authorizedSessions,
+        onDiagnostic: ({ code, detail }) => {
+          logger.warn({ code, detail }, 'ServerLink: core-lane worker diagnostic');
+        },
       })
       : new WebSocket(wsUrl);
     this.ws = ws;
@@ -708,6 +785,19 @@ export class ServerLink {
 
     eventSocket.addEventListener('open', () => {
       if (this.ws !== ws) return; // replaced before open
+      if (this.connectionGeneration <= this.lastOpenGeneration) {
+        this.connectionGeneration = this.lastOpenGeneration + 1;
+        this.dropExpiredDataPlaneSendItems(performance.now(), 'open_generation_advance');
+      }
+      this.lastOpenGeneration = this.connectionGeneration;
+      if (ws instanceof CoreLaneSocket) {
+        const token = ws.getConnectionToken();
+        this.coreLaneConnectionSnapshot = token
+          ? { generation: this.connectionGeneration, token }
+          : null;
+      } else {
+        this.coreLaneConnectionSnapshot = null;
+      }
       clearConnectTimeout();
       logger.info('ServerLink: connected');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_ESTABLISHED, {});
@@ -749,6 +839,7 @@ export class ServerLink {
       // Same link for code that is not handed one, plus a replay of any sub-session close the server missed while we were offline.
       setActiveServerLink(this);
       flushPendingSubSessionClosedNotices(this);
+      void refreshDaemonCliControlState().catch(() => {});
       this.startHeartbeat(useCoreLaneWorker);
       this.startWatchdog(useCoreLaneWorker);
       this.scheduleTestMainThreadBlock();
@@ -839,9 +930,15 @@ export class ServerLink {
 
     eventSocket.addEventListener('error', (event) => {
       if (this.ws !== ws) return; // stale socket — a newer connection already took over
+      this.connectionGeneration += 1;
+      this.coreLaneConnectionSnapshot = null;
+      this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_error_generation_advance');
       clearConnectTimeout();
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
+      this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
+      cleanupTcpTunnelsForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
       logger.warn({ error: errorMessage }, 'ServerLink: error');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_FAILED, { reason: errorMessage });
       this.recordRuntimeLinkStatus({
@@ -914,6 +1011,22 @@ export class ServerLink {
             lastHeartbeatAckAt: this.lastPong,
             clearError: true,
           });
+          if (isDaemonCliControlNeedsRecovery()) {
+            void refreshDaemonCliControlState().catch(() => {});
+          }
+        }
+        if (isTurnAuthorityRefreshResponseMessage(msg)) {
+          const pending = this.pendingTurnAuthorityRefreshes.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingTurnAuthorityRefreshes.delete(msg.requestId);
+            pending.resolve(msg);
+          }
+          const inboundId = (event as MessageEvent & { inboundId?: unknown }).inboundId;
+          if (useCoreLaneWorker && typeof inboundId === 'string') {
+            (ws as unknown as CoreLaneSocket).commitInbound(inboundId);
+          }
+          return;
         }
         for (const h of this.handlers) h(msg);
         const inboundId = (event as MessageEvent & { inboundId?: unknown }).inboundId;
@@ -932,9 +1045,15 @@ export class ServerLink {
       // otherwise the newer connection gets kicked and we loop forever.
       if (this.ws !== ws) return;
       this.incognitoServerReady = false;
+      this.connectionGeneration += 1;
+      this.coreLaneConnectionSnapshot = null;
+      this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_close_generation_advance');
       clearConnectTimeout();
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
+      this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
+      cleanupTcpTunnelsForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.recordRuntimeLinkStatus({
         state: 'disconnected',
         lastDisconnectedAt: Date.now(),
@@ -947,6 +1066,10 @@ export class ServerLink {
     });
   }
 
+  getWsBufferedAmount(): number {
+    return typeof this.ws?.bufferedAmount === 'number' ? this.ws.bufferedAmount : 0;
+  }
+
   send(msg: unknown): void {
     if (this.shouldDeferDataPlaneSend(msg)) {
       if (this.enqueueDataPlaneSend(msg)) this.scheduleDataPlaneFlush();
@@ -955,8 +1078,33 @@ export class ServerLink {
     this.trySend(msg);
   }
 
-  trySend(msg: unknown): boolean {
+  /**
+   * Send only while the connection stays on `expectedGeneration` and its socket
+   * is currently OPEN. Never buffers into CoreLaneSocket reconnect queues or
+   * across connection generations.
+   */
+  sendIfSameConnection(expectedGeneration: number, msg: unknown): boolean {
+    if (this.connectionGeneration !== expectedGeneration) return false;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    let coreLaneToken: CoreLaneConnectionToken | undefined;
+    if (this.ws instanceof CoreLaneSocket) {
+      if (!this.coreLaneConnectionSnapshot || this.coreLaneConnectionSnapshot.generation !== expectedGeneration) {
+        return false;
+      }
+      coreLaneToken = this.coreLaneConnectionSnapshot.token;
+    }
+    if (this.shouldDeferDataPlaneSend(msg)) {
+      if (this.enqueueDataPlaneSend(msg, expectedGeneration, coreLaneToken)) this.scheduleDataPlaneFlush();
+      return true;
+    }
+    return this.trySend(msg, coreLaneToken);
+  }
+
+  trySend(msg: unknown, expectedCoreLaneToken?: CoreLaneConnectionToken): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (expectedCoreLaneToken !== undefined) {
+        return false;
+      }
       // The worker-owned socket retains a bounded control queue while it is
       // reconnecting. This is the core-lane exception to the historical
       // best-effort drop rule: chat/control receipts must not disappear just
@@ -971,7 +1119,11 @@ export class ServerLink {
           logger.warn({ err }, 'ServerLink: core-lane queue rejected control send');
         }
       }
-      clearServerLinkSecurity('send_without_open_socket');
+      if (messageTypeOf(msg) === DAEMON_MSG.TURN_AUTHORITY_REVOKE && this.ws) {
+        this.forceReconnect('turn_authority_revoke_send_failed');
+      } else {
+        clearServerLinkSecurity('send_without_open_socket');
+      }
       // Best-effort: silently drop messages when the link isn't up. Throwing
       // here would become an unhandled rejection in any fire-and-forget
       // caller (handleP2pConfigSave, repo-handler, command-handler, etc.)
@@ -999,7 +1151,14 @@ export class ServerLink {
       const outboundQueueBytes = this.dataPlaneSendQueueBytes;
       const outboundQueueAgeMs = this.dataPlaneQueueStartedAt === null ? 0 : sendStart - this.dataPlaneQueueStartedAt;
       if (this.ws instanceof CoreLaneSocket) {
-        this.ws.send(serialized.payload, this.shouldDeferDataPlaneSend(msg) ? 'normal' : 'priority');
+        const priority = this.shouldDeferDataPlaneSend(msg) ? 'normal' : 'priority';
+        if (expectedCoreLaneToken !== undefined) {
+          if (!this.ws.sendIfSameConnection(expectedCoreLaneToken, serialized.payload, priority)) {
+            return false;
+          }
+        } else {
+          this.ws.send(serialized.payload, priority);
+        }
       } else {
         this.ws.send(serialized.payload);
       }
@@ -1070,7 +1229,13 @@ export class ServerLink {
           }
         }
       }
-      clearServerLinkSecurity('socket_send_error');
+      if (messageTypeOf(msg) === DAEMON_MSG.TURN_AUTHORITY_REVOKE) {
+        // Revoke failed while socket looked OPEN (e.g. CoreLaneSocket queue full): force-close
+        // so server WS disconnect sweep immediately deletes all grants for this serverId.
+        this.forceReconnect('turn_authority_revoke_send_failed');
+      } else {
+        clearServerLinkSecurity('socket_send_error');
+      }
       recordServerSend({
         msgType: typeof (msg as { type?: unknown })?.type === 'string' ? (msg as { type: string }).type : undefined,
         commandId: typeof (msg as { commandId?: unknown })?.commandId === 'string' ? (msg as { commandId: string }).commandId : undefined,
@@ -1103,7 +1268,11 @@ export class ServerLink {
     return classifyServerSendPlane(msgType) === 'data';
   }
 
-  private enqueueDataPlaneSend(msg: unknown): boolean {
+  private enqueueDataPlaneSend(
+    msg: unknown,
+    connectionGeneration?: number,
+    coreLaneToken?: CoreLaneConnectionToken,
+  ): boolean {
     const now = performance.now();
     const msgType = messageTypeOf(msg);
     const requestId = requestIdOf(msg);
@@ -1187,6 +1356,8 @@ export class ServerLink {
       msg,
       msgType,
       requestId,
+      ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
+      ...(coreLaneToken !== undefined ? { coreLaneToken } : {}),
       enqueuedAt: now,
       deadlineAt: now + dataPlaneSendStaleMs,
       estimatedBytes,
@@ -1251,7 +1422,10 @@ export class ServerLink {
     if (this.dataPlaneSendQueue.length === 0) return;
     const live: DataPlaneSendQueueItem[] = [];
     for (const item of this.dataPlaneSendQueue) {
-      if (item.deadlineAt <= now) {
+      if (
+        item.deadlineAt <= now
+        || (item.connectionGeneration !== undefined && item.connectionGeneration !== this.connectionGeneration)
+      ) {
         this.dataPlaneSendQueueBytes = Math.max(0, this.dataPlaneSendQueueBytes - item.estimatedBytes);
         this.recordDataPlaneSendItemDropped(item, now, reason);
       }
@@ -1489,7 +1663,7 @@ export class ServerLink {
         this.scheduleDataPlaneWatermarkRecheck();
         return;
       } else {
-        const ok = this.trySend(item.msg);
+        const ok = this.trySend(item.msg, item.coreLaneToken);
         if (!ok) {
           // trySend failed despite the readyState check (race with close, or
           // a synchronous throw from `ws.send`). Keep the item and back off
@@ -1656,8 +1830,63 @@ export class ServerLink {
     this.binaryHandlers.push(handler);
   }
 
+  /** Request a fresh owner turn grant over the authenticated daemon WS when a stale owner trg_ token was invalidated. */
+  requestOwnerTurnAuthorityRefresh(input: {
+    sessionName: string;
+    rootSessionName?: string;
+    staleTokenHash?: string;
+    timeoutMs?: number;
+  }): Promise<TurnAuthorityRefreshResponseMessage> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: '',
+        ok: false,
+        reason: 'ws_unavailable',
+      });
+    }
+    const requestId = randomUUID();
+    const generation = this.connectionGeneration;
+    const timeoutMs = Math.min(Math.max(input.timeoutMs ?? 2_500, 200), 10_000);
+    return new Promise<TurnAuthorityRefreshResponseMessage>((resolve) => {
+      const timer = setTimeout(() => {
+        const current = this.pendingTurnAuthorityRefreshes.get(requestId);
+        if (!current) return;
+        this.pendingTurnAuthorityRefreshes.delete(requestId);
+        resolve({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId,
+          ok: false,
+          reason: 'ws_timeout',
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingTurnAuthorityRefreshes.set(requestId, { generation, timer, resolve });
+      const sent = this.sendIfSameConnection(generation, {
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId,
+        sessionName: input.sessionName,
+        ...(input.rootSessionName ? { rootSessionName: input.rootSessionName } : {}),
+        ...(input.staleTokenHash ? { staleTokenHash: input.staleTokenHash } : {}),
+      } satisfies TurnAuthorityRefreshRequestMessage);
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingTurnAuthorityRefreshes.delete(requestId);
+        resolve({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId,
+          ok: false,
+          reason: 'ws_unavailable',
+        });
+      }
+    });
+  }
+
   disconnect(): void {
     clearServerLinkSecurity('explicit_disconnect');
+    this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
+    cleanupTcpTunnelsForLink(this);
+    void cleanupStagedTempFilesForLink(this).catch(() => {});
     this.stopping = true;
     this.stopHeartbeat();
     this.stopWatchdog();
@@ -1885,24 +2114,34 @@ export class ServerLink {
     this.forceReconnect(reason);
   }
 
+  private inForceReconnect = false;
+
   /** Kill current connection and force immediate reconnect */
-  private forceReconnect(reason = 'watchdog_forced_reconnect'): void {
-    clearServerLinkSecurity(reason);
-    this.stopHeartbeat();
-    this.stopWatchdog();
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
-    this.reconnecting = false;
-    // Force-close existing socket (will trigger close event, but we handle reconnect ourselves)
-    try { this.ws?.close(); } catch { /* ignore */ }
-    this.ws = null;
-    this.recordRuntimeLinkStatus({
-      state: 'disconnected',
-      lastDisconnectedAt: Date.now(),
-      lastError: reason,
-    });
-    // Reset backoff for forced reconnects — we want to come back fast
-    this.backoffMs = INITIAL_BACKOFF_MS;
-    this.scheduleReconnect();
+  forceReconnect(reason = 'watchdog_forced_reconnect'): void {
+    if (this.inForceReconnect) return;
+    this.inForceReconnect = true;
+    try {
+      clearServerLinkSecurity(reason);
+      cleanupTcpTunnelsForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
+      this.stopHeartbeat();
+      this.stopWatchdog();
+      if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
+      this.reconnecting = false;
+      // Force-close existing socket (will trigger close event, but we handle reconnect ourselves)
+      try { this.ws?.close(); } catch { /* ignore */ }
+      this.ws = null;
+      this.recordRuntimeLinkStatus({
+        state: 'disconnected',
+        lastDisconnectedAt: Date.now(),
+        lastError: reason,
+      });
+      // Reset backoff for forced reconnects — we want to come back fast
+      this.backoffMs = INITIAL_BACKOFF_MS;
+      this.scheduleReconnect();
+    } finally {
+      this.inForceReconnect = false;
+    }
   }
 
   private scheduleReconnect(): void {

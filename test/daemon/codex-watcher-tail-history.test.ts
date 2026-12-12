@@ -120,4 +120,71 @@ describe('codex-watcher tail history replay', () => {
 
     stopWatching('codex-tail-session');
   });
+
+  it('marks ask.question emitted during Codex history replay with suppressPush while live parseLine omits it', async () => {
+    const sessionDir = join(tempHome, '.codex', 'sessions', '2026', '04', '21');
+    mkdirSync(sessionDir, { recursive: true });
+    const projectDir = join(tempHome, 'project-ask');
+    mkdirSync(projectDir, { recursive: true });
+    const rolloutPath = join(sessionDir, 'rollout-2026-04-21T12-00-00-abcdef12-1234-1234-1234-123456789abc.jsonl');
+
+    const replayAskLine = JSON.stringify({
+      timestamp: '2026-04-21T11:59:00.000Z',
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        name: 'request_user_input',
+        call_id: 'call_replay_1',
+        arguments: JSON.stringify({
+          questions: [{ id: 'q1', header: 'Replay', question: 'Old question?' }],
+        }),
+      },
+    });
+    const sessionMetaLine = JSON.stringify({
+      timestamp: '2026-04-21T11:58:00.000Z',
+      type: 'session_meta',
+      payload: {
+        id: 'abcdef12-1234-1234-1234-123456789abc',
+        cwd: projectDir,
+        cli_version: '0.118.0',
+        source: 'cli',
+        model_provider: 'openai',
+      },
+    });
+    writeFileSync(rolloutPath, `${sessionMetaLine}\n${replayAskLine}\n`, 'utf8');
+
+    const { startWatching, parseLine, stopWatching } = await import('../../src/daemon/codex-watcher.js');
+    const { TIMELINE_SUPPRESS_PUSH_FIELD } = await import('../../shared/push-notifications.js');
+    await startWatching('codex-tail-session', projectDir);
+
+    await vi.waitFor(() => {
+      expect(mocks.emit.mock.calls.some((call) => call[1] === 'ask.question')).toBe(true);
+    });
+
+    const replayAsk = mocks.emit.mock.calls.find((call) => call[1] === 'ask.question');
+    expect(replayAsk?.[2]).toMatchObject({
+      toolUseId: 'call_replay_1',
+      [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+    });
+
+    mocks.emit.mockClear();
+    parseLine('codex-tail-session', JSON.stringify({
+      timestamp: '2026-04-21T12:00:05.000Z',
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        name: 'request_user_input',
+        call_id: 'call_live_1',
+        arguments: JSON.stringify({
+          questions: [{ id: 'q2', header: 'Live', question: 'Live question?' }],
+        }),
+      },
+    }));
+
+    const liveAsk = mocks.emit.mock.calls.find((call) => call[1] === 'ask.question');
+    expect(liveAsk?.[2]).toMatchObject({ toolUseId: 'call_live_1' });
+    expect((liveAsk?.[2] as Record<string, unknown>)[TIMELINE_SUPPRESS_PUSH_FIELD]).toBeUndefined();
+
+    stopWatching('codex-tail-session');
+  });
 });

@@ -5,11 +5,21 @@ import path from 'node:path';
 import {
   normalizeTransportCwd,
   resolveBinaryOnWindows,
+  getWindowsClaudeInstallCandidates,
   parseNpmCmdShim,
   resolveExecutableForSpawn,
   resolveClaudeCodePathForSdk,
+  resolveCodexPathForPty,
+  resolveCodexPathForSdk,
   resolveAgyPathForSdk,
   resolveGrokPathForSdk,
+  resolveCursorPathForSdk,
+  resolveCursorExecutableForSpawn,
+  resolveCursorCmdLauncher,
+  resolveCursorCmdLauncherPlan,
+  resolveCursorLaunchPlan,
+  hasPendingCursorStagedUpdate,
+  resolveKimiPathForSdk,
 } from '../../src/agent/transport-paths.js';
 
 describe('normalizeTransportCwd', () => {
@@ -105,6 +115,353 @@ describe('resolveGrokPathForSdk (per-user and system candidate resolution)', () 
       } else {
         process.env.GROK_HOME = origHome;
       }
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+});
+
+describe('resolveCursorPathForSdk (cursor-agent and agent resolution)', () => {
+  it('honours an explicit caller-provided binary path unchanged', () => {
+    if (process.platform === 'win32') return;
+    expect(resolveCursorPathForSdk('/custom/bin/agent')).toBe('/custom/bin/agent');
+  });
+
+  it('prefers PATH cursor-agent and falls back to ~/.local/bin/agent on sparse daemon PATH', () => {
+    if (process.platform === 'win32') return;
+    const origHome = process.env.HOME;
+    const origPath = process.env.PATH;
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-home-'));
+    try {
+      const localBin = path.join(tmpDir, '.local', 'bin');
+      const customPathBin = path.join(tmpDir, 'path-bin');
+      fs.mkdirSync(localBin, { recursive: true });
+      fs.mkdirSync(customPathBin, { recursive: true });
+
+      const fakeAgent = path.join(localBin, 'agent');
+      fs.writeFileSync(fakeAgent, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(fakeAgent, 0o755);
+
+      process.env.HOME = tmpDir;
+      process.env.PATH = '/nonexistent';
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(fakeAgent);
+
+      const fakePathCursor = path.join(customPathBin, 'cursor-agent');
+      fs.writeFileSync(fakePathCursor, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(fakePathCursor, 0o755);
+
+      process.env.PATH = customPathBin;
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(fakePathCursor);
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('skips non-executable 0644 cursor-agent files in PATH and picks downstream executable cursor-agent or agent', () => {
+    if (process.platform === 'win32') return;
+    const origHome = process.env.HOME;
+    const origPath = process.env.PATH;
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-exec-'));
+    try {
+      const badDir = path.join(tmpDir, 'bad-bin');
+      const goodDir = path.join(tmpDir, 'good-bin');
+      const localBin = path.join(tmpDir, '.local', 'bin');
+      fs.mkdirSync(badDir, { recursive: true });
+      fs.mkdirSync(goodDir, { recursive: true });
+      fs.mkdirSync(localBin, { recursive: true });
+
+      // Non-executable 0644 file shadowing PATH
+      const nonExecCursor = path.join(badDir, 'cursor-agent');
+      fs.writeFileSync(nonExecCursor, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(nonExecCursor, 0o644);
+
+      process.env.HOME = tmpDir;
+      process.env.PATH = badDir;
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe('cursor-agent');
+
+      // Fallback executable agent in ~/.local/bin wins over non-executable PATH entry
+      const localAgent = path.join(localBin, 'agent');
+      fs.writeFileSync(localAgent, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(localAgent, 0o755);
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(localAgent);
+
+      // Downstream executable cursor-agent in PATH wins over fallback agent
+      const execCursor = path.join(goodDir, 'cursor-agent');
+      fs.writeFileSync(execCursor, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(execCursor, 0o755);
+      process.env.PATH = `${badDir}:${goodDir}`;
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(execCursor);
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('resolves official Windows cursor-agent.cmd -> .ps1 launcher, respects active.txt and fixed argv, and rejects ungrounded wrappers without affecting non-Cursor shims', () => {
+    const origPlatform = process.platform;
+    const origPath = process.env.PATH;
+    const origPathExt = process.env.PATHEXT;
+    const origLocalAppData = process.env.LOCALAPPDATA;
+    const origUserProfile = process.env.USERPROFILE;
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-win-cmd-'));
+    try {
+      const badDir = path.join(tmpDir, 'bad-path');
+      const goodDir = path.join(tmpDir, 'good-path');
+      const vOld = path.join(goodDir, 'versions', '2026.05.05-a1b2c3d');
+      const vNew = path.join(goodDir, 'versions', '2026.11.22-e9042b2');
+      fs.mkdirSync(badDir, { recursive: true });
+      fs.mkdirSync(vOld, { recursive: true });
+      fs.mkdirSync(vNew, { recursive: true });
+
+      const oldNode = path.join(vOld, 'node.exe');
+      const oldIndex = path.join(vOld, 'index.js');
+      const newNode = path.join(vNew, 'node.exe');
+      const newIndex = path.join(vNew, 'index.js');
+      fs.writeFileSync(oldNode, 'old node');
+      fs.writeFileSync(oldIndex, 'console.log("old");\n');
+      fs.writeFileSync(newNode, 'new node');
+      fs.writeFileSync(newIndex, 'console.log("new");\n');
+
+      // Dir 1 shadows cursor-agent with BOTH an extensionless POSIX script AND a broken unlaunchable .cmd
+      fs.writeFileSync(path.join(badDir, 'cursor-agent'), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(badDir, 'cursor-agent.cmd'), '@echo off\r\necho broken wrapper\r\n');
+
+      // Dir 2 has the real Windows release package launcher (`agent.cmd` -> `cursor-agent.ps1`)
+      const agentCmd = path.join(goodDir, 'agent.cmd');
+      const agentPs1 = path.join(goodDir, 'cursor-agent.ps1');
+      fs.writeFileSync(agentCmd, [
+        '@echo off',
+        'rem cursor-agent-promote-staged',
+        'if exist "%~dp0versions\\promote-staged.cmd" call "%~dp0versions\\promote-staged.cmd"',
+        'if errorlevel 1 exit /b 1',
+        'setlocal enabledelayedexpansion',
+        'set "CURSOR_INVOKED_AS=%~nx0"',
+        'set "SCRIPT_DIR=%~dp0"',
+        'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"',
+        '%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%\\cursor-agent.ps1" %*',
+      ].join('\r\n'));
+      fs.writeFileSync(agentPs1, [
+        '$scriptPath = Split-Path -parent $MyInvocation.MyCommand.Definition',
+        'function Parse-VersionString { param([string]$versionString) $p = $versionString.Split("-")[0].Split("."); return [int]($p[0] + $p[1].PadLeft(2,"0") + $p[2].PadLeft(2,"0")) }',
+        '$versionDir = Get-ChildItem -Path "$scriptPath\\versions" -Directory | Where-Object { $_.Name -match \'^\\d{4}\\.\\d{1,2}\\.\\d{1,2}(-\\d{2}-\\d{2}-\\d{2})?-[a-f0-9]+$\' } | Sort-Object { Parse-VersionString $_.Name } -Descending | Select-Object -First 1',
+        '$versionName = $versionDir.Name',
+        '$nodePath = "$scriptPath\\versions\\$versionName\\node.exe"',
+        '& "$nodePath" "$scriptPath\\versions\\$versionName\\index.js" $args',
+      ].join('\n'));
+
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      process.env.PATH = `${badDir};${goodDir}`;
+      process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
+      process.env.LOCALAPPDATA = tmpDir;
+      process.env.USERPROFILE = tmpDir;
+
+      // Skips dir1 POSIX cursor-agent + broken cursor-agent.cmd, picks dir2 official agent.cmd:
+      // launchPlan preserves powershell.exe -File cursor-agent.ps1 for promoteStep while direct runs bundled node.exe + index.js
+      const expectedPsPromote = {
+        executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        prependArgs: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', agentPs1],
+      };
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(agentCmd);
+      expect(resolveCursorExecutableForSpawn('cursor-agent')).toEqual({
+        executable: newNode,
+        prependArgs: [newIndex],
+      });
+      const initialPlan = resolveCursorLaunchPlan('cursor-agent');
+      expect(initialPlan.direct).toEqual({ executable: newNode, prependArgs: [newIndex] });
+      expect(initialPlan.promoteStep).toEqual(expectedPsPromote);
+      expect(hasPendingCursorStagedUpdate(initialPlan)).toBe(false);
+
+      // When installer staged 2026.12.new alongside existing versions with promote-staged hook,
+      // hasPendingCursorStagedUpdate triggers while official PowerShell promoteStep + direct fallback stay grounded.
+      const stagedNewDir = path.join(goodDir, 'versions', '2026.12.01-f1e2d3c.new');
+      fs.mkdirSync(stagedNewDir, { recursive: true });
+      fs.writeFileSync(path.join(stagedNewDir, 'node.exe'), 'staged node');
+      fs.writeFileSync(path.join(stagedNewDir, 'index.js'), 'console.log("staged");\n');
+      fs.writeFileSync(path.join(goodDir, 'versions', 'promote-staged.cmd'), '@echo off\r\nexit /b 0\r\n');
+      const ps1WithHook = [
+        '# cursor-agent-promote-staged',
+        '$promoteStaged = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "versions\\promote-staged.cmd"',
+        'if (Test-Path -LiteralPath $promoteStaged) { & $promoteStaged }',
+        fs.readFileSync(agentPs1, 'utf8'),
+      ].join('\n');
+      fs.writeFileSync(agentPs1, ps1WithHook);
+      const stagedPlan = resolveCursorLaunchPlan('cursor-agent');
+      expect(stagedPlan.direct).toEqual({ executable: newNode, prependArgs: [newIndex] });
+      expect(stagedPlan.promoteStep).toEqual(expectedPsPromote);
+      expect(hasPendingCursorStagedUpdate(stagedPlan)).toBe(true);
+
+      // Staged `.new`-only (no active version dir yet): promoteStep + stagedVersionsDir present,
+      // but direct MUST be null so `.new` is never executed if promote-staged fails or does not activate it.
+      const stagedOnlyDir = path.join(tmpDir, 'staged-only-ps');
+      const stagedOnlyVerDir = path.join(stagedOnlyDir, 'versions', '2026.12.01-f1e2d3c.new');
+      fs.mkdirSync(stagedOnlyVerDir, { recursive: true });
+      fs.writeFileSync(path.join(stagedOnlyVerDir, 'node.exe'), 'staged node');
+      fs.writeFileSync(path.join(stagedOnlyVerDir, 'index.js'), 'console.log("staged");\n');
+      fs.writeFileSync(path.join(stagedOnlyDir, 'versions', 'promote-staged.cmd'), '@echo off\r\nexit /b 1\r\n');
+      const stagedOnlyPs1 = path.join(stagedOnlyDir, 'cursor-agent.ps1');
+      fs.writeFileSync(stagedOnlyPs1, [
+        '# cursor-agent-promote-staged',
+        '$promoteStaged = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "versions\\promote-staged.cmd"',
+        'if (Test-Path -LiteralPath $promoteStaged) { & $promoteStaged }',
+        '$scriptPath = Split-Path -parent $MyInvocation.MyCommand.Definition',
+        'function Parse-VersionString { param([string]$versionString) $p = $versionString.Split("-")[0].Split("."); return [int]($p[0] + $p[1].PadLeft(2,"0") + $p[2].PadLeft(2,"0")) }',
+        '$versionDir = Get-ChildItem -Path "$scriptPath\\versions"',
+        '& "$nodePath" "$scriptPath\\versions\\$versionName\\index.js" $args',
+      ].join('\n'));
+      const stagedOnlyCmd = path.join(stagedOnlyDir, 'cursor-agent.cmd');
+      fs.writeFileSync(stagedOnlyCmd, [
+        '@echo off',
+        '%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0cursor-agent.ps1" %*',
+      ].join('\r\n'));
+      const stagedOnlyPlan = resolveCursorCmdLauncherPlan(stagedOnlyCmd);
+      expect(stagedOnlyPlan).not.toBeNull();
+      expect(stagedOnlyPlan?.direct).toBeNull();
+      expect(stagedOnlyPlan?.promoteStep).toEqual({
+        executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        prependArgs: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedOnlyPs1],
+      });
+      expect(hasPendingCursorStagedUpdate(stagedOnlyPlan!)).toBe(true);
+      expect(resolveCursorCmdLauncher(stagedOnlyCmd)).toBeNull();
+      expect(resolveCursorExecutableForSpawn(stagedOnlyCmd)).toEqual({
+        executable: stagedOnlyCmd,
+        prependArgs: [],
+      });
+
+      // Forged/staged active.txt pins (`.new`, `.NEW`, trailing-dot Windows synonyms) in BOTH
+      // `versions/active.txt` and `scriptPath/active.txt` must NEVER populate `direct` with `.new`;
+      // `promoteStep` stays armed and `direct` remains null until a formal active dir exists.
+      for (const pinLoc of [
+        path.join(stagedOnlyDir, 'versions', 'active.txt'),
+        path.join(stagedOnlyDir, 'active.txt'),
+      ]) {
+        for (const badPin of [
+          '2026.12.01-f1e2d3c.new',
+          '2026.12.01-f1e2d3c.NEW',
+          '2026.12.01-f1e2d3c.new.',
+        ]) {
+          fs.writeFileSync(pinLoc, `${badPin}\n`);
+          const forgedPlan = resolveCursorCmdLauncherPlan(stagedOnlyCmd);
+          expect(forgedPlan?.direct).toBeNull();
+          expect(forgedPlan?.promoteStep).toEqual({
+            executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+            prependArgs: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedOnlyPs1],
+          });
+          expect(hasPendingCursorStagedUpdate(forgedPlan!)).toBe(true);
+          expect(resolveCursorCmdLauncher(stagedOnlyCmd)).toBeNull();
+        }
+        fs.unlinkSync(pinLoc);
+      }
+
+      // Healthy formal pin in active.txt continues to select the exact formal version directory.
+      const activeTxt = path.join(goodDir, 'versions', 'active.txt');
+      fs.writeFileSync(activeTxt, '2026.05.05-a1b2c3d\n');
+      expect(resolveCursorCmdLauncher(agentCmd)).toEqual({ executable: oldNode, prependArgs: [oldIndex] });
+
+      // Forged .new pin when healthy formal version(s) ALSO exist alongside .new falls back ONLY to healthy formal dirs.
+      fs.writeFileSync(activeTxt, '2026.12.01-f1e2d3c.new\n');
+      const forgedWithHealthyPlan = resolveCursorCmdLauncherPlan(agentCmd);
+      expect(forgedWithHealthyPlan?.direct).toEqual({ executable: newNode, prependArgs: [newIndex] });
+      expect(forgedWithHealthyPlan?.promoteStep).toEqual(expectedPsPromote);
+      fs.unlinkSync(activeTxt);
+
+      // Even if active.txt points to a missing version, static .ps1 launchability fails closed -> bad wrapper rejected
+      fs.writeFileSync(activeTxt, '2099.01.01-missing\n');
+      expect(resolveCursorCmdLauncher(agentCmd)).toBeNull();
+      fs.unlinkSync(activeTxt);
+
+      // PATHEXT=.PS1;.EXE;.CMD with standalone cursor-agent.ps1 (no .cmd/.exe) must ignore .ps1 and match downstream agent.exe
+      const ps1OnlyDir = path.join(tmpDir, 'ps1-only');
+      const exeFallbackDir = path.join(tmpDir, 'exe-fallback');
+      fs.mkdirSync(ps1OnlyDir, { recursive: true });
+      fs.mkdirSync(exeFallbackDir, { recursive: true });
+      fs.writeFileSync(path.join(ps1OnlyDir, 'cursor-agent.ps1'), 'Write-Output "ps1"\n');
+      const fallbackExe = path.join(exeFallbackDir, 'agent.exe');
+      fs.writeFileSync(fallbackExe, 'fake exe');
+      process.env.PATHEXT = '.PS1;.EXE;.CMD';
+      process.env.PATH = ps1OnlyDir;
+      process.env.LOCALAPPDATA = path.join(tmpDir, 'empty-local');
+      process.env.USERPROFILE = path.join(tmpDir, 'empty-profile');
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe('cursor-agent');
+      expect(resolveCursorExecutableForSpawn('cursor-agent')).toEqual({
+        executable: 'cursor-agent',
+        prependArgs: [],
+      });
+      process.env.PATH = `${ps1OnlyDir};${exeFallbackDir}`;
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(fallbackExe);
+      expect(resolveCursorExecutableForSpawn('cursor-agent')).toEqual({
+        executable: fallbackExe,
+        prependArgs: [],
+      });
+
+      // Explicit missing bundled node.exe (even with existing index.js) must reject the broken .cmd and continue search
+      const missingNodeDir = path.join(tmpDir, 'missing-node-cmd');
+      fs.mkdirSync(missingNodeDir, { recursive: true });
+      fs.writeFileSync(path.join(missingNodeDir, 'index.js'), 'console.log("orphan");\n');
+      const missingNodeCmd = path.join(missingNodeDir, 'cursor-agent.cmd');
+      fs.writeFileSync(missingNodeCmd, '"%~dp0missing\\node.exe" "%~dp0index.js" %*\r\n');
+      expect(resolveCursorCmdLauncher(missingNodeCmd)).toBeNull();
+      process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
+      process.env.PATH = `${missingNodeDir};${exeFallbackDir}`;
+      expect(resolveCursorPathForSdk('cursor-agent')).toBe(fallbackExe);
+      expect(resolveCursorExecutableForSpawn('cursor-agent')).toEqual({
+        executable: fallbackExe,
+        prependArgs: [],
+      });
+
+      // Preserves fixed argv flags (e.g. --use-system-ca) in native Cursor launcher without dropping them
+      const fixedCmd = path.join(goodDir, 'agent-fixed.cmd');
+      fs.writeFileSync(fixedCmd, [
+        '@echo off',
+        'rem cursor-agent-promote-staged',
+        'if exist "%~dp0versions\\promote-staged.cmd" call "%~dp0versions\\promote-staged.cmd"',
+        'set "NODE_BIN=%~dp0versions\\2026.11.22-e9042b2\\node.exe"',
+        'set "ENTRY=%~dp0versions\\2026.11.22-e9042b2\\index.js"',
+        '"%NODE_BIN%" --use-system-ca "%ENTRY%" %*',
+      ].join('\r\n'));
+      expect(resolveCursorExecutableForSpawn(fixedCmd)).toEqual({
+        executable: newNode,
+        prependArgs: ['--use-system-ca', newIndex],
+      });
+
+      // Ungrounded random .cmd alongside versions/ must NOT guess latest versions/* dir
+      const bogusCmd = path.join(goodDir, 'bogus.cmd');
+      fs.writeFileSync(bogusCmd, '@echo off\r\necho not a valid launcher\r\n');
+      expect(resolveCursorCmdLauncher(bogusCmd)).toBeNull();
+
+      // Shared non-Cursor resolveExecutableForSpawn must keep npm shim semantics even if preflight.exe exists
+      const npmRoot = path.join(tmpDir, 'npm-codex');
+      const codexJsDir = path.join(npmRoot, 'node_modules', '@openai', 'codex', 'bin');
+      fs.mkdirSync(codexJsDir, { recursive: true });
+      const codexJs = path.join(codexJsDir, 'codex.js');
+      const preflightExe = path.join(npmRoot, 'preflight.exe');
+      fs.writeFileSync(codexJs, 'console.log("codex");\n');
+      fs.writeFileSync(preflightExe, 'fake preflight');
+      const codexCmd = path.join(npmRoot, 'codex.cmd');
+      fs.writeFileSync(codexCmd, [
+        '@ECHO off',
+        'if exist "%dp0%\\preflight.exe" "%dp0%\\preflight.exe" --check',
+        'SET dp0=%~dp0',
+        '"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*',
+      ].join('\r\n'));
+      expect(resolveExecutableForSpawn(codexCmd)).toEqual({
+        executable: process.execPath,
+        prependArgs: [codexJs],
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform });
+      process.env.PATH = origPath;
+      if (origPathExt === undefined) delete process.env.PATHEXT;
+      else process.env.PATHEXT = origPathExt;
+      if (origLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = origLocalAppData;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = origUserProfile;
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   });
@@ -226,6 +583,43 @@ describe('resolveBinaryOnWindows', () => {
   });
 });
 
+describe('resolveKimiPathForSdk (v2 + legacy fallback)', () => {
+  it('prefers KIMI_CLI_PATH, then KIMI_CODE_HOME/bin, then ~/.kimi-code/bin, before ~/.local/bin', () => {
+    if (process.platform === 'win32') return;
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'kimi-tp-test-'));
+    try {
+      const makeExec = (rel: string): string => {
+        const p = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, '#!/bin/sh\nexit 0\n');
+        fs.chmodSync(p, 0o755);
+        return p;
+      };
+      const overrideBin = makeExec('custom/kimi-override');
+      const customHomeBin = makeExec('kimi-home/bin/kimi');
+      const v2Bin = makeExec('.kimi-code/bin/kimi');
+      const legacyBin = makeExec('.local/bin/kimi');
+
+      expect(resolveKimiPathForSdk('kimi', {
+        HOME: tmpDir,
+        KIMI_CODE_HOME: path.join(tmpDir, 'kimi-home'),
+        KIMI_CLI_PATH: overrideBin,
+        PATH: '/usr/bin',
+      })).toBe(overrideBin);
+      expect(resolveKimiPathForSdk('kimi', {
+        HOME: tmpDir,
+        KIMI_CODE_HOME: path.join(tmpDir, 'kimi-home'),
+        PATH: '/usr/bin',
+      })).toBe(customHomeBin);
+      expect(resolveKimiPathForSdk('kimi', { HOME: tmpDir, PATH: '/usr/bin' })).toBe(v2Bin);
+      fs.rmSync(v2Bin);
+      expect(resolveKimiPathForSdk('kimi', { HOME: tmpDir, PATH: '/usr/bin' })).toBe(legacyBin);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('resolveExecutableForSpawn', () => {
   it('returns input unchanged on non-Windows', () => {
     const origPlatform = process.platform;
@@ -307,6 +701,102 @@ describe('resolveExecutableForSpawn', () => {
   });
 });
 
+describe('resolveCodexPathForSdk', () => {
+  it('resolves ~/.codex/bin/codex under sparse PATH while preserving PATH priority and explicit paths', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'codex-path-test-'));
+    const origHome = process.env.HOME;
+    const origPath = process.env.PATH;
+    try {
+      const codexHomeBin = path.join(tmpDir, '.codex', 'bin');
+      const pathBin = path.join(tmpDir, 'path-bin');
+      fs.mkdirSync(codexHomeBin, { recursive: true });
+      fs.mkdirSync(pathBin, { recursive: true });
+      const homeCodex = path.join(codexHomeBin, 'codex');
+      fs.writeFileSync(homeCodex, '#!/bin/sh\necho 0.172.0\n', { mode: 0o755 });
+
+      process.env.HOME = tmpDir;
+      process.env.PATH = '/nonexistent-sparse-dir';
+      expect(resolveCodexPathForSdk('codex')).toBe(homeCodex);
+
+      // When PATH contains an executable `codex`, PATH takes precedence
+      const pathCodex = path.join(pathBin, 'codex');
+      fs.writeFileSync(pathCodex, '#!/bin/sh\necho 0.172.0\n', { mode: 0o755 });
+      process.env.PATH = pathBin;
+      expect(resolveCodexPathForSdk('codex')).toBe('codex');
+
+      // Elevation guard skips ~/.codex/bin fallback for elevated callers while preserving PATH & explicit paths
+      expect(resolveCodexPathForSdk('codex', { homeDir: tmpDir, env: { PATH: '/nonexistent-sparse-dir' }, isElevated: true })).toBe('codex');
+      expect(resolveCodexPathForPty('codex', { homeDir: tmpDir, env: { PATH: '/nonexistent-sparse-dir' }, isElevated: true })).toBe('codex');
+      expect(resolveCodexPathForPty('codex', { homeDir: tmpDir, env: { PATH: '/nonexistent-sparse-dir' }, isElevated: false })).toBe(homeCodex);
+
+      // Root running for /root is allowed, root with non-/root home is refused
+      expect(resolveCodexPathForSdk('codex', { homeDir: '/tmp/non-root-home', env: { PATH: '/nonexistent-sparse-dir' }, isElevated: true })).toBe('codex');
+
+      // Windows npm .cmd shim: SDK unwraps to .js for direct node spawn, PTY keeps shim command (never .js)
+      const winFake = fs.mkdtempSync(path.join(require('os').tmpdir(), 'codex-win-shim-'));
+      try {
+        const npmBin = path.join(winFake, 'npm-bin');
+        const pkgDir = path.join(npmBin, 'node_modules', '@openai', 'codex', 'bin');
+        fs.mkdirSync(pkgDir, { recursive: true });
+        const scriptJs = path.join(pkgDir, 'codex.js');
+        const cmdShim = path.join(npmBin, 'codex.cmd');
+        fs.writeFileSync(scriptJs, 'console.log("ok");\n');
+        fs.writeFileSync(cmdShim, `@ECHO off\r\n"%dp0%\\node.exe" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`);
+
+        expect(resolveCodexPathForSdk('codex', {
+          platform: 'win32',
+          env: { PATH: npmBin, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          isElevated: false,
+        })).toBe(scriptJs);
+
+        expect(resolveCodexPathForPty('codex', {
+          platform: 'win32',
+          env: { PATH: npmBin, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          isElevated: false,
+        })).toBe('codex');
+
+        // Global npm dir outside PATH still unwraps for SDK and keeps .cmd for PTY
+        expect(resolveCodexPathForSdk('codex', {
+          platform: 'win32',
+          env: { PATH: 'C:\\Windows\\System32', APPDATA: winFake, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          homeDir: path.join(winFake, 'no-home'),
+          isElevated: false,
+        })).toBe('codex');
+
+        const appNpm = path.join(winFake, 'npm');
+        const appPkgDir = path.join(appNpm, 'node_modules', '@openai', 'codex', 'bin');
+        fs.mkdirSync(appPkgDir, { recursive: true });
+        const appJs = path.join(appPkgDir, 'codex.js');
+        const appCmd = path.join(appNpm, 'codex.cmd');
+        fs.writeFileSync(appJs, 'console.log("ok");\n');
+        fs.writeFileSync(appCmd, `@ECHO off\r\n"%dp0%\\node.exe" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`);
+
+        expect(resolveCodexPathForSdk('codex', {
+          platform: 'win32',
+          env: { PATH: 'C:\\Windows\\System32', APPDATA: winFake, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          homeDir: path.join(winFake, 'no-home'),
+          isElevated: false,
+        })).toBe(appJs);
+        expect(resolveCodexPathForPty('codex', {
+          platform: 'win32',
+          env: { PATH: 'C:\\Windows\\System32', APPDATA: winFake, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          homeDir: path.join(winFake, 'no-home'),
+          isElevated: false,
+        })).toBe(appCmd);
+      } finally {
+        fs.rmSync(winFake, { recursive: true, force: true });
+      }
+
+      // Explicit custom paths are preserved verbatim
+      expect(resolveCodexPathForSdk('/custom/bin/codex')).toBe('/custom/bin/codex');
+    } finally {
+      if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+      if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('resolveClaudeCodePathForSdk', () => {
   it('returns the underlying js entrypoint for npm cmd shims', () => {
     const origPlatform = process.platform;
@@ -336,6 +826,85 @@ describe('resolveClaudeCodePathForSdk', () => {
       process.env.PATH = origPath;
       if (origAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = origAppData;
       if (origPathExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = origPathExt;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveKimiPathForSdk (v2 + legacy fallback)', () => {
+  it('prefers KIMI_CLI_PATH, then KIMI_CODE_HOME/bin, then ~/.kimi-code/bin, before ~/.local/bin', () => {
+    if (process.platform === 'win32') return;
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'kimi-tp-test-'));
+    try {
+      const makeExec = (rel: string): string => {
+        const p = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, '#!/bin/sh\nexit 0\n');
+        fs.chmodSync(p, 0o755);
+        return p;
+      };
+      const overrideBin = makeExec('custom/kimi-override');
+      const customHomeBin = makeExec('kimi-home/bin/kimi');
+      const v2Bin = makeExec('.kimi-code/bin/kimi');
+      const legacyBin = makeExec('.local/bin/kimi');
+
+      expect(resolveKimiPathForSdk('kimi', {
+        HOME: tmpDir,
+        KIMI_CODE_HOME: path.join(tmpDir, 'kimi-home'),
+        KIMI_CLI_PATH: overrideBin,
+        PATH: '/usr/bin',
+      })).toBe(overrideBin);
+      expect(resolveKimiPathForSdk('kimi', {
+        HOME: tmpDir,
+        KIMI_CODE_HOME: path.join(tmpDir, 'kimi-home'),
+        PATH: '/usr/bin',
+      })).toBe(customHomeBin);
+      expect(resolveKimiPathForSdk('kimi', { HOME: tmpDir, PATH: '/usr/bin' })).toBe(v2Bin);
+      fs.rmSync(v2Bin);
+      expect(resolveKimiPathForSdk('kimi', { HOME: tmpDir, PATH: '/usr/bin' })).toBe(legacyBin);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves Windows Path, Pathext, AppData, UserProfile, LocalAppData, and ProgramFiles case-insensitively', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-env-case-'));
+    try {
+      const binDir = path.join(tmpDir, 'custom-bin');
+      const appDataDir = path.join(tmpDir, 'AppData');
+      const appDataNpmDir = path.join(appDataDir, 'npm');
+      const userProfileDir = path.join(tmpDir, 'UserProfile');
+      const userNpmDir = path.join(userProfileDir, 'AppData', 'Roaming', 'npm');
+      const localAppData = path.join(tmpDir, 'LocalAppData');
+      const progFiles = path.join(tmpDir, 'ProgramFiles');
+      const progFilesX86 = path.join(tmpDir, 'ProgramFilesX86');
+      for (const dir of [binDir, appDataNpmDir, userNpmDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const binCmd = path.join(binDir, 'claude.cmd');
+      const appDataCodex = path.join(appDataNpmDir, 'codex.cmd');
+      const userTool = path.join(userNpmDir, 'tool.bat');
+      fs.writeFileSync(binCmd, '@echo off\r\n');
+      fs.writeFileSync(appDataCodex, '@echo off\r\n');
+      fs.writeFileSync(userTool, '@echo off\r\n');
+
+      expect(resolveBinaryOnWindows('claude', { Path: binDir, Pathext: '.cmd' }, 'win32')).toBe(binCmd);
+      expect(resolveBinaryOnWindows('codex', { Path: '', AppData: appDataDir, Pathext: '.cmd' }, 'win32')).toBe(appDataCodex);
+      expect(resolveBinaryOnWindows('tool', { Path: '', UserProfile: userProfileDir, Pathext: '.bat' }, 'win32')).toBe(userTool);
+
+      const candidates = getWindowsClaudeInstallCandidates('claude', {
+        AppData: appDataDir,
+        UserProfile: userProfileDir,
+        LocalAppData: localAppData,
+        programfiles: progFiles,
+        'programfiles(x86)': progFilesX86,
+      });
+      expect(candidates).toContain(path.join(appDataNpmDir, 'claude.exe'));
+      expect(candidates).toContain(path.join(userNpmDir, 'claude.exe'));
+      expect(candidates).toContain(path.join(localAppData, 'Programs', 'Claude', 'claude.exe'));
+      expect(candidates).toContain(path.join(progFiles, 'Claude', 'claude.exe'));
+      expect(candidates).toContain(path.join(progFilesX86, 'Claude', 'claude.exe'));
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

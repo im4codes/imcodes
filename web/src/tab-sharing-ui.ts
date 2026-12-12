@@ -93,6 +93,7 @@ export function formatSharedActorLabel(
 
 export interface ShareDialogTarget {
   serverId: string;
+  fixedTarget?: ShareTarget;
   serverLabel?: string | null;
   sessionName: string;
   tabLabel: string;
@@ -133,4 +134,37 @@ export function buildCurrentTabShareTarget(target: ShareDialogTarget): ShareTarg
 
 export function isParticipantRole(role: ShareRole): boolean {
   return role === 'participant';
+}
+
+export function parseShareExpiresAtMs(expiresAt: number | string | null | undefined): number | null {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === '') return null;
+  if (typeof expiresAt === 'number') {
+    return Number.isFinite(expiresAt) ? expiresAt : null;
+  }
+  if (typeof expiresAt === 'string') {
+    const trimmed = expiresAt.trim();
+    if (!trimmed) return null;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function effectiveShareGrantStatus(
+  share: Pick<ShareGrantSummary, 'status' | 'expiresAt'>,
+  nowMs = Date.now(),
+): ShareStatus {
+  if (share.status !== 'active') return share.status;
+  const expiresAtMs = parseShareExpiresAtMs(share.expiresAt);
+  if (expiresAtMs !== null && expiresAtMs <= nowMs) return 'expired';
+  return 'active';
+}
+
+export function isShareGrantActive(
+  share: Pick<ShareGrantSummary, 'status' | 'expiresAt'>,
+  nowMs = Date.now(),
+): boolean {
+  return effectiveShareGrantStatus(share, nowMs) === 'active';
 }

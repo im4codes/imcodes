@@ -362,52 +362,59 @@ describe('FileBrowser VS Code Explorer upgrade', () => {
 
   it('navigates tree with keyboard arrows, Enter, Delete, and skips shortcuts inside inputs', async () => {
     const { ws, respondLs, fsDelete, fsReadFile } = makeWsFactory();
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    const { container } = render(
-      <FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/repo" onConfirm={vi.fn()} />,
-    );
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      const { container } = render(
+        <FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/repo" onConfirm={vi.fn()} />,
+      );
 
-    await act(async () => {
-      respondLs('/repo', [
-        { name: 'src', isDir: true },
-        { name: 'README.md', isDir: false },
-      ]);
-    });
+      await act(async () => {
+        respondLs('/repo', [
+          { name: 'src', isDir: true },
+          { name: 'README.md', isDir: false },
+        ]);
+      });
 
-    const treeEl = container.querySelector('.fb-tree') as HTMLElement;
-    // ArrowDown -> /repo -> /repo/src
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowDown' }); });
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowDown' }); });
-    expect(within(treeEl).getByText('src').closest('.fb-node')?.classList.contains('focused')).toBe(true);
+      const treeEl = container.querySelector('.fb-tree') as HTMLElement;
+      // ArrowDown -> /repo -> /repo/src
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowDown' }); });
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowDown' }); });
+      expect(within(treeEl).getByText('src').closest('.fb-node')?.classList.contains('focused')).toBe(true);
 
-    // ArrowRight expands collapsed dir 'src'
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowRight' }); });
-    await act(async () => {
-      respondLs('/repo/src', [{ name: 'a.ts', isDir: false }]);
-    });
-    expect(within(treeEl).getByText('a.ts')).toBeTruthy();
+      // ArrowRight expands collapsed dir 'src'
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowRight' }); });
+      await act(async () => {
+        respondLs('/repo/src', [{ name: 'a.ts', isDir: false }]);
+      });
+      expect(within(treeEl).getByText('a.ts')).toBeTruthy();
 
-    // ArrowRight again enters child a.ts
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowRight' }); });
-    expect(within(treeEl).getByText('a.ts').closest('.fb-node')?.classList.contains('focused')).toBe(true);
+      // ArrowRight again enters child a.ts
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowRight' }); });
+      expect(within(treeEl).getByText('a.ts').closest('.fb-node')?.classList.contains('focused')).toBe(true);
 
-    // Enter previews focused file
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'Enter' }); });
-    expect(fsReadFile).toHaveBeenCalledWith('/repo/src/a.ts');
+      // Enter previews focused file
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'Enter' }); });
+      expect(fsReadFile).toHaveBeenCalledWith('/repo/src/a.ts');
 
-    // Typing Delete in search input MUST NOT delete the focused tree node
-    const searchInput = screen.getByTestId('fb-nav-search-input');
-    await act(async () => { fireEvent.keyDown(searchInput, { key: 'Delete' }); });
-    expect(fsDelete).not.toHaveBeenCalled();
+      // Typing Delete in search input MUST NOT delete the focused tree node
+      const searchInput = screen.getByTestId('fb-nav-search-input');
+      await act(async () => { fireEvent.keyDown(searchInput, { key: 'Delete' }); });
+      expect(fsDelete).not.toHaveBeenCalled();
 
-    // Delete on tree deletes focused node
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'Delete' }); });
-    expect(confirmSpy).toHaveBeenCalled();
-    expect(fsDelete).toHaveBeenCalledWith('/repo/src/a.ts');
+      // Delete on tree opens in-app confirmation without window.confirm, then deletes after accept
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'Delete' }); });
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fsDelete).not.toHaveBeenCalled();
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByTestId('fb-confirm-accept')); });
+      expect(fsDelete).toHaveBeenCalledWith('/repo/src/a.ts');
 
-    // ArrowLeft collapses back to parent
-    await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowLeft' }); });
-    expect(within(treeEl).getByText('src').closest('.fb-node')?.classList.contains('focused')).toBe(true);
+      // ArrowLeft collapses back to parent
+      await act(async () => { fireEvent.keyDown(treeEl, { key: 'ArrowLeft' }); });
+      expect(within(treeEl).getByText('src').closest('.fb-node')?.classList.contains('focused')).toBe(true);
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 
   it('moves items via drag-and-drop and blocks self, same-parent, and descendant drops', async () => {

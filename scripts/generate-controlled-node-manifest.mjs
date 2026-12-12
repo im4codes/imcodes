@@ -172,6 +172,10 @@ export function generateControlledNodeReleaseManifest({
     { filename: 'imcodes-node-macos', os: 'mac', arch: 'universal', abiProfile: 'modern' },
     { filename: 'imcodes-node-linux', os: 'linux', arch: 'x64', abiProfile: 'modern' },
     { filename: 'imcodes-node-linux-glibc217', os: 'linux', arch: 'x64', abiProfile: 'glibc217' },
+    { filename: 'imcodes-edge.exe', os: 'win', arch: 'x64', abiProfile: 'edge' },
+    { filename: 'imcodes-edge-macos', os: 'mac', arch: 'universal', abiProfile: 'edge' },
+    { filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64', abiProfile: 'edge' },
+    { filename: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', abiProfile: 'edge' },
   ];
 
   for (const spec of nodeSpecs) {
@@ -179,6 +183,7 @@ export function generateControlledNodeReleaseManifest({
     if (!manifestJson || manifestJson.schemaVersion !== 1 || !manifestJson.artifact) continue;
     const art = manifestJson.artifact;
     if (art.fileName !== spec.filename || normalizeNodeOs(art.os) !== spec.os || art.arch !== spec.arch) continue;
+    if (spec.abiProfile === 'edge' && art.abiProfile !== 'edge') continue;
     const binPath = join(absDir, spec.filename);
     if (!existsSync(binPath)) continue;
     const st = lstatSync(binPath);

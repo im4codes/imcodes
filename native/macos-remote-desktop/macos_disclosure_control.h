@@ -2,6 +2,7 @@
 #define IMCODES_MACOS_REMOTE_DESKTOP_MACOS_DISCLOSURE_CONTROL_H_
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -69,6 +70,24 @@ class DisclosureAdmission {
   bool stop_requested_ = false;
   bool terminated_ = false;
 };
+
+enum class DisclosureActivitySignalMode : std::uint8_t {
+  kReady,
+  kSafelyIgnored,
+  kUnsafeAbort,
+};
+
+struct DisclosureActivitySignalOps {
+  std::function<bool()> install_handler;
+  std::function<bool(bool block)> set_signal_blocked;
+  std::function<bool()> ignore_signal;
+};
+
+// Installs and unblocks the optional SIGUSR1 activity channel strictly before
+// Ready is emitted; on failure keeps SIGUSR1 blocked/ignored so worker input
+// signals cannot terminate the visible disclosure with SIG_DFL.
+[[nodiscard]] DisclosureActivitySignalMode ConfigureDisclosureActivitySignal(
+    const DisclosureActivitySignalOps& ops) noexcept;
 
 }  // namespace imcodes::remote_desktop::macos
 

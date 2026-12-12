@@ -467,14 +467,32 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('do not ask for re-authorization');
       expect(text, providerId).toContain('Respect explicit user plans, pauses and cancellations');
       expect(text, providerId).toContain('deleting user data, force-pushing or resetting shared branches unless explicitly requested, restarting/stopping production, or modifying out-of-scope resources');
-      expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context');
+      expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context and relevant project memory when available');
       expect(text, providerId).toContain('Never bypass tool authority, resource claims or required approvals');
+      expect(text, providerId).toContain('Mandatory interactive question rule:');
+      expect(text, providerId).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
+      expect(text, providerId).toContain('first marked `(Recommended)`');
+      expect(text, providerId).toContain('iOS Lock Screen / Watch push notifications (`ask.question`)');
+      expect(text, providerId).toContain('auto-preselects the recommended option for one-tap confirmation');
+      expect(text, providerId).toContain('fall back to plain text ONLY if no interactive question tool exists');
+      for (const systemText of [payload.sessionSystemText, payload.systemText]) {
+        expect(systemText, providerId).toContain('Before asking a clarifying question about information that may already have been discussed or agreed');
+        expect(systemText, providerId).toContain("you MUST first search the current project's memory with the available memory-search tool, even if the user did not refer to the past");
+        expect(systemText, providerId).toContain('Consult session_history when earlier messages in this session may resolve the issue');
+        expect(systemText, providerId).toContain('use the available memory source-expansion tool with the returned fields before answering or asking');
+        expect(systemText, providerId).toContain('Reuse a reliable, still-applicable answer and continue without asking');
+        expect(systemText, providerId).toContain('Use the interactive question tool only for material ambiguity that remains after these checks or when explicit authorization is required');
+        expect(systemText, providerId).toContain('Follow newer user instructions and never use past memory in place of new authorization required for the current action');
+        expect(systemText, providerId).toContain('Do not call memory for bare control messages');
+      }
       const autonomy = text.match(/IM\.codes autonomous-work policy[^\n]+/u)?.[0] ?? '';
       expect(Buffer.byteLength(autonomy, 'utf8'), providerId).toBeLessThan(1600);
       if (providerId === AGY_SDK_PROVIDER_ID) {
         expect(text).toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).toContain('including post-cancel/restart continuation');
         expect(text).toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
+        expect(text).toContain('a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
+        expect(text).toContain('fall back to plain text only when no interactive question tool is registered');
       } else {
         expect(text).not.toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).not.toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
@@ -555,6 +573,7 @@ describe('buildProviderContextPayload', () => {
     });
 
     expect(payload.systemText).not.toContain(MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE);
+    expect(payload.systemText).not.toContain('Before asking a clarifying question about information that may already have been discussed or agreed');
     expect(payload.systemText).toContain('Keep work updates short and high-signal');
     expect(payload.systemText).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
   });
@@ -782,6 +801,38 @@ describe('buildProviderContextPayload', () => {
     expect(payload.messagePreamble).toContain('Local personal startup memory');
     expect(payload.assembledMessage).toContain('Local personal startup memory');
     expect(payload.diagnostics).toContain('memory:start:local-auxiliary');
+  });
+
+  it('preserves managedSkillsOnly startup metadata when memory authority is none, while suppressing regular memory', () => {
+    const skillsOnlyPayload = buildProviderContextPayload(makeProvider('full-normalized-context-injection'), {
+      userMessage: 'Use managed skill',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      startupMemory: makeRecall({
+        reason: 'startup',
+        managedSkillsOnly: true,
+        injectedText: '<!-- SKILL_INDEX -->\nskill: managed/session-bound-skill\ncapability-id: skill-1',
+        items: [{ id: 'skill:managed:1', projectId: 'repo-1', summary: 'managed/session-bound-skill' }],
+      }),
+    });
+    expect(skillsOnlyPayload.authority.authoritySource).toBe('none');
+    expect(skillsOnlyPayload.startupMemory).toEqual(expect.objectContaining({
+      managedSkillsOnly: true,
+      injectedText: expect.stringContaining('capability-id: skill-1'),
+    }));
+    expect(skillsOnlyPayload.messagePreamble).toContain('capability-id: skill-1');
+    expect(skillsOnlyPayload.diagnostics).toContain('memory:start');
+
+    const regularDisabledPayload = buildProviderContextPayload(makeProvider('full-normalized-context-injection'), {
+      userMessage: 'Run tests',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      startupMemory: makeRecall({
+        reason: 'startup',
+        injectedText: '# Recent project memory',
+      }),
+    });
+    expect(regularDisabledPayload.authority.authoritySource).toBe('none');
+    expect(regularDisabledPayload.startupMemory).toBeUndefined();
+    expect(regularDisabledPayload.diagnostics).toContain('memory:start:suppressed-authority');
   });
 
   it('injects remote startup memory when remote processed context is authoritative', () => {
@@ -1186,5 +1237,408 @@ describe('identity through provider-neutral assembly', () => {
     const artifact = compileArtifactForIdentity({ userMessage: 'continue', identityPrompt });
     expect(artifact.sessionSystemText).toContain(identityPrompt);
     expect(artifact.systemText).toContain(identityPrompt);
+  });
+});
+
+describe('participantRestricted startup memory privacy isolation', () => {
+  it('strips user_private startup items and rebuilds injectedText when participantRestricted is true, while keeping it for owner turns', () => {
+    const startupMemory: TransportMemoryRecallArtifact = {
+      reason: 'startup',
+      runtimeFamily: 'transport',
+      authoritySource: 'processed_local',
+      sourceKind: 'local_processed',
+      items: [
+        {
+          id: 'obs-pref-1',
+          type: 'observation',
+          projectId: '',
+          scope: 'user_private',
+          summary: 'Owner secret preference: always use spaces',
+        },
+        {
+          id: 'proj-shared-1',
+          type: 'processed',
+          projectId: 'repo-1',
+          scope: 'project_shared',
+          summary: 'Shared project decision: use Vitest for unit tests',
+        },
+      ],
+      injectedText: 'Project memory:\n- Owner secret preference: always use spaces\n- Shared project decision: use Vitest for unit tests',
+      startupBaseText: 'Project memory:\n- Owner secret preference: always use spaces\n- Shared project decision: use Vitest for unit tests',
+    };
+
+    const provider = makeProvider('full-normalized-context-injection');
+
+    // 1. Participant turn: participantRestricted = true
+    const participantPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Hello from participant',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+
+    // Effective startup memory in payload must strip owner private preference
+    expect(participantPayload.startupMemory).toBeDefined();
+    expect(participantPayload.startupMemory?.items).toHaveLength(1);
+    expect(participantPayload.startupMemory?.items[0].id).toBe('proj-shared-1');
+    expect(participantPayload.startupMemory?.injectedText).not.toContain('Owner secret preference');
+    expect(participantPayload.startupMemory?.injectedText).not.toContain('obs-pref-1');
+    expect(participantPayload.startupMemory?.injectedText).toContain('Shared project decision');
+
+    // Also assert degraded message-side provider renders assembledMessage without private preference
+    const degradedProvider = makeProvider('degraded-message-side-context-mapping');
+    const degradedPayload = buildProviderContextPayload(degradedProvider, {
+      userMessage: 'Hello from participant',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+    expect(degradedPayload.assembledMessage).not.toContain('Owner secret preference');
+    expect(degradedPayload.assembledMessage).toContain('Shared project decision');
+
+    // 2. Owner turn: participantRestricted is false/omitted
+    const ownerPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Hello from owner',
+      namespace: { scope: 'personal', projectId: 'repo-1', userId: 'owner-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+    });
+
+    expect(ownerPayload.startupMemory).toBeDefined();
+    expect(ownerPayload.startupMemory?.items).toHaveLength(2);
+    expect(ownerPayload.startupMemory?.injectedText).toContain('Owner secret preference');
+    expect(ownerPayload.startupMemory?.injectedText).toContain('Shared project decision');
+
+    const ownerDegradedPayload = buildProviderContextPayload(degradedProvider, {
+      userMessage: 'Hello from owner',
+      namespace: { scope: 'personal', projectId: 'repo-1', userId: 'owner-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+    });
+    expect(ownerDegradedPayload.assembledMessage).toContain('Owner secret preference');
+    expect(ownerDegradedPayload.assembledMessage).toContain('Shared project decision');
+  });
+
+  it('strips all startup memory when all items are user_private under participantRestricted', () => {
+    const startupMemory: TransportMemoryRecallArtifact = {
+      reason: 'startup',
+      runtimeFamily: 'transport',
+      authoritySource: 'processed_local',
+      sourceKind: 'local_processed',
+      items: [
+        {
+          id: 'obs-pref-1',
+          type: 'observation',
+          projectId: '',
+          scope: 'user_private',
+          summary: 'Owner secret preference only',
+        },
+      ],
+      injectedText: 'Project memory:\n- Owner secret preference only',
+      startupBaseText: 'Project memory:\n- Owner secret preference only',
+    };
+
+    const provider = makeProvider('full-normalized-context-injection');
+    const participantPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Participant hello',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+
+    expect(participantPayload.startupMemory).toBeUndefined();
+
+    const degradedProvider = makeProvider('degraded-message-side-context-mapping');
+    const degradedPayload = buildProviderContextPayload(degradedProvider, {
+      userMessage: 'Participant hello',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+    expect(degradedPayload.assembledMessage).toBe('Participant hello');
+    expect(degradedPayload.assembledMessage).not.toContain('Owner secret preference only');
+  });
+
+  it('multi-stage filtering: pre-built startupBaseText with unauthorized cloud docs and user_private memory is completely sanitized under participantRestricted', () => {
+    const startupMemory: TransportMemoryRecallArtifact = {
+      reason: 'startup',
+      runtimeFamily: 'transport',
+      authoritySource: 'processed_local',
+      sourceKind: 'local_processed',
+      items: [
+        {
+          id: 'obs-private-1',
+          type: 'observation',
+          projectId: '',
+          scope: 'user_private',
+          summary: 'Super secret private user preference',
+        },
+        {
+          id: 'obs-project-1',
+          type: 'observation',
+          projectId: 'repo-1',
+          scope: 'project',
+          summary: 'Legitimate public project fact',
+        },
+      ],
+      cloudSkillDocsIndex: [
+        {
+          docId: 'cdoc-secret',
+          name: 'Confidential Internal Doc',
+          updatedAt: 1000,
+        },
+      ],
+      cloudSkillDocsBinding: {
+        actorKind: 'owner',
+        authorityDigest: 'digest-owner-only',
+        boundAt: 1000,
+      },
+      // Pre-built texts that mistakenly contained all un-sanitized texts
+      startupBaseText: 'Pre-rendered base text with Super secret private user preference and Legitimate public project fact',
+      injectedText: 'Pre-rendered injected text with Super secret private user preference, Legitimate public project fact, and Confidential Internal Doc',
+    };
+
+    const provider = makeProvider('full-normalized-context-injection');
+    const participantPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Participant turn query',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+
+    expect(participantPayload.startupMemory).toBeDefined();
+    expect(participantPayload.startupMemory?.items).toHaveLength(1);
+    expect(participantPayload.startupMemory?.items[0].id).toBe('obs-project-1');
+
+    // Both injectedText and startupBaseText must be purged of private preference AND unauthorized cloud doc
+    const injected = participantPayload.startupMemory?.injectedText ?? '';
+    const base = participantPayload.startupMemory?.startupBaseText ?? '';
+
+    expect(injected).toContain('Legitimate public project fact');
+    expect(injected).not.toContain('Super secret private user preference');
+    expect(injected).not.toContain('Confidential Internal Doc');
+
+    expect(base).toContain('Legitimate public project fact');
+    expect(base).not.toContain('Super secret private user preference');
+    expect(base).not.toContain('Confidential Internal Doc');
+
+    // Also assert on degraded provider assembledMessage
+    const degradedProvider = makeProvider('degraded-message-side-context-mapping');
+    const degradedPayload = buildProviderContextPayload(degradedProvider, {
+      userMessage: 'Participant turn query',
+      namespace: { scope: 'personal', projectId: 'repo-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      participantRestricted: true,
+    });
+    expect(degradedPayload.assembledMessage).toContain('Legitimate public project fact');
+    expect(degradedPayload.assembledMessage).not.toContain('Super secret private user preference');
+    expect(degradedPayload.assembledMessage).not.toContain('Confidential Internal Doc');
+  });
+
+  it('preserves observation index, authorized managed skills, and project memory when cloud skill docs directory is stripped on owner turn', () => {
+    const rawStartupBaseText = [
+      '# Recent project memory (reference only)\n<recent-project-memory advisory="true">\n- [recent] Project prior summary\n</recent-project-memory>',
+      '# Persistent memory index (reference only)\n<persistent-memory-index advisory="true">\n- [observation] Important observation fact (ref: obs:obs1)\n- [preference] User preferred coding style (ref: obs:pref1)\n</persistent-memory-index>',
+      '# Managed Agent Skills\n- testing/managed-skill (Project): Test skill description',
+    ].join('\n\n');
+
+    const startupMemory: TransportMemoryRecallArtifact = {
+      reason: 'startup',
+      runtimeFamily: 'transport',
+      authoritySource: 'processed_local',
+      sourceKind: 'local_processed',
+      items: [
+        {
+          id: 'proj-1',
+          type: 'processed',
+          projectId: 'repo-1',
+          summary: 'Project prior summary',
+        },
+        {
+          id: 'obs-1',
+          type: 'observation',
+          projectId: 'repo-1',
+          summary: 'Important observation fact',
+        },
+        {
+          id: 'obs-pref-1',
+          type: 'observation',
+          projectId: '',
+          scope: 'user_private',
+          summary: 'User preferred coding style',
+        },
+      ],
+      managedSkills: [
+        {
+          id: 'testing/managed-skill',
+          text: '- testing/managed-skill (Project): Test skill description',
+        },
+      ],
+      cloudSkillDocsIndex: {
+        docs: [
+          {
+            id: 'cdoc-unauthorized',
+            docId: 'cdoc-unauthorized',
+            name: 'Doc To Strip',
+            updatedAt: 1000,
+          },
+        ],
+        foldedFolders: [],
+      },
+      cloudSkillDocsBinding: {
+        actorKind: 'participant',
+        authorityDigest: 'digest-p',
+        boundAt: 1000,
+      },
+      startupBaseText: rawStartupBaseText,
+      injectedText: `${rawStartupBaseText}\n\n# Cloud Skill Documentation\n- Doc To Strip`,
+    };
+
+    const provider = makeProvider('full-normalized-context-injection');
+    const ownerPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Owner message',
+      namespace: { scope: 'personal', projectId: 'repo-1', userId: 'owner-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      expectedCloudSkillDocsBinding: null, // explicitly strip cloud docs
+    });
+
+    expect(ownerPayload.startupMemory).toBeDefined();
+    const resultInjected = ownerPayload.startupMemory?.injectedText ?? '';
+    const resultBase = ownerPayload.startupMemory?.startupBaseText ?? '';
+
+    // Verify observation index is intact (NOT converted to [recent]!)
+    expect(resultInjected).toContain('- [observation] Important observation fact (ref: obs:obs1)');
+    expect(resultInjected).toContain('- [preference] User preferred coding style (ref: obs:pref1)');
+    expect(resultInjected).toContain('- [recent] Project prior summary');
+    expect(resultInjected).toContain('testing/managed-skill');
+    expect(resultInjected).not.toContain('Doc To Strip');
+
+    // Exactly one instance of managed-skill (no duplicates!)
+    const skillOccurrences = (resultInjected.match(/testing\/managed-skill/g) || []).length;
+    expect(skillOccurrences).toBe(1);
+
+    expect(resultBase).toContain('- [observation] Important observation fact (ref: obs:obs1)');
+    expect(resultBase).toContain('- [preference] User preferred coding style (ref: obs:pref1)');
+    expect(resultBase).not.toContain('Doc To Strip');
+  });
+
+  it('preserves managed skills text and clean index when startup memory undergoes pre-filter before stripping cloud skill docs, and filters user_private on participant turn', () => {
+    const startupMemory: TransportMemoryRecallArtifact = {
+      reason: 'startup',
+      runtimeFamily: 'transport',
+      authoritySource: 'processed_local',
+      sourceKind: 'local_processed',
+      items: [
+        {
+          id: 'proj-1',
+          type: 'processed',
+          projectId: 'repo-1',
+          summary: 'Valid project summary',
+        },
+        {
+          id: 'proj-cron',
+          type: 'processed',
+          projectId: 'repo-1',
+          summary: '<imcodes-cron-control> Obsolete cron directive to filter </imcodes-cron-control>',
+        },
+        {
+          id: 'obs-public',
+          type: 'observation',
+          projectId: 'repo-1',
+          summary: 'Public observation fact',
+        },
+        {
+          id: 'obs-private',
+          type: 'observation',
+          projectId: '',
+          scope: 'user_private',
+          summary: 'Confidential private preference',
+        },
+      ],
+      managedSkills: [
+        {
+          id: 'testing/managed-skill',
+          text: '- testing/managed-skill (Project): Test skill description',
+        },
+      ],
+      cloudSkillDocsIndex: {
+        docs: [
+          {
+            id: 'cdoc-unauthorized',
+            docId: 'cdoc-unauthorized',
+            name: 'Doc To Strip',
+            updatedAt: 1000,
+          },
+        ],
+        foldedFolders: [],
+      },
+      cloudSkillDocsBinding: {
+        actorKind: 'participant',
+        authorityDigest: 'digest-p',
+        boundAt: 1000,
+      },
+      injectedText: 'Initial raw injected text containing <imcodes-cron-control> marker',
+    };
+
+    const provider = makeProvider('full-normalized-context-injection');
+
+    // 1. Owner turn: pre-filter removes obsolete cron item, then strips unauthorized cloud docs
+    const ownerPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Owner message',
+      namespace: { scope: 'personal', projectId: 'repo-1', userId: 'owner-1' },
+      localProcessedFreshness: 'fresh',
+      startupMemory,
+      expectedCloudSkillDocsBinding: null, // explicitly strip cloud docs
+    });
+
+    expect(ownerPayload.startupMemory).toBeDefined();
+    const ownerInjected = ownerPayload.startupMemory?.injectedText ?? '';
+    const ownerBase = ownerPayload.startupMemory?.startupBaseText ?? '';
+
+    // Managed skills are preserved and present!
+    expect(ownerInjected).toContain('testing/managed-skill');
+    expect(ownerBase).toContain('testing/managed-skill');
+
+    // Obsolete cron control and cloud docs are stripped!
+    expect(ownerInjected).not.toContain('imcodes-cron-control');
+    expect(ownerInjected).not.toContain('Doc To Strip');
+
+    // Valid items and private preferences retained on owner turn!
+    expect(ownerInjected).toContain('Valid project summary');
+    expect(ownerInjected).toContain('Public observation fact');
+    expect(ownerInjected).toContain('Confidential private preference');
+
+    // 2. Participant turn: participantRestricted filters user_private items while keeping skills and public memory
+    const participantPayload = buildProviderContextPayload(provider, {
+      userMessage: 'Participant message',
+      namespace: { scope: 'personal', projectId: 'repo-1', userId: 'participant-1' },
+      localProcessedFreshness: 'fresh',
+      participantRestricted: true,
+      startupMemory,
+      expectedCloudSkillDocsBinding: null,
+    });
+
+    expect(participantPayload.startupMemory).toBeDefined();
+    const partInjected = participantPayload.startupMemory?.injectedText ?? '';
+    const partBase = participantPayload.startupMemory?.startupBaseText ?? '';
+
+    // Managed skills still preserved!
+    expect(partInjected).toContain('testing/managed-skill');
+    expect(partBase).toContain('testing/managed-skill');
+
+    // Public memory retained!
+    expect(partInjected).toContain('Valid project summary');
+    expect(partInjected).toContain('Public observation fact');
+
+    // User private preference strictly filtered out!
+    expect(partInjected).not.toContain('Confidential private preference');
+    expect(partBase).not.toContain('Confidential private preference');
   });
 });

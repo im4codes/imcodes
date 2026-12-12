@@ -27,16 +27,26 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).not.toContain('@keyframes typeOut');
   });
 
-  it('runs the splash animation cleanly for cold startup and preserves exit transitions', () => {
-    expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.34s/);
-    expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.45s/);
-    expect(indexHtml).toMatch(/animation:\s*revealCodes 0\.32s/);
-    expect(indexHtml).toMatch(/animation:\s*fadeUp 0\.34s/);
-    expect(indexHtml).toMatch(/animation:\s*beamSweep 0\.9s/);
-    expect(indexHtml).toMatch(/animation:\s*scanDown 1\.7s/);
-    expect(indexHtml).toMatch(/transition:\s*opacity 0\.12s ease,\s*visibility 0\.12s ease/);
-    expect(appSource).toContain('const minMs = 1100;');
-    expect(appSource).toContain('const exitMs = 120;');
+  it('runs the compressed splash animation (<=0.45s reveal) and exits without a 1100ms floor', () => {
+    expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.16s ease-out 0\.02s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.18s ease-out both/);
+    expect(indexHtml).toMatch(/animation:\s*dotAppear 0\.08s ease-out 0\.14s both/);
+    expect(indexHtml).toMatch(/animation:\s*revealCodes 0\.14s steps\(5, end\) 0\.18s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*fadeUp 0\.14s ease-out 0\.28s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*beamSweep 0\.65s/);
+    expect(indexHtml).toMatch(/animation:\s*scanDown 1\.1s/);
+    expect(indexHtml).toMatch(/transition:\s*opacity 0\.08s ease,\s*visibility 0\.08s ease/);
+    expect(indexHtml).toContain('__imcodesSplashFirstPaintMs');
+
+    const splashEffect = appSource.slice(
+      appSource.indexOf('// The HTML splash masks JS/native startup work'),
+      appSource.indexOf('// Native: init push notifications after login'),
+    );
+    expect(splashEffect).not.toContain('1100');
+    const minPaintMatch = splashEffect.match(/const SPLASH_MIN_PAINT_MS = (\d+);/);
+    const exitMsMatch = splashEffect.match(/const SPLASH_EXIT_MS = (\d+);/);
+    expect(Number(minPaintMatch?.[1])).toBeLessThanOrEqual(150);
+    expect(Number(exitMsMatch?.[1])).toBeLessThanOrEqual(100);
   });
 
   it('switches owned servers in-app without page reloads or splash flags', () => {
@@ -50,7 +60,7 @@ describe('startup splash screen contract', () => {
   it('waits for startup readiness before beginning the splash exit', () => {
     expect(appSource).toContain('The HTML splash masks JS/native startup work');
     expect(appSource).toMatch(/if \(!nativeReady && !nativeCallback\) return/);
-    expect(appSource).toMatch(/const timer = setTimeout\(startExit,\s*minMs\)/);
+    expect(appSource).toMatch(/const timer = setTimeout\(startExit,\s*remainingMs\)/);
   });
 
   it('binds Android 12+ SplashScreen theme attributes and native splash colors to match HTML --splash-bg', () => {
@@ -122,6 +132,86 @@ describe('startup splash screen contract', () => {
 
     const capacitorConfig = readFileSync(resolve(__dirname, '../capacitor.config.ts'), 'utf8');
     expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchShowDuration:\s*0\b/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchAutoHide:\s*true\b/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchFadeOutDuration:\s*0\b/s);
     expect(capacitorConfig).toMatch(/ios:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
+  });
+
+  it('applies Pro Crown + Obsidian-Gold splash styling synchronously only when imcodes_pro_theme_unlocked is 1', () => {
+    const scriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/);
+    const bootstrapCode = scriptMatch?.[1] ?? '';
+    expect(bootstrapCode).toContain('imcodes_pro_theme_unlocked');
+    expect(indexHtml.indexOf('imcodes_pro_theme_unlocked')).toBeLessThan(indexHtml.indexOf('<div id="splash">'));
+
+    const runBootstrap = (stored: string | null) => {
+      const classes = new Set<string>();
+      const metaAttrs: Record<string, string> = { content: '#0a0e1a' };
+      const fakeDocument = {
+        documentElement: {
+          classList: {
+            add: (name: string) => classes.add(name),
+            contains: (name: string) => classes.has(name),
+          },
+        },
+        querySelector: (selector: string) => (
+          selector === 'meta[name="theme-color"]'
+            ? { setAttribute: (k: string, v: string) => { metaAttrs[k] = v; } }
+            : null
+        ),
+      };
+      const fakeWindow = {
+        localStorage: {
+          getItem: (key: string) => (key === 'imcodes_pro_theme_unlocked' ? stored : null),
+        },
+      };
+      new Function('window', 'document', bootstrapCode)(fakeWindow, fakeDocument);
+      return { classes, themeColor: metaAttrs.content };
+    };
+
+    const absentRes = runBootstrap(null);
+    expect(absentRes.classes.has('pro-unlocked')).toBe(false);
+    expect(absentRes.themeColor).toBe('#0a0e1a');
+
+    const zeroRes = runBootstrap('0');
+    expect(zeroRes.classes.has('pro-unlocked')).toBe(false);
+    expect(zeroRes.themeColor).toBe('#0a0e1a');
+
+    const proRes = runBootstrap('1');
+    expect(proRes.classes.has('pro-unlocked')).toBe(true);
+    expect(proRes.themeColor).toBe('#080b10');
+
+    expect(indexHtml).toContain('class="splash-avatar-wrap"');
+    expect(indexHtml).toContain('class="splash-pro-crown"');
+    expect(indexHtml).toContain('class="splash-im-wrap"');
+    expect(indexHtml).toContain('class="splash-logo-pro-crown"');
+    expect(indexHtml).toContain('class="splash-pro-pill"');
+    expect(indexHtml).toMatch(/\.splash-pro-crown\s*\{[^}]*display:\s*none;/);
+    expect(indexHtml).toMatch(/\.splash-logo-pro-crown\s*\{[^}]*display:\s*none;/);
+    expect(indexHtml).toMatch(/\.splash-pro-pill\s*\{[^}]*display:\s*none;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-pro-crown\s*\{[^}]*display:\s*block;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-logo-pro-crown\s*\{[^}]*display:\s*block;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-pro-pill\s*\{[^}]*display:\s*inline-flex;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-avatar-wrap\s*\{[^}]*margin-bottom:/);
+    const avatarWrapHtml = indexHtml.match(/<div class="splash-avatar-wrap">([\s\S]*?)<\/div>/)?.[1] ?? '';
+    expect(avatarWrapHtml).toContain('class="splash-pro-crown"');
+    expect(avatarWrapHtml).toContain('id="splashProCrownGrad"');
+    const splashLogoHtml = indexHtml.match(/<div class="splash-logo">([\s\S]*?)<div class="splash-sub">/)?.[1] ?? '';
+    expect(splashLogoHtml).toContain('class="splash-logo-pro-crown"');
+    expect(splashLogoHtml).toContain('id="splashLogoProCrownGrad"');
+    expect(splashLogoHtml).toContain('<span class="splash-im">IM</span>');
+    expect(splashLogoHtml).toContain('<span class="splash-dot">.</span>');
+    expect(indexHtml).toContain('id="splashProCrownGrad"');
+    expect(indexHtml).toContain('url(#splashProCrownGrad)');
+    expect(indexHtml).toContain('id="splashLogoProCrownGrad"');
+    expect(indexHtml).toContain('url(#splashLogoProCrownGrad)');
+    expect(indexHtml.match(/id="splashProCrownGrad"/g)).toHaveLength(1);
+    expect(indexHtml.match(/id="splashLogoProCrownGrad"/g)).toHaveLength(1);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+#splash\s*\{[^}]*#080b10/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-dot\s*\{[^}]*color:\s*#f5c451/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-im\s*\{[^}]*color:\s*#fef3c7/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-beam::after\s*\{[^}]*#f5c451/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-scan\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(appSource).toContain("window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0')");
   });
 });

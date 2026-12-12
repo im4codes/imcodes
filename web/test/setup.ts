@@ -7,11 +7,12 @@
  */
 
 import { afterAll, afterEach, vi } from 'vitest';
-import { ensureJsdomStorage } from './memory-storage.js';
+import { ensureJsdomStorage, ensureJsdomWebLocks } from './memory-storage.js';
 import { resetWebSharedCachesForTests } from './reset-shared-caches.js';
 
 ensureJsdomStorage('localStorage');
 ensureJsdomStorage('sessionStorage');
+ensureJsdomWebLocks();
 
 // jsdom does not implement Element.scrollIntoView; components that scroll a
 // highlighted row into view (e.g. inline pickers) call it during effects.

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { apiFetch } from '../../src/api.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -26,6 +27,8 @@ const passkeyRegisterBeginMock = vi.fn();
 const passkeyRegisterCompleteMock = vi.fn();
 const authSessionStartMock = vi.fn();
 const getAuthKeyMock = vi.fn();
+const getUserPrefMock = vi.fn();
+const saveUserPrefMock = vi.fn();
 const nativeState = vi.hoisted(() => ({ value: false }));
 const { MockApiError } = vi.hoisted(() => {
   class MockApiError extends Error {
@@ -50,10 +53,14 @@ vi.mock('../../src/api.js', () => ({
   deletePasskey: (...args: unknown[]) => deletePasskeyMock(...args),
   passkeyRegisterBegin: (...args: unknown[]) => passkeyRegisterBeginMock(...args),
   passkeyRegisterComplete: (...args: unknown[]) => passkeyRegisterCompleteMock(...args),
+  getUserPref: (...args: unknown[]) => getUserPrefMock(...args),
+  saveUserPref: (...args: unknown[]) => saveUserPrefMock(...args),
+  onUserPrefChanged: vi.fn(() => () => {}),
 }));
 
 vi.mock('../../src/native.js', () => ({
   isNative: () => nativeState.value,
+  isValidServerUrl: (url: string) => url.startsWith('https://'),
 }));
 vi.mock('../../src/plugins/auth-session.js', () => ({
   default: { start: (...args: unknown[]) => authSessionStartMock(...args) },
@@ -63,15 +70,21 @@ vi.mock('../../src/biometric-auth.js', () => ({
 }));
 
 import { SettingsPage } from '../../src/pages/SettingsPage.js';
+import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 
 describe('SettingsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetPrefCacheForTests();
+    getUserPrefMock.mockResolvedValue(null);
+    saveUserPrefMock.mockResolvedValue(undefined);
     nativeState.value = false;
     listPasskeysMock.mockResolvedValue({ credentials: [] });
   });
 
   afterEach(() => {
+    __resetPrefCacheForTests();
     cleanup();
   });
 
@@ -326,5 +339,151 @@ describe('SettingsPage', () => {
     expect(authSessionArg.url).not.toContain('/api/auth/passkey/native');
     expect(passkeyVerifyBeginMock).not.toHaveBeenCalled();
     expect(startAuthenticationMock).not.toHaveBeenCalled();
+  });
+
+  it('shows bind-email card and requires email verification code for password change when emailAuthEnabled is true', async () => {
+    const apiFetchMock = vi.mocked(apiFetch);
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/email/config') return { emailAuthEnabled: true };
+      if (path === '/api/auth/user/me') return { id: 'u1', username: 'alice', email: null, email_verified: false };
+      if (path === '/api/auth/email/send-code') return { ok: true };
+      if (path === '/api/auth/email/bind') return { ok: true, email: 'alice@example.com', email_verified: true };
+      return { ok: false };
+    });
+    passwordChangeMock.mockResolvedValueOnce(undefined);
+
+    render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const emailCard = await screen.findByTestId('settings-email-card');
+    expect(emailCard).toBeDefined();
+
+    // Bind email
+    fireEvent.input(screen.getByPlaceholderText('settings.email_placeholder'), { target: { value: 'alice@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.send_email_code' }));
+    await waitFor(() => {
+      expect(apiFetchMock).toHaveBeenCalledWith(
+        '/api/auth/email/send-code',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    fireEvent.input(screen.getByPlaceholderText('settings.email_code_placeholder'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.bind_email_btn' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('settings.email_bound_success')).toBeDefined();
+      expect(screen.getByText('alice@example.com')).toBeDefined();
+    });
+    expect(screen.queryByRole('button', { name: 'settings.change_email_btn' })).toBeNull();
+
+    // Now Change Password displays verification code input and passes 3rd emailCode argument
+    fireEvent.input(screen.getByPlaceholderText('settings.old_password'), { target: { value: 'OldPass1!' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.new_password'), { target: { value: 'NewPass2!' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.confirm_password'), { target: { value: 'NewPass2!' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.email_code_placeholder'), { target: { value: '654321' } });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.change_password_btn' }));
+
+    await waitFor(() => {
+      expect(passwordChangeMock).toHaveBeenCalledWith('OldPass1!', 'NewPass2!', '654321');
+    });
+  });
+
+  it('hides Pro extension settings entry when ImcodesPro is absent and triggers openSettings when present', async () => {
+    const view1 = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('pro-extension-settings-card')).toBeNull();
+    expect(screen.queryByText('settings.pro_extension_manage')).toBeNull();
+    view1.unmount();
+
+    const openSettings = vi.fn(async () => ({ opened: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { openSettings } },
+    });
+
+    // When isNative() is false, Pro extension settings stay hidden even if Plugins.ImcodesPro exists.
+    const viewNonNative = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('pro-extension-settings-card')).toBeNull();
+    viewNonNative.unmount();
+
+    nativeState.value = true;
+    try {
+      render(
+        <SettingsPage
+          displayName="Alice"
+          username="alice"
+          hasPassword
+          initialTab="profile"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
+      const manageBtn = screen.getByTestId('pro-extension-manage-btn');
+      expect(manageBtn.textContent).toBe('settings.pro_extension_manage');
+      fireEvent.click(manageBtn);
+      await waitFor(() => expect(openSettings).toHaveBeenCalledOnce());
+    } finally {
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('renders Voice Input auto-dictate preference switch and persists user toggles globally', async () => {
+    getUserPrefMock.mockImplementation(async (key: unknown) => (
+      key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+    ));
+    render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByTestId('settings-voice-input-card');
+    expect(card).toBeTruthy();
+    const toggle = screen.getByTestId('settings-auto-dictate-toggle');
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true));
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
 });

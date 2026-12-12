@@ -70,11 +70,28 @@ describe('process role wiring', () => {
     expect(mark).toBeLessThan(lifecycle.indexOf('await restoreFromStore()'));
   });
 
-  it('restoreTransportSessions and on-demand recovery both refuse in a non-daemon process', () => {
+  it('restoreTransportSessions and on-demand recovery both refuse in a non-daemon process', async () => {
     const manager = read('src/agent/session-manager.ts');
     const restore = manager.slice(manager.indexOf('export async function restoreTransportSessions('));
     expect(restore.slice(0, 1200)).toContain('isNonDaemonProcess()');
+    const ensureWithOutcome = manager.slice(manager.indexOf('export async function ensureTransportRuntimeAvailableWithOutcome('));
+    expect(ensureWithOutcome.slice(0, 1200)).toContain('isNonDaemonProcess()');
     const ensure = manager.slice(manager.indexOf('export async function ensureTransportRuntimeAvailable('));
     expect(ensure.slice(0, 1200)).toContain('isNonDaemonProcess()');
+    const ensurePending = manager.slice(manager.indexOf('export async function ensureTransportRuntimeForPendingResend('));
+    expect(ensurePending.slice(0, 1200)).toContain('isNonDaemonProcess()');
+
+    // Behavioral verification: non-daemon helper/CLI process refuses every recovery path before touching transport.
+    markNonDaemonProcess();
+    const sm = await import('../../src/agent/session-manager.js');
+    await expect(sm.restoreTransportSessions('agy-sdk')).resolves.toBeUndefined();
+    await expect(sm.ensureTransportRuntimeAvailableWithOutcome('deck_non_daemon_probe', { bypassBackoff: true }))
+      .resolves.toEqual({ runtime: undefined, autoHandoffAttempted: false });
+    await expect(sm.ensureTransportRuntimeAvailable('deck_non_daemon_probe', { bypassBackoff: true }))
+      .resolves.toBeUndefined();
+    await expect(sm.ensureTransportRuntimeForPendingResend('deck_non_daemon_probe', {
+      bypassBackoff: true,
+      notifyIfPermanentlyUnbound: true,
+    })).resolves.toBeUndefined();
   });
 });

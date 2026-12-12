@@ -6,7 +6,9 @@
 import { AUDIT_CONVERGENCE_CONTRACT_ID, type AuditSeverity } from '../../../shared/audit-convergence.js';
 import {
   TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
+  TASK_PAIR_AUDITOR_AUTHORITY_RULE,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+  TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
   TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
   TASK_PAIR_INTERSESSION_SEND_RULE,
   TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -176,12 +178,183 @@ export function buildParticipantRecoveryMessage(
   ].join('\n');
 }
 
+const MAX_VERDICT_RELAY_CHARS = 4000;
+const VERDICT_RELAY_TRUNCATED_NOTE = '...(truncated; open the pair Global Task Brief or audit record for full text)';
+
+function clipRelayField(value: string, maxChars: number): { text: string; clipped: boolean } {
+  const normalized = value.trim();
+  if (normalized.length <= maxChars) return { text: normalized, clipped: false };
+  const suffix = '...';
+  return {
+    text: `${normalized.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd()}${suffix}`,
+    clipped: true,
+  };
+}
+
+function formatVerdictRelayLines(pair: TaskPairState, mode: 'rework' | 'pass'): string[] {
+  const verdict = pair.lastVerdict;
+  if (!verdict) return [];
+  const maxTotalChars = mode === 'pass' ? 2000 : MAX_VERDICT_RELAY_CHARS;
+  const contentBudget = Math.max(200, maxTotalChars - VERDICT_RELAY_TRUNCATED_NOTE.length - 1);
+  const summary = verdict.structuredDetails?.summary?.trim() || verdict.auditDetails?.summary?.trim();
+  const reason = verdict.structuredDetails?.reason?.trim() || verdict.auditDetails?.reason?.trim() || verdict.reason?.trim();
+  const findings = verdict.structuredDetails?.findings?.length
+    ? verdict.structuredDetails.findings
+    : (verdict.auditDetails?.findings ?? []);
+  const blockingSet = new Set(pair.blocking.map((lvl) => lvl.toUpperCase()));
+  const selectedFindings = mode === 'pass'
+    ? findings.filter((f) => !f.severity || !blockingSet.has(f.severity.toUpperCase()))
+    : [...findings].sort((a, b) => {
+        const aBlocking = Boolean(a.severity && blockingSet.has(a.severity.toUpperCase()));
+        const bBlocking = Boolean(b.severity && blockingSet.has(b.severity.toUpperCase()));
+        return Number(bBlocking) - Number(aBlocking);
+      });
+
+  let clippedAny = false;
+  const outLines: string[] = [];
+  let usedChars = 0;
+
+  const tryPush = (line: string): boolean => {
+    const cost = (outLines.length > 0 ? 1 : 0) + line.length;
+    if (usedChars + cost > contentBudget) return false;
+    outLines.push(line);
+    usedChars += cost;
+    return true;
+  };
+
+  if (summary) {
+    const { text, clipped } = clipRelayField(summary, 320);
+    clippedAny ||= clipped;
+    if (!tryPush(`Summary: ${text}`)) clippedAny = true;
+  }
+  if (reason && reason !== summary) {
+    const { text, clipped } = clipRelayField(reason, 320);
+    clippedAny ||= clipped;
+    if (!tryPush(`Reason: ${text}`)) clippedAny = true;
+  }
+
+  if (selectedFindings.length > 0) {
+    if (mode === 'pass') tryPush('Non-blocking follow-ups:');
+    const capped = selectedFindings.slice(0, 12);
+    if (selectedFindings.length > capped.length) clippedAny = true;
+
+    // Pass 1: allocate essential header, location, proposal, and invariant lines within budget.
+    const findingBlocks: Array<{ lines: string[]; finding: typeof capped[number] }> = [];
+    for (const f of capped) {
+      const blockLines: string[] = [];
+      const sev = f.severity ? `[${f.severity}] ` : '';
+      const head = clipRelayField(f.summary ?? '', 280);
+      clippedAny ||= head.clipped;
+      const headline = `- ${sev}${head.text}`.trimEnd();
+      if (!tryPush(headline)) {
+        clippedAny = true;
+        break;
+      }
+      blockLines.push(headline);
+      if (f.location) {
+        const loc = clipRelayField(f.location, 220);
+        clippedAny ||= loc.clipped;
+        const line = `  Location: ${loc.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      if (f.proposal) {
+        const prop = clipRelayField(f.proposal, 800);
+        clippedAny ||= prop.clipped;
+        const line = `  Proposal: ${prop.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      if (f.invariant) {
+        const inv = clipRelayField(f.invariant, 240);
+        clippedAny ||= inv.clipped;
+        const line = `  Invariant: ${inv.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      findingBlocks.push({ lines: blockLines, finding: f });
+    }
+
+    // Pass 2: spend remaining budget on Evidence and Trade-offs without ever displacing Proposal/Location.
+    if (findingBlocks.length > 0) {
+      const secondaryLines: string[][] = findingBlocks.map(() => []);
+      for (let i = 0; i < findingBlocks.length; i += 1) {
+        const { finding } = findingBlocks[i]!;
+        for (const [label, raw] of [['Evidence', finding.evidence], ['Trade-offs', finding.tradeoffs]] as const) {
+          if (!raw?.trim()) continue;
+          const remaining = contentBudget - usedChars;
+          if (remaining < 48) {
+            clippedAny = true;
+            continue;
+          }
+          const prefix = `  ${label}: `;
+          const maxField = Math.min(600, remaining - prefix.length - 1);
+          if (maxField < 24) {
+            clippedAny = true;
+            continue;
+          }
+          const { text, clipped } = clipRelayField(raw, maxField);
+          clippedAny ||= clipped;
+          const formatted = `${prefix}${text}`;
+          secondaryLines[i]!.push(formatted);
+          usedChars += 1 + formatted.length;
+        }
+      }
+      if (secondaryLines.some((arr) => arr.length > 0)) {
+        const rebuilt: string[] = [];
+        let cursor = 0;
+        for (const line of outLines) {
+          rebuilt.push(line);
+          const block = findingBlocks[cursor];
+          if (block && line === block.lines[block.lines.length - 1]) {
+            rebuilt.push(...secondaryLines[cursor]!);
+            cursor += 1;
+          }
+        }
+        outLines.splice(0, outLines.length, ...rebuilt);
+      }
+    }
+  } else if (outLines.length === 0) {
+    const rawFallback = (verdict.fullNoticeText ?? verdict.noticeText)?.trim();
+    if (rawFallback) {
+      const { text, clipped } = clipRelayField(rawFallback, contentBudget);
+      clippedAny ||= clipped;
+      outLines.push(...text.split('\n'));
+    }
+  }
+
+  if (clippedAny && outLines.length > 0) {
+    outLines.push(VERDICT_RELAY_TRUNCATED_NOTE);
+  }
+  return outLines;
+}
+
 export function buildReworkNoticeMessage(pair: TaskPairState, counts: TaskPairSeverityCounts): string {
+  const relayLines = formatVerdictRelayLines(pair, 'rework');
+  const verdictLine = relayLines.length > 0
+    ? `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}).`
+    : `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}). Their findings are in their reply to you.`;
   return [
     header(pair),
-    `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}). Their findings are in their reply to you.`,
+    verdictLine,
+    ...relayLines,
     'Fix every blocking finding for its whole class (every affected instance, with a counterexample test), not as a point patch. Non-blocking findings are follow-ups.',
     `Then resend your validation to the auditor and write ${readyMarker(pair)} with the new head; the re-audit checks only the prior blocking classes plus regressions.`,
+    contracts(pair.blocking),
+  ].join('\n');
+}
+
+export function buildPassExecutorNoticeMessage(pair: TaskPairState, counts: TaskPairSeverityCounts): string {
+  const relayLines = formatVerdictRelayLines(pair, 'pass');
+  const auditor = pair.auditor ?? 'auditor';
+  const nextLine = pairHasNoWorktree(pair)
+    ? `Next: summarize your verified results for Brain in your closing reply, then write ${marker('DONE', pair.taskId)} (or wait for Brain's pair_next_round if your brief plans further rounds).`
+    : `Next: commit locally in the pair worktree (never push any branch), report the worktree path and HEAD to Brain, then write ${marker('DONE', pair.taskId)} (or wait for Brain's pair_next_round if your brief plans further rounds).`;
+  return [
+    header(pair),
+    `Auditor ${auditor} returned PASS (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}).`,
+    ...relayLines,
+    nextLine,
     contracts(pair.blocking),
   ].join('\n');
 }
@@ -500,8 +673,10 @@ export { marker as formatTaskPairMarker };
 export function buildNudgeMessage(pair: TaskPairState, side: 'executor' | 'auditor', unresolvedHint?: string): string {
   const lines = [header(pair)];
   if (side === 'auditor') {
-    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, reply to them with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`);
+    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`);
+    lines.push(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
     lines.push(TASK_PAIR_AUDITOR_PROPOSAL_RULE);
+    lines.push(TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE);
     lines.push(TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE);
     const where = materialLine(pair.material);
     if (where) lines.push(where);
@@ -534,8 +709,10 @@ export function buildAuditorHandoffMessage(pair: TaskPairState): string {
   return [
     header(pair),
     `You are now the auditor of this task for executor ${pair.executor} (round ${Math.max(1, pair.round)}; blocking=${pair.blocking.join(',')}).${previous}`,
-    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -576,8 +753,10 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
       `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
       ...nonGitReviewLines(material),
       ...(warning ? [warning] : []),
-      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
+      TASK_PAIR_AUDITOR_AUTHORITY_RULE,
       TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+      TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
       TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
       TASK_PAIR_VALIDATION_REPORT_RULE,
       TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -594,8 +773,10 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
     `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
     `${where}${material.source === 'workspace' ? ' (resolved by the daemon from the executor session)' : ''}`,
     ...(warning ? [warning] : []),
-    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -911,9 +1092,11 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
     TASK_PAIR_TITLE_RULE,
     ...(pair.brief ? [pair.brief] : []),
     pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE
-      ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and write PASS or REWORK with severity counts.`
-      : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and write PASS or REWORK with severity counts.`,
+      ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`
+      : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,

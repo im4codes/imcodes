@@ -246,10 +246,10 @@ export function SharedVoiceSection() {
             gap: 10,
             padding: '10px 12px',
             borderRadius: 8,
-            background: 'rgba(15, 23, 42, 0.45)',
+            background: 'rgba(255, 255, 255, 0.045)',
             border: primaryId === null
               ? '1px solid rgba(56, 189, 248, 0.45)'
-              : '1px solid rgba(148, 163, 184, 0.14)',
+              : '1px solid rgba(255, 255, 255, 0.12)',
           }}
         >
           <div style={{ minWidth: 0 }}>
@@ -303,10 +303,10 @@ export function SharedVoiceSection() {
                   gap: 8,
                   padding: '10px 12px',
                   borderRadius: 8,
-                  background: 'rgba(15, 23, 42, 0.45)',
+                  background: 'rgba(255, 255, 255, 0.045)',
                   border: isPrimary
                     ? '1px solid rgba(56, 189, 248, 0.45)'
-                    : '1px solid rgba(148, 163, 184, 0.14)',
+                    : '1px solid rgba(255, 255, 255, 0.12)',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -551,7 +551,7 @@ export function SharedVoiceSection() {
                 padding: '10px 12px',
                 marginBottom: 10,
                 borderRadius: 8,
-                background: 'rgba(15, 23, 42, 0.55)',
+                background: 'rgba(255, 255, 255, 0.045)',
                 border: '1px solid rgba(56, 189, 248, 0.28)',
               }}
             >
@@ -715,8 +715,8 @@ export function SharedVoiceSection() {
                 style={{
                   padding: '8px 10px',
                   borderRadius: 8,
-                  background: 'rgba(15, 23, 42, 0.35)',
-                  border: '1px solid rgba(148, 163, 184, 0.14)',
+                  background: 'rgba(255, 255, 255, 0.04)',
+                  border: '1px solid rgba(255, 255, 255, 0.10)',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -756,8 +756,8 @@ export function SharedVoiceSection() {
                     gap: 10,
                     padding: '8px 10px',
                     borderRadius: 8,
-                    background: 'rgba(15, 23, 42, 0.4)',
-                    border: '1px solid rgba(148, 163, 184, 0.14)',
+                    background: 'rgba(255, 255, 255, 0.04)',
+                    border: '1px solid rgba(255, 255, 255, 0.10)',
                     flexWrap: 'wrap',
                   }}
                 >

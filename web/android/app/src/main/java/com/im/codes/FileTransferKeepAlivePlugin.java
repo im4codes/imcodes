@@ -18,7 +18,79 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  */
 @CapacitorPlugin(name = "FileTransferKeepAlive")
 public class FileTransferKeepAlivePlugin extends Plugin {
-    private static volatile boolean keepAliveActive = false;
+    interface ForegroundServiceOps {
+        boolean start(@Nullable String title, @Nullable String text);
+
+        void stop();
+    }
+
+    static final class KeepAliveCoordinator {
+        private final Object lock = new Object();
+        private int generation = 0;
+        private boolean active = false;
+
+        int beginStart() {
+            synchronized (lock) {
+                generation += 1;
+                return generation;
+            }
+        }
+
+        boolean completeStartOnUiThread(
+                int startGen,
+                @Nullable String title,
+                @Nullable String text,
+                ForegroundServiceOps ops,
+                @Nullable Runnable onActivatedUi) {
+            synchronized (lock) {
+                if (generation != startGen) {
+                    return false;
+                }
+                boolean started = ops.start(title, text);
+                if (!started) {
+                    active = false;
+                    return false;
+                }
+                active = true;
+                if (onActivatedUi != null) {
+                    onActivatedUi.run();
+                }
+                return true;
+            }
+        }
+
+        void stop(ForegroundServiceOps ops) {
+            synchronized (lock) {
+                generation += 1;
+                active = false;
+                ops.stop();
+            }
+        }
+
+        boolean isActive() {
+            synchronized (lock) {
+                return active;
+            }
+        }
+    }
+
+    private static final KeepAliveCoordinator COORDINATOR = new KeepAliveCoordinator();
+
+    private static ForegroundServiceOps opsFor(@Nullable Context context) {
+        return new ForegroundServiceOps() {
+            @Override
+            public boolean start(@Nullable String title, @Nullable String text) {
+                return context != null && FileTransferForegroundService.start(context, title, text);
+            }
+
+            @Override
+            public void stop() {
+                if (context != null) {
+                    FileTransferForegroundService.stop(context);
+                }
+            }
+        };
+    }
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -31,11 +103,16 @@ public class FileTransferKeepAlivePlugin extends Plugin {
         }
         String title = call.getString("title");
         String text = call.getString("text");
-        keepAliveActive = true;
+        final int startGen = COORDINATOR.beginStart();
+        final ForegroundServiceOps ops = opsFor(context);
 
         Runnable startTask = () -> {
-            resumeWebViewTimers(getBridge());
-            boolean started = FileTransferForegroundService.start(context, title, text);
+            boolean started = COORDINATOR.completeStartOnUiThread(
+                    startGen,
+                    title,
+                    text,
+                    ops,
+                    () -> resumeWebViewTimersIfActive(getBridge()));
             JSObject ret = new JSObject();
             ret.put("started", started);
             call.resolve(ret);
@@ -50,11 +127,7 @@ public class FileTransferKeepAlivePlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
-        keepAliveActive = false;
-        Context context = getContext();
-        if (context != null) {
-            FileTransferForegroundService.stop(context);
-        }
+        COORDINATOR.stop(opsFor(getContext()));
         JSObject ret = new JSObject();
         ret.put("stopped", true);
         call.resolve(ret);
@@ -63,7 +136,7 @@ public class FileTransferKeepAlivePlugin extends Plugin {
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
-        if (!keepAliveActive) {
+        if (!COORDINATOR.isActive()) {
             return;
         }
         Bridge bridge = getBridge();
@@ -75,16 +148,12 @@ public class FileTransferKeepAlivePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        keepAliveActive = false;
-        Context context = getContext();
-        if (context != null) {
-            FileTransferForegroundService.stop(context);
-        }
+        COORDINATOR.stop(opsFor(getContext()));
         super.handleOnDestroy();
     }
 
     public static void resumeWebViewTimersIfActive(@Nullable Bridge bridge) {
-        if (!keepAliveActive) {
+        if (!COORDINATOR.isActive()) {
             return;
         }
         resumeWebViewTimers(bridge);

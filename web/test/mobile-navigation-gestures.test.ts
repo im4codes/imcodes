@@ -138,6 +138,267 @@ describe('mobile-navigation-gestures', () => {
     expect(progressEvents.at(-1)).toBeNull();
   });
 
+  it('triggers distinct edge-triggered haptics across long-press and direct horizontal state transitions, coalesced per frame', () => {
+    vi.useFakeTimers();
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+
+    try {
+      const tracker = new TwoFingerSwipeTracker({ viewportHeight: 844 });
+
+      // 1) Long-press timer reaching long_press_ready without drag must NOT vibrate
+      tracker.onTouchStart({ touches: [{ identifier: 1, clientX: 160, clientY: 300 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Drag past dragStartPx into unarmed step=0 -> medium (20ms) once
+      tracker.onTouchMove({
+        touches: [{ identifier: 1, clientX: 160 + MOBILE_LONG_PRESS_DRAG_START_PX + 4, clientY: 300 }],
+      });
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      // Moving further while staying unarmed in same direction does not repeat
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 196, clientY: 300 }] });
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      // Cross step=1 threshold (56px) -> medium (16ms); staying in step=1 does not repeat
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 224, clientY: 300 }] }); // dx=64
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 230, clientY: 300 }] }); // dx=70
+      expect(vibrate.mock.calls).toEqual([[20], [16]]);
+
+      // Cross step=2 (100px) -> selection (12ms), step=3 (144px) -> selection (12ms)
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 266, clientY: 300 }] }); // dx=106 -> step 2
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 310, clientY: 300 }] }); // dx=150 -> step 3
+      expect(vibrate.mock.calls).toEqual([[20], [16], [12], [12]]);
+
+      // Jitter inside step-3 hysteresis (>= 144 - 8 = 136px) does not buzz
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 298, clientY: 300 }] }); // dx=138 -> still step 3
+      expect(vibrate.mock.calls).toEqual([[20], [16], [12], [12]]);
+
+      // Drop back to step=2 (< 136px) -> selection (12ms)
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 290, clientY: 300 }] }); // dx=130 -> step 2
+      expect(vibrate.mock.calls).toEqual([[20], [16], [12], [12], [12]]);
+
+      // Pull back inside primary threshold (< 48px, step 2 -> 0) -> light (10ms)
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 190, clientY: 300 }] }); // dx=30 -> step 0
+      expect(vibrate.mock.calls).toEqual([[20], [16], [12], [12], [12], [10]]);
+
+      // Change direction while unarmed (right -> up) -> light (10ms), then arm up -> medium (16ms), release -> success (18ms)
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 160, clientY: 270 }] }); // dy=-30 -> up, step 0
+      tracker.onTouchMove({ touches: [{ identifier: 1, clientX: 160, clientY: 230 }] }); // dy=-70 -> up, step 1
+      expect(tracker.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 1, clientX: 160, clientY: 230 }],
+      })).toEqual({ action: 'serverPrev', step: 1 });
+      expect(vibrate.mock.calls).toEqual([[20], [16], [12], [12], [12], [10], [10], [16], [18]]);
+
+      // 2) Single-frame jump from long_press_ready directly to step=2 emits ONLY ONE haptic (20ms), then success on release
+      vibrate.mockClear();
+      tracker.onTouchStart({ touches: [{ identifier: 2, clientX: 160, clientY: 400 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      tracker.onTouchMove({ touches: [{ identifier: 2, clientX: 160, clientY: 280 }] }); // dy=-120 -> step 2
+      expect(vibrate.mock.calls).toEqual([[20]]);
+      expect(tracker.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 2, clientX: 160, clientY: 280 }],
+      })).toEqual({ action: 'serverPrev', step: 2 });
+      expect(vibrate.mock.calls).toEqual([[20], [18]]);
+
+      // 3) Disarmed release, touchcancel, multi-finger lockout, and unavailable direction (maxSteps=0) emit NO commit/arm haptics
+      vibrate.mockClear();
+      tracker.onTouchStart({ touches: [{ identifier: 3, clientX: 160, clientY: 300 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      tracker.onTouchMove({ touches: [{ identifier: 3, clientX: 160, clientY: 270 }] }); // tracking start (20)
+      tracker.onTouchEnd({ touches: [], changedTouches: [{ identifier: 3, clientX: 160, clientY: 270 }] }); // disarmed -> no 18
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      vibrate.mockClear();
+      tracker.onTouchStart({ touches: [{ identifier: 4, clientX: 160, clientY: 300 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      tracker.onTouchMove({ touches: [{ identifier: 4, clientX: 160, clientY: 220 }] }); // tracking start (20)
+      tracker.onTouchCancel(); // cancel -> no 18
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      // F1: Explicit unavailable direction (maxSteps=0) stays completely silent on HUD entry and when jumping from armed -> unavailable
+      vibrate.mockClear();
+      const lockedTracker = new TwoFingerSwipeTracker({
+        viewportHeight: 844,
+        getAvailableSteps: () => 0,
+      });
+      lockedTracker.onTouchStart({ touches: [{ identifier: 5, clientX: 160, clientY: 300 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      lockedTracker.onTouchMove({ touches: [{ identifier: 5, clientX: 180, clientY: 300 }] }); // right maxSteps=0 -> silent
+      lockedTracker.onTouchMove({ touches: [{ identifier: 5, clientX: 250, clientY: 300 }] }); // maxSteps=0 -> silent
+      lockedTracker.onTouchMove({ touches: [{ identifier: 5, clientX: 160, clientY: 210 }] }); // up maxSteps=0 -> silent
+      expect(lockedTracker.evaluateTouchEnd({ touches: [] })).toBeNull();
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Armed HUD jumping to an unavailable axis/direction stays silent, then resumes accurate feedback on return to an available direction
+      vibrate.mockClear();
+      const partialHudTracker = new TwoFingerSwipeTracker({
+        viewportHeight: 844,
+        getAvailableSteps: (dir) => (dir === 'right' ? 2 : 0),
+      });
+      partialHudTracker.onTouchStart({ touches: [{ identifier: 6, clientX: 160, clientY: 300 }] });
+      vi.advanceTimersByTime(MOBILE_LONG_PRESS_MS);
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 180, clientY: 300 }] }); // tracking start right (20)
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 230, clientY: 300 }] }); // arm right step=1 (16)
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 160, clientY: 220 }] }); // jump to up (maxSteps=0) -> silent!
+      expect(vibrate.mock.calls).toEqual([[20], [16]]);
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 180, clientY: 300 }] }); // return to right step=0 -> light (10)
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 230, clientY: 300 }] }); // re-arm right step=1 -> medium (16)
+      partialHudTracker.onTouchMove({ touches: [{ identifier: 6, clientX: 160, clientY: 300 }] }); // center deadzone -> disarm light (10)
+      expect(partialHudTracker.evaluateTouchEnd({ touches: [] })).toBeNull();
+      expect(vibrate.mock.calls).toEqual([[20], [16], [10], [16], [10]]);
+
+      // 4) Direct horizontal swipe inside .chat-view: engage -> arm -> disarm -> flip -> arm -> commit; vertical scroll & maxSteps=0 silent
+      const chatPane = document.createElement('div');
+      chatPane.className = 'chat-view';
+      document.body.appendChild(chatPane);
+
+      const directTracker = new TwoFingerSwipeTracker({
+        viewportWidth: 390,
+        canTrack: () => true,
+        getAvailableSteps: (dir) => (dir === 'up' || dir === 'down' ? 0 : 1),
+      });
+
+      // Normal vertical scroll inside .chat-view -> ZERO haptics
+      vibrate.mockClear();
+      directTracker.onTouchStart({ touches: [{ identifier: 10, clientX: 200, clientY: 300, target: chatPane }] });
+      directTracker.onTouchMove({ touches: [{ identifier: 10, clientX: 200, clientY: 200, target: chatPane }] });
+      directTracker.evaluateTouchEnd({ touches: [], changedTouches: [{ identifier: 10, clientX: 200, clientY: 200, target: chatPane }] });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Unavailable horizontal target -> ZERO haptics
+      const blockedDirect = new TwoFingerSwipeTracker({
+        viewportWidth: 390,
+        getAvailableSteps: () => 0,
+      });
+      blockedDirect.onTouchStart({ touches: [{ identifier: 11, clientX: 280, clientY: 300, target: chatPane }] });
+      blockedDirect.onTouchMove({ touches: [{ identifier: 11, clientX: 120, clientY: 300, target: chatPane }] });
+      blockedDirect.evaluateTouchEnd({ touches: [], changedTouches: [{ identifier: 11, clientX: 120, clientY: 300, target: chatPane }] });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Armed direct_horizontal jumping to unavailable opposite direction stays silent; center deadzone still disarms
+      vibrate.mockClear();
+      const oneWayDirect = new TwoFingerSwipeTracker({
+        viewportWidth: 390,
+        directSwipeThresholdPx: 110,
+        getAvailableSteps: (dir) => (dir === 'right' ? 1 : 0), // only swipe left -> tabNext available
+      });
+      oneWayDirect.onTouchStart({ touches: [{ identifier: 16, clientX: 200, clientY: 300, target: chatPane }] });
+      oneWayDirect.onTouchMove({ touches: [{ identifier: 16, clientX: 170, clientY: 300, target: chatPane }] }); // engage tabNext (10)
+      oneWayDirect.onTouchMove({ touches: [{ identifier: 16, clientX: 80, clientY: 300, target: chatPane }] }); // arm tabNext (16)
+      oneWayDirect.onTouchMove({ touches: [{ identifier: 16, clientX: 280, clientY: 300, target: chatPane }] }); // unavailable tabPrev -> silent!
+      expect(vibrate.mock.calls).toEqual([[10], [16]]);
+      oneWayDirect.onTouchMove({ touches: [{ identifier: 16, clientX: 80, clientY: 300, target: chatPane }] }); // re-arm tabNext (16)
+      oneWayDirect.onTouchMove({ touches: [{ identifier: 16, clientX: 200, clientY: 300, target: chatPane }] }); // center deadzone -> disarm light (10)
+      expect(oneWayDirect.evaluateTouchEnd({ touches: [] })).toBeNull();
+      expect(vibrate.mock.calls).toEqual([[10], [16], [16], [10]]);
+
+      // F2: Direct horizontal 8px hysteresis prevents oscillation at threshold=110 (111->109->111->109->111), disarms once <102, drops hysteresis on flip
+      vibrate.mockClear();
+      const hystProgress: Array<MobileNavigationGestureProgress | null> = [];
+      const hystDirect = new TwoFingerSwipeTracker({
+        viewportWidth: 390,
+        directSwipeThresholdPx: 110,
+        getAvailableSteps: () => 1,
+        onProgress: (p) => hystProgress.push(p),
+      });
+      hystDirect.onTouchStart({ touches: [{ identifier: 17, clientX: 300, clientY: 300, target: chatPane }] });
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 189, clientY: 300, target: chatPane }] }); // dx=-111 -> armed (16)
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 191, clientY: 300, target: chatPane }] }); // dx=-109 (>=102) -> stays armed, silent
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 189, clientY: 300, target: chatPane }] }); // dx=-111 -> stays armed, silent
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 191, clientY: 300, target: chatPane }] }); // dx=-109 -> stays armed, silent
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 189, clientY: 300, target: chatPane }] }); // dx=-111 -> stays armed, silent
+      expect(hystProgress.at(-1)?.armed).toBe(true);
+      expect(vibrate.mock.calls).toEqual([[16]]);
+
+      // Pull below exit threshold (110 - 8 = 102) -> disarms once (light 10); micro-jitter back to 105 stays unarmed (needs 110)
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 199, clientY: 300, target: chatPane }] }); // dx=-101 -> disarm (10)
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 195, clientY: 300, target: chatPane }] }); // dx=-105 -> stays unarmed
+      expect(hystProgress.at(-1)?.armed).toBe(false);
+      expect(vibrate.mock.calls).toEqual([[16], [10]]);
+
+      // Re-arm at 111 -> medium (16), then release inside hysteresis band at 105 -> commits tabNext + success (18)
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 189, clientY: 300, target: chatPane }] }); // dx=-111 -> arm (16)
+      hystDirect.onTouchMove({ touches: [{ identifier: 17, clientX: 195, clientY: 300, target: chatPane }] }); // dx=-105 -> still armed
+      expect(hystProgress.at(-1)?.armed).toBe(true);
+      expect(hystDirect.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 17, clientX: 195, clientY: 300, target: chatPane }],
+      })).toEqual({ action: 'tabNext', step: 1 });
+      expect(vibrate.mock.calls).toEqual([[16], [10], [16], [18]]);
+
+      // Direction flip from armed left (-115) to right (+105 < 110) immediately drops hysteresis (unarmed), only arms at >=110 (+111)
+      vibrate.mockClear();
+      hystDirect.onTouchStart({ touches: [{ identifier: 18, clientX: 200, clientY: 300, target: chatPane }] });
+      hystDirect.onTouchMove({ touches: [{ identifier: 18, clientX: 85, clientY: 300, target: chatPane }] }); // dx=-115 -> armed tabNext (16)
+      hystDirect.onTouchMove({ touches: [{ identifier: 18, clientX: 305, clientY: 300, target: chatPane }] }); // dx=+105 -> flipped from armed to unarmed tabPrev -> light disarm (10)
+      expect(hystProgress.at(-1)).toMatchObject({ swipeAction: 'tabPrev', armed: false, step: 0 });
+      hystDirect.onTouchMove({ touches: [{ identifier: 18, clientX: 311, clientY: 300, target: chatPane }] }); // dx=+111 -> armed tabPrev (16)
+      expect(hystProgress.at(-1)).toMatchObject({ swipeAction: 'tabPrev', armed: true, step: 1 });
+      expect(hystDirect.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 18, clientX: 311, clientY: 300, target: chatPane }],
+      })).toEqual({ action: 'tabPrev', step: 1 });
+      expect(vibrate.mock.calls).toEqual([[16], [10], [16], [18]]);
+
+      // Full direct horizontal lifecycle: engage (10) -> arm (16) -> disarm (10) -> flip unarmed (12) -> arm (16) -> commit (18)
+      vibrate.mockClear();
+      directTracker.onTouchStart({ touches: [{ identifier: 12, clientX: 200, clientY: 300, target: chatPane }] });
+      directTracker.onTouchMove({ touches: [{ identifier: 12, clientX: 170, clientY: 300, target: chatPane }] }); // dx=-30 -> engage light (10)
+      directTracker.onTouchMove({ touches: [{ identifier: 12, clientX: 80, clientY: 300, target: chatPane }] }); // dx=-120 -> arm medium (16)
+      directTracker.onTouchMove({ touches: [{ identifier: 12, clientX: 140, clientY: 300, target: chatPane }] }); // dx=-60 -> disarm light (10)
+      directTracker.onTouchMove({ touches: [{ identifier: 12, clientX: 240, clientY: 300, target: chatPane }] }); // dx=+40 -> flip tabPrev selection (12)
+      directTracker.onTouchMove({ touches: [{ identifier: 12, clientX: 320, clientY: 300, target: chatPane }] }); // dx=+120 -> arm medium (16)
+      expect(directTracker.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 12, clientX: 320, clientY: 300, target: chatPane }],
+      })).toEqual({ action: 'tabPrev', step: 1 });
+      expect(vibrate.mock.calls).toEqual([[10], [16], [10], [12], [16], [18]]);
+
+      // Single-frame jump straight into armed direct_horizontal emits ONLY ONE medium (16ms), then success (18ms) on release
+      vibrate.mockClear();
+      directTracker.onTouchStart({ touches: [{ identifier: 13, clientX: 280, clientY: 300, target: chatPane }] });
+      directTracker.onTouchMove({ touches: [{ identifier: 13, clientX: 140, clientY: 300, target: chatPane }] }); // dx=-140 -> armed immediately
+      expect(vibrate.mock.calls).toEqual([[16]]);
+      expect(directTracker.evaluateTouchEnd({
+        touches: [],
+        changedTouches: [{ identifier: 13, clientX: 140, clientY: 300, target: chatPane }],
+      })).toEqual({ action: 'tabNext', step: 1 });
+      expect(vibrate.mock.calls).toEqual([[16], [18]]);
+
+      // Safe no-op when navigator.vibrate is missing or throws
+      Object.defineProperty(navigator, 'vibrate', {
+        configurable: true,
+        value: () => { throw new Error('blocked'); },
+      });
+      expect(() => {
+        directTracker.onTouchStart({ touches: [{ identifier: 14, clientX: 280, clientY: 300, target: chatPane }] });
+        directTracker.onTouchMove({ touches: [{ identifier: 14, clientX: 140, clientY: 300, target: chatPane }] });
+        directTracker.evaluateTouchEnd({
+          touches: [],
+          changedTouches: [{ identifier: 14, clientX: 140, clientY: 300, target: chatPane }],
+        });
+      }).not.toThrow();
+
+      Object.defineProperty(navigator, 'vibrate', { configurable: true, value: undefined });
+      expect(() => {
+        directTracker.onTouchStart({ touches: [{ identifier: 15, clientX: 280, clientY: 300, target: chatPane }] });
+        directTracker.onTouchMove({ touches: [{ identifier: 15, clientX: 140, clientY: 300, target: chatPane }] });
+        directTracker.evaluateTouchEnd({
+          touches: [],
+          changedTouches: [{ identifier: 15, clientX: 140, clientY: 300, target: chatPane }],
+        });
+      }).not.toThrow();
+    } finally {
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
   it('tracks multi-level steps horizontally (max 3) and vertically (3 default, 4 at >=740px, 5 at >=800px)', () => {
     vi.useFakeTimers();
     const runDrag = (viewportHeight: number, dx: number, dy: number, availableSteps?: number) => {
@@ -337,6 +598,21 @@ describe('mobile-navigation-gestures', () => {
     const input = document.createElement('textarea');
     document.body.appendChild(input);
     expect(canHandleMobileNavigationGesture(input, { isMobile: true, document })).toBe(false);
+    input.remove();
+
+    const serverBar = document.createElement('div');
+    serverBar.className = 'mobile-server-bar';
+    const serverBtn = document.createElement('button');
+    serverBtn.className = 'mobile-server-btn';
+    const latency = document.createElement('span');
+    latency.className = 'mobile-server-latency';
+    serverBtn.appendChild(latency);
+    serverBar.appendChild(serverBtn);
+    document.body.appendChild(serverBar);
+    expect(canHandleMobileNavigationGesture(latency, { isMobile: true, document })).toBe(false);
+    expect(canHandleMobileNavigationGesture(serverBtn, { isMobile: true, document })).toBe(false);
+    expect(canHandleMobileNavigationGesture(mainTarget, { isMobile: true, document })).toBe(true);
+    serverBar.remove();
   });
 
   it('attaches capture listeners only when isMobile is true and stays resilient to child stopPropagation', () => {
@@ -870,6 +1146,56 @@ describe('mobile-navigation-gestures', () => {
     dispatchTouch(pane, 'touchend', []);
     expect(actions).toEqual([]);
     expect(progressLog).toEqual([]);
+    detach();
+  });
+
+  it('yields left-edge chat touches reserved by shouldYieldTouchStart while keeping non-edge swipe and long-press active', () => {
+    vi.useFakeTimers();
+    const pane = document.createElement('div');
+    pane.className = 'chat-view';
+    const msg = document.createElement('div');
+    msg.className = 'chat-assistant';
+    pane.appendChild(msg);
+    document.body.appendChild(pane);
+
+    const actions: Array<{ action: MobileNavigationAction; step: number }> = [];
+    const progressLog: Array<MobileNavigationGestureProgress | null> = [];
+    const detach = attachMobileNavigationGestures({
+      isMobile: true,
+      viewportWidth: 390,
+      getAvailableSteps: () => 2,
+      shouldYieldTouchStart: (event) => {
+        const first = event.touches[0];
+        return Boolean(first && first.clientX <= 44);
+      },
+      onAction: (action, step) => actions.push({ action, step }),
+      onProgress: (p) => progressLog.push(p),
+    });
+
+    // Reserved 44pt left-edge drags (x = 14 and x = 38) in .chat-view must neither switch tabs nor emit HUD progress
+    for (const edgeX of [14, 38]) {
+      dispatchTouch(msg, 'touchstart', [{ identifier: edgeX, clientX: edgeX, clientY: 260, target: msg }]);
+      vi.advanceTimersByTime(420);
+      const edgeMove = dispatchTouch(msg, 'touchmove', [{ identifier: edgeX, clientX: 160, clientY: 260, target: msg }]);
+      expect(edgeMove.defaultPrevented).toBe(false);
+      dispatchTouch(msg, 'touchend', []);
+    }
+    expect(actions).toEqual([]);
+    expect(progressLog).toEqual([]);
+
+    // Non-edge direct swipe inside .chat-view still switches tabs cleanly
+    dispatchTouch(msg, 'touchstart', [{ identifier: 2, clientX: 70, clientY: 260, target: msg }]);
+    vi.advanceTimersByTime(40);
+    dispatchTouch(msg, 'touchmove', [{ identifier: 2, clientX: 210, clientY: 260, target: msg }]);
+    dispatchTouch(msg, 'touchend', []);
+    expect(actions).toEqual([{ action: 'tabPrev', step: 1 }]);
+
+    // Overlay .global-task-mode-overlay blocks mobile navigation gestures
+    const overlay = document.createElement('div');
+    overlay.className = 'global-task-mode-overlay';
+    document.body.appendChild(overlay);
+    expect(canHandleMobileNavigationGesture(msg, { isMobile: true, document })).toBe(false);
+    overlay.remove();
     detach();
   });
 });

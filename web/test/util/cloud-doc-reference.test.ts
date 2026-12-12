@@ -156,4 +156,28 @@ describe('cloud-doc-reference helpers', () => {
     expect(tricky).toBe('帮我看下[CloudDoc: R&D [Draft 方案.docx | id=doc_rd] ');
     expect(matchInlineCloudDocTrigger(tricky)).toBeNull();
   });
+
+  it('matches and replaces fullwidth ＆ (\\uFF06) while rejecting ＆＆, &＆, ＆&, and ASCII-adjacent ＆', () => {
+    expect(matchInlineCloudDocTrigger('＆')).toBe('');
+    expect(matchInlineCloudDocTrigger('＆方案')).toBe('方案');
+    expect(matchInlineCloudDocTrigger('看看 ＆方案')).toBe('方案');
+    expect(matchInlineCloudDocTrigger('帮我看下＆方案')).toBe('方案');
+    expect(matchInlineCloudDocTrigger('请参考，＆架构设计.md')).toBe('架构设计.md');
+
+    expect(matchInlineCloudDocTrigger('＆＆')).toBeNull();
+    expect(matchInlineCloudDocTrigger('&＆')).toBeNull();
+    expect(matchInlineCloudDocTrigger('＆&')).toBeNull();
+    expect(matchInlineCloudDocTrigger('看看＆＆方案')).toBeNull();
+    expect(matchInlineCloudDocTrigger('R＆D')).toBeNull();
+    expect(matchInlineCloudDocTrigger('a＆b')).toBeNull();
+    expect(matchInlineCloudDocTrigger('＆ ')).toBeNull();
+    expect(matchInlineCloudDocTrigger('＆方案 ')).toBeNull();
+
+    expect(replaceInlineCloudDocTrigger('＆方案', { id: 'doc_1', name: '方案.md' }))
+      .toBe('[CloudDoc: 方案.md | id=doc_1] ');
+    expect(replaceInlineCloudDocTrigger('看看 ＆方案', { id: 'doc_1', name: '方案.md' }))
+      .toBe('看看 [CloudDoc: 方案.md | id=doc_1] ');
+    expect(replaceInlineCloudDocTrigger('帮我看下＆方案', { id: 'doc_1', name: '方案.md' }))
+      .toBe('帮我看下[CloudDoc: 方案.md | id=doc_1] ');
+  });
 });

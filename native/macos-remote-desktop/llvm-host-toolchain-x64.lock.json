@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "hostOs": "darwin",
+  "hostArch": "x86_64",
+  "clangRevision": "llvmorg-23-init-19482-g53d18800-1",
+  "url": "https://commondatastorage.googleapis.com/chromium-browser-clang/Mac/clang-llvmorg-23-init-19482-g53d18800-1.tar.xz",
+  "sha256": "84b3934db2fb3c2e657d4a783a83ca6d2facaf598991490ae8ab712fcb03224b",
+  "size": 56083264
+}

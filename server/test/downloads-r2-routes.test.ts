@@ -576,7 +576,7 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     }
   });
 
-  it('skips drifted, missing, or timed-out R2 live manifests (falling back to Tier 2 GitHub or Tier 3 origin), coalesces concurrent checks, and caches TTLs cleanly', async () => {
+  it('matches only the R2 release version, coalesces concurrent checks, and caches errors and successful versions', async () => {
     const dir = makeTempDir('imcodes-r2-drift-');
     const serverVersion = '2026.11.7114-dev.7008';
     const { pkgBytes, linuxRdBytes, manifest: serverManifest } = writeDesktopAndRdFixtures(dir, serverVersion);
@@ -651,14 +651,15 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     invalidateR2ReleaseManifestCache();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-24T10:00:00Z'));
-    let concurrentFetchCount = 0;
+    let signal: AbortSignal | null | undefined;
     let releaseManifestFetch!: (res: Response) => void;
-    setR2ManifestFetchForTests(vi.fn(async () => {
-      concurrentFetchCount += 1;
+    const concurrentFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      signal = init?.signal;
       return await new Promise<Response>((resolve) => {
         releaseManifestFetch = resolve;
       });
-    }) as unknown as typeof fetch);
+    });
+    setR2ManifestFetchForTests(concurrentFetch);
 
     const pending30 = Promise.all(
       Array.from({ length: 30 }, () => resolveControlledNodeExternalArtifact(dir, {}, {
@@ -671,11 +672,16 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       })),
     );
     await vi.waitFor(() => {
-      expect(concurrentFetchCount).toBe(1);
+      expect(concurrentFetch).toHaveBeenCalledTimes(1);
     });
-    releaseManifestFetch(new Response(JSON.stringify(serverManifest), { status: 200 }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(signal?.aborted).toBe(false);
+    releaseManifestFetch(Response.json({ version: serverVersion }));
     const results30 = await pending30;
-    expect(concurrentFetchCount).toBe(1);
+    expect(concurrentFetch).toHaveBeenCalledExactlyOnceWith(
+      `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/dev/release-artifacts-manifest.json`,
+      expect.objectContaining({ method: 'GET' }),
+    );
     for (const r of results30) {
       expect(r?.tier).toBe('r2');
     }
@@ -690,19 +696,35 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       sizeBytes: linuxRdBytes.length,
       version: serverVersion,
     }))?.tier).toBe('r2');
-    expect(concurrentFetchCount).toBe(1);
+    expect(concurrentFetch).toHaveBeenCalledTimes(1);
+
+    // Stale per-asset rows are ignored. The destination and identity come from the shipped manifest.
+    setR2ManifestFetchForTests(async () => Response.json({ ...driftedManifest, version: serverVersion }));
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toEqual({
+      tier: 'r2',
+      url: `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+
+    setR2ManifestFetchForTests(async () => Response.json({ ...serverManifest, version: undefined }));
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toBeNull();
 
     // 3. Unreachable/404 R2 fails open to Tier 3 without hanging, caches negative for 15s, and USE_R2_ARTIFACT=false skips R2 fetch entirely.
-    setR2ManifestFetchForTests(vi.fn(async () => new Response('not found', { status: 404 })) as unknown as typeof fetch);
-    const notFoundResult = await resolveControlledNodeExternalArtifact(dir, {}, {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
-      os: 'linux',
-      arch: 'x64',
-      sha256: sha256(linuxRdBytes),
-      sizeBytes: linuxRdBytes.length,
-      version: serverVersion,
-    });
-    expect(notFoundResult).toBeNull();
+    const notFoundFetch = vi.fn<typeof fetch>(async () => new Response('not found', { status: 404 }));
+    setR2ManifestFetchForTests(notFoundFetch);
+    const customEnv = {
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.example.com',
+      R2_ACCOUNT_ID: 'b'.repeat(32),
+      R2_BUCKET: 'release-fixture',
+      R2_ACCESS_KEY_ID: 'fixture-access-id',
+      R2_SECRET_ACCESS_KEY: 'fixture-secret',
+    };
+    expect(await resolveControlledNodeExternalArtifact(dir, customEnv, rdEntry)).toBeNull();
+    expect(await resolveControlledNodeExternalArtifact(dir, customEnv, rdEntry)).toBeNull();
+    expect(notFoundFetch).toHaveBeenCalledExactlyOnceWith(
+      'https://cdn.example.com/dev/release-artifacts-manifest.json',
+      expect.objectContaining({ method: 'GET' }),
+    );
 
     const optOutFetch = vi.fn(async () => {
       throw new Error('should_not_fetch_when_r2_disabled');
@@ -718,18 +740,529 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     })).toBeNull();
     expect(optOutFetch).not.toHaveBeenCalled();
 
-    // Network/timeout failure also falls back cleanly to Tier 3.
+    let started!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+    const timedFetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      started();
+    }));
+    setR2ManifestFetchForTests(timedFetch);
+    const timed = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+    await requestStarted;
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(timedFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await timed).toBeNull();
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toBeNull();
+    expect(timedFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports ?resolve=json on /api/downloads/latest/:target for redirects, local streams, and 404s without altering default responses', async () => {
+    const dir = makeTempDir('imcodes-downloads-resolve-json-');
+    const version = '2026.11.7088';
+    const { pkgBytes, manifest } = writeDesktopAndRdFixtures(dir, version);
+    setR2ManifestFetchForTests(async () => new Response(JSON.stringify(manifest), { status: 200 }));
+
+    const makeAppWithEnv = (extraEnv: Partial<Env>) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.imcodes.example',
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases',
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => dir));
+      return app;
+    };
+
+    const expectedMacUrl = `https://cdn.imcodes.example/releases/master/imcodes-desktop-${version}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`;
+    const r2App = makeAppWithEnv({});
+    const macResolveRes = await r2App.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(macResolveRes.status).toBe(200);
+    expect(macResolveRes.headers.get('location')).toBeNull();
+    expect(await macResolveRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: expectedMacUrl,
+    });
+
+    const androidResolveRes = await r2App.request('/api/downloads/latest/android-with-fcm?resolve=json');
+    expect(androidResolveRes.status).toBe(200);
+    expect(await androidResolveRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://cdn.imcodes.example/releases/master/android/imcodes-with-fcm-latest.apk',
+    });
+
+    const crossChannelDefault = await r2App.request('/api/downloads/latest/desktop-win?channel=dev');
+    expect(crossChannelDefault.status).toBe(302);
+    const crossChannelResolveRes = await r2App.request('/api/downloads/latest/desktop-win?channel=dev&resolve=json');
+    expect(crossChannelResolveRes.status).toBe(200);
+    expect(await crossChannelResolveRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: crossChannelDefault.headers.get('location'),
+    });
+
+    // Default (no resolve=json) still returns 302
+    const macDefaultRes = await r2App.request('/api/downloads/latest/desktop-mac');
+    expect(macDefaultRes.status).toBe(302);
+    expect(macDefaultRes.headers.get('location')).toBe(expectedMacUrl);
+
+    // Local verified stream mode returns mode: 'stream', closes handle, and still streams normally on regular GET
+    const localApp = makeAppWithEnv({ USE_R2_ARTIFACT: 'false' });
+    const localResolveRes = await localApp.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(localResolveRes.status).toBe(200);
+    expect(await localResolveRes.json()).toEqual({
+      ok: true,
+      mode: 'stream',
+      url: null,
+    });
+
+    const localStreamRes = await localApp.request('/api/downloads/latest/desktop-mac');
+    expect(localStreamRes.status).toBe(200);
+    expect(localStreamRes.headers.get('content-type')).toBe('application/octet-stream');
+    expect(Buffer.from(await localStreamRes.arrayBuffer())).toEqual(pkgBytes);
+
+    // Unknown target returns 404 even with resolve=json
+    const missingRes = await localApp.request('/api/downloads/latest/unknown-target?resolve=json');
+    expect(missingRes.status).toBe(404);
+  });
+
+  it('serves GET /api/downloads/android/manifest with channel selection, backward-compat versionCode, caching, and safe errors', async () => {
+    const dir = makeTempDir('imcodes-downloads-android-manifest-');
+    writeDesktopAndRdFixtures(dir, '2026.11.7099-dev.1');
+
+    const withFcmHash = sha256('with-fcm-apk');
+    const withoutFcmHash = sha256('without-fcm-apk');
+    let fetchCount = 0;
+    const fetchedUrls: string[] = [];
+    setR2ManifestFetchForTests(async (input) => {
+      fetchCount += 1;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('/dev/android/latest.json')) {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-dev-123',
+          version: '1.2',
+          versionCode: 5,
+          branch: 'dev',
+          updatedAt: '2026-12-03T10:00:00.000Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+          },
+        }), { status: 200 });
+      }
+      if (url.includes('/master/android/latest.json')) {
+        // Older CI manifest without versionCode must stay schemaVersion=1 compatible
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'v1.1.0',
+          version: '1.1',
+          branch: 'master',
+          updatedAt: '2026-12-01T10:00:00.000Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 111111 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 222222 },
+          },
+        }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const makeApp = (extraEnv: Partial<Env> = {}) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.imcodes.example',
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases',
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => dir));
+      return app;
+    };
+
+    const app = makeApp();
+    // Default channel comes from server version (-dev.1 -> dev)
+    const devRes = await app.request('/api/downloads/android/manifest');
+    expect(devRes.status).toBe(200);
+    expect(devRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(devRes.headers.get('x-imcodes-release-channel')).toBe('dev');
+    expect(await devRes.json()).toEqual({
+      schemaVersion: 1,
+      version: '1.2',
+      versionCode: 5,
+      tag: 'android-dev-123',
+      updatedAt: '2026-12-03T10:00:00.000Z',
+      variants: {
+        withFcm: {
+          sha256: withFcmHash,
+          sizeBytes: 123456,
+          downloadPath: '/api/downloads/latest/android-with-fcm',
+        },
+        withoutFcm: {
+          sha256: withoutFcmHash,
+          sizeBytes: 234567,
+          downloadPath: '/api/downloads/latest/android-without-fcm',
+        },
+      },
+    });
+
+    // Cached repeat within 60s should not hit R2 again, while preserving explicit ?channel=dev downloadPath
+    const devExplicitRes = await app.request('/api/downloads/android/manifest?channel=dev');
+    expect(devExplicitRes.status).toBe(200);
+    const devExplicitBody = await devExplicitRes.json();
+    expect(devExplicitBody.variants.withFcm.downloadPath).toBe('/api/downloads/latest/android-with-fcm?channel=dev');
+    expect(devExplicitBody.variants.withoutFcm.downloadPath).toBe('/api/downloads/latest/android-without-fcm?channel=dev');
+    expect(fetchCount).toBe(1);
+
+    // Explicit ?channel=master returns legacy manifest without versionCode
+    const masterRes = await app.request('/api/downloads/android/manifest?channel=master');
+    expect(masterRes.status).toBe(200);
+    expect(await masterRes.json()).toEqual({
+      schemaVersion: 1,
+      version: '1.1',
+      tag: 'v1.1.0',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+      variants: {
+        withFcm: {
+          sha256: withFcmHash,
+          sizeBytes: 111111,
+          downloadPath: '/api/downloads/latest/android-with-fcm?channel=master',
+        },
+        withoutFcm: {
+          sha256: withoutFcmHash,
+          sizeBytes: 222222,
+          downloadPath: '/api/downloads/latest/android-without-fcm?channel=master',
+        },
+      },
+    });
+    expect(fetchedUrls).toEqual([
+      'https://cdn.imcodes.example/releases/dev/android/latest.json',
+      'https://cdn.imcodes.example/releases/master/android/latest.json',
+    ]);
+
+    // Invalid channel rejected with 400
+    const badRes = await app.request('/api/downloads/android/manifest?channel=nightly');
+    expect(badRes.status).toBe(400);
+
+    // R2 disabled -> safe 503 with channel, without fallbackManifestUrl
+    const disabledApp = makeApp({ USE_R2_ARTIFACT: 'false' });
+    const disabledRes = await disabledApp.request('/api/downloads/android/manifest');
+    expect(disabledRes.status).toBe(503);
+    expect(await disabledRes.json()).toEqual({ error: 'manifest_unavailable', channel: 'dev' });
+
+    // Malformed upstream manifest -> safe 503 including channel + fallbackManifestUrl without leaking details
+    setR2ManifestFetchForTests(async () => new Response('{invalid', { status: 200 }));
+    const malformedRes = await app.request('/api/downloads/android/manifest?channel=master');
+    expect(malformedRes.status).toBe(503);
+    expect(await malformedRes.json()).toEqual({
+      error: 'manifest_unavailable',
+      channel: 'master',
+      fallbackManifestUrl: 'https://cdn.imcodes.example/releases/master/android/latest.json',
+    });
+
+    // Upstream timeout with default dl.im.codes base URL -> 503 with channel + https://dl.im.codes fallbackManifestUrl
+    const defaultR2App = new Hono<{ Bindings: Env }>();
+    defaultR2App.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {};
+      await next();
+    });
+    defaultR2App.route('/api/downloads', createDownloadsRoutes(() => dir));
+    setR2ManifestFetchForTests(async () => {
+      throw new Error('connect ETIMEDOUT');
+    });
+    const timeoutRes = await defaultR2App.request('/api/downloads/android/manifest');
+    expect(timeoutRes.status).toBe(503);
+    expect(await timeoutRes.json()).toEqual({
+      error: 'manifest_unavailable',
+      channel: 'dev',
+      fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+    });
+
+    // Stale-while-error: expired cached ok manifest serves stale on network/timeout error, but 404 still returns 404
+    vi.useFakeTimers();
+    let mode: 'ok' | 'timeout' | 'not_found' = 'ok';
+    setR2ManifestFetchForTests(async () => {
+      if (mode === 'timeout') throw new Error('ETIMEDOUT');
+      if (mode === 'not_found') return new Response('missing', { status: 404 });
+      return new Response(JSON.stringify({
+        schemaVersion: 1,
+        tag: 'android-dev-stale',
+        version: '1.3',
+        versionCode: 6,
+        updatedAt: '2026-12-03T10:00:00.000Z',
+        files: {
+          withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+          withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+        },
+      }), { status: 200 });
+    });
+    expect((await defaultR2App.request('/api/downloads/android/manifest?channel=dev')).status).toBe(200);
+    await vi.advanceTimersByTimeAsync(61_000);
+    mode = 'timeout';
+    const staleRes = await defaultR2App.request('/api/downloads/android/manifest?channel=dev');
+    expect(staleRes.status).toBe(200);
+    expect((await staleRes.json()).version).toBe('1.3');
+    await vi.advanceTimersByTimeAsync(16_000);
+    mode = 'not_found';
+    const staleClearedOn404 = await defaultR2App.request('/api/downloads/android/manifest?channel=dev');
+    expect(staleClearedOn404.status).toBe(404);
+    expect(await staleClearedOn404.json()).toEqual({ error: 'not_found' });
+    vi.useRealTimers();
+
+    // Missing upstream manifest (404) -> 404
+    setR2ManifestFetchForTests(async () => new Response('not found', { status: 404 }));
+    const notFoundRes = await app.request('/api/downloads/android/manifest?channel=dev');
+    expect(notFoundRes.status).toBe(404);
+    expect(await notFoundRes.json()).toEqual({ error: 'not_found' });
+
+    // Real buildApp exposes X-IMCodes-Release-Channel in CORS Access-Control-Expose-Headers for native Android WebView
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = 'https://cdn.imcodes.example';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX = 'releases';
+    const corsApp = buildApp({
+      DB: { queryOne: async () => null, execute: async () => ({ changes: 1 }) } as never,
+      JWT_SIGNING_KEY: 'test-signing-key-32-bytes-minimum',
+      BOT_ENCRYPTION_KEY: '0'.repeat(32),
+      SERVER_URL: 'https://app.im.codes',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'test',
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.imcodes.example',
+      CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases',
+    } as never);
+    setR2ManifestFetchForTests(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      tag: 'android-v1.9',
+      version: '1.9',
+      versionCode: 10,
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      files: {
+        withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+        withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+      },
+    }), { status: 200 }));
+    const corsRes = await corsApp.request('/api/downloads/android/manifest?channel=master', {
+      headers: { Origin: 'https://localhost' },
+    });
+    expect(corsRes.status).toBe(200);
+    expect(corsRes.headers.get('access-control-allow-origin')).toBe('https://localhost');
+    expect(corsRes.headers.get('x-imcodes-release-channel')).toBe('master');
+    expect((corsRes.headers.get('access-control-expose-headers') ?? '').toLowerCase()).toContain('x-imcodes-release-channel');
+  });
+
+  it('returns direct R2 manifest descriptors on ?resolve=json without 10s stalls when the server cannot reach dl.im.codes', async () => {
+    const dir = makeTempDir('imcodes-downloads-r2-unreachable-');
+    const devVersion = '2026.11.7114-dev.7008';
+    const { manifest } = writeDesktopAndRdFixtures(dir, devVersion);
+    // Simulate production Docker image where local desktop installers are excluded from disk.
+    for (const rel of [
+      manifest.artifacts['desktop-installer-pkg:mac:arm64'].relativePath,
+      manifest.artifacts['desktop-installer-pkg:mac:x64'].relativePath,
+      manifest.artifacts['desktop-installer-exe:win:x64'].relativePath,
+      manifest.artifacts['desktop-installer-deb:linux:x64'].relativePath,
+      manifest.artifacts['desktop-installer-sh:linux:x64'].relativePath,
+    ]) {
+      rmSync(join(dir, rel), { force: true });
+    }
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-11T10:00:00Z'));
+    let started!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { started = resolve; });
+    const stalledR2Fetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      started();
+    }));
+    setR2ManifestFetchForTests(stalledR2Fetch);
+
+    const makeAppWithEnv = (extraEnv: Partial<Env> = {}) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => dir));
+      return app;
+    };
+
+    const app = makeAppWithEnv();
+    const firstPending = app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    await fetchStarted;
+    // Desktop route wait budget resolves at 1,000ms without waiting 10,000ms or cancelling the shared 10s R2 fetch.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const firstRes = await firstPending;
+    expect(firstRes.status).toBe(200);
+    expect(await firstRes.json()).toEqual({
+      ok: true,
+      mode: 'manifest',
+      url: null,
+      manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      artifactKey: 'desktop-installer-pkg:mac:arm64',
+      channel: 'dev',
+    });
+    expect(stalledR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Advance remaining 9,000ms so the underlying 10s fetch aborts and writes the shared 15s negative cache.
+    await vi.advanceTimersByTimeAsync(9_000);
+
+    // Remaining 4 desktop targets hit cached error (0ms) and return their manifest keys cleanly.
+    const expectedTargets: Array<[string, string]> = [
+      ['desktop-mac-intel', 'desktop-installer-pkg:mac:x64'],
+      ['desktop-win', 'desktop-installer-exe:win:x64'],
+      ['desktop-linux-deb', 'desktop-installer-deb:linux:x64'],
+      ['desktop-linux-sh', 'desktop-installer-sh:linux:x64'],
+    ];
+    for (const [target, artifactKey] of expectedTargets) {
+      const res = await app.request(`/api/downloads/latest/${target}?resolve=json`);
+      expect(res.status, target).toBe(200);
+      expect(await res.json(), target).toEqual({
+        ok: true,
+        mode: 'manifest',
+        url: null,
+        manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+        artifactKey,
+        channel: 'dev',
+      });
+    }
+    expect(stalledR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Plain browser navigation (no ?resolve=json) when local installer is excluded & R2 unreachable redirects instead of 404.
+    const browserRes = await app.request('/api/downloads/latest/desktop-mac');
+    expect(browserRes.status).toBe(302);
+    expect(browserRes.headers.get('location')).toBe(
+      `https://dl.im.codes/dev/imcodes-desktop-${devVersion}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`,
+    );
+
+    // Concurrent causality test: desktop caller arrives first (1s wait), enroll arrives concurrently,
+    // and slow R2 responds at 2,000ms. Desktop still gets manifest at 1s WITHOUT aborting or poisoning cache,
+    // enroll resolves to verified R2 at 2s, and subsequent desktop/enroll calls hit the shared ok cache.
     invalidateR2ReleaseManifestCache();
-    setR2ManifestFetchForTests(vi.fn(async () => {
-      throw new DOMException('aborted', 'AbortError');
-    }) as unknown as typeof fetch);
-    expect(await resolveControlledNodeExternalArtifact(dir, {}, {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
-      os: 'linux',
-      arch: 'x64',
-      sha256: sha256(linuxRdBytes),
-      sizeBytes: linuxRdBytes.length,
-      version: serverVersion,
-    })).toBeNull();
+    let resolveSlowFetch!: (res: Response) => void;
+    let slowStarted!: () => void;
+    const slowFetchStarted = new Promise<void>((resolve) => { slowStarted = resolve; });
+    const slowR2Fetch = vi.fn<typeof fetch>(async (_url, init) => {
+      slowStarted();
+      return await new Promise<Response>((resolve, reject) => {
+        resolveSlowFetch = resolve;
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    setR2ManifestFetchForTests(slowR2Fetch);
+
+    const rdEntry = manifest.artifacts['remote-desktop-worker:linux:x64'];
+    const desktopFirst = app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    await slowFetchStarted;
+    const enrollConcurrent = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const desktopTimedOutRes = await desktopFirst;
+    expect(desktopTimedOutRes.status).toBe(200);
+    expect(await desktopTimedOutRes.json()).toEqual({
+      ok: true,
+      mode: 'manifest',
+      url: null,
+      manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      artifactKey: 'desktop-installer-pkg:mac:arm64',
+      channel: 'dev',
+    });
+    expect(slowR2Fetch).toHaveBeenCalledTimes(1);
+    expect(slowR2Fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+
+    // Slow CDN completes at 2,000ms -> enroll succeeds with verified R2!
+    await vi.advanceTimersByTimeAsync(1_000);
+    resolveSlowFetch(new Response(JSON.stringify(manifest), { status: 200 }));
+    expect(await enrollConcurrent).toEqual({
+      tier: 'r2',
+      url: `https://dl.im.codes/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+
+    // Subsequent desktop & enroll calls reuse the shared 60s ok cache (still only 1 fetch).
+    const desktopCachedRes = await app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(desktopCachedRes.status).toBe(200);
+    expect(await desktopCachedRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: `https://dl.im.codes/dev/imcodes-desktop-${devVersion}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`,
+    });
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toEqual({
+      tier: 'r2',
+      url: `https://dl.im.codes/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+    expect(slowR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Long-first, short-second concurrency: enroll arrives first on hung R2, desktop arrives at 200ms
+    // and still returns manifest at 1,200ms without waiting 10s, while enroll waits full 10s.
+    invalidateR2ReleaseManifestCache();
+    let hungStarted!: () => void;
+    const hungFetchStarted = new Promise<void>((resolve) => { hungStarted = resolve; });
+    const hungFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      hungStarted();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    setR2ManifestFetchForTests(hungFetch);
+    const enrollFirst = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+    await hungFetchStarted;
+    await vi.advanceTimersByTimeAsync(200);
+    const desktopSecond = app.request('/api/downloads/latest/desktop-win?resolve=json');
+    let secondDone = false;
+    void desktopSecond.then(() => { secondDone = true; });
+    // loadReleaseArtifactsManifest runs real fs/promises I/O before arming fetchCachedR2Json's 1,000ms raceTimer.
+    // setInterval is intentionally left unfaked (toFake omits it), so wait for the 2nd fake timer before advancing time.
+    await new Promise<void>((resolve, reject) => {
+      let ticks = 0;
+      const poll = setInterval(() => {
+        if (secondDone || vi.getTimerCount() >= 2) {
+          clearInterval(poll);
+          resolve();
+          return;
+        }
+        ticks += 1;
+        if (ticks >= 1_000) {
+          clearInterval(poll);
+          reject(new Error('timed out waiting for desktopSecond to arm its R2 race timer'));
+        }
+      }, 5);
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(secondDone).toBe(true);
+    const desktopSecondRes = await desktopSecond;
+    expect(desktopSecondRes.status).toBe(200);
+    expect((await desktopSecondRes.json()).mode).toBe('manifest');
+    expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(await enrollFirst).toBeNull();
+    expect(hungFetch).toHaveBeenCalledTimes(1);
+
+    // Private presigned R2 mode must never emit a SigV4 presigned manifest URL as mode: 'manifest'.
+    const presignApp = makeAppWithEnv({
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: undefined,
+      USE_R2_ARTIFACT: 'true',
+      R2_ACCOUNT_ID: 'c'.repeat(32),
+      R2_BUCKET: 'private-bucket',
+      R2_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+      R2_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    });
+    setR2ManifestFetchForTests(async () => {
+      throw new Error('connect_timeout');
+    });
+    const presignRes = await presignApp.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(presignRes.status).toBe(404);
   });
 });

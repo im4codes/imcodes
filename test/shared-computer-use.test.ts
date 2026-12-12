@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { DAEMON_COMMAND_TYPES } from '../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../shared/daemon-events.js';
 import {
+  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_MAX_TIMEOUT_MS,
+  COMPUTER_USE_SHELL_CONCURRENCY_LIMIT,
+  COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
+  computerUseDefaultTimeoutMs,
   computerUseDocs,
   computerUseMaxTimeoutMs,
   decodeComputerUseHttpEnvelope,
@@ -86,7 +90,15 @@ describe('computer-use shared protocol', () => {
     expect(validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, correlationId, tool: 'nope' }).ok).toBe(false);
     expect(validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, correlationId, tool: 'list_apps', serverId: 'forged' })).toEqual({ ok: false, error: 'unknown_field:serverId' });
     expect(computerUseMaxTimeoutMs('list_apps')).toBe(COMPUTER_USE_MAX_TIMEOUT_MS);
+    expect(computerUseDefaultTimeoutMs('list_apps')).toBe(COMPUTER_USE_DEFAULT_TIMEOUT_MS);
+    expect(computerUseDefaultTimeoutMs('click')).toBe(COMPUTER_USE_DEFAULT_TIMEOUT_MS);
+    expect(computerUseDefaultTimeoutMs('shell_session1')).toBe(1_800_000);
+    expect(COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS).toBe(1_800_000);
+    expect(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).toBe(3_600_000);
+    expect(COMPUTER_USE_SHELL_CONCURRENCY_LIMIT).toBe(8);
     expect(computerUseMaxTimeoutMs('shell_session1')).toBe(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS);
+    expect(computerUseDocs('tools')).toContain('1,800,000 ms');
+    expect(computerUseDocs('tools')).toContain('3,600,000 ms');
     expect(validateComputerUseFrame({
       type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
       correlationId,

@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NATIVE_COMPILE_TEST_TIMEOUT_MS } from './support/native-exec.js';
 
 import {
@@ -12,16 +12,19 @@ import {
   AIDESK_ARCHITECTURES,
   AIDESK_BUNDLE_ID,
   AIDESK_COMPUTER_USE_EXECUTABLE,
+  AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE,
   AIDESK_THIRD_PARTY_LICENSE,
   AIDESK_MAIN_EXECUTABLE,
   AIDESK_LOCAL_UI_EXECUTABLE,
   aideskAgentCompileArgs,
   aideskSigningOrder,
   buildAideskAgent,
+  buildAideskDmg,
   buildAideskInfoPlist,
   machoMinimumSystemVersion,
   resolveAideskMinimumSystemVersion,
 } from '../../scripts/build-aidesk-app.mjs';
+import { compareMacosVersions, loadUpstreamLock } from '../../scripts/build-macos-legacy-open-computer-use.mjs';
 import { macosArtifactSupportsStapling } from '../../scripts/macos-release-signing.mjs';
 import {
   MACOS_FS_DELEGATE_APP_OPS,
@@ -107,16 +110,28 @@ describe('aiDesk application bundle', () => {
     expect(aideskSigningOrder('/x')[0]).toContain('/Contents/Helpers/');
   });
 
-  it('signs the optional native local UI before sealing the containing app', () => {
+  it('signs the optional native local UI and legacy OpenComputerUse helper before sealing the containing app', () => {
     const directory = mkdtempSync(join(tmpdir(), 'imcodes-aidesk-ui-signing-'));
     const bundle = join(directory, AIDESK_APP_NAME);
     const helpers = join(bundle, 'Contents', 'Helpers');
     try {
       mkdirSync(helpers, { recursive: true });
       writeFileSync(join(helpers, AIDESK_LOCAL_UI_EXECUTABLE), 'fixture');
+      writeFileSync(join(helpers, AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE), 'legacy-fixture');
       const order = aideskSigningOrder(bundle);
-      expect(order.indexOf(join(helpers, AIDESK_LOCAL_UI_EXECUTABLE))).toBeGreaterThan(-1);
+      const officialIdx = order.indexOf(join(helpers, AIDESK_COMPUTER_USE_EXECUTABLE));
+      const legacyIdx = order.indexOf(join(helpers, AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE));
+      const uiIdx = order.indexOf(join(helpers, AIDESK_LOCAL_UI_EXECUTABLE));
+      const agentIdx = order.indexOf(join(bundle, 'Contents', 'MacOS', AIDESK_MAIN_EXECUTABLE));
+      expect(officialIdx).toBeGreaterThan(-1);
+      expect(legacyIdx).toBeGreaterThan(officialIdx);
+      expect(uiIdx).toBeGreaterThan(legacyIdx);
+      expect(agentIdx).toBeGreaterThan(uiIdx);
       expect(order.at(-1)).toBe(bundle);
+
+      const source = readSource('scripts/build-aidesk-app.mjs');
+      expect(source).toContain("assertUniversalBinaryCompat({ binaryPath: legacyBinary, maxMinos: '12.0' })");
+      expect(source).toContain('IMCODES_REQUIRE_MACOS_LEGACY_OCU');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -128,17 +143,24 @@ describe('aiDesk application bundle', () => {
     expect([...AIDESK_ARCHITECTURES]).toEqual(['arm64', 'x86_64']);
   });
 
-  it('takes its macOS floor from the remote-desktop components', async () => {
+  it('takes its macOS floor from the lowest bundled helper requirement (12.0 for legacy OCU while RD keeps 12.3)', async () => {
     const identity = JSON.parse(
       readSource('native/macos-remote-desktop/code-identity.json'),
     ) as { minimumMacosVersion: string };
-    await expect(resolveAideskMinimumSystemVersion()).resolves.toBe(identity.minimumMacosVersion);
+    const legacyLock = loadUpstreamLock();
+    const resolvedFloor = await resolveAideskMinimumSystemVersion();
+    expect(identity.minimumMacosVersion).toBe('12.3');
+    expect(legacyLock.minMacosVersion).toBe('12.0');
+    expect(resolvedFloor).toBe(legacyLock.minMacosVersion);
+    expect(compareMacosVersions(resolvedFloor, identity.minimumMacosVersion)).toBeLessThanOrEqual(0);
+    expect(buildAideskInfoPlist({ version: '2026.9.1', minimumSystemVersion: resolvedFloor }))
+      .toContain('<key>LSMinimumSystemVersion</key>\n  <string>12.0</string>');
     await expect(resolveAideskMinimumSystemVersion('13.0')).resolves.toBe('13.0');
     await expect(resolveAideskMinimumSystemVersion('latest')).rejects.toThrow();
   });
 
   it('builds the agent for the macOS floor it declares, on both architectures', async () => {
-    // Node workstation.example.com (macOS 12.7.6): the agent was built without a
+    // Node pro.example.com (macOS 12.7.6): the agent was built without a
     // deployment target, announced macOS 15 while Info.plist said 12.3, and
     // LaunchServices refused to start it -- remote desktop never became ready.
     if (process.platform !== 'darwin') return;
@@ -223,6 +245,73 @@ describe('aiDesk application bundle', () => {
  */
 describe('aiDesk disk image', () => {
   const source = readSource('scripts/build-aidesk-app.mjs');
+
+  function withDmgPaths(check: (paths: { appPath: string; outPath: string }) => void) {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-test-aidesk-dmg-'));
+    try {
+      const appPath = join(dir, AIDESK_APP_NAME);
+      mkdirSync(appPath);
+      check({ appPath, outPath: join(dir, 'Resource busy.dmg') });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('removes partial images and retries resource-busy failures from hdiutil diagnostics', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const busy = 'hdiutil: create failed - Resource busy';
+      const failures = [
+        Object.assign(new Error('command failed'), { stderr: Buffer.from(busy) }),
+        Object.assign(new Error('command failed'), { stdout: busy }),
+        new Error(busy),
+      ];
+      let attempts = 0;
+      const sleep = vi.fn((_ms: number) => expect(existsSync(outPath)).toBe(false));
+      const runCommand = (file: string) => {
+        if (file !== '/usr/bin/hdiutil') return;
+        expect(existsSync(outPath)).toBe(false);
+        const failure = failures[attempts];
+        attempts += 1;
+        writeFileSync(outPath, failure ? 'partial' : 'complete');
+        if (failure) throw failure;
+      };
+
+      expect(buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toBe(outPath);
+      expect(attempts).toBe(4);
+      expect(sleep.mock.calls).toEqual([[2000], [4000], [6000]]);
+      expect(readFileSync(outPath)).toEqual(Buffer.from('complete'));
+    });
+  });
+
+  it('rethrows the last resource-busy failure after four attempts', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const sleep = vi.fn();
+      let attempts = 0;
+      const runCommand = (file: string) => {
+        if (file !== '/usr/bin/hdiutil') return;
+        attempts += 1;
+        throw new Error(`Attempt ${attempts}\nhdiutil: create failed - Resource busy`);
+      };
+
+      expect(() => buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toThrow('Attempt 4');
+      expect(attempts).toBe(4);
+      expect(sleep).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('rethrows non-transient hdiutil failures without waiting', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const sleep = vi.fn();
+      const error = new Error(`Command failed: hdiutil create ${outPath}\nhdiutil: create failed - Permission denied`);
+      const runCommand = vi.fn((file: string) => {
+        if (file === '/usr/bin/hdiutil') throw error;
+      });
+
+      expect(() => buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toThrow(error);
+      expect(runCommand.mock.calls.filter(([file]) => file === '/usr/bin/hdiutil')).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+  });
 
   it('is a format that can carry its notarization ticket', () => {
     // UDZO is a UDIF image, which `stapler` accepts. A sparse or raw image

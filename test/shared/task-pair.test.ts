@@ -6,7 +6,9 @@ import {
   TASK_PAIR_ECONOMY_POOL_SHORT_RULE,
   TASK_PAIR_NEEDS_DECISION_RULE,
   TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
+  TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
   TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT,
+  TASK_PAIR_AUDITOR_AUTHORITY_RULE,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
   TASK_PAIR_BRAIN_REPORTING_RULE,
   TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE,
@@ -972,6 +974,7 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('IM.codes imcodes-memory MCP send_im_message tool');
     expect(contract).toContain('{target: "<deck_* sessionName>", message: "..."}');
     expect(contract).toContain('mcp_imcodes-memory_send_im_message');
+    expect(contract).toContain('call_mcp_tool in lazy mode');
     expect(contract).toContain('alias send_message');
     expect(contract).toContain('provider built-in subagent send_message ({Recipient, Message})');
     expect(contract).toContain('stale delegation_reply from an earlier daemon epoch');
@@ -979,6 +982,10 @@ describe('pair contract consistency regressions', () => {
 
   it('keeps NEEDS_DECISION the sole idle-Brain exception without teaching lifecycle markers', () => {
     expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('sole Brain-only heartbeat-pause marker exception');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('first marked `(Recommended)`');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('iOS Lock Screen / Watch prompts and auto-preselects the recommended option');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('fall back to plain text only if no interactive question tool exists');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).toContain('sole idle-Brain heartbeat-pause exception');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).toContain('never for pair lifecycle');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).not.toMatch(/<!--\s*IMCODES_TASK/);
@@ -1029,5 +1036,50 @@ describe('pair contract consistency regressions', () => {
     });
     expect(mcpRejected.intents).toEqual([]);
     expect(mcpRejected.pair?.capCounts.policy_rejection).toBeUndefined();
+  });
+
+  it('includes unconfigured execution pool interactive confirmation, known reuse, unknown research, pair_create fallback, get->skip->pair_create non-reprompt, and empty-preset ask-user boundary in Brain contract', () => {
+    const contract = buildTaskPairMarkerContract();
+    expect(contract).toContain(TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE);
+    expect(contract).toContain('execution_pool_get');
+    expect(contract).toContain('execution_pool_set');
+    expect(contract).toContain('learnedModelTiers');
+    expect(contract).toContain('unknownModels');
+    expect(contract).toContain('search_web');
+    expect(contract).toContain('recommended: true');
+    expect(contract).toContain('"(Recommended)"');
+    expect(contract).toContain('ask_question');
+    expect(contract).toContain('AskUserQuestion');
+    expect(contract).toContain('request_user_input');
+    expect(contract).toContain('executionPoolRecommendation');
+    expect(contract).toContain('executionPoolHandled: true');
+    expect(contract).toContain('do NOT re-prompt on executionPoolRecommendation');
+    expect(contract).toContain('recommendedPresets is empty');
+    expect(contract).toContain('Settings → Execution Pool');
+    expect(contract).not.toContain('without blocking to ask first');
+    expect(contract).not.toContain('without waiting for approval');
+  });
+
+  it('publishes the auditor scope boundary rule cleanly in TASK_PAIR_CONTRACT_ID without overriding security or pool constraints', () => {
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).not.toContain('`');
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/govern product scope and design trade-offs/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never overriding platform security policies, explicit tool\/authorization limits, or execution-pool constraints/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/unattended automation/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/configured privilege\/execution models/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/background remediation/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/confirmation\/consent gates/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/secret\/data leaks/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/once Brain clarifies scope/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close within pairing\/pool rules/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never to evade security, authorization, or pool limits/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/never override platform security policies, tool\/authorization gates, or execution-pool rules/);
+    for (const rule of [TASK_PAIR_AUDITOR_AUTHORITY_RULE, TASK_PAIR_SCOPE_DECISION_RULE]) {
+      for (const forbidden of [/remote desktop/i, /firewall/i, /query user/i, /windows/i, /macos/i]) {
+        expect(rule).not.toMatch(forbidden);
+      }
+    }
+    expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
+    expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_SCOPE_DECISION_RULE);
   });
 });

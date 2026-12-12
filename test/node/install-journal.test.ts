@@ -4,6 +4,7 @@ import { mkdtemp, rm, stat, writeFile, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  INSTALL_JOURNAL_VERSION,
   INSTALL_PHASES,
   nextPhase,
   phaseIndex,
@@ -437,6 +438,60 @@ describe('install journal persistence + resume (10.10)', () => {
     expect(recovered.installId).toBe(IDENTITY.installId);
   });
 
+  it('allows explicit identity rotation on re-enrollment while keeping staged path, abiProfile, serviceName immutable', async () => {
+    const elevated = await writeInstallPhase(path, 'elevated', { now: 1 });
+    const prepared = await writeInstallPhase(path, 'credential_prepared', {
+      now: 2,
+      previous: elevated,
+      ...IDENTITY,
+      abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
+    });
+    const staged = await writeInstallPhase(path, 'files_staged', {
+      now: 3,
+      previous: prepared,
+      stagedExePath: '/var/lib/imcodes-node/bin',
+    });
+    const enrolled = await writeInstallPhase(path, 'enrolled', {
+      now: 4,
+      previous: staged,
+      serverId: 'srv-old',
+    });
+
+    const rotated = await writeInstallPhase(path, 'enrolled', {
+      now: 5,
+      previous: enrolled,
+      installId: 'inst-2',
+      nodeTokenHash: 'c'.repeat(64),
+      serverId: 'srv-new',
+      sourceExePath: '/tmp/new-installer',
+      allowIdentityRotation: true,
+    });
+    expect(rotated.installId).toBe('inst-2');
+    expect(rotated.nodeTokenHash).toBe('c'.repeat(64));
+    expect(rotated.serverId).toBe('srv-new');
+    expect(rotated.sourceExePath).toBe('/tmp/new-installer');
+    expect(rotated.abiProfile).toBe(CONTROLLED_NODE_ABI_GLIBC217);
+
+    // Still forbids changing stagedExePath or abiProfile even during rotation.
+    await expect(writeInstallPhase(path, 'enrolled', {
+      now: 6,
+      previous: rotated,
+      stagedExePath: '/tmp/hijack',
+      allowIdentityRotation: true,
+    })).rejects.toBeInstanceOf(InstallJournalTransitionError);
+
+    // Still forbids rotation before files_staged.
+    const path2 = join(dir, 'pre-stage.json');
+    const e2 = await writeInstallPhase(path2, 'elevated', { now: 1 });
+    const p2 = await writeInstallPhase(path2, 'credential_prepared', { now: 2, previous: e2, ...IDENTITY });
+    await expect(writeInstallPhase(path2, 'credential_prepared', {
+      now: 3,
+      previous: p2,
+      installId: 'inst-2',
+      allowIdentityRotation: true,
+    })).rejects.toBeInstanceOf(InstallJournalTransitionError);
+  });
+
   it('fsyncs the parent directory after atomic rename', async () => {
     await writeInstallPhase(path, 'elevated', { now: 1 });
     const parent = join(dir);
@@ -459,5 +514,131 @@ describe('ABI journal identity', () => {
   it.each([null, [], 'unknown', 1])('rejects persisted invalid ABI %j', async (abiProfile) => {
     await writeFile(path, JSON.stringify({ version: 1, phase: 'elevated', updatedAt: 1, abiProfile }));
     await expect(loadInstallJournal(path)).rejects.toThrow(InstallJournalCorruptError);
+  });
+});
+
+describe('pre-enrollment journal reset', () => {
+  it('resets abandoned credential_prepared and files_staged journals cleanly with fresh identity and artifact', async () => {
+    const receipt = {
+      path: '/var/lib/imcodes-node/imcodes-node-linux',
+      size: 4096,
+      sha256: '1'.repeat(64),
+      sourceIdentity: { dev: 1, ino: 2, size: 4096, mtimeMs: 1, ctimeMs: 1 },
+      stagedIdentity: { dev: 1, ino: 3, size: 4096, mtimeMs: 2, ctimeMs: 2 },
+    };
+    const elevated = await writeInstallPhase(path, 'elevated', { now: 1 });
+    const prepared = await writeInstallPhase(path, 'credential_prepared', {
+      now: 2,
+      previous: elevated,
+      ...IDENTITY,
+      abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
+    });
+    const staged = await writeInstallPhase(path, 'files_staged', {
+      now: 3,
+      previous: prepared,
+      stagedExePath: receipt.path,
+      stagedReceipt: receipt,
+    });
+
+    const newArtifact = { sha256: 'e'.repeat(64), size: 16384 };
+    const reset = await writeInstallPhase(path, 'credential_prepared', {
+      now: 10,
+      previous: staged,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(reset).toEqual({
+      version: INSTALL_JOURNAL_VERSION,
+      phase: 'credential_prepared',
+      updatedAt: 10,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(reset.stagedExePath).toBeUndefined();
+    expect(reset.stagedReceipt).toBeUndefined();
+    expect(reset.abiProfile).toBeUndefined();
+
+    // Also resets from credential_prepared without prior staging
+    const resetPrepared = await writeInstallPhase(path, 'credential_prepared', {
+      now: 11,
+      previous: reset,
+      resetPreEnrollment: true,
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      installId: 'inst-fresh-2',
+      nodeTokenHash: '9'.repeat(64),
+      sourceExePath: '/tmp/new-2/imcodes-node',
+      sourceArtifact: { sha256: '8'.repeat(64), size: 20480 },
+    });
+    expect(resetPrepared.installId).toBe('inst-fresh-2');
+    expect(resetPrepared.abiProfile).toBe(CONTROLLED_NODE_ABI_MODERN);
+
+    // Abandoned future-timestamp journal resets to current timeline while retaining single-cycle monotonicity afterwards.
+    const pathFuture = join(dir, 'future-reset.json');
+    const fe = await writeInstallPhase(pathFuture, 'elevated', { now: 1_795_717_291_970 });
+    const fp = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_795_717_291_971,
+      previous: fe,
+      ...IDENTITY,
+    });
+    const fs = await writeInstallPhase(pathFuture, 'files_staged', {
+      now: 1_795_717_291_976,
+      previous: fp,
+      stagedExePath: receipt.path,
+      stagedReceipt: receipt,
+    });
+    const freshStart = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_700_000_000_000,
+      previous: fs,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh-clock',
+      nodeTokenHash: 'e'.repeat(64),
+      sourceExePath: '/tmp/fresh/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(freshStart.updatedAt).toBe(1_700_000_000_000);
+    await expect(writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_699_999_999_999,
+      previous: freshStart,
+      sourceExePath: '/tmp/fresh-2/imcodes-node',
+      sourceArtifact: newArtifact,
+    })).rejects.toThrow(/timestamp moved backward/);
+    const migrated = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_700_000_000_001,
+      previous: freshStart,
+      sourceExePath: '/tmp/fresh-2/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(migrated.updatedAt).toBe(1_700_000_000_001);
+  });
+
+  it('refuses pre-enrollment reset after enrolled or with non-credential_prepared target', async () => {
+    const enrolled = await advanceToEnrolled();
+    await expect(writeInstallPhase(path, 'credential_prepared', {
+      now: 10,
+      previous: enrolled,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: { sha256: 'e'.repeat(64), size: 16384 },
+    })).rejects.toThrow(InstallJournalTransitionError);
+
+    const path2 = join(dir, 'wrong-phase.json');
+    const e2 = await writeInstallPhase(path2, 'elevated', { now: 1 });
+    const p2 = await writeInstallPhase(path2, 'credential_prepared', { now: 2, previous: e2, ...IDENTITY });
+    await expect(writeInstallPhase(path2, 'files_staged', {
+      now: 3,
+      previous: p2,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: { sha256: 'e'.repeat(64), size: 16384 },
+    })).rejects.toThrow(InstallJournalTransitionError);
   });
 });

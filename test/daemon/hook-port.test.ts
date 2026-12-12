@@ -48,6 +48,7 @@ import {
   resolveHookAuthority,
   resolveLiveHookPort,
   DEFAULT_HOOK_PORT,
+  DEFAULT_HOOK_IDENTITY_TIMEOUT_MS,
   HOOK_BIND_RETRY_SPAN,
   HOOK_PUBLISH_LOCK,
 } from '../../src/daemon/hook-port.js';
@@ -1682,5 +1683,69 @@ describe('the exact field scenario: live 51941 vs stale record 51915', () => {
       probeLiveness: () => alive(OWNER),
     });
     expect(resolution).toEqual({ ok: true, port: LIVE_PORT, owner: OWNER });
+  });
+
+  it('retries boundedly when owner PID stays alive and recovers after transient /hook-identity silence, while failing fast when owner dies or mismatches', async () => {
+    expect(DEFAULT_HOOK_IDENTITY_TIMEOUT_MS).toBeGreaterThanOrEqual(3_000);
+
+    // 1. Live owner fails twice transiently, recovers on 3rd attempt -> succeeds
+    let transientCalls = 0;
+    const recovered = await resolveHookAuthority({
+      readState: () => ({ kind: 'record', record: record(LIVE_PORT) }),
+      fetchIdentity: async () => {
+        transientCalls += 1;
+        return transientCalls < 3 ? null : identity(LIVE_PORT);
+      },
+      probeLiveness: () => alive(OWNER),
+      retryDelaysMs: [1, 1],
+    });
+    expect(recovered).toEqual({ ok: true, port: LIVE_PORT, owner: OWNER });
+    expect(transientCalls).toBe(3);
+
+    // 2. Owner dies after 1st failed attempt -> stops immediately with stale_hook_authority
+    let livenessChecks = 0;
+    let callsBeforeDeath = 0;
+    const diedMidRetry = await resolveHookAuthority({
+      readState: () => ({ kind: 'record', record: record(LIVE_PORT) }),
+      fetchIdentity: async () => {
+        callsBeforeDeath += 1;
+        return null;
+      },
+      probeLiveness: () => {
+        livenessChecks += 1;
+        return livenessChecks === 1 ? alive(OWNER) : gone;
+      },
+      retryDelaysMs: [1, 1],
+    });
+    expect(diedMidRetry).toMatchObject({ ok: false, reason: HOOK_AUTHORITY_ERROR.staleHookAuthority });
+    expect(callsBeforeDeath).toBe(2);
+
+    // 3. Port answered by another owner -> zero retries, immediate stale_hook_authority
+    let mismatchCalls = 0;
+    const mismatch = await resolveHookAuthority({
+      readState: () => ({ kind: 'record', record: record(LIVE_PORT, OWNER) }),
+      fetchIdentity: async () => {
+        mismatchCalls += 1;
+        return identity(LIVE_PORT, OTHER_OWNER);
+      },
+      probeLiveness: () => alive(OWNER),
+      retryDelaysMs: [1, 1],
+    });
+    expect(mismatch).toMatchObject({ ok: false, reason: HOOK_AUTHORITY_ERROR.staleHookAuthority });
+    expect(mismatchCalls).toBe(1);
+
+    // 4. Exhausted retries while owner remains alive -> fail-closed daemon_hook_unavailable
+    let exhaustedCalls = 0;
+    const exhausted = await resolveHookAuthority({
+      readState: () => ({ kind: 'record', record: record(LIVE_PORT) }),
+      fetchIdentity: async () => {
+        exhaustedCalls += 1;
+        return null;
+      },
+      probeLiveness: () => alive(OWNER),
+      retryDelaysMs: [1, 1],
+    });
+    expect(exhausted).toMatchObject({ ok: false, reason: HOOK_AUTHORITY_ERROR.hookUnavailable });
+    expect(exhaustedCalls).toBe(3);
   });
 });

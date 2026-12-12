@@ -23,6 +23,7 @@ export interface RunSendCommandInput {
   all?: boolean;
   type?: string;
   target?: string;
+  force?: boolean;
 }
 
 function failCommandSend(kind: SendCommandFailureKind, detail?: string): never {
@@ -33,6 +34,10 @@ function failCommandSend(kind: SendCommandFailureKind, detail?: string): never {
 /** Send one command. Never returns after a failure and never touches tmux. */
 export async function runSendCommand(input: RunSendCommandInput): Promise<void> {
   if (!input.hookPort) failCommandSend(SEND_COMMAND_FAILURE_KINDS.NO_HOOK);
+  if (input.force && (input.all || input.type)) {
+    console.error('Error: --force requires an exact target session and cannot be combined with --all or --type.');
+    process.exit(1);
+  }
   const to = input.all ? '*' : input.type ?? input.target;
   if (!to) {
     console.error('Error: target is required for a command send.');
@@ -44,11 +49,13 @@ export async function runSendCommand(input: RunSendCommandInput): Promise<void> 
       from: await input.from(),
       to,
       message: input.message,
+      ...(input.force ? { force: true } : {}),
       depth: 0,
     }, {}, { timeoutMs: SEND_COMMAND_HOOK_TIMEOUT_MS, strictStatus: true });
   } catch (err) {
-    // An older daemon has no command path: say so, and never deliver wrapped.
-    if (err instanceof HookPostError && err.statusCode === 404) {
+    // An older daemon has no command path (returns 404 without { ok: false });
+    // a new daemon's target-not-found / cross-project refusal carries ok:false.
+    if (err instanceof HookPostError && err.statusCode === 404 && err.responseBody?.ok !== false) {
       console.error(`Error: ${SEND_COMMAND_ERRORS.UNSUPPORTED_DAEMON}`);
       process.exit(1);
     }

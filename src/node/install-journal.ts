@@ -253,8 +253,30 @@ function sameSourceArtifact(a: SourceArtifactIdentity, b: SourceArtifactIdentity
   return a.sha256 === b.sha256 && a.size === b.size;
 }
 
-function assertImmutableMetadata(existing: InstallJournal, patch: Partial<InstallJournal>): void {
-  for (const field of IMMUTABLE_JOURNAL_FIELDS) {
+const REENROLL_IMMUTABLE_JOURNAL_FIELDS = [
+  'abiProfile',
+  'stagedExePath',
+  'serviceName',
+] as const satisfies readonly (keyof InstallJournal)[];
+
+function assertImmutableMetadata(
+  existing: InstallJournal,
+  patch: Partial<InstallJournal>,
+  nextPhase: InstallPhase,
+  options: { allowIdentityRotation?: boolean } = {},
+): void {
+  const allowIdentityRotation = Boolean(options.allowIdentityRotation);
+  if (allowIdentityRotation) {
+    if (phaseIndex(existing.phase) < phaseIndex('files_staged') || phaseIndex(nextPhase) < phaseIndex('enrolled')) {
+      throw new InstallJournalTransitionError(
+        `install journal identity rotation invalid for transition ${existing.phase} -> ${nextPhase}`,
+      );
+    }
+  }
+  const fieldsToCheck = allowIdentityRotation
+    ? REENROLL_IMMUTABLE_JOURNAL_FIELDS
+    : IMMUTABLE_JOURNAL_FIELDS;
+  for (const field of fieldsToCheck) {
     const current = existing[field];
     const next = patch[field];
     if (current !== undefined && next !== undefined && current !== next) {
@@ -262,9 +284,11 @@ function assertImmutableMetadata(existing: InstallJournal, patch: Partial<Instal
     }
   }
 
-  // The artifact IS the identity, so it is absolutely immutable. A different
-  // package, a re-signed package, or any byte change lands here.
-  if (existing.sourceArtifact !== undefined && patch.sourceArtifact !== undefined
+  // The artifact IS the identity, so it is absolutely immutable unless an explicit
+  // re-enrollment replaces a revoked/re-targeted installation with a new installer.
+  if (!allowIdentityRotation
+    && existing.sourceArtifact !== undefined
+    && patch.sourceArtifact !== undefined
     && !sameSourceArtifact(existing.sourceArtifact, patch.sourceArtifact)) {
     throw new InstallJournalTransitionError('install journal immutable field changed: sourceArtifact');
   }
@@ -291,7 +315,9 @@ function assertImmutableMetadata(existing: InstallJournal, patch: Partial<Instal
   // `sourceExePath` may move, but only as a bounded, evidence-backed migration:
   // still inside the retry window, and only when the NEW download is byte-for-byte
   // the artifact this install already committed to. Anything else fails closed.
-  if (existing.sourceExePath !== undefined && patch.sourceExePath !== undefined
+  if (!allowIdentityRotation
+    && existing.sourceExePath !== undefined
+    && patch.sourceExePath !== undefined
     && existing.sourceExePath !== patch.sourceExePath) {
     if (phaseIndex(existing.phase) > phaseIndex(SOURCE_PATH_MIGRATION_LAST_PHASE)) {
       throw new InstallJournalTransitionError(
@@ -436,6 +462,8 @@ export async function writeInstallPhase(
     serviceStartRequestedAt?: number;
     cleanupStatus?: SourceCleanupStatus;
     healthyAt?: number;
+    allowIdentityRotation?: boolean;
+    resetPreEnrollment?: boolean;
     now: number;
     previous?: InstallJournal | null;
   },
@@ -450,35 +478,73 @@ export async function writeInstallPhase(
   const previous = onDisk;
   const previousIndex = phaseIndex(previous.phase);
   const nextIndex = phaseIndex(phase);
-  if (nextIndex < previousIndex) {
-    throw new InstallJournalTransitionError(`install journal backward transition: ${previous.phase} -> ${phase}`);
-  }
-  if (nextIndex > previousIndex + 1) {
-    throw new InstallJournalTransitionError(`install journal phase jump: ${previous.phase} -> ${phase}`);
-  }
-  if (!Number.isSafeInteger(extra.now) || extra.now < previous.updatedAt) {
+  if (extra.resetPreEnrollment) {
+    if (!Number.isSafeInteger(extra.now) || extra.now < 0) {
+      throw new InstallJournalTransitionError('install journal timestamp is invalid');
+    }
+  } else if (!Number.isSafeInteger(extra.now) || extra.now < previous.updatedAt) {
     throw new InstallJournalTransitionError('install journal timestamp moved backward or is invalid');
   }
-  const patch: Partial<InstallJournal> = {
-    phase,
-    updatedAt: extra.now,
-    abiProfile: extra.abiProfile,
-    installId: extra.installId,
-    nodeTokenHash: extra.nodeTokenHash,
-    sourceExePath: extra.sourceExePath,
-    sourceArtifact: extra.sourceArtifact,
-    stagedExePath: extra.stagedExePath,
-    stagedReceipt: extra.stagedReceipt,
-    serverId: extra.serverId,
-    serviceName: extra.serviceName,
-    serviceReceipt: extra.serviceReceipt,
-    serviceStartRequestedAt: extra.serviceStartRequestedAt,
-    cleanupStatus: extra.cleanupStatus,
-    healthyAt: extra.healthyAt,
-  };
-  assertImmutableMetadata(previous, patch);
+  let payload: InstallJournal;
+  if (extra.resetPreEnrollment) {
+    if (phase !== 'credential_prepared') {
+      throw new InstallJournalTransitionError('install journal pre-enrollment reset requires target phase credential_prepared');
+    }
+    if (previousIndex < phaseIndex('credential_prepared') || previousIndex > phaseIndex('files_staged')) {
+      throw new InstallJournalTransitionError(`install journal pre-enrollment reset invalid from phase ${previous.phase}`);
+    }
+    if (
+      previous.serverId !== undefined
+      || previous.serviceName !== undefined
+      || previous.serviceReceipt !== undefined
+      || previous.serviceStartRequestedAt !== undefined
+      || previous.healthyAt !== undefined
+    ) {
+      throw new InstallJournalTransitionError('install journal pre-enrollment reset forbidden after enrollment metadata exists');
+    }
+    if (!extra.installId || !extra.nodeTokenHash || !extra.sourceExePath || !extra.sourceArtifact) {
+      throw new InstallJournalTransitionError(
+        'install journal pre-enrollment reset requires fresh install identity and sourceArtifact',
+      );
+    }
+    payload = {
+      version: INSTALL_JOURNAL_VERSION,
+      phase: 'credential_prepared',
+      updatedAt: extra.now,
+      ...(extra.abiProfile !== undefined ? { abiProfile: extra.abiProfile } : {}),
+      installId: extra.installId,
+      nodeTokenHash: extra.nodeTokenHash,
+      sourceExePath: extra.sourceExePath,
+      sourceArtifact: extra.sourceArtifact,
+    };
+  } else {
+    if (nextIndex < previousIndex) {
+      throw new InstallJournalTransitionError(`install journal backward transition: ${previous.phase} -> ${phase}`);
+    }
+    if (nextIndex > previousIndex + 1) {
+      throw new InstallJournalTransitionError(`install journal phase jump: ${previous.phase} -> ${phase}`);
+    }
+    const patch: Partial<InstallJournal> = {
+      phase,
+      updatedAt: extra.now,
+      abiProfile: extra.abiProfile,
+      installId: extra.installId,
+      nodeTokenHash: extra.nodeTokenHash,
+      sourceExePath: extra.sourceExePath,
+      sourceArtifact: extra.sourceArtifact,
+      stagedExePath: extra.stagedExePath,
+      stagedReceipt: extra.stagedReceipt,
+      serverId: extra.serverId,
+      serviceName: extra.serviceName,
+      serviceReceipt: extra.serviceReceipt,
+      serviceStartRequestedAt: extra.serviceStartRequestedAt,
+      cleanupStatus: extra.cleanupStatus,
+      healthyAt: extra.healthyAt,
+    };
+    assertImmutableMetadata(previous, patch, phase, { allowIdentityRotation: extra.allowIdentityRotation });
+    payload = mergeJournal(previous, patch);
+  }
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const payload = mergeJournal(previous, patch);
   validateJournalMetadata(payload);
   const temp = `${path}.${process.pid}.tmp`;
   const fh = await open(temp, 'w', 0o600);

@@ -1,10 +1,59 @@
 import AVFoundation
 import Capacitor
 import Metal
+import Speech
 import AudioCommon
 import MLXCommon
 import Qwen3ASR
 import UIKit
+import os
+
+enum StreamingSpeechSystemPcmHelper {
+    static let targetSampleRate: Double = 16_000
+    static let maxDurationSeconds: Double = 60.0
+    static let recognitionTimeoutSeconds: TimeInterval = 12.0
+
+    static func resolveLocale(from rawLanguage: String?) -> Locale {
+        let trimmed = rawLanguage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? .current : Locale(identifier: trimmed)
+    }
+
+    static func makeFloatPcmBuffer(
+        from samples: [Float],
+        sampleRate: Double = targetSampleRate
+    ) -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty else { return nil }
+        let maxFrames = Int(sampleRate * maxDurationSeconds)
+        let clampedCount = min(samples.count, maxFrames)
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            return nil
+        }
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(clampedCount)
+        ),
+        let channelData = buffer.floatChannelData?[0] else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(clampedCount)
+        samples.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            let offset = samples.count - clampedCount
+            channelData.update(from: base.advanced(by: offset), count: clampedCount)
+        }
+        return buffer
+    }
+
+    static func isEmptyNoSpeechError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110
+    }
+}
 
 // MARK: - Built-In Mic Route & Raw PCM Helpers
 
@@ -51,6 +100,34 @@ enum BuiltInMicRoutePolicy {
         default:
             return false
         }
+    }
+
+    static func shouldInvalidateIdleEngineOnRouteChange(
+        hasActiveTap: Bool,
+        reasonRawValue: UInt,
+        routeChangedFromBuiltIn: Bool
+    ) -> Bool {
+        !hasActiveTap && shouldInvalidateEngineOnRouteChange(
+            reasonRawValue: reasonRawValue,
+            routeChangedFromBuiltIn: routeChangedFromBuiltIn
+        )
+    }
+
+    static func shouldRestartActiveTapOnRouteChange(
+        hasActiveTap: Bool,
+        reasonRawValue: UInt,
+        routeChangedFromBuiltIn: Bool,
+        formatChanged: Bool,
+        engineRunning: Bool
+    ) -> Bool {
+        guard hasActiveTap,
+              shouldInvalidateEngineOnRouteChange(
+                  reasonRawValue: reasonRawValue,
+                  routeChangedFromBuiltIn: routeChangedFromBuiltIn
+              ) else {
+            return false
+        }
+        return routeChangedFromBuiltIn || formatChanged || !engineRunning
     }
 }
 
@@ -204,6 +281,624 @@ enum TtsVoiceSelector {
     }
 }
 
+// MARK: - Raw PCM Capture Lifecycle Policy & Start Controller
+
+enum RawPcmCaptureLifecyclePolicy {
+    static func shouldReleasePhoneCaptureOnError(
+        consumedPendingStart: Bool,
+        activeMainOwner: UInt64,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool
+    ) -> Bool {
+        consumedPendingStart
+            && activeMainOwner == 0
+            && !isRawPcmCaptureActive
+            && !hasPendingRawPcmStart
+    }
+
+    static func shouldRollbackTapOnAudioQueue(
+        expectedOwner: UInt64,
+        activeRawPcmTapOwner: UInt64?,
+        activeAsrTapOwner: UInt64?
+    ) -> Bool {
+        activeAsrTapOwner == nil && activeRawPcmTapOwner == expectedOwner
+    }
+
+    static func shouldDeactivateAudioSessionOnStartError(
+        activeMainOwner: UInt64,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool,
+        isTtsActive: Bool,
+        hasPendingTtsGrace: Bool
+    ) -> Bool {
+        activeMainOwner == 0
+            && !isRawPcmCaptureActive
+            && !hasPendingRawPcmStart
+            && !isTtsActive
+            && !hasPendingTtsGrace
+    }
+
+    static func shouldStopAudioOnAsrEndCapture(
+        activeRawPcmTapOwner: UInt64?,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool
+    ) -> Bool {
+        activeRawPcmTapOwner == nil && !isRawPcmCaptureActive && !hasPendingRawPcmStart
+    }
+
+    static func shouldStopAudioOnRawPcmStop(
+        activeAsrTapOwner: UInt64?,
+        activeRawPcmTapOwner: UInt64?,
+        capturedOwner: UInt64
+    ) -> Bool {
+        guard activeAsrTapOwner == nil else { return false }
+        guard let activeTap = activeRawPcmTapOwner else { return true }
+        return capturedOwner != 0 && activeTap == capturedOwner
+    }
+
+    static func shouldTeardownStartSpeechFailure(
+        activeMainOwner: UInt64,
+        expectedOwner: UInt64
+    ) -> Bool {
+        activeMainOwner == expectedOwner
+    }
+
+    static func shouldInvalidateEngineOnCaptureStop(
+        deactivateSession: Bool,
+        forceTeardown: Bool
+    ) -> Bool {
+        deactivateSession || forceTeardown
+    }
+
+    static func shouldInvalidateExistingEngineOnCaptureStart(
+        audioSessionWasActive: Bool,
+        engineExists: Bool,
+        tapInstalled: Bool,
+        engineRunning: Bool,
+        engineMarkedStale: Bool
+    ) -> Bool {
+        guard engineExists else { return false }
+        return !audioSessionWasActive || !tapInstalled || !engineRunning || engineMarkedStale
+    }
+}
+
+enum AudioSessionDeactivationOutcome: Equatable {
+    case deactivated
+    case deactivatedByBusy
+    case uncertainNeedsConfirm
+}
+
+enum AudioSessionDeactivationPolicy {
+    static let audioSessionErrorDomain = "AVAudioSessionErrorDomain"
+
+    static func classify(error: Error, isBusyCode: Int) -> AudioSessionDeactivationOutcome {
+        let nsError = error as NSError
+        if nsError.code == isBusyCode,
+           nsError.domain == audioSessionErrorDomain || nsError.domain == NSOSStatusErrorDomain {
+            return .deactivatedByBusy
+        }
+        return .uncertainNeedsConfirm
+    }
+}
+
+/// Manages AVAudioSession active state, warm-hold idle timers, and teardown settlement on a serial queue.
+/// Per AVAudioSession.setActive(_:options:) semantics, an `isBusy` error on deactivation after all audio
+/// objects are stopped/reset indicates the session is already inactive, so it transitions immediately to
+/// inactive without queuing async retry timers that could race with a subsequent owner.
+final class AudioSessionDeactivationCoordinator {
+    private let queue: DispatchQueue
+    private let warmHoldTimeout: TimeInterval
+    private let isBusyErrorCode: Int
+    private let deactivateSystemSession: () throws -> Void
+    private let onInvalidateEngine: () -> Void
+    private let hasInstalledTap: () -> Bool
+    private let logMessage: (String) -> Void
+
+    private(set) var audioSessionActive = false
+    var audioSessionCategoryConfigured = false
+    private(set) var deactivationNeedsConfirm = false
+    private(set) var warmHoldGeneration: UInt64 = 0
+    private(set) var warmHoldScheduledForTesting = false
+    private var warmHoldIdleWorkItem: DispatchWorkItem?
+    private var settledWaiters: [() -> Void] = []
+
+    init(
+        queue: DispatchQueue,
+        warmHoldTimeout: TimeInterval = 12.0,
+        isBusyErrorCode: Int,
+        deactivateSystemSession: @escaping () throws -> Void,
+        onInvalidateEngine: @escaping () -> Void,
+        hasInstalledTap: @escaping () -> Bool,
+        logMessage: @escaping (String) -> Void = { _ in }
+    ) {
+        self.queue = queue
+        self.warmHoldTimeout = warmHoldTimeout
+        self.isBusyErrorCode = isBusyErrorCode
+        self.deactivateSystemSession = deactivateSystemSession
+        self.onInvalidateEngine = onInvalidateEngine
+        self.hasInstalledTap = hasInstalledTap
+        self.logMessage = logMessage
+    }
+
+    var hasPendingWarmHold: Bool {
+        warmHoldIdleWorkItem != nil
+    }
+
+    func setAudioSessionActiveForActivation(_ active: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        audioSessionActive = active
+        if active {
+            deactivationNeedsConfirm = false
+        }
+    }
+
+    func cancelWarmHoldTimer() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        warmHoldGeneration &+= 1
+        warmHoldIdleWorkItem?.cancel()
+        warmHoldIdleWorkItem = nil
+    }
+
+    func flushSettledWaiters() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !settledWaiters.isEmpty else { return }
+        let waiters = settledWaiters
+        settledWaiters.removeAll()
+        for waiter in waiters {
+            waiter()
+        }
+    }
+
+    func onDeactivationSettled(_ block: @escaping () -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        block()
+    }
+
+    func markActivated() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        cancelWarmHoldTimer()
+        deactivationNeedsConfirm = false
+        flushSettledWaiters()
+        audioSessionActive = true
+    }
+
+    func scheduleWarmHold() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !deactivationNeedsConfirm, audioSessionActive else {
+            return
+        }
+        cancelWarmHoldTimer()
+        let token = warmHoldGeneration
+        warmHoldScheduledForTesting = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            dispatchPrecondition(condition: .onQueue(self.queue))
+            guard self.warmHoldGeneration == token,
+                  !self.hasInstalledTap(),
+                  self.audioSessionActive else { return }
+            self.warmHoldIdleWorkItem = nil
+            self.onInvalidateEngine()
+            self.deactivateAudioSession()
+        }
+        warmHoldIdleWorkItem = work
+        queue.asyncAfter(deadline: .now() + warmHoldTimeout, execute: work)
+    }
+
+    @discardableResult
+    func deactivateAudioSession() -> AudioSessionDeactivationOutcome {
+        dispatchPrecondition(condition: .onQueue(queue))
+        cancelWarmHoldTimer()
+        audioSessionCategoryConfigured = false
+        guard !hasInstalledTap() else {
+            flushSettledWaiters()
+            return .uncertainNeedsConfirm
+        }
+        guard audioSessionActive || deactivationNeedsConfirm else {
+            flushSettledWaiters()
+            return .deactivated
+        }
+        do {
+            try deactivateSystemSession()
+            audioSessionActive = false
+            deactivationNeedsConfirm = false
+            flushSettledWaiters()
+            return .deactivated
+        } catch {
+            let outcome = AudioSessionDeactivationPolicy.classify(error: error, isBusyCode: isBusyErrorCode)
+            let nsError = error as NSError
+            audioSessionActive = false
+            switch outcome {
+            case .deactivated:
+                deactivationNeedsConfirm = false
+            case .deactivatedByBusy:
+                deactivationNeedsConfirm = false
+                logMessage("[StreamingSpeech] AVAudioSession.setActive(false) reported isBusy after engine reset; treating session as deactivated")
+            case .uncertainNeedsConfirm:
+                deactivationNeedsConfirm = true
+                logMessage("[StreamingSpeech] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
+            }
+            flushSettledWaiters()
+            return outcome
+        }
+    }
+
+    func stopCaptureAudio(
+        deactivateSession: Bool,
+        forceTeardown: Bool,
+        allowWarmHold: Bool = true,
+        removeTapIfNeeded: () -> Void,
+        stopRunningEngine: () -> Void
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        cancelWarmHoldTimer()
+        removeTapIfNeeded()
+        let effectiveDeactivate = deactivateSession || deactivationNeedsConfirm
+        if RawPcmCaptureLifecyclePolicy.shouldInvalidateEngineOnCaptureStop(
+            deactivateSession: effectiveDeactivate,
+            forceTeardown: forceTeardown || deactivationNeedsConfirm
+        ) {
+            onInvalidateEngine()
+        } else {
+            stopRunningEngine()
+        }
+        if effectiveDeactivate {
+            _ = deactivateAudioSession()
+        } else if allowWarmHold && audioSessionActive {
+            scheduleWarmHold()
+        }
+    }
+
+    func cancelAllOnDeinit() {
+        warmHoldIdleWorkItem?.cancel()
+        warmHoldIdleWorkItem = nil
+        let waiters = settledWaiters
+        settledWaiters.removeAll()
+        for waiter in waiters {
+            waiter()
+        }
+    }
+}
+
+/// Synchronizes raw PCM tap callback admission, 16 kHz Int16 encoding, ordered main-queue
+/// delivery, and graceful flush barriers without blocking the audio callback thread.
+final class RawPcmCaptureStream {
+    typealias MainDispatcher = (@escaping () -> Void) -> Void
+
+    // Always acquire encodeLock before stateLock when both are needed.
+    private let encodeLock = NSLock()
+    private let stateLock = NSLock()
+    private let encoder = RawPcmChunkEncoder()
+    private let dispatchMain: MainDispatcher
+
+    private var generation: UInt64 = 0
+    private var admittedOwner: UInt64 = 0
+    private var acceptingCallbacks = false
+    private var emittableOwner: UInt64 = 0
+    private var inFlightCallbacks: [UInt64: Int] = [:]
+    private var drainWaiters: [UInt64: [DispatchSemaphore]] = [:]
+    private var captureTokensByOwner: [UInt64: String] = [:]
+
+    init(dispatchMain: @escaping MainDispatcher = { DispatchQueue.main.async(execute: $0) }) {
+        self.dispatchMain = dispatchMain
+    }
+
+    func captureToken(for owner: UInt64) -> String? {
+        guard owner != 0 else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return captureTokensByOwner[owner]
+    }
+
+    var activeOwner: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return admittedOwner
+    }
+
+    func isActiveSession(owner: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return owner != 0 && acceptingCallbacks && admittedOwner == owner
+    }
+
+    var currentEmittableOwner: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return emittableOwner
+    }
+
+    private func storeCaptureTokenLocked(_ captureToken: String?, for owner: UInt64) {
+        if let captureToken, !captureToken.isEmpty {
+            captureTokensByOwner[owner] = captureToken
+        } else {
+            captureTokensByOwner.removeValue(forKey: owner)
+        }
+        if captureTokensByOwner.count > 16 {
+            let staleOwners = captureTokensByOwner.keys.sorted().dropLast(8)
+            for oldOwner in staleOwners {
+                captureTokensByOwner.removeValue(forKey: oldOwner)
+            }
+        }
+    }
+
+    @discardableResult
+    func beginNextSession(
+        captureToken: String? = nil,
+        unlessCancelled: () -> Bool = { true }
+    ) -> UInt64? {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        guard unlessCancelled() else {
+            stateLock.unlock()
+            encodeLock.unlock()
+            return nil
+        }
+        generation &+= 1
+        let owner = generation
+        admittedOwner = owner
+        acceptingCallbacks = true
+        emittableOwner = owner
+        storeCaptureTokenLocked(captureToken, for: owner)
+        encoder.reset()
+        waitersToWake = drainWaiters.values.flatMap { $0 }
+        drainWaiters.removeAll()
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+        return owner
+    }
+
+    func beginSession(owner: UInt64, captureToken: String? = nil) {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        admittedOwner = owner
+        acceptingCallbacks = owner != 0
+        emittableOwner = owner
+        if owner != 0 {
+            storeCaptureTokenLocked(captureToken, for: owner)
+        }
+        encoder.reset()
+        waitersToWake = drainWaiters.values.flatMap { $0 }
+        drainWaiters.removeAll()
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    /// Close callback admission synchronously when stop begins while keeping already-admitted
+    /// callbacks eligible to encode & enqueue before tail flush. Returns the captured owner.
+    @discardableResult
+    func beginStopAdmission(owner: UInt64? = nil, flush: Bool) -> UInt64 {
+        let waitersToWake: [DispatchSemaphore]
+        let capturedOwner: UInt64
+        if !flush {
+            encodeLock.lock()
+        }
+        stateLock.lock()
+        if let owner = owner, admittedOwner != owner && emittableOwner != owner {
+            stateLock.unlock()
+            if !flush {
+                encodeLock.unlock()
+            }
+            return 0
+        }
+        capturedOwner = owner ?? admittedOwner
+        acceptingCallbacks = false
+        if !flush {
+            if owner == nil || admittedOwner == owner {
+                admittedOwner = 0
+            }
+            if owner == nil || emittableOwner == owner {
+                emittableOwner = 0
+            }
+            encoder.reset()
+            waitersToWake = owner == nil
+                ? drainWaiters.values.flatMap { $0 }
+                : (drainWaiters.removeValue(forKey: capturedOwner) ?? [])
+            if owner == nil {
+                drainWaiters.removeAll()
+            }
+        } else {
+            waitersToWake = []
+        }
+        stateLock.unlock()
+        if !flush {
+            encodeLock.unlock()
+        }
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+        return capturedOwner
+    }
+
+    func invalidateIfCurrent(owner: UInt64) {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        if admittedOwner == owner {
+            admittedOwner = 0
+            acceptingCallbacks = false
+        }
+        if emittableOwner == owner {
+            emittableOwner = 0
+        }
+        encoder.reset()
+        waitersToWake = drainWaiters.removeValue(forKey: owner) ?? []
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    func admitCallback(owner: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard owner != 0, acceptingCallbacks, admittedOwner == owner else {
+            return false
+        }
+        inFlightCallbacks[owner, default: 0] += 1
+        return true
+    }
+
+    func finishCallback(
+        owner: UInt64,
+        samples: [Float]?,
+        emitChunks: @escaping ([RawPcmEncodedChunk]) -> Void
+    ) {
+        if let samples = samples, !samples.isEmpty {
+            encodeLock.lock()
+            stateLock.lock()
+            let shouldAppend = admittedOwner == owner && emittableOwner == owner
+            let chunks = shouldAppend ? encoder.append(samples: samples) : []
+            stateLock.unlock()
+            if !chunks.isEmpty {
+                // Enqueue onto main while still holding encodeLock and before decrementing
+                // inFlightCallbacks so finishStopAndFlush strictly follows these chunks.
+                dispatchMain { [weak self] in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    let canEmit = self.emittableOwner == owner
+                    self.stateLock.unlock()
+                    guard canEmit else { return }
+                    emitChunks(chunks)
+                }
+            }
+            encodeLock.unlock()
+        }
+        stateLock.lock()
+        var waitersToWake: [DispatchSemaphore] = []
+        if let current = inFlightCallbacks[owner] {
+            if current <= 1 {
+                inFlightCallbacks.removeValue(forKey: owner)
+                waitersToWake = drainWaiters.removeValue(forKey: owner) ?? []
+            } else {
+                inFlightCallbacks[owner] = current - 1
+            }
+        }
+        stateLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    func finishStopAndFlush(
+        owner: UInt64,
+        flush: Bool,
+        waitTimeoutSeconds: TimeInterval = 2.0,
+        emitTailAndResolveOnMain: @escaping (RawPcmEncodedChunk?) -> Void
+    ) {
+        var semaphore: DispatchSemaphore?
+        stateLock.lock()
+        if flush, owner != 0, admittedOwner == owner {
+            acceptingCallbacks = false
+            if (inFlightCallbacks[owner] ?? 0) > 0 {
+                let sem = DispatchSemaphore(value: 0)
+                drainWaiters[owner, default: []].append(sem)
+                semaphore = sem
+            }
+        }
+        stateLock.unlock()
+
+        if let sem = semaphore {
+            _ = sem.wait(timeout: .now() + waitTimeoutSeconds)
+        }
+
+        encodeLock.lock()
+        stateLock.lock()
+        let tailChunk: RawPcmEncodedChunk?
+        if flush, owner != 0, admittedOwner == owner, emittableOwner == owner {
+            admittedOwner = 0
+            tailChunk = encoder.flush()
+            encoder.reset()
+        } else {
+            if owner == 0 || admittedOwner == owner {
+                admittedOwner = 0
+            }
+            if !flush && (owner == 0 || emittableOwner == owner) {
+                emittableOwner = 0
+            }
+            encoder.reset()
+            tailChunk = nil
+        }
+        stateLock.unlock()
+        dispatchMain { [weak self] in
+            guard let self = self else {
+                emitTailAndResolveOnMain(nil)
+                return
+            }
+            self.stateLock.lock()
+            let valid = flush && owner != 0 && self.emittableOwner == owner
+            if self.emittableOwner == owner {
+                self.emittableOwner = 0
+            }
+            self.stateLock.unlock()
+            emitTailAndResolveOnMain(valid ? tailChunk : nil)
+        }
+        encodeLock.unlock()
+    }
+}
+
+/// Thread-safe start-token and at-most-once settlement tracker for raw PCM capture.
+/// Keeps a strong reference to the pending call until ownership is explicitly consumed for
+/// settlement, and invalidates any in-flight start token synchronously on stop/supersede.
+final class RawPcmStartController<Call: AnyObject> {
+    private let lock = NSLock()
+    private var approvedToken: UInt64 = 0
+    private var pendingCall: Call?
+    private var pendingToken: UInt64 = 0
+
+    var hasPendingStart: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingCall != nil
+    }
+
+    func beginStart(_ call: Call) -> (token: UInt64, superseded: Call?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let superseded = pendingCall
+        approvedToken &+= 1
+        let token = approvedToken
+        pendingCall = call
+        pendingToken = token
+        return (token, superseded)
+    }
+
+    func isExpected(token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return approvedToken == token && pendingToken == token && pendingCall != nil
+    }
+
+    func invalidateAndTakePending() -> Call? {
+        lock.lock()
+        defer { lock.unlock() }
+        approvedToken &+= 1
+        let call = pendingCall
+        pendingCall = nil
+        pendingToken = 0
+        return call
+    }
+
+    func takePendingIfCurrent(token: UInt64) -> Call? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard approvedToken == token, pendingToken == token, let call = pendingCall else {
+            return nil
+        }
+        pendingCall = nil
+        pendingToken = 0
+        return call
+    }
+}
+
 // MARK: - Background TTS Lifecycle Policy
 
 enum TtsLifecycleEvent: Equatable {
@@ -224,7 +919,8 @@ enum TtsBackgroundLifecyclePolicy {
     static func decide(
         event: TtsLifecycleEvent,
         isTtsActive: Bool,
-        hasActiveCapture: Bool
+        hasActiveCapture: Bool,
+        hasPendingInterSegmentGrace: Bool = false
     ) -> TtsLifecycleDecision {
         switch event {
         case .audioSessionInterruptionEnded:
@@ -237,14 +933,15 @@ enum TtsBackgroundLifecyclePolicy {
         case .audioSessionInterruptionBegan:
             return TtsLifecycleDecision(
                 shouldStopCapture: true,
-                shouldStopTts: isTtsActive,
+                shouldStopTts: isTtsActive || hasPendingInterSegmentGrace,
                 shouldDeactivateAudioSession: true,
                 shouldScheduleWarmHold: false
             )
         case .willResignActive, .didEnterBackground:
-            if isTtsActive {
-                // Keep AVAudioSession alive for the active utterance; stop capture only if a race left STT open,
-                // never deactivating or scheduling warm-hold while TTS is speaking.
+            if isTtsActive || hasPendingInterSegmentGrace {
+                // Keep AVAudioSession alive for the active utterance or bounded 1.5s inter-segment
+                // grace window; stop capture only if a race left STT open, never deactivating early
+                // or resetting the grace deadline.
                 return TtsLifecycleDecision(
                     shouldStopCapture: hasActiveCapture,
                     shouldStopTts: false,
@@ -259,6 +956,860 @@ enum TtsBackgroundLifecyclePolicy {
                 shouldScheduleWarmHold: false
             )
         }
+    }
+
+    static func shouldStopTtsOnRouteChange(
+        reasonRawValue: UInt,
+        isTtsActive: Bool,
+        hasPendingInterSegmentGrace: Bool = false
+    ) -> Bool {
+        // AVAudioSession.RouteChangeReason.oldDeviceUnavailable == 2 (e.g. headphones unplugged)
+        (isTtsActive || hasPendingInterSegmentGrace) && reasonRawValue == 2
+    }
+}
+
+struct TtsInterSegmentGraceTracker: Equatable {
+    private(set) var deadline: Date?
+    private(set) var token: UInt64 = 0
+    private(set) var externalPlaybackId: String?
+    private(set) var externalUtteranceId: String?
+
+    mutating func arm(
+        at now: Date = Date(),
+        graceSeconds: TimeInterval = TtsAudioSessionReleasePolicy.interSegmentGraceSeconds,
+        externalPlaybackId: String? = nil,
+        externalUtteranceId: String? = nil
+    ) -> UInt64 {
+        token &+= 1
+        deadline = now.addingTimeInterval(graceSeconds)
+        self.externalPlaybackId = externalPlaybackId
+        self.externalUtteranceId = externalUtteranceId
+        return token
+    }
+
+    mutating func isActive(at now: Date = Date()) -> Bool {
+        guard let deadline else { return false }
+        if now < deadline {
+            return true
+        }
+        self.deadline = nil
+        self.externalPlaybackId = nil
+        self.externalUtteranceId = nil
+        return false
+    }
+
+    mutating func clear() {
+        deadline = nil
+        externalPlaybackId = nil
+        externalUtteranceId = nil
+        token &+= 1
+    }
+
+    mutating func expireIfMatching(token expectedToken: UInt64) -> Bool {
+        guard token == expectedToken else { return false }
+        deadline = nil
+        externalPlaybackId = nil
+        externalUtteranceId = nil
+        return true
+    }
+}
+
+struct TtsPlaybackInterruptionGuard: Equatable {
+    private(set) var lastInterruptedPlaybackId: String?
+
+    mutating func markInterrupted(playbackId: String?) {
+        guard let playbackId, !playbackId.isEmpty else { return }
+        lastInterruptedPlaybackId = playbackId
+    }
+
+    mutating func admitStart(playbackId: String?) -> Bool {
+        guard let blockedId = lastInterruptedPlaybackId else {
+            return true
+        }
+        guard let playbackId, !playbackId.isEmpty else {
+            lastInterruptedPlaybackId = nil
+            return true
+        }
+        if playbackId == blockedId {
+            return false
+        }
+        lastInterruptedPlaybackId = nil
+        return true
+    }
+
+    mutating func clear() {
+        lastInterruptedPlaybackId = nil
+    }
+}
+
+enum TtsPlaybackStopReason: Equatable {
+    case naturalFinish
+    case explicitStop
+    case cancelled
+    case audioSessionInterruption
+    case playbackError
+    case capturePreempted
+}
+
+enum TtsAudioSessionReleaseDecision: Equatable {
+    case deferRelease(delaySeconds: TimeInterval)
+    case releaseImmediately
+}
+
+enum TtsAudioSessionReleasePolicy {
+    static let interSegmentGraceSeconds: TimeInterval = 1.5
+
+    static func decide(reason: TtsPlaybackStopReason) -> TtsAudioSessionReleaseDecision {
+        switch reason {
+        case .naturalFinish:
+            return .deferRelease(delaySeconds: interSegmentGraceSeconds)
+        case .explicitStop, .cancelled, .audioSessionInterruption, .playbackError, .capturePreempted:
+            return .releaseImmediately
+        }
+    }
+}
+
+enum VoiceCaptureTeardownPolicy {
+    static func shouldDeactivateAudioSessionOnCaptureStop(
+        hasPendingOrActiveTts: Bool,
+        hasOtherCapture: Bool
+    ) -> Bool {
+        !hasPendingOrActiveTts && !hasOtherCapture
+    }
+}
+
+enum AudioSessionOwnerKind: Equatable {
+    case none
+    case asr(UInt64)
+    case rawPcm(UInt64)
+    case tts
+}
+
+enum AudioCaptureTeardownPolicy {
+    static func shouldStopCaptureAudioForAsr(
+        capturedAsrOwner: UInt64,
+        sessionOwner: AudioSessionOwnerKind,
+        activeAsrTapOwner: UInt64?,
+        activeRawPcmTapOwner: UInt64?,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool
+    ) -> Bool {
+        if activeRawPcmTapOwner != nil || isRawPcmCaptureActive || hasPendingRawPcmStart {
+            return false
+        }
+        switch sessionOwner {
+        case .tts, .rawPcm:
+            return false
+        case .asr(let currentOwner):
+            return capturedAsrOwner != 0 && currentOwner == capturedAsrOwner
+        case .none:
+            return capturedAsrOwner != 0
+                && (activeAsrTapOwner == nil || activeAsrTapOwner == capturedAsrOwner)
+        }
+    }
+
+    static func shouldStopCaptureAudioForRawPcm(
+        capturedRawPcmOwner: UInt64,
+        sessionOwner: AudioSessionOwnerKind,
+        activeAsrTapOwner: UInt64?,
+        activeRawPcmTapOwner: UInt64?,
+        hasPendingRawPcmStart: Bool,
+        capturedMetricsEpoch: UInt64 = 0,
+        sessionHardwareEpoch: UInt64 = 0
+    ) -> Bool {
+        if activeAsrTapOwner != nil {
+            return false
+        }
+        switch sessionOwner {
+        case .tts, .asr:
+            return false
+        case .rawPcm(let currentOwner):
+            if capturedRawPcmOwner == 0 {
+                return currentOwner == 0
+                    && !hasPendingRawPcmStart
+                    && activeRawPcmTapOwner == nil
+                    && (capturedMetricsEpoch == 0 || sessionHardwareEpoch <= capturedMetricsEpoch)
+            }
+            return currentOwner == 0 || currentOwner == capturedRawPcmOwner
+        case .none:
+            if hasPendingRawPcmStart {
+                return false
+            }
+            if capturedRawPcmOwner == 0 {
+                return activeRawPcmTapOwner == nil
+            }
+            return activeRawPcmTapOwner == nil || activeRawPcmTapOwner == capturedRawPcmOwner
+        }
+    }
+
+    static func shouldFinalizeCaptureReleaseOnDeactivation(
+        preserveCaptureAttemptMetrics: Bool,
+        deactivationOutcome: AudioSessionDeactivationOutcome
+    ) -> Bool {
+        !preserveCaptureAttemptMetrics && deactivationOutcome != .uncertainNeedsConfirm
+    }
+}
+
+enum AudioConfigurationChangeAction: Equatable {
+    case ignoreStaleEngine
+    case deactivateIdleSession(preserveTts: Bool)
+    case teardownForBackground
+    case recoverActiveCapture
+}
+
+final class AudioConfigurationRecoveryTracker {
+    private let lock = NSLock()
+    private var owner: AudioSessionOwnerKind = .none
+    private var attempts: Int = 0
+    private var awaitingHealthyPcm: Bool = false
+    private let maxAttemptsPerOwner: Int
+
+    init(maxAttemptsPerOwner: Int = 3) {
+        self.maxAttemptsPerOwner = max(1, maxAttemptsPerOwner)
+    }
+
+    func recordAttemptAndShouldRecover(for currentOwner: AudioSessionOwnerKind) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch currentOwner {
+        case .none, .tts:
+            return false
+        case .asr, .rawPcm:
+            if owner != currentOwner {
+                owner = currentOwner
+                attempts = 1
+                awaitingHealthyPcm = true
+                return true
+            }
+            guard attempts < maxAttemptsPerOwner else {
+                return false
+            }
+            attempts += 1
+            awaitingHealthyPcm = true
+            return true
+        }
+    }
+
+    /// Ends the current recovery cycle once non-zero PCM audio flows again for the same owner,
+    /// allowing future independent route/format transitions in long healthy captures while still
+    /// bounding repeated failures or zero-PCM loops.
+    func noteHealthyPcm(for currentOwner: AudioSessionOwnerKind, hasNonZeroSample: () -> Bool) {
+        lock.lock()
+        let needsCheck = (owner == currentOwner && awaitingHealthyPcm)
+        lock.unlock()
+        guard needsCheck, hasNonZeroSample() else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if owner == currentOwner && awaitingHealthyPcm {
+            attempts = 0
+            awaitingHealthyPcm = false
+        }
+    }
+
+    func reset(owner targetOwner: AudioSessionOwnerKind? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let targetOwner, owner != targetOwner {
+            return
+        }
+        owner = .none
+        attempts = 0
+        awaitingHealthyPcm = false
+    }
+}
+
+enum AudioConfigurationRecoveryOutcome: Equatable {
+    case noActiveOwner
+    case recoveredFast
+    case recoveredAfterSessionCycle
+    case abortedStaleOwner
+    case exhausted
+    case failed(errorCode: Int)
+}
+
+enum AudioConfigurationRecoveryExecutor {
+    static func execute(
+        owner: AudioSessionOwnerKind,
+        tracker: AudioConfigurationRecoveryTracker,
+        isTargetStillCurrent: () -> Bool,
+        recoverFast: () throws -> Void,
+        recoverCycled: () throws -> Void,
+        onFastError: (_ errorCode: Int) -> Void = { _ in },
+        onFail: (_ errorCode: Int?) -> Void
+    ) -> AudioConfigurationRecoveryOutcome {
+        guard owner != .none, owner != .tts, isTargetStillCurrent() else {
+            return .noActiveOwner
+        }
+        guard tracker.recordAttemptAndShouldRecover(for: owner) else {
+            onFail(nil)
+            return .exhausted
+        }
+        do {
+            try recoverFast()
+            guard isTargetStillCurrent() else { return .abortedStaleOwner }
+            return .recoveredFast
+        } catch {
+            let fastCode = (error as NSError).code
+            onFastError(fastCode)
+            guard isTargetStillCurrent() else { return .abortedStaleOwner }
+            do {
+                try recoverCycled()
+                guard isTargetStillCurrent() else { return .abortedStaleOwner }
+                return .recoveredAfterSessionCycle
+            } catch {
+                let failCode = (error as NSError).code
+                onFail(failCode)
+                return .failed(errorCode: failCode)
+            }
+        }
+    }
+}
+
+enum SpeechLogErrorCategory: String, Equatable {
+    case none
+    case permissionDenied = "permission_denied"
+    case cancelledDuringStartup = "cancelled_during_startup"
+    case audioConfigRecoveryExhausted = "audio_config_recovery_exhausted"
+    case audioRebuildFailed = "audio_rebuild_failed"
+    case startFailed = "start_failed"
+    case modelError = "model_error"
+    case recognitionError = "recognition_error"
+
+    static func classify(_ message: String) -> SpeechLogErrorCategory {
+        let lower = message.lowercased()
+        if lower.contains("permission") || lower.contains("denied") {
+            return .permissionDenied
+        }
+        if lower.contains("cancelled during startup") {
+            return .cancelledDuringStartup
+        }
+        if lower.contains("recovery exhausted") {
+            return .audioConfigRecoveryExhausted
+        }
+        if lower.contains("rebuild") || lower.contains("zero-pcm") {
+            return .audioRebuildFailed
+        }
+        if lower.contains("model") {
+            return .modelError
+        }
+        if lower.contains("start") {
+            return .startFailed
+        }
+        return .recognitionError
+    }
+}
+
+enum AudioConfigurationChangePolicy {
+    static func decide(
+        notifiedEngineMatchesActive: Bool,
+        hasActiveCapture: Bool,
+        isBackgrounded: Bool,
+        sessionHardwareOwner: AudioSessionOwnerKind
+    ) -> AudioConfigurationChangeAction {
+        guard notifiedEngineMatchesActive else {
+            return .ignoreStaleEngine
+        }
+        guard hasActiveCapture else {
+            return .deactivateIdleSession(preserveTts: sessionHardwareOwner == .tts)
+        }
+        if isBackgrounded {
+            return .teardownForBackground
+        }
+        return .recoverActiveCapture
+    }
+}
+
+/// Low-overhead single-monotonic-clock (`ProcessInfo.processInfo.systemUptime`) startup latency tracker
+/// measuring capture invocation -> first valid non-zero captured frame (excluding permission prompts).
+final class VoiceCaptureStartupMetrics {
+    enum Kind: String, Equatable {
+        case first
+        case afterRelease = "after_release"
+    }
+
+    struct Record: Equatable {
+        let seq: Int
+        let kind: Kind
+        let backend: String
+        let startupMs: Double
+        let excludedPromptMs: Double
+        let hadPermissionPrompt: Bool
+        let releaseGapMs: Double?
+    }
+
+    static let maxRecords = 16
+
+    private let lock = NSLock()
+    private var currentEpoch: UInt64 = 0
+    private var attemptActive = false
+    private var attemptStartUptime: TimeInterval = 0
+    private var excludedPromptSeconds: TimeInterval = 0
+    private var hadPermissionPrompt = false
+    private var firstValidFrameRecorded = false
+    private var lastReleasedUptime: TimeInterval?
+    private var recordingSeq = 0
+    private var records: [Record] = []
+
+    func beginAttempt(epoch: UInt64 = 1, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        if epoch >= currentEpoch {
+            currentEpoch = epoch
+            attemptActive = true
+            attemptStartUptime = now
+            excludedPromptSeconds = 0
+            hadPermissionPrompt = false
+            firstValidFrameRecorded = false
+        }
+        lock.unlock()
+    }
+
+    func excludePermissionPrompt(durationSeconds: TimeInterval, epoch: UInt64? = nil) {
+        lock.lock()
+        let matchesEpoch = epoch == nil || epoch == currentEpoch
+        if attemptActive && matchesEpoch && !firstValidFrameRecorded {
+            hadPermissionPrompt = true
+            if durationSeconds > 0 && durationSeconds.isFinite {
+                excludedPromptSeconds += durationSeconds
+            }
+        }
+        lock.unlock()
+    }
+
+    @discardableResult
+    func noteTapSamples(
+        _ samples: [Float],
+        backend: String,
+        epoch: UInt64? = nil,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Record? {
+        lock.lock()
+        let matchesEpoch = epoch == nil || epoch == currentEpoch
+        guard attemptActive, matchesEpoch, !firstValidFrameRecorded else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        guard !samples.isEmpty, samples.contains(where: { $0 != 0 && $0.isFinite }) else {
+            return nil
+        }
+
+        lock.lock()
+        let stillMatchesEpoch = epoch == nil || epoch == currentEpoch
+        guard attemptActive, stillMatchesEpoch, !firstValidFrameRecorded else {
+            lock.unlock()
+            return nil
+        }
+        firstValidFrameRecorded = true
+        recordingSeq += 1
+        let startupMs = max(0, (now - attemptStartUptime - excludedPromptSeconds) * 1000.0)
+        let releaseGapMs = lastReleasedUptime.map { max(0, (attemptStartUptime - $0) * 1000.0) }
+        let record = Record(
+            seq: recordingSeq,
+            kind: lastReleasedUptime == nil ? .first : .afterRelease,
+            backend: backend,
+            startupMs: startupMs,
+            excludedPromptMs: max(0, excludedPromptSeconds * 1000.0),
+            hadPermissionPrompt: hadPermissionPrompt,
+            releaseGapMs: releaseGapMs
+        )
+        records.append(record)
+        if records.count > Self.maxRecords {
+            records.removeFirst(records.count - Self.maxRecords)
+        }
+        lock.unlock()
+        return record
+    }
+
+    func markCaptureReleased(epoch: UInt64? = nil, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        if let epoch {
+            if epoch == currentEpoch {
+                attemptActive = false
+                lastReleasedUptime = now
+            } else if !attemptActive {
+                lastReleasedUptime = now
+            }
+        } else {
+            attemptActive = false
+            lastReleasedUptime = now
+        }
+        lock.unlock()
+    }
+
+    func cancelAttempt(epoch: UInt64? = nil) {
+        lock.lock()
+        if epoch == nil || epoch == currentEpoch {
+            attemptActive = false
+        }
+        lock.unlock()
+    }
+
+    func snapshotRecords() -> [Record] {
+        lock.lock()
+        defer { lock.unlock() }
+        return records
+    }
+}
+
+enum TtsAudioPayloadValidationError: Error, Equatable {
+    case empty
+    case invalidBase64
+    case tooLarge(maxBytes: Int)
+
+    var message: String {
+        switch self {
+        case .empty:
+            return "Audio data is required"
+        case .invalidBase64:
+            return "Invalid base64 audio data"
+        case .tooLarge(let maxBytes):
+            return "Audio payload exceeds maximum size (\(maxBytes) bytes)"
+        }
+    }
+}
+
+enum TtsAudioPayloadValidator {
+    static let maxDecodedBytes = 25 * 1024 * 1024
+
+    static func decodeBase64Audio(_ raw: String?) -> Result<Data, TtsAudioPayloadValidationError> {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else {
+            return .failure(.empty)
+        }
+        // Reject oversized encoded payloads before decoding (base64 expands by ~4/3).
+        let maxEncodedChars = ((maxDecodedBytes + 2) / 3) * 4 + 1024
+        guard trimmed.count <= maxEncodedChars else {
+            return .failure(.tooLarge(maxBytes: maxDecodedBytes))
+        }
+        guard let decoded = Data(base64Encoded: trimmed) else {
+            return .failure(.invalidBase64)
+        }
+        guard !decoded.isEmpty else {
+            return .failure(.empty)
+        }
+        guard decoded.count <= maxDecodedBytes else {
+            return .failure(.tooLarge(maxBytes: maxDecodedBytes))
+        }
+        return .success(decoded)
+    }
+}
+
+enum ZeroPcmWatchdogAction: Equatable {
+    case none
+    case triggerRebuild(attempt: Int)
+}
+
+/// Thread-safe pure-Foundation watchdog detecting consecutive all-zero PCM buffers at the
+/// start of an audio tap (typically caused by stale CoreAudio/RemoteIO graphs on iOS).
+/// Ignores quiet-room non-zero samples and post-speech silence once real audio arrives, and
+/// caps rebuild attempts per capture owner.
+final class ZeroPcmTapWatchdog {
+    static let defaultZeroSampleThreshold = 6_400 // 400ms @ 16kHz mono
+    static let defaultMinimumZeroCallbacks = 2
+    static let defaultMaxRebuilds = 2
+
+    private let lock = NSLock()
+    private let zeroSampleThreshold: Int
+    private let minimumZeroCallbacks: Int
+    private let maxRebuilds: Int
+
+    private var activeOwner: UInt64 = 0
+    private var hasObservedNonZero = false
+    private var consecutiveZeroSamples = 0
+    private var consecutiveZeroCallbacks = 0
+    private var rebuildAttempts = 0
+    private var rebuildPending = false
+
+    init(
+        zeroSampleThreshold: Int = ZeroPcmTapWatchdog.defaultZeroSampleThreshold,
+        minimumZeroCallbacks: Int = ZeroPcmTapWatchdog.defaultMinimumZeroCallbacks,
+        maxRebuilds: Int = ZeroPcmTapWatchdog.defaultMaxRebuilds
+    ) {
+        self.zeroSampleThreshold = max(1, zeroSampleThreshold)
+        self.minimumZeroCallbacks = max(1, minimumZeroCallbacks)
+        self.maxRebuilds = max(0, maxRebuilds)
+    }
+
+    func beginCapture(owner: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeOwner = owner
+        hasObservedNonZero = false
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        rebuildAttempts = 0
+        rebuildPending = false
+    }
+
+    func noteTapRestarted(owner: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0 else { return }
+        hasObservedNonZero = false
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        rebuildPending = false
+    }
+
+    func clear(owner: UInt64? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let owner, activeOwner != owner {
+            return
+        }
+        activeOwner = 0
+        hasObservedNonZero = false
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        rebuildAttempts = 0
+        rebuildPending = false
+    }
+
+    func observe(samples: [Float], owner: UInt64) -> ZeroPcmWatchdogAction {
+        guard !samples.isEmpty else { return .none }
+        let hasNonZeroSample = samples.contains { $0 != 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0 else {
+            return .none
+        }
+        if hasNonZeroSample {
+            hasObservedNonZero = true
+            consecutiveZeroSamples = 0
+            consecutiveZeroCallbacks = 0
+            rebuildPending = false
+            return .none
+        }
+        guard !hasObservedNonZero, !rebuildPending, rebuildAttempts < maxRebuilds else {
+            return .none
+        }
+        consecutiveZeroSamples &+= samples.count
+        consecutiveZeroCallbacks &+= 1
+        guard consecutiveZeroSamples >= zeroSampleThreshold,
+              consecutiveZeroCallbacks >= minimumZeroCallbacks else {
+            return .none
+        }
+        rebuildAttempts += 1
+        rebuildPending = true
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        return .triggerRebuild(attempt: rebuildAttempts)
+    }
+
+    func finishRebuildAttempt(owner: UInt64, succeeded _: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner else { return }
+        rebuildPending = false
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+    }
+
+    func beginNextRetryAfterFailure(owner: UInt64) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0, !hasObservedNonZero, rebuildAttempts < maxRebuilds else {
+            rebuildPending = false
+            return nil
+        }
+        rebuildAttempts += 1
+        rebuildPending = true
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        return rebuildAttempts
+    }
+}
+
+enum ZeroPcmRebuildOutcome: Equatable {
+    case rebuilt
+    case scheduledRetry(nextAttempt: Int, detail: String)
+    case exhaustedFailed(String)
+    case abortedInactiveBeforePrepare
+    case abortedInactiveAfterPrepare
+    case abortedInactiveAfterReinstall
+    case abortedInactiveAfterFailure
+}
+
+/// Pure-Foundation rebuild lifecycle coordinator so XCTests can exercise the exact
+/// live state transitions (owner preservation, watchdog budget retention, attempt-2
+/// session cycling, retry on prepare/install throw, exhausted error teardown, and
+/// mid-rebuild cancellation/background abort) without AVAudioEngine.
+enum ZeroPcmRebuildCoordinator {
+    static func executeRebuild(
+        owner: UInt64,
+        attempt: Int,
+        watchdog: ZeroPcmTapWatchdog,
+        isStillActive: () -> Bool,
+        prepareEngineAndSession: (_ cycleSessionFirst: Bool) throws -> Void,
+        reinstallTap: () throws -> Void,
+        scheduleRetry: (_ nextAttempt: Int) -> Void,
+        abortStaleCapture: () -> Void,
+        failActiveCapture: (_ detail: String) -> Void
+    ) -> ZeroPcmRebuildOutcome {
+        guard isStillActive() else {
+            watchdog.clear(owner: owner)
+            return .abortedInactiveBeforePrepare
+        }
+        let cycleSessionFirst = attempt >= 2
+        do {
+            try prepareEngineAndSession(cycleSessionFirst)
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterPrepare
+            }
+            try reinstallTap()
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterReinstall
+            }
+            watchdog.finishRebuildAttempt(owner: owner, succeeded: true)
+            return .rebuilt
+        } catch {
+            let detail = error.localizedDescription
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterFailure
+            }
+            if let nextAttempt = watchdog.beginNextRetryAfterFailure(owner: owner) {
+                scheduleRetry(nextAttempt)
+                return .scheduledRetry(nextAttempt: nextAttempt, detail: detail)
+            }
+            watchdog.clear(owner: owner)
+            failActiveCapture(detail)
+            return .exhaustedFailed(detail)
+        }
+    }
+}
+
+/// Thread-safe foreground gate and deferred-purge coalescer for MLX Metal caches.
+/// Synchronizing or purging MLX Metal caches while iOS is backgrounded triggers a fatal
+/// assertion (`SIGTRAP`) via `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`.
+final class MetalCacheClearGate {
+    static let shared = MetalCacheClearGate()
+
+    private let lock = NSLock()
+    private var pendingClear = false
+    private let canExecuteMetalNow: () -> Bool
+    private let runMetalClear: () -> Void
+    private let runMetalSync: () -> Void
+
+    init(
+        canExecuteMetalNow: @escaping () -> Bool = { MetalCacheClearGate.isAppActiveOnMain() },
+        runMetalClear: @escaping () -> Void = { Qwen3ASRModel.clearMetalCache() },
+        runMetalSync: @escaping () -> Void = { Qwen3ASRModel.synchronizeMetalStream() }
+    ) {
+        self.canExecuteMetalNow = canExecuteMetalNow
+        self.runMetalClear = runMetalClear
+        self.runMetalSync = runMetalSync
+    }
+
+    static func isAppActiveOnMain() -> Bool {
+        #if canImport(UIKit)
+        if Thread.isMainThread {
+            return UIApplication.shared.applicationState == .active
+        }
+        return DispatchQueue.main.sync {
+            UIApplication.shared.applicationState == .active
+        }
+        #else
+        return true
+        #endif
+    }
+
+    static func isAppForegroundOnMain() -> Bool {
+        isAppActiveOnMain()
+    }
+
+    static func isAppBackgroundedOnMain() -> Bool {
+        !isAppActiveOnMain()
+    }
+
+    var hasPendingClear: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingClear
+    }
+
+    func markPending() {
+        lock.lock()
+        pendingClear = true
+        lock.unlock()
+    }
+
+    private func canProceedNow(canRunMetal: () -> Bool) -> Bool {
+        // Check main-thread UIKit state first (which may wait on DispatchQueue.main.sync and
+        // let queued willResignActive/didEnterBackground handlers update coordinator state),
+        // then re-check the coordinator/capture predicate immediately afterward.
+        guard canExecuteMetalNow() else { return false }
+        return canRunMetal()
+    }
+
+    /// Synchronize pending MLX GPU work synchronously only when foreground-active and permitted by
+    /// `canRunMetal()`; otherwise skip GPU sync, run `onDefer()`, and record a pending clear.
+    @discardableResult
+    func synchronizeStreamOrDefer(
+        canRunMetal: () -> Bool = { true },
+        onDefer: () -> Void = {}
+    ) -> Bool {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
+            onDefer()
+            markPending()
+            return false
+        }
+        runMetalSync()
+        return true
+    }
+
+    /// Execute `runMetalClear()` synchronously when both `canExecuteMetalNow()` and `canRunMetal()`
+    /// confirm foreground execution; otherwise defer via `pendingClear = true`.
+    @discardableResult
+    func clearOrDefer(canRunMetal: () -> Bool = { true }) -> Bool {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
+            markPending()
+            return false
+        }
+        lock.lock()
+        pendingClear = false
+        lock.unlock()
+        // Re-check immediately before Metal execution in case UIKit/coordinator transitioned to background.
+        guard canProceedNow(canRunMetal: canRunMetal) else {
+            markPending()
+            return false
+        }
+        runMetalClear()
+        return true
+    }
+
+    /// Flush a previously deferred Metal cache clear when foreground and allowed by `canRunMetal()`.
+    @discardableResult
+    func flushPendingIfPossible(canRunMetal: () -> Bool = { true }) -> Bool {
+        lock.lock()
+        let hasPending = pendingClear
+        lock.unlock()
+        guard hasPending else { return false }
+        guard canProceedNow(canRunMetal: canRunMetal) else { return false }
+
+        lock.lock()
+        let stillPending = pendingClear
+        if stillPending {
+            pendingClear = false
+        }
+        lock.unlock()
+        guard stillPending else { return false }
+
+        // Final foreground barrier right before invoking MLX Metal sync/clear.
+        guard canProceedNow(canRunMetal: canRunMetal) else {
+            markPending()
+            return false
+        }
+        runMetalClear()
+        return true
     }
 }
 
@@ -469,6 +2020,14 @@ final class SpeechCoordinator {
             startReadyCallback = nil
         }
         lock.unlock()
+    }
+
+    func preserveFirstSamples(owner: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if inboxOwner == owner {
+            inbox.preserveFirstSamples()
+        }
     }
 
     func markStarted(owner: UInt64) {
@@ -829,7 +2388,7 @@ final class SpeechCoordinator {
 
 /// The same Capacitor event contract as the existing voice input. No cloud service.
 @objc(StreamingSpeechPlugin)
-public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDelegate {
+public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     public let identifier = "StreamingSpeechPlugin"
     public let jsName = "StreamingSpeech"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -841,23 +2400,43 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         CAPPluginMethod(name: "checkPermissions", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "requestPermissions", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "prewarm", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "performHaptic", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "start", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "transcribePcm", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "transcribeSystemPcm", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startRawPcmCapture", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startRawPcmCaptureWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopRawPcmCapture", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "releaseAudioSession", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "speak", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "playAudio", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopSpeaking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "isSpeaking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getTtsVoiceQuality", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openTtsSettings", returnType: CAPPluginReturnPromise)
     ]
+    private static let speechLogger = Logger(subsystem: "com.im.codes.speech", category: "speech")
+
+    private func logSpeechEvent(_ message: String) {
+        Self.speechLogger.notice("\(message, privacy: .public)")
+    }
+
+    private func describeAudioRoute(_ session: AVAudioSession) -> String {
+        let inputs = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        return "in=[\(inputs)] out=[\(outputs)]"
+    }
+
     private lazy var coordinator = SpeechCoordinator { [weak self] event in
         guard let self = self else { return }
         switch event {
         case .started:
+            self.logSpeechEvent("coordinator_event status=started")
             self.notifyListeners("listeningState", data: ["status": "started"])
         case .stopped:
+            self.logSpeechEvent("coordinator_event status=stopped")
             self.notifyListeners("listeningState", data: ["status": "stopped"])
         case .audioLevel(let level):
             self.notifyListeners("audioLevel", data: ["level": level])
@@ -866,6 +2445,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         case .final(let text):
             self.notifyListeners("partialResults", data: ["matches": [text], "isFinal": true])
         case .error(let message):
+            self.logSpeechEvent("coordinator_event status=error category=\(SpeechLogErrorCategory.classify(message).rawValue)")
             self.notifyListeners("recognitionError", data: ["message": message])
         }
     }
@@ -881,40 +2461,166 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     // Audio capture graph & AVAudioSession state are owned strictly by audioQueue.
     private var engine: AVAudioEngine?
     private var tapInstalled = false
+    private var engineMarkedStale = false
     private var cachedInputFormat: AVAudioFormat?
     private var cachedMonoFormat: AVAudioFormat?
     private var cachedConverter: AVAudioConverter?
-    private var audioSessionCategoryConfigured = false
-    private var audioSessionActive = false
-    private static let warmHoldIdleTimeout: TimeInterval = 60.0
-    private var warmHoldIdleWorkItem: DispatchWorkItem? // audioQueue only
-    private var warmHoldGeneration: UInt64 = 0 // audioQueue only
+    private var audioSessionCategoryConfigured: Bool {
+        get { audioSessionCoordinator.audioSessionCategoryConfigured }
+        set { audioSessionCoordinator.audioSessionCategoryConfigured = newValue }
+    }
+    private var audioSessionActive: Bool {
+        get { audioSessionCoordinator.audioSessionActive }
+        set { audioSessionCoordinator.setAudioSessionActiveForActivation(newValue) }
+    }
+    private static let warmHoldIdleTimeout: TimeInterval = 12.0
+    private var _audioSessionCoordinator: AudioSessionDeactivationCoordinator?
+    private var audioSessionCoordinator: AudioSessionDeactivationCoordinator {
+        if let existing = _audioSessionCoordinator {
+            return existing
+        }
+        let created = AudioSessionDeactivationCoordinator(
+            queue: audioQueue,
+            warmHoldTimeout: Self.warmHoldIdleTimeout,
+            isBusyErrorCode: AVAudioSession.ErrorCode.isBusy.rawValue,
+            deactivateSystemSession: {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            },
+            onInvalidateEngine: { [weak self] in
+                self?.invalidateEngineOnAudioQueue()
+            },
+            hasInstalledTap: { [weak self] in
+                self?.tapInstalled ?? false
+            },
+            logMessage: { message in
+                CAPLog.print(message)
+            }
+        )
+        _audioSessionCoordinator = created
+        return created
+    }
+    private let audioConfigRecoveryTracker = AudioConfigurationRecoveryTracker()
+    private var ttsSessionReleaseWorkItem: DispatchWorkItem? // audioQueue only
+    private var ttsSessionReleaseGeneration: UInt64 = 0 // audioQueue only
     private var activeAsrTapOwner: UInt64? // audioQueue only
-    private let rawPcmLock = NSLock()
-    private var rawPcmGeneration: UInt64 = 0
-    private var rawPcmActiveOwner: UInt64 = 0
-    private let rawPcmEncoder = RawPcmChunkEncoder()
+    private var activeRawPcmTapOwner: UInt64? // audioQueue only
+    private let asrZeroWatchdog = ZeroPcmTapWatchdog()
+    private let rawPcmZeroWatchdog = ZeroPcmTapWatchdog()
+    private enum CaptureTapKind {
+        case asr
+        case rawPcm
+    }
+    private let audioOwnerEpochLock = NSLock()
+    private var audioOwnerEpoch: UInt64 = 0
+    private var asrCaptureTokensByEpoch: [UInt64: String] = [:]
+    private var sessionHardwareOwnerOnAudioQueue: AudioSessionOwnerKind = .none // audioQueue only
+    private var sessionHardwareOwnerEpochOnAudioQueue: UInt64 = 0 // audioQueue only
+    private var pendingCycleDeactivationReleasedHardwareOnAudioQueue = false // audioQueue only
+    private var activeAsrMetricsEpochOnAudioQueue: UInt64 = 0 // audioQueue only
+    private var activeRawPcmMetricsEpochOnAudioQueue: UInt64 = 0 // audioQueue only
+    private var ttsOwnsAudioSessionOnAudioQueue: Bool {
+        sessionHardwareOwnerOnAudioQueue == .tts
+    }
+    private let captureStartupMetrics = VoiceCaptureStartupMetrics()
+    private let rawPcmStream = RawPcmCaptureStream()
     private var isRawPcmCaptureActive: Bool {
-        rawPcmLock.lock()
-        defer { rawPcmLock.unlock() }
-        return rawPcmActiveOwner != 0
+        rawPcmStream.activeOwner != 0
+    }
+
+    @discardableResult
+    private func advanceAudioOwnerEpoch() -> UInt64 {
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        audioOwnerEpoch &+= 1
+        return audioOwnerEpoch
+    }
+
+    private func currentAudioOwnerEpochSnapshot() -> UInt64 {
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return audioOwnerEpoch
+    }
+
+    private func storeAsrCaptureToken(_ captureToken: String?, for epoch: UInt64) {
+        guard epoch != 0 else { return }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        if let captureToken, !captureToken.isEmpty {
+            asrCaptureTokensByEpoch[epoch] = captureToken
+            if asrCaptureTokensByEpoch.count > 16 {
+                let staleEpochs = asrCaptureTokensByEpoch.keys.sorted().dropLast(8)
+                for oldEpoch in staleEpochs {
+                    asrCaptureTokensByEpoch.removeValue(forKey: oldEpoch)
+                }
+            }
+        } else {
+            asrCaptureTokensByEpoch.removeValue(forKey: epoch)
+        }
+    }
+
+    private func asrCaptureToken(for epoch: UInt64) -> String? {
+        guard epoch != 0 else { return nil }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return asrCaptureTokensByEpoch[epoch]
+    }
+
+    private func takeAsrCaptureToken(for epoch: UInt64) -> String? {
+        guard epoch != 0 else { return nil }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return asrCaptureTokensByEpoch.removeValue(forKey: epoch)
+    }
+
+    private func finalizeConfirmedCaptureReleaseOnAudioQueue(epoch: UInt64, wasSessionActive: Bool, wasTts: Bool) {
+        pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
+        let captureToken = epoch != 0 ? takeAsrCaptureToken(for: epoch) : nil
+        guard epoch != 0 else { return }
+        if wasSessionActive && !wasTts {
+            captureStartupMetrics.markCaptureReleased(epoch: epoch)
+            if let captureToken {
+                DispatchQueue.main.async { [weak self] in
+                    self?.notifyListeners("listeningState", data: [
+                        "status": "audioReleased",
+                        "captureToken": captureToken,
+                        "epoch": Int(epoch),
+                    ])
+                }
+            }
+        } else {
+            captureStartupMetrics.cancelAttempt(epoch: epoch)
+        }
     }
     // Call & lifecycle tracking on main thread.
     private var activeMainOwner: UInt64 = 0
     private var startingCall: CAPPluginCall? // main-thread only
-    private var rawPcmStartingCall: CAPPluginCall? // main-thread only
+    private let rawPcmStartController = RawPcmStartController<CAPPluginCall>()
     private var warmupWatchdog: DispatchWorkItem? // main-thread only
-    // System TTS synthesizer & utterance generation tracking (main-thread only).
+    // System & server TTS playback generation tracking (main-thread only).
     private var speechSynthesizer: AVSpeechSynthesizer?
+    private var audioPlayer: AVAudioPlayer?
+    private var audioPlayerUtteranceId: UInt64?
+    private var audioPlayerExternalPlaybackId: String?
+    private var audioPlayerExternalUtteranceId: String?
     private var ttsUtteranceId: UInt64 = 0
+    private var ttsExternalPlaybackId: String?
+    private var ttsExternalUtteranceId: String?
+    private var ttsUtterancePlaybackMap: [ObjectIdentifier: String] = [:]
+    private var ttsUtteranceExternalMap: [ObjectIdentifier: String] = [:]
     private var ttsUtteranceMap: [ObjectIdentifier: UInt64] = [:]
+    private var ttsGraceTracker = TtsInterSegmentGraceTracker()
+    private var ttsInterruptionGuard = TtsPlaybackInterruptionGuard()
     private var ttsSpeaking = false
     private var ttsPreparingPlayback = false
     private var isTtsPlaybackActiveOnMain: Bool {
-        ttsSpeaking || ttsPreparingPlayback || (speechSynthesizer?.isSpeaking ?? false)
+        ttsSpeaking
+            || ttsPreparingPlayback
+            || (speechSynthesizer?.isSpeaking ?? false)
+            || (audioPlayer?.isPlaying ?? false)
     }
     // Resident recognizer model kept across sessions on worker; Metal state is guarded for foreground use.
     private var recognizer: SpeechRecognizer?
+    private let metalCacheClearGate: MetalCacheClearGate = .shared
 
     public override func load() {
         coordinator.setBackgrounded(UIApplication.shared.applicationState == .background)
@@ -930,45 +2636,94 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 self?.notifyListeners("offlineModelStatus", data: payload)
             }
         }
-        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent { [weak self] ready in
-            guard ready else { return }
-            self?.warmUpRecognizerOnWorkerIfIdle()
-        }
+        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent()
     }
 
     private func warmUpRecognizerOnWorkerIfIdle() {
         coordinator.worker.async { [weak self] in
             guard let self = self,
-                  !self.coordinator.isBackgrounded,
+                  !self.coordinator.isBackgroundedNow(),
                   !self.coordinator.hasActiveCapture,
                   let recognizer = self.ensureRecognizer() else { return }
-            recognizer.warmupMetalIfNeeded { [weak self] in
+            recognizer.warmupMetalIfNeeded(
+                metalCacheClearGate: self.metalCacheClearGate,
+                canSynchronizeMetal: { [weak self] in
+                    guard let self = self else { return false }
+                    return !self.coordinator.isBackgroundedNow()
+                }
+            ) { [weak self] in
                 guard let self = self else { return false }
-                return !self.coordinator.isBackgrounded && !self.coordinator.hasActiveCapture
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
             }
         }
     }
     @objc private func didReceiveMemoryWarning(_ notification: Notification) {
+        if MetalCacheClearGate.isAppBackgroundedOnMain() {
+            coordinator.setBackgrounded(true)
+        }
         coordinator.worker.async { [weak self] in
-            SharedSpeechRecognizerStore.shared.clearInferenceCaches()
-            self?.recognizer?.model.clearInferenceCaches()
-            Qwen3ASRModel.clearMetalCache()
+            let watchStreamActive = WatchAsrBridge.shared.hasActiveExternalStream
+            guard let self = self else {
+                SharedSpeechRecognizerStore.shared.handleMemoryWarning(
+                    hasActiveCapture: false,
+                    hasActiveExternalStream: watchStreamActive,
+                    clearPluginRecognizer: {},
+                    canRunMetal: { false }
+                )
+                return
+            }
+            let captureActive = self.coordinator.hasActiveCapture
+            SharedSpeechRecognizerStore.shared.handleMemoryWarning(
+                hasActiveCapture: captureActive,
+                hasActiveExternalStream: watchStreamActive,
+                clearPluginRecognizer: {
+                    let activeRecognizer = self.recognizer
+                    self.recognizer = nil
+                    activeRecognizer?.model.clearInferenceCaches()
+                },
+                canRunMetal: { [weak self] in
+                    guard let self = self else { return false }
+                    if self.coordinator.isBackgroundedNow() {
+                        return false
+                    }
+                    if !captureActive && !watchStreamActive {
+                        return !self.coordinator.hasActiveCapture && !WatchAsrBridge.shared.hasActiveExternalStream
+                    }
+                    return true
+                }
+            )
+            if captureActive || watchStreamActive {
+                self.recognizer?.model.clearInferenceCaches()
+            }
         }
     }
     deinit {
         NotificationCenter.default.removeObserver(self)
         warmupWatchdog?.cancel()
         warmupWatchdog = nil
-        rawPcmStartingCall = nil
-        rawPcmLock.lock()
-        rawPcmActiveOwner = 0
-        rawPcmEncoder.reset()
-        rawPcmLock.unlock()
-        warmHoldIdleWorkItem?.cancel()
-        warmHoldIdleWorkItem = nil
+        if let pendingRawStart = rawPcmStartController.invalidateAndTakePending() {
+            pendingRawStart.reject("Raw PCM capture plugin deallocated")
+        }
+        rawPcmStream.beginStopAdmission(flush: false)
+        _audioSessionCoordinator?.cancelAllOnDeinit()
+        ttsSessionReleaseWorkItem?.cancel()
+        ttsSessionReleaseWorkItem = nil
         speechSynthesizer?.delegate = nil
         speechSynthesizer?.stopSpeaking(at: .immediate)
         speechSynthesizer = nil
+        audioPlayer?.delegate = nil
+        audioPlayer?.stop()
+        audioPlayer = nil
+        audioPlayerUtteranceId = nil
+        audioPlayerExternalPlaybackId = nil
+        audioPlayerExternalUtteranceId = nil
+        ttsExternalPlaybackId = nil
+        ttsExternalUtteranceId = nil
+        ttsUtteranceMap.removeAll()
+        ttsUtterancePlaybackMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
+        ttsGraceTracker.clear()
+        ttsInterruptionGuard.clear()
         let retainedRecognizer = recognizer
         if retainedRecognizer != nil {
             coordinator.worker.async {
@@ -979,11 +2734,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private func cancelWarmupWatchdog() {
         warmupWatchdog?.cancel()
         warmupWatchdog = nil
-        rawPcmStartingCall = nil
-        rawPcmLock.lock()
-        rawPcmActiveOwner = 0
-        rawPcmEncoder.reset()
-        rawPcmLock.unlock()
     }
     private func settleStartingCall(errorMessage: String? = nil) {
         cancelWarmupWatchdog()
@@ -1018,21 +2768,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ])
     }
     @objc public func getOfflineModelStatus(_ call: CAPPluginCall) {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let status = SharedSpeechRecognizerStore.shared.offlineModelStatusDictionary()
             call.resolve(status)
         }
     }
     @objc public func downloadOfflineModel(_ call: CAPPluginCall) {
         let allowCellular = call.getBool("allowCellular") ?? false
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            SharedSpeechRecognizerStore.shared.startManualDownload(allowCellular: allowCellular) { [weak self] result in
-                if result["started"] as? Bool == true {
-                    let status = result["status"] as? [String: Any]
-                    if status?["status"] as? String == "ready" {
-                        self?.warmUpRecognizerOnWorkerIfIdle()
-                    }
-                }
+        DispatchQueue.global(qos: .userInitiated).async {
+            SharedSpeechRecognizerStore.shared.startManualDownload(allowCellular: allowCellular) { result in
                 call.resolve(result)
             }
         }
@@ -1044,7 +2788,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     @objc public func deleteOfflineModel(_ call: CAPPluginCall) {
         coordinator.worker.async { [weak self] in
             self?.recognizer = nil
-            SharedSpeechRecognizerStore.shared.deleteDownloadedModels { result in
+            SharedSpeechRecognizerStore.shared.deleteDownloadedModels(canRunMetal: { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
+            }) { result in
                 call.resolve(result)
             }
         }
@@ -1083,8 +2830,18 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     @objc public override func requestPermissions(_ call: CAPPluginCall) {
+        let permission = AVAudioSession.sharedInstance().recordPermission
+        let promptStart = permission == .undetermined ? ProcessInfo.processInfo.systemUptime : 0
+        let didPrompt = (permission == .undetermined)
         requestRecordPermission { allowed in
-            call.resolve(["speechRecognition": allowed ? "granted" : "denied"])
+            var result: [String: Any] = [
+                "speechRecognition": allowed ? "granted" : "denied",
+                "prompted": didPrompt,
+            ]
+            if didPrompt {
+                result["permissionPromptMs"] = max(0, (ProcessInfo.processInfo.systemUptime - promptStart) * 1000.0)
+            }
+            call.resolve(result)
         }
     }
     @objc public func prewarm(_ call: CAPPluginCall) {
@@ -1115,9 +2872,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         dispatchPrecondition(condition: .onQueue(audioQueue))
         let desiredOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
         let categoryMatches = audioSessionCategoryConfigured
+            && audioSessionActive
             && session.category == .playAndRecord
             && (session.mode == .spokenAudio || session.mode == .default)
-            && session.categoryOptions.contains(desiredOptions)
+            && session.categoryOptions == desiredOptions
             && !session.categoryOptions.contains(.allowBluetooth)
         if !categoryMatches {
             do {
@@ -1130,42 +2888,121 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func cancelWarmHoldDeactivationOnAudioQueue() {
-        dispatchPrecondition(condition: .onQueue(audioQueue))
-        warmHoldGeneration &+= 1
-        warmHoldIdleWorkItem?.cancel()
-        warmHoldIdleWorkItem = nil
+        audioSessionCoordinator.cancelWarmHoldTimer()
     }
 
     private func scheduleWarmHoldDeactivationOnAudioQueue() {
-        dispatchPrecondition(condition: .onQueue(audioQueue))
-        cancelWarmHoldDeactivationOnAudioQueue()
-        let token = warmHoldGeneration
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            dispatchPrecondition(condition: .onQueue(self.audioQueue))
-            guard self.warmHoldGeneration == token,
-                  !self.tapInstalled,
-                  self.audioSessionActive else { return }
-            self.warmHoldIdleWorkItem = nil
-            self.invalidateEngineOnAudioQueue()
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            self.audioSessionActive = false
-        }
-        warmHoldIdleWorkItem = work
-        audioQueue.asyncAfter(deadline: .now() + Self.warmHoldIdleTimeout, execute: work)
+        audioSessionCoordinator.scheduleWarmHold()
     }
 
-    private func invalidateEngineOnAudioQueue() {
+    private func onAudioDeactivationSettledOnAudioQueue(_ block: @escaping () -> Void) {
+        audioSessionCoordinator.onDeactivationSettled(block)
+    }
+
+    private func markAudioSessionActivatedOnAudioQueue() {
+        audioSessionCoordinator.markActivated()
+    }
+
+    private func deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: Bool = false) {
+        let wasTts = sessionHardwareOwnerOnAudioQueue == .tts
+        let ownerEpoch = sessionHardwareOwnerEpochOnAudioQueue
+        let wasSessionActive =
+            audioSessionCoordinator.audioSessionActive
+            || audioSessionCoordinator.deactivationNeedsConfirm
+            || pendingCycleDeactivationReleasedHardwareOnAudioQueue
+        let outcome = audioSessionCoordinator.deactivateAudioSession()
+        if AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+            preserveCaptureAttemptMetrics: preserveCaptureAttemptMetrics,
+            deactivationOutcome: outcome
+        ) {
+            sessionHardwareOwnerOnAudioQueue = .none
+            sessionHardwareOwnerEpochOnAudioQueue = 0
+            finalizeConfirmedCaptureReleaseOnAudioQueue(
+                epoch: ownerEpoch,
+                wasSessionActive: wasSessionActive,
+                wasTts: wasTts
+            )
+        } else if preserveCaptureAttemptMetrics && outcome != .uncertainNeedsConfirm && wasSessionActive {
+            pendingCycleDeactivationReleasedHardwareOnAudioQueue = true
+        }
+    }
+
+    private func invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: Bool = false) {
         dispatchPrecondition(condition: .onQueue(audioQueue))
         if tapInstalled {
             engine?.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
         engine?.stop()
+        engine?.reset()
         engine = nil
+        engineMarkedStale = false
         cachedInputFormat = nil
         cachedMonoFormat = nil
         cachedConverter = nil
+        if !preserveSessionCategoryConfigured {
+            audioSessionCategoryConfigured = false
+        }
+    }
+
+    private func resetStaleEngineAndConfigureSessionOnAudioQueue(
+        session: AVAudioSession,
+        cycleSessionFirst: Bool = false,
+        preserveActiveTapOwnership: Bool = false
+    ) throws {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        cancelWarmHoldDeactivationOnAudioQueue()
+        cancelTtsSessionReleaseOnAudioQueue()
+        let sessionWasActive = audioSessionActive
+        if !preserveActiveTapOwnership {
+            // Unconditionally force-stop any prior tap/stream and discard any previous AVAudioEngine
+            // on every capture start so a fresh AVAudioEngine is created cleanly every time.
+            activeAsrTapOwner = nil
+            activeRawPcmTapOwner = nil
+            asrZeroWatchdog.clear()
+            rawPcmZeroWatchdog.clear()
+        }
+        if cycleSessionFirst {
+            invalidateEngineOnAudioQueue()
+            deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: preserveActiveTapOwnership)
+        } else {
+            invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: sessionWasActive)
+        }
+        try configureAudioSessionCategoryIfNeeded(session: session)
+        preferBuiltInMicIfAvailable(session: session)
+    }
+
+    private func activateAudioSessionForCaptureOnAudioQueue(
+        cycleSessionFirst: Bool = false,
+        preserveActiveTapOwnership: Bool = false,
+        ownerKind: AudioSessionOwnerKind? = nil,
+        metricsEpoch: UInt64? = nil
+    ) throws {
+        if let ownerKind {
+            sessionHardwareOwnerOnAudioQueue = ownerKind
+        } else if sessionHardwareOwnerOnAudioQueue == .tts {
+            sessionHardwareOwnerOnAudioQueue = .none
+        }
+        if let metricsEpoch {
+            sessionHardwareOwnerEpochOnAudioQueue = metricsEpoch
+        }
+        let session = AVAudioSession.sharedInstance()
+        try resetStaleEngineAndConfigureSessionOnAudioQueue(
+            session: session,
+            cycleSessionFirst: cycleSessionFirst,
+            preserveActiveTapOwnership: preserveActiveTapOwnership
+        )
+        if cycleSessionFirst || !audioSessionActive {
+            try session.setActive(true)
+            audioSessionActive = true
+            pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
+            preferBuiltInMicIfAvailable(session: session)
+        }
+        pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
+        markAudioSessionActivatedOnAudioQueue()
+        if session.isInputGainSettable, session.inputGain != 1.0 {
+            try? session.setInputGain(1.0)
+        }
     }
 
     private func prepareGraphOnAudioQueue() throws -> (
@@ -1182,6 +3019,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                    let cachedMono = cachedMonoFormat,
                    let cachedConv = cachedConverter,
                    cachedIn == format {
+                    cachedConv.reset()
                     return (existing, format, cachedMono, cachedConv)
                 }
                 if tapInstalled {
@@ -1222,32 +3060,49 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let session = AVAudioSession.sharedInstance()
         try? configureAudioSessionCategoryIfNeeded(session: session)
         // Touching inputNode when permission is .undetermined can trigger the OS prompt;
-        // only prepare AVAudioEngine passively when mic permission is already granted,
-        // and never activate AVAudioSession while idle.
-        guard session.recordPermission == .granted else { return }
-        if audioSessionActive {
-            preferBuiltInMicIfAvailable(session: session)
-        }
-        if let existing = engine {
-            if !existing.isRunning {
-                existing.prepare()
-            }
-            return
-        }
-        _ = try? prepareGraphOnAudioQueue()
+        // also avoid creating a pre-activation AVAudioEngine while AVAudioSession is inactive,
+        // because reusing a pre-activation engine often outputs all-zero PCM frames on iOS.
+        guard session.recordPermission == .granted, audioSessionActive else { return }
+        preferBuiltInMicIfAvailable(session: session)
     }
 
-    private func installTapAndStartOnAudioQueue(owner: UInt64) throws {
+    private func installTapAndStartOnAudioQueue(
+        owner: UInt64,
+        metricsEpoch: UInt64? = nil,
+        resetWatchdogBudget: Bool = true
+    ) throws {
         activeAsrTapOwner = owner
+        activeRawPcmTapOwner = nil
+        if let metricsEpoch {
+            activeAsrMetricsEpochOnAudioQueue = metricsEpoch
+        }
+        let resolvedEpoch = metricsEpoch ?? activeAsrMetricsEpochOnAudioQueue
+        if resetWatchdogBudget {
+            asrZeroWatchdog.beginCapture(owner: owner)
+            rawPcmZeroWatchdog.clear()
+        }
         try installInputTapAndStartOnAudioQueue { [weak self] buffer, mono, converter in
-            self?.consume(buffer, owner: owner, converter: converter, mono: mono)
+            self?.consume(buffer, owner: owner, metricsEpoch: resolvedEpoch, converter: converter, mono: mono)
         }
     }
 
-    private func installRawPcmTapAndStartOnAudioQueue(owner: UInt64) throws {
+    private func installRawPcmTapAndStartOnAudioQueue(
+        owner: UInt64,
+        metricsEpoch: UInt64? = nil,
+        resetWatchdogBudget: Bool = true
+    ) throws {
         activeAsrTapOwner = nil
+        activeRawPcmTapOwner = owner
+        if let metricsEpoch {
+            activeRawPcmMetricsEpochOnAudioQueue = metricsEpoch
+        }
+        let resolvedEpoch = metricsEpoch ?? activeRawPcmMetricsEpochOnAudioQueue
+        if resetWatchdogBudget {
+            rawPcmZeroWatchdog.beginCapture(owner: owner)
+            asrZeroWatchdog.clear()
+        }
         try installInputTapAndStartOnAudioQueue { [weak self] buffer, mono, converter in
-            self?.consumeRawPcm(buffer, owner: owner, converter: converter, mono: mono)
+            self?.consumeRawPcm(buffer, owner: owner, metricsEpoch: resolvedEpoch, converter: converter, mono: mono)
         }
     }
 
@@ -1261,6 +3116,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 self.tapInstalled = false
             }
             let tapFrames = AVAudioFrameCount(max(512, Int(fmt.sampleRate / 40)))
+            conv.reset()
             eng.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: fmt) { buffer, _ in
                 onBuffer(buffer, mono, conv)
             }
@@ -1280,38 +3136,120 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
-    private func stopCaptureAudioOnAudioQueue(deactivateSession: Bool, forceTeardown: Bool, allowWarmHold: Bool = true) {
+    private func stopCaptureAudioOnAudioQueue(
+        deactivateSession: Bool,
+        forceTeardown: Bool,
+        allowWarmHold: Bool = true,
+        metricsEpoch: UInt64? = nil
+    ) {
         dispatchPrecondition(condition: .onQueue(audioQueue))
         activeAsrTapOwner = nil
-        cancelWarmHoldDeactivationOnAudioQueue()
-        if tapInstalled {
-            engine?.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        activeRawPcmTapOwner = nil
+        asrZeroWatchdog.clear()
+        rawPcmZeroWatchdog.clear()
+        if deactivateSession {
+            audioConfigRecoveryTracker.reset()
         }
-        if let engine = engine {
-            if forceTeardown {
-                invalidateEngineOnAudioQueue()
-            } else if engine.isRunning {
-                engine.stop()
-                if !deactivateSession {
-                    engine.prepare()
+        let wasTts = sessionHardwareOwnerOnAudioQueue == .tts
+        let capturedMetricEpoch = sessionHardwareOwnerEpochOnAudioQueue != 0 ? sessionHardwareOwnerEpochOnAudioQueue : metricsEpoch
+        let wasSessionActive =
+            audioSessionCoordinator.audioSessionActive
+            || audioSessionCoordinator.deactivationNeedsConfirm
+            || pendingCycleDeactivationReleasedHardwareOnAudioQueue
+        if deactivateSession {
+            sessionHardwareOwnerOnAudioQueue = .none
+        }
+        audioSessionCoordinator.stopCaptureAudio(
+            deactivateSession: deactivateSession,
+            forceTeardown: forceTeardown,
+            allowWarmHold: allowWarmHold,
+            removeTapIfNeeded: {
+                if tapInstalled {
+                    engine?.inputNode.removeTap(onBus: 0)
+                    tapInstalled = false
+                }
+            },
+            stopRunningEngine: {
+                // Dispose the stopped AVAudioEngine instance while keeping AVAudioSession warm for
+                // consecutive presses: reusing a stopped AVAudioEngine across warm-hold frequently
+                // yields all-zero RemoteIO tap buffers on iOS.
+                invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: audioSessionActive)
+            }
+        )
+        if deactivateSession && !audioSessionCoordinator.audioSessionActive && !audioSessionCoordinator.deactivationNeedsConfirm {
+            sessionHardwareOwnerOnAudioQueue = .none
+            sessionHardwareOwnerEpochOnAudioQueue = 0
+            finalizeConfirmedCaptureReleaseOnAudioQueue(
+                epoch: capturedMetricEpoch ?? 0,
+                wasSessionActive: wasSessionActive,
+                wasTts: wasTts
+            )
+        }
+    }
+
+    @objc public func releaseAudioSession(_ call: CAPPluginCall) {
+        let onlyIfIdle = call.getBool("onlyIfIdle") ?? false
+        DispatchQueue.main.async {
+            self.logSpeechEvent("release_audio_session_call onlyIfIdle=\(onlyIfIdle)")
+            let hasActiveOwnerOnMain =
+                self.isTtsPlaybackActiveOnMain
+                || self.ttsGraceTracker.isActive()
+                || self.isRawPcmCaptureActive
+                || self.rawPcmStartController.hasPendingStart
+                || self.activeMainOwner != 0
+                || self.startingCall != nil
+            if onlyIfIdle && hasActiveOwnerOnMain {
+                call.resolve()
+                return
+            }
+            let cutoffEpoch = self.currentAudioOwnerEpochSnapshot()
+            if !onlyIfIdle {
+                if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                    self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+                }
+                if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                    self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
+                }
+                if self.activeMainOwner != 0 || self.startingCall != nil {
+                    self.settleStartingCall(errorMessage: "Offline speech released for another audio consumer")
+                    self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
                 }
             }
-        }
-        if forceTeardown {
-            audioSessionCategoryConfigured = false
-        }
-        if deactivateSession {
-            if audioSessionActive {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                audioSessionActive = false
+            self.audioQueue.async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                guard self.currentAudioOwnerEpochSnapshot() <= cutoffEpoch else {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                if onlyIfIdle && (self.activeAsrTapOwner != nil || self.activeRawPcmTapOwner != nil || self.isRawPcmCaptureActive) {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                self.onAudioDeactivationSettledOnAudioQueue {
+                    DispatchQueue.main.async {
+                        call.resolve()
+                    }
+                }
             }
-        } else if allowWarmHold && audioSessionActive {
-            scheduleWarmHoldDeactivationOnAudioQueue()
         }
     }
 
     @objc public func start(_ call: CAPPluginCall) {
+        startSpeech(call, requireGrantedPermission: false)
+    }
+
+    @objc public func startWithoutPrompt(_ call: CAPPluginCall) {
+        startSpeech(call, requireGrantedPermission: true)
+    }
+
+    private func startSpeech(_ call: CAPPluginCall, requireGrantedPermission: Bool) {
+        let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
         let initialSamples: [Float]
         if let rawInitialPcm = call.getString("initialPcmBase64")?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawInitialPcm.isEmpty {
@@ -1327,39 +3265,58 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
 
         DispatchQueue.main.async {
+            self.logSpeechEvent("start_speech_call requireGrantedPermission=\(requireGrantedPermission)")
             guard UIApplication.shared.applicationState != .background else {
+                self.logSpeechEvent("start_speech_rejected reason=background")
                 call.reject("Speech requires a foreground app"); return
+            }
+            if requireGrantedPermission && AVAudioSession.sharedInstance().recordPermission != .granted {
+                call.reject("Microphone permission denied"); return
             }
             guard self.modelAvailable else {
                 call.reject("Offline speech model missing"); return
             }
-            if self.ttsSpeaking || (self.speechSynthesizer?.isSpeaking ?? false) {
-                self.stopTtsPlaybackOnMain(deactivateSession: false)
+            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
             }
-            if self.isRawPcmCaptureActive || self.rawPcmStartingCall != nil {
-                self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false)
+            if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false, forceTeardown: true)
             }
-            if self.activeMainOwner != 0 || self.startingCall != nil {
+            if self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture {
                 self.settleStartingCall(errorMessage: "Offline speech superseded by new session")
-                self.endCapture(nil, deactivateSession: false)
+                self.endCapture(nil, deactivateSession: false, forceTeardown: true)
             }
             WatchAsrBridge.shared.cancelExternalStream(
                 reason: "iPhone microphone session is active",
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
+            let metricsEpoch = self.advanceAudioOwnerEpoch()
+            self.storeAsrCaptureToken(captureToken, for: metricsEpoch)
+            self.captureStartupMetrics.beginAttempt(epoch: metricsEpoch)
             let expectedCall = call
             self.startingCall = call
             let targetLanguage = Qwen3LanguageMapper.resolve(call.getString("language"))
+            let requestHotwords = SpeechDecoder.extractRequestHotwords(
+                array: call.getArray("hotwords", String.self),
+                string: call.getString("hotwords")
+            )
             let owner = self.coordinator.beginStart(
                 warmupSamples: initialSamples.isEmpty ? SpeechInbox.warmupSamples : 0,
                 makeDecode: { [weak self] in
                     guard let self = self,
                           let recognizer = self.ensureRecognizer(),
-                          let decoder = SpeechDecoder(recognizer: recognizer, language: targetLanguage) else { return nil }
+                          let decoder = SpeechDecoder(recognizer: recognizer, language: targetLanguage, hotwords: requestHotwords) else { return nil }
                     return SpeechCoordinator.Decoder(
-                        decode: { samples, prefixTokens, shouldContinue in
-                            decoder.decode(samples: samples, prefixTokens: prefixTokens, shouldContinue: shouldContinue)
+                        decode: { [weak self] samples, prefixTokens, shouldContinue in
+                            decoder.decode(
+                                samples: samples,
+                                prefixTokens: prefixTokens,
+                                canSynchronizeMetal: { [weak self] in
+                                    !(self?.coordinator.isBackgroundedNow() ?? true)
+                                },
+                                shouldContinue: shouldContinue
+                            )
                         },
                         rollbackPrefix: { tokens, rollbackCount in
                             decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
@@ -1372,8 +3329,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     self.settleStartingCall()
                 },
                 onSetupFailureTeardown: { [weak self] in
-                    self?.settleStartingCall(errorMessage: "Offline speech model initialization failed")
-                    self?.endCapture(nil)
+                    DispatchQueue.main.async {
+                        guard let self = self,
+                              self.currentAudioOwnerEpochSnapshot() == metricsEpoch else { return }
+                        self.settleStartingCall(errorMessage: "Offline speech model initialization failed")
+                        self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                    }
                 }
             )
             self.activeMainOwner = owner
@@ -1381,7 +3342,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 // Enqueue pre-fallback PCM strictly before live AVAudioEngine capture starts
                 // so initial words are decoded ahead of any newly captured mic audio.
                 self.coordinator.offerSamples(initialSamples, owner: owner) { [weak self] in
-                    self?.endCapture(nil)
+                    self?.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
                 }
             }
             let watchdog = DispatchWorkItem { [weak self, weak expectedCall] in
@@ -1389,7 +3350,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                       self.startingCall === expectedCall else { return }
                 self.settleStartingCall(errorMessage: "Offline speech microphone failed to start")
                 self.coordinator.cancelStartSetup(owner: owner)
-                self.endCapture(nil)
+                self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
             }
             self.cancelWarmupWatchdog()
             self.warmupWatchdog = watchdog
@@ -1398,8 +3359,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
                 guard self.coordinator.isCurrent(owner) else {
+                    self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                    _ = self.takeAsrCaptureToken(for: metricsEpoch)
+                    if !self.tapInstalled
+                        && self.audioSessionActive
+                        && (self.sessionHardwareOwnerOnAudioQueue == .none || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)) {
+                        self.cancelTtsSessionReleaseOnAudioQueue()
+                        self.releasePlaybackAudioSessionOnAudioQueue()
+                    }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
+                            self.logSpeechEvent("start_speech_cancelled_pre_install owner=\(owner)")
                             self.settleStartingCall(errorMessage: "Offline speech cancelled during startup")
                         }
                     }
@@ -1407,35 +3377,51 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 }
                 let session = AVAudioSession.sharedInstance()
                 guard session.recordPermission == .granted else {
+                    self.logSpeechEvent("start_speech_denied owner=\(owner)")
+                    self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                    _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     self.coordinator.cancelStartSetup(owner: owner)
+                    if !self.tapInstalled
+                        && self.audioSessionActive
+                        && (self.sessionHardwareOwnerOnAudioQueue == .none || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)) {
+                        self.cancelTtsSessionReleaseOnAudioQueue()
+                        self.releasePlaybackAudioSessionOnAudioQueue()
+                    }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
                             self.settleStartingCall(errorMessage: "Microphone permission denied")
                         }
-                        if self.activeMainOwner == owner {
-                            self.activeMainOwner = 0
+                        if RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                            activeMainOwner: self.activeMainOwner,
+                            expectedOwner: owner
+                        ) {
+                            self.endCapture(nil, deactivateSession: true, allowWarmHold: false, expectedOwner: owner)
                         }
-                        self.endCapture(nil, deactivateSession: false)
                     }
                     return
                 }
                 do {
-                    self.cancelWarmHoldDeactivationOnAudioQueue()
-                    try self.configureAudioSessionCategoryIfNeeded(session: session)
-                    self.preferBuiltInMicIfAvailable(session: session)
-                    if !self.audioSessionActive {
+                    try self.resetStaleEngineAndConfigureSessionOnAudioQueue(session: session)
+                    self.sessionHardwareOwnerOnAudioQueue = .asr(owner)
+                    self.sessionHardwareOwnerEpochOnAudioQueue = metricsEpoch
+                    self.activeAsrMetricsEpochOnAudioQueue = metricsEpoch
+                    if self.audioSessionActive {
+                        self.coordinator.preserveFirstSamples(owner: owner)
+                    } else {
                         try session.setActive(true)
                         self.audioSessionActive = true
                         self.preferBuiltInMicIfAvailable(session: session)
                     }
+                    self.markAudioSessionActivatedOnAudioQueue()
                     if session.isInputGainSettable, session.inputGain != 1.0 {
                         try? session.setInputGain(1.0)
                     }
                     try self.installTapAndStartOnAudioQueue(owner: owner)
                     guard self.coordinator.isCurrent(owner) else {
-                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: false)
+                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false, metricsEpoch: metricsEpoch)
                         DispatchQueue.main.async {
                             if self.startingCall === expectedCall {
+                                self.logSpeechEvent("start_speech_cancelled_post_install owner=\(owner)")
                                 self.settleStartingCall(errorMessage: "Offline speech cancelled during startup")
                             }
                         }
@@ -1443,19 +3429,31 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     // Hardware capture is live; resolve start() and emit .started immediately
                     // while SpeechInbox still drops warmupSamples before feeding gain/window/levels.
+                    self.logSpeechEvent("start_speech_live owner=\(owner) epoch=\(metricsEpoch) route=\(self.describeAudioRoute(session))")
                     self.coordinator.markStarted(owner: owner)
                 } catch {
+                    self.logSpeechEvent("start_speech_failed owner=\(owner) errCode=\((error as NSError).code)")
+                    self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                    let shouldStopAudio = self.coordinator.isCurrent(owner)
+                        || self.activeAsrTapOwner == owner
+                        || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)
                     self.coordinator.cancelStartSetup(owner: owner)
-                    self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
+                    if shouldStopAudio {
+                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false, metricsEpoch: metricsEpoch)
+                    } else {
+                        _ = self.takeAsrCaptureToken(for: metricsEpoch)
+                    }
                     DispatchQueue.main.async {
-                        self.cancelWarmupWatchdog()
                         if self.startingCall === expectedCall {
+                            self.cancelWarmupWatchdog()
                             self.startingCall = nil
                         }
-                        if self.activeMainOwner == owner {
-                            self.activeMainOwner = 0
+                        if RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                            activeMainOwner: self.activeMainOwner,
+                            expectedOwner: owner
+                        ) {
+                            self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
                         }
-                        self.endCapture(nil, deactivateSession: false)
                         call.reject("Offline speech could not start", nil, error)
                     }
                 }
@@ -1477,6 +3475,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             return
         }
         let targetLanguage = Qwen3LanguageMapper.resolve(call.getString("language"))
+        let requestHotwords = SpeechDecoder.extractRequestHotwords(
+            array: call.getArray("hotwords", String.self),
+            string: call.getString("hotwords")
+        )
         DispatchQueue.main.async {
             guard UIApplication.shared.applicationState != .background else {
                 call.reject("Speech requires a foreground app")
@@ -1496,12 +3498,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     return
                 }
                 guard let recognizer = self.ensureRecognizer(),
-                      let decoder = SpeechDecoder(recognizer: recognizer, language: targetLanguage) else {
+                      let decoder = SpeechDecoder(recognizer: recognizer, language: targetLanguage, hotwords: requestHotwords) else {
                     DispatchQueue.main.async { call.reject("Offline speech model initialization failed") }
                     return
                 }
                 defer {
-                    SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                    SharedSpeechRecognizerStore.shared.clearInferenceCaches { [weak self] in
+                        guard let self = self else { return false }
+                        return !self.coordinator.isBackgroundedNow()
+                    }
                 }
                 do {
                     let text = try StreamingSpeechPcmCodec.transcribeOfflineSamples(
@@ -1534,123 +3539,435 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
-    @objc public func startRawPcmCapture(_ call: CAPPluginCall) {
-        DispatchQueue.main.async {
+    /// Transcribe a bounded 16kHz Int16 PCM buffer using Apple `SFSpeechRecognizer` without touching Qwen3-ASR / MLX.
+    @objc public func transcribeSystemPcm(_ call: CAPPluginCall) {
+        let rawPcm = call.getString("pcmBase64")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawPcm.isEmpty {
+            call.resolve(["text": ""])
+            return
+        }
+        guard let samples = StreamingSpeechPcmCodec.decodePcm16Base64(rawPcm) else {
+            call.reject("Invalid pcmBase64")
+            return
+        }
+        if samples.isEmpty {
+            call.resolve(["text": ""])
+            return
+        }
+        guard let buffer = StreamingSpeechSystemPcmHelper.makeFloatPcmBuffer(from: samples) else {
+            call.reject("Failed to build audio buffer")
+            return
+        }
+        let locale = StreamingSpeechSystemPcmHelper.resolveLocale(from: call.getString("language"))
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("Speech plugin unavailable")
+                return
+            }
             guard UIApplication.shared.applicationState != .background else {
+                call.reject("Speech requires a foreground app")
+                return
+            }
+            switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized:
+                self.runSystemPcmRecognition(buffer: buffer, locale: locale, call: call)
+            case .notDetermined:
+                SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                    DispatchQueue.main.async {
+                        guard let self = self else {
+                            call.reject("Speech plugin unavailable")
+                            return
+                        }
+                        guard status == .authorized else {
+                            call.reject("Speech recognition permission denied")
+                            return
+                        }
+                        guard UIApplication.shared.applicationState != .background else {
+                            call.reject("Speech requires a foreground app")
+                            return
+                        }
+                        self.runSystemPcmRecognition(buffer: buffer, locale: locale, call: call)
+                    }
+                }
+            case .denied, .restricted:
+                call.reject("Speech recognition permission denied")
+            @unknown default:
+                call.reject("Speech recognition permission denied")
+            }
+        }
+    }
+
+    private func runSystemPcmRecognition(
+        buffer: AVAudioPCMBuffer,
+        locale: Locale,
+        call: CAPPluginCall
+    ) {
+        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            call.reject("Speech recognition unavailable")
+            return
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = false
+        if #available(iOS 16.0, *) {
+            request.addsPunctuation = true
+        }
+
+        final class RecognitionSettleState: @unchecked Sendable {
+            let lock = NSLock()
+            var settled = false
+            var latestText = ""
+            var task: SFSpeechRecognitionTask?
+            var timeoutItem: DispatchWorkItem?
+        }
+        let state = RecognitionSettleState()
+
+        let settle: (Result<String, Error>) -> Void = { outcome in
+            state.lock.lock()
+            if state.settled {
+                state.lock.unlock()
+                return
+            }
+            state.settled = true
+            let task = state.task
+            state.task = nil
+            let timeout = state.timeoutItem
+            state.timeoutItem = nil
+            state.lock.unlock()
+
+            timeout?.cancel()
+            task?.cancel()
+            DispatchQueue.main.async {
+                switch outcome {
+                case .success(let text):
+                    call.resolve(["text": text])
+                case .failure(let error):
+                    call.reject(error.localizedDescription)
+                }
+            }
+        }
+
+        let timeoutItem = DispatchWorkItem {
+            state.lock.lock()
+            let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.lock.unlock()
+            if !partial.isEmpty {
+                settle(.success(partial))
+            } else {
+                settle(.failure(NSError(
+                    domain: "StreamingSpeechSystemPcm",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Speech recognition timed out"]
+                )))
+            }
+        }
+        state.lock.lock()
+        state.timeoutItem = timeoutItem
+        state.lock.unlock()
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + StreamingSpeechSystemPcmHelper.recognitionTimeoutSeconds,
+            execute: timeoutItem
+        )
+
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result = result {
+                let text = result.bestTranscription.formattedString
+                state.lock.lock()
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    state.latestText = text
+                }
+                state.lock.unlock()
+                if result.isFinal {
+                    settle(.success(text))
+                    return
+                }
+            }
+            if let error = error {
+                state.lock.lock()
+                let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.lock.unlock()
+                if !partial.isEmpty {
+                    settle(.success(partial))
+                } else if StreamingSpeechSystemPcmHelper.isEmptyNoSpeechError(error) {
+                    settle(.success(""))
+                } else {
+                    settle(.failure(error))
+                }
+            }
+        }
+
+        state.lock.lock()
+        let alreadySettled = state.settled
+        if !alreadySettled {
+            state.task = task
+        }
+        state.lock.unlock()
+        if alreadySettled {
+            task.cancel()
+            return
+        }
+
+        request.append(buffer)
+        request.endAudio()
+    }
+
+    @objc public func startRawPcmCapture(_ call: CAPPluginCall) {
+        startRawPcmCapture(call, allowPrompt: true)
+    }
+
+    @objc public func startRawPcmCaptureWithoutPrompt(_ call: CAPPluginCall) {
+        startRawPcmCapture(call, allowPrompt: false)
+    }
+
+    private func startRawPcmCapture(_ call: CAPPluginCall, allowPrompt: Bool) {
+        let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
+        DispatchQueue.main.async {
+            self.logSpeechEvent("start_raw_pcm_call allowPrompt=\(allowPrompt)")
+            guard UIApplication.shared.applicationState != .background else {
+                self.logSpeechEvent("start_raw_pcm_rejected reason=background")
                 call.reject("Speech requires a foreground app"); return
             }
-            if self.ttsSpeaking || (self.speechSynthesizer?.isSpeaking ?? false) {
-                self.stopTtsPlaybackOnMain(deactivateSession: false)
+            if !allowPrompt && AVAudioSession.sharedInstance().recordPermission != .granted {
+                call.reject("Microphone permission denied"); return
+            }
+            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
             }
             if self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture {
                 self.settleStartingCall(errorMessage: "Offline speech superseded by raw PCM capture")
-                self.endCapture(nil, deactivateSession: false)
+                self.endCapture(nil, deactivateSession: false, forceTeardown: true)
             }
-            if let existingStart = self.rawPcmStartingCall {
-                self.rawPcmStartingCall = nil
-                existingStart.reject("Raw PCM capture superseded by new session")
-            }
-            if self.isRawPcmCaptureActive {
-                self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false)
+            if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false, forceTeardown: true)
             }
             WatchAsrBridge.shared.cancelExternalStream(
                 reason: "iPhone microphone session is active",
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
-            self.rawPcmStartingCall = call
+            let metricsEpoch = self.advanceAudioOwnerEpoch()
+            self.captureStartupMetrics.beginAttempt(epoch: metricsEpoch)
+            let startController = self.rawPcmStartController
+            let (startToken, superseded) = startController.beginStart(call)
+            self.logSpeechEvent("raw_pcm_start epoch=\(metricsEpoch) allowPrompt=\(allowPrompt) supersededPending=\(superseded != nil)")
+            superseded?.reject("Raw PCM capture superseded by new session")
 
-            let startOnAudioQueue = { [weak self, weak call] in
-                guard let self = self else { return }
-                self.audioQueue.async { [weak self, weak call] in
-                    guard let self = self else { return }
-                    let session = AVAudioSession.sharedInstance()
-                    guard session.recordPermission == .granted else {
+            let startOnAudioQueue = { [weak self] (permissionPromptMs: Double?) in
+                guard let self = self else {
+                    if let unsettled = startController.takePendingIfCurrent(token: startToken) {
                         DispatchQueue.main.async {
-                            if self.rawPcmStartingCall === call {
-                                self.rawPcmStartingCall = nil
+                            unsettled.reject("Raw PCM capture plugin unavailable")
+                        }
+                    }
+                    return
+                }
+                self.audioQueue.async { [weak self] in
+                    guard let self = self else {
+                        if let unsettled = startController.takePendingIfCurrent(token: startToken) {
+                            DispatchQueue.main.async {
+                                unsettled.reject("Raw PCM capture plugin unavailable")
                             }
-                            if self.activeMainOwner == 0 && !self.isRawPcmCaptureActive {
-                                SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
-                            }
-                            call?.reject("Microphone permission denied")
                         }
                         return
                     }
-                    let stillExpected = DispatchQueue.main.sync { self.rawPcmStartingCall === call }
-                    guard stillExpected else { return }
-                    do {
-                        self.cancelWarmHoldDeactivationOnAudioQueue()
-                        try self.configureAudioSessionCategoryIfNeeded(session: session)
-                        self.preferBuiltInMicIfAvailable(session: session)
-                        if !self.audioSessionActive {
-                            try session.setActive(true)
-                            self.audioSessionActive = true
-                            self.preferBuiltInMicIfAvailable(session: session)
+                    let session = AVAudioSession.sharedInstance()
+                    guard session.recordPermission == .granted else {
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        if !self.tapInstalled && self.audioSessionActive && self.sessionHardwareOwnerOnAudioQueue == .none {
+                            self.cancelTtsSessionReleaseOnAudioQueue()
+                            self.releasePlaybackAudioSessionOnAudioQueue()
                         }
-                        if session.isInputGainSettable, session.inputGain != 1.0 {
-                            try? session.setInputGain(1.0)
-                        }
-                        let owner: UInt64 = {
-                            self.rawPcmLock.lock()
-                            defer { self.rawPcmLock.unlock() }
-                            self.rawPcmGeneration &+= 1
-                            self.rawPcmActiveOwner = self.rawPcmGeneration
-                            self.rawPcmEncoder.reset()
-                            return self.rawPcmGeneration
-                        }()
-                        try self.installRawPcmTapAndStartOnAudioQueue(owner: owner)
                         DispatchQueue.main.async {
-                            if self.rawPcmStartingCall === call {
-                                self.rawPcmStartingCall = nil
-                                call?.resolve()
+                            self.finishRawPcmStartErrorOnMain(
+                                token: startToken,
+                                message: "Microphone permission denied"
+                            )
+                        }
+                        return
+                    }
+                    guard startController.isExpected(token: startToken) else {
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        if !self.tapInstalled && self.audioSessionActive && self.sessionHardwareOwnerOnAudioQueue == .none {
+                            self.cancelTtsSessionReleaseOnAudioQueue()
+                            self.releasePlaybackAudioSessionOnAudioQueue()
+                        }
+                        return
+                    }
+                    var startedOwner: UInt64? = nil
+                    do {
+                        try self.activateAudioSessionForCaptureOnAudioQueue(ownerKind: .rawPcm(0), metricsEpoch: metricsEpoch)
+                        let owner = self.rawPcmStream.beginNextSession(captureToken: captureToken) {
+                            startController.isExpected(token: startToken)
+                        }
+                        guard let owner = owner else {
+                            self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                            let hasNewerStart = startController.hasPendingStart || self.currentAudioOwnerEpochSnapshot() > metricsEpoch
+                            if self.sessionHardwareOwnerOnAudioQueue == .rawPcm(0),
+                               self.sessionHardwareOwnerEpochOnAudioQueue == metricsEpoch,
+                               !hasNewerStart,
+                               self.activeAsrTapOwner == nil,
+                               self.activeRawPcmTapOwner == nil,
+                               !self.ttsOwnsAudioSessionOnAudioQueue {
+                                self.stopCaptureAudioOnAudioQueue(
+                                    deactivateSession: true,
+                                    forceTeardown: true,
+                                    allowWarmHold: false,
+                                    metricsEpoch: metricsEpoch
+                                )
+                            }
+                            return
+                        }
+                        startedOwner = owner
+                        self.sessionHardwareOwnerOnAudioQueue = .rawPcm(owner)
+                        try self.installRawPcmTapAndStartOnAudioQueue(owner: owner, metricsEpoch: metricsEpoch)
+                        guard startController.isExpected(token: startToken) else {
+                            self.rawPcmStream.invalidateIfCurrent(owner: owner)
+                            if RawPcmCaptureLifecyclePolicy.shouldRollbackTapOnAudioQueue(
+                                expectedOwner: owner,
+                                activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                                activeAsrTapOwner: self.activeAsrTapOwner
+                            ) {
+                                let hasAsrHardwareOwner: Bool
+                                if case .asr = self.sessionHardwareOwnerOnAudioQueue {
+                                    hasAsrHardwareOwner = true
+                                } else {
+                                    hasAsrHardwareOwner = false
+                                }
+                                let hasOtherOwner =
+                                    startController.hasPendingStart
+                                    || self.ttsOwnsAudioSessionOnAudioQueue
+                                    || self.activeAsrTapOwner != nil
+                                    || hasAsrHardwareOwner
+                                self.stopCaptureAudioOnAudioQueue(
+                                    deactivateSession: !hasOtherOwner,
+                                    forceTeardown: !hasOtherOwner,
+                                    allowWarmHold: false,
+                                    metricsEpoch: metricsEpoch
+                                )
+                            }
+                            self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                            return
+                        }
+                        DispatchQueue.main.async {
+                            if let settled = startController.takePendingIfCurrent(token: startToken) {
+                                var result: [String: Any] = ["owner": Int(owner)]
+                                if let captureToken {
+                                    result["captureToken"] = captureToken
+                                }
+                                if let permissionPromptMs, permissionPromptMs > 0 {
+                                    result["permissionPromptMs"] = permissionPromptMs
+                                }
+                                settled.resolve(result)
                             }
                         }
                     } catch {
-                        self.rawPcmLock.lock()
-                        self.rawPcmActiveOwner = 0
-                        self.rawPcmEncoder.reset()
-                        self.rawPcmLock.unlock()
-                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        if let owner = startedOwner {
+                            self.rawPcmStream.invalidateIfCurrent(owner: owner)
+                        }
+                        if self.activeAsrTapOwner == nil
+                            && !self.ttsOwnsAudioSessionOnAudioQueue
+                            && (startedOwner == nil || self.activeRawPcmTapOwner == startedOwner || self.sessionHardwareOwnerOnAudioQueue == .rawPcm(0)) {
+                            self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false, metricsEpoch: metricsEpoch)
+                        }
                         DispatchQueue.main.async {
-                            if self.rawPcmStartingCall === call {
-                                self.rawPcmStartingCall = nil
-                            }
-                            if self.activeMainOwner == 0 {
-                                SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
-                            }
-                            call?.reject("Raw PCM capture could not start", nil, error)
+                            self.finishRawPcmStartErrorOnMain(
+                                token: startToken,
+                                message: "Raw PCM capture could not start",
+                                error: error
+                            )
                         }
                     }
                 }
             }
 
             let permission = AVAudioSession.sharedInstance().recordPermission
-            if permission == .undetermined {
-                self.requestRecordPermission { allowed in
-                    guard allowed else {
-                        DispatchQueue.main.async {
-                            if self.rawPcmStartingCall === call {
-                                self.rawPcmStartingCall = nil
+            let promptStart = allowPrompt && permission == .undetermined ? ProcessInfo.processInfo.systemUptime : 0
+            if allowPrompt && permission == .undetermined {
+                self.requestRecordPermission { [weak self] allowed in
+                    let promptSeconds = max(0, ProcessInfo.processInfo.systemUptime - promptStart)
+                    self?.captureStartupMetrics.excludePermissionPrompt(durationSeconds: promptSeconds, epoch: metricsEpoch)
+                    guard let self = self else {
+                        if let unsettled = startController.takePendingIfCurrent(token: startToken) {
+                            DispatchQueue.main.async {
+                                unsettled.reject("Raw PCM capture plugin unavailable")
                             }
-                            if self.activeMainOwner == 0 && !self.isRawPcmCaptureActive {
-                                SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
-                            }
-                            call.reject("Microphone permission denied")
                         }
                         return
                     }
-                    startOnAudioQueue()
+                    guard allowed else {
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        DispatchQueue.main.async {
+                            self.finishRawPcmStartErrorOnMain(
+                                token: startToken,
+                                message: "Microphone permission denied"
+                            )
+                        }
+                        return
+                    }
+                    guard startController.isExpected(token: startToken) else {
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        return
+                    }
+                    guard !self.coordinator.isBackgrounded, UIApplication.shared.applicationState != .background else {
+                        self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                        self.finishRawPcmStartErrorOnMain(
+                            token: startToken,
+                            message: "Speech requires a foreground app"
+                        )
+                        return
+                    }
+                    startOnAudioQueue(promptSeconds * 1000.0)
                 }
             } else {
-                startOnAudioQueue()
+                startOnAudioQueue(nil)
             }
+        }
+    }
+
+    private func finishRawPcmStartErrorOnMain(token: UInt64, message: String, error: Error? = nil) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let settled = rawPcmStartController.takePendingIfCurrent(token: token) else {
+            return
+        }
+        if RawPcmCaptureLifecyclePolicy.shouldReleasePhoneCaptureOnError(
+            consumedPendingStart: true,
+            activeMainOwner: activeMainOwner,
+            isRawPcmCaptureActive: isRawPcmCaptureActive,
+            hasPendingRawPcmStart: rawPcmStartController.hasPendingStart
+        ) {
+            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        }
+        if RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+            activeMainOwner: activeMainOwner,
+            isRawPcmCaptureActive: isRawPcmCaptureActive,
+            hasPendingRawPcmStart: rawPcmStartController.hasPendingStart,
+            isTtsActive: isTtsPlaybackActiveOnMain,
+            hasPendingTtsGrace: ttsGraceTracker.isActive()
+        ) {
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.releasePlaybackAudioSessionOnAudioQueue()
+            }
+        }
+        if let error = error {
+            settled.reject(message, nil, error)
+        } else {
+            settled.reject(message)
         }
     }
 
     @objc public func stopRawPcmCapture(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            self.stopRawPcmCaptureOnMain(call, deactivateSession: self.coordinator.isBackgrounded, flush: true)
+            self.stopRawPcmCaptureOnMain(
+                call,
+                deactivateSession: true,
+                flush: true,
+                forceTeardown: true,
+                allowWarmHold: false
+            )
         }
     }
 
@@ -1662,33 +3979,52 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         allowWarmHold: Bool = true
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
-        if let pending = rawPcmStartingCall {
-            rawPcmStartingCall = nil
+        let capturedEpoch = currentAudioOwnerEpochSnapshot()
+        let cancelledPendingStart = rawPcmStartController.invalidateAndTakePending()
+        if let pending = cancelledPendingStart {
             pending.reject("Raw PCM capture stopped before ready")
         }
-        let flushedChunk: RawPcmEncodedChunk? = {
-            rawPcmLock.lock()
-            defer { rawPcmLock.unlock() }
-            rawPcmActiveOwner = 0
-            let tail = flush ? rawPcmEncoder.flush() : nil
-            rawPcmEncoder.reset()
-            return tail
-        }()
-        if let tail = flushedChunk {
-            notifyListeners("rawPcmChunk", data: ["pcmBase64": tail.pcmBase64, "level": tail.level])
+        let capturedOwner = rawPcmStream.beginStopAdmission(flush: flush)
+        logSpeechEvent("raw_pcm_stop owner=\(capturedOwner) epoch=\(capturedEpoch) deactivate=\(deactivateSession) flush=\(flush) force=\(forceTeardown)")
+        if cancelledPendingStart != nil && capturedOwner == 0 {
+            captureStartupMetrics.cancelAttempt(epoch: capturedEpoch)
         }
         if activeMainOwner == 0 {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         }
-        audioQueue.async { [weak self, weak call] in
+        audioQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { call?.resolve() }
                 return
             }
-            if self.activeAsrTapOwner == nil {
-                self.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
+            let hasPendingNewStart =
+                self.rawPcmStartController.hasPendingStart
+                || self.currentAudioOwnerEpochSnapshot() > capturedEpoch
+            if AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: capturedOwner,
+                sessionOwner: self.sessionHardwareOwnerOnAudioQueue,
+                activeAsrTapOwner: self.activeAsrTapOwner,
+                activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                hasPendingRawPcmStart: hasPendingNewStart,
+                capturedMetricsEpoch: capturedEpoch,
+                sessionHardwareEpoch: self.sessionHardwareOwnerEpochOnAudioQueue
+            ) {
+                self.stopCaptureAudioOnAudioQueue(
+                    deactivateSession: deactivateSession,
+                    forceTeardown: forceTeardown,
+                    allowWarmHold: allowWarmHold,
+                    metricsEpoch: capturedEpoch
+                )
             }
-            DispatchQueue.main.async {
+            self.rawPcmStream.finishStopAndFlush(owner: capturedOwner, flush: flush) { tail in
+                if let tail = tail {
+                    self.emitRawPcmChunk(
+                        pcmBase64: tail.pcmBase64,
+                        level: tail.level,
+                        owner: capturedOwner,
+                        captureToken: self.rawPcmStream.captureToken(for: capturedOwner)
+                    )
+                }
                 call?.resolve()
             }
         }
@@ -1717,34 +4053,295 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         return Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
     }
 
-    private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
-        guard let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono) else {
-            return
+    private func scheduleZeroPcmRebuildOnAudioQueue(kind: CaptureTapKind, owner: UInt64, attempt: Int) {
+        audioQueue.async { [weak self] in
+            self?.rebuildCaptureEngineOnAudioQueue(kind: kind, owner: owner, attempt: attempt)
         }
-        let chunks: [RawPcmEncodedChunk] = {
-            rawPcmLock.lock()
-            defer { rawPcmLock.unlock() }
-            guard rawPcmActiveOwner == owner else { return [] }
-            return rawPcmEncoder.append(samples: samples)
-        }()
-        guard !chunks.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.rawPcmLock.lock()
-            let stillActive = self.rawPcmActiveOwner == owner
-            self.rawPcmLock.unlock()
-            guard stillActive else { return }
-            for chunk in chunks {
-                self.notifyListeners("rawPcmChunk", data: ["pcmBase64": chunk.pcmBase64, "level": chunk.level])
+    }
+
+    private func failActiveCaptureOnAudioQueue(kind: CaptureTapKind, owner: UInt64, detail: String) {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
+        let kindLabel = kind == .rawPcm ? "rawPcm" : "asr"
+        logSpeechEvent("capture_fail kind=\(kindLabel) owner=\(owner) category=\(SpeechLogErrorCategory.classify(message).rawValue)")
+        switch kind {
+        case .rawPcm:
+            let captureToken = rawPcmStream.captureToken(for: owner)
+            rawPcmStream.invalidateIfCurrent(owner: owner)
+            if activeRawPcmTapOwner == owner {
+                stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.activeMainOwner == 0,
+                   !self.isRawPcmCaptureActive,
+                   !self.rawPcmStartController.hasPendingStart {
+                    SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+                }
+                let currentEmittable = self.rawPcmStream.currentEmittableOwner
+                guard currentEmittable == 0 || currentEmittable == owner else {
+                    return
+                }
+                self.emitRawPcmChunk(
+                    pcmBase64: "",
+                    level: 0.0,
+                    owner: owner,
+                    captureToken: captureToken,
+                    error: message
+                )
+            }
+        case .asr:
+            if activeAsrTapOwner == owner {
+                stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            }
+            coordinator.failCapture(owner: owner, message: message) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if self.startingCall != nil && (self.activeMainOwner == 0 || self.activeMainOwner == owner) {
+                        self.settleStartingCall(errorMessage: message)
+                    }
+                    guard self.activeMainOwner == owner else { return }
+                    self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
+                }
             }
         }
     }
 
-    private func consume(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
+    @discardableResult
+    private func recoverActiveCaptureOnAudioQueue(source: String) -> Bool {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        let target: (kind: CaptureTapKind, owner: UInt64, ownerKind: AudioSessionOwnerKind)?
+        if let asrOwner = activeAsrTapOwner, coordinator.isCurrent(asrOwner) {
+            target = (.asr, asrOwner, .asr(asrOwner))
+        } else if rawPcmStream.activeOwner != 0,
+                  activeRawPcmTapOwner == rawPcmStream.activeOwner,
+                  rawPcmStream.isActiveSession(owner: rawPcmStream.activeOwner) {
+            let rawOwner = rawPcmStream.activeOwner
+            target = (.rawPcm, rawOwner, .rawPcm(rawOwner))
+        } else {
+            target = nil
+        }
+        guard let target else {
+            return false
+        }
+        let kindLabel = target.kind == .rawPcm ? "rawPcm" : "asr"
+        let session = AVAudioSession.sharedInstance()
+        logSpeechEvent("capture_recover_start source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
+
+        let isTargetStillCurrent: () -> Bool = {
+            switch target.kind {
+            case .asr:
+                return self.coordinator.isCurrent(target.owner)
+            case .rawPcm:
+                return self.rawPcmStream.isActiveSession(owner: target.owner)
+            }
+        }
+        let reinstallTargetTap: () throws -> Void = {
+            switch target.kind {
+            case .asr:
+                self.asrZeroWatchdog.noteTapRestarted(owner: target.owner)
+                try self.installTapAndStartOnAudioQueue(owner: target.owner, resetWatchdogBudget: false)
+            case .rawPcm:
+                self.rawPcmZeroWatchdog.noteTapRestarted(owner: target.owner)
+                try self.installRawPcmTapAndStartOnAudioQueue(owner: target.owner, resetWatchdogBudget: false)
+            }
+        }
+
+        var lastRecoveryErrorDetail = ""
+        let outcome = AudioConfigurationRecoveryExecutor.execute(
+            owner: target.ownerKind,
+            tracker: audioConfigRecoveryTracker,
+            isTargetStillCurrent: isTargetStillCurrent,
+            recoverFast: {
+                self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: self.audioSessionActive)
+                try self.configureAudioSessionCategoryIfNeeded(session: session)
+                if !self.audioSessionActive {
+                    try session.setActive(true)
+                    self.audioSessionActive = true
+                }
+                self.preferBuiltInMicIfAvailable(session: session)
+                guard isTargetStillCurrent() else { return }
+                try reinstallTargetTap()
+            },
+            recoverCycled: {
+                do {
+                    try self.activateAudioSessionForCaptureOnAudioQueue(
+                        cycleSessionFirst: true,
+                        preserveActiveTapOwnership: true,
+                        ownerKind: target.ownerKind
+                    )
+                    guard isTargetStillCurrent() else { return }
+                    try reinstallTargetTap()
+                } catch {
+                    lastRecoveryErrorDetail = error.localizedDescription
+                    throw error
+                }
+            },
+            onFastError: { errCode in
+                self.logSpeechEvent("capture_recover_retry source=\(source) kind=\(kindLabel) owner=\(target.owner) errCode=\(errCode)")
+            },
+            onFail: { errCode in
+                if let errCode {
+                    self.logSpeechEvent("capture_recover_failed source=\(source) kind=\(kindLabel) owner=\(target.owner) errCode=\(errCode)")
+                    let uiMessage = lastRecoveryErrorDetail.isEmpty ? "Microphone audio recovery failed" : lastRecoveryErrorDetail
+                    self.failActiveCaptureOnAudioQueue(kind: target.kind, owner: target.owner, detail: uiMessage)
+                } else {
+                    self.logSpeechEvent("capture_recover_exhausted source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(self.describeAudioRoute(session))")
+                    self.failActiveCaptureOnAudioQueue(
+                        kind: target.kind,
+                        owner: target.owner,
+                        detail: "Microphone audio configuration recovery exhausted"
+                    )
+                }
+            }
+        )
+        switch outcome {
+        case .recoveredFast:
+            logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=false route=\(describeAudioRoute(session))")
+            return true
+        case .recoveredAfterSessionCycle:
+            logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=true route=\(describeAudioRoute(session))")
+            return true
+        case .noActiveOwner, .abortedStaleOwner, .exhausted, .failed:
+            return false
+        }
+    }
+
+    private func rebuildCaptureEngineOnAudioQueue(kind: CaptureTapKind, owner: UInt64, attempt: Int) {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        let isStillActive: () -> Bool = {
+            guard !self.coordinator.isBackgroundedNow() else { return false }
+            switch kind {
+            case .rawPcm:
+                return self.rawPcmStream.isActiveSession(owner: owner) && self.activeRawPcmTapOwner == owner
+            case .asr:
+                return self.coordinator.isCurrent(owner) && self.activeAsrTapOwner == owner
+            }
+        }
+        let watchdog = kind == .rawPcm ? rawPcmZeroWatchdog : asrZeroWatchdog
+        let kindLabel = kind == .rawPcm ? "rawPcm" : "asr"
+        let rebuildMsg = "[StreamingSpeech] Zero-PCM watchdog rebuilding AVAudioEngine (kind=\(kindLabel), owner=\(owner), attempt=\(attempt))"
+        CAPLog.print(rebuildMsg)
+        logSpeechEvent("zero_pcm_rebuild_start kind=\(kindLabel) owner=\(owner) attempt=\(attempt)")
+        let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt,
+            watchdog: watchdog,
+            isStillActive: isStillActive,
+            prepareEngineAndSession: { cycleSessionFirst in
+                try self.activateAudioSessionForCaptureOnAudioQueue(
+                    cycleSessionFirst: cycleSessionFirst,
+                    preserveActiveTapOwnership: true
+                )
+            },
+            reinstallTap: {
+                switch kind {
+                case .rawPcm:
+                    try self.installRawPcmTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
+                case .asr:
+                    try self.installTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
+                }
+            },
+            scheduleRetry: { nextAttempt in
+                self.scheduleZeroPcmRebuildOnAudioQueue(kind: kind, owner: owner, attempt: nextAttempt)
+            },
+            abortStaleCapture: {
+                let ownsTap = (kind == .rawPcm && self.activeRawPcmTapOwner == owner)
+                    || (kind == .asr && self.activeAsrTapOwner == owner)
+                if ownsTap {
+                    let hasAsrSessionOwner: Bool
+                    if case .asr = self.sessionHardwareOwnerOnAudioQueue {
+                        hasAsrSessionOwner = true
+                    } else {
+                        hasAsrSessionOwner = false
+                    }
+                    let hasOtherOwner =
+                        self.rawPcmStartController.hasPendingStart
+                        || self.ttsOwnsAudioSessionOnAudioQueue
+                        || (kind == .rawPcm && (hasAsrSessionOwner || self.activeAsrTapOwner != nil))
+                        || (kind == .asr && (self.isRawPcmCaptureActive || self.activeRawPcmTapOwner != nil))
+                    self.stopCaptureAudioOnAudioQueue(
+                        deactivateSession: !hasOtherOwner,
+                        forceTeardown: !hasOtherOwner,
+                        allowWarmHold: false
+                    )
+                }
+            },
+            failActiveCapture: { [weak self] detail in
+                self?.failActiveCaptureOnAudioQueue(kind: kind, owner: owner, detail: detail)
+            }
+        )
+        switch outcome {
+        case .rebuilt, .abortedInactiveBeforePrepare, .abortedInactiveAfterPrepare, .abortedInactiveAfterReinstall, .abortedInactiveAfterFailure:
+            break
+        case .scheduledRetry(let nextAttempt, let detail):
+            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild attempt \(attempt) failed (\(detail)); scheduling attempt \(nextAttempt)")
+            logSpeechEvent("zero_pcm_rebuild_retry kind=\(kindLabel) owner=\(owner) attempt=\(attempt) next=\(nextAttempt) category=\(SpeechLogErrorCategory.classify(detail).rawValue)")
+        case .exhaustedFailed(let detail):
+            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild exhausted after attempt \(attempt): \(detail)")
+            logSpeechEvent("zero_pcm_rebuild_exhausted kind=\(kindLabel) owner=\(owner) attempt=\(attempt) category=\(SpeechLogErrorCategory.classify(detail).rawValue)")
+        }
+    }
+
+    private func emitRawPcmChunk(
+        pcmBase64: String,
+        level: Float,
+        owner: UInt64,
+        captureToken: String?,
+        error: String? = nil
+    ) {
+        var data: [String: Any] = [
+            "pcmBase64": pcmBase64,
+            "level": level,
+            "owner": Int(owner),
+        ]
+        if let captureToken, !captureToken.isEmpty {
+            data["captureToken"] = captureToken
+        }
+        if let error, !error.isEmpty {
+            data["error"] = error
+        }
+        notifyListeners("rawPcmChunk", data: data)
+    }
+
+    private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, metricsEpoch: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
+        guard rawPcmStream.admitCallback(owner: owner) else {
+            return
+        }
+        let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
+        if let samples {
+            audioConfigRecoveryTracker.noteHealthyPcm(for: .rawPcm(owner)) {
+                !samples.isEmpty && samples.contains { $0 != 0 }
+            }
+            if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
+                scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
+            } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "raw_pcm", epoch: metricsEpoch) {
+                let gapText = metric.releaseGapMs.map { String(format: ", gapMs=%.1f", $0) } ?? ""
+                CAPLog.print(String(
+                    format: "[StreamingSpeech] startup_latency seq=%d kind=%@ backend=%@ startupMs=%.1f promptMs=%.1f%@",
+                    metric.seq, metric.kind.rawValue, metric.backend, metric.startupMs, metric.excludedPromptMs, gapText
+                ))
+            }
+        }
+        let captureToken = rawPcmStream.captureToken(for: owner)
+        rawPcmStream.finishCallback(owner: owner, samples: samples) { [weak self] chunks in
+            guard let self = self else { return }
+            for chunk in chunks {
+                self.emitRawPcmChunk(
+                    pcmBase64: chunk.pcmBase64,
+                    level: chunk.level,
+                    owner: owner,
+                    captureToken: captureToken
+                )
+            }
+        }
+    }
+
+    private func consume(_ buffer: AVAudioPCMBuffer, owner: UInt64, metricsEpoch: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
         coordinator.admitAndOffer(
             owner: owner,
-            onOverloadTeardown: { [weak self] in self?.endCapture(nil) },
-            onErrorTeardown: { [weak self] in self?.endCapture(nil) }
+            onOverloadTeardown: { [weak self] in self?.endCapture(nil, expectedOwner: owner) },
+            onErrorTeardown: { [weak self] in self?.endCapture(nil, expectedOwner: owner) }
         ) {
             let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 16)
             guard let converted = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: capacity) else { return .ignore }
@@ -1766,25 +4363,85 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 let detail = conversionError?.localizedDescription ?? "missing converted channel data"
                 return .failure("Offline audio conversion failed: \(detail)")
             }
-            return .samples(Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength))))
+            let samples = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+            audioConfigRecoveryTracker.noteHealthyPcm(for: .asr(owner)) {
+                !samples.isEmpty && samples.contains { $0 != 0 }
+            }
+            if case .triggerRebuild(let attempt) = asrZeroWatchdog.observe(samples: samples, owner: owner) {
+                scheduleZeroPcmRebuildOnAudioQueue(kind: .asr, owner: owner, attempt: attempt)
+            } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "asr", epoch: metricsEpoch) {
+                let gapText = metric.releaseGapMs.map { String(format: ", gapMs=%.1f", $0) } ?? ""
+                CAPLog.print(String(
+                    format: "[StreamingSpeech] startup_latency seq=%d kind=%@ backend=%@ startupMs=%.1f promptMs=%.1f%@",
+                    metric.seq, metric.kind.rawValue, metric.backend, metric.startupMs, metric.excludedPromptMs, gapText
+                ))
+                if let captureToken = asrCaptureToken(for: metricsEpoch) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.notifyListeners("listeningState", data: [
+                            "status": "firstFrame",
+                            "captureToken": captureToken,
+                            "epoch": Int(metricsEpoch),
+                            "hadPermissionPrompt": metric.hadPermissionPrompt,
+                            "excludedPromptMs": metric.excludedPromptMs,
+                        ])
+                    }
+                }
+            }
+            return .samples(samples)
+        }
+    }
+
+    private final class BackgroundTaskLease {
+        private let lock = NSLock()
+        private var taskId: UIBackgroundTaskIdentifier = .invalid
+
+        init(name: String) {
+            dispatchPrecondition(condition: .onQueue(.main))
+            var id: UIBackgroundTaskIdentifier = .invalid
+            id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                self?.end()
+            }
+            lock.lock()
+            taskId = id
+            lock.unlock()
+        }
+
+        func end() {
+            lock.lock()
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                UIApplication.shared.endBackgroundTask(id)
+            } else {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
         }
     }
 
     private func handleLifecycleEventOnMain(_ event: TtsLifecycleEvent) {
         dispatchPrecondition(condition: .onQueue(.main))
-        let hasRawPcm = isRawPcmCaptureActive || rawPcmStartingCall != nil
+        let hasRawPcm = isRawPcmCaptureActive || rawPcmStartController.hasPendingStart
         let hasActiveCapture = (activeMainOwner != 0 || startingCall != nil || coordinator.hasActiveCapture || hasRawPcm)
         let decision = TtsBackgroundLifecyclePolicy.decide(
             event: event,
             isTtsActive: isTtsPlaybackActiveOnMain,
-            hasActiveCapture: hasActiveCapture
+            hasActiveCapture: hasActiveCapture,
+            hasPendingInterSegmentGrace: ttsGraceTracker.isActive()
         )
+        let needsBgGuard = (event == .willResignActive || event == .didEnterBackground)
+            && (decision.shouldStopCapture || decision.shouldDeactivateAudioSession)
+        let bgLease = needsBgGuard ? BackgroundTaskLease(name: "StreamingSpeechAudioTeardown") : nil
         if decision.shouldStopCapture {
             if hasRawPcm {
                 stopRawPcmCaptureOnMain(
                     nil,
                     deactivateSession: decision.shouldDeactivateAudioSession,
                     flush: false,
+                    forceTeardown: decision.shouldDeactivateAudioSession,
                     allowWarmHold: decision.shouldScheduleWarmHold
                 )
             }
@@ -1797,25 +4454,76 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             endCapture(
                 nil,
                 deactivateSession: decision.shouldDeactivateAudioSession,
+                forceTeardown: decision.shouldDeactivateAudioSession,
                 allowWarmHold: decision.shouldScheduleWarmHold
             )
         }
         if decision.shouldStopTts {
-            stopTtsPlaybackOnMain(deactivateSession: decision.shouldDeactivateAudioSession)
+            let stopReason: TtsPlaybackStopReason = event == .audioSessionInterruptionBegan
+                ? .audioSessionInterruption
+                : .explicitStop
+            stopTtsPlaybackOnMain(deactivateSession: decision.shouldDeactivateAudioSession, reason: stopReason)
+        } else if decision.shouldDeactivateAudioSession {
+            ttsGraceTracker.clear()
+            audioQueue.async { [weak self] in
+                self?.cancelTtsSessionReleaseOnAudioQueue()
+                self?.releasePlaybackAudioSessionOnAudioQueue()
+            }
+        }
+        if let bgLease {
+            audioQueue.async { [weak self] in
+                guard let self = self else {
+                    bgLease.end()
+                    return
+                }
+                self.onAudioDeactivationSettledOnAudioQueue {
+                    bgLease.end()
+                }
+            }
         }
     }
 
     @objc private func audioRouteChanged(_ notification: Notification) {
         let reasonRaw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
+        if reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(
+                        reasonRawValue: reasonRaw,
+                        isTtsActive: self.isTtsPlaybackActiveOnMain,
+                        hasPendingInterSegmentGrace: self.ttsGraceTracker.isActive()
+                      ) else {
+                    return
+                }
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .audioSessionInterruption)
+            }
+        }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            let rawPcmOwner: UInt64 = {
-                self.rawPcmLock.lock()
-                defer { self.rawPcmLock.unlock() }
-                return self.rawPcmActiveOwner
-            }()
+            let rawPcmOwner = self.rawPcmStream.activeOwner
             let asrOwner = self.activeAsrTapOwner
             let hasActive = self.tapInstalled || rawPcmOwner != 0 || asrOwner != nil
+            let session = AVAudioSession.sharedInstance()
+            let routeChangedFromBuiltIn = session.currentRoute.inputs.isEmpty
+                || session.currentRoute.inputs.contains { $0.portType != .builtInMic }
+            self.logSpeechEvent("route_change reason=\(reasonRaw) active=\(hasActive) sessionActive=\(self.audioSessionActive) cat=\(session.category.rawValue) route=\(self.describeAudioRoute(session))")
+            if !hasActive {
+                if BuiltInMicRoutePolicy.shouldInvalidateIdleEngineOnRouteChange(
+                    hasActiveTap: false,
+                    reasonRawValue: reasonRaw,
+                    routeChangedFromBuiltIn: routeChangedFromBuiltIn
+                ) {
+                    self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: self.audioSessionActive)
+                }
+                if BuiltInMicRoutePolicy.shouldReenforceOnRouteChange(
+                    hasActiveCapture: false,
+                    hasActiveRawPcmCapture: false,
+                    audioSessionActive: self.audioSessionActive
+                ), session.category == .playAndRecord {
+                    self.preferBuiltInMicIfAvailable(session: session)
+                }
+                return
+            }
             guard BuiltInMicRoutePolicy.shouldReenforceOnRouteChange(
                 hasActiveCapture: self.coordinator.hasActiveCapture || asrOwner != nil,
                 hasActiveRawPcmCapture: rawPcmOwner != 0,
@@ -1823,29 +4531,26 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             ) else {
                 return
             }
-            let session = AVAudioSession.sharedInstance()
-            guard session.category == .playAndRecord else { return }
-            let routeChangedFromBuiltIn = session.currentRoute.inputs.contains { $0.portType != .builtInMic }
+            try? self.configureAudioSessionCategoryIfNeeded(session: session)
+            guard session.category == .playAndRecord else {
+                return
+            }
             self.preferBuiltInMicIfAvailable(session: session)
-            guard BuiltInMicRoutePolicy.shouldInvalidateEngineOnRouteChange(
+            guard let activeEngine = self.engine else {
+                _ = self.recoverActiveCaptureOnAudioQueue(source: "routeChangeMissingEngine(reason=\(reasonRaw))")
+                return
+            }
+            let currentFormat = activeEngine.inputNode.outputFormat(forBus: 0)
+            guard BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+                hasActiveTap: hasActive,
                 reasonRawValue: reasonRaw,
-                routeChangedFromBuiltIn: routeChangedFromBuiltIn
+                routeChangedFromBuiltIn: routeChangedFromBuiltIn,
+                formatChanged: currentFormat != self.cachedInputFormat,
+                engineRunning: activeEngine.isRunning
             ) else {
                 return
             }
-            if !hasActive {
-                self.invalidateEngineOnAudioQueue()
-                return
-            }
-            guard let activeEngine = self.engine else { return }
-            let currentFormat = activeEngine.inputNode.outputFormat(forBus: 0)
-            guard currentFormat != self.cachedInputFormat else { return }
-            self.invalidateEngineOnAudioQueue()
-            if let asrOwner = asrOwner, self.coordinator.isCurrent(asrOwner) {
-                try? self.installTapAndStartOnAudioQueue(owner: asrOwner)
-            } else if rawPcmOwner != 0 {
-                try? self.installRawPcmTapAndStartOnAudioQueue(owner: rawPcmOwner)
-            }
+            _ = self.recoverActiveCaptureOnAudioQueue(source: "routeChange(reason=\(reasonRaw))")
         }
     }
 
@@ -1865,6 +4570,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             @unknown default:
                 return
             }
+            logSpeechEvent("audio_interruption type=\(type == .began ? "began" : "ended")")
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                if !self.tapInstalled {
+                    self.invalidateEngineOnAudioQueue()
+                } else {
+                    self.engineMarkedStale = true
+                }
+            }
         } else {
             return
         }
@@ -1874,6 +4588,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc private func didEnterBackground(_ notification: Notification) {
         coordinator.setBackgrounded(true)
+        logSpeechEvent("app_did_enter_background")
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.tapInstalled {
+                self.invalidateEngineOnAudioQueue()
+            } else {
+                self.engineMarkedStale = true
+            }
+        }
         DispatchQueue.main.async {
             self.handleLifecycleEventOnMain(.didEnterBackground)
         }
@@ -1881,52 +4604,103 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     @objc private func engineConfigurationChanged(_ notification: Notification) {
         let notifiedEngine = notification.object as? AVAudioEngine
         audioQueue.async { [weak self] in
-            guard let self = self, let activeEngine = self.engine else { return }
-            if let notifiedEngine = notifiedEngine, notifiedEngine !== activeEngine {
+            guard let self = self else { return }
+            let notifiedMatches = self.engine != nil && (notifiedEngine == nil || notifiedEngine === self.engine)
+            let hasActiveCapture = self.tapInstalled || self.activeAsrTapOwner != nil || self.activeRawPcmTapOwner != nil
+            let isBackgrounded = self.coordinator.isBackgroundedNow()
+            let sessionOwner = self.sessionHardwareOwnerOnAudioQueue
+            let action = AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: notifiedMatches,
+                hasActiveCapture: hasActiveCapture,
+                isBackgrounded: isBackgrounded,
+                sessionHardwareOwner: sessionOwner
+            )
+            let session = AVAudioSession.sharedInstance()
+            self.logSpeechEvent("engine_config_changed matches=\(notifiedMatches) activeCapture=\(hasActiveCapture) bg=\(isBackgrounded) action=\(action) route=\(self.describeAudioRoute(session))")
+            switch action {
+            case .ignoreStaleEngine:
                 return
-            }
-            let wasCapturing = self.tapInstalled
-            self.cancelWarmHoldDeactivationOnAudioQueue()
-            self.invalidateEngineOnAudioQueue()
-            self.audioSessionCategoryConfigured = false
-            if self.audioSessionActive {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                self.audioSessionActive = false
-            }
-            DispatchQueue.main.async {
-                guard wasCapturing else { return }
-                if self.isRawPcmCaptureActive || self.rawPcmStartingCall != nil {
-                    self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+            case .deactivateIdleSession(let preserveTts):
+                self.cancelWarmHoldDeactivationOnAudioQueue()
+                self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: preserveTts && self.audioSessionActive)
+                if !preserveTts {
+                    self.cancelTtsSessionReleaseOnAudioQueue()
+                    self.deactivateAudioSessionOnAudioQueue()
                 }
-                if self.startingCall != nil {
-                    self.settleStartingCall(errorMessage: "Offline speech interrupted by audio configuration change")
+            case .teardownForBackground:
+                self.cancelWarmHoldDeactivationOnAudioQueue()
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.invalidateEngineOnAudioQueue()
+                self.deactivateAudioSessionOnAudioQueue()
+                DispatchQueue.main.async {
+                    if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                        self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+                    }
+                    if self.startingCall != nil {
+                        self.settleStartingCall(errorMessage: "Offline speech interrupted by audio configuration change")
+                    }
+                    if self.activeMainOwner != 0 {
+                        self.endCapture(nil, deactivateSession: true, forceTeardown: true)
+                    }
                 }
-                if self.activeMainOwner != 0 {
-                    self.endCapture(nil, deactivateSession: true, forceTeardown: true)
-                }
+            case .recoverActiveCapture:
+                _ = self.recoverActiveCaptureOnAudioQueue(source: "engineConfigurationChanged")
             }
         }
     }
     @objc private func didBecomeActive(_ notification: Notification) {
         coordinator.setBackgrounded(false)
-        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent { [weak self] ready in
-            guard ready else { return }
-            self?.warmUpRecognizerOnWorkerIfIdle()
+        coordinator.worker.async { [weak self] in
+            guard let self = self else { return }
+            self.metalCacheClearGate.flushPendingIfPossible { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
+            }
         }
+        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent()
     }
     @objc public func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            // Keep AVAudioSession warm briefly in foreground so consecutive presses start immediately;
-            // backgrounding, audio interruptions, and the idle timer deactivate the session cleanly.
-            self.endCapture(call, deactivateSession: self.coordinator.isBackgrounded)
+            self.logSpeechEvent("stop_call activeOwner=\(self.activeMainOwner) starting=\(self.startingCall != nil)")
+            let hasCaptureToStop =
+                self.activeMainOwner != 0
+                || self.startingCall != nil
+                || self.coordinator.hasActiveCapture
+            if !hasCaptureToStop && (self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive()) {
+                call.resolve()
+                return
+            }
+            // Destroy recording engine and deactivate AVAudioSession immediately on stop/send/cancel.
+            self.endCapture(call, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
         }
     }
     // Capture teardown dispatches CoreAudio/AVAudioSession work off main onto audioQueue;
     // serial decoder flush still precedes .stopped emission and stop() resolution.
-    private func endCapture(_ call: CAPPluginCall?, deactivateSession: Bool = true, forceTeardown: Bool = false, allowWarmHold: Bool = true) {
+    private func endCapture(
+        _ call: CAPPluginCall?,
+        deactivateSession: Bool = true,
+        forceTeardown: Bool = false,
+        allowWarmHold: Bool = true,
+        expectedOwner: UInt64? = nil
+    ) {
+        if let expectedOwner, activeMainOwner != 0, activeMainOwner != expectedOwner {
+            return
+        }
         cancelWarmupWatchdog()
-        activeMainOwner = 0
-        SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        let capturedAsrOwner: UInt64
+        if let expectedOwner {
+            capturedAsrOwner = activeMainOwner == expectedOwner ? expectedOwner : 0
+        } else {
+            capturedAsrOwner = activeMainOwner
+        }
+        let capturedMetricsEpoch = currentAudioOwnerEpochSnapshot()
+        logSpeechEvent("end_capture owner=\(capturedAsrOwner) activeOwner=\(activeMainOwner) deactivate=\(deactivateSession) force=\(forceTeardown) warmHold=\(allowWarmHold)")
+        if expectedOwner == nil || activeMainOwner == expectedOwner {
+            activeMainOwner = 0
+        }
+        if !isRawPcmCaptureActive && !rawPcmStartController.hasPendingStart {
+            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        }
         coordinator.endCapture(
             stopCompletion: call.map { c in
                 { errorMsg in
@@ -1936,13 +4710,33 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             },
             stopAudio: {
                 audioQueue.async { [weak self] in
-                    self?.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
+                    guard let self = self else { return }
+                    guard AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                        capturedAsrOwner: capturedAsrOwner,
+                        sessionOwner: self.sessionHardwareOwnerOnAudioQueue,
+                        activeAsrTapOwner: self.activeAsrTapOwner,
+                        activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                        isRawPcmCaptureActive: self.isRawPcmCaptureActive,
+                        hasPendingRawPcmStart: self.rawPcmStartController.hasPendingStart
+                    ) else {
+                        return
+                    }
+                    self.stopCaptureAudioOnAudioQueue(
+                        deactivateSession: deactivateSession,
+                        forceTeardown: forceTeardown,
+                        allowWarmHold: allowWarmHold,
+                        metricsEpoch: capturedMetricsEpoch
+                    )
                 }
             }
         )
         coordinator.worker.async { [weak self] in
             self?.recognizer?.model.clearInferenceCaches()
-            Qwen3ASRModel.clearMetalCache()
+            let gate = self?.metalCacheClearGate ?? MetalCacheClearGate.shared
+            gate.clearOrDefer { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow()
+            }
         }
     }
 
@@ -2018,41 +4812,234 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private func configurePlaybackAudioSessionOnAudioQueue() throws {
         dispatchPrecondition(condition: .onQueue(audioQueue))
         cancelWarmHoldDeactivationOnAudioQueue()
+        cancelTtsSessionReleaseOnAudioQueue()
         invalidateEngineOnAudioQueue()
         audioSessionCategoryConfigured = false
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [])
         try session.setActive(true)
-        audioSessionActive = true
+        sessionHardwareOwnerOnAudioQueue = .tts
+        sessionHardwareOwnerEpochOnAudioQueue = currentAudioOwnerEpochSnapshot()
+        markAudioSessionActivatedOnAudioQueue()
+    }
+
+    private func cancelTtsSessionReleaseOnAudioQueue() {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        ttsSessionReleaseGeneration &+= 1
+        ttsSessionReleaseWorkItem?.cancel()
+        ttsSessionReleaseWorkItem = nil
     }
 
     private func releasePlaybackAudioSessionOnAudioQueue() {
         dispatchPrecondition(condition: .onQueue(audioQueue))
-        audioSessionCategoryConfigured = false
-        if !tapInstalled && audioSessionActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            audioSessionActive = false
+        guard !tapInstalled else {
+            audioSessionCoordinator.flushSettledWaiters()
+            return
         }
+        cancelWarmHoldDeactivationOnAudioQueue()
+        invalidateEngineOnAudioQueue()
+        deactivateAudioSessionOnAudioQueue()
     }
 
-    private func stopTtsPlaybackOnMain(deactivateSession: Bool) {
-        dispatchPrecondition(condition: .onQueue(.main))
-        ttsUtteranceId &+= 1
-        ttsUtteranceMap.removeAll()
-        let wasSpeaking = ttsSpeaking || (speechSynthesizer?.isSpeaking ?? false)
-        ttsPreparingPlayback = false
-        ttsSpeaking = false
-        if let synth = speechSynthesizer, synth.isSpeaking || synth.isPaused {
-            synth.stopSpeaking(at: .immediate)
+    private static func normalizeExternalUtteranceId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
         }
-        if wasSpeaking {
-            notifyListeners("ttsState", data: ["status": "stopped"])
+        return trimmed
+    }
+
+    private func emitTtsStateOnMain(
+        status: String,
+        playbackId: String? = nil,
+        utteranceId: String? = nil,
+        message: String? = nil,
+        reason: String? = nil
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        var payload: [String: Any] = ["status": status]
+        if let playbackId {
+            payload["playbackId"] = playbackId
+        }
+        if let utteranceId {
+            payload["utteranceId"] = utteranceId
+        }
+        if let message {
+            payload["message"] = message
+        }
+        if let reason {
+            payload["reason"] = reason
+        }
+        notifyListeners("ttsState", data: payload)
+    }
+
+    private func scheduleTtsSessionRelease(
+        reason: TtsPlaybackStopReason,
+        externalPlaybackId: String? = nil,
+        externalUtteranceId: String? = nil
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let decision = TtsAudioSessionReleasePolicy.decide(reason: reason)
+        let graceToken: UInt64?
+        switch decision {
+        case .releaseImmediately:
+            ttsGraceTracker.clear()
+            graceToken = nil
+        case .deferRelease(let delaySeconds):
+            graceToken = ttsGraceTracker.arm(
+                graceSeconds: delaySeconds,
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalUtteranceId
+            )
         }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            self.audioSessionCategoryConfigured = false
-            if deactivateSession {
+            switch decision {
+            case .releaseImmediately:
+                self.cancelTtsSessionReleaseOnAudioQueue()
                 self.releasePlaybackAudioSessionOnAudioQueue()
+            case .deferRelease(let delaySeconds):
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                let queueToken = self.ttsSessionReleaseGeneration
+                let expectedGraceToken = graceToken
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    dispatchPrecondition(condition: .onQueue(self.audioQueue))
+                    guard self.ttsSessionReleaseGeneration == queueToken else { return }
+                    self.ttsSessionReleaseWorkItem = nil
+                    self.releasePlaybackAudioSessionOnAudioQueue()
+                    if let expectedGraceToken {
+                        DispatchQueue.main.async { [weak self] in
+                            _ = self?.ttsGraceTracker.expireIfMatching(token: expectedGraceToken)
+                        }
+                    }
+                }
+                self.ttsSessionReleaseWorkItem = work
+                self.audioQueue.asyncAfter(deadline: .now() + delaySeconds, execute: work)
+            }
+        }
+    }
+
+    private func stopActiveTtsEnginesOnMain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if let synth = speechSynthesizer, synth.isSpeaking || synth.isPaused {
+            synth.stopSpeaking(at: .immediate)
+        }
+        if let player = audioPlayer {
+            audioPlayer = nil
+            audioPlayerUtteranceId = nil
+            audioPlayerExternalPlaybackId = nil
+            audioPlayerExternalUtteranceId = nil
+            player.delegate = nil
+            if player.isPlaying {
+                player.stop()
+            }
+        }
+    }
+
+    private func prepareForNewTtsPlaybackOnMain(
+        externalPlaybackId: String?,
+        externalUtteranceId: String?
+    ) -> UInt64 {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if isRawPcmCaptureActive || rawPcmStartController.hasPendingStart {
+            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+        }
+        if activeMainOwner != 0 || startingCall != nil {
+            settleStartingCall(errorMessage: "Speech recognition stopped for TTS playback")
+            endCapture(nil, deactivateSession: true, forceTeardown: true)
+        }
+        ttsGraceTracker.clear()
+        advanceAudioOwnerEpoch()
+        ttsUtteranceId &+= 1
+        ttsExternalPlaybackId = externalPlaybackId
+        ttsExternalUtteranceId = externalUtteranceId
+        ttsUtteranceMap.removeAll()
+        ttsUtterancePlaybackMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
+        ttsPreparingPlayback = true
+        ttsSpeaking = false
+        stopActiveTtsEnginesOnMain()
+        return ttsUtteranceId
+    }
+
+    private func runOnPlaybackSessionMain(
+        requestId: UInt64,
+        externalPlaybackId: String?,
+        externalUtteranceId: String?,
+        sessionErrorPrefix: String,
+        call: CAPPluginCall,
+        onReadyOnMain: @escaping () -> Void
+    ) {
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.configurePlaybackAudioSessionOnAudioQueue()
+            } catch {
+                self.releasePlaybackAudioSessionOnAudioQueue()
+                DispatchQueue.main.async {
+                    if self.ttsUtteranceId == requestId {
+                        self.ttsPreparingPlayback = false
+                        self.ttsSpeaking = false
+                        self.ttsExternalPlaybackId = nil
+                        self.ttsExternalUtteranceId = nil
+                        self.emitTtsStateOnMain(
+                            status: "error",
+                            playbackId: externalPlaybackId,
+                            utteranceId: externalUtteranceId,
+                            message: error.localizedDescription
+                        )
+                        call.reject(sessionErrorPrefix, nil, error)
+                    } else {
+                        call.resolve()
+                    }
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                guard self.ttsUtteranceId == requestId else {
+                    call.resolve()
+                    return
+                }
+                onReadyOnMain()
+            }
+        }
+    }
+
+    private func stopTtsPlaybackOnMain(deactivateSession: Bool, reason: TtsPlaybackStopReason = .explicitStop) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let wasActiveOrGrace = isTtsPlaybackActiveOnMain || ttsGraceTracker.isActive()
+        let stoppedPlaybackId = ttsExternalPlaybackId ?? ttsGraceTracker.externalPlaybackId
+        let stoppedExternalId = ttsExternalUtteranceId ?? ttsGraceTracker.externalUtteranceId
+        if reason == .audioSessionInterruption {
+            ttsInterruptionGuard.markInterrupted(playbackId: stoppedPlaybackId)
+        }
+        ttsGraceTracker.clear()
+        advanceAudioOwnerEpoch()
+        ttsUtteranceId &+= 1
+        ttsExternalPlaybackId = nil
+        ttsExternalUtteranceId = nil
+        ttsUtteranceMap.removeAll()
+        ttsUtterancePlaybackMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
+        ttsPreparingPlayback = false
+        ttsSpeaking = false
+        stopActiveTtsEnginesOnMain()
+        if wasActiveOrGrace {
+            emitTtsStateOnMain(
+                status: "stopped",
+                playbackId: stoppedPlaybackId,
+                utteranceId: stoppedExternalId,
+                reason: reason == .audioSessionInterruption ? "interrupted" : nil
+            )
+        }
+        if deactivateSession {
+            scheduleTtsSessionRelease(reason: .explicitStop)
+        } else {
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.invalidateEngineOnAudioQueue()
             }
         }
     }
@@ -2065,62 +5052,126 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         let lang = Self.normalizeBcp47LanguageTag(call.getString("lang"))
         let rate = call.getDouble("rate")
+        let externalPlaybackId = Self.normalizeExternalUtteranceId(call.getString("playbackId"))
+        let externalUtteranceId = Self.normalizeExternalUtteranceId(call.getString("utteranceId"))
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
                 call.reject("TTS plugin unavailable")
                 return
             }
-            if self.isRawPcmCaptureActive || self.rawPcmStartingCall != nil {
-                self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+            guard self.ttsInterruptionGuard.admitStart(playbackId: externalPlaybackId) else {
+                call.reject("TTS playback interrupted")
+                return
             }
-            if self.activeMainOwner != 0 || self.startingCall != nil {
-                self.settleStartingCall(errorMessage: "Speech recognition stopped for TTS playback")
-                self.endCapture(nil, deactivateSession: true, forceTeardown: true)
-            }
-            self.ttsUtteranceId &+= 1
-            let requestId = self.ttsUtteranceId
-            self.ttsPreparingPlayback = true
-            if let synth = self.speechSynthesizer, synth.isSpeaking || synth.isPaused {
-                synth.stopSpeaking(at: .immediate)
-            }
-
-            self.audioQueue.async { [weak self] in
-                guard let self = self else { return }
-                do {
-                    try self.configurePlaybackAudioSessionOnAudioQueue()
-                } catch {
-                    DispatchQueue.main.async {
-                        if self.ttsUtteranceId == requestId {
-                            self.ttsPreparingPlayback = false
-                            self.ttsSpeaking = false
-                            self.notifyListeners("ttsState", data: ["status": "error", "message": error.localizedDescription])
-                            call.reject("System TTS audio session failed", nil, error)
-                        }
-                    }
-                    return
+            let requestId = self.prepareForNewTtsPlaybackOnMain(
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalUtteranceId
+            )
+            self.runOnPlaybackSessionMain(
+                requestId: requestId,
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalUtteranceId,
+                sessionErrorPrefix: "System TTS audio session failed",
+                call: call
+            ) {
+                let synth = self.ensureSpeechSynthesizerOnMain()
+                if synth.isSpeaking || synth.isPaused {
+                    synth.stopSpeaking(at: .immediate)
                 }
+                let utterance = AVSpeechUtterance(string: trimmed)
+                utterance.rate = Self.mapTtsSpeechRate(rate)
+                utterance.postUtteranceDelay = 0.12
+                if let voice = Self.selectTtsVoice(for: lang) {
+                    utterance.voice = voice
+                }
+                self.ttsUtteranceMap[ObjectIdentifier(utterance)] = requestId
+                if let externalPlaybackId {
+                    self.ttsUtterancePlaybackMap[ObjectIdentifier(utterance)] = externalPlaybackId
+                }
+                if let externalUtteranceId {
+                    self.ttsUtteranceExternalMap[ObjectIdentifier(utterance)] = externalUtteranceId
+                }
+                self.ttsPreparingPlayback = false
+                self.ttsSpeaking = true
+                synth.speak(utterance)
+                call.resolve()
+            }
+        }
+    }
 
-                DispatchQueue.main.async {
-                    guard self.ttsUtteranceId == requestId else {
-                        call.resolve()
-                        return
+    @objc public func playAudio(_ call: CAPPluginCall) {
+        let _ = call.getString("mimeType")
+        let externalPlaybackId = Self.normalizeExternalUtteranceId(call.getString("playbackId"))
+        let externalUtteranceId = Self.normalizeExternalUtteranceId(call.getString("utteranceId"))
+        let audioData: Data
+        switch TtsAudioPayloadValidator.decodeBase64Audio(call.getString("data")) {
+        case .success(let decoded):
+            audioData = decoded
+        case .failure(let validationError):
+            call.reject(validationError.message)
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("TTS plugin unavailable")
+                return
+            }
+            guard self.ttsInterruptionGuard.admitStart(playbackId: externalPlaybackId) else {
+                call.reject("TTS playback interrupted")
+                return
+            }
+            let requestId = self.prepareForNewTtsPlaybackOnMain(
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalUtteranceId
+            )
+            self.runOnPlaybackSessionMain(
+                requestId: requestId,
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalUtteranceId,
+                sessionErrorPrefix: "Server TTS audio session failed",
+                call: call
+            ) {
+                do {
+                    let player = try AVAudioPlayer(data: audioData)
+                    player.delegate = self
+                    guard player.prepareToPlay(), player.play() else {
+                        throw NSError(
+                            domain: "StreamingSpeechPlugin",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "Failed to start audio playback"]
+                        )
                     }
-                    let synth = self.ensureSpeechSynthesizerOnMain()
-                    if synth.isSpeaking || synth.isPaused {
-                        synth.stopSpeaking(at: .immediate)
-                    }
-                    let utterance = AVSpeechUtterance(string: trimmed)
-                    utterance.rate = Self.mapTtsSpeechRate(rate)
-                    utterance.postUtteranceDelay = 0.12
-                    if let voice = Self.selectTtsVoice(for: lang) {
-                        utterance.voice = voice
-                    }
-                    self.ttsUtteranceMap[ObjectIdentifier(utterance)] = requestId
+                    self.audioPlayer = player
+                    self.audioPlayerUtteranceId = requestId
+                    self.audioPlayerExternalPlaybackId = externalPlaybackId
+                    self.audioPlayerExternalUtteranceId = externalUtteranceId
                     self.ttsPreparingPlayback = false
                     self.ttsSpeaking = true
-                    synth.speak(utterance)
+                    self.emitTtsStateOnMain(
+                        status: "started",
+                        playbackId: externalPlaybackId,
+                        utteranceId: externalUtteranceId
+                    )
                     call.resolve()
+                } catch {
+                    self.audioPlayer = nil
+                    self.audioPlayerUtteranceId = nil
+                    self.audioPlayerExternalPlaybackId = nil
+                    self.audioPlayerExternalUtteranceId = nil
+                    self.ttsPreparingPlayback = false
+                    self.ttsSpeaking = false
+                    self.ttsExternalPlaybackId = nil
+                    self.ttsExternalUtteranceId = nil
+                    self.emitTtsStateOnMain(
+                        status: "error",
+                        playbackId: externalPlaybackId,
+                        utteranceId: externalUtteranceId,
+                        message: error.localizedDescription
+                    )
+                    self.scheduleTtsSessionRelease(reason: .playbackError)
+                    call.reject("Server TTS audio playback failed", nil, error)
                 }
             }
         }
@@ -2128,14 +5179,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     @objc public func stopSpeaking(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [weak self] in
-            self?.stopTtsPlaybackOnMain(deactivateSession: true)
+            self?.stopTtsPlaybackOnMain(deactivateSession: true, reason: .explicitStop)
             call.resolve()
         }
     }
 
     @objc public func isSpeaking(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [weak self] in
-            let speaking = (self?.ttsSpeaking ?? false) || (self?.speechSynthesizer?.isSpeaking ?? false)
+            let speaking = (self?.ttsSpeaking ?? false)
+                || (self?.speechSynthesizer?.isSpeaking ?? false)
+                || (self?.audioPlayer?.isPlaying ?? false)
             call.resolve(["speaking": speaking])
         }
     }
@@ -2168,6 +5221,39 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ])
     }
 
+    @objc public func performHaptic(_ call: CAPPluginCall) {
+        let style = call.getString("style") ?? "medium"
+        #if canImport(UIKit)
+        DispatchQueue.main.async {
+            switch style {
+            case "selection":
+                let generator = UISelectionFeedbackGenerator()
+                generator.prepare()
+                generator.selectionChanged()
+            case "light":
+                let generator = UIImpactFeedbackGenerator(style: .light)
+                generator.prepare()
+                generator.impactOccurred()
+            case "success":
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.success)
+            case "warning":
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.warning)
+            default:
+                let generator = UIImpactFeedbackGenerator(style: .medium)
+                generator.prepare()
+                generator.impactOccurred()
+            }
+            call.resolve()
+        }
+        #else
+        call.resolve()
+        #endif
+    }
+
     @objc public func openTtsSettings(_ call: CAPPluginCall) {
         #if canImport(UIKit)
         DispatchQueue.main.async {
@@ -2184,35 +5270,92 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         #endif
     }
 
-    private func handleUtteranceFinishedOnMain(_ utterance: AVSpeechUtterance) {
+    private func handleUtteranceFinishedOnMain(_ utterance: AVSpeechUtterance, reason: TtsPlaybackStopReason) {
         dispatchPrecondition(condition: .onQueue(.main))
-        let owner = ttsUtteranceMap.removeValue(forKey: ObjectIdentifier(utterance))
+        let key = ObjectIdentifier(utterance)
+        let owner = ttsUtteranceMap.removeValue(forKey: key)
+        let externalPlaybackId = ttsUtterancePlaybackMap.removeValue(forKey: key)
+        let externalId = ttsUtteranceExternalMap.removeValue(forKey: key)
         guard owner == ttsUtteranceId else { return }
         ttsSpeaking = false
-        notifyListeners("ttsState", data: ["status": "stopped"])
-        audioQueue.async { [weak self] in
-            self?.releasePlaybackAudioSessionOnAudioQueue()
+        ttsExternalPlaybackId = nil
+        ttsExternalUtteranceId = nil
+        emitTtsStateOnMain(status: "stopped", playbackId: externalPlaybackId, utteranceId: externalId)
+        scheduleTtsSessionRelease(
+            reason: reason,
+            externalPlaybackId: externalPlaybackId,
+            externalUtteranceId: externalId
+        )
+    }
+
+    private func handleAudioPlayerFinishedOnMain(_ player: AVAudioPlayer, successfully flag: Bool, error: Error?) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard audioPlayer === player, audioPlayerUtteranceId == ttsUtteranceId else { return }
+        let externalPlaybackId = audioPlayerExternalPlaybackId
+        let externalId = audioPlayerExternalUtteranceId
+        audioPlayer = nil
+        audioPlayerUtteranceId = nil
+        audioPlayerExternalPlaybackId = nil
+        audioPlayerExternalUtteranceId = nil
+        ttsExternalPlaybackId = nil
+        ttsExternalUtteranceId = nil
+        player.delegate = nil
+        ttsSpeaking = false
+        ttsPreparingPlayback = false
+        if flag && error == nil {
+            emitTtsStateOnMain(status: "stopped", playbackId: externalPlaybackId, utteranceId: externalId)
+            scheduleTtsSessionRelease(
+                reason: .naturalFinish,
+                externalPlaybackId: externalPlaybackId,
+                externalUtteranceId: externalId
+            )
+        } else {
+            let message = error?.localizedDescription ?? "Server TTS audio playback failed"
+            emitTtsStateOnMain(
+                status: "error",
+                playbackId: externalPlaybackId,
+                utteranceId: externalId,
+                message: message
+            )
+            scheduleTtsSessionRelease(reason: .playbackError)
         }
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { [weak self] in
+            let key = ObjectIdentifier(utterance)
             guard let self = self,
-                  self.ttsUtteranceMap[ObjectIdentifier(utterance)] == self.ttsUtteranceId else { return }
+                  self.ttsUtteranceMap[key] == self.ttsUtteranceId else { return }
             self.ttsSpeaking = true
-            self.notifyListeners("ttsState", data: ["status": "started"])
+            self.emitTtsStateOnMain(
+                status: "started",
+                playbackId: self.ttsUtterancePlaybackMap[key],
+                utteranceId: self.ttsUtteranceExternalMap[key]
+            )
         }
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { [weak self] in
-            self?.handleUtteranceFinishedOnMain(utterance)
+            self?.handleUtteranceFinishedOnMain(utterance, reason: .naturalFinish)
         }
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { [weak self] in
-            self?.handleUtteranceFinishedOnMain(utterance)
+            self?.handleUtteranceFinishedOnMain(utterance, reason: .cancelled)
+        }
+    }
+
+    public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleAudioPlayerFinishedOnMain(player, successfully: flag, error: nil)
+        }
+    }
+
+    public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleAudioPlayerFinishedOnMain(player, successfully: false, error: error)
         }
     }
 }
@@ -2227,15 +5370,18 @@ final class SharedSpeechRecognizerStore {
     private let fileManager: FileManager
     private var cachedRecognizer: SpeechRecognizer?
     private var phoneCaptureActive = false
+    private let metalCacheClearGate: MetalCacheClearGate
 
     init(
         downloader: IosSpeechModelDownloader = .shared,
         bundleResourceURL: URL? = Bundle.module.resourceURL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        metalCacheClearGate: MetalCacheClearGate = .shared
     ) {
         self.downloader = downloader
         self.bundleResourceURL = bundleResourceURL
         self.fileManager = fileManager
+        self.metalCacheClearGate = metalCacheClearGate
     }
 
     static func directoryContainsRequiredModelFiles(_ root: URL, fileManager: FileManager = .default) -> Bool {
@@ -2330,8 +5476,11 @@ final class SharedSpeechRecognizerStore {
         ]
     }
 
-    func deleteDownloadedModels(completion: @escaping ([String: Any]) -> Void) {
-        clearRecognizer()
+    func deleteDownloadedModels(
+        canRunMetal: @escaping () -> Bool = { true },
+        completion: @escaping ([String: Any]) -> Void
+    ) {
+        clearRecognizer(canRunMetal: canRunMetal)
         downloader.deleteDownloadedModels { [weak self] in
             guard let self else {
                 completion(["deleted": true])
@@ -2344,13 +5493,20 @@ final class SharedSpeechRecognizerStore {
         }
     }
 
-    func clearRecognizer() {
+    func clearSwiftInferenceCaches() {
+        lock.lock()
+        let existing = cachedRecognizer
+        lock.unlock()
+        existing?.model.clearInferenceCaches()
+    }
+
+    func clearRecognizer(canRunMetal: @escaping () -> Bool = { true }) {
         lock.lock()
         let existing = cachedRecognizer
         cachedRecognizer = nil
         lock.unlock()
         existing?.model.clearInferenceCaches()
-        Qwen3ASRModel.clearMetalCache()
+        metalCacheClearGate.clearOrDefer(canRunMetal: canRunMetal)
     }
 
     private func formatOfflineModelStatusDictionary(_ snapshot: IosSpeechModelStatusSnapshot) -> [String: Any] {
@@ -2387,12 +5543,25 @@ final class SharedSpeechRecognizerStore {
         return created
     }
 
-    func clearInferenceCaches() {
-        lock.lock()
-        let existing = cachedRecognizer
-        lock.unlock()
-        existing?.model.clearInferenceCaches()
-        Qwen3ASRModel.clearMetalCache()
+    func clearInferenceCaches(canRunMetal: @escaping () -> Bool = { true }) {
+        clearSwiftInferenceCaches()
+        metalCacheClearGate.clearOrDefer(canRunMetal: canRunMetal)
+    }
+
+    @discardableResult
+    func handleMemoryWarning(
+        hasActiveCapture: Bool,
+        hasActiveExternalStream: Bool,
+        clearPluginRecognizer: () -> Void,
+        canRunMetal: @escaping () -> Bool = { true }
+    ) -> Bool {
+        if !hasActiveCapture && !hasActiveExternalStream {
+            clearPluginRecognizer()
+            clearRecognizer(canRunMetal: canRunMetal)
+            return true
+        }
+        clearInferenceCaches(canRunMetal: canRunMetal)
+        return false
     }
 
     func setPhoneCaptureActive(_ active: Bool) {
@@ -2508,13 +5677,15 @@ public final class WatchAsrBridge {
         SharedSpeechRecognizerStore.shared.isPhoneCaptureActive
     }
 
+    var hasActiveExternalStream: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = activeStream else { return false }
+        return !current.cancelled
+    }
+
     private static func isAppBackgroundedOnMain() -> Bool {
-        if Thread.isMainThread {
-            return UIApplication.shared.applicationState == .background
-        }
-        return DispatchQueue.main.sync {
-            UIApplication.shared.applicationState == .background
-        }
+        MetalCacheClearGate.isAppBackgroundedOnMain()
     }
 
     @objc private func handleWillResignOrBackground() {
@@ -2529,6 +5700,20 @@ public final class WatchAsrBridge {
         let coordinator = activeStream?.coordinator
         lock.unlock()
         coordinator?.setBackgrounded(false)
+        SpeechCoordinator.sharedMlxWorker.async { [weak self] in
+            MetalCacheClearGate.shared.flushPendingIfPossible { [weak self] in
+                guard let self = self else { return false }
+                self.lock.lock()
+                let stream = self.activeStream
+                self.lock.unlock()
+                let activeCapture = stream?.coordinator.hasActiveCapture ?? false
+                let streamBackgrounded = stream?.coordinator.isBackgroundedNow() ?? false
+                return !Self.isAppBackgroundedOnMain()
+                    && !SharedSpeechRecognizerStore.shared.isPhoneCaptureActive
+                    && !activeCapture
+                    && !streamBackgrounded
+            }
+        }
     }
 
     @discardableResult
@@ -2570,8 +5755,15 @@ public final class WatchAsrBridge {
                     return nil
                 }
                 return SpeechCoordinator.Decoder(
-                    decode: { samples, prefixTokens, shouldContinue in
-                        decoder.decode(samples: samples, prefixTokens: prefixTokens, shouldContinue: shouldContinue)
+                    decode: { [weak coordinator] samples, prefixTokens, shouldContinue in
+                        decoder.decode(
+                            samples: samples,
+                            prefixTokens: prefixTokens,
+                            canSynchronizeMetal: { [weak coordinator] in
+                                !(coordinator?.isBackgroundedNow() ?? true)
+                            },
+                            shouldContinue: shouldContinue
+                        )
                     },
                     rollbackPrefix: { tokens, rollbackCount in
                         decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
@@ -2629,8 +5821,11 @@ public final class WatchAsrBridge {
 
         if isFinal {
             current.coordinator.endCapture(stopAudio: {})
+            let streamCoordinator = current.coordinator
             SpeechCoordinator.sharedMlxWorker.async {
-                SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                    !streamCoordinator.isBackgroundedNow() && !Self.isAppBackgroundedOnMain()
+                }
             }
         }
     }
@@ -2654,8 +5849,11 @@ public final class WatchAsrBridge {
         lock.unlock()
 
         current.coordinator.endCapture(stopAudio: {})
+        let streamCoordinator = current.coordinator
         SpeechCoordinator.sharedMlxWorker.async {
-            SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+            SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                !streamCoordinator.isBackgroundedNow() && !Self.isAppBackgroundedOnMain()
+            }
         }
 
         if let reason, !reason.isEmpty {
@@ -2779,7 +5977,9 @@ public final class WatchAsrBridge {
             }
 
             defer {
-                SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                    !Self.isAppBackgroundedOnMain()
+                }
             }
 
             var gain = SpeechGain()
@@ -2981,7 +6181,11 @@ final class SpeechRecognizer {
         self.model = loaded
     }
 
-    func warmupMetalIfNeeded(shouldContinue: () -> Bool) {
+    func warmupMetalIfNeeded(
+        metalCacheClearGate: MetalCacheClearGate = .shared,
+        canSynchronizeMetal: (() -> Bool)? = nil,
+        shouldContinue: () -> Bool
+    ) {
         guard !didWarmupMetal, shouldContinue() else { return }
         let silent = [Float](repeating: 0, count: 1600)
         let options = Qwen3DecodingOptions(maxTokens: 1, language: nil, context: hotwords)
@@ -2990,7 +6194,13 @@ final class SpeechRecognizer {
                 audio: silent,
                 sampleRate: 16000,
                 options: options,
-                prefixTokens: []
+                prefixTokens: [],
+                synchronizeStream: {
+                    _ = metalCacheClearGate.synchronizeStreamOrDefer(
+                        canRunMetal: { canSynchronizeMetal?() ?? shouldContinue() },
+                        onDefer: { self.model.clearInferenceCaches() }
+                    )
+                }
             ) {
                 if !shouldContinue() { throw CancellationError() }
             }
@@ -2998,31 +6208,94 @@ final class SpeechRecognizer {
         } catch {
             // Cancelled or transient failure: allow retry on next prewarm/capture.
         }
-        Qwen3ASRModel.clearMetalCache()
+        metalCacheClearGate.clearOrDefer(canRunMetal: shouldContinue)
     }
 }
 
 final class SpeechDecoder {
     let recognizer: SpeechRecognizer
     let language: String?
-    init?(recognizer: SpeechRecognizer, language: String? = nil) {
+    let hotwords: String?
+
+    static func extractRequestHotwords(array: [String]?, string: String?) -> String? {
+        let parts: [String]
+        if let array {
+            parts = array
+        } else if let string {
+            parts = string
+                .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" })
+                .map { String($0) }
+        } else {
+            return nil
+        }
+        let cleaned = parts
+            .map { raw -> String in
+                let stripped = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+                return String(String.UnicodeScalarView(stripped)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned.joined(separator: ", ")
+    }
+
+    static func mergeHotwords(base: String?, request: String?) -> String? {
+        var terms: [String] = []
+        var seen = Set<String>()
+        var totalChars = 0
+
+        func appendSource(_ raw: String?) {
+            guard let raw, !raw.isEmpty else { return }
+            for part in raw.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" }) {
+                guard terms.count < 60 else { return }
+                let stripped = String(part).unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+                let cleaned = String(String.UnicodeScalarView(stripped)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                let bounded = cleaned.count > 64 ? String(cleaned.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+                guard !bounded.isEmpty else { continue }
+                let key = bounded.lowercased()
+                guard !seen.contains(key) else { continue }
+                let sepLen = terms.isEmpty ? 0 : 2
+                guard totalChars + sepLen + bounded.count <= 1000 else { return }
+                seen.insert(key)
+                terms.append(bounded)
+                totalChars += sepLen + bounded.count
+            }
+        }
+
+        appendSource(request)
+        if terms.isEmpty {
+            return base
+        }
+        appendSource(base)
+        return terms.joined(separator: ", ")
+    }
+
+    init?(recognizer: SpeechRecognizer, language: String? = nil, hotwords: String? = nil) {
         self.recognizer = recognizer
         self.language = language
+        self.hotwords = Self.mergeHotwords(base: recognizer.hotwords, request: hotwords)
     }
     func decode(
         samples: [Float],
         prefixTokens: [Int32] = [],
+        metalCacheClearGate: MetalCacheClearGate = .shared,
+        canSynchronizeMetal: (() -> Bool)? = nil,
         shouldContinue: () -> Bool = { true }
     ) -> (text: String, tokens: [Int32])? {
         if samples.isEmpty { return ("", prefixTokens) }
         guard shouldContinue() else { return nil }
-        let options = Qwen3DecodingOptions(maxTokens: 192, language: language, context: recognizer.hotwords)
+        let options = Qwen3DecodingOptions(maxTokens: 192, language: language, context: hotwords)
         do {
             let result = try recognizer.model.transcribeSegmentWithCancellation(
                 audio: samples,
                 sampleRate: 16000,
                 options: options,
-                prefixTokens: prefixTokens
+                prefixTokens: prefixTokens,
+                synchronizeStream: {
+                    _ = metalCacheClearGate.synchronizeStreamOrDefer(
+                        canRunMetal: { canSynchronizeMetal?() ?? shouldContinue() },
+                        onDefer: { [recognizer] in recognizer.model.clearInferenceCaches() }
+                    )
+                }
             ) {
                 if !shouldContinue() { throw CancellationError() }
             }
@@ -3064,7 +6337,8 @@ struct SpeechWindow {
     static let punctuationPause = sampleRate * 4 / 10
     static let vadPause = sampleRate * 7 / 10
     static let onsetConfirmSamples = sampleRate * 15 / 100 // 150ms sustained low-level speech before locking window open
-    static let onsetClearSilenceSamples = sampleRate / 10 // 100ms unvoiced gap discards unconfirmed noise onset
+    static let onsetClearSilenceSamples = sampleRate / 5 // Keep an opening consonant over a short unvoiced gap.
+    static let shortOnsetMinVoicedSamples = sampleRate * 75 / 1000 // Three VAD frames, excluding isolated pops.
     static let onsetBypassRMS: Float = 0.05 // Normal handheld speech (>= -26 dBFS) opens window immediately without onset buffering
     static let minDecodeWindowRMS: Float = 0.0024 // Skip decoder call if no 200ms window reaches soft-speech energy (-52.4 dBFS)
     static let minDecodeNoiseMultiplier: Float = 1.75 // Require ~4.9 dB above adapted ambient noise floor
@@ -3240,33 +6514,31 @@ struct SpeechWindow {
         guard !input.isEmpty else { return }
         var remaining: ArraySlice<Float>
         if samples.isEmpty {
-            if !speech {
-                guard !pendingOnsetSamples.isEmpty else { return }
-                pendingOnsetSamples.append(contentsOf: input)
-                pendingOnsetSilenceSamples += input.count
-                pendingOnsetActiveSamples = max(0, pendingOnsetActiveSamples - input.count / 2)
-                if pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples || pendingOnsetActiveSamples == 0 {
-                    clearPendingOnset()
-                }
-                return
-            }
-            let silentEnd = min(input.count, max(0, trailingSilence))
-            let activeInChunk = activeSamples.map { min(input.count, max(0, $0)) } ?? max(0, input.count - silentEnd)
-            let bypassOnset = SpeechGain.rms(input) >= Self.onsetBypassRMS
+            if !speech && pendingOnsetSamples.isEmpty { return }
+            let silentEnd = speech ? min(input.count, max(0, trailingSilence)) : input.count
+            let activeInChunk = speech
+                ? (activeSamples.map { min(input.count, max(0, $0)) } ?? input.count - silentEnd)
+                : 0
+            let bypassOnset = speech && SpeechGain.rms(input) >= Self.onsetBypassRMS
             if pendingOnsetSamples.isEmpty && (bypassOnset || activeInChunk >= Self.onsetConfirmSamples) {
                 remaining = input[...]
             } else {
                 pendingOnsetSamples.append(contentsOf: input)
-                if activeInChunk > 0 {
-                    pendingOnsetActiveSamples += activeInChunk
-                    pendingOnsetSilenceSamples = silentEnd
-                } else {
-                    pendingOnsetSilenceSamples += input.count
-                }
+                pendingOnsetActiveSamples += activeInChunk
+                pendingOnsetSilenceSamples = activeInChunk > 0 ? silentEnd : pendingOnsetSilenceSamples + input.count
+                let gapEnded = pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples
                 let promoted = bypassOnset || pendingOnsetActiveSamples >= Self.onsetConfirmSamples
                 if !promoted {
-                    if pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples {
-                        clearPendingOnset()
+                    if gapEnded {
+                        if pendingOnsetActiveSamples < Self.shortOnsetMinVoicedSamples {
+                            clearPendingOnset()
+                        } else {
+                            // Keep a confirmed short syllable for finish(), without
+                            // accumulating unbounded silence while awaiting more speech.
+                            let excess = pendingOnsetSilenceSamples - Self.onsetClearSilenceSamples
+                            pendingOnsetSamples.removeLast(excess)
+                            pendingOnsetSilenceSamples -= excess
+                        }
                     }
                     return
                 }
@@ -3341,8 +6613,8 @@ struct SpeechWindow {
         decode: DecodeFn
     ) throws -> String {
         if samples.isEmpty && !pendingOnsetSamples.isEmpty {
-            if pendingOnsetActiveSamples >= Self.onsetConfirmSamples || SpeechGain.rms(pendingOnsetSamples) >= Self.onsetBypassRMS {
-                samples = pendingOnsetSamples
+            if pendingOnsetActiveSamples >= Self.shortOnsetMinVoicedSamples {
+                samples = Array(pendingOnsetSamples.dropLast(pendingOnsetSilenceSamples))
                 newSamples = samples.count
             }
             clearPendingOnset()
@@ -3397,7 +6669,7 @@ struct SpeechWindow {
         decodedSampleCount: Int? = nil
     ) throws {
         guard shouldContinue() else { throw Failure.cancelled }
-        guard Self.hasDecodableEnergy(in: audio, noiseFloorRMS: latestNoiseFloorRMS) else {
+        guard Self.hasDecodableEnergy(in: audio, count: decodedSampleCount, noiseFloorRMS: latestNoiseFloorRMS) else {
             partial = ""
             newSamples = 0
             return
@@ -3771,6 +7043,9 @@ struct SpeechInbox {
     enum Failure: Error { case overload }
     init(warmupSamples: Int = SpeechInbox.warmupSamples) {
         self.warmupRemaining = max(0, warmupSamples)
+    }
+    mutating func preserveFirstSamples() {
+        warmupRemaining = 0
     }
     mutating func offer(_ input: [Float]) throws -> Bool {
         let skip = min(warmupRemaining, input.count)

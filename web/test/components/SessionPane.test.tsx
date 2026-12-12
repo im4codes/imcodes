@@ -955,4 +955,79 @@ describe('SessionPane', () => {
       'Manual user message quote',
     ]);
   });
+
+  it('wires TerminalTransport and mobileInput for shell and script main sessions while leaving AI agents on tmux', () => {
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn(() => () => {}),
+      sendSnapshotRequest: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+
+    // 1. shell main session -> passes transport, mobileInput=true, and preserves onDiff fallback
+    terminalViewSpy.mockClear();
+    const { rerender } = render(
+      <SessionPane
+        serverId="s1"
+        session={{ name: 'deck_sh_main', project: 'proj', role: 'w1', agentType: 'shell', state: 'idle' } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={true}
+        isActive={true}
+        viewMode="terminal"
+        quickData={{} as any}
+        onDiff={() => () => {}}
+      />,
+    );
+    const shellProps = terminalViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(shellProps?.transport).toBeDefined();
+    expect(shellProps?.mobileInput).toBe(true);
+    expect(typeof shellProps?.onDiff).toBe('function');
+    shellProps.transport.sendInput('echo hi\n');
+    expect(fakeWs.sendInput).toHaveBeenCalledWith('deck_sh_main', 'echo hi\n');
+
+    // 2. script main session -> identically wired through TerminalTransport + mobileInput=true
+    terminalViewSpy.mockClear();
+    rerender(
+      <SessionPane
+        serverId="s1"
+        session={{ name: 'deck_sc_main', project: 'proj', role: 'w1', agentType: 'script', state: 'idle' } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={true}
+        isActive={true}
+        viewMode="terminal"
+        quickData={{} as any}
+        onDiff={() => () => {}}
+      />,
+    );
+    const scriptProps = terminalViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(scriptProps?.transport).toBeDefined();
+    expect(scriptProps?.mobileInput).toBe(true);
+    scriptProps.transport.sendResize(100, 30);
+    expect(fakeWs.sendResize).toHaveBeenCalledWith('deck_sc_main', 100, 30);
+
+    // 3. AI agent session (claude-code) -> no TerminalTransport (stays on tmux path)
+    terminalViewSpy.mockClear();
+    rerender(
+      <SessionPane
+        serverId="s1"
+        session={{ name: 'deck_cc_main', project: 'proj', role: 'w1', agentType: 'claude-code', state: 'idle' } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={true}
+        isActive={true}
+        viewMode="terminal"
+        quickData={{} as any}
+        onDiff={() => () => {}}
+      />,
+    );
+    const ccProps = terminalViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(ccProps?.transport).toBeUndefined();
+    expect(ccProps?.mobileInput).toBe(false);
+  });
 });

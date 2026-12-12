@@ -182,6 +182,36 @@ describe('resolveServerSessionSnapshot', () => {
     expect(resolveServerSessionSnapshot('srv-a', 'deck_shared_brain', sessions)).toBe('deck_shared_brain');
     expect(resolveServerSessionSnapshot('srv-a', 'deck_missing_brain', sessions)).toBe('deck_shared_brain');
   });
+
+  it('prefers pinnedTabs and tabOrder over alphabetical or recent fallback when tabPreference is provided', () => {
+    const sessions = [
+      { serverId: 'srv-a', sessionName: 'deck_alpha_brain', previewUpdatedAt: 10 },
+      { serverId: 'srv-a', sessionName: 'deck_welcome_brain', previewUpdatedAt: 999 },
+      { serverId: 'srv-a', sessionName: 'deck_hotwave_brain', previewUpdatedAt: 5 },
+    ];
+
+    expect(resolveServerSessionSnapshot(
+      'srv-a',
+      null,
+      sessions,
+      null,
+      {
+        tabOrder: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain'],
+        pinnedTabs: new Set(['deck_hotwave_brain']),
+      },
+    )).toBe('deck_hotwave_brain');
+
+    expect(resolveServerSessionSnapshot(
+      'srv-a',
+      'deck_deleted_brain',
+      sessions,
+      null,
+      {
+        tabOrder: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain'],
+        pinnedTabs: new Set(),
+      },
+    )).toBe('deck_welcome_brain');
+  });
 });
 
 describe('isServerOnline', () => {
@@ -205,8 +235,15 @@ describe('isServerOnline', () => {
       id: 'srv-1',
       name: 'Server One',
       status: 'online',
-      lastHeartbeatAt: Date.now() - 61_000,
+      lastHeartbeatAt: Date.now() - 125_000,
     })).toBe(false);
+  });
+
+  it('keeps server online across 45s-75s DB throttling and 30s polling intervals (up to 120s)', () => {
+    const now = Date.now();
+    expect(isServerOnline({ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: now - 45_000 }, now)).toBe(true);
+    expect(isServerOnline({ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: now - 75_000 }, now)).toBe(true);
+    expect(isServerOnline({ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: now - 95_000 }, now)).toBe(true);
   });
 });
 
@@ -249,5 +286,63 @@ describe('mergeServerNavigation', () => {
     expect(mergeServerNavigation([], [shared, shared], new Set(['shared']))).toEqual([shared]);
     expect(mergeServerNavigation([], [shared], new Set())).toEqual([]);
     expect(mergeServerNavigation([shared], [shared], new Set(['shared']))).toEqual([shared]);
+  });
+
+  it('does not regress fresh live heartbeat with older REST timestamps for non-offline servers', () => {
+    const previous = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 200_000 }];
+    const incoming = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 150_000 }];
+    const result = mergeServerNavigation(incoming, previous, new Set());
+    expect(result[0].lastHeartbeatAt).toBe(200_000);
+  });
+
+  it('applies explicit offline status immediately without being overridden by previous heartbeat', () => {
+    const previous = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 200_000 }];
+    const incoming = [{ id: 'srv-1', name: 'Server One', status: 'offline', lastHeartbeatAt: 150_000 }];
+    const result = mergeServerNavigation(incoming, previous, new Set());
+    expect(result[0].status).toBe('offline');
+    expect(result[0].lastHeartbeatAt).toBe(150_000);
+  });
+
+  it('keeps server offline when in-flight REST request was started before local offline event', () => {
+    // Local offline event happened at t = 170_000 (statusObservedAt = 170_000, lastHeartbeatAt = 170_000)
+    const previous = [{ id: 'srv-1', name: 'Server One', status: 'offline', lastHeartbeatAt: 170_000, statusObservedAt: 170_000 }];
+    // In-flight REST request started at t = 160_000 (< 170_000) returning online
+    const incomingInFlight = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 165_000 }];
+    const result = mergeServerNavigation(incomingInFlight, previous, new Set(), { requestStartedAt: 160_000 });
+    expect(result[0].status).toBe('offline');
+    expect(result[0].lastHeartbeatAt).toBe(170_000);
+  });
+
+  it('allows fresh REST request started after local offline event to restore online even if server clock lags behind local heartbeat', () => {
+    // Local offline event happened at t = 170_000 (statusObservedAt = 170_000, lastHeartbeatAt = 170_000)
+    const previous = [{ id: 'srv-1', name: 'Server One', status: 'offline', lastHeartbeatAt: 170_000, statusObservedAt: 170_000 }];
+    // Fresh REST request dispatched at t = 180_000 (>= 170_000); server Pod clock is slow so its heartbeat is 150_000 (< 170_000)
+    const incomingFresh = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 150_000 }];
+    const result = mergeServerNavigation(incomingFresh, previous, new Set(), { requestStartedAt: 180_000 });
+    expect(result[0].status).toBe('online');
+    expect(result[0].lastHeartbeatAt).toBe(150_000);
+  });
+
+  it('preserves statusObservedAt across intermediate offline REST responses and rejects in-flight online while accepting fresh online', () => {
+    // 1. Initial state: locally disconnected at t = 170_000
+    const state0 = [{ id: 'srv-1', name: 'Server One', status: 'offline', lastHeartbeatAt: 170_000, statusObservedAt: 170_000 }];
+
+    // 2. An older REST response (started at t = 160_000) returns offline without statusObservedAt
+    const incomingOffline = [{ id: 'srv-1', name: 'Server One', status: 'offline', lastHeartbeatAt: 155_000 }];
+    const state1 = mergeServerNavigation(incomingOffline, state0, new Set(), { requestStartedAt: 160_000 });
+    expect(state1[0].status).toBe('offline');
+    expect(state1[0].statusObservedAt).toBe(170_000); // Must preserve the local statusObservedAt!
+
+    // 3. Another in-flight REST response (started at t = 165_000 < 170_000) arrives returning online
+    const incomingInFlightOnline = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 164_000 }];
+    const state2 = mergeServerNavigation(incomingInFlightOnline, state1, new Set(), { requestStartedAt: 165_000 });
+    expect(state2[0].status).toBe('offline'); // Must NOT resurrect to online!
+    expect(state2[0].statusObservedAt).toBe(170_000);
+
+    // 4. A fresh REST response (started at t = 180_000 >= 170_000) arrives returning online
+    const incomingFreshOnline = [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: 175_000 }];
+    const state3 = mergeServerNavigation(incomingFreshOnline, state2, new Set(), { requestStartedAt: 180_000 });
+    expect(state3[0].status).toBe('online');
+    expect(state3[0].lastHeartbeatAt).toBe(175_000);
   });
 });

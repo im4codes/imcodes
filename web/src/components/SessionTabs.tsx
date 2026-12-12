@@ -11,6 +11,7 @@ import { isWorkingSessionState } from '@shared/session-activity-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } from '../server-order.js';
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
+import { triggerHaptic } from '../util/haptics.js';
 
 interface Props {
   sessions: SessionInfo[];
@@ -29,6 +30,7 @@ interface Props {
   canStopProject?: boolean;
   onRestartProject: (project: string, fresh?: boolean) => void;
   onCloneSession?: (session: SessionInfo) => void;
+  canCloneSession?: (session: SessionInfo) => boolean;
   onOpenSessionSettings?: (session: SessionInfo) => void;
   onShareSession?: (session: SessionInfo) => void;
   /** When set to a session name, triggers inline rename */
@@ -84,7 +86,7 @@ type ControlledTabsProps = Omit<Props, 'tabOrder' | 'setTabOrder' | 'tabOrderHyd
   tabOrderHydrated: boolean;
 };
 
-function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated }: ControlledTabsProps) {
+function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated }: ControlledTabsProps) {
   recordPerfRender('SessionTabs');
   const { t } = useTranslation();
   const [ctx, setCtx] = useState<CtxMenu | null>(null);
@@ -100,6 +102,8 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
   const mousePressRef = useRef<MousePressState | null>(null);
   const suppressNextClickRef = useRef(false);
   const suppressNextClickResetRef = useRef<number | null>(null);
+  const viewedActiveIdleAlertsRef = useRef<Set<string>>(new Set());
+  const prevActiveSessionRef = useRef<string | null>(activeSession);
 
   // Drag state
   const dragIdx = useRef<number | null>(null);
@@ -126,6 +130,17 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
       return sameOrderIds(merged, prev) ? prev : merged;
     });
   }, [sessions, sessionsLoaded, tabOrder, tabOrderHydrated, setTabOrder]);
+
+  useEffect(() => {
+    const prevActive = prevActiveSessionRef.current;
+    prevActiveSessionRef.current = activeSession;
+    if (prevActive && prevActive !== activeSession && idleAlerts?.has(prevActive)) {
+      onAlertDismiss?.(prevActive);
+    }
+    if (activeSession && prevActive !== activeSession && idleAlerts?.has(activeSession)) {
+      onAlertDismiss?.(activeSession);
+    }
+  }, [activeSession, idleAlerts, onAlertDismiss]);
 
   useEffect(() => {
     if (!ctx) return;
@@ -243,7 +258,7 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
   const agentBadge = (agentType: string) => {
     const badge = getAgentBadgeConfig(agentType);
     if (!badge) return null;
-    return <span class="agent-badge" style={{ background: badge.color }}>{badge.label}</span>;
+    return <span class="agent-badge" aria-hidden="true" style={{ background: badge.color }}>{badge.label}</span>;
   };
 
   const openCtxAt = useCallback((x: number, y: number, session: SessionInfo) => {
@@ -291,6 +306,7 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
         suppressNextSyntheticClick();
         try { target.releasePointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
         openCtxAt(startX, startY, session);
+        triggerHaptic('medium', 20);
       }, TAB_LONG_PRESS_MS),
     };
   }, [clearLongPress, openCtxAt, suppressNextSyntheticClick]);
@@ -462,16 +478,20 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
         const isActive = s.name === activeSession;
         const isBrain = s.role === 'brain';
         const isPinned = pinned.has(s.name);
-        // A completion pulse is meaningful only while the session is still
-        // idle. This also prevents a stale alert class from switching animation
-        // names (active → inactive) and replaying red when the user changes tabs.
-        const hasAlert = s.state === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        const alertInProp = s.state === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        if (!alertInProp) {
+          viewedActiveIdleAlertsRef.current.delete(s.name);
+        } else if (isActive) {
+          viewedActiveIdleAlertsRef.current.add(s.name);
+        }
+        // A completion pulse is meaningful only while the session is still idle
+        // and has not already been viewed as active. Suppressing stale alerts on
+        // deactivation avoids switching `.tab.alert.active` -> `.tab.alert` and
+        // replaying the 6-blink red flash when leaving an already-stopped tab.
+        const hasAlert = alertInProp && (isActive || !viewedActiveIdleAlertsRef.current.has(s.name));
         const stateClass = isWorkingSessionState(s.state) ? 'busy' : s.state === 'idle' ? 'idle' : '';
         const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : ''].filter(Boolean).join(' ');
         const isDragOver = dragOverIdx === idx;
-
-        // WS latency shown inline on the active tab
-        const latencyColor = latencyMs == null ? '#4ade80' : latencyMs < 150 ? '#4ade80' : latencyMs < 400 ? '#f59e0b' : '#ef4444';
 
         return (
           <div
@@ -527,8 +547,18 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
                 onMouseLeave={(e) => onTabMouseEnd(e as MouseEvent)}
                 title={`${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`}
               >
-                {isPinned && <span class="tab-pin">📌</span>}
-                {agentBadge(s.agentType)}
+                <span class="tab-top-left-badges">
+                  <sup
+                    class="session-tab-seq"
+                    data-testid={`session-tab-seq-${s.name}`}
+                    aria-hidden="true"
+                  >
+                    {idx + 1}
+                  </sup>
+                  {agentBadge(s.agentType)}
+                  <SharedStateIndicator state={s.sharedState} compact iconOnly />
+                </span>
+                {isPinned && <span class="tab-pin" aria-hidden="true">📌</span>}
                 {getLabel(s)}
                 {s.state === 'error' && (
                   <span
@@ -541,13 +571,7 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
                   </span>
                 )}
                 {p2pSessionLabels?.has(s.name) && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
-                <SharedStateIndicator state={s.sharedState} compact iconOnly />
                 {/* tool call indicator removed — too flashy */}
-                {isActive && (
-                  <span class="tab-ws-dot" style={{ color: connected ? latencyColor : '#ef4444' }} title={connected ? (latencyMs != null ? `${latencyMs}ms` : 'Connected') : 'Disconnected'}>
-                    ●{connected && latencyMs != null && <span class="tab-latency">{latencyMs}ms</span>}
-                  </span>
-                )}
               </button>
             )}
           </div>
@@ -565,7 +589,8 @@ function SessionTabsControlled({ sessions, activeSession, connected, latencyMs, 
         const projectHasPinned = sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
         const canCloneSession = ctx.session.role === 'brain'
           && !ctx.session.name.startsWith('deck_sub_')
-          && ctx.session.userCreated !== false;
+          && ctx.session.userCreated !== false
+          && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
         return (
         <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
           <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctx.session.name)}>
@@ -676,6 +701,9 @@ function sameTabSessions(a: SessionInfo[], b: SessionInfo[]): boolean {
       || left.label !== right.label
       || left.agentType !== right.agentType
       || left.runtimeType !== right.runtimeType
+      || left.sharedState?.effectiveRole !== right.sharedState?.effectiveRole
+      || left.sharedState?.status !== right.sharedState?.status
+      || left.sharedState?.targetKind !== right.sharedState?.targetKind
       || !!left.incognito !== !!right.incognito) return false;
   }
   return true;
@@ -719,6 +747,7 @@ export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   && prev.idleAlerts === next.idleAlerts
   && prev.p2pSessionLabels === next.p2pSessionLabels
   && prev.canStopProject === next.canStopProject
+  && prev.canCloneSession === next.canCloneSession
   && prev.renameRequest === next.renameRequest
   && prev.sessionsLoaded === next.sessionsLoaded
   && prev.pinned === next.pinned

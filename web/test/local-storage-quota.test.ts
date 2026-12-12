@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   FILE_BROWSER_SNAPSHOT_KEY_PREFIX,
+  MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT,
   TIMELINE_SNAPSHOT_STORAGE_PREFIX,
+  pruneOverflowTimelineSnapshots,
   safeSessionStorageGetItem,
   safeSessionStorageSetItem,
   safeLocalStorageSetItem,
+  writeCriticalStorageItem,
+  writeCriticalStorageItemDetailed,
 } from '../src/local-storage-quota.js';
 
 class FakeStorage implements Storage {
@@ -202,5 +206,76 @@ describe('safeSessionStorageSetItem', () => {
     const fresh = new FakeStorage();
     Object.defineProperty(window, 'sessionStorage', { value: fresh, configurable: true });
     expect(safeSessionStorageGetItem('rcc_draft_session:stale')).toBeNull();
+  });
+});
+
+describe('writeCriticalStorageItem & pruneOverflowTimelineSnapshots', () => {
+  it('reclaims cheap caches first and then oldest non-preferred timeline snapshots on QuotaExceededError', () => {
+    const storage = new FakeStorage();
+    const snapshot = (ts: number, pad: number): string => JSON.stringify([{ ts, text: 'x'.repeat(pad) }]);
+    const preferredKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-active:tab1`;
+    const otherOldestKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:old`;
+    const otherNewerKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:new`;
+    const cheapFileKey = `${FILE_BROWSER_SNAPSHOT_KEY_PREFIX}:cwd:1:0:srv`;
+
+    storage.setItem(preferredKey, snapshot(1, 50));
+    storage.setItem(otherOldestKey, snapshot(2, 60));
+    storage.setItem(otherNewerKey, snapshot(10, 60));
+    storage.setItem(cheapFileKey, 'y'.repeat(40));
+
+    const totalLen = [preferredKey, otherOldestKey, otherNewerKey, cheapFileKey]
+      .reduce((sum, k) => sum + (storage.getItem(k)?.length ?? 0), 0);
+    storage.maxTotalLength = totalLen;
+
+    // Adding a critical key larger than cheapFileKey forces: cheapFileKey first, then otherOldestKey;
+    // preferredKey and otherNewerKey must survive!
+    expect(writeCriticalStorageItem(storage, 'rcc_session_srv-active', 'x'.repeat(70), {
+      preferredServerId: 'srv-active',
+    })).toBe(true);
+
+    expect(storage.getItem('rcc_session_srv-active')).toBe('x'.repeat(70));
+    expect(storage.getItem(cheapFileKey)).toBeNull();
+    expect(storage.getItem(otherOldestKey)).toBeNull();
+    expect(storage.getItem(otherNewerKey)).not.toBeNull();
+    expect(storage.getItem(preferredKey)).not.toBeNull();
+  });
+
+  it('prunes overflowing timeline snapshots beyond MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT while sparing active server', () => {
+    const storage = new FakeStorage();
+    for (let i = 0; i < MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT + 2; i += 1) {
+      const serverId = i === 0 ? 'srv-active' : `srv-${i}`;
+      storage.setItem(
+        `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}${serverId}:tab`,
+        JSON.stringify([{ ts: i + 1, text: 'ok' }]),
+      );
+    }
+    const retainKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-active:newtab`;
+    pruneOverflowTimelineSnapshots(storage, retainKey, 20, 'srv-active');
+
+    let remaining = 0;
+    for (let i = 0; i < storage.length; i += 1) {
+      if (storage.key(i)?.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) remaining += 1;
+    }
+    expect(remaining).toBeLessThanOrEqual(MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT - 1);
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-active:tab`)).not.toBeNull();
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-1:tab`)).toBeNull();
+  });
+
+  it('distinguishes ok, quota, and non-quota error statuses and never evicts session list cache', () => {
+    const storage = new FakeStorage();
+    storage.setItem('imcodes_session_list_cache_v1', '{"srv-1":{"updatedAt":1,"sessions":[]}}');
+    storage.maxTotalLength = storage.getItem('imcodes_session_list_cache_v1')!.length;
+
+    expect(writeCriticalStorageItemDetailed(storage, 'rcc_server', 'srv-1')).toBe('quota');
+    expect(storage.getItem('imcodes_session_list_cache_v1')).not.toBeNull();
+
+    const deniedStorage = {
+      length: 0,
+      key: () => null,
+      getItem: () => null,
+      removeItem: () => {},
+      setItem: () => { throw new DOMException('denied', 'SecurityError'); },
+    } as unknown as Storage;
+    expect(writeCriticalStorageItemDetailed(deniedStorage, 'rcc_server', 'srv-1')).toBe('error');
   });
 });

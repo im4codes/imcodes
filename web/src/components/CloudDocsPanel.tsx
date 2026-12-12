@@ -9,6 +9,8 @@ import {
   deleteCloudDocFolderApi,
   deleteRecentDocumentApi,
   downloadCloudDocApi,
+  generateCloudDocFolderSummariesApi,
+  generateCloudDocSummaryApi,
   listCloudDocSharesApi,
   listCloudDocTeamsApi,
   listCloudDocsApi,
@@ -20,10 +22,14 @@ import {
   uploadCloudDocApi,
   upsertCloudDocShareApi,
 } from '../api.js';
+import { fetchAuthAccounts, mergeCompanionCloudDocOwners } from '../api/multi-account.js';
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
+  CLOUD_DOC_AI_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXEC_WAIT_WINDOW_MS,
   CLOUD_DOC_BLANK_TYPES,
   CLOUD_DOC_SUPPORTED_EXTENSIONS,
+  type CloudDocAiIndexMode,
   type CloudDocBlankType,
   type CloudDocFolder,
   type CloudDocItem,
@@ -37,18 +43,27 @@ import {
   type SharedCloudFolderItem,
   getCloudDocExt,
   getCloudDocMeta,
+  evaluateCloudDocFolderSkillChain,
+  isCloudDocSkillDocAutoMatched,
+  isCloudDocSkillDocIncluded,
   isMarkdownFilePath,
   isSupportedCloudDocFilename,
+  normalizeCloudDocAiIndexMode,
   normalizeCloudDocName,
 } from '@shared/cloud-docs.js';
 import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
 import { isFileUploadCanceled } from '../download-destination.js';
+import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
+import type { CompanionAccountInfo } from '@shared/multi-account.js';
+import { enterprisePlugin } from '@enterprise';
+import { resolveEnterpriseAccountBadge } from '../enterprise/contract.js';
 import type { CloudDocQuoteTarget } from '../cloud-docs-reference.js';
 import { publishCloudDocQuote } from '../cloud-docs-window.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from './CloudDocsMainChatFloat.js';
+import type { OfficePreviewControlsHandle, OfficePreviewEmbeddedControlsState } from './OfficePreview.js';
 
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
 
@@ -61,6 +76,8 @@ export type CloudDocsTypeFilter = 'all' | 'word' | 'cell' | 'slide' | 'pdf';
 
 export interface CloudDocsPanelProps {
   onClose?: () => void;
+  onCloseMobilePanel?: () => void;
+  onPreviewActiveChange?: (active: boolean) => void;
   initialTab?: CloudDocsTab;
   standalone?: boolean;
   initialFolderId?: string | null;
@@ -69,6 +86,8 @@ export interface CloudDocsPanelProps {
   onQuoteDoc?: (target: CloudDocQuoteTarget) => void;
   mainChat?: CloudDocsMainChatContext | null;
   onRemoteDesktopClick?: (targetId: string) => void;
+  companionAccounts?: CompanionAccountInfo[];
+  primaryAccount?: { userId?: string | null; badge: string; label?: string } | null;
 }
 
 type PreviewTarget =
@@ -95,7 +114,14 @@ type PreviewTarget =
 
 type MenuTarget =
   | { kind: 'folder'; id: string }
-  | { kind: 'doc'; id: string };
+  | { kind: 'doc'; id: string }
+  | { kind: 'shared-folder'; id: string }
+  | { kind: 'shared-doc'; id: string };
+
+type MovingTarget =
+  | { kind: 'doc'; id: string }
+  | { kind: 'shared-doc'; id: string }
+  | { kind: 'shared-folder'; id: string };
 
 type ContextMenuTarget =
   | { kind: 'doc'; doc: CloudDocItem }
@@ -284,6 +310,46 @@ function UploadIcon() {
   );
 }
 
+function PreviewEyeIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
+function EditDocIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  );
+}
+
+function FullscreenEnterIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+      <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+      <path d="M8 21H5a2 2 0 0 1-2-2v-3" />
+      <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+    </svg>
+  );
+}
+
+function FullscreenExitIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 14h4v4" />
+      <path d="M20 10h-4V6" />
+      <path d="M14 20v-4h4" />
+      <path d="M10 4v4H6" />
+    </svg>
+  );
+}
+
 function ShareIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -330,6 +396,25 @@ function FolderPlusIcon() {
       <path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4.2l1.6 1.75H19a1.5 1.5 0 0 1 1.5 1.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18V6.5Z" stroke="currentColor" stroke-width="1.8" />
       <path d="M12 10.5v5M9.5 13h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
     </svg>
+  );
+}
+
+/** Shared title + optional single-line AI summary subtitle used across own and shared Cloud Doc rows/cards. */
+function CloudDocRowMeta({ doc }: { doc: Pick<CloudDocItem, 'id' | 'name' | 'aiSummary'> }) {
+  const summary = (doc.aiSummary ?? '').trim();
+  return (
+    <div class="cloud-docs-row-meta">
+      <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
+      {summary ? (
+        <div
+          class="cloud-docs-row-subtitle"
+          title={summary}
+          data-testid={`cloud-doc-subtitle-${doc.id}`}
+        >
+          {summary}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -395,6 +480,20 @@ function QuoteIcon({ size = 14 }: { size?: number }) {
   );
 }
 
+function SparklesIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3Z"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linejoin="round"
+      />
+      <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function buildUniqueAutoDocName(
   type: CloudDocBlankType,
   existingDocs: readonly CloudDocItem[],
@@ -438,8 +537,15 @@ function formatTime(ts: number | null | undefined): string {
   }
 }
 
+function resolveNextAiIndexMode(mode: CloudDocAiIndexMode, autoMatched: boolean): CloudDocAiIndexMode {
+  if (mode === 'pin' || mode === 'exclude') return 'auto';
+  return autoMatched ? 'exclude' : 'pin';
+}
+
 export function CloudDocsPanel({
   onClose,
+  onCloseMobilePanel,
+  onPreviewActiveChange,
   initialTab = 'recent',
   standalone = false,
   initialFolderId = null,
@@ -448,10 +554,48 @@ export function CloudDocsPanel({
   onQuoteDoc,
   mainChat = null,
   onRemoteDesktopClick,
+  companionAccounts,
+  primaryAccount = null,
 }: CloudDocsPanelProps) {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
+  const [standaloneCompanions, setStandaloneCompanions] = useState<CompanionAccountInfo[]>([]);
+  const [standalonePrimaryBadge, setStandalonePrimaryBadge] = useState<string | null>(null);
+  const [activeAccountUserId, setActiveAccountUserId] = useState<string | null>(null);
+  const effectiveCompanions = companionAccounts ?? standaloneCompanions;
+  const effectiveCompanionsRef = useRef(effectiveCompanions);
+  effectiveCompanionsRef.current = effectiveCompanions;
+  const effectiveActiveAccountUserId = useMemo(
+    () => (activeAccountUserId && effectiveCompanions.some((c) => c.userId === activeAccountUserId)
+      ? activeAccountUserId
+      : null),
+    [activeAccountUserId, effectiveCompanions],
+  );
+  const effectiveActiveAccountRef = useRef<string | null>(null);
+  effectiveActiveAccountRef.current = effectiveActiveAccountUserId;
+  const accountScopeOpt = useCallback(
+    (uid: string | null): { accountUserId: string | null } | Record<string, never> => (
+      uid !== null || effectiveCompanionsRef.current.length > 0 ? { accountUserId: uid } : {}
+    ),
+    [],
+  );
+  const accountScopeArgs = useCallback(
+    (uid: string | null): [{ accountUserId: string | null }] | [] => (
+      uid !== null || effectiveCompanionsRef.current.length > 0 ? [{ accountUserId: uid }] : []
+    ),
+    [],
+  );
+  const signalOrScope = useCallback(
+    (uid: string | null, signal?: AbortSignal): AbortSignal | { signal?: AbortSignal; accountUserId: string | null } | undefined => (
+      uid !== null || effectiveCompanionsRef.current.length > 0
+        ? { ...(signal ? { signal } : {}), accountUserId: uid }
+        : signal
+    ),
+    [],
+  );
+  const prevActiveAccountScopeRef = useRef<string | null>(effectiveActiveAccountUserId);
+  const isAccountScopeTransitionPending = prevActiveAccountScopeRef.current !== effectiveActiveAccountUserId;
   const [activeTab, setActiveTab] = useState<CloudDocsTab>(initialTab);
   const [viewMode, setViewMode] = useState<CloudDocsViewMode>('list');
   const [sortBy, setSortBy] = useState<CloudDocsSortBy>('updated');
@@ -484,6 +628,19 @@ export function CloudDocsPanel({
   const [shareAllowDownload, setShareAllowDownload] = useState(true);
 
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => isMobileOnlyOfficeViewport());
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncViewport = () => setIsMobileViewport(isMobileOnlyOfficeViewport());
+    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px)') : null;
+    mql?.addEventListener?.('change', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    return () => {
+      mql?.removeEventListener?.('change', syncViewport);
+      window.removeEventListener('resize', syncViewport);
+    };
+  }, []);
+  const panelRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const previewTargetKey = previewTarget
     ? (previewTarget.kind === 'cloud_doc'
         ? `cloud_doc:${previewTarget.id}`
@@ -494,6 +651,39 @@ export function CloudDocsPanel({
     () => (previewTargetReadOnly || isMobileOnlyOfficeViewport() ? 'view' : 'edit'),
     [previewTargetKey, previewTargetReadOnly],
   );
+  const [previewMode, setPreviewMode] = useState<'view' | 'edit'>(previewInitialMode);
+  const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
+  const officePreviewControlsRef = useRef<OfficePreviewControlsHandle | null>(null);
+  const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
+  const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setPreviewMode(previewInitialMode);
+    setOfficeControlsState(null);
+    setPreviewMoreMenuOpen(false);
+  }, [previewTargetKey, previewInitialMode]);
+  useEffect(() => {
+    onPreviewActiveChange?.(Boolean(!isAccountScopeTransitionPending && previewTarget));
+  }, [onPreviewActiveChange, isAccountScopeTransitionPending, previewTarget]);
+  useEffect(() => () => {
+    onPreviewActiveChange?.(false);
+  }, [onPreviewActiveChange]);
+  useEffect(() => {
+    if (!previewMoreMenuOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (previewMoreMenuWrapRef.current && !previewMoreMenuWrapRef.current.contains(e.target as Node)) {
+        setPreviewMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewMoreMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [previewMoreMenuOpen]);
   const [previewTitleDraft, setPreviewTitleDraft] = useState('');
   const [previewTitleStatus, setPreviewTitleStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [quoteNotice, setQuoteNotice] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
@@ -584,7 +774,7 @@ export function CloudDocsPanel({
         mimeType: previewTarget.mimeType,
         openMode: info.mode,
         openedWithOnlyOffice: true,
-      }).catch(() => {});
+      }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
       return;
     }
     if (!isMarkdownFilePath(previewTarget.path, previewTarget.mimeType)) return;
@@ -600,8 +790,8 @@ export function CloudDocsPanel({
       mimeType: previewTarget.mimeType,
       openMode: info.mode,
       openedWithOnlyOffice: true,
-    }).catch(() => {});
-  }, [previewTarget]);
+    }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
+  }, [accountScopeArgs, previewTarget]);
 
   const [openMenu, setOpenMenu] = useState<MenuTarget | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -609,21 +799,25 @@ export function CloudDocsPanel({
   const [newFolderMode, setNewFolderMode] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [renamingTarget, setRenamingTarget] = useState<
-    | { kind: 'folder'; id: string; value: string }
-    | { kind: 'doc'; id: string; value: string }
+    | { kind: 'folder'; id: string; value: string; shared?: boolean }
+    | { kind: 'doc'; id: string; value: string; aiSummary: string; initialAiSummary: string; shared?: boolean }
     | null
   >(null);
-  const [movingDocId, setMovingDocId] = useState<string | null>(null);
+  const [movingTarget, setMovingTarget] = useState<MovingTarget | null>(null);
   const [movingFolderTargetId, setMovingFolderTargetId] = useState<string>('');
   const [confirmDelete, setConfirmDelete] = useState<
     | { kind: 'folder'; id: string; name: string }
     | { kind: 'doc'; id: string; name: string }
     | null
   >(null);
+  const [generatingDocIds, setGeneratingDocIds] = useState<Set<string>>(() => new Set());
+  const [generatingFolderId, setGeneratingFolderId] = useState<string | null>(null);
+  const [summaryNotice, setSummaryNotice] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const accountViewGenRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const docsHydratedRef = useRef(false);
   const authoritativeDocsRef = useRef<CloudDocItem[]>([]);
@@ -636,6 +830,10 @@ export function CloudDocsPanel({
   const searchComposingRef = useRef(false);
   const previewTitleCancelledRef = useRef(false);
   const savedStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queuedSummaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSummaryDocsRef = useRef<Map<string, { baselineSummary: string }>>(new Map());
+  const queuedSummaryPollAttemptRef = useRef(0);
+  const folderSummaryCursorRef = useRef<Map<string, string>>(new Map());
   const editGenCounterRef = useRef(0);
   const activePreviewRef = useRef<{ docId: string | null; previewSeq: number; editGen: number }>({
     docId: null,
@@ -666,6 +864,9 @@ export function CloudDocsPanel({
       shareAbortRef.current = null;
       shareTargetRef.current = null;
       if (savedStatusTimerRef.current) clearTimeout(savedStatusTimerRef.current);
+      if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
+      pendingSummaryDocsRef.current.clear();
+      folderSummaryCursorRef.current.clear();
     };
   }, []);
 
@@ -699,6 +900,12 @@ export function CloudDocsPanel({
     };
   }, [previewTarget]);
 
+  const isCurrentAccountView = useCallback((viewGen: number, accountUserId: string | null) => (
+    mountedRef.current
+    && viewGen === accountViewGenRef.current
+    && effectiveActiveAccountRef.current === accountUserId
+  ), []);
+
   // Invalidates any pre-mutation list read so stale GET responses/errors cannot roll back newer projections.
   const invalidatePendingRefresh = useCallback(() => {
     loadSeqRef.current += 1;
@@ -708,17 +915,29 @@ export function CloudDocsPanel({
     if (mountedRef.current) setLoading(false);
   }, []);
 
-  const applyDocsProjection = useCallback((updater: (current: CloudDocItem[]) => CloudDocItem[]) => {
+  const applyDocsProjection = useCallback((
+    updater: (current: CloudDocItem[]) => CloudDocItem[],
+    scope?: { viewGen: number; accountUserId: string | null },
+  ): boolean => {
+    if (scope && !isCurrentAccountView(scope.viewGen, scope.accountUserId)) {
+      return false;
+    }
     invalidatePendingRefresh();
     const next = updater(authoritativeDocsRef.current);
     authoritativeDocsRef.current = next;
     if (mountedRef.current) setDocs(next);
-  }, [invalidatePendingRefresh]);
+    return true;
+  }, [invalidatePendingRefresh, isCurrentAccountView]);
 
-  const invalidateDocsAuthority = useCallback(() => {
+  const invalidateDocsAuthority = useCallback((
+    scope?: { viewGen: number; accountUserId: string | null },
+  ) => {
+    if (scope && !isCurrentAccountView(scope.viewGen, scope.accountUserId)) {
+      return;
+    }
     invalidatePendingRefresh();
     docsHydratedRef.current = false;
-  }, [invalidatePendingRefresh]);
+  }, [invalidatePendingRefresh, isCurrentAccountView]);
 
   const closeMobileSearch = useCallback(() => {
     searchComposingRef.current = false;
@@ -844,22 +1063,129 @@ export function CloudDocsPanel({
     });
   }, []);
 
+  useEffect(() => {
+    if (!standalone || companionAccounts !== undefined) return;
+    let active = true;
+    void fetchAuthAccounts()
+      .then((res) => {
+        if (!active) return;
+        const companions = Array.isArray(res?.companionAccounts) ? res.companionAccounts : [];
+        setStandaloneCompanions(companions);
+        const primary = Array.isArray(res?.accounts) ? (res.accounts.find((a) => a.isActive) ?? res.accounts[0]) : undefined;
+        if (primary) {
+          const badge = resolveEnterpriseAccountBadge(enterprisePlugin, primary, (k, o) => tRef.current(k, o?.defaultValue ?? k))
+            || primary.displayName?.trim()
+            || primary.username?.trim()
+            || null;
+          setStandalonePrimaryBadge(badge);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [standalone, companionAccounts]);
+
+  const resetAccountScopedListsAndTransientState = useCallback(() => {
+    accountViewGenRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeqRef.current += 1;
+    activeLoadPromiseRef.current = null;
+    shareSeqRef.current += 1;
+    shareAbortRef.current?.abort();
+    shareAbortRef.current = null;
+    shareTargetRef.current = null;
+    if (quoteNoticeTimerRef.current) {
+      clearTimeout(quoteNoticeTimerRef.current);
+      quoteNoticeTimerRef.current = null;
+    }
+    if (savedStatusTimerRef.current) {
+      clearTimeout(savedStatusTimerRef.current);
+      savedStatusTimerRef.current = null;
+    }
+    if (queuedSummaryRefreshTimerRef.current) {
+      clearTimeout(queuedSummaryRefreshTimerRef.current);
+      queuedSummaryRefreshTimerRef.current = null;
+    }
+    pendingSummaryDocsRef.current.clear();
+    folderSummaryCursorRef.current.clear();
+    titleSaveQueueRef.current.clear();
+    docsHydratedRef.current = false;
+    authoritativeDocsRef.current = [];
+    setLoading(true);
+    setBusy(false);
+    setGeneratingFolderId(null);
+    setGeneratingDocIds(new Set());
+    setShareLoading(false);
+    setShareSubmitting(false);
+    setFolders([]);
+    setDocs([]);
+    setSharedFolders([]);
+    setSharedDocs([]);
+    setRecentItems([]);
+    setTeams([]);
+    setCurrentFolderId(null);
+    setSharedCurrentFolderId(null);
+    setNewFolderMode(false);
+    setNewFolderName('');
+    setMovingFolderTargetId('');
+    setPreviewTarget(null);
+    setPreviewTitleDraft('');
+    setPreviewTitleStatus('idle');
+    setQuoteNotice(null);
+    setShareTarget(null);
+    setShareList([]);
+    setContextMenu(null);
+    setOpenMenu(null);
+    setRenamingTarget(null);
+    setMovingTarget(null);
+    setConfirmDelete(null);
+    setRecentBlockedNotice(null);
+    setSummaryNotice(null);
+    setError(null);
+  }, []);
+
   const refreshData = useCallback((): Promise<CloudDocItem[] | null> => {
     const seq = ++loadSeqRef.current;
+    const viewGen = accountViewGenRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
+    const targetAccountUserId = effectiveActiveAccountUserId;
 
     setLoading(true);
     setError(null);
     const promise = (async (): Promise<CloudDocItem[] | null> => {
       try {
         const [cloudRes, recentRes, teamsRes] = await Promise.all([
-          listCloudDocsApi({ allFolders: true, signal: controller.signal }),
-          listRecentDocumentsApi({ signal: controller.signal }),
-          listCloudDocTeamsApi(controller.signal).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
+          listCloudDocsApi({ allFolders: true, signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }),
+          listRecentDocumentsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }),
+          listCloudDocTeamsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
         ]);
-        if (!mountedRef.current || controller.signal.aborted || seq !== loadSeqRef.current) return null;
+        if (
+          controller.signal.aborted
+          || seq !== loadSeqRef.current
+          || !isCurrentAccountView(viewGen, targetAccountUserId)
+        ) {
+          return null;
+        }
+        if (targetAccountUserId) {
+          const docOwnerEntries: Array<[string, string]> = [
+            ...cloudRes.docs.map((d): [string, string] => [d.id, targetAccountUserId]),
+            ...(cloudRes.sharedDocs ?? []).map((d): [string, string] => [d.id, targetAccountUserId]),
+            ...recentRes.items
+              .filter((r) => Boolean(r.cloudDocId))
+              .map((r): [string, string] => [r.cloudDocId!, targetAccountUserId]),
+          ];
+          const folderOwnerEntries: Array<[string, string]> = [
+            ...cloudRes.folders.map((f): [string, string] => [f.id, targetAccountUserId]),
+            ...(cloudRes.sharedFolders ?? []).map((f): [string, string] => [f.id, targetAccountUserId]),
+          ];
+          mergeCompanionCloudDocOwners(docOwnerEntries, folderOwnerEntries);
+        } else if (effectiveCompanionsRef.current.length > 0) {
+          const primaryDocClear: Array<[string, string]> = cloudRes.docs.map((d) => [d.id, '']);
+          const primaryFolderClear: Array<[string, string]> = cloudRes.folders.map((f) => [f.id, '']);
+          mergeCompanionCloudDocOwners(primaryDocClear, primaryFolderClear);
+        }
         docsHydratedRef.current = true;
         authoritativeDocsRef.current = cloudRes.docs;
         setFolders(cloudRes.folders);
@@ -873,14 +1199,20 @@ export function CloudDocsPanel({
         }
         return cloudRes.docs;
       } catch (err: unknown) {
-        if (!mountedRef.current || controller.signal.aborted || seq !== loadSeqRef.current) return null;
+        if (
+          controller.signal.aborted
+          || seq !== loadSeqRef.current
+          || !isCurrentAccountView(viewGen, targetAccountUserId)
+        ) {
+          return null;
+        }
         if (err instanceof DOMException && err.name === 'AbortError') return null;
         docsHydratedRef.current = false;
         const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : String(err));
         setError(msg || tRef.current('cloud_docs.errors.load_failed', 'Failed to load documents'));
         return null;
       } finally {
-        if (mountedRef.current && seq === loadSeqRef.current) {
+        if (seq === loadSeqRef.current && isCurrentAccountView(viewGen, targetAccountUserId)) {
           setLoading(false);
         }
         if (seq === loadSeqRef.current) {
@@ -890,7 +1222,26 @@ export function CloudDocsPanel({
     })();
     activeLoadPromiseRef.current = promise;
     return promise;
-  }, []);
+  }, [accountScopeOpt, effectiveActiveAccountUserId, isCurrentAccountView]);
+
+  const handleSelectAccountView = useCallback((nextAccountUserId: string | null) => {
+    const normalized = nextAccountUserId?.trim() || null;
+    if (normalized === effectiveActiveAccountRef.current) return;
+    effectiveActiveAccountRef.current = normalized;
+    prevActiveAccountScopeRef.current = normalized;
+    resetAccountScopedListsAndTransientState();
+    setActiveAccountUserId(normalized);
+  }, [resetAccountScopedListsAndTransientState]);
+
+  useLayoutEffect(() => {
+    if (activeAccountUserId && effectiveActiveAccountUserId !== activeAccountUserId) {
+      setActiveAccountUserId(null);
+    }
+    if (prevActiveAccountScopeRef.current !== effectiveActiveAccountUserId) {
+      prevActiveAccountScopeRef.current = effectiveActiveAccountUserId;
+      resetAccountScopedListsAndTransientState();
+    }
+  }, [activeAccountUserId, effectiveActiveAccountUserId, resetAccountScopedListsAndTransientState]);
 
   useEffect(() => {
     void refreshData();
@@ -933,7 +1284,7 @@ export function CloudDocsPanel({
   const resolvedDocRequestKeyRef = useRef<string | null>(null);
   const refreshedDocRequestKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!pendingDocRequest || resolvedDocRequestKeyRef.current === pendingDocRequest.key || loading) return;
+    if (!pendingDocRequest || resolvedDocRequestKeyRef.current === pendingDocRequest.key || loading || isAccountScopeTransitionPending) return;
     const { key: requestKey, docId: targetDocId } = pendingDocRequest;
     const ownDoc = docs.find((d) => d.id === targetDocId);
     if (ownDoc) {
@@ -972,7 +1323,7 @@ export function CloudDocsPanel({
     if (docsHydratedRef.current) {
       setError(tRef.current('cloud_docs.errors.doc_not_found', 'Document not found or inaccessible'));
     }
-  }, [pendingDocRequest, loading, docs, sharedDocs, openPreview, refreshData]);
+  }, [pendingDocRequest, loading, isAccountScopeTransitionPending, docs, sharedDocs, openPreview, refreshData]);
 
   const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
 
@@ -1090,33 +1441,105 @@ export function CloudDocsPanel({
     return sortDocsList(base.filter((d) => matchesTypeFilter(d.name)));
   }, [sharedDocs, sharedCurrentFolderId, sharedFolderMap, normalizedSearch, matchesTypeFilter, sortDocsList]);
 
+  const activeSharedFolder = useMemo(
+    () => (sharedCurrentFolderId ? sharedFolderMap.get(sharedCurrentFolderId) ?? null : null),
+    [sharedCurrentFolderId, sharedFolderMap],
+  );
+  const canEditActiveSharedFolder = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+
+  const editableSharedFolders = useMemo(
+    () => sharedFolders.filter((folder) => folder.role === 'editor'),
+    [sharedFolders],
+  );
+
+  const isSharedFolderDescendant = useCallback(
+    (candidateParentId: string, folderId: string): boolean => {
+      let curId: string | null = candidateParentId;
+      const visited = new Set<string>();
+      while (curId && !visited.has(curId)) {
+        if (curId === folderId) return true;
+        visited.add(curId);
+        curId = sharedFolderMap.get(curId)?.parentId ?? null;
+      }
+      return false;
+    },
+    [sharedFolderMap],
+  );
+
+  const getMovableSharedFolderTargets = useCallback(
+    (folder: SharedCloudFolderItem): SharedCloudFolderItem[] => editableSharedFolders.filter(
+      (candidate) => candidate.userId === folder.userId && !isSharedFolderDescendant(candidate.id, folder.id),
+    ),
+    [editableSharedFolders, isSharedFolderDescendant],
+  );
+
+  const resolveInitialSharedMoveTargetId = useCallback(
+    (preferredId: string | null | undefined, allowedTargets: readonly SharedCloudFolderItem[]): string => (
+      preferredId && allowedTargets.some((candidate) => candidate.id === preferredId)
+        ? preferredId
+        : allowedTargets[0]?.id ?? ''
+    ),
+    [],
+  );
+
+  const buildSharedFolderDocItem = useCallback(
+    (doc: CloudDocItem, parentFolder: SharedCloudFolderItem): SharedCloudDocItem => ({
+      ...doc,
+      role: 'editor',
+      allowDownload: parentFolder.allowDownload,
+      ownerName: parentFolder.ownerName,
+      ownerUsername: parentFolder.ownerUsername,
+      sharedVia: 'folder',
+      sharedTeamName: parentFolder.sharedTeamName,
+      folderName: parentFolder.name,
+    }),
+    [],
+  );
+
   const handleCreateFolder = async (e: Event) => {
     e.preventDefault();
     const trimmed = newFolderName.trim();
     if (!trimmed || busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
+    const parentId = inSharedEditor ? sharedCurrentFolderId : currentFolderId;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     setBusy(true);
     setError(null);
     try {
-      await createCloudDocFolderApi({ name: trimmed, parentId: currentFolderId });
-      if (!mountedRef.current) return;
+      await createCloudDocFolderApi(
+        { name: trimmed, parentId },
+        ...accountScopeArgs(targetAccountUserId),
+      );
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setNewFolderName('');
       setNewFolderMode(false);
       await refreshData();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
   const handleCreateBlankInstant = async (type: CloudDocBlankType) => {
     if (busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
     setBusy(true);
     setError(null);
     setOpenMenu(null);
     setNewFolderMode(false);
-    const targetFolderId = activeTab === 'my_docs' ? currentFolderId : null;
+    const targetFolderId = inSharedEditor
+      ? sharedCurrentFolderId
+      : activeTab === 'my_docs'
+        ? currentFolderId
+        : null;
     const baseTitle = type === 'md'
       ? t('cloud_docs.untitled_name.md', 'Untitled Markdown')
       : type === 'xlsx'
@@ -1131,7 +1554,7 @@ export function CloudDocsPanel({
         if (activeLoadPromiseRef.current) {
           const prevSeq = loadSeqRef.current;
           hydrated = await activeLoadPromiseRef.current;
-          if (!mountedRef.current) return;
+          if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
           if (hydrated === null && !docsHydratedRef.current && loadSeqRef.current !== prevSeq) {
             hydrated = activeLoadPromiseRef.current
               ? await activeLoadPromiseRef.current
@@ -1140,42 +1563,55 @@ export function CloudDocsPanel({
         } else {
           hydrated = await refreshData();
         }
-        if (!mountedRef.current || hydrated === null) return;
+        if (!isCurrentAccountView(viewGen, targetAccountUserId) || hydrated === null) return;
         currentDocs = hydrated;
       }
-      const uniqueName = buildUniqueAutoDocName(type, currentDocs, targetFolderId, baseTitle);
+      const existingList = inSharedEditor ? sharedDocs : currentDocs;
+      const uniqueName = buildUniqueAutoDocName(type, existingList, targetFolderId, baseTitle);
       const res = await createBlankCloudDocApi({
         type,
         name: uniqueName,
         folderId: targetFolderId,
-      });
-      if (!mountedRef.current) return;
+      }, ...accountScopeArgs(targetAccountUserId));
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (res?.doc) {
-        applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc]);
-      } else {
-        invalidateDocsAuthority();
+        if (targetAccountUserId) {
+          mergeCompanionCloudDocOwners([[res.doc.id, targetAccountUserId]]);
+        }
+        if (inSharedEditor && activeSharedFolder) {
+          setSharedDocs((prev) => [
+            ...prev.filter((d) => d.id !== res.doc.id),
+            buildSharedFolderDocItem(res.doc, activeSharedFolder),
+          ]);
+        } else {
+          applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
+        }
+      } else if (!inSharedEditor) {
+        invalidateDocsAuthority(scope);
       }
       await refreshData();
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       openPreview({
         kind: 'cloud_doc',
         id: res.doc.id,
         name: res.doc.name,
         mimeType: res.doc.mimeType,
         readOnly: false,
-        allowDownload: true,
-        isOwner: true,
+        allowDownload: inSharedEditor ? activeSharedFolder.allowDownload : true,
+        isOwner: !inSharedEditor,
       });
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
   const uploadSelectedFile = async (file: File) => {
     if (busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
     if (file.size > CLOUD_DOCS_MAX_UPLOAD_BYTES) {
       setError(t('cloud_docs.errors.file_too_large', 'File exceeds the 50 MB limit'));
       return;
@@ -1185,29 +1621,49 @@ export function CloudDocsPanel({
       return;
     }
 
-    const targetFolderId = activeTab === 'my_docs' ? currentFolderId : null;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
+    const targetFolderId = inSharedEditor
+      ? sharedCurrentFolderId
+      : activeTab === 'my_docs'
+        ? currentFolderId
+        : null;
     setBusy(true);
     setError(null);
     try {
-      const res = await uploadCloudDocApi(file, { folderId: targetFolderId });
-      if (!mountedRef.current) return;
-      if (activeTab !== 'my_docs') {
+      const res = await uploadCloudDocApi(file, {
+        folderId: targetFolderId,
+        ...accountScopeOpt(targetAccountUserId),
+      });
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      if (activeTab === 'recent') {
         setCurrentFolderId(res?.doc?.folderId ?? targetFolderId);
         setActiveTab('my_docs');
-        setContextMenu(null);
-        setOpenMenu(null);
       }
+      setContextMenu(null);
+      setOpenMenu(null);
       if (res?.doc) {
-        applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc]);
-      } else {
-        invalidateDocsAuthority();
+        if (targetAccountUserId) {
+          mergeCompanionCloudDocOwners([[res.doc.id, targetAccountUserId]]);
+        }
+        if (inSharedEditor && activeSharedFolder) {
+          setSharedDocs((prev) => [
+            ...prev.filter((d) => d.id !== res.doc.id),
+            buildSharedFolderDocItem(res.doc, activeSharedFolder),
+          ]);
+        } else {
+          applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
+        }
+      } else if (!inSharedEditor) {
+        invalidateDocsAuthority(scope);
       }
       await refreshData();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
@@ -1222,7 +1678,7 @@ export function CloudDocsPanel({
   const handleDropUpload = (e: DragEvent) => {
     e.preventDefault();
     setDragActive(false);
-    if (activeTab === 'shared') return;
+    if (activeTab === 'shared' && !canEditActiveSharedFolder) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) {
       void uploadSelectedFile(file);
@@ -1234,27 +1690,446 @@ export function CloudDocsPanel({
     if (!renamingTarget || busy) return;
     const trimmed = renamingTarget.value.trim();
     if (!trimmed) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
     setBusy(true);
     setError(null);
     try {
       if (renamingTarget.kind === 'folder') {
-        await updateCloudDocFolderApi(renamingTarget.id, { name: trimmed });
+        const res = await updateCloudDocFolderApi(
+          renamingTarget.id,
+          { name: trimmed },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        if (renamingTarget.shared) {
+          setSharedFolders((prev) => prev.map((f) => (
+            f.id === renamingTarget.id ? { ...f, name: res?.folder?.name ?? trimmed } : f
+          )));
+        } else {
+          setFolders((prev) => prev.map((f) => (
+            f.id === renamingTarget.id ? (res?.folder ?? { ...f, name: trimmed }) : f
+          )));
+        }
       } else {
-        const res = await updateCloudDocApi(renamingTarget.id, { name: trimmed });
-        if (mountedRef.current) {
+        const aiSummaryChanged = !renamingTarget.shared && renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
+        const res = await updateCloudDocApi(renamingTarget.id, {
+          name: trimmed,
+          ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
+        }, ...accountScopeArgs(targetAccountUserId));
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        if (renamingTarget.shared) {
+          setSharedDocs((prev) => prev.map((d) => (
+            d.id === renamingTarget.id ? { ...d, ...(res?.doc ?? {}), name: res?.doc?.name ?? trimmed } : d
+          )));
+        } else {
           applyDocsProjection((prev) =>
-            prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? { ...d, name: trimmed }) : d)),
+            prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
+              ...d,
+              name: trimmed,
+              ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
+            }) : d)),
+            scope,
           );
         }
       }
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setRenamingTarget(null);
       await refreshData();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
+    }
+  };
+
+  const getFolderAutoIndexed = useCallback(
+    (folder: CloudDocFolder): boolean => (
+      evaluateCloudDocFolderSkillChain(folder.id, folderMap, (f) => !f.parentId).indexed
+      && normalizeCloudDocAiIndexMode(folder.aiIndexMode) === 'auto'
+    ),
+    [folderMap],
+  );
+
+  const getDocAutoIndexed = useCallback(
+    (doc: CloudDocItem): boolean => {
+      const folderEval = evaluateCloudDocFolderSkillChain(doc.folderId, folderMap, (f) => !f.parentId);
+      return isCloudDocSkillDocAutoMatched(doc, folderEval);
+    },
+    [folderMap],
+  );
+
+  const getAiIndexToggleLabel = useCallback(
+    (mode: CloudDocAiIndexMode, autoMatched: boolean): string => {
+      if (mode === 'pin') return t('cloud_docs.ai_index.unpin', 'Unpin from AI Skill Index');
+      if (mode === 'exclude') return t('cloud_docs.ai_index.allow', 'Include in AI Skill Index');
+      return autoMatched
+        ? t('cloud_docs.ai_index.exclude', 'Exclude from AI Skill Index')
+        : t('cloud_docs.ai_index.pin', 'Pin to AI Skill Index');
+    },
+    [t],
+  );
+
+  const handleToggleFolderAiIndex = async (folder: CloudDocFolder) => {
+    if (busy) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const currentMode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+    const nextMode = resolveNextAiIndexMode(currentMode, getFolderAutoIndexed(folder));
+    setBusy(true);
+    setError(null);
+    setOpenMenu(null);
+    try {
+      const res = await updateCloudDocFolderApi(
+        folder.id,
+        { aiIndexMode: nextMode },
+        ...accountScopeArgs(targetAccountUserId),
+      );
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      setFolders((prev) => prev.map((f) => (f.id === folder.id ? (res?.folder ?? { ...f, aiIndexMode: nextMode }) : f)));
+      await refreshData();
+    } catch (err: unknown) {
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
+    }
+  };
+
+  const handleToggleDocAiIndex = async (doc: CloudDocItem) => {
+    if (busy) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
+    const currentMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+    const nextMode = resolveNextAiIndexMode(currentMode, getDocAutoIndexed(doc));
+    setBusy(true);
+    setError(null);
+    setOpenMenu(null);
+    try {
+      const res = await updateCloudDocApi(
+        doc.id,
+        { aiIndexMode: nextMode },
+        ...accountScopeArgs(targetAccountUserId),
+      );
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      applyDocsProjection((prev) =>
+        prev.map((d) => (d.id === doc.id ? (res?.doc ?? { ...d, aiIndexMode: nextMode }) : d)),
+        scope,
+      );
+      await refreshData();
+    } catch (err: unknown) {
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
+    }
+  };
+
+  const mergeUpdatedSummaryDocs = useCallback((
+    updatedDocsList: readonly CloudDocItem[],
+    scope?: { viewGen: number; accountUserId: string | null },
+  ) => {
+    if (updatedDocsList.length === 0) return;
+    const byId = new Map(updatedDocsList.map((d) => [d.id, d]));
+    applyDocsProjection((prev) => prev.map((d) => byId.get(d.id) ?? d), scope);
+  }, [applyDocsProjection]);
+
+  // Bounded schedule aligned with server+daemon queue wait (60m) + execution window (15m) = 75m.
+  const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 5_000, 5_000, 10_000, 15_000, 20_000] as const;
+  const QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS = 30_000;
+  const QUEUED_SUMMARY_POLL_INITIAL_MS = QUEUED_SUMMARY_POLL_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
+  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS =
+    QUEUED_SUMMARY_POLL_DELAYS_MS.length
+    + Math.ceil(
+      Math.max(0, CLOUD_DOC_AUTO_SUMMARY_EXEC_WAIT_WINDOW_MS - QUEUED_SUMMARY_POLL_INITIAL_MS)
+      / QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS,
+    );
+
+  const scheduleQueuedSummaryRefresh = useCallback((
+    docIds: readonly string[],
+    scope?: { viewGen: number; accountUserId: string | null },
+  ) => {
+    const viewGen = scope?.viewGen ?? accountViewGenRef.current;
+    const targetAccountUserId = scope ? scope.accountUserId : effectiveActiveAccountRef.current;
+    const byId = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
+    for (const id of docIds) {
+      const existing = byId.get(id);
+      pendingSummaryDocsRef.current.set(id, {
+        baselineSummary: existing?.aiSummary ?? '',
+      });
+    }
+    queuedSummaryPollAttemptRef.current = 0;
+    if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
+
+    const scheduleNext = () => {
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      const idx = queuedSummaryPollAttemptRef.current;
+      if (pendingSummaryDocsRef.current.size === 0) {
+        return;
+      }
+      if (idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS) {
+        const docsById = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
+        const stillServerPending = [...pendingSummaryDocsRef.current.keys()].some(
+          (pendingId) => docsById.get(pendingId)?.aiSummaryPending === true,
+        );
+        if (!stillServerPending || idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS + 10) {
+          pendingSummaryDocsRef.current.clear();
+          setSummaryNotice({
+            kind: 'error',
+            text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
+          });
+          return;
+        }
+      }
+      const delayMs = idx < QUEUED_SUMMARY_POLL_DELAYS_MS.length
+        ? QUEUED_SUMMARY_POLL_DELAYS_MS[idx]!
+        : QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS;
+      queuedSummaryPollAttemptRef.current = idx + 1;
+      queuedSummaryRefreshTimerRef.current = setTimeout(() => {
+        queuedSummaryRefreshTimerRef.current = null;
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        void refreshData().then((freshDocs) => {
+          if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+          if (freshDocs) {
+            const freshById = new Map(freshDocs.map((d) => [d.id, d]));
+            for (const [pendingId, baseline] of [...pendingSummaryDocsRef.current.entries()]) {
+              const doc = freshById.get(pendingId);
+              if (!doc) {
+                if (pendingId !== '__folder_batch__') {
+                  pendingSummaryDocsRef.current.delete(pendingId);
+                }
+                continue;
+              }
+              const nextSummary = doc.aiSummary ?? '';
+              const isResolved = doc.aiSummaryUpToDate !== undefined
+                ? (doc.aiSummaryUpToDate && nextSummary.trim().length > 0)
+                : (nextSummary.trim().length > 0 && nextSummary !== baseline.baselineSummary);
+              if (isResolved) {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setRenamingTarget((prev) => {
+                  if (!prev || prev.kind !== 'doc' || prev.id !== pendingId) return prev;
+                  if (prev.aiSummary !== prev.initialAiSummary) return prev;
+                  return { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary };
+                });
+                continue;
+              }
+              if (doc.aiSummaryError === 'timeout') {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setSummaryNotice({
+                  kind: 'error',
+                  text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
+                });
+              } else if (doc.aiSummaryError === 'failed') {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setSummaryNotice({
+                  kind: 'error',
+                  text: t('cloud_docs.ai_summary.doc_failed', 'AI summary generation failed — please try again'),
+                });
+              } else if (doc.aiSummaryPending === false) {
+                pendingSummaryDocsRef.current.delete(pendingId);
+              }
+            }
+          }
+          if (pendingSummaryDocsRef.current.size > 0) {
+            scheduleNext();
+          }
+        });
+      }, delayMs);
+    };
+
+    scheduleNext();
+  }, [isCurrentAccountView, refreshData, t]);
+
+  const handleSummaryActionError = useCallback((err: unknown) => {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const bodyText = err instanceof ApiError ? err.body : '';
+    if (rawMsg.includes('compression_model_unavailable') || bodyText.includes('compression_model_unavailable')) {
+      setSummaryNotice({
+        kind: 'error',
+        text: t('cloud_docs.ai_summary.model_unavailable', 'No compression model configured and no online node available'),
+      });
+      return;
+    }
+    if (rawMsg.includes('summary_queue_full') || bodyText.includes('summary_queue_full')) {
+      setSummaryNotice({
+        kind: 'error',
+        text: t('cloud_docs.ai_summary.queue_full', 'Online node summary queue is full — please try again shortly'),
+      });
+      return;
+    }
+    setError(rawMsg);
+  }, [t]);
+
+  const handleGenerateDocSummary = async (docId: string) => {
+    if (busy || generatingDocIds.has(docId)) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
+    setOpenMenu(null);
+    setError(null);
+    setSummaryNotice(null);
+    setGeneratingDocIds((prev) => {
+      const next = new Set(prev);
+      next.add(docId);
+      return next;
+    });
+    try {
+      const res = await generateCloudDocSummaryApi(docId, ...accountScopeArgs(targetAccountUserId));
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      if (res.doc) {
+        mergeUpdatedSummaryDocs([res.doc], scope);
+      }
+      if (res.status === 'completed') {
+        pendingSummaryDocsRef.current.delete(docId);
+        if (res.doc) {
+          const nextSummary = res.doc.aiSummary ?? '';
+          setRenamingTarget((prev) => {
+            if (!prev || prev.kind !== 'doc' || prev.id !== docId) return prev;
+            if (prev.aiSummary !== prev.initialAiSummary) return prev;
+            return { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary };
+          });
+        }
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_completed', 'AI summary updated'),
+        });
+      } else if (res.status === 'skipped_unchanged') {
+        pendingSummaryDocsRef.current.delete(docId);
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_unchanged', 'Content unchanged — kept existing AI summary'),
+        });
+      } else if (res.status === 'queued') {
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_queued', 'Queued AI summary generation on online node'),
+        });
+        scheduleQueuedSummaryRefresh([docId], scope);
+      } else if (res.status === 'skipped_empty') {
+        setSummaryNotice({
+          kind: 'warn',
+          text: t('cloud_docs.ai_summary.doc_empty', 'Document has no extractable text to summarize'),
+        });
+      }
+    } catch (err: unknown) {
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      handleSummaryActionError(err);
+    } finally {
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) {
+        setGeneratingDocIds((prev) => {
+          if (!prev.has(docId)) return prev;
+          const next = new Set(prev);
+          next.delete(docId);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleGenerateFolderSummaries = async (folderId: string | null) => {
+    if (busy || generatingFolderId !== null) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
+    setOpenMenu(null);
+    setError(null);
+    setSummaryNotice(null);
+    setGeneratingFolderId(folderId ?? 'root');
+    const cursorKey = folderId ?? '__root__';
+    try {
+      const cursor = folderSummaryCursorRef.current.get(cursorKey) ?? null;
+      const res = await generateCloudDocFolderSummariesApi(
+        folderId,
+        cursor,
+        ...accountScopeArgs(targetAccountUserId),
+      );
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      if (res.truncated && res.nextCursor) {
+        folderSummaryCursorRef.current.set(cursorKey, res.nextCursor);
+      } else {
+        folderSummaryCursorRef.current.delete(cursorKey);
+      }
+      if (res.updatedDocs?.length) {
+        mergeUpdatedSummaryDocs(res.updatedDocs, scope);
+      }
+      const total = Number(res.total ?? 0);
+      const completed = Number(res.completed ?? 0);
+      const queued = Number(res.queued ?? 0);
+      const skippedUnchanged = Number(res.skippedUnchanged ?? 0);
+      const skippedEmpty = Number(res.skippedEmpty ?? 0);
+      const failed = Number(res.failed ?? 0);
+      const unavailable = Number(res.unavailable ?? 0);
+      const isPureAllUnchanged = completed === 0
+        && queued === 0
+        && failed === 0
+        && unavailable === 0
+        && skippedEmpty === 0
+        && !res.truncated
+        && skippedUnchanged > 0;
+      const isNoneEligible = total === 0
+        || (
+          completed === 0
+          && queued === 0
+          && skippedUnchanged === 0
+          && skippedEmpty === 0
+          && failed === 0
+          && unavailable === 0
+          && !res.truncated
+        );
+
+      if (isPureAllUnchanged) {
+        setSummaryNotice({
+          kind: 'info',
+          text: t(
+            'cloud_docs.ai_summary.folder_all_unchanged',
+            'All {{count}} documents already have up-to-date AI summaries',
+            { count: skippedUnchanged },
+          ),
+        });
+      } else if (isNoneEligible) {
+        setSummaryNotice({
+          kind: 'warn',
+          text: t('cloud_docs.ai_summary.folder_none_eligible', 'No documents eligible for summary generation'),
+        });
+      } else {
+        const parts: string[] = [
+          t(
+            'cloud_docs.ai_summary.folder_result',
+            'Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}',
+            { completed, skipped: skippedUnchanged, queued },
+          ),
+        ];
+        if (skippedEmpty > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_empty_suffix', 'empty: {{count}}', { count: skippedEmpty }));
+        }
+        if (failed > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_failed_suffix', 'failed: {{count}}', { count: failed }));
+        }
+        if (unavailable > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_unavailable_suffix', 'unavailable: {{count}}', { count: unavailable }));
+        }
+        if (res.truncated) {
+          parts.push(t('cloud_docs.ai_summary.folder_truncated_suffix', 'more remaining — click again to continue'));
+        }
+        const hasIssue = failed > 0 || unavailable > 0 || (completed === 0 && queued === 0);
+        setSummaryNotice({
+          kind: hasIssue ? 'warn' : 'info',
+          text: parts.join(' · '),
+        });
+        if (queued > 0) {
+          scheduleQueuedSummaryRefresh(res.queuedDocIds?.length ? res.queuedDocIds : ['__folder_batch__'], scope);
+        }
+      }
+    } catch (err: unknown) {
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+      handleSummaryActionError(err);
+    } finally {
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) {
+        setGeneratingFolderId(null);
+      }
     }
   };
 
@@ -1308,23 +2183,32 @@ export function CloudDocsPanel({
     setError(null);
 
     if (entry.inFlight) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
     entry.inFlight = true;
 
     try {
       while (entry.pending) {
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         const currentIntent = entry.pending;
         entry.pending = null;
         entry.activeIntent = currentIntent;
-        if (mountedRef.current && activePreviewRef.current.docId === docId) {
+        if (activePreviewRef.current.docId === docId) {
           setPreviewTitleStatus('saving');
         }
-        const res = await updateCloudDocApi(docId, { name: currentIntent.name });
-        if (!mountedRef.current) return;
+        const res = await updateCloudDocApi(
+          docId,
+          { name: currentIntent.name },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         const finalName = res?.doc?.name || currentIntent.name;
         const finalMime = res?.doc?.mimeType || currentIntent.fallbackMime;
 
         applyDocsProjection((prev) =>
           prev.map((d) => (d.id === docId ? (res?.doc ?? { ...d, name: finalName, mimeType: finalMime }) : d)),
+          scope,
         );
         setRecentItems((prev) => prev.map((r) => (
           r.cloudDocId === docId ? { ...r, title: finalName, mimeType: finalMime } : r
@@ -1346,7 +2230,7 @@ export function CloudDocsPanel({
           const timerEditGen = currentIntent.editGen;
           savedStatusTimerRef.current = setTimeout(() => {
             if (
-              mountedRef.current
+              isCurrentAccountView(viewGen, targetAccountUserId)
               && activePreviewRef.current.docId === timerDocId
               && activePreviewRef.current.editGen === timerEditGen
             ) {
@@ -1361,7 +2245,7 @@ export function CloudDocsPanel({
       entry.pending = null;
       entry.activeIntent = null;
       entry.lastQueuedName = '';
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (activePreviewRef.current.docId === docId) {
         setPreviewTitleStatus('idle');
         setError(err instanceof Error ? err.message : String(err));
@@ -1377,71 +2261,126 @@ export function CloudDocsPanel({
 
   const handleMoveSubmit = async (e: Event) => {
     e.preventDefault();
-    if (!movingDocId || busy) return;
+    if (!movingTarget || busy) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
     setBusy(true);
     setError(null);
     try {
-      const nextFolderId = movingFolderTargetId || null;
-      const res = await updateCloudDocApi(movingDocId, { folderId: nextFolderId });
-      if (!mountedRef.current) return;
-      applyDocsProjection((prev) =>
-        prev.map((d) => (d.id === movingDocId ? (res?.doc ?? { ...d, folderId: nextFolderId }) : d)),
-      );
-      setMovingDocId(null);
+      if (movingTarget.kind === 'shared-folder') {
+        const folder = sharedFolderMap.get(movingTarget.id) ?? null;
+        const allowedTargets = folder ? getMovableSharedFolderTargets(folder) : [];
+        if (!movingFolderTargetId || !allowedTargets.some((c) => c.id === movingFolderTargetId)) return;
+        const res = await updateCloudDocFolderApi(
+          movingTarget.id,
+          { parentId: movingFolderTargetId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        setSharedFolders((prev) => prev.map((f) => (
+          f.id === movingTarget.id ? { ...f, parentId: res?.folder?.parentId ?? movingFolderTargetId } : f
+        )));
+      } else if (movingTarget.kind === 'shared-doc') {
+        const sharedDoc = sharedDocs.find((d) => d.id === movingTarget.id) ?? null;
+        const allowedTargets = sharedDoc ? editableSharedFolders.filter((f) => f.userId === sharedDoc.userId) : [];
+        if (!movingFolderTargetId || !allowedTargets.some((f) => f.id === movingFolderTargetId)) return;
+        const res = await updateCloudDocApi(
+          movingTarget.id,
+          { folderId: movingFolderTargetId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        setSharedDocs((prev) => prev.map((d) => (
+          d.id === movingTarget.id ? { ...d, ...(res?.doc ?? {}), folderId: res?.doc?.folderId ?? movingFolderTargetId } : d
+        )));
+      } else {
+        const nextFolderId = movingFolderTargetId || null;
+        const ownedDoc = docs.find((d) => d.id === movingTarget.id) ?? null;
+        const res = await updateCloudDocApi(
+          movingTarget.id,
+          { folderId: nextFolderId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        const targetSharedFolder = nextFolderId ? sharedFolderMap.get(nextFolderId) ?? null : null;
+        const movedCrossOwner = Boolean(
+          targetSharedFolder && ownedDoc && (res?.doc?.userId ?? targetSharedFolder.userId) !== ownedDoc.userId,
+        );
+        if (movedCrossOwner) {
+          applyDocsProjection((prev) => prev.filter((d) => d.id !== movingTarget.id), scope);
+          if (res?.doc && targetSharedFolder) {
+            setSharedDocs((prev) => [
+              ...prev.filter((d) => d.id !== res.doc.id),
+              buildSharedFolderDocItem(res.doc, targetSharedFolder),
+            ]);
+          }
+        } else {
+          applyDocsProjection((prev) =>
+            prev.map((d) => (d.id === movingTarget.id ? (res?.doc ?? { ...d, folderId: nextFolderId }) : d)),
+            scope,
+          );
+        }
+      }
+      setMovingTarget(null);
       setMovingFolderTargetId('');
       await refreshData();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!confirmDelete || busy) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
+    const scope = { viewGen, accountUserId: targetAccountUserId };
     setBusy(true);
     setError(null);
     try {
       if (confirmDelete.kind === 'folder') {
-        await deleteCloudDocFolderApi(confirmDelete.id);
-        invalidateDocsAuthority();
+        await deleteCloudDocFolderApi(confirmDelete.id, ...accountScopeArgs(targetAccountUserId));
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        invalidateDocsAuthority(scope);
         if (currentFolderId === confirmDelete.id) {
           setCurrentFolderId(null);
         }
       } else {
-        await deleteCloudDocApi(confirmDelete.id);
-        if (mountedRef.current) {
-          applyDocsProjection((prev) => prev.filter((d) => d.id !== confirmDelete.id));
-        }
+        await deleteCloudDocApi(confirmDelete.id, ...accountScopeArgs(targetAccountUserId));
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        applyDocsProjection((prev) => prev.filter((d) => d.id !== confirmDelete.id), scope);
       }
-      if (!mountedRef.current) return;
       setConfirmDelete(null);
       await refreshData();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
   const handleDeleteRecent = async (recentId: string) => {
     if (busy) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     setBusy(true);
     setError(null);
     try {
-      await deleteRecentDocumentApi(recentId);
-      if (!mountedRef.current) return;
+      await deleteRecentDocumentApi(recentId, ...accountScopeArgs(targetAccountUserId));
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (recentBlockedNotice?.id === recentId) {
         setRecentBlockedNotice(null);
       }
       setRecentItems((prev) => prev.filter((item) => item.id !== recentId));
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isCurrentAccountView(viewGen, targetAccountUserId)) setBusy(false);
     }
   };
 
@@ -1535,17 +2474,21 @@ export function CloudDocsPanel({
   }
 
   const handleDownloadCloudDoc = async (docId: string, filename: string) => {
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     try {
-      await downloadCloudDocApi(docId, filename);
+      await downloadCloudDocApi(docId, filename, ...accountScopeArgs(targetAccountUserId));
     } catch (err: unknown) {
       if (isFileUploadCanceled(err)) return;
-      if (!mountedRef.current) return;
+      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const openShareDialog = async (kind: CloudDocShareTargetKind, id: string, name: string) => {
     setOpenMenu(null);
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     const seq = ++shareSeqRef.current;
     shareAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1560,10 +2503,10 @@ export function CloudDocsPanel({
     setError(null);
     try {
       const [sharesRes, teamsRes] = await Promise.all([
-        listCloudDocSharesApi(kind, id, controller.signal),
-        listCloudDocTeamsApi(controller.signal).catch(() => ({ teams })),
+        listCloudDocSharesApi(kind, id, signalOrScope(targetAccountUserId, controller.signal)),
+        listCloudDocTeamsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }).catch(() => ({ teams })),
       ]);
-      if (!isCurrentShareTarget(seq, kind, id) || controller.signal.aborted) return;
+      if (!isCurrentShareTarget(seq, kind, id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller.signal.aborted) return;
       setShareList(sharesRes.shares);
       setTeams(teamsRes.teams);
       if (teamsRes.teams.length > 0 && !shareTeamId) {
@@ -1573,11 +2516,11 @@ export function CloudDocsPanel({
         setShareMode('user');
       }
     } catch (err: unknown) {
-      if (!isCurrentShareTarget(seq, kind, id) || controller.signal.aborted) return;
+      if (!isCurrentShareTarget(seq, kind, id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrentShareTarget(seq, kind, id)) {
+      if (isCurrentShareTarget(seq, kind, id) && isCurrentAccountView(viewGen, targetAccountUserId)) {
         setShareLoading(false);
       }
     }
@@ -1590,6 +2533,8 @@ export function CloudDocsPanel({
     if (shareMode === 'team' && !shareTeamId) return;
     if (shareMode === 'user' && !shareUsername.trim()) return;
 
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     const seq = shareSeqRef.current;
     const controller = shareAbortRef.current;
     setShareSubmitting(true);
@@ -1605,19 +2550,23 @@ export function CloudDocsPanel({
           role: shareRole,
           allowDownload: shareAllowDownload,
         },
-        controller?.signal,
+        signalOrScope(targetAccountUserId, controller?.signal),
       );
-      if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
-      const res = await listCloudDocSharesApi(target.kind, target.id, controller?.signal);
-      if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
+      if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
+      const res = await listCloudDocSharesApi(
+        target.kind,
+        target.id,
+        signalOrScope(targetAccountUserId, controller?.signal),
+      );
+      if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       setShareList(res.shares);
       setShareUsername('');
     } catch (err: unknown) {
-      if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
+      if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrentShareTarget(seq, target.kind, target.id)) {
+      if (isCurrentShareTarget(seq, target.kind, target.id) && isCurrentAccountView(viewGen, targetAccountUserId)) {
         setShareSubmitting(false);
       }
     }
@@ -1626,20 +2575,25 @@ export function CloudDocsPanel({
   const handleRevokeShare = async (shareId: string) => {
     const target = shareTargetRef.current ?? shareTarget;
     if (!target || shareSubmitting) return;
+    const targetAccountUserId = effectiveActiveAccountRef.current;
+    const viewGen = accountViewGenRef.current;
     const seq = shareSeqRef.current;
     const controller = shareAbortRef.current;
     setShareSubmitting(true);
     setError(null);
     try {
-      await revokeCloudDocShareApi(shareId, controller?.signal);
-      if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
+      await revokeCloudDocShareApi(
+        shareId,
+        signalOrScope(targetAccountUserId, controller?.signal),
+      );
+      if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       setShareList((prev) => prev.filter((s) => s.id !== shareId));
     } catch (err: unknown) {
-      if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
+      if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrentShareTarget(seq, target.kind, target.id)) {
+      if (isCurrentShareTarget(seq, target.kind, target.id) && isCurrentAccountView(viewGen, targetAccountUserId)) {
         setShareSubmitting(false);
       }
     }
@@ -1840,7 +2794,13 @@ export function CloudDocsPanel({
           class="cloud-docs-popover-item"
           data-testid="cloud-docs-ctx-rename"
           disabled={busy}
-          onClick={() => runAction(() => setRenamingTarget({ kind: 'doc', id: doc.id, value: doc.name }))}
+          onClick={() => runAction(() => setRenamingTarget({
+            kind: 'doc',
+            id: doc.id,
+            value: doc.name,
+            aiSummary: doc.aiSummary ?? '',
+            initialAiSummary: doc.aiSummary ?? '',
+          }))}
         >
           <PencilIcon />
           <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
@@ -1849,10 +2809,31 @@ export function CloudDocsPanel({
           type="button"
           role="menuitem"
           class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-ai-index"
+          disabled={busy}
+          onClick={() => runAction(() => { void handleToggleDocAiIndex(doc); })}
+        >
+          <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(doc.aiIndexMode), getDocAutoIndexed(doc))}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-generate-summary"
+          disabled={busy || generatingDocIds.has(doc.id)}
+          onClick={() => runAction(() => { void handleGenerateDocSummary(doc.id); })}
+        >
+          <SparklesIcon />
+          <span>{t('cloud_docs.ai_summary.generate_doc', 'Generate / Update AI Summary')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
           data-testid="cloud-docs-ctx-move"
           disabled={busy}
           onClick={() => runAction(() => {
-            setMovingDocId(doc.id);
+            setMovingTarget({ kind: 'doc', id: doc.id });
             setMovingFolderTargetId(doc.folderId ?? '');
           })}
         >
@@ -1908,6 +2889,27 @@ export function CloudDocsPanel({
           <PencilIcon />
           <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
         </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-ai-index"
+          disabled={busy}
+          onClick={() => runAction(() => { void handleToggleFolderAiIndex(folder); })}
+        >
+          <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(folder.aiIndexMode), getFolderAutoIndexed(folder))}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-generate-folder-summaries"
+          disabled={busy || generatingFolderId !== null}
+          onClick={() => runAction(() => { void handleGenerateFolderSummaries(folder.id); })}
+        >
+          <SparklesIcon />
+          <span>{t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}</span>
+        </button>
         <div class="cloud-docs-context-divider" role="separator" />
         <button
           type="button"
@@ -1923,7 +2925,11 @@ export function CloudDocsPanel({
       </>
     );
 
-    const renderSharedDocItems = (doc: SharedCloudDocItem) => (
+    const renderSharedDocItems = (doc: SharedCloudDocItem) => {
+      const sameOwnerFolders = doc.role === 'editor'
+        ? editableSharedFolders.filter((f) => f.userId === doc.userId)
+        : [];
+      return (
       <>
         <button
           type="button"
@@ -1967,21 +2973,98 @@ export function CloudDocsPanel({
             <span>{t('cloud_docs.actions.download', 'Download')}</span>
           </button>
         )}
+        {doc.role === 'editor' && (
+          <>
+            <div class="cloud-docs-context-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="cloud-docs-popover-item"
+              data-testid="cloud-docs-ctx-rename"
+              disabled={busy}
+              onClick={() => runAction(() => setRenamingTarget({
+                kind: 'doc',
+                id: doc.id,
+                value: doc.name,
+                aiSummary: doc.aiSummary ?? '',
+                initialAiSummary: doc.aiSummary ?? '',
+                shared: true,
+              }))}
+            >
+              <PencilIcon />
+              <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+            </button>
+            {sameOwnerFolders.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                class="cloud-docs-popover-item"
+                data-testid="cloud-docs-ctx-move"
+                disabled={busy}
+                onClick={() => runAction(() => {
+                  setMovingTarget({ kind: 'shared-doc', id: doc.id });
+                  setMovingFolderTargetId(resolveInitialSharedMoveTargetId(doc.folderId, sameOwnerFolders));
+                })}
+              >
+                <MoveFolderIcon />
+                <span>{t('cloud_docs.actions.move', 'Move')}</span>
+              </button>
+            )}
+          </>
+        )}
       </>
-    );
+      );
+    };
 
-    const renderSharedFolderItems = (folder: SharedCloudFolderItem) => (
-      <button
-        type="button"
-        role="menuitem"
-        class="cloud-docs-popover-item"
-        data-testid="cloud-docs-ctx-open"
-        onClick={() => runAction(() => setSharedCurrentFolderId(folder.id))}
-      >
-        <OpenDocIcon />
-        <span>{t('cloud_docs.actions.open', 'Open')}</span>
-      </button>
-    );
+    const renderSharedFolderItems = (folder: SharedCloudFolderItem) => {
+      const movableTargets = folder.role === 'editor' ? getMovableSharedFolderTargets(folder) : [];
+      return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-open"
+          onClick={() => runAction(() => setSharedCurrentFolderId(folder.id))}
+        >
+          <OpenDocIcon />
+          <span>{t('cloud_docs.actions.open', 'Open')}</span>
+        </button>
+        {folder.role === 'editor' && (
+          <>
+            <div class="cloud-docs-context-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="cloud-docs-popover-item"
+              data-testid="cloud-docs-ctx-rename"
+              disabled={busy}
+              onClick={() => runAction(() => setRenamingTarget({ kind: 'folder', id: folder.id, value: folder.name, shared: true }))}
+            >
+              <PencilIcon />
+              <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+            </button>
+            {movableTargets.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                class="cloud-docs-popover-item"
+                data-testid="cloud-docs-ctx-move"
+                disabled={busy}
+                onClick={() => runAction(() => {
+                  setMovingTarget({ kind: 'shared-folder', id: folder.id });
+                  setMovingFolderTargetId(resolveInitialSharedMoveTargetId(folder.parentId, movableTargets));
+                })}
+              >
+                <MoveFolderIcon />
+                <span>{t('cloud_docs.actions.move', 'Move')}</span>
+              </button>
+            )}
+          </>
+        )}
+      </>
+      );
+    };
 
     const renderRecentDocItems = (item: RecentDocumentItem) => {
       const isOwnedCloudDoc = Boolean(
@@ -2071,7 +3154,7 @@ export function CloudDocsPanel({
 
     const renderCanvasItems = () => (
       <>
-        {activeTab !== 'shared' && (
+        {(activeTab !== 'shared' || canEditActiveSharedFolder) && (
           <>
             <button
               type="button"
@@ -2117,7 +3200,7 @@ export function CloudDocsPanel({
               <DocKindIcon name="new.pptx" size={14} />
               <span>{t('cloud_docs.gallery.blank_pptx', 'Blank presentation')}</span>
             </button>
-            {activeTab === 'my_docs' && (
+            {(activeTab === 'my_docs' || canEditActiveSharedFolder) && (
               <button
                 type="button"
                 role="menuitem"
@@ -2198,14 +3281,30 @@ export function CloudDocsPanel({
     );
   };
 
-  if (previewTarget) {
+  if (!isAccountScopeTransitionPending && previewTarget) {
     const targetName = previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title;
     const canRenameInPreview = previewTarget.kind === 'cloud_doc' && !previewTarget.readOnly && previewTarget.isOwner;
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
+    const canDownloadCloudDoc = previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload;
+    const canDownloadServerFile =
+      previewTarget.kind === 'server_file'
+      && Boolean(officeControlsState?.allowDownload)
+      && Boolean(officeControlsState?.hasDownloadAction || officeControlsState?.downloadUrl);
+    const canDownloadInPreview = canDownloadCloudDoc || canDownloadServerFile;
+    const hasPreviewOverflowActions = Boolean(
+      canShareInPreview
+      || canDownloadInPreview
+      || previewQuoteTarget
+      || officeControlsState?.canFallbackLocal
+      || officeControlsState,
+    );
 
     return (
-      <div class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
-        <div class="cloud-docs-preview-header" data-testid="cloud-docs-preview-header">
+      <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+        <div
+          class={`cloud-docs-preview-header${isMobileViewport ? ' is-mobile-unified' : ''}`}
+          data-testid="cloud-docs-preview-header"
+        >
           <button
             type="button"
             class="cloud-docs-btn"
@@ -2213,6 +3312,7 @@ export function CloudDocsPanel({
             aria-label={t('cloud_docs.actions.back_to_list', 'Back')}
             title={t('cloud_docs.actions.back_to_list', 'Back')}
             onClick={() => {
+              setPreviewMoreMenuOpen(false);
               openPreview(null);
               void refreshData();
             }}
@@ -2303,50 +3403,242 @@ export function CloudDocsPanel({
               )}
             </div>
           )}
-          <div class="cloud-docs-preview-actions">
-            {previewQuoteTarget && (
-              <button
-                type="button"
-                class="cloud-docs-btn"
-                data-testid="cloud-docs-preview-quote"
-                aria-label={t('cloud_docs.actions.quote', 'Quote')}
-                title={t('cloud_docs.actions.quote', 'Quote')}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuoteTarget(previewQuoteTarget)}
-              >
-                <QuoteIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.quote', 'Quote')}</span>
-              </button>
-            )}
-            {canShareInPreview && (
-              <button
-                type="button"
-                class="cloud-docs-btn is-primary"
-                data-testid="cloud-docs-preview-share"
-                aria-label={t('cloud_docs.actions.share', 'Share')}
-                title={t('cloud_docs.actions.share', 'Share')}
-                onClick={() => void openShareDialog('doc', previewTarget.id, previewTarget.name)}
-              >
-                <ShareIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.share', 'Share')}</span>
-              </button>
-            )}
-            {previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload && (
-              <button
-                type="button"
-                class="cloud-docs-btn"
-                data-testid="cloud-docs-preview-download"
-                aria-label={t('cloud_docs.actions.download', 'Download')}
-                title={t('cloud_docs.actions.download', 'Download')}
-                onClick={() => void handleDownloadCloudDoc(previewTarget.id, previewTarget.name)}
-              >
-                <DownloadIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.download', 'Download')}</span>
-              </button>
-            )}
-          </div>
+          {isMobileViewport ? (
+            <div class="cloud-docs-preview-actions is-mobile-unified">
+              {officeControlsState?.canEdit && (
+                <div class="cloud-docs-mobile-mode-toggle" role="group" aria-label={t('office_preview.mode_edit', 'Collaborate / Edit')}>
+                  <button
+                    type="button"
+                    class={`cloud-docs-mobile-mode-btn${previewMode === 'view' ? ' is-active' : ''}`}
+                    data-testid="cloud-docs-mobile-mode-view"
+                    aria-label={t('office_preview.mode_view', 'Preview')}
+                    title={t('office_preview.mode_view', 'Preview')}
+                    aria-pressed={previewMode === 'view'}
+                    onClick={() => setPreviewMode('view')}
+                  >
+                    <PreviewEyeIcon />
+                  </button>
+                  <button
+                    type="button"
+                    class={`cloud-docs-mobile-mode-btn${previewMode === 'edit' ? ' is-active' : ''}`}
+                    data-testid="cloud-docs-mobile-mode-edit"
+                    aria-label={t('office_preview.mode_edit', 'Collaborate / Edit')}
+                    title={t('office_preview.mode_edit', 'Collaborate / Edit')}
+                    aria-pressed={previewMode === 'edit'}
+                    onClick={() => setPreviewMode('edit')}
+                  >
+                    <EditDocIcon />
+                  </button>
+                </div>
+              )}
+              {officeControlsState && (
+                <button
+                  type="button"
+                  class={`cloud-docs-btn${officeControlsState.isFullscreen ? ' is-active' : ''}`}
+                  data-testid="cloud-docs-mobile-fullscreen"
+                  aria-label={officeControlsState.isFullscreen
+                    ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                    : t('office_preview.fullscreen', 'Fullscreen')}
+                  title={officeControlsState.isFullscreen
+                    ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                    : t('office_preview.fullscreen', 'Fullscreen')}
+                  aria-pressed={officeControlsState.isFullscreen}
+                  onClick={() => {
+                    setPreviewMoreMenuOpen(false);
+                    officePreviewControlsRef.current?.toggleFullscreen();
+                  }}
+                >
+                  {officeControlsState.isFullscreen ? <FullscreenExitIcon /> : <FullscreenEnterIcon />}
+                </button>
+              )}
+              {hasPreviewOverflowActions && (
+                <div class="cloud-docs-preview-more-wrap" ref={previewMoreMenuWrapRef}>
+                  <button
+                    type="button"
+                    class="cloud-docs-btn"
+                    data-testid="cloud-docs-preview-more-btn"
+                    aria-label={t('cloud_docs.actions.more', 'More actions')}
+                    title={t('cloud_docs.actions.more', 'More actions')}
+                    aria-expanded={previewMoreMenuOpen}
+                    onClick={() => setPreviewMoreMenuOpen((open) => !open)}
+                  >
+                    <MoreVertIcon />
+                  </button>
+                  {previewMoreMenuOpen && (
+                    <div class="cloud-docs-preview-more-menu" data-testid="cloud-docs-preview-more-menu" role="menu">
+                      {canShareInPreview && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-share"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            void openShareDialog('doc', previewTarget.id, previewTarget.name);
+                          }}
+                        >
+                          <ShareIcon />
+                          <span>{t('cloud_docs.actions.share', 'Share')}</span>
+                        </button>
+                      )}
+                      {canDownloadCloudDoc && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-download"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            void handleDownloadCloudDoc(previewTarget.id, previewTarget.name);
+                          }}
+                        >
+                          <DownloadIcon />
+                          <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                        </button>
+                      )}
+                      {canDownloadServerFile && (
+                        officeControlsState?.hasDownloadAction ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="cloud-docs-popover-item"
+                            data-testid="cloud-docs-preview-download"
+                            onClick={() => {
+                              setPreviewMoreMenuOpen(false);
+                              officePreviewControlsRef.current?.triggerDownload?.();
+                            }}
+                          >
+                            <DownloadIcon />
+                            <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                          </button>
+                        ) : officeControlsState?.downloadUrl ? (
+                          <a
+                            role="menuitem"
+                            class="cloud-docs-popover-item"
+                            data-testid="cloud-docs-preview-download"
+                            href={officeControlsState.downloadUrl}
+                            download={officeControlsState.downloadFileName || true}
+                            onClick={() => setPreviewMoreMenuOpen(false)}
+                          >
+                            <DownloadIcon />
+                            <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                          </a>
+                        ) : null
+                      )}
+                      {previewQuoteTarget && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-quote"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            handleQuoteTarget(previewQuoteTarget);
+                          }}
+                        >
+                          <QuoteIcon />
+                          <span>{t('cloud_docs.actions.quote', 'Quote')}</span>
+                        </button>
+                      )}
+                      {officeControlsState?.canFallbackLocal && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-local-fallback"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            officePreviewControlsRef.current?.fallbackLocal();
+                          }}
+                        >
+                          <span>{t('office_preview.local_preview', 'Local Preview')}</span>
+                        </button>
+                      )}
+                      {officeControlsState && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-fullscreen"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            officePreviewControlsRef.current?.toggleFullscreen();
+                          }}
+                        >
+                          <span>
+                            {officeControlsState.isFullscreen
+                              ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                              : t('office_preview.fullscreen', 'Fullscreen')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {(onCloseMobilePanel || onClose) && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-close"
+                  aria-label={t('window.close', 'Close')}
+                  title={t('window.close', 'Close')}
+                  onClick={() => {
+                    setPreviewMoreMenuOpen(false);
+                    (onCloseMobilePanel ?? onClose)?.();
+                  }}
+                >
+                  <CloseIcon />
+                </button>
+              )}
+            </div>
+          ) : (
+            <div class="cloud-docs-preview-actions">
+              {previewQuoteTarget && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-quote"
+                  aria-label={t('cloud_docs.actions.quote', 'Quote')}
+                  title={t('cloud_docs.actions.quote', 'Quote')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuoteTarget(previewQuoteTarget)}
+                >
+                  <QuoteIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.quote', 'Quote')}</span>
+                </button>
+              )}
+              {canShareInPreview && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn is-primary"
+                  data-testid="cloud-docs-preview-share"
+                  aria-label={t('cloud_docs.actions.share', 'Share')}
+                  title={t('cloud_docs.actions.share', 'Share')}
+                  onClick={() => void openShareDialog('doc', previewTarget.id, previewTarget.name)}
+                >
+                  <ShareIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.share', 'Share')}</span>
+                </button>
+              )}
+              {canDownloadCloudDoc && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-download"
+                  aria-label={t('cloud_docs.actions.download', 'Download')}
+                  title={t('cloud_docs.actions.download', 'Download')}
+                  onClick={() => void handleDownloadCloudDoc(previewTarget.id, previewTarget.name)}
+                >
+                  <DownloadIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.download', 'Download')}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        {quoteNotice && (
+        {!isAccountScopeTransitionPending && quoteNotice && (
           <div
             class={`cloud-docs-banner${quoteNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
             data-testid="cloud-docs-quote-notice"
@@ -2355,7 +3647,7 @@ export function CloudDocsPanel({
             <button type="button" class="cloud-docs-link-btn" onClick={() => setQuoteNotice(null)}><CloseIcon /></button>
           </div>
         )}
-        {error && (
+        {!isAccountScopeTransitionPending && error && (
           <div class="cloud-docs-banner is-error" data-testid="cloud-docs-error">
             <span>{error}</span>
             <button type="button" class="cloud-docs-link-btn" onClick={() => setError(null)}><CloseIcon /></button>
@@ -2365,21 +3657,35 @@ export function CloudDocsPanel({
           <Suspense fallback={<div class="cloud-docs-loading">…</div>}>
             {previewTarget.kind === 'cloud_doc' ? (
               <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.id}`}
                 cloudDocId={previewTarget.id}
                 mimeType={previewTarget.mimeType}
                 path={previewTarget.name}
+                accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={setPreviewMode}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={setOfficeControlsState}
+                controlsHandleRef={officePreviewControlsRef}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
               />
             ) : (
               <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.serverId}:${previewTarget.path}`}
                 serverId={previewTarget.serverId}
                 sessionName={previewTarget.sessionName ?? undefined}
                 mimeType={previewTarget.mimeType}
                 path={previewTarget.path}
+                accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={setPreviewMode}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={setOfficeControlsState}
+                controlsHandleRef={officePreviewControlsRef}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
               />
             )}
@@ -2400,10 +3706,23 @@ export function CloudDocsPanel({
   }
 
   const listContainerClass = viewMode === 'grid' ? 'cloud-docs-grid' : 'cloud-docs-list';
-  const showGallery = activeTab === 'recent' || activeTab === 'my_docs';
+  const showGallery = activeTab === 'recent' || activeTab === 'my_docs' || canEditActiveSharedFolder;
+  const movingSharedDoc = movingTarget?.kind === 'shared-doc'
+    ? sharedDocs.find((d) => d.id === movingTarget.id) ?? null
+    : null;
+  const movingSharedFolder = movingTarget?.kind === 'shared-folder'
+    ? sharedFolderMap.get(movingTarget.id) ?? null
+    : null;
+  const movingSharedTargetFolders = movingSharedDoc
+    ? editableSharedFolders.filter((f) => f.userId === movingSharedDoc.userId)
+    : movingSharedFolder
+      ? getMovableSharedFolderTargets(movingSharedFolder)
+      : [];
+  const movingTargetHasValidSharedSelection = movingTarget?.kind === 'doc'
+    || (Boolean(movingFolderTargetId) && movingSharedTargetFolders.some((f) => f.id === movingFolderTargetId));
 
   return (
-    <div class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+    <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
       <div
         class={`cloud-docs-header${mobileSearchOpen ? ' is-mobile-search-open' : ''}`}
         data-testid="cloud-docs-header"
@@ -2457,6 +3776,39 @@ export function CloudDocsPanel({
               )}
             </button>
           </div>
+          {effectiveCompanions.length > 0 && (
+            <div class="cloud-docs-account-switcher" role="group" aria-label={t('account.switchView', 'Account view')} data-testid="cloud-docs-account-switcher">
+              <button
+                type="button"
+                class={`cloud-docs-account-pill${effectiveActiveAccountUserId === null ? ' is-active' : ''}`}
+                data-testid="cloud-docs-account-pill-primary"
+                aria-pressed={effectiveActiveAccountUserId === null}
+                onClick={() => handleSelectAccountView(null)}
+              >
+                {primaryAccount?.badge || standalonePrimaryBadge || t('account.primaryBadge', 'Primary')}
+              </button>
+              {effectiveCompanions.map((acc) => {
+                const label = resolveEnterpriseAccountBadge(enterprisePlugin, acc, (k, o) => t(k, o?.defaultValue ?? k))
+                  || acc.badgeLabel?.trim()
+                  || acc.displayName?.trim()
+                  || acc.username?.trim()
+                  || acc.userId;
+                const isSelected = effectiveActiveAccountUserId === acc.userId;
+                return (
+                  <button
+                    key={acc.userId}
+                    type="button"
+                    class={`cloud-docs-account-pill${isSelected ? ' is-active' : ''}`}
+                    data-testid={`cloud-docs-account-pill-${acc.userId}`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectAccountView(acc.userId)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div class="cloud-docs-header-right">
@@ -2576,7 +3928,7 @@ export function CloudDocsPanel({
             class="cloud-docs-icon-btn"
             data-testid="cloud-docs-refresh"
             onClick={() => void refreshData()}
-            disabled={loading || busy}
+            disabled={loading || busy || isAccountScopeTransitionPending}
             title={t('common.refresh', 'Refresh')}
             aria-label={t('common.refresh', 'Refresh')}
           >
@@ -2595,7 +3947,7 @@ export function CloudDocsPanel({
         </div>
       </div>
 
-      {quoteNotice && (
+      {!isAccountScopeTransitionPending && quoteNotice && (
         <div
           class={`cloud-docs-banner${quoteNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
           data-testid="cloud-docs-quote-notice"
@@ -2605,14 +3957,24 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {error && (
+      {!isAccountScopeTransitionPending && error && (
         <div class="cloud-docs-banner is-error" data-testid="cloud-docs-error">
           <span>{error}</span>
           <button type="button" class="cloud-docs-link-btn" onClick={() => setError(null)}><CloseIcon /></button>
         </div>
       )}
 
-      {recentBlockedNotice && (
+      {!isAccountScopeTransitionPending && summaryNotice && (
+        <div
+          class={`cloud-docs-banner${summaryNotice.kind === 'error' ? ' is-error' : summaryNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
+          data-testid="cloud-docs-summary-notice"
+        >
+          <span>{summaryNotice.text}</span>
+          <button type="button" class="cloud-docs-link-btn" onClick={() => setSummaryNotice(null)}><CloseIcon /></button>
+        </div>
+      )}
+
+      {!isAccountScopeTransitionPending && recentBlockedNotice && (
         <div class="cloud-docs-banner is-warning" data-testid="cloud-docs-recent-blocked">
           <span>
             {recentBlockedNotice.accessReason === 'server_offline' || (recentBlockedNotice.sourceKind === 'server_file' && !recentBlockedNotice.serverOnline)
@@ -2651,13 +4013,13 @@ export function CloudDocsPanel({
           <div class="cloud-docs-gallery-head">
             <span class="cloud-docs-gallery-title">{t('cloud_docs.gallery.title', 'Start a new document')}</span>
             <div class="cloud-docs-gallery-actions">
-              {activeTab === 'my_docs' && (
+              {(activeTab === 'my_docs' || canEditActiveSharedFolder) && (
                 <button
                   type="button"
                   class="cloud-docs-btn"
                   data-testid="cloud-docs-new-folder-btn"
                   onClick={() => setNewFolderMode((v) => !v)}
-                  disabled={busy}
+                  disabled={busy || isAccountScopeTransitionPending}
                 >
                   <FolderPlusIcon />
                   <span>{t('cloud_docs.actions.new_folder', 'New Folder')}</span>
@@ -2668,7 +4030,7 @@ export function CloudDocsPanel({
                 class="cloud-docs-btn is-primary"
                 data-testid="cloud-docs-upload-btn"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={busy}
+                disabled={busy || isAccountScopeTransitionPending}
               >
                 <UploadIcon />
                 <span>{t('cloud_docs.actions.upload', 'Upload')}</span>
@@ -2699,7 +4061,7 @@ export function CloudDocsPanel({
                   class={`cloud-docs-template-card is-${type}`}
                   data-testid={`cloud-docs-new-${type}-btn`}
                   onClick={() => void handleCreateBlankInstant(type)}
-                  disabled={busy}
+                  disabled={busy || isAccountScopeTransitionPending}
                   title={cardTitle}
                   aria-label={cardTitle}
                 >
@@ -2713,7 +4075,7 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {activeTab === 'my_docs' && (
+      {!isAccountScopeTransitionPending && activeTab === 'my_docs' && (
         <div class="cloud-docs-toolbar">
           <div class="cloud-docs-breadcrumbs">
             <button
@@ -2736,10 +4098,25 @@ export function CloudDocsPanel({
               </span>
             ))}
           </div>
+          <button
+            type="button"
+            class="cloud-docs-btn"
+            data-testid="cloud-docs-generate-folder-summaries-btn"
+            onClick={() => void handleGenerateFolderSummaries(currentFolderId)}
+            disabled={busy || generatingFolderId !== null || (folders.length === 0 && docs.length === 0)}
+            title={t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+          >
+            <SparklesIcon />
+            <span>
+              {generatingFolderId !== null
+                ? t('cloud_docs.ai_summary.generating', 'Generating...')
+                : t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+            </span>
+          </button>
         </div>
       )}
 
-      {activeTab === 'my_docs' && newFolderMode && (
+      {!isAccountScopeTransitionPending && (activeTab === 'my_docs' || canEditActiveSharedFolder) && newFolderMode && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleCreateFolder(e)}>
           <input
             type="text"
@@ -2758,7 +4135,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {renamingTarget && (
+      {!isAccountScopeTransitionPending && renamingTarget && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleRenameSubmit(e)}>
           <input
             type="text"
@@ -2770,6 +4147,36 @@ export function CloudDocsPanel({
               setRenamingTarget((prev) => (prev ? { ...prev, value: val } : null));
             }}
           />
+          {renamingTarget.kind === 'doc' && !renamingTarget.shared && (
+            <>
+              <input
+                type="text"
+                class="cloud-docs-input"
+                data-testid="cloud-docs-ai-summary-input"
+                maxLength={CLOUD_DOC_AI_SUMMARY_MAX_CHARS}
+                placeholder={t('cloud_docs.ai_index.summary_placeholder', 'AI summary (optional)')}
+                value={renamingTarget.aiSummary}
+                onInput={(e) => {
+                  const val = (e.currentTarget as HTMLInputElement).value;
+                  setRenamingTarget((prev) => (prev && prev.kind === 'doc' ? { ...prev, aiSummary: val } : prev));
+                }}
+              />
+              <button
+                type="button"
+                class="cloud-docs-btn"
+                data-testid="cloud-docs-ai-summary-generate-btn"
+                disabled={busy || generatingDocIds.has(renamingTarget.id)}
+                onClick={() => void handleGenerateDocSummary(renamingTarget.id)}
+              >
+                <SparklesIcon />
+                <span>
+                  {generatingDocIds.has(renamingTarget.id)
+                    ? t('cloud_docs.ai_summary.generating', 'Generating...')
+                    : t('cloud_docs.ai_summary.generate_short', 'Generate AI Summary')}
+                </span>
+              </button>
+            </>
+          )}
           <button type="submit" class="cloud-docs-btn is-primary" data-testid="cloud-docs-rename-submit" disabled={busy || !renamingTarget.value.trim()}>
             {t('common.save', 'Save')}
           </button>
@@ -2779,7 +4186,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {movingDocId && (
+      {!isAccountScopeTransitionPending && movingTarget && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleMoveSubmit(e)}>
           <select
             class="cloud-docs-input"
@@ -2788,21 +4195,43 @@ export function CloudDocsPanel({
             onInput={(e) => setMovingFolderTargetId((e.currentTarget as HTMLSelectElement).value)}
             onChange={(e) => setMovingFolderTargetId((e.currentTarget as HTMLSelectElement).value)}
           >
-            <option value="">{t('cloud_docs.root_folder', 'Root')}</option>
-            {folders.map((folder) => (
-              <option key={folder.id} value={folder.id}>{folder.name}</option>
-            ))}
+            {movingTarget.kind === 'doc' ? (
+              <>
+                <option value="">{t('cloud_docs.root_folder', 'Root')}</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>{folder.name}</option>
+                ))}
+                {editableSharedFolders.length > 0 && (
+                  <optgroup label={t('cloud_docs.tabs.shared', 'Shared')}>
+                    {editableSharedFolders.map((folder) => (
+                      <option key={folder.id} value={folder.id}>
+                        {`${folder.name} (${folder.ownerName})`}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
+            ) : (
+              movingSharedTargetFolders.map((folder) => (
+                <option key={folder.id} value={folder.id}>{folder.name}</option>
+              ))
+            )}
           </select>
-          <button type="submit" class="cloud-docs-btn is-primary" data-testid="cloud-docs-move-submit" disabled={busy}>
+          <button
+            type="submit"
+            class="cloud-docs-btn is-primary"
+            data-testid="cloud-docs-move-submit"
+            disabled={busy || !movingTargetHasValidSharedSelection}
+          >
             {t('cloud_docs.actions.move', 'Move')}
           </button>
-          <button type="button" class="cloud-docs-btn" onClick={() => { setMovingDocId(null); setMovingFolderTargetId(''); }}>
+          <button type="button" class="cloud-docs-btn" onClick={() => { setMovingTarget(null); setMovingFolderTargetId(''); }}>
             {t('common.cancel', 'Cancel')}
           </button>
         </form>
       )}
 
-      {confirmDelete && (
+      {!isAccountScopeTransitionPending && confirmDelete && (
         <div class="cloud-docs-banner is-warning" data-testid="cloud-docs-delete-confirm">
           <span>
             {t('cloud_docs.confirm_delete', 'Delete "{{name}}"?', { name: confirmDelete.name })}
@@ -2821,26 +4250,30 @@ export function CloudDocsPanel({
       <div
         class={`cloud-docs-body${dragActive ? ' is-drag-over' : ''}`}
         data-testid="cloud-docs-canvas"
-        onContextMenu={(e) => openContextMenu(e as unknown as MouseEvent, { kind: 'canvas' })}
+        onContextMenu={(e) => {
+          if (!isAccountScopeTransitionPending) openContextMenu(e as unknown as MouseEvent, { kind: 'canvas' });
+        }}
         onScroll={() => { if (contextMenu) setContextMenu(null); }}
         onDragOver={(e) => {
-          if (activeTab === 'shared') return;
+          if ((activeTab === 'shared' && !canEditActiveSharedFolder) || isAccountScopeTransitionPending) return;
           e.preventDefault();
           if (!dragActive) setDragActive(true);
         }}
         onDragLeave={(e) => {
           if (e.currentTarget === e.target) setDragActive(false);
         }}
-        onDrop={(e) => handleDropUpload(e as unknown as DragEvent)}
+        onDrop={(e) => {
+          if (!isAccountScopeTransitionPending) handleDropUpload(e as unknown as DragEvent);
+        }}
       >
-        {dragActive && (
+        {!isAccountScopeTransitionPending && dragActive && (
           <div class="cloud-docs-drop-overlay" data-testid="cloud-docs-drop-overlay">
             <UploadIcon />
             <span>{t('cloud_docs.drop_hint', 'Drop supported Office or PDF file to upload')}</span>
           </div>
         )}
 
-        {loading ? (
+        {loading || isAccountScopeTransitionPending ? (
           <div class="cloud-docs-empty" data-testid="cloud-docs-loading">{t('common.loading', 'Loading...')}</div>
         ) : activeTab === 'recent' ? (
           visibleRecentItems.length === 0 ? (
@@ -2986,7 +4419,13 @@ export function CloudDocsPanel({
                     <span>{t('cloud_docs.columns.actions', 'Actions')}</span>
                   </div>
                 )}
-                {visibleSharedFolders.map((folder) => (
+                {visibleSharedFolders.map((folder) => {
+                  const sharedFolderIndexed = !folder.aiAncestorExcluded && evaluateCloudDocFolderSkillChain(
+                    folder.id,
+                    sharedFolderMap,
+                    (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+                  ).indexed;
+                  return (
                   <div
                     key={folder.id}
                     class={`cloud-docs-row${viewMode === 'grid' ? ' is-card' : ''}`}
@@ -3009,6 +4448,11 @@ export function CloudDocsPanel({
                           ? t('cloud_docs.share.role_editor', 'Editor')
                           : t('cloud_docs.share.role_viewer', 'Viewer')}
                       </span>
+                      {sharedFolderIndexed && (
+                        <span class="cloud-docs-badge is-ai" data-testid={`shared-cloud-folder-ai-badge-${folder.id}`}>
+                          {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                        </span>
+                      )}
                       <span>{folder.ownerName}</span>
                       {folder.sharedTeamName && (
                         <span class="cloud-docs-team-chip">
@@ -3020,10 +4464,81 @@ export function CloudDocsPanel({
                     <div class="cloud-docs-row-col is-metric">
                       <span class="cloud-docs-time">{t('cloud_docs.folder_label', 'Folder')}</span>
                     </div>
-                    <div class="cloud-docs-row-actions" />
+                    <div class="cloud-docs-row-actions">
+                      {folder.role === 'editor' && (() => {
+                        const isFolderMenuOpen = openMenu?.kind === 'shared-folder' && openMenu.id === folder.id;
+                        const movableTargets = getMovableSharedFolderTargets(folder);
+                        return (
+                          <div class="cloud-docs-menu-wrap">
+                            <button
+                              type="button"
+                              class="cloud-docs-icon-btn"
+                              data-testid={`shared-cloud-folder-more-${folder.id}`}
+                              aria-expanded={isFolderMenuOpen}
+                              aria-label={t('cloud_docs.actions.more', 'More actions')}
+                              onClick={() => {
+                                setContextMenu(null);
+                                setOpenMenu(isFolderMenuOpen ? null : { kind: 'shared-folder', id: folder.id });
+                              }}
+                            >
+                              <MoreVertIcon />
+                            </button>
+                            {isFolderMenuOpen && (
+                              <div class="cloud-docs-popover-menu" data-testid="cloud-docs-row-menu" role="menu">
+                                <button
+                                  type="button"
+                                  class="cloud-docs-popover-item"
+                                  data-testid={`rename-shared-cloud-folder-${folder.id}`}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setRenamingTarget({ kind: 'folder', id: folder.id, value: folder.name, shared: true });
+                                  }}
+                                >
+                                  {t('cloud_docs.actions.rename', 'Rename')}
+                                </button>
+                                {movableTargets.length > 0 && (
+                                  <button
+                                    type="button"
+                                    class="cloud-docs-popover-item"
+                                    data-testid={`move-shared-cloud-folder-${folder.id}`}
+                                    onClick={() => {
+                                      setOpenMenu(null);
+                                      setMovingTarget({ kind: 'shared-folder', id: folder.id });
+                                      setMovingFolderTargetId(resolveInitialSharedMoveTargetId(folder.parentId, movableTargets));
+                                    }}
+                                  >
+                                    {t('cloud_docs.actions.move', 'Move')}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   </div>
-                ))}
-                {visibleSharedDocs.map((doc) => (
+                  );
+                })}
+                {visibleSharedDocs.map((doc) => {
+                  const visibleFolderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
+                    ? evaluateCloudDocFolderSkillChain(
+                        doc.folderId,
+                        sharedFolderMap,
+                        (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+                      )
+                    : null;
+                  const ancestorExcluded = Boolean(doc.aiAncestorExcluded) || Boolean(visibleFolderEval?.excluded);
+                  const sharedFolderEval = visibleFolderEval
+                    ? { ...visibleFolderEval, excluded: ancestorExcluded, indexed: !ancestorExcluded && visibleFolderEval.indexed }
+                    : ancestorExcluded
+                      ? { excluded: true, indexed: false, folderPath: '' }
+                      : null;
+                  const sharedDocIndexed = isCloudDocSkillDocIncluded(doc, sharedFolderEval);
+                  const isDocMenuOpen = openMenu?.kind === 'shared-doc' && openMenu.id === doc.id;
+                  const sameOwnerFolders = doc.role === 'editor'
+                    ? editableSharedFolders.filter((f) => f.userId === doc.userId)
+                    : [];
+                  return (
                   <div
                     key={doc.id}
                     class={`cloud-docs-row${viewMode === 'grid' ? ' is-card' : ''}`}
@@ -3036,9 +4551,7 @@ export function CloudDocsPanel({
                       onClick={() => handleOpenSharedCloudDoc(doc)}
                     >
                       <span class="cloud-docs-row-icon"><DocKindIcon name={doc.name} size={viewMode === 'grid' ? 28 : 22} /></span>
-                      <div class="cloud-docs-row-meta">
-                        <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
-                      </div>
+                      <CloudDocRowMeta doc={doc} />
                     </button>
                     <div class="cloud-docs-row-col is-details">
                       <span class="cloud-docs-badge is-cloud">
@@ -3046,6 +4559,11 @@ export function CloudDocsPanel({
                           ? t('cloud_docs.share.role_editor', 'Editor')
                           : t('cloud_docs.share.role_viewer', 'Viewer')}
                       </span>
+                      {sharedDocIndexed && (
+                        <span class="cloud-docs-badge is-ai" data-testid={`shared-cloud-doc-ai-badge-${doc.id}`}>
+                          {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                        </span>
+                      )}
                       <span>{doc.ownerName}</span>
                       {doc.sharedTeamName && (
                         <span class="cloud-docs-team-chip">
@@ -3086,9 +4604,63 @@ export function CloudDocsPanel({
                           <DownloadIcon />
                         </button>
                       )}
+                      {doc.role === 'editor' && (
+                        <div class="cloud-docs-menu-wrap">
+                          <button
+                            type="button"
+                            class="cloud-docs-icon-btn"
+                            data-testid={`shared-cloud-doc-more-${doc.id}`}
+                            aria-expanded={isDocMenuOpen}
+                            aria-label={t('cloud_docs.actions.more', 'More actions')}
+                            onClick={() => {
+                              setContextMenu(null);
+                              setOpenMenu(isDocMenuOpen ? null : { kind: 'shared-doc', id: doc.id });
+                            }}
+                          >
+                            <MoreVertIcon />
+                          </button>
+                          {isDocMenuOpen && (
+                            <div class="cloud-docs-popover-menu" data-testid="cloud-docs-row-menu" role="menu">
+                              <button
+                                type="button"
+                                class="cloud-docs-popover-item"
+                                data-testid={`rename-shared-cloud-doc-${doc.id}`}
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  setRenamingTarget({
+                                    kind: 'doc',
+                                    id: doc.id,
+                                    value: doc.name,
+                                    aiSummary: doc.aiSummary ?? '',
+                                    initialAiSummary: doc.aiSummary ?? '',
+                                    shared: true,
+                                  });
+                                }}
+                              >
+                                {t('cloud_docs.actions.rename', 'Rename')}
+                              </button>
+                              {sameOwnerFolders.length > 0 && (
+                                <button
+                                  type="button"
+                                  class="cloud-docs-popover-item"
+                                  data-testid={`move-shared-cloud-doc-${doc.id}`}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setMovingTarget({ kind: 'shared-doc', id: doc.id });
+                                    setMovingFolderTargetId(resolveInitialSharedMoveTargetId(doc.folderId, sameOwnerFolders));
+                                  }}
+                                >
+                                  {t('cloud_docs.actions.move', 'Move')}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>
@@ -3109,6 +4681,8 @@ export function CloudDocsPanel({
             )}
             {visibleFolders.map((folder) => {
               const isMenuOpen = openMenu?.kind === 'folder' && openMenu.id === folder.id;
+              const folderMode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+              const folderEval = evaluateCloudDocFolderSkillChain(folder.id, folderMap, (f) => !f.parentId);
               return (
                 <div
                   key={folder.id}
@@ -3127,6 +4701,16 @@ export function CloudDocsPanel({
                     </div>
                   </button>
                   <div class="cloud-docs-row-col is-details">
+                    {folderEval.indexed && (
+                      <span class="cloud-docs-badge is-ai" data-testid={`cloud-folder-ai-badge-${folder.id}`}>
+                        {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                      </span>
+                    )}
+                    {folderMode === 'exclude' && (
+                      <span class="cloud-docs-badge is-muted" data-testid={`cloud-folder-ai-excluded-badge-${folder.id}`}>
+                        {t('cloud_docs.ai_index.excluded_badge', 'AI Excluded')}
+                      </span>
+                    )}
                     <span class="cloud-docs-time">{formatTime(folder.updatedAt) || t('cloud_docs.folder_label', 'Folder')}</span>
                   </div>
                   <div class="cloud-docs-row-col is-metric">
@@ -3162,6 +4746,23 @@ export function CloudDocsPanel({
                           <button
                             type="button"
                             class="cloud-docs-popover-item"
+                            data-testid={`ai-index-cloud-folder-${folder.id}`}
+                            onClick={() => void handleToggleFolderAiIndex(folder)}
+                          >
+                            {getAiIndexToggleLabel(folderMode, getFolderAutoIndexed(folder))}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
+                            data-testid={`generate-summaries-cloud-folder-${folder.id}`}
+                            disabled={busy || generatingFolderId !== null}
+                            onClick={() => void handleGenerateFolderSummaries(folder.id)}
+                          >
+                            {t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
                             data-testid={`rename-cloud-folder-${folder.id}`}
                             onClick={() => {
                               setOpenMenu(null);
@@ -3191,6 +4792,10 @@ export function CloudDocsPanel({
 
             {visibleDocs.map((doc) => {
               const isMenuOpen = openMenu?.kind === 'doc' && openMenu.id === doc.id;
+              const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+              const folderEval = evaluateCloudDocFolderSkillChain(doc.folderId, folderMap, (f) => !f.parentId);
+              const docAutoIndexed = isCloudDocSkillDocAutoMatched(doc, folderEval);
+              const docIndexed = isCloudDocSkillDocIncluded(doc, folderEval);
               return (
                 <div
                   key={doc.id}
@@ -3204,11 +4809,19 @@ export function CloudDocsPanel({
                     onClick={() => handleOpenCloudDoc(doc)}
                   >
                     <span class="cloud-docs-row-icon"><DocKindIcon name={doc.name} size={viewMode === 'grid' ? 28 : 22} /></span>
-                    <div class="cloud-docs-row-meta">
-                      <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
-                    </div>
+                    <CloudDocRowMeta doc={doc} />
                   </button>
                   <div class="cloud-docs-row-col is-details">
+                    {docIndexed && (
+                      <span class="cloud-docs-badge is-ai" data-testid={`cloud-doc-ai-badge-${doc.id}`}>
+                        {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                      </span>
+                    )}
+                    {docMode === 'exclude' && (
+                      <span class="cloud-docs-badge is-muted" data-testid={`cloud-doc-ai-excluded-badge-${doc.id}`}>
+                        {t('cloud_docs.ai_index.excluded_badge', 'AI Excluded')}
+                      </span>
+                    )}
                     <span class="cloud-docs-time">{formatTime(doc.updatedAt)}</span>
                   </div>
                   <div class="cloud-docs-row-col is-metric">
@@ -3270,10 +4883,33 @@ export function CloudDocsPanel({
                           <button
                             type="button"
                             class="cloud-docs-popover-item"
+                            data-testid={`ai-index-cloud-doc-${doc.id}`}
+                            onClick={() => void handleToggleDocAiIndex(doc)}
+                          >
+                            {getAiIndexToggleLabel(docMode, docAutoIndexed)}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
+                            data-testid={`generate-summary-cloud-doc-${doc.id}`}
+                            disabled={busy || generatingDocIds.has(doc.id)}
+                            onClick={() => void handleGenerateDocSummary(doc.id)}
+                          >
+                            {t('cloud_docs.ai_summary.generate_doc', 'Generate / Update AI Summary')}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
                             data-testid={`rename-cloud-doc-${doc.id}`}
                             onClick={() => {
                               setOpenMenu(null);
-                              setRenamingTarget({ kind: 'doc', id: doc.id, value: doc.name });
+                              setRenamingTarget({
+                                kind: 'doc',
+                                id: doc.id,
+                                value: doc.name,
+                                aiSummary: doc.aiSummary ?? '',
+                                initialAiSummary: doc.aiSummary ?? '',
+                              });
                             }}
                           >
                             {t('cloud_docs.actions.rename', 'Rename')}
@@ -3284,7 +4920,7 @@ export function CloudDocsPanel({
                             data-testid={`move-cloud-doc-${doc.id}`}
                             onClick={() => {
                               setOpenMenu(null);
-                              setMovingDocId(doc.id);
+                              setMovingTarget({ kind: 'doc', id: doc.id });
                               setMovingFolderTargetId(doc.folderId ?? '');
                             }}
                           >
@@ -3312,8 +4948,8 @@ export function CloudDocsPanel({
         )}
       </div>
 
-      {renderContextMenu()}
-      {renderShareModal()}
+      {!isAccountScopeTransitionPending && renderContextMenu()}
+      {!isAccountScopeTransitionPending && renderShareModal()}
     </div>
   );
 }

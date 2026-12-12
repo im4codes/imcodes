@@ -75,8 +75,14 @@ function rebuildError(info: ExecHelperErrorInfo): Error {
   return Object.assign(error, fields);
 }
 
+function safeExecTargetLabel(file: string): string {
+  const trimmed = typeof file === 'string' ? file.trim() : '';
+  const base = trimmed.split(/[\\/]/).filter(Boolean).pop();
+  return base || 'exec';
+}
+
 function helperError(code: string, message: string, file: string): Error {
-  return Object.assign(new Error(message), { code, cmd: file, killed: false });
+  return Object.assign(new Error(message), { code, cmd: safeExecTargetLabel(file), killed: false });
 }
 
 /** The options node's own `execFile` would honour, reduced to what the helper forwards; `null` = spawn directly. */
@@ -205,8 +211,9 @@ export class ExecHelperClient {
     const call = this.pending.get(id);
     if (!call || this.worker !== worker) return;
     this.pending.delete(id);
-    call.reject(helperError(EXEC_HELPER_ERROR_CODE.UNRESPONSIVE, `exec helper did not answer ${call.file} in time`, call.file));
-    logger.warn({ pid: worker.pid, file: call.file }, 'exec helper unresponsive; restarting it');
+    const op = safeExecTargetLabel(call.file);
+    call.reject(helperError(EXEC_HELPER_ERROR_CODE.UNRESPONSIVE, `exec helper did not answer ${op} in time`, op));
+    logger.warn({ pid: worker.pid, op }, 'exec helper unresponsive; restarting it');
     worker.forceKill();
   }
 
@@ -218,7 +225,8 @@ export class ExecHelperClient {
     this.pending.clear();
     for (const call of failed) {
       if (call.guard) clearTimeout(call.guard);
-      call.reject(helperError(EXEC_HELPER_ERROR_CODE.CRASHED, `exec helper stopped (${reason}) while running ${call.file}`, call.file));
+      const op = safeExecTargetLabel(call.file);
+      call.reject(helperError(EXEC_HELPER_ERROR_CODE.CRASHED, `exec helper stopped (${reason}) while running ${op}`, op));
     }
     worker.forceKill();
     if (this.closed) return;
@@ -250,7 +258,8 @@ export class ExecHelperClient {
     this.worker = null;
     for (const call of this.pending.values()) {
       if (call.guard) clearTimeout(call.guard);
-      call.reject(helperError(EXEC_HELPER_ERROR_CODE.CRASHED, `exec helper shut down while running ${call.file}`, call.file));
+      const op = safeExecTargetLabel(call.file);
+      call.reject(helperError(EXEC_HELPER_ERROR_CODE.CRASHED, `exec helper shut down while running ${op}`, op));
     }
     this.pending.clear();
     if (worker) await worker.terminate().catch(() => undefined);

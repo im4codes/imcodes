@@ -1,6 +1,35 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/preact';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render } from '@testing-library/preact';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: { defaultValue?: string }) => opts?.defaultValue ?? key,
+    i18n: { language: 'en', changeLanguage: vi.fn() },
+  }),
+}));
+
 import { MobileServerMenu } from '../../src/components/MobileServerMenu.js';
+import { MobileServerMenuItem } from '../../src/components/MobileServerMenuItem.js';
+
+const originalOnPointerDown = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onpointerdown');
+
+beforeAll(() => {
+  // Preact binds native lowercase `pointerdown` only when `onpointerdown` is present on the DOM prototype;
+  // jsdom lacks it and otherwise binds `PointerDown`.
+  Object.defineProperty(HTMLElement.prototype, 'onpointerdown', {
+    configurable: true,
+    writable: true,
+    value: null,
+  });
+});
+
+afterAll(() => {
+  if (originalOnPointerDown) {
+    Object.defineProperty(HTMLElement.prototype, 'onpointerdown', originalOnPointerDown);
+  } else {
+    delete (HTMLElement.prototype as HTMLElement & { onpointerdown?: unknown }).onpointerdown;
+  }
+});
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -34,5 +63,45 @@ describe('MobileServerMenu', () => {
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ top: 72 } as DOMRect);
     const { container } = render(<MobileServerMenu>Servers</MobileServerMenu>);
     expect((container.firstElementChild as HTMLElement).style.getPropertyValue('--mobile-server-menu-available-height')).toBe('528px');
+  });
+
+  it('defers MobileServerMenuItem label measurement out of synchronous mount and skips touch pointerdown prewarm', () => {
+    const queuedRaf: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
+      queuedRaf.push(cb);
+      return queuedRaf.length;
+    }));
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const measureRectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    const onPrewarm = vi.fn();
+    const onClick = vi.fn();
+
+    const { container } = render(
+      <MobileServerMenuItem
+        server={{ id: 'srv-touch', name: 'Touch Box', remark: null, isSharedIn: false }}
+        presence="online"
+        pushEnabled={false}
+        onPrewarm={onPrewarm}
+        onClick={onClick}
+        onContextMenu={vi.fn()}
+      />,
+    );
+
+    // First paint completes without forcing synchronous getBoundingClientRect per server item.
+    expect(measureRectSpy).not.toHaveBeenCalled();
+    expect(queuedRaf.length).toBe(1);
+
+    const btn = container.querySelector('.mobile-server-menu-server') as HTMLButtonElement;
+    fireEvent(btn, new Event('pointerdown', { bubbles: true }));
+    expect(onPrewarm).toHaveBeenCalledTimes(1);
+
+    onPrewarm.mockClear();
+    const touchDown = new Event('pointerdown', { bubbles: true });
+    Object.defineProperty(touchDown, 'pointerType', { value: 'touch' });
+    fireEvent(btn, touchDown);
+    expect(onPrewarm).not.toHaveBeenCalled();
+
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
   });
 });

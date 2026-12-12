@@ -1,5 +1,5 @@
 import { access, stat } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { AgentAvailabilityEntry, AgentAvailabilityMap } from '../../shared/agent-availability.js';
@@ -8,11 +8,28 @@ import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
+import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
 import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
 import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
+import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
+import {
+  MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
+  evaluateOpenCodeTransportPolicy,
+  isEmbeddedOpenCodeRuntimeSupported,
+  parseNodeMajorVersion,
+  resolveOpenCodeCliAsyncForSdk,
+} from './providers/opencode-cli.js';
 import { PI_BINARY_ENV, PI_DEFAULT_BINARY } from './providers/pi/runtime.js';
-import { getBundledClaudeBinaryCandidates, resolveNodePackageRoot } from './transport-paths.js';
+import {
+  getBundledClaudeBinaryCandidates,
+  getSupportedCursorWindowsExts,
+  getUnixCursorCandidateDirs,
+  getWindowsCursorSearchDirs,
+  KIMI_CLI_PATH_ENV,
+  resolveCursorCmdLauncherPlan,
+  resolveNodePackageRoot,
+} from './transport-paths.js';
 
 const CACHE_TTL_MS = 60_000;
 const DEFAULT_PER_AGENT_TIMEOUT_MS = 3_000;
@@ -22,9 +39,12 @@ const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 export interface AgentAvailabilityProbeDeps {
   platform: NodeJS.Platform;
   arch: NodeJS.Architecture | string;
+  nodeVersion?: string;
+  isMusl?: boolean;
   env: NodeJS.ProcessEnv;
   homeDir: string;
   imcodesHomeDir: string;
+  isElevated?: boolean;
   isExecutableFile(filePath: string): Promise<boolean>;
   fileExists(filePath: string): Promise<boolean>;
   resolvePackageRoot(specifier: string, packageName?: string): string | null;
@@ -62,6 +82,12 @@ function pathModuleFor(platform: NodeJS.Platform) {
   return platform === 'win32' ? path.win32 : path.posix;
 }
 
+function defaultIsLinuxMusl(platform: NodeJS.Platform): boolean {
+  if (platform !== 'linux' || process.platform !== 'linux') return false;
+  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: unknown } } | undefined;
+  return report?.header !== undefined && report.header.glibcVersionRuntime === undefined;
+}
+
 async function defaultIsExecutableFile(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
     const info = await stat(filePath);
@@ -89,9 +115,12 @@ function buildDefaultDeps(overrides?: Partial<AgentAvailabilityProbeDeps>): Agen
   return {
     platform,
     arch: overrides?.arch ?? process.arch,
+    nodeVersion: overrides?.nodeVersion ?? process.versions.node,
+    ...(overrides?.isMusl !== undefined ? { isMusl: overrides.isMusl } : {}),
     env,
     homeDir: overrides?.homeDir ?? homedir(),
     imcodesHomeDir: overrides?.imcodesHomeDir ?? resolveImcodesHome(),
+    ...(overrides?.isElevated !== undefined ? { isElevated: overrides.isElevated } : {}),
     isExecutableFile: overrides?.isExecutableFile ?? ((filePath) => defaultIsExecutableFile(filePath, platform)),
     fileExists: overrides?.fileExists ?? defaultFileExists,
     resolvePackageRoot: overrides?.resolvePackageRoot ?? resolveNodePackageRoot,
@@ -196,6 +225,7 @@ function getWindowsClaudeDirs(deps: AgentAvailabilityProbeDeps): string[] {
   const p = pathModuleFor(deps.platform);
   return uniqueNonEmpty([
     ...getWindowsGlobalCliDirs(deps),
+    deps.homeDir ? p.join(deps.homeDir, '.local', 'bin') : undefined,
     deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'Programs', 'Claude') : undefined,
     deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'Programs', 'Claude Code') : undefined,
     deps.env.ProgramFiles ? p.join(deps.env.ProgramFiles, 'Claude') : undefined,
@@ -261,6 +291,7 @@ async function probeAgy(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabi
   const platformDirs = deps.platform === 'win32'
     ? uniqueNonEmpty([
         ...getWindowsGlobalCliDirs(deps),
+        deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'agy', 'bin') : undefined,
         deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'Programs', 'antigravity', 'bin') : undefined,
         deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'antigravity-cli', 'bin') : undefined,
         deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'bin') : undefined,
@@ -303,38 +334,42 @@ async function probeQoderSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAva
 
 async function probeCopilotSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
   const p = pathModuleFor(deps.platform);
-  const sdkRoot = deps.resolvePackageRoot('@github/copilot-sdk');
-  if (!sdkRoot) return { installed: false, reason: '@github/copilot-sdk package not installed' };
+  const sdkRoot = deps.resolvePackageRoot('@microsoft/copilot-sdk');
+  if (!sdkRoot) return { installed: false, reason: '@microsoft/copilot-sdk package not installed' };
 
-  // Matches `CopilotSdkProvider.resolveBinaryPath()` + `@github/copilot-sdk` `ensureRuntimeBundle()`.
-  const configured = deps.env.COPILOT_CLI_PATH?.trim();
-  if (configured && (await deps.isExecutableFile(configured))) return { installed: true };
+  // Shared selection rule with `CopilotSdkProvider.resolveBinaryPath()`:
+  // an explicit absolute executable (or `.js`) via `COPILOT_CLI_PATH` uses
+  // `RuntimeConnection.forSpawnedStdio`, so it does not depend on platform prebuilds.
+  const explicitCli = await resolveCopilotExplicitBinaryPath({
+    env: deps.env,
+    platform: deps.platform,
+    isValidFile: async (filePath) => (
+      filePath.toLowerCase().endsWith('.js')
+        ? deps.fileExists(filePath)
+        : deps.isExecutableFile(filePath)
+    ),
+  });
+  if (explicitCli) return { installed: true };
 
-  if (deps.platform === 'win32') {
-    const winBinary = await resolveCommandExecutable('copilot', { includeWindowsGlobalNpmDirs: true }, deps);
-    if (winBinary) return { installed: true };
+  // Otherwise v2 uses the bundled runtime in `@microsoft/copilot-sdk-<platform>`,
+  // matching `dist/runtimeArtifacts.js#ensureRuntimeBundle` (`COPILOT_CLI_USE_NPM_PACKAGE = false`,
+  // exact host platform/libc only, and requiring both the wrapper executable and `runtime.node`).
+  const isMusl = deps.isMusl ?? defaultIsLinuxMusl(deps.platform);
+  const runtimePlatform = resolveCopilotRuntimePlatform(deps.platform, deps.arch, isMusl);
+  if (!runtimePlatform) {
+    return { installed: false, reason: `Unsupported Copilot runtime platform: ${deps.platform}-${deps.arch}` };
   }
-
-  const platformTokens = deps.platform === 'linux'
-    ? [`linux-${deps.arch}`, `linuxmusl-${deps.arch}`]
-    : [`${deps.platform}-${deps.arch}`];
+  const sdkPlatformRoot = deps.resolvePackageRoot(`@microsoft/copilot-sdk-${runtimePlatform}`);
+  if (!sdkPlatformRoot) {
+    return { installed: false, reason: 'Copilot CLI/runtime not found' };
+  }
   const wrapperName = deps.platform === 'win32' ? 'copilot-runtime.exe' : 'copilot-runtime';
-
-  for (const token of platformTokens) {
-    const sdkPlatformRoot = deps.resolvePackageRoot(`@github/copilot-sdk-${token}`);
-    if (sdkPlatformRoot) {
-      const prebuildDir = p.join(sdkPlatformRoot, 'prebuilds', token);
-      if (
-        (await deps.fileExists(p.join(prebuildDir, wrapperName)))
-        && (await deps.fileExists(p.join(prebuildDir, 'runtime.node')))
-      ) {
-        return { installed: true };
-      }
-    }
-    const npmPlatformRoot = deps.resolvePackageRoot(`@github/copilot-${token}`);
-    if (npmPlatformRoot && (await deps.fileExists(p.join(npmPlatformRoot, 'prebuilds', token, 'runtime.node')))) {
-      return { installed: true };
-    }
+  const prebuildDir = p.join(sdkPlatformRoot, 'prebuilds', runtimePlatform);
+  if (
+    (await deps.fileExists(p.join(prebuildDir, wrapperName)))
+    && (await deps.fileExists(p.join(prebuildDir, 'runtime.node')))
+  ) {
+    return { installed: true };
   }
 
   return { installed: false, reason: 'Copilot CLI/runtime not found' };
@@ -343,29 +378,125 @@ async function probeCopilotSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentA
 async function probeCursorHeadless(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
   const p = pathModuleFor(deps.platform);
   if (deps.platform !== 'win32') {
-    // Matches `CursorHeadlessProvider.resolveBinaryPath()` on Unix: `resolveExecutableForSpawn('cursor-agent')` -> PATH only.
-    return probeBinary(deps, 'cursor-agent', { includeWindowsGlobalNpmDirs: false }, 'cursor-agent CLI not found');
+    // Matches `resolveCursorPathForSdk()` candidate dirs and order: PATH first, then candidate dirs for `cursor-agent` then `agent`.
+    const trailingDirs = getUnixCursorCandidateDirs(deps.homeDir || undefined, p.join);
+    for (const bin of ['cursor-agent', 'agent']) {
+      const resolved = await resolveCommandExecutable(bin, { trailingDirs, includeWindowsGlobalNpmDirs: false }, deps);
+      if (resolved) return { installed: true };
+    }
+    return { installed: false, reason: 'cursor-agent / agent CLI not found' };
   }
-  const winCandidates = uniqueNonEmpty([
-    deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'cursor-agent', 'cursor-agent.exe') : undefined,
-    deps.env.LOCALAPPDATA ? p.join(deps.env.LOCALAPPDATA, 'cursor-agent', 'agent.exe') : undefined,
+  const winDirs = getWindowsCursorSearchDirs(deps.env, deps.homeDir || undefined, p.join);
+  const searchDirs = uniqueNonEmpty([
+    ...(deps.env.PATH ?? '').split(WIN_DELIMITER),
+    ...winDirs,
   ]);
-  for (const candidate of winCandidates) {
-    if (await deps.isExecutableFile(candidate)) return { installed: true };
+  const pathext = getSupportedCursorWindowsExts(deps.env.PATHEXT);
+  // Only accept supported executable Windows extensions (.com/.exe/.bat/.cmd) — never extensionless POSIX scripts or raw .ps1.
+  // For .cmd/.bat wrappers present on disk, verify Cursor wrapper resolution succeeds before reporting installed.
+  for (const bin of ['cursor-agent', 'agent']) {
+    const fileNames = pathext.some((ext) => bin.toLowerCase().endsWith(ext.toLowerCase()))
+      ? [bin]
+      : pathext.map((ext) => `${bin}${ext}`);
+    for (const dir of searchDirs) {
+      for (const fileName of fileNames) {
+        const candidate = p.join(dir, fileName);
+        if (!(await deps.isExecutableFile(candidate))) continue;
+        if (/\.(cmd|bat)$/i.test(candidate)) {
+          const diskCandidate = process.platform !== 'win32' && (candidate.startsWith('/') || /^\\[^\\]/.test(candidate))
+            ? candidate.replace(/\\/g, '/')
+            : candidate;
+          let isRealDiskFile = false;
+          try {
+            isRealDiskFile = statSync(diskCandidate).isFile();
+          } catch {
+            isRealDiskFile = false;
+          }
+          if (isRealDiskFile && !resolveCursorCmdLauncherPlan(diskCandidate)) continue;
+        }
+        return { installed: true };
+      }
+    }
   }
-  return probeBinary(deps, 'cursor-agent', { includeWindowsGlobalNpmDirs: true }, 'cursor-agent CLI not found');
+  return { installed: false, reason: 'cursor-agent / agent CLI not found' };
 }
 
 async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage: boolean): Promise<AgentAvailabilityEntry> {
-  if (requireSdkPackage) {
-    const rootMain = deps.resolvePackageRoot('@opencode-ai/sdk', '@opencode-ai/sdk');
-    const rootV2 = deps.resolvePackageRoot('@opencode-ai/sdk/v2/client', '@opencode-ai/sdk');
-    if (!rootMain || !rootV2) {
-      return { installed: false, reason: '@opencode-ai/sdk package not installed' };
-    }
+  if (!requireSdkPackage) {
+    const resolved = await resolveOpenCodeCliAsync({
+      platform: deps.platform,
+      env: deps.env,
+      homeDir: deps.homeDir,
+      ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
+      isExecutableFile: deps.isExecutableFile,
+    });
+    return resolved.source === 'missing'
+      ? { installed: false, reason: 'opencode CLI not found' }
+      : { installed: true };
   }
-  // Matches `@opencode-ai/sdk` `createOpencodeServer()` (`cross-spawn('opencode')`) and `OpenCodeDriver`: PATH only.
-  return probeBinary(deps, 'opencode', { includeWindowsGlobalNpmDirs: false }, 'opencode CLI not found');
+
+  const nodeVersion = deps.nodeVersion ?? process.versions.node;
+  const nodeMajor = parseNodeMajorVersion(nodeVersion);
+  const rootMain = deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk');
+  const policy = evaluateOpenCodeTransportPolicy({
+    env: deps.env,
+    nodeVersion,
+    resolvePackageRoot: deps.resolvePackageRoot,
+  });
+
+  if (policy.kind === 'invalid_config') {
+    return { installed: false, reason: policy.message };
+  }
+
+  if (policy.kind === 'embedded') {
+    if (isEmbeddedOpenCodeRuntimeSupported({ nodeVersion, resolvePackageRoot: deps.resolvePackageRoot })) {
+      return { installed: true };
+    }
+    return {
+      installed: false,
+      reason: !rootMain
+        ? '@opencode/sdk package not installed'
+        : `Embedded @opencode/sdk requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion})`,
+    };
+  }
+
+  if (!policy.cliForced && isEmbeddedOpenCodeRuntimeSupported({
+    nodeVersion,
+    resolvePackageRoot: deps.resolvePackageRoot,
+  })) {
+    return { installed: true };
+  }
+
+  const resolvedCli = await resolveOpenCodeCliAsyncForSdk({
+    env: deps.env,
+    platform: deps.platform,
+    homeDir: deps.homeDir,
+    ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
+    isExecutableFile: deps.isExecutableFile,
+  });
+  if (resolvedCli) {
+    return { installed: true };
+  }
+
+  if (policy.explicitBinary) {
+    return {
+      installed: false,
+      reason: `Configured OPENCODE_BIN was not found or is not executable: ${policy.explicitBinary}`,
+    };
+  }
+  if (policy.cliForced) {
+    return { installed: false, reason: 'opencode CLI transport requested, but opencode CLI not found' };
+  }
+  if (!rootMain) {
+    return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
+  }
+  if (!Number.isFinite(nodeMajor) || nodeMajor < MIN_EMBEDDED_OPENCODE_NODE_MAJOR) {
+    return {
+      installed: false,
+      reason: `Embedded @opencode/sdk requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion}) and opencode CLI not found`,
+    };
+  }
+  return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
 }
 
 async function probeGrokSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
@@ -474,6 +605,31 @@ async function probeOpenClaw(deps: AgentAvailabilityProbeDeps): Promise<AgentAva
   return { installed: false, reason: 'OpenClaw gateway config not found' };
 }
 
+function getKimiPreferredDirs(deps: AgentAvailabilityProbeDeps): string[] {
+  const p = pathModuleFor(deps.platform);
+  const kimiCodeHome = deps.env.KIMI_CODE_HOME?.trim();
+  return uniqueNonEmpty([
+    kimiCodeHome ? p.join(kimiCodeHome, 'bin') : undefined,
+    deps.homeDir ? p.join(deps.homeDir, '.kimi-code', 'bin') : undefined,
+  ]);
+}
+
+async function probeCodex(deps: AgentAvailabilityProbeDeps, includeWindowsGlobalNpmDirs: boolean): Promise<AgentAvailabilityEntry> {
+  const allowHomeFallback = await canUseOpenCodeHomeFallbackAsync(deps.platform, deps.homeDir, {
+    env: deps.env,
+    isElevated: deps.isElevated,
+  });
+  return probeBinary(
+    deps,
+    'codex',
+    {
+      trailingDirs: allowHomeFallback && deps.homeDir ? [pathModuleFor(deps.platform).join(deps.homeDir, '.codex', 'bin')] : [],
+      includeWindowsGlobalNpmDirs,
+    },
+    'codex CLI not found',
+  );
+}
+
 async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
   switch (agentType) {
     case AGY_SDK_PROVIDER_ID:
@@ -484,9 +640,9 @@ async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabili
     case 'claude-code':
       return probeClaudeCli(deps);
     case 'codex-sdk':
-      return probeBinary(deps, 'codex', { includeWindowsGlobalNpmDirs: true }, 'codex CLI not found');
+      return probeCodex(deps, true);
     case 'codex':
-      return probeBinary(deps, 'codex', { includeWindowsGlobalNpmDirs: false }, 'codex CLI not found');
+      return probeCodex(deps, false);
     case 'qoder-sdk':
       return probeQoderSdk(deps);
     case 'copilot-sdk':
@@ -502,8 +658,12 @@ async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabili
     case 'kimi-sdk':
       return probeBinary(
         deps,
-        'kimi',
-        { trailingDirs: deps.platform === 'win32' ? [] : getUnixAcpPreferredDirs(deps) },
+        deps.env[KIMI_CLI_PATH_ENV]?.trim() || 'kimi',
+        {
+          leadingDirs: getKimiPreferredDirs(deps),
+          trailingDirs: deps.platform === 'win32' ? [] : getUnixAcpPreferredDirs(deps),
+          includeWindowsGlobalNpmDirs: true,
+        },
         'kimi CLI not found',
       );
     case 'muse-code-sdk':

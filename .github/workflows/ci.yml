@@ -8,33 +8,17 @@ on:
   pull_request:
     branches: [main, master]
 
-# Grouping by ref and cancelling a stale run the moment a newer one starts
-# is genuinely safe for `pull_request` syncs (nobody acts on a superseded
-# PR check) and for throwaway `repro/**` branches (never publish/docker,
-# see each job's own `if:` below) -- so those two keep the original
-# behavior. It stopped being safe for `main`/`master`/`dev`: those are the
-# ONLY refs the Publish-to-npm and Docker-Build-&-Push jobs ever run on
-# (`if: github.ref == 'refs/heads/master' || ... == 'refs/heads/main' ||
-# ... == 'refs/heads/dev'`), and cancel-in-progress kills the WHOLE run --
-# every job in it, including one already mid-`npm publish` or mid-`docker
-# push` -- the instant a newer commit lands on the same branch. On `dev`
-# in particular, taking pushes from several concurrent sessions within
-# minutes of each other, this meant Publish/Docker routinely never
-# finished at all: superseded before reaching them, forever (live,
-# repeatedly observed). A half-finished publish/Docker push is worse than
-# a slightly slow one, exactly like this file's own original reasoning
-# for excluding release tags -- main/master/dev now get that same
-# protection. Lint/typecheck/test on those three branches pay for this
-# with an occasional wasted matrix run on a commit a newer push already
-# superseded; that is strictly cheaper than an interrupted publish.
+# Cancel superseded in-progress runs for pull_request syncs, rapid dev pushes,
+# and throwaway repro/** pushes so newer commits do not queue behind stale runs.
+# Never cancel main, master, release tags (v*), or manual workflow_dispatch runs.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request'
-    || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/repro/')) }}
+    || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/heads/repro/'))) }}
 
 env:
   NODE_VERSION_PRIMARY: '24'
-  NODE_VERSION_SERVER: '22'
+  NODE_VERSION_SERVER: '24'
   IMCODES_REQUIRE_COMPUTER_USE_HELPER: '1'
 
 jobs:
@@ -193,29 +177,65 @@ jobs:
   # ── macOS daemon unit tests ─────────────────────────────────────────────
 
   macos-unit-tests:
-    name: Unit Tests (macOS, shard ${{ matrix.shard }}/3)
-    # macos-15 and macos-latest/macos-26 target GitHub's macOS arm64 pool; keep macos-unit-tests on macos-15-intel (x86_64) while Controlled Node Executable covers macos-26 arm64.
+    name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
+    # Keep macOS runners on macos-15-intel (x86_64) to avoid GitHub macOS arm64 pool contention/starvation; cross-builds still target both arm64 and x64.
     runs-on: macos-15-intel
-    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop) + 1 (mobile-speech) = 5 <= 5 repo-wide macOS runner cap.
+    # Keep Wave 1 macOS jobs in ci.yml at 3 total: 2 core shards (max-parallel: 2) + 1 macos-remote-desktop-tests job.
+    # Combined with 1 (build-edge-node) + 1 (mobile-speech) = 5 <= 5 repo-wide macOS runner cap.
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
           cache: 'npm'
+      - name: Cache bundled macOS tmux
+        id: tmux_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/imcodes-tmux
+          key: macos-bundled-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-macos-bundled-tmux.mjs') }}-v1
       - name: Install tmux
-        run: command -v tmux >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux
+        timeout-minutes: 15
+        run: |
+          if command -v tmux >/dev/null 2>&1; then
+            tmux -V
+            exit 0
+          fi
+          if [ ! -x "${{ runner.temp }}/imcodes-tmux/bin/tmux" ]; then
+            node scripts/build-macos-bundled-tmux.mjs \
+              --out-dir "${{ runner.temp }}/imcodes-tmux" \
+              --src-cache "${{ runner.temp }}/imcodes-tmux-src"
+          fi
+          echo "${{ runner.temp }}/imcodes-tmux/bin" >> "$GITHUB_PATH"
+          "${{ runner.temp }}/imcodes-tmux/bin/tmux" -V
       - name: Prime tmux server
         run: tmux new-session -d -s init && tmux kill-session -t init
       - run: ./scripts/ci-npm-ci.sh .
       - run: npm run build
-      - run: npm run test:unit:macos -- --shard=${{ matrix.shard }}/3
+      - run: npm run test:unit:macos:core -- --shard=${{ matrix.shard }}/2
+
+  # ── macOS remote-desktop native spec tests ───────────────────────────────
+
+  macos-remote-desktop-tests:
+    name: Remote Desktop Unit Tests (macOS)
+    # Isolates the heavy C++/ObjC++/Swift native-compiling macOS remote-desktop specs
+    # from general daemon unit shards without requiring Homebrew tmux.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+          cache: 'npm'
+      - run: ./scripts/ci-npm-ci.sh .
+      - run: npm run test:unit:macos:remote-desktop
 
   # ── macOS remote-desktop components (built from the immutable SDK) ────────
 
@@ -223,15 +243,16 @@ jobs:
   # a runner with no WebRTC checkout, no gn and no ninja. Before this existed
   # nothing in CI built the macOS components at all.
   #
-  # arm64 only here. Both architectures are built in build-node-exe.yml for a
-  # release; doing both on every push would double a four-minute job to catch
-  # regressions that are almost never architecture-specific.
+  # Runs on macos-15-intel (x86_64) using the pinned Chromium LLVM Intel host
+  # toolchain to cross-build both x64 and arm64 components, statically check
+  # Mach-O arch + minos on both slices, and execute the host x64 probe.
   macos-remote-desktop-components:
     name: macOS Remote Desktop (from SDK)
     # controlled-node-executables already builds, signs, notarizes, and verifies both arm64 and x64
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
-    runs-on: macos-26
+    needs: [macos-unit-tests, macos-remote-desktop-tests]
+    runs-on: macos-15-intel
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -241,58 +262,82 @@ jobs:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
           cache: 'npm'
       - run: ./scripts/ci-npm-ci.sh .
+      - name: Restore the pinned Chromium LLVM Intel host toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chromium-llvm-host-cache
+          key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
+      - name: Install the pinned Chromium LLVM Intel host toolchain
+        run: >-
+          node scripts/install-chromium-llvm-host-toolchain.mjs
+          --dest "$RUNNER_TEMP/chromium-llvm-host"
+          --cache-dir "$RUNNER_TEMP/chromium-llvm-host-cache"
       # Deliberately not cached. The extracted SDK is ~850MB per architecture,
       # which would spend most of the repository's 10GB Actions cache budget to
       # save a download of well under a minute.
-      - name: Install the pinned libwebrtc SDK
+      - name: Install and build from the pinned libwebrtc SDKs (x64 & arm64)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          IMCODES_MACOS_REMOTE_DESKTOP_JOBS: 3
         run: |
           set -euo pipefail
-          lock="native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json"
-          tag="$(node -p "require('./$lock').releaseTag")"
-          asset="$(node -p "require('./$lock').assetName")"
-          repository="$(node -p "require('./$lock').repository")"
-          download="$RUNNER_TEMP/libwebrtc-sdk-download"
-          mkdir -p "$download"
-          gh release download "$tag" --repo "$repository" --pattern "$asset" \
-            --dir "$download" --clobber
-          # Verifies the lock against the archive before extracting anything,
-          # and against every extracted file's digest afterwards.
-          node scripts/install-libwebrtc-sdk.mjs --target macos-arm64 \
-            "$download/$asset" "$RUNNER_TEMP/libwebrtc-sdk"
-          rm -rf "$download"
-      - name: Verify the installed SDK against the committed lock
-        run: >-
-          node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock
-          --target macos-arm64
-          native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json
-          "$RUNNER_TEMP/libwebrtc-sdk"
-      - name: Build the remote-desktop components
-        run: |
-          bash native/macos-remote-desktop/build-worker-from-sdk.sh \
-            --sdk-root "$RUNNER_TEMP/libwebrtc-sdk" \
-            --artifact-root "$RUNNER_TEMP/remote-desktop-components" \
-            --target-cpu arm64 --jobs 3
+          for arch in x64 arm64; do
+            lock="native/macos-remote-desktop/libwebrtc-sdk-${arch}.lock.json"
+            tag="$(node -p "require('./$lock').releaseTag")"
+            asset="$(node -p "require('./$lock').assetName")"
+            repository="$(node -p "require('./$lock').repository")"
+            download="$RUNNER_TEMP/libwebrtc-sdk-download-$arch"
+            sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
+            mkdir -p "$download"
+            gh release download "$tag" --repo "$repository" --pattern "$asset" \
+              --dir "$download" --clobber
+            # Verifies the lock against the archive before extracting anything,
+            # and against every extracted file's digest afterwards.
+            node scripts/install-libwebrtc-sdk.mjs --target "macos-$arch" \
+              "$download/$asset" "$sdk"
+            rm -rf "$download"
+            node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
+              --target "macos-$arch" "$lock" "$sdk"
+            bash native/macos-remote-desktop/build-worker-from-sdk.sh \
+              --sdk-root "$sdk" \
+              --artifact-root "$RUNNER_TEMP/remote-desktop-components-$arch" \
+              --target-cpu "$arch" \
+              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              --jobs "$IMCODES_MACOS_REMOTE_DESKTOP_JOBS"
+            rm -rf "$sdk"
+          done
       # Linking is not the same as working: a complete flag set is what
       # separates a binary that runs from one that segfaults in a constructor,
-      # and only running it tells them apart.
-      - name: Run each component
+      # and only running it tells them apart. Execute host x64 binaries and
+      # statically verify thin Mach-O slices for both x64 and arm64.
+      - name: Run each host component and verify Mach-O slices
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/remote-desktop-components"
+          for arch in x64 arm64; do
+            expected_macho="arm64"
+            [ "$arch" = "x64" ] && expected_macho="x86_64"
+            for component in imcodes-remote-desktop-worker \
+              imcodes-remote-desktop-launch-agent \
+              imcodes-remote-desktop-disclosure \
+              imcodes-virtual-display-helper; do
+              bin="$RUNNER_TEMP/remote-desktop-components-$arch/$component"
+              test -x "$bin"
+              described="$(lipo -info "$bin")"
+              case "$described" in
+                *"is architecture: $expected_macho") ;;
+                *) echo "$component ($arch) unexpected lipo output: $described" >&2; exit 1 ;;
+              esac
+              minos="$(otool -l "$bin" | awk '/^ *minos /{print $2; exit}')"
+              test -n "$minos"
+              echo "verified $arch/$component ($described, minos $minos)"
+            done
+          done
+          cd "$RUNNER_TEMP/remote-desktop-components-x64"
           for component in imcodes-remote-desktop-worker \
             imcodes-remote-desktop-launch-agent \
             imcodes-remote-desktop-disclosure \
             imcodes-virtual-display-helper; do
-            test -x "$component"
-            # A usage error is the CORRECT answer to a nonsense argument: these
-            # exit 64 (EX_USAGE) and name the invocation they did not
-            # understand. What is being distinguished here is a process that
-            # ran from one that could not -- 126 and 127 are the shell's codes
-            # for "cannot execute", which is what a wrong-architecture binary
-            # or a missing dynamic library produces.
             set +e
             output="$(./"$component" --imcodes-ci-probe 2>&1)"
             status=$?
@@ -303,7 +348,7 @@ jobs:
             fi
             first="$(printf '%s\n' "$output" | head -1)"
             test -n "$first"
-            echo "$component -> $first (exit $status)"
+            echo "x64/$component -> $first (exit $status)"
           done
 
   # ── Windows unit tests (WezTerm backend) ──────────────────────────────────
@@ -456,9 +501,10 @@ jobs:
 
   web-chat-perf:
     name: Web Chat Timeline Perf Guard
-    runs-on: ubuntu-latest
-    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; 12.9 once when apt stalled; the install step is retried 3 x 4 min below).
-    timeout-minutes: 20
+    # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    runs-on: ubuntu-24.04
+    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -472,17 +518,32 @@ jobs:
       # performs no layout, so the work this guards is largely invisible there.
       # The assertion is a ratio of one session length against another, which
       # normalises away how fast the CI host happens to be.
-      # `--with-deps` drives apt-get, and an apt mirror that stalls does not fail,
-      # it waits: this one step took 9-11 min on two earlier runs (it is ~25 s)
-      # and on run 37664607739 it never finished, holding the push concurrency
-      # group for hours. Bound apt's own network waits, then bound and retry the
-      # whole install.
-      - name: Install Chromium and its system libraries (bounded and retried)
-        timeout-minutes: 15
+      # `--with-deps` combined apt-get system libs and Chromium download in one
+      # timeout window, causing 124 timeouts on slow mirrors/CDNs. Cache the
+      # Chromium browser binary across runs and bound install-deps vs install
+      # separately with generous retry budgets.
+      - name: Resolve Playwright browser version
+        id: playwright_version
+        working-directory: web
+        run: echo "version=$(node -p "require('./node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright Chromium cache
+        id: playwright_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ steps.playwright_version.outputs.version }}-v1
+      - name: Install Chromium system libraries (bounded and retried)
+        timeout-minutes: 20
         run: |
           ./scripts/ci-apt-hardening.sh
           cd web
-          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 240 npx playwright install --with-deps chromium
+          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium
+      - name: Install Chromium headless shell on cache miss (bounded for slow CDN)
+        if: steps.playwright_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 55
+        run: |
+          cd web
+          ../scripts/ci-retry.sh 2 1500 npx playwright install --only-shell chromium
       - run: cd web && npm run test:browser:perf
       - name: Upload perf report
         if: always()
@@ -581,9 +642,10 @@ jobs:
 
   e2e-tests:
     name: E2E Tests
-    runs-on: ubuntu-latest
-    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7).
-    timeout-minutes: 15
+    # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    runs-on: ubuntu-24.04
+    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
+    timeout-minutes: 90
     # Self-contained runner: no unit-test artifacts are consumed. Release jobs
     # still require BOTH matrices; run E2E alongside units, not after them.
     steps:
@@ -655,16 +717,34 @@ jobs:
       - run: ./scripts/ci-npm-ci.sh .
       - name: Install web deps (active timeline refresh e2e wrapper invokes web vitest)
         run: ./scripts/ci-npm-ci.sh web
+      - name: Install server deps (passkey desktop CSP browser e2e imports server auth routes)
+        run: ./scripts/ci-npm-ci.sh server
       - name: Configure shared Playwright browser path
         run: |
           # Test HOME is isolated per file; keep browsers outside it and the checkout.
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/imcodes-playwright" >> "$GITHUB_ENV"
-      - name: Install Chromium for cross-client timeline E2E (bounded)
-        timeout-minutes: 15
+      - name: Resolve Playwright browser version for E2E
+        id: e2e_playwright_version
+        working-directory: web
+        run: echo "version=$(node -p "require('./node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright Chromium cache for E2E
+        id: e2e_playwright_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/imcodes-playwright
+          key: playwright-chromium-shell-e2e-${{ runner.os }}-${{ steps.e2e_playwright_version.outputs.version }}-v1
+      - name: Install Chromium system libraries for cross-client timeline E2E (bounded)
+        timeout-minutes: 20
         run: |
           ./scripts/ci-apt-hardening.sh
           cd web
-          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 240 npx playwright install --with-deps chromium
+          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium
+      - name: Install Chromium headless shell for cross-client timeline E2E on cache miss (bounded for slow CDN)
+        if: steps.e2e_playwright_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 55
+        run: |
+          cd web
+          ../scripts/ci-retry.sh 2 1500 npx playwright install --only-shell chromium
       - name: Run pipe-pane e2e tests
         run: npx vitest run test/e2e/pipe-pane-stream.test.ts
       - name: Run other e2e tests
@@ -699,6 +779,35 @@ jobs:
         run: npm run test:integration
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  edge-node-tests:
+    name: Edge Controlled-Node Tests (Rust + TS Integration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+          cache: 'npm'
+      - name: Install Linux musl tools
+        run: |
+          ./scripts/ci-apt-hardening.sh
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/ci-npm-ci.sh .
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+      - name: Build stripped edge node artifact
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: node scripts/build-edge-node.mjs --target linux-x64 --out-dir dist-edge
+      - name: Run TS <-> compiled edge binary integration suite
+        run: npx vitest run --config vitest.edge.config.ts
 
   # ── Coverage ──────────────────────────────────────────────────────────────
 
@@ -812,8 +921,26 @@ jobs:
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2 min).
     timeout-minutes: 20
-    needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, release_version]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, macos-remote-desktop-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, release_version, controlled-node-edge-executables]
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && needs.macos-unit-tests.result == 'success'
+      && needs.macos-remote-desktop-tests.result == 'success'
+      && needs.windows-unit-tests.result == 'success'
+      && needs.windows-conpty-tests.result == 'success'
+      && needs.web-tests-unit.result == 'success'
+      && needs.web-tests-components.result == 'success'
+      && needs.web-chat-perf.result == 'success'
+      && needs.server-tests.result == 'success'
+      && needs.server-db-tests.result == 'success'
+      && needs.e2e-tests.result == 'success'
+      && needs.release_version.result == 'success'
+      && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
     permissions:
       id-token: write
       contents: read
@@ -835,9 +962,78 @@ jobs:
         run: ./scripts/ci-npm-ci.sh web
       - name: Install server deps
         run: ./scripts/ci-npm-ci.sh server
+      - name: Download built edge PTY helpers
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: controlled-node-edge-*
+          path: dist-edge-helpers
+          merge-multiple: true
+      - name: Restore cached edge PTY helpers
+        if: needs.release_version.outputs.controlled_node_changed == 'false'
+        env:
+          CONTROLLED_NODE_BUNDLE_URL: ${{ needs.release_version.outputs.controlled_node_bundle_url }}
+          CONTROLLED_NODE_BUNDLE_SHA256: ${{ needs.release_version.outputs.controlled_node_bundle_sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+        run: |
+          set -euo pipefail
+          test -n "${CONTROLLED_NODE_BUNDLE_URL:-}"
+          test -n "${CONTROLLED_NODE_BUNDLE_SHA256:-}"
+          bundle_tmp="$(mktemp)"
+          trap 'rm -f "$bundle_tmp"' EXIT
+          downloaded=0
+          for attempt in 1 2 3; do
+            if curl -fsSL --max-time 120 "$CONTROLLED_NODE_BUNDLE_URL" -o "$bundle_tmp"; then
+              downloaded=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          if [ "$downloaded" -ne 1 ] \
+            && [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_BUCKET:-}" ] \
+            && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            prefix="${R2_PREFIX#/}"
+            prefix="${prefix%/}"
+            r2_channel="master"
+            [ "${GITHUB_REF:-}" = "refs/heads/dev" ] && r2_channel="dev"
+            s3_uri="s3://${R2_BUCKET}${prefix:+/${prefix}}/${r2_channel}/meta/controlled-node-image-bundle.tar.gz"
+            for attempt in 1 2 3; do
+              if AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                AWS_DEFAULT_REGION="auto" \
+                aws s3 cp "$s3_uri" "$bundle_tmp" \
+                  --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+                  --no-progress; then
+                downloaded=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * 5))"
+              fi
+            done
+          fi
+          [ "$downloaded" -eq 1 ] || { echo "::error::Failed to download cached edge helper bundle" >&2; exit 1; }
+          node scripts/controlled-node-image-bundle.mjs restore \
+            --bundle "$bundle_tmp" \
+            --expected-sha256 "$CONTROLLED_NODE_BUNDLE_SHA256" \
+            --artifacts-dir dist-edge-helpers
+      - name: Restore executable bits on edge PTY helpers
+        run: |
+          set -euo pipefail
+          find dist-edge-helpers -maxdepth 1 -type f ! -name '*.json' -exec chmod +x {} +
       - name: Set version
         run: npm version ${{ needs.release_version.outputs.app_version }} --no-git-tag-version
-      - run: npm run build
+      - name: Build with bundled edge PTY helpers
+        env:
+          IMCODES_EDGE_HELPER_SOURCE: dist-edge-helpers
+          IMCODES_REQUIRE_EDGE_HELPER: '1'
+        run: npm run build
       - name: Pack the already-tested release
         run: |
           set -euo pipefail
@@ -968,15 +1164,27 @@ jobs:
     outputs:
       app_version: ${{ steps.version.outputs.app_version }}
       controlled_node_matrix: ${{ steps.version.outputs.controlled_node_matrix }}
+      controlled_node_changed: ${{ steps.version.outputs.controlled_node_changed }}
+      controlled_node_version: ${{ steps.version.outputs.controlled_node_version }}
+      controlled_node_commit: ${{ steps.version.outputs.controlled_node_commit }}
+      controlled_node_input_hash: ${{ steps.version.outputs.controlled_node_input_hash }}
+      controlled_node_bundle_url: ${{ steps.version.outputs.controlled_node_bundle_url }}
+      controlled_node_bundle_sha256: ${{ steps.version.outputs.controlled_node_bundle_sha256 }}
       android_changed: ${{ steps.version.outputs.android_changed }}
+      android_input_hash: ${{ steps.version.outputs.android_input_hash }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
       - name: Resolve one version for server and all native node artifacts
         id: version
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
         run: |
           set -euo pipefail
           COMMIT_COUNT=$(( $(git rev-list --count HEAD) + 5133 ))
@@ -985,35 +1193,75 @@ jobs:
           else
             APP_VERSION="$(date -u +%Y.%-m).${COMMIT_COUNT}"
           fi
-          ANDROID_CHANGED="true"
-          if [ "${GITHUB_REF}" = "refs/heads/dev" ] && [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
-            BEFORE_SHA="${GITHUB_EVENT_BEFORE:-}"
-            HEAD_SHA="${GITHUB_SHA:-HEAD}"
-            if [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] \
-              && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-              && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" 2>/dev/null || true)"
-              if [ -n "$CHANGED_FILES" ]; then
-                if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(web/|shared/|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
-                  ANDROID_CHANGED="true"
-                else
-                  ANDROID_CHANGED="false"
-                fi
+
+          R2_BASE_URL="${CONTROLLED_NODE_ARTIFACT_R2_BASE_URL:-https://dl.im.codes}"
+          R2_BASE_URL="${R2_BASE_URL%/}"
+          R2_PREFIX_CLEAN="${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}"
+          R2_PREFIX_CLEAN="${R2_PREFIX_CLEAN#/}"
+          R2_PREFIX_CLEAN="${R2_PREFIX_CLEAN%/}"
+
+          CONTROLLED_NODE_COMPARE_URL="${CONTROLLED_NODE_COMPARE_URL_OVERRIDE:-}"
+          ANDROID_COMPARE_URL="${ANDROID_COMPARE_URL_OVERRIDE:-}"
+          if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF:-}" = "refs/heads/dev" ] || [ "${GITHUB_REF:-}" = "refs/heads/master" ]; then
+              if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+                R2_CHANNEL="dev"
+              else
+                R2_CHANNEL="master"
+              fi
+              if [ -z "$CONTROLLED_NODE_COMPARE_URL" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+                CONTROLLED_NODE_COMPARE_URL="${R2_BASE_URL}${R2_PREFIX_CLEAN:+/${R2_PREFIX_CLEAN}}/${R2_CHANNEL}/meta/controlled-node-meta.json"
+              fi
+              if [ -z "$ANDROID_COMPARE_URL" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+                ANDROID_COMPARE_URL="${R2_BASE_URL}${R2_PREFIX_CLEAN:+/${R2_PREFIX_CLEAN}}/${R2_CHANNEL}/android/latest.json"
               fi
             fi
           fi
+
+          CTRL_COMPARE_JSON="$(node scripts/controlled-node-inputs-hash.mjs --compare-url "$CONTROLLED_NODE_COMPARE_URL")"
+          ANDROID_COMPARE_JSON="$(node scripts/android-inputs-hash.mjs --extra-seed "${IMCODES_LOCALE_DEFAULT_SERVERS:-}" --compare-url "$ANDROID_COMPARE_URL")"
+          echo "Controlled-node hash comparison (${GITHUB_REF:-unknown}): $CTRL_COMPARE_JSON"
+          echo "Android hash comparison (${GITHUB_REF:-unknown}): $ANDROID_COMPARE_JSON"
+
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-26","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
-          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "controlled_node_matrix=${CONTROLLED_NODE_MATRIX}" >> "$GITHUB_OUTPUT"
-          echo "android_changed=${ANDROID_CHANGED}" >> "$GITHUB_OUTPUT"
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15-intel","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+
+          APP_VERSION="$APP_VERSION" \
+          CONTROLLED_NODE_MATRIX="$CONTROLLED_NODE_MATRIX" \
+          CTRL_COMPARE_JSON="$CTRL_COMPARE_JSON" \
+          ANDROID_COMPARE_JSON="$ANDROID_COMPARE_JSON" \
+          node -e '
+            const fs = require("node:fs");
+            const ctrl = JSON.parse(process.env.CTRL_COMPARE_JSON);
+            const andr = JSON.parse(process.env.ANDROID_COMPARE_JSON);
+            const force = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
+              || (process.env.GITHUB_REF !== "refs/heads/dev" && process.env.GITHUB_REF !== "refs/heads/master");
+            let ctrlChanged = force ? true : Boolean(ctrl.changed);
+            if (!ctrlChanged && (!ctrl.remoteVersion || !ctrl.remoteSourceCommit || !ctrl.remoteBundleUrl || !ctrl.remoteBundleSha256)) {
+              ctrlChanged = true;
+            }
+            const andrChanged = force ? true : Boolean(andr.changed);
+            const lines = [
+              `app_version=${process.env.APP_VERSION}`,
+              `controlled_node_matrix=${process.env.CONTROLLED_NODE_MATRIX}`,
+              `controlled_node_changed=${String(ctrlChanged)}`,
+              `controlled_node_version=${ctrlChanged ? process.env.APP_VERSION : ctrl.remoteVersion}`,
+              `controlled_node_commit=${ctrlChanged ? (process.env.GITHUB_SHA || "") : ctrl.remoteSourceCommit}`,
+              `controlled_node_input_hash=${ctrl.localHash || ""}`,
+              `controlled_node_bundle_url=${ctrlChanged ? "" : ctrl.remoteBundleUrl}`,
+              `controlled_node_bundle_sha256=${ctrlChanged ? "" : ctrl.remoteBundleSha256}`,
+              `android_changed=${String(andrChanged)}`,
+              `android_input_hash=${andr.localHash || ""}`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
+          '
 
   controlled-node-executables:
     name: Controlled Node Executable (${{ matrix.key }})
-    needs: [release_version]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    needs: [release_version, macos-unit-tests, macos-remote-desktop-tests]
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ${{ matrix.runner }}
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-8 min; the Windows leg may wait up to 250 min for the SDK producer (--wait-seconds 15000), then builds for up to 30).
     timeout-minutes: 330
@@ -1084,29 +1332,25 @@ jobs:
             exit 1
           fi
           KEY_PATH="$RUNNER_TEMP/imcodes-macos-notary.p8"
+          echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
           printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
-          echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Build, sign and describe the aiDesk panel window host
         uses: ./.github/actions/build-aidesk-ui
         with:
           version: ${{ env.IMCODES_BUILD_VERSION }}
           windows-signing-cert-thumbprint: ${{ env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT }}
           windows-signing-cert-sha256: ${{ env.IMCODES_WINDOWS_SIGNING_CERT_SHA256 }}
-      - name: Build controlled-node executable
-        run: npm run build:node-exe
-      - name: Notarize macOS controlled-node executable
+      - name: Build macOS 12+ legacy OpenComputerUse helper
         if: runner.os == 'macOS'
-        env:
-          IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
-          IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          # Apple documents that a standalone binary gets a ticket but cannot
-          # have one stapled to it, so this records the notarization without
-          # claiming an offline-verifiable ticket. Users reach this file through
-          # the install command or the app, neither of which quarantines it.
-          node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-node-macos
+          LEGACY_BIN="$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy"
+          node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+          echo "IMCODES_MACOS_LEGACY_OCU_BINARY=$LEGACY_BIN" >> "$GITHUB_ENV"
+          echo "IMCODES_REQUIRE_MACOS_LEGACY_OCU=1" >> "$GITHUB_ENV"
+      - name: Build controlled-node executable
+        run: npm run build:node-exe
       - name: Prove the signed macOS executable still runs
         if: runner.os == 'macOS'
         run: |
@@ -1116,38 +1360,51 @@ jobs:
           # correct; a binary that signs and notarizes can still die on launch
           # without them, and that failure would otherwise reach users first.
           ./dist-node-exe/imcodes-node-macos --version
-      - name: Build and notarize the aiDesk application bundle
+      - name: Build, sign and notarize the aiDesk application bundle and disk image
         if: runner.os == 'macOS'
         env:
           IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
           IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          # One signed bundle holding every helper that needs a permission, so
-          # macOS attributes Screen Recording and Accessibility to the app the
-          # person chose rather than to whatever launched a helper. Unlike the
-          # bare executable this one CAN carry its notarization ticket, so it
-          # verifies with no network.
-          # Built during `build:node-exe`, before the manifest recorded the
-          # helper archive's hash -- swapping the archive afterwards makes
-          # every consumer reject the set as tampered with.
-          APP="dist-node-exe/aiDesk.to by IM.codes.app"
-          node scripts/macos-release-signing.mjs notarize "$APP"
+          # Overlap standalone binary notarization across the entire APP -> DMG
+          # chain: Apple documents that a standalone binary gets a ticket without
+          # stapling, so it never mutates disk bytes while aiDesk.app is
+          # notarized/stapled first and then packaged into and notarized as a DMG.
+          node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-node-macos &
+          node_notary_pid=$!
+          run_aidesk_app_and_dmg_notarization() {
+            set -euo pipefail
+            # One signed bundle holding every helper that needs a permission, so
+            # macOS attributes Screen Recording and Accessibility to the app the
+            # person chose rather than to whatever launched a helper. Unlike the
+            # bare executable this one CAN carry its notarization ticket, so it
+            # verifies with no network.
+            # Built during `build:node-exe`, before the manifest recorded the
+            # helper archive's hash -- swapping the archive afterwards makes
+            # every consumer reject the set as tampered with.
+            APP="dist-node-exe/aiDesk.to by IM.codes.app"
+            node scripts/macos-release-signing.mjs notarize "$APP"
+            # Built from the app as it now stands, which already carries its own
+            # stapled ticket -- so the app keeps verifying offline after being
+            # dragged out of the image. A disk image rather than a package: both
+            # can be stapled, but one is a drag and the other is a wizard.
+            DMG="$(node scripts/build-aidesk-app.mjs dmg dist-node-exe)"
+            node scripts/macos-release-signing.mjs notarize "$DMG"
+          }
+          fg_rc=0
+          bg_rc=0
+          set +e
+          (run_aidesk_app_and_dmg_notarization)
+          fg_rc=$?
+          wait "$node_notary_pid"
+          bg_rc=$?
+          set -e
           # notarize already staples and validates with bounded CloudKit retries.
-      - name: Build, sign and notarize the aiDesk disk image
-        if: runner.os == 'macOS'
-        env:
-          IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
-          IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
-        run: |
-          set -euo pipefail
-          # Built from the app as it now stands, which already carries its own
-          # stapled ticket -- so the app keeps verifying offline after being
-          # dragged out of the image. A disk image rather than a package: both
-          # can be stapled, but one is a drag and the other is a wizard.
-          DMG="$(node scripts/build-aidesk-app.mjs dmg dist-node-exe)"
-          node scripts/macos-release-signing.mjs notarize "$DMG"
-          # notarize already staples and validates with bounded CloudKit retries.
+          if [ "$fg_rc" -ne 0 ]; then
+            exit "$fg_rc"
+          fi
+          exit "$bg_rc"
       # The macOS remote-desktop components. Without this the image ships a
       # macOS node that can self-upgrade but has no components to fetch: the
       # server answers `remote_desktop_worker_not_built` and macOS remote
@@ -1169,6 +1426,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/libwebrtc-sdk-archives
           key: imcodes-libwebrtc-macos-${{ hashFiles('native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json', 'native/macos-remote-desktop/libwebrtc-sdk-x64.lock.json') }}-v1
+      - name: Restore the pinned Chromium LLVM Intel host toolchain
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chromium-llvm-host-cache
+          key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
+      - name: Install the pinned Chromium LLVM Intel host toolchain
+        if: runner.os == 'macOS'
+        run: >-
+          node scripts/install-chromium-llvm-host-toolchain.mjs
+          --dest "$RUNNER_TEMP/chromium-llvm-host"
+          --cache-dir "$RUNNER_TEMP/chromium-llvm-host-cache"
       - name: Build, sign and notarize the macOS remote-desktop components
         if: runner.os == 'macOS'
         env:
@@ -1181,14 +1450,14 @@ jobs:
           IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
+          download="$RUNNER_TEMP/libwebrtc-sdk-archives"
+          mkdir -p "$download"
           for arch in arm64 x64; do
             lock="native/macos-remote-desktop/libwebrtc-sdk-$arch.lock.json"
             tag="$(node -p "require('./$lock').releaseTag")"
             asset="$(node -p "require('./$lock').assetName")"
             repository="$(node -p "require('./$lock').repository")"
-            download="$RUNNER_TEMP/libwebrtc-sdk-archives"
             sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
-            mkdir -p "$download"
             # Downloaded only on a cache miss. The installer verifies the
             # archive against the lock's digest either way, so a cached file is
             # never trusted for being cached.
@@ -1205,11 +1474,29 @@ jobs:
               --sdk-root "$sdk" \
               --artifact-root "dist-node-exe/remote-desktop-worker/darwin-$arch" \
               --worker-version "$IMCODES_BUILD_VERSION" \
-              --jobs 3
-            # The EXTRACTED tree only: ~850MB each, and the runner still has
-            # packaging and upload to do. The archive stays for the cache.
-            rm -rf "$sdk"
+              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              --jobs 3 \
+              --phase prepare
+            # Reclaim the heavy SDK tree (~850MB each) immediately after compile
+            # while keeping sdk-build.json for finalize toolchain metadata.
+            find "$sdk" -mindepth 1 -maxdepth 1 ! -name 'sdk-build.json' -exec rm -rf {} +
           done
+          notary_pids=()
+          for arch in arm64 x64; do
+            node scripts/build-macos-remote-desktop-release.mjs \
+              --arch "$arch" \
+              --sdk-root "$RUNNER_TEMP/libwebrtc-sdk-$arch" \
+              --artifact-root "dist-node-exe/remote-desktop-worker/darwin-$arch" \
+              --worker-version "$IMCODES_BUILD_VERSION" \
+              --phase finalize &
+            notary_pids+=("$!")
+          done
+          rc=0
+          for pid in "${notary_pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          rm -rf "$RUNNER_TEMP/libwebrtc-sdk-arm64" "$RUNNER_TEMP/libwebrtc-sdk-x64"
+          exit "$rc"
       - name: Verify the macOS remote-desktop component sets
         if: runner.os == 'macOS'
         run: |
@@ -1413,8 +1700,38 @@ jobs:
               HOME_ROOT="$(mktemp -d "${RUNNER_TEMP}/daemon-runtime-home.XXXXXX")"
               tar -xzf "dist-node-exe/daemon-runtime/daemon-runtime-${TARGET}.tar.gz" -C "$SMOKE_ROOT"
               chmod -R a-w "$SMOKE_ROOT"
-              env -i HOME="$HOME_ROOT" IMCODES_HOME="$HOME_ROOT/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
-                "$SMOKE_ROOT/bin/node" "$SMOKE_ROOT/package/dist/src/index.js" --version
+              HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+              HOST_ARCH="$(uname -m)"
+              case "$HOST_ARCH" in
+                x86_64) HOST_ARCH="x64" ;;
+                aarch64|arm64) HOST_ARCH="arm64" ;;
+              esac
+              if [ "$TARGET" = "${HOST_OS}-${HOST_ARCH}" ]; then
+                env -i HOME="$HOME_ROOT" IMCODES_HOME="$HOME_ROOT/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
+                  "$SMOKE_ROOT/bin/node" "$SMOKE_ROOT/package/dist/src/index.js" --version
+              else
+                TARGET_ARCH="${TARGET#darwin-}"
+                EXPECTED_MACHO="$TARGET_ARCH"
+                [ "$EXPECTED_MACHO" = "x64" ] && EXPECTED_MACHO="x86_64"
+                test -f "$SMOKE_ROOT/package/dist/src/index.js"
+                lipo "$SMOKE_ROOT/bin/node" -verify_arch "$EXPECTED_MACHO"
+                lipo -info "$SMOKE_ROOT/bin/node"
+                codesign --verify --strict --verbose=2 "$SMOKE_ROOT/bin/node"
+                if [ -d "$SMOKE_ROOT/package/node_modules/sharp" ]; then
+                  test -d "$SMOKE_ROOT/package/node_modules/@img/sharp-${TARGET}"
+                fi
+                if [ -d "$SMOKE_ROOT/package/node_modules/node-pty" ]; then
+                  test -f "$SMOKE_ROOT/package/node_modules/node-pty/prebuilds/${TARGET}/pty.node"
+                fi
+                while IFS= read -r -d '' bin; do
+                  if lipo -info "$bin" >/dev/null 2>&1; then
+                    lipo "$bin" -verify_arch "$EXPECTED_MACHO"
+                  fi
+                  if [ -n "${IMCODES_MACOS_SIGNING_IDENTITY:-}" ]; then
+                    codesign --verify --strict "$bin"
+                  fi
+                done < <(find "$SMOKE_ROOT/package/node_modules" -type f \( -name '*.node' -o -name '*.dylib' -o -name 'spawn-helper' \) -print0)
+              fi
             ) &
             pids+=("$!")
           done
@@ -1689,6 +2006,8 @@ jobs:
           retention-days: 30
       - name: Remove macOS release-signing material
         if: always() && runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_NOTARY_KEY_PATH: ${{ env.IMCODES_MACOS_NOTARY_KEY_PATH || format('{0}/imcodes-macos-notary.p8', runner.temp) }}
         run: node scripts/macos-release-signing.mjs cleanup
       - name: Remove Windows release-signing material
         if: always() && runner.os == 'Windows'
@@ -1714,7 +2033,7 @@ jobs:
   controlled-node-compat-executable:
     name: Controlled Node Executable (Linux x64 glibc 2.17, headless)
     needs: [release_version]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1741,6 +2060,153 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  controlled-node-edge-executables:
+    name: Edge Controlled-Node Executables (${{ matrix.target }})
+    needs: [release_version, macos-unit-tests, macos-remote-desktop-tests]
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+      IMCODES_REQUIRE_UNIVERSAL: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            artifact: imcodes-edge-linux
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            artifact: imcodes-edge-linux-arm64
+          - target: macos
+            runner: macos-15-intel
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact: imcodes-edge-macos
+          - target: win-x64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            artifact: imcodes-edge.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+          cache: 'npm'
+      - name: Install Linux musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          ./scripts/ci-apt-hardening.sh
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Import Windows release-signing certificate
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          IMCODES_WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.IMCODES_WINDOWS_SIGNING_PFX_BASE64 }}
+          IMCODES_WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.IMCODES_WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_PFX_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_PFX_PASSWORD)) {
+            throw 'Windows release-signing secrets are required.'
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'imcodes-windows-edge-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:IMCODES_WINDOWS_SIGNING_PFX_BASE64))
+          $password = ConvertTo-SecureString $env:IMCODES_WINDOWS_SIGNING_PFX_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          if (-not $certificate -or -not $certificate.HasPrivateKey) { throw 'Imported signing certificate has no private key.' }
+          Remove-Item -LiteralPath $pfxPath -Force
+          $publicCertificatePath = Join-Path $env:RUNNER_TEMP 'imcodes-windows-edge-signing.cer'
+          Export-Certificate -Cert $certificate -FilePath $publicCertificatePath -Force | Out-Null
+          Import-Certificate -FilePath $publicCertificatePath -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Import-Certificate -FilePath $publicCertificatePath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          "IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
+          try { $signerSha256 = [BitConverter]::ToString($sha256.ComputeHash($certificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }
+          "IMCODES_WINDOWS_SIGNING_CERT_SHA256=$signerSha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Import macOS release-signing identity
+        if: runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_SIGNING_P12_BASE64: ${{ secrets.IMCODES_MACOS_SIGNING_P12_BASE64 }}
+          IMCODES_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.IMCODES_MACOS_SIGNING_P12_PASSWORD }}
+          IMCODES_MACOS_KEYCHAIN_PASSWORD: ${{ secrets.IMCODES_MACOS_KEYCHAIN_PASSWORD }}
+          IMCODES_MACOS_TEAM_ID: ${{ secrets.IMCODES_MACOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          IDENTITY="$(node scripts/macos-release-signing.mjs import)"
+          echo "IMCODES_MACOS_SIGNING_IDENTITY=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).sha1))')" >> "$GITHUB_ENV"
+      - name: Write macOS notary API key
+        if: runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_NOTARY_KEY_BASE64: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IMCODES_MACOS_NOTARY_KEY_BASE64:-}" ]; then
+            echo 'macOS notary API key is required.' >&2
+            exit 1
+          fi
+          KEY_PATH="$RUNNER_TEMP/imcodes-macos-notary.p8"
+          echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/ci-npm-ci.sh .
+      - name: Build stripped edge binary + manifest
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
+      - name: Verify and notarize macOS edge executable
+        if: runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
+          IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          codesign --verify --strict --verbose=2 dist-node-exe/imcodes-edge-macos
+          ./dist-node-exe/imcodes-edge-macos --version
+          node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-edge-macos
+      - name: Remove macOS release-signing material
+        if: always() && runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_NOTARY_KEY_PATH: ${{ env.IMCODES_MACOS_NOTARY_KEY_PATH || format('{0}/imcodes-macos-notary.p8', runner.temp) }}
+        run: node scripts/macos-release-signing.mjs cleanup
+      - name: Remove Windows release-signing material
+        if: always() && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $certificatePaths = @()
+          if ($env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT) {
+            $certificatePaths = @(
+              "Cert:\CurrentUser\My\$env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT",
+              "Cert:\LocalMachine\TrustedPeople\$env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT",
+              "Cert:\LocalMachine\TrustedPublisher\$env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT"
+            )
+            $certificatePaths | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }
+          }
+          $materialPaths = @(
+            (Join-Path $env:RUNNER_TEMP 'imcodes-windows-edge-signing.pfx'),
+            (Join-Path $env:RUNNER_TEMP 'imcodes-windows-edge-signing.cer')
+          )
+          $materialPaths | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }
+          $leftovers = @(($certificatePaths + $materialPaths) | Where-Object { Test-Path -LiteralPath $_ })
+          if ($leftovers.Count -gt 0) { throw 'Windows release-signing material cleanup was incomplete.' }
+      - name: Upload edge executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlled-node-edge-${{ matrix.target }}
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
   # ── Build & push Docker image ─────────────────────────────────────────────
 
   docker:
@@ -1748,8 +2214,29 @@ jobs:
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 4 min (2 runs seen); an image build + push).
     timeout-minutes: 45
-    needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, release_version, controlled-node-executables, controlled-node-compat-executable]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, macos-remote-desktop-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, edge-node-tests, release_version, controlled-node-executables, controlled-node-compat-executable, controlled-node-edge-executables]
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && needs.macos-unit-tests.result == 'success'
+      && needs.macos-remote-desktop-tests.result == 'success'
+      && needs.windows-unit-tests.result == 'success'
+      && needs.windows-conpty-tests.result == 'success'
+      && needs.web-tests-unit.result == 'success'
+      && needs.web-tests-components.result == 'success'
+      && needs.web-chat-perf.result == 'success'
+      && needs.server-tests.result == 'success'
+      && needs.server-db-tests.result == 'success'
+      && needs.e2e-tests.result == 'success'
+      && needs.edge-node-tests.result == 'success'
+      && needs.release_version.result == 'success'
+      && (needs.controlled-node-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-executables.result == 'skipped'))
+      && (needs.controlled-node-compat-executable.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-compat-executable.result == 'skipped'))
+      && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
     outputs:
       npm_version: ${{ needs.release_version.outputs.app_version }}
     permissions:
@@ -1757,12 +2244,14 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/im4codes/imcodes
+      CONTROLLED_NODE_RELEASE_TAG: controlled-node-v${{ needs.release_version.outputs.app_version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # full history needed for git rev-list --count
 
       - name: Download controlled-node executables
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: controlled-node-*
@@ -1781,6 +2270,7 @@ jobs:
       # Windows node that runs it, but not on this Linux runner, and giving
       # it +x here is harmless either way).
       - name: Restore executable bits actions/download-artifact drops
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         run: |
           set -euo pipefail
           find server/controlled-node-artifacts -type f \
@@ -1790,6 +2280,7 @@ jobs:
             -exec chmod +x {} +
 
       - name: Verify controlled-node executable set
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -1798,6 +2289,7 @@ jobs:
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
 
       - name: Verify native artifacts came from this exact source revision
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           RELEASE_COMMIT: ${{ github.sha }}
           RELEASE_VERSION: ${{ needs.release_version.outputs.app_version }}
@@ -1850,6 +2342,7 @@ jobs:
       # `remote_desktop_worker_not_built` to a macOS node that upgraded itself
       # expecting to find one.
       - name: Verify remote-desktop worker artifacts for every target
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -1872,6 +2365,7 @@ jobs:
             server/controlled-node-artifacts "$IMCODES_BUILD_VERSION" linux x64
 
       - name: Verify daemon-runtime bundles for every desktop target
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -1884,6 +2378,7 @@ jobs:
           done
 
       - name: Generate controlled-node release artifacts manifest and stage flat release assets
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -1908,6 +2403,129 @@ jobs:
             test -s "dist-controlled-node-release/$f"
           done
           test -s "server/controlled-node-artifacts/desktop-release.manifest.json"
+
+      - name: Package slim controlled-node image bundle
+        id: slim_bundle
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
+        run: |
+          set -euo pipefail
+          BUNDLE_JSON="$(node scripts/controlled-node-image-bundle.mjs package \
+            --artifacts-dir server/controlled-node-artifacts \
+            --out controlled-node-image-bundle.tar.gz)"
+          echo "Packaged slim bundle: $BUNDLE_JSON"
+          BUNDLE_JSON="$BUNDLE_JSON" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(process.env.BUNDLE_JSON);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `bundle_path=${data.bundlePath}`,
+              `bundle_sha256=${data.sha256}`,
+              `bundle_size_bytes=${data.sizeBytes}`,
+            ].join("\n") + "\n");
+          '
+
+      - name: Restore and verify cached controlled-node image bundle
+        if: needs.release_version.outputs.controlled_node_changed == 'false'
+        env:
+          CONTROLLED_NODE_VERSION: ${{ needs.release_version.outputs.controlled_node_version }}
+          CONTROLLED_NODE_COMMIT: ${{ needs.release_version.outputs.controlled_node_commit }}
+          CONTROLLED_NODE_BUNDLE_URL: ${{ needs.release_version.outputs.controlled_node_bundle_url }}
+          CONTROLLED_NODE_BUNDLE_SHA256: ${{ needs.release_version.outputs.controlled_node_bundle_sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+        run: |
+          set -euo pipefail
+          test -n "${CONTROLLED_NODE_VERSION:-}"
+          test -n "${CONTROLLED_NODE_COMMIT:-}"
+          test -n "${CONTROLLED_NODE_BUNDLE_URL:-}"
+          test -n "${CONTROLLED_NODE_BUNDLE_SHA256:-}"
+          bundle_tmp="$(mktemp)"
+          trap 'rm -f "$bundle_tmp"' EXIT
+
+          downloaded=0
+          for attempt in 1 2 3; do
+            if curl -fsSL --max-time 120 "$CONTROLLED_NODE_BUNDLE_URL" -o "$bundle_tmp"; then
+              downloaded=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+
+          if [ "$downloaded" -ne 1 ] \
+            && [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_BUCKET:-}" ] \
+            && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            prefix="${R2_PREFIX#/}"
+            prefix="${prefix%/}"
+            if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+              r2_channel="dev"
+            else
+              r2_channel="master"
+            fi
+            s3_uri="s3://${R2_BUCKET}${prefix:+/${prefix}}/${r2_channel}/meta/controlled-node-image-bundle.tar.gz"
+            for attempt in 1 2 3; do
+              if AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                AWS_DEFAULT_REGION="auto" \
+                aws s3 cp "$s3_uri" "$bundle_tmp" \
+                  --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+                  --no-progress; then
+                downloaded=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * 5))"
+              fi
+            done
+          fi
+
+          if [ "$downloaded" -ne 1 ]; then
+            echo "::error::Failed to download cached controlled-node-image-bundle.tar.gz" >&2
+            exit 1
+          fi
+
+          node scripts/controlled-node-image-bundle.mjs restore \
+            --bundle "$bundle_tmp" \
+            --expected-sha256 "$CONTROLLED_NODE_BUNDLE_SHA256" \
+            --artifacts-dir server/controlled-node-artifacts
+
+          GITHUB_SHA="$CONTROLLED_NODE_COMMIT" \
+          IMCODES_BUILD_VERSION="$CONTROLLED_NODE_VERSION" \
+            node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts \
+            imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
+
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" win32 x64
+          node scripts/aidesk-ui-artifact.mjs verify \
+            server/controlled-node-artifacts/aidesk-local-ui/win32-x64 win32 x64 "$CONTROLLED_NODE_VERSION"
+          test -s server/controlled-node-artifacts/aidesk-local-ui/win32-x64/THIRD-PARTY-NOTICES.txt
+          for arch in arm64 x64; do
+            node scripts/remote-desktop-worker-artifacts.mjs verify \
+              server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" darwin "$arch"
+          done
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" linux x64
+
+          targets=(linux-x64 darwin-arm64 darwin-x64 win32-x64)
+          for target in "${targets[@]}"; do
+            target_os="${target%-*}"
+            target_arch="${target#*-}"
+            node scripts/daemon-runtime-artifacts.mjs verify \
+              "server/controlled-node-artifacts/daemon-runtime/daemon-runtime-${target}.manifest.json" \
+              --expected-version "$CONTROLLED_NODE_VERSION" \
+              --expected-commit "$CONTROLLED_NODE_COMMIT" \
+              --os "$target_os" \
+              --arch "$target_arch" \
+              --manifest-only
+          done
+
+          node scripts/controlled-node-image-bundle.mjs verify-restored \
+            --artifacts-dir server/controlled-node-artifacts \
+            --expected-version "$CONTROLLED_NODE_VERSION" \
+            --expected-commit "$CONTROLLED_NODE_COMMIT"
 
       - name: Get build timestamp
         id: ts
@@ -2001,8 +2619,10 @@ jobs:
             APP_VERSION=${{ needs.release_version.outputs.app_version }}
             SOURCE_COMMIT=${{ github.sha }}
             IMCODES_EMBEDDING_PRELOAD_SOFT_FAIL=1
-          cache-from: type=gha
-          cache-to: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'type=gha,mode=max' || '' }}
+          cache-from: |
+            ${{ github.ref == 'refs/heads/dev' && 'type=gha,scope=docker-dev' || '' }}
+            type=gha
+          cache-to: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'type=gha,mode=max' || (github.ref == 'refs/heads/dev' && 'type=gha,mode=max,scope=docker-dev' || '') }}
           load: true
           push: false
 
@@ -2031,35 +2651,38 @@ jobs:
           # other top-level eval failure surfaces here, before the image ships.
           docker run --rm --entrypoint node imcodes-smoke:test \
             -e "import('./dist/server/src/index.js').then(() => { console.log('OK: image loads cleanly'); process.exit(0); }).catch(e => { console.error('FAIL:', e.message); console.error(e.stack); process.exit(1); })"
-          docker run --rm --entrypoint node imcodes-smoke:test \
+          docker run --rm \
+            -e GITHUB_SHA="${{ needs.release_version.outputs.controlled_node_commit }}" \
+            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
+            --entrypoint node imcodes-smoke:test \
             scripts/node-exe-artifacts.mjs verify-set /app/controlled-node-executables \
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
           docker run --rm --entrypoint test imcodes-smoke:test -s /app/controlled-node-executables/release-artifacts-manifest.json
           docker run --rm --entrypoint node imcodes-smoke:test -e \
-            "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('/app/controlled-node-executables/release-provenance.json','utf8')); if(p.sourceCommit!=='${{ github.sha }}'||p.appVersion!=='${{ needs.release_version.outputs.app_version }}') throw new Error('release provenance mismatch'); console.log('release provenance verified:',p.sourceCommit,p.appVersion)"
+            "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('/app/controlled-node-executables/release-provenance.json','utf8')); if(p.sourceCommit!=='${{ needs.release_version.outputs.controlled_node_commit }}'||p.appVersion!=='${{ needs.release_version.outputs.controlled_node_version }}') throw new Error('release provenance mismatch'); console.log('release provenance verified:',p.sourceCommit,p.appVersion)"
           # Every target, named. This verifier defaults to the WINDOWS target
           # when none is given, so this final gate -- the last check before the
           # image ships -- passed on an image containing no macOS component set
           # at all.
           docker run --rm --entrypoint node imcodes-smoke:test \
             scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" win32 x64
+            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" win32 x64
           for f in aidesk-local-ui.exe aidesk-local-ui.manifest.json THIRD-PARTY-NOTICES.txt; do
             docker run --rm --entrypoint test imcodes-smoke:test -s "/app/controlled-node-executables/aidesk-local-ui/win32-x64/$f"
           done
           for arch in arm64 x64; do
             docker run --rm --entrypoint node imcodes-smoke:test \
               scripts/remote-desktop-worker-artifacts.mjs verify \
-              /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" darwin "$arch"
+              /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"
           done
           # Linux: worker + manifest, exact entries, executable bit, strict manifest, size, sha256 and release version.
           docker run --rm --entrypoint node imcodes-smoke:test \
             scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" linux x64
+            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" linux x64
           # Verify desktop release manifests & daemon-runtime manifests are shipped in image, while full installers & daemon-runtime archives are excluded.
           docker run --rm \
-            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.app_version }}" \
-            -e SOURCE_COMMIT="${{ github.sha }}" \
+            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
+            -e SOURCE_COMMIT="${{ needs.release_version.outputs.controlled_node_commit }}" \
             --entrypoint node imcodes-smoke:test -e "
             const fs = require('node:fs');
             const path = require('node:path');
@@ -2187,18 +2810,9 @@ jobs:
             git push origin "$GIT_TAG"
           fi
 
-      - name: Publish controlled-node artifacts GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: controlled-node-v${{ needs.release_version.outputs.app_version }}
-          name: Controlled Node Artifacts v${{ needs.release_version.outputs.app_version }}
-          files: dist-controlled-node-release/*
-          prerelease: ${{ github.ref == 'refs/heads/dev' }}
-          make_latest: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Sync controlled-node artifacts to R2 (optional)
+        id: controlled_node_r2
+        if: ${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
@@ -2229,6 +2843,155 @@ jobs:
           aws configure set default.s3.max_concurrent_requests 4
           R2_CHANNEL="$r2_channel" DIST_DIR="dist-controlled-node-release" node scripts/publish-controlled-node-r2.mjs
 
+      - name: Upload controlled-node slim image bundle and metadata to R2 (optional)
+        id: controlled_node_meta_r2
+        if: ${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          INPUT_HASH: ${{ needs.release_version.outputs.controlled_node_input_hash }}
+          RELEASE_VERSION: ${{ needs.release_version.outputs.app_version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          BUNDLE_PATH: ${{ steps.slim_bundle.outputs.bundle_path }}
+          BUNDLE_SHA256: ${{ steps.slim_bundle.outputs.bundle_sha256 }}
+          BUNDLE_SIZE_BYTES: ${{ steps.slim_bundle.outputs.bundle_size_bytes }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "Optional R2 secrets not configured; skipping controlled-node meta R2 upload."
+            exit 0
+          fi
+          prefix="${R2_PREFIX#/}"
+          prefix="${prefix%/}"
+          if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+            r2_channel="dev"
+          else
+            r2_channel="master"
+          fi
+          meta_file="$(mktemp)"
+          aws_config_file="$(mktemp)"
+          trap 'rm -f "$meta_file" "$aws_config_file"' EXIT
+          R2_CHANNEL="$r2_channel" META_FILE="$meta_file" node -e '
+            const fs = require("node:fs");
+            const meta = {
+              schemaVersion: 1,
+              channel: process.env.R2_CHANNEL,
+              inputHash: process.env.INPUT_HASH,
+              version: process.env.RELEASE_VERSION,
+              sourceCommit: process.env.SOURCE_COMMIT,
+              bundleFilename: "controlled-node-image-bundle.tar.gz",
+              bundleSha256: process.env.BUNDLE_SHA256,
+              bundleSizeBytes: Number(process.env.BUNDLE_SIZE_BYTES),
+              updatedAt: new Date().toISOString(),
+            };
+            fs.writeFileSync(process.env.META_FILE, JSON.stringify(meta, null, 2) + "\n");
+          '
+          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
+          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
+          export AWS_CONFIG_FILE="$aws_config_file"
+          aws configure set default.s3.multipart_threshold 100MB
+          aws configure set default.s3.multipart_chunksize 64MB
+          aws configure set default.s3.max_concurrent_requests 4
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          meta_prefix="${prefix:+${prefix}/}${r2_channel}/meta"
+          for pair in "${BUNDLE_PATH}:${meta_prefix}/controlled-node-image-bundle.tar.gz" "${meta_file}:${meta_prefix}/controlled-node-meta.json"; do
+            local_file="${pair%%:*}"
+            remote_key="${pair#*:}"
+            s3_uri="s3://${R2_BUCKET}/${remote_key}"
+            uploaded=0
+            for attempt in 1 2 3; do
+              if AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                AWS_DEFAULT_REGION="auto" \
+                aws s3 cp "$local_file" "$s3_uri" \
+                  --cache-control "no-cache, max-age=0, must-revalidate" \
+                  --endpoint-url "$endpoint" \
+                  --no-progress; then
+                uploaded=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * ${R2_SYNC_RETRY_DELAY_SECONDS:-5}))"
+              fi
+            done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "Failed to upload ${remote_key} after 3 attempts" >&2
+              exit 1
+            fi
+            expected_size="$(wc -c < "$local_file" | tr -d '[:space:]')"
+            actual_size="$(AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+              AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+              AWS_DEFAULT_REGION="auto" \
+              aws s3api head-object \
+                --bucket "$R2_BUCKET" \
+                --key "$remote_key" \
+                --endpoint-url "$endpoint" \
+                --query ContentLength \
+                --output text)"
+            if [ "$actual_size" != "$expected_size" ]; then
+              echo "R2 head-object size mismatch for ${remote_key}: expected=${expected_size} actual=${actual_size}" >&2
+              exit 1
+            fi
+          done
+
+      # A failure in either publishing destination should not block the other.
+      - name: Publish controlled-node artifacts GitHub Release
+        id: controlled_node_release
+        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.CONTROLLED_NODE_RELEASE_TAG }}
+          name: Controlled Node Artifacts v${{ needs.release_version.outputs.app_version }}
+          draft: true
+          prerelease: ${{ github.ref == 'refs/heads/dev' }}
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload and verify controlled-node GitHub Release assets
+        if: ${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.controlled_node_release.outputs.id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          assets=(dist-controlled-node-release/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No staged controlled-node release assets found." >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [ ! -f "$asset" ]; then
+              echo "Expected a flat release asset: $asset" >&2
+              exit 1
+            fi
+            for attempt in 1 2 3; do
+              if gh release upload "$CONTROLLED_NODE_RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "Release asset upload failed after $attempt attempts: $asset" >&2
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
+          done
+
+          uploaded_names="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | .name')"
+          for asset in "${assets[@]}"; do
+            if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded_names"; then
+              echo "Missing uploaded release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          echo "Verified ${#assets[@]} controlled-node release assets."
+          gh release edit "$CONTROLLED_NODE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+
   # ── Android APK Build ────────────────────────────────────────────────────
 
   android-release:
@@ -2239,7 +3002,7 @@ jobs:
     needs: [lint, typecheck, secret-scan, unit-tests, web-tests-unit, web-tests-components, server-tests, e2e-tests, release_version]
     if: >-
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')
-      && (github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch' || needs.release_version.outputs.android_changed == 'true')
+      && (github.event_name == 'workflow_dispatch' || needs.release_version.outputs.android_changed == 'true')
     permissions:
       contents: write
     env:
@@ -2332,6 +3095,8 @@ jobs:
           npx cap sync android
           (
             cd android
+            # Gate both release flavors on native speech lifecycle/permission tests.
+            ../../scripts/ci-retry.sh 2 180 ./gradlew :imcodes-streaming-speech:testDebugUnitTest --stacktrace
             for attempt in 1 2 3; do
               extra_flag=""
               if [ "$attempt" -gt 1 ]; then
@@ -2464,6 +3229,7 @@ jobs:
           R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
           ANDROID_TAG: ${{ steps.version.outputs.tag }}
           ANDROID_BRANCH: ${{ github.ref_name }}
+          ANDROID_INPUT_HASH: ${{ needs.release_version.outputs.android_input_hash }}
         run: |
           set -euo pipefail
           if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
@@ -2485,13 +3251,22 @@ jobs:
                 sizeBytes: b.length,
               };
             };
-            const versionLine = fs.readFileSync("web/android/app/build.gradle", "utf8")
+            const buildGradle = fs.readFileSync("web/android/app/build.gradle", "utf8");
+            const versionLine = buildGradle
               .split("\n").find((l) => l.includes("versionName")) || "";
             const m = versionLine.match(/"([^"]+)"/);
+            const versionCodeLine = buildGradle
+              .split("\n").find((l) => /\bversionCode\s+\d+/.test(l)) || "";
+            const codeMatch = versionCodeLine.match(/\bversionCode\s+(\d+)/);
+            const parsedVersionCode = codeMatch ? Number(codeMatch[1]) : undefined;
+            const rawInputHash = (process.env.ANDROID_INPUT_HASH || "").trim();
+            const resolvedInputHash = /^[0-9a-f]{64}$/i.test(rawInputHash) ? rawInputHash.toLowerCase() : undefined;
             const manifest = {
               schemaVersion: 1,
               tag: process.env.ANDROID_TAG,
               version: m ? m[1] : process.env.ANDROID_TAG,
+              ...(Number.isSafeInteger(parsedVersionCode) && parsedVersionCode > 0 ? { versionCode: parsedVersionCode } : {}),
+              ...(resolvedInputHash ? { inputHash: resolvedInputHash } : {}),
               branch: process.env.ANDROID_BRANCH,
               updatedAt: new Date().toISOString(),
               files: {

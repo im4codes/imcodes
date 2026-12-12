@@ -18,9 +18,12 @@ import {
   resetDaemonUpgradePublicationGateForTest,
 } from '../src/ws/daemon-upgrade-publication-gate.js';
 import * as dbQueries from '../src/db/queries.js';
+import { pushStreamHub } from '../src/services/push-stream-hub.js';
+import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_MSG } from '../../shared/remote-desktop-login-screen.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
 import {
   P2P_BRIDGE_ERROR_CODES,
@@ -56,6 +59,12 @@ import {
   CONTROLLED_NODE_WORKER_REFRESH_MSG,
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
 } from '../../shared/controlled-node-worker-refresh.js';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+} from '../../shared/controlled-node-abi.js';
 import { listControlledMachines } from '../src/routes/machines.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTION,
@@ -64,6 +73,7 @@ import {
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
 } from '../../shared/direct-file-transfer.js';
 import {
+  CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS,
   CONTROLLED_NODE_UPGRADE_STAGGER_MAX_MS,
   controlledNodeUpgradeStaggerMs,
   DAEMON_UPGRADE_BLOCKED_ACK_DISPOSITION,
@@ -97,11 +107,14 @@ import {
 import { CONTROLLED_NODE_OS_LINUX, CONTROLLED_NODE_OS_WIN, type ControlledNodeOs } from '../../shared/controlled-node-artifacts.js';
 import { CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY } from '../../shared/controlled-node-service.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
 } from '../../shared/remote-desktop-install.js';
 import {
+  REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_CONSENT_MSG,
+  REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
   REMOTE_DESKTOP_NODE_CONTEXT_MSG,
   type RemoteDesktopConsentRequest,
@@ -109,8 +122,11 @@ import {
 import {
   REMOTE_DESKTOP_ACCESS_MODE,
   REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_LIMITS,
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_STATE,
+  REMOTE_DESKTOP_TERMINAL_REASON,
 } from '../../shared/remote-desktop.js';
 import {
   LEGACY_WINDOWS_UPGRADE_RESCUE_READY_PREFIX,
@@ -246,23 +262,35 @@ function makeDb(
   ownerUserId?: string,
   controlledUpgrade?: { status: string; target: string | null; reason?: string | null },
   nodeId?: string | null,
+  abiProfile?: unknown,
 ) {
   const db = {
-    queryOne: async () => ({
-      token_hash: tokenHash, owner_status: 'active',
-      node_role: nodeRole,
-      revoked_at: null,
-      os,
-      ...(nodeId !== undefined ? { node_id: nodeId } : {}),
-      ...(ownerUserId ? { user_id: ownerUserId } : {}),
-      ...(controlledUpgrade
-        ? {
-          controlled_upgrade_status: controlledUpgrade.status,
-          controlled_upgrade_target_version: controlledUpgrade.target,
-          controlled_upgrade_reason: controlledUpgrade.reason ?? null,
-        }
-        : {}),
-    }),
+    queryOne: async (sql?: string, params: unknown[] = []) => {
+      if (sql?.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        return {
+          id: params[0],
+          server_id: params[1],
+          transport_config: typeof params[19] === 'string' ? JSON.parse(params[19]) : {},
+          updated_at: Number(params[14] ?? 1000),
+        };
+      }
+      return {
+        token_hash: tokenHash, owner_status: 'active',
+        node_role: nodeRole,
+        revoked_at: null,
+        os,
+        ...(abiProfile !== undefined ? { abi_profile: abiProfile } : {}),
+        ...(nodeId !== undefined ? { node_id: nodeId } : {}),
+        ...(ownerUserId ? { user_id: ownerUserId } : {}),
+        ...(controlledUpgrade
+          ? {
+            controlled_upgrade_status: controlledUpgrade.status,
+            controlled_upgrade_target_version: controlledUpgrade.target,
+            controlled_upgrade_reason: controlledUpgrade.reason ?? null,
+          }
+          : {}),
+      };
+    },
     query: async () => [],
     execute: async () => ({ changes: 1 }),
     exec: async () => {},
@@ -772,6 +800,416 @@ describe('WsBridge', () => {
           expect(await ackAfterHeartbeat(makeDb('valid-hash', 'full', null))).not.toHaveProperty('serverUrls');
         });
       });
+
+      describe('edge ABI profile authentication and heartbeat_ack echo', () => {
+        it('authenticates an edge controlled node and echoes abiProfile in heartbeat_ack', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          bridge.handleDaemonConnection(
+            ws as never,
+            makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(false);
+          expect(bridge.isDaemonConnected()).toBe(true);
+          ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+          await flushAsync();
+          const acks = ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+          expect(acks[acks.length - 1]).toMatchObject({
+            type: 'heartbeat_ack',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            nodeId: '9909368908',
+            serverId,
+          });
+        });
+
+        it.each([
+          CONTROLLED_NODE_ABI_MODERN,
+          CONTROLLED_NODE_ABI_GLIBC217,
+          null,
+        ])('promotes %j DB abi_profile to edge when node authenticates as edge', async (stored) => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', stored);
+          const executeSpy = vi.spyOn(mockDb, 'execute');
+          bridge.handleDaemonConnection(
+            ws as never,
+            mockDb,
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(false);
+          expect(bridge.isDaemonConnected()).toBe(true);
+          expect(executeSpy).toHaveBeenCalledWith(
+            expect.stringContaining('UPDATE servers'),
+            [
+              serverId,
+              CONTROLLED_NODE_ABI_EDGE,
+              'controlled',
+              CONTROLLED_NODE_ABI_MODERN,
+              CONTROLLED_NODE_ABI_GLIBC217,
+            ],
+          );
+          ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+          await flushAsync();
+          const acks = ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+          expect(acks[acks.length - 1]).toMatchObject({
+            type: 'heartbeat_ack',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            nodeId: '9909368908',
+            serverId,
+          });
+        });
+
+        it.each([
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: undefined },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_MODERN },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_GLIBC217 },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: 'unknown' },
+          { stored: CONTROLLED_NODE_ABI_MODERN, advertised: CONTROLLED_NODE_ABI_GLIBC217 },
+          { stored: CONTROLLED_NODE_ABI_GLIBC217, advertised: CONTROLLED_NODE_ABI_MODERN },
+        ])('rejects downgraded or incompatible ABI profile %j with 4002 abi_profile_mismatch', async ({ stored, advertised }) => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          bridge.handleDaemonConnection(
+            ws as never,
+            makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', stored),
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            ...(advertised !== undefined ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: advertised } : {}),
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('abi_profile_mismatch');
+        });
+
+        it('does not promote DB abi_profile when controlled capabilities validation fails on an edge auth frame', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          const executeSpy = vi.spyOn(mockDb, 'execute');
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: 'not-an-array',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('invalid_capabilities');
+          const abiUpdates = executeSpy.mock.calls.filter(([sql]) => String(sql).includes('abi_profile'));
+          expect(abiUpdates).toHaveLength(0);
+        });
+
+        it('rejects edge promotion when guarded DB update matches 0 rows and fresh row is still modern/revoked', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          mockDb.execute = async () => ({ changes: 0 });
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('abi_profile_mismatch');
+          expect(bridge.isDaemonConnected()).toBe(false);
+        });
+
+        it('closes cleanly with 1011 auth_error without mutating bridge state when DB edge promotion throws', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          mockDb.execute = async () => {
+            throw new Error('pg_connection_lost');
+          };
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(1011);
+          expect(ws.closeReason).toBe('auth_error');
+          expect(bridge.isDaemonConnected()).toBe(false);
+        });
+
+        it('keeps durable abi_profile and admitted socket consistent across overlapping edge promotion and replacement auths', async () => {
+          const createSharedStatefulDb = (initialAbi: string, overrideExecute?: (sql: string, params: unknown[], defaultExec: () => Promise<{ changes: number }>) => Promise<{ changes: number }>) => {
+            let persistedAbi = initialAbi;
+            const db = {
+              queryOne: async <T>(sql: string, params: unknown[] = []) =>
+                makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).queryOne<T>(sql, params),
+              query: async <T>(sql: string, params: unknown[] = []) =>
+                makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).query<T>(sql, params),
+              execute: async (sql: string, params: unknown[] = []) => {
+                const runDefault = async () => {
+                  if (sql.includes('abi_profile = $2') && typeof params[1] === 'string') {
+                    persistedAbi = params[1];
+                  }
+                  return makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).execute(sql, params);
+                };
+                if (overrideExecute && sql.includes('abi_profile = $2')) {
+                  return overrideExecute(sql, params, runDefault);
+                }
+                return runDefault();
+              },
+              getPersistedAbi: () => persistedAbi,
+            };
+            return db;
+          };
+
+          // Case 1: overlapping edge promotion commits -> superseded modern replacement cannot stay admitted
+          {
+            const caseServerId = `${serverId}-commit`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            const ws3 = new MockWs();
+            let releasePromotion!: () => void;
+            let promotionRunner!: () => Promise<{ changes: number }>;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, (_sql, _params, runDefault) => {
+              promotionRunner = runDefault;
+              return new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => {
+                  void promotionRunner().then(resolve);
+                };
+              });
+            });
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_EDGE);
+            expect(ws2.closed).toBe(true);
+            expect(ws2.closeCode).toBe(4002);
+            expect(ws2.closeReason).toBe('abi_profile_mismatch');
+            expect(bridge.isDaemonConnected()).toBe(false);
+
+            bridge.handleDaemonConnection(ws3 as never, sharedDb as never, {} as never);
+            ws3.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws3.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws3.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 2: overlapping edge promotion returns 0 rows -> modern replacement stays admitted and DB stays legacy
+          {
+            const caseServerId = `${serverId}-zero-rows`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let releasePromotion!: () => void;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, () =>
+              new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => resolve({ changes: 0 });
+              }),
+            );
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_MODERN);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws2.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws2.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            expect(acks[acks.length - 1][CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBeUndefined();
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 3: overlapping edge promotion rejects -> modern replacement still stays admitted and DB stays legacy
+          {
+            const caseServerId = `${serverId}-reject`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let rejectPromotion!: (err: Error) => void;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, () =>
+              new Promise<{ changes: number }>((_resolve, reject) => {
+                rejectPromotion = reject;
+              }),
+            );
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            rejectPromotion(new Error('transient promotion write failure'));
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_MODERN);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 4: overlapping edge + edge stays admitted as edge
+          {
+            const caseServerId = `${serverId}-edge-edge`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let releasePromotion!: () => void;
+            let promotionRunner!: () => Promise<{ changes: number }>;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, (_sql, _params, runDefault) => {
+              promotionRunner = runDefault;
+              return new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => {
+                  void promotionRunner().then(resolve);
+                };
+              });
+            });
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_EDGE);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws2.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws2.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            WsBridge.getAll().delete(caseServerId);
+          }
+        });
+      });
     });
 
     it('sends an exact generation-bound worker repair request to an installable controlled node', async () => {
@@ -804,6 +1242,86 @@ describe('WsBridge', () => {
         type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE,
         daemonGeneration: bridge.daemonConnectionGeneration(),
       });
+    });
+
+    it('returns already_configuring without sending duplicate REQUEST when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY', async () => {
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(
+        ws as never,
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_WIN),
+        {} as never,
+      );
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+      }));
+      await flushAsync();
+
+      const beforeCount = ws.sentStrings.length;
+      const result = bridge.tryInstallControlledNodeRemoteDesktopWorker(
+        bridge.daemonConnectionGeneration(),
+      );
+      expect(result).toBe('already_configuring');
+      expect(ws.sentStrings.length).toBe(beforeCount);
+
+      // Once live connection transitions to ready (not_installable), tryInstall returns 'not_installable'.
+      const readyWs = new MockWs();
+      bridge.handleDaemonConnection(
+        readyWs as never,
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_WIN),
+        {} as never,
+      );
+      readyWs.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }));
+      await flushAsync();
+      expect(bridge.tryInstallControlledNodeRemoteDesktopWorker(
+        bridge.daemonConnectionGeneration(),
+      )).toBe('not_installable');
+    });
+
+    it('backfills controlledCapabilities on the next throttled heartbeat after a single auth heartbeat DB write failure', async () => {
+      const baseDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX);
+      let updateCalls = 0;
+      const recordedCapabilityWrites: unknown[] = [];
+      const db = {
+        ...baseDb,
+        execute: async (sql: string, params?: unknown[]) => {
+          if (sql.includes('UPDATE servers') && sql.includes('controlled_capabilities')) {
+            updateCalls += 1;
+            if (updateCalls === 1) {
+              throw new Error('transient db write failure');
+            }
+            recordedCapabilityWrites.push(params);
+          }
+          return { changes: 1 };
+        },
+      } as unknown as import('../src/db/client.js').Database;
+
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, db, {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      }));
+      await flushAsync();
+      expect(updateCalls).toBe(1);
+      expect(recordedCapabilityWrites).toHaveLength(0);
+
+      // Subsequent plain heartbeat without capabilities must backfill the current generation's capabilities.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', seq: 1 }));
+      await flushAsync();
+      expect(updateCalls).toBe(2);
+      expect(recordedCapabilityWrites).toHaveLength(1);
     });
 
     it('sends an exact generation-bound independent worker refresh request', async () => {
@@ -1135,17 +1653,80 @@ describe('WsBridge', () => {
       }));
     });
 
+    it('bounds persisted offline upgrading status by reconnect window and prefers newer workerRefresh by recordedAt', async () => {
+      const now = 1_700_000_000_000;
+      const baseRow = {
+        user_id: 'test-user',
+        ref_name: 'worker',
+        display_name: 'worker',
+        status: 'offline',
+        exec_enabled: true,
+        os: CONTROLLED_NODE_OS_LINUX,
+        daemon_version: '2026.9.1',
+        auto_unlock_configured: false,
+        revoked_at: null,
+        access_role: 'owner',
+        access_expires_at: null,
+        controlled_capabilities: [],
+        controlled_upgrade_status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING,
+        controlled_upgrade_target_version: '2026.10.0',
+        controlled_upgrade_reason: null,
+        controlled_worker_refresh_attempt_id: 'attempt-db-new',
+        controlled_worker_refresh_phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+        controlled_worker_refresh_installed_version: null,
+        controlled_worker_refresh_target_version: '2026.10.1',
+        controlled_worker_refresh_artifact_sha256: null,
+        controlled_worker_refresh_reason: 'worker_failed',
+        controlled_worker_refresh_recorded_at: now - 5_000,
+        node_role: 'controlled',
+        host_server_id: null,
+        remote_desktop_host_id: null,
+        team_ids: [],
+        team_names: [],
+      };
+      const listDb = {
+        query: async () => [
+          {
+            id: `${serverId}-fresh`,
+            node_id: '1234567891',
+            last_heartbeat_at: now - 30_000,
+            ...baseRow,
+          },
+          {
+            id: `${serverId}-expired`,
+            node_id: '1234567892',
+            last_heartbeat_at: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+            ...baseRow,
+          },
+        ],
+      } as unknown as import('../src/db/client.js').Database;
+
+      const listed = await listControlledMachines(listDb, 'test-user', now);
+      const fresh = listed.machines.find((m) => m.serverId === `${serverId}-fresh`)!;
+      const expired = listed.machines.find((m) => m.serverId === `${serverId}-expired`)!;
+      expect(fresh.upgradeStatus).toBe(CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING);
+      expect(fresh.lastSeenMs).toBe(now - 30_000);
+      expect(expired.upgradeStatus).toBeUndefined();
+      expect(expired.workerRefresh).toEqual(expect.objectContaining({
+        attemptId: 'attempt-db-new',
+        phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+        recordedAt: now - 5_000,
+      }));
+    });
+
     const STAGGER_MS = CONTROLLED_NODE_UPGRADE_STAGGER_MAX_MS;
     const upgradeFrames = (ws: MockWs) => ws.sentStrings.filter((msg) => msg.includes('"type":"daemon.upgrade"'));
     const authControlled = async (
       ws: MockWs,
       daemonVersion = '0.1.2',
       db = makeDb('valid-hash', 'controlled'),
+      abiProfile?: string,
     ) => {
       WsBridge.get(serverId).handleDaemonConnection(ws as never, db, {} as never);
       ws.emit('message', JSON.stringify({
         type: 'auth', serverId, token: 'my-token', daemonVersion,
         capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        ...(abiProfile !== undefined ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
       }));
       await flushAsync();
     };
@@ -1346,6 +1927,34 @@ describe('WsBridge', () => {
       }
     });
 
+    it('sends daemon.upgrade_blocked_ack for controlled-node failure receipts without failureId while ignoring soft deferrals', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.7.1234-dev.5';
+      const ws = new MockWs();
+      await authControlled(ws);
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+
+      const ackFrames = () => ws.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .filter((m) => m.type === DAEMON_MSG.UPGRADE_BLOCKED_ACK);
+
+      // Soft deferral (`session_busy`) must not spuriously ACK a prior failed record
+      ws.emit('message', JSON.stringify({
+        type: DAEMON_MSG.UPGRADE_BLOCKED, reason: 'session_busy', targetVersion: process.env.APP_VERSION,
+      }));
+      await flushAsync();
+      expect(ackFrames()).toHaveLength(0);
+
+      // Real failure receipt without failureId must be ACKed so edge clears replay state
+      ws.emit('message', JSON.stringify({
+        type: DAEMON_MSG.UPGRADE_BLOCKED, reason: 'version_probe_failed', targetVersion: process.env.APP_VERSION,
+      }));
+      await flushAsync();
+      expect(ackFrames()).toEqual([
+        { type: DAEMON_MSG.UPGRADE_BLOCKED_ACK, disposition: 'accepted' },
+      ]);
+    });
+
     it('does not auto-upgrade a controlled node when the explicit deployment opt-out is set', async () => {
       vi.useFakeTimers();
       process.env.APP_VERSION = '2026.7.1234-dev.5';
@@ -1408,6 +2017,272 @@ describe('WsBridge', () => {
       await flushAsync();
       expect(ws.sentStrings.some((message) => message.includes('\"type\":\"daemon.upgrade\"'))).toBe(true);
       expect(ws.sentStrings.some((message) => message.includes('\"type\":\"machine.exec\"'))).toBe(false);
+    });
+
+    it('holds auto daemon.upgrade on edge controlled nodes until first heartbeat_ack (delayed-heartbeat 2026.12.8622-dev.7616 scenario)', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+
+      // Stagger timer fires before the node sends its delayed 5s heartbeat.
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(0);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'pending_offline',
+        targetVersion: process.env.APP_VERSION,
+        source: 'auto',
+      });
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // Node sends its first heartbeat: heartbeat_ack MUST be sent strictly before daemon.upgrade.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'sent',
+        targetVersion: process.env.APP_VERSION,
+      });
+      expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // Subsequent periodic heartbeats in the same generation must NOT flush redundantly.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(1);
+    });
+
+    it('holds manual requestDaemonUpgrade on edge controlled nodes until heartbeat_ack and ignores failed ack sends', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+
+      const manual = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(manual.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+      expect(upgradeFrames(ws)).toHaveLength(0);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // If sending heartbeat_ack throws, acked generation must NOT advance.
+      const origSend = ws.send.bind(ws);
+      let failOnce = true;
+      ws.send = ((data: string) => {
+        if (failOnce && data.includes('"type":"heartbeat_ack"')) {
+          failOnce = false;
+          throw new Error('socket send failed');
+        }
+        origSend(data);
+      }) as typeof ws.send;
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(0);
+
+      // Next heartbeat succeeds -> sends heartbeat_ack before flushing manual daemon.upgrade.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'sent',
+        source: 'manual',
+        targetVersion: process.env.APP_VERSION,
+      });
+    });
+
+    it('handles early heartbeat during async handleAuth on edge nodes without hanging', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+
+      // Queue an offline manual upgrade before the edge node reconnects.
+      const offlineReq = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(offlineReq.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+
+      let resolveContextQuery!: (value: unknown) => void;
+      const contextQueryPromise = new Promise((resolve) => {
+        resolveContextQuery = resolve;
+      });
+      const db = {
+        queryOne: async (sql?: string) => {
+          if (sql?.includes('FROM remote_desktop_host_endpoints')) {
+            return await contextQueryPromise;
+          }
+          return {
+            token_hash: 'valid-hash',
+            owner_status: 'active',
+            node_role: 'controlled',
+            revoked_at: null,
+            os: CONTROLLED_NODE_OS_LINUX,
+            abi_profile: CONTROLLED_NODE_ABI_EDGE,
+            node_id: '9909368908',
+          };
+        },
+        query: async () => [],
+        execute: async () => ({ changes: 1 }),
+        exec: async () => {},
+        transaction: async <T>(fn: (tx: import('../src/db/client.js').Database) => Promise<T>) => fn(db as unknown as import('../src/db/client.js').Database),
+        close: () => {},
+      } as unknown as import('../src/db/client.js').Database;
+
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, db, {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        daemonVersion: '2026.12.8622-dev.7616',
+        capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+      }));
+      await flushAsync();
+
+      // Early heartbeat arrives after credentialPromise resolves while authPromise is still awaiting contextQueryPromise.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      expect(ws.sentStrings.some((raw) => raw.includes('"type":"heartbeat_ack"'))).toBe(true);
+      expect(upgradeFrames(ws)).toHaveLength(0);
+
+      // Auth finishes -> pending manual upgrade flushes cleanly without needing a second heartbeat.
+      resolveContextQuery(null);
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+    });
+
+    it('handles immediate post-auth heartbeat on edge nodes and resets ack gating across reconnects', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const edgeDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE);
+      const browserWs = new MockWs();
+      bridge.handleBrowserConnection(browserWs as never, 'test-user', edgeDb);
+
+      // Generation 1: immediate heartbeat right after auth -> heartbeat_ack precedes daemon.upgrade.
+      const ws1 = new MockWs();
+      await authControlled(ws1, '2026.12.8622-dev.7616', edgeDb, CONTROLLED_NODE_ABI_EDGE);
+      ws1.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+
+      const gen1Types = ws1.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      expect(gen1Types.indexOf('heartbeat_ack')).toBeGreaterThanOrEqual(0);
+      expect(gen1Types.indexOf('daemon.upgrade')).toBeGreaterThan(gen1Types.indexOf('heartbeat_ack'));
+      expect(upgradeFrames(ws1)).toHaveLength(1);
+
+      // Disconnect and immediately reconnect on Generation 2 on the same WsBridge instance:
+      // Generation 2 MUST reset/ignore Generation 1's heartbeat_ack and still gate upgrades.
+      ws1.emit('close');
+      expect(bridge).toBe(WsBridge.get(serverId));
+      const ws2 = new MockWs();
+      await authControlled(ws2, '2026.12.8622-dev.7616', edgeDb, CONTROLLED_NODE_ABI_EDGE);
+      await flushAsync();
+      expect(bridge.isAuthenticated).toBe(true);
+
+      const gen2Manual = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(gen2Manual.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+      expect(upgradeFrames(ws2)).toHaveLength(0);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+      });
+
+      ws2.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      const gen2Types = ws2.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      expect(gen2Types.indexOf('heartbeat_ack')).toBeGreaterThanOrEqual(0);
+      expect(gen2Types.indexOf('daemon.upgrade')).toBeGreaterThan(gen2Types.indexOf('heartbeat_ack'));
+      expect(upgradeFrames(ws2)).toHaveLength(1);
+    });
+
+    it.each([
+      CONTROLLED_NODE_ABI_MODERN,
+      CONTROLLED_NODE_ABI_GLIBC217,
+    ])('does not delay daemon.upgrade waiting for heartbeat_ack on TS controlled node (%s)', async (abiProfile) => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', abiProfile),
+        abiProfile,
+      );
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({ status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING });
+    });
+
+    it('does not delay manual daemon.upgrade waiting for heartbeat_ack on a FULL daemon', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      markDaemonUpgradeTargetVersionPublishedForTest(process.env.APP_VERSION);
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'full'), {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        daemonVersion: '2026.12.8622-dev.7616',
+      }));
+      await flushAsync();
+      ws.emit('message', JSON.stringify({ type: 'session_list', sessions: [] }));
+      await flushAsync();
+
+      const res = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(res.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.SENT);
+      expect(upgradeFrames(ws)).toHaveLength(1);
     });
 
     it('keeps a controlled node online when it advertises a bounded future capability', async () => {
@@ -1931,6 +2806,72 @@ describe('WsBridge', () => {
         expect(frames(reconnected).filter((frame) => frame.source === 'auto')).toHaveLength(1);
       });
 
+      it('unlatches AUTO_UPGRADE_DISABLED on the same connection when live stats report autoUpgradeEnabled: true', async () => {
+        boot();
+        const ws = new MockWs();
+        await authFull(ws);
+        await advance(FIRST_SEND);
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+
+        await blocked(ws, DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED, { disabledBy: 'config' });
+        expect(autoView()).toMatchObject({ status: 'deferred', reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED });
+
+        // Steady disabled telemetry keeps the latch closed and asks nothing.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 1,
+          autoUpgradeEnabled: false,
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+
+        // Live toggle back on (`imcodes config auto-upgrade on`): same connection unlatches and re-asks.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 2,
+          autoUpgradeEnabled: true,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(2);
+        expect(autoView()).toMatchObject({ status: 'upgrading', targetVersion: TARGET });
+
+        // Steady subsequent stats frames with autoUpgradeEnabled: true do NOT re-trigger once unlatched.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 3,
+          autoUpgradeEnabled: true,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(2);
+      });
+
+      it('keeps legacy daemons (omitting autoUpgradeEnabled) latched until reconnect and respects server env disable', async () => {
+        boot();
+        const ws = new MockWs();
+        await authFull(ws);
+        await advance(FIRST_SEND);
+        await blocked(ws, DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED, { disabledBy: 'config' });
+
+        // Legacy stats frame without autoUpgradeEnabled leaves the per-connection latch intact.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 1,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+        expect(autoView()).toMatchObject({ status: 'deferred', reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED });
+
+        // Even if stats report autoUpgradeEnabled: true later, server-side IMCODES_DISABLE_AUTO_UPGRADE still blocks auto.
+        process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+        try {
+          ws.emit('message', JSON.stringify({
+            type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 2,
+            autoUpgradeEnabled: true,
+          }));
+          await flushAsync();
+          expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+        } finally {
+          delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+        }
+      });
+
       it('an automatic gate receipt is shown on the card, not toasted; a manual one is relayed', async () => {
         boot();
         const browser = new MockWs();
@@ -2024,6 +2965,445 @@ describe('WsBridge', () => {
         WsBridge.get(serverId).requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
         expect(frames(ws).length).toBeGreaterThan(0);
         for (const frame of frames(ws)) expect(frame).not.toHaveProperty('force');
+      });
+
+      it('defers FULL and CONTROLLED upgrades while Remote Desktop has an active session and flushes cleanly when RD ends (even < 60s)', async () => {
+        // 1) Controlled node: auto + manual (even force:true) defer while RD is active, then flush on RD idle.
+        boot();
+        const ctrlWs = new MockWs();
+        await authControlled(ctrlWs);
+        const bridgeCtrl = WsBridge.get(serverId);
+        const routerCtrl = (bridgeCtrl as unknown as { remoteDesktopRouter: { routesBySession: Map<string, unknown>; hooks: { onIdle?: () => void } } }).remoteDesktopRouter;
+        routerCtrl.routesBySession.set('rd_ctrl_1', {
+          requestId: 'req_1', sessionId: 'rd_ctrl_1', capabilityHash: Buffer.alloc(32),
+          negotiationTimer: setTimeout(() => {}, 60_000),
+          absoluteTimer: setTimeout(() => {}, 60_000),
+          leaseTimer: setTimeout(() => {}, 60_000),
+          renewalTimer: setInterval(() => {}, 60_000),
+          browserReconnectTimer: null,
+        });
+
+        await advance(FIRST_SEND);
+        expect(frames(ctrlWs)).toHaveLength(0);
+        expect(bridgeCtrl.daemonUpgradeStatus().upgrade).toMatchObject({
+          status: 'pending_offline',
+          targetVersion: TARGET,
+        });
+        expect(bridgeCtrl.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: true }))
+          .toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+        expect(frames(ctrlWs)).toHaveLength(0);
+
+        // Clean up active RD route -> onIdle flushes immediately.
+        const ctrlRoute = routerCtrl.routesBySession.get('rd_ctrl_1') as {
+          negotiationTimer: ReturnType<typeof setTimeout>;
+          absoluteTimer: ReturnType<typeof setTimeout>;
+          leaseTimer: ReturnType<typeof setTimeout>;
+          renewalTimer: ReturnType<typeof setInterval>;
+        };
+        clearTimeout(ctrlRoute.negotiationTimer);
+        clearTimeout(ctrlRoute.absoluteTimer);
+        clearTimeout(ctrlRoute.leaseTimer);
+        clearInterval(ctrlRoute.renewalTimer);
+        routerCtrl.routesBySession.delete('rd_ctrl_1');
+        routerCtrl.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(ctrlWs)).toHaveLength(1);
+        expect(frames(ctrlWs)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+
+        // 2) FULL daemon: auto & non-forced manual defer while RD active, flush after < 60s RD session when no retry timer exists; forced manual still proceeds.
+        WsBridge.getAll().clear();
+        boot();
+        const fullWs = new MockWs();
+        await authFull(fullWs);
+        const bridgeFull = WsBridge.get(serverId);
+        const routerFull = (bridgeFull as unknown as { remoteDesktopRouter: { pendingGuestBySocket: Map<unknown, unknown>; hooks: { onIdle?: () => void } } }).remoteDesktopRouter;
+        const guestWs = new MockWs();
+        routerFull.pendingGuestBySocket.set(guestWs, { sessionId: 'guest_pending_1' });
+
+        // Simulate a prior attempt 10s ago (inside 60s) with NO retry timer (server held it, not daemon UPGRADE_BLOCKED).
+        (bridgeFull as unknown as { autoUpgradeLastAttemptAt: number | null }).autoUpgradeLastAttemptAt = Date.now() - 10_000;
+        await advance(FIRST_SEND);
+        expect(frames(fullWs)).toHaveLength(0);
+        expect(bridgeFull.daemonUpgradeStatus().autoUpgrade).toMatchObject({
+          status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+        });
+        // Non-forced manual also defers while RD pending guest exists; source:auto cannot masquerade as force.
+        expect(bridgeFull.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: false }))
+          .toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+        expect(frames(fullWs)).toHaveLength(0);
+
+        // Short RD session (< 60s) finishes -> flushes immediately without waiting 60s because no retry timer existed.
+        routerFull.pendingGuestBySocket.delete(guestWs);
+        routerFull.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(fullWs)).toHaveLength(1);
+
+        // Re-test explicit force:true on FULL daemon while RD is active (manual force stays allowed).
+        const guestWs2 = new MockWs();
+        routerFull.pendingGuestBySocket.set(guestWs2, { sessionId: 'guest_pending_2' });
+        const forcedRes = bridgeFull.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: true });
+        expect(forcedRes.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.SENT);
+        expect(frames(fullWs)).toHaveLength(2);
+      });
+
+      it('holds queued upgrade across re-auth when daemon reports activeRemoteDesktopRoutes before RESUME, and recovers once TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        // Queue a manual upgrade while daemon is offline.
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        const cap = 'R'.repeat(43);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+          activeRemoteDesktopRoutes: [{
+            sessionId: 'reattach_bridge_01',
+            requestId: 'req_reattach_1234',
+            capability: cap,
+            expiresAt: Date.now() + 60_000,
+            leaseExpiresAt: Date.now() + 30_000,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            peerConnected: true,
+          }],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(0);
+
+        // Matching TERMINAL before RESUME -> reattachable candidate removed and upgrade flushes once!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: 'req_reattach_1234',
+          sessionId: 'reattach_bridge_01',
+          capability: cap,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(ws)).toHaveLength(1);
+        expect(frames(ws)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('unblocks deferred upgrade once an idle redeemed guest admission expires on an open socket', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const ws = new MockWs();
+        const bridge = WsBridge.get(serverId);
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // consume initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            hooks: { redeemGuestBootstrap?: unknown; allocateRouteGeneration?: unknown };
+            redeemGuestBootstrap: (s: unknown, p: unknown, ip?: string) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        const capSocket = new MockWs();
+        router.hooks.redeemGuestBootstrap = async () => ({
+          sessionId: 'guest_idle_expire_01',
+          routeGeneration: 9,
+          registryAuthority: { actorSource: 'node_password', actorAuditId: 'pw-1', sessionAuditId: 's', passwordGeneration: 1 },
+          actor: {
+            source: 'node_password',
+            auditId: 'pw-1',
+            hostId: 'host-1',
+            endpointGeneration: 1,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: 0,
+            publicNodeId: '1234567890',
+          },
+        });
+        router.hooks.allocateRouteGeneration = async () => 9;
+        expect(await router.redeemGuestBootstrap(capSocket, {
+          ticket: 'A'.repeat(43),
+          browserKeyThumbprint: 'B'.repeat(43),
+          signature: 'C'.repeat(86),
+        }, '203.0.113.10')).toBe(true);
+
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('holds deferred upgrade across attended guest consent wait (> 45s, < 60s) and flushes once consent fails', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const ws = new MockWs();
+        const bridge = WsBridge.get(serverId);
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // consume initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            hooks: {
+              redeemGuestBootstrap?: unknown;
+              allocateRouteGeneration?: unknown;
+              requestAttendedConsent?: unknown;
+            };
+            redeemGuestBootstrap: (s: unknown, p: unknown, ip?: string) => Promise<boolean>;
+            handleGuestBrowser: (s: unknown, msg: unknown) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        const capSocket = new MockWs();
+        let resolveConsent!: (outcome: 'approved' | 'denied' | 'timeout' | 'cancelled' | 'unavailable') => void;
+        router.hooks.redeemGuestBootstrap = async () => ({
+          sessionId: 'guest_attended_bridge_01',
+          routeGeneration: 10,
+          registryAuthority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          actor: {
+            source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+            auditId: 'lnk-1',
+            hostId: 'host-1',
+            endpointGeneration: 1,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: Date.now() + 10 * 60_000,
+            browserKeyThumbprint: 'B'.repeat(43),
+          },
+        });
+        router.hooks.allocateRouteGeneration = async () => 10;
+        router.hooks.requestAttendedConsent = () => new Promise((resolve) => { resolveConsent = resolve; });
+
+        expect(await router.redeemGuestBootstrap(capSocket, {
+          ticket: 'A'.repeat(43),
+          browserKeyThumbprint: 'B'.repeat(43),
+          signature: 'C'.repeat(86),
+        }, '203.0.113.10')).toBe(true);
+        const startPromise = router.handleGuestBrowser(capSocket, {
+          type: REMOTE_DESKTOP_MSG.START,
+          protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+          requestId: 'bridge_attended_req_01',
+        });
+        await flushAsync();
+
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        // Advance past 45s negotiation timeout while still within 60s consent deadline -> still held!
+        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+        expect(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS).toBeGreaterThan(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+
+        // Consent denied -> releases RD active state and flushes manual upgrade once!
+        resolveConsent('denied');
+        await startPromise;
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('holds deferred upgrade after online stopAll(EXECUTION_DISABLED) on reattachableRoutes until TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        const cap = 'T'.repeat(43);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+          activeRemoteDesktopRoutes: [{
+            sessionId: 'stopall_bridge_01',
+            requestId: 'stopall_req_12345',
+            capability: cap,
+            expiresAt: Date.now() + 60_000,
+            leaseExpiresAt: Date.now() + 30_000,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            peerConnected: true,
+          }],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(0);
+
+        // Online kill switch (stopAllRemoteDesktop(EXECUTION_DISABLED)) sends STOP and keeps upgrade held until TERMINAL!
+        bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        const sentMessages = ws.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+        expect(sentMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === 'stopall_bridge_01')).toHaveLength(1);
+        expect(frames(ws)).toHaveLength(0);
+
+        // TERMINAL arrives -> clears terminating entry and flushes deferred upgrade ONCE!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: 'stopall_req_12345',
+          sessionId: 'stopall_bridge_01',
+          capability: cap,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames(ws)).toHaveLength(1);
+        expect(frames(ws)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('holds deferred upgrade on admitted DIRECT route across dropSocket + online stopAll(EXECUTION_DISABLED) until TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            dropSocket: (socket: unknown) => void;
+            handleDaemon: (msg: unknown, gen: number) => boolean;
+            hooks: {
+              featureEnabled?: () => boolean;
+              iceServers?: (userId: string) => { iceServers: string[] };
+              resolveAccess?: unknown;
+              allocateRouteGeneration?: unknown;
+            };
+            routeRegistry: {
+              reserve: (db: unknown, input: { routeGeneration: number }) => Promise<unknown>;
+              activate: () => Promise<void>;
+              close: () => Promise<void>;
+            };
+            handleBrowser: (socket: unknown, userId: string, msg: unknown) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        router.hooks.featureEnabled = () => true;
+        router.hooks.iceServers = () => ({ iceServers: ['stun:stun.example.test:3478'] });
+        router.hooks.resolveAccess = async () => ({
+          id: serverId,
+          user_id: 'owner-1',
+          ref_name: 'win-ctrl',
+          display_name: 'Windows',
+          status: 'online',
+          last_heartbeat_at: Date.now(),
+          os: null,
+          node_role: 'full',
+          exec_enabled: false,
+          revoked_at: null,
+          access_role: 'owner',
+          access_expires_at: null,
+          access_source: 'owner',
+          exec_granted: false,
+          controlled_capabilities: null,
+        });
+        router.hooks.allocateRouteGeneration = async () => 11;
+        router.routeRegistry = {
+          reserve: async (_db, input) => ({
+            hostId: 'host-1',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: 'account' },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        };
+
+        const browserWs = new MockWs();
+        await router.handleBrowser(browserWs, 'owner-1', {
+          type: REMOTE_DESKTOP_MSG.START,
+          protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+          requestId: 'direct_stopall_req1',
+        });
+        const prepareMsg = ws.sentStrings
+          .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+          .find((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE) as { sessionId: string; capability: string; requestId: string };
+        expect(prepareMsg).toBeDefined();
+
+        router.handleDaemon({
+          type: REMOTE_DESKTOP_MSG.STATUS,
+          requestId: prepareMsg.requestId,
+          sessionId: prepareMsg.sessionId,
+          capability: prepareMsg.capability,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          route: 'direct',
+          peerConnected: true,
+          dataChannelsReady: true,
+          mediaStarted: true,
+          firstFramePresented: true,
+          inputEnabled: true,
+        }, 1);
+        router.dropSocket(browserWs);
+
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        // Online revocation: sends STOP, yet holds upgrade deferral until TERMINAL arrives.
+        bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ws.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+          .filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === prepareMsg.sessionId)).toHaveLength(1);
+        expect(frames(ws)).toHaveLength(1);
+
+        // Daemon confirms worker terminated -> flushes deferred upgrade ONCE!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: prepareMsg.requestId,
+          sessionId: prepareMsg.sessionId,
+          capability: prepareMsg.capability,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
       });
     });
 
@@ -2495,6 +3875,48 @@ describe('WsBridge', () => {
         expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(1);
       });
 
+      it('does not trigger legacy Windows rescue or legacy latch restart while Remote Desktop is active, then resumes on idle', async () => {
+        const bridge = WsBridge.get(serverId);
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: { pendingGuestBySocket: Map<unknown, unknown>; hooks: { onIdle?: () => void } };
+        }).remoteDesktopRouter;
+        const guestWs1 = new MockWs();
+        router.pendingGuestBySocket.set(guestWs1, { sessionId: 'rd_legacy_1' });
+
+        // 1) Rescue preparation must NOT start while RD is active.
+        const ws = await connectLegacyNode(bridge);
+        expect(execFrames(ws, 'upgrade-rescue-')).toHaveLength(0);
+        expect(upgradeFrames(ws)).toHaveLength(0);
+
+        // Ending RD triggers rescue preparation -> upgrade -> latch block.
+        router.pendingGuestBySocket.delete(guestWs1);
+        router.hooks.onIdle?.();
+        await vi.advanceTimersByTimeAsync(0);
+        await flushAsync();
+        const [rescue] = execFrames(ws, 'upgrade-rescue-');
+        expect(rescue).toBeTruthy();
+        await answerExec(ws, rescue!, LEGACY_WINDOWS_UPGRADE_RESCUE_READY_PREFIX);
+        expect(upgradeFrames(ws)).toHaveLength(1);
+
+        // 2) Once rescue IS prepared, if RD is active when ALREADY_IN_PROGRESS arrives,
+        // ensureLegacyWindowsUpgradeRestart must NOT send upgrade-restart- until RD ends!
+        const guestWs2 = new MockWs();
+        router.pendingGuestBySocket.set(guestWs2, { sessionId: 'rd_legacy_2' });
+        ws.emit('message', JSON.stringify({ type: DAEMON_MSG.UPGRADE_BLOCKED, reason: DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(10_000);
+        await flushAsync();
+        expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(0);
+
+        // Ending RD replays ensureLegacyWindowsUpgradeRestart cleanly.
+        router.pendingGuestBySocket.delete(guestWs2);
+        router.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(10_000);
+        await flushAsync();
+        expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(1);
+      });
+
       it('does not arm latch rescue when a modern Windows node reports already_in_progress shortly after manual supersede during an active download', async () => {
         const bridge = WsBridge.get(serverId);
         const ws = await connectLegacyNode(bridge, [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY]);
@@ -2644,6 +4066,13 @@ describe('WsBridge', () => {
         serverId,
         token: 'my-token',
         daemonVersion: '2026.7.3157-dev.3556',
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: serverId,
+        helloEpoch: 1,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
       }));
       daemonWs.emit('message', JSON.stringify({
         type: DAEMON_MSG.UPGRADE_BLOCKED,
@@ -3161,21 +4590,28 @@ describe('WsBridge', () => {
       }>((resolve) => {
         resolveReplacementAuth = resolve;
       });
+      const baseReplacementDb = makeDb('valid-hash');
       const replacementDb = {
-        queryOne: () => replacementQuery,
-        query: async () => [],
-        execute: async () => ({ changes: 1 }),
-        exec: async () => {},
-        transaction: async <T>(fn: (tx: import('../src/db/client.js').Database) => Promise<T>) =>
-          fn(replacementDb as unknown as import('../src/db/client.js').Database),
-        close: () => {},
+        ...baseReplacementDb,
+        queryOne: (sql: string, params?: unknown[]) => (
+          sql.includes('FROM servers') ? replacementQuery : baseReplacementDb.queryOne(sql, params)
+        ),
       } as unknown as import('../src/db/client.js').Database;
       const replacementWs = new MockWs();
-      bridge.handleDaemonConnection(replacementWs as never, replacementDb, {} as never);
+      bridge.handleDaemonConnection(replacementWs as never, replacementDb, {
+        JWT_SIGNING_KEY: 'bridge-test-signing-key',
+      } as never);
       replacementWs.emit('message', JSON.stringify({
         type: 'auth',
         serverId,
         token: 'my-token',
+      }));
+      replacementWs.emit('message', JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: serverId,
+        helloEpoch: 1,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
       }));
       await flushAsync();
 
@@ -3697,6 +5133,19 @@ describe('WsBridge', () => {
 
       expect(daemonWs.sentStrings.some((s) => s.includes('daemon.upgrade'))).toBe(false);
       expect(browserWs.sentStrings.some((s) => s.includes('server_only_command') && s.includes('r1'))).toBe(true);
+    });
+
+    it('rejects browser forged supervisor_defaults.changed commands', async () => {
+      const { daemonWs, browserWs } = await setupBridge();
+      browserWs.emit('message', JSON.stringify({
+        type: 'supervisor_defaults.changed',
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+        requestId: 'r-sup-1',
+      }));
+      await flushAsync();
+
+      expect(daemonWs.sentStrings.some((s) => s.includes('supervisor_defaults.changed'))).toBe(false);
+      expect(browserWs.sentStrings.some((s) => s.includes('server_only_command') && s.includes('r-sup-1'))).toBe(true);
     });
 
     it('rejects browser raw server.delete commands', async () => {
@@ -5810,8 +7259,17 @@ describe('WsBridge', () => {
 
     it('infers transport runtime for sdk subsession.sync payloads that omit runtimeType', async () => {
       const executeCalls: unknown[][] = [];
-      const db = makeDb('valid-hash') as unknown as {
+      const baseDb = makeDb('valid-hash');
+      const db = baseDb as unknown as {
+        queryOne: (sql: string, params?: unknown[]) => Promise<unknown>;
         execute: (sql: string, params: unknown[]) => Promise<{ changes: number }>;
+      };
+      const origQueryOne = db.queryOne.bind(db);
+      db.queryOne = async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions')) {
+          executeCalls.push(params);
+        }
+        return origQueryOne(sql, params);
       };
       db.execute = async (_sql: string, params: unknown[]) => {
         executeCalls.push(params);
@@ -7527,6 +8985,72 @@ describe('WsBridge', () => {
       expect(dispatchPush).not.toHaveBeenCalled();
     });
 
+    it('does not push or record Live Activity pending questions for stale or suppressPush ask.question timeline events', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+
+      // 1. Stale ask.question beyond PUSH_TIMELINE_EVENT_MAX_AGE_MS
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-stale-ask',
+          ts: Date.now() - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 1_000,
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-stale-ask',
+            questions: [{ header: 'Old', question: 'Stale prompt?' }],
+          },
+        },
+      }));
+      // 2. Explicitly push-suppressed ask.question (e.g. history replay) even with fresh ts
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-suppressed-ask',
+          ts: Date.now(),
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-suppressed-ask',
+            questions: [{ header: 'Replay', question: 'Replayed prompt?' }],
+            [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).not.toHaveBeenCalled();
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+      // 3. Legacy daemon ask.question omitting `ts` continues to push and record Live Activity wait
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-legacy-fresh-ask',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-legacy-fresh-ask',
+            questions: [{ header: 'Live', question: 'Approve legacy fresh prompt?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(dispatchPush).mock.calls[0]?.[0]?.data).toMatchObject({
+        session: 'deck_cd_brain',
+        type: 'ask.question',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_cd_brain',
+          questions: [expect.objectContaining({ header: 'Live', question: 'Approve legacy fresh prompt?' })],
+        }),
+      ]);
+    });
+
     it('uses lastText as push body for session.idle', async () => {
       const { dispatchPush } = await import('../src/routes/push.js');
       const { daemonWs } = await setupPushBridge();
@@ -7741,6 +9265,65 @@ describe('WsBridge', () => {
       expect(dispatchPush).not.toHaveBeenCalled();
     });
 
+    it('dispatches push with suppression flags when mobile client is connected but SSE subscriber is active', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+
+      // Subscribe an active SSE push stream for withoutFcm delivery
+      const unsubscribe = pushStreamHub.subscribe('user-1', {
+        send: () => true,
+        close: () => {},
+      });
+
+      try {
+        // Connect a mobile browser
+        const mobileWs = new MockWs();
+        bridge.handleBrowserConnection(mobileWs as never, 'user-1', makePushDb('valid-hash'), true);
+
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session.idle', session: 'deck_cd_brain', lastText: 'SSE push needed.',
+        }));
+        await flushAsync();
+
+        expect(dispatchPush).toHaveBeenCalledTimes(1);
+        const callArgs = vi.mocked(dispatchPush).mock.calls[0][0];
+        expect(callArgs).toMatchObject({
+          userId: 'user-1',
+          suppressTokenPush: true,
+          suppressDesktopPush: true,
+          suppressStreamPush: false,
+        });
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it('dispatches push with suppression flags when mobile client is connected and PG is listening', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+      const pgSpy = vi.spyOn(globalTaskHub, 'isPgListening').mockReturnValue(true);
+
+      try {
+        const mobileWs = new MockWs();
+        bridge.handleBrowserConnection(mobileWs as never, 'user-1', makePushDb('valid-hash'), true);
+
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session.idle', session: 'deck_cd_brain', lastText: 'PG push needed.',
+        }));
+        await flushAsync();
+
+        expect(dispatchPush).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(dispatchPush).mock.calls[0][0]).toMatchObject({
+          userId: 'user-1',
+          suppressTokenPush: true,
+          suppressDesktopPush: true,
+          suppressStreamPush: false,
+        });
+      } finally {
+        pgSpy.mockRestore();
+      }
+    });
+
     it('sends push when only desktop browser is connected', async () => {
       const { dispatchPush } = await import('../src/routes/push.js');
       const { bridge, daemonWs } = await setupPushBridge();
@@ -7755,6 +9338,111 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(dispatchPush).toHaveBeenCalled();
+    });
+
+    it('delivers ask.question when mobile socket is connected without suppressTokenPush and with preserveIosTokenPushOnMobileForeground', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+
+      // 1. Mobile WS only (no desktop, no SSE, no PG) -> ask.question MUST still dispatch without suppressTokenPush
+      const mobileWs = new MockWs();
+      bridge.handleBrowserConnection(mobileWs as never, 'user-1', makePushDb('valid-hash'), true);
+
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-ask-mobile-fg-1',
+          ts: Date.now(),
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'toolu_mob_1',
+            questions: [{ question: 'Approve staging deploy?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(1);
+      const mobOnlyPayload = vi.mocked(dispatchPush).mock.calls[0]![0];
+      expect(mobOnlyPayload).toMatchObject({
+        userId: 'user-1',
+        suppressDesktopPush: true,
+        suppressStreamPush: false,
+        preserveIosTokenPushOnMobileForeground: true,
+      });
+      expect(mobOnlyPayload.suppressTokenPush).toBeUndefined();
+
+      // 2. Mobile WS + desktop WS (and SSE/PG) -> still omits suppressTokenPush and keeps preserveIosTokenPushOnMobileForeground: true
+      const desktopWs = new MockWs();
+      bridge.handleBrowserConnection(desktopWs as never, 'user-1', makePushDb('valid-hash'), false);
+      const unsubscribe = pushStreamHub.subscribe('user-1', { send: () => true, close: () => {} });
+      const pgSpy = vi.spyOn(globalTaskHub, 'isPgListening').mockReturnValue(true);
+      try {
+        daemonWs.emit('message', JSON.stringify({
+          type: 'timeline.event',
+          event: {
+            sessionId: 'deck_cd_brain',
+            eventId: 'evt-ask-mobile-fg-2',
+            ts: Date.now() + 1,
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_mob_2',
+              questions: [{ question: 'Approve production deploy?' }],
+            },
+          },
+        }));
+        await flushAsync();
+
+        expect(dispatchPush).toHaveBeenCalledTimes(2);
+        const mobAndDeskPayload = vi.mocked(dispatchPush).mock.calls[1]![0];
+        expect(mobAndDeskPayload.suppressTokenPush).toBeUndefined();
+        expect(mobAndDeskPayload.suppressDesktopPush).toBeUndefined();
+        expect(mobAndDeskPayload.preserveIosTokenPushOnMobileForeground).toBe(true);
+
+        // 3. Auto-created sub-session ask.question is STILL suppressed even with mobile WS connected
+        daemonWs.emit('message', JSON.stringify({
+          type: 'timeline.event',
+          event: {
+            sessionId: 'deck_sub_pair_auto_1',
+            eventId: 'evt-ask-auto-suppressed',
+            ts: Date.now() + 2,
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_auto_sub',
+              questions: [{ question: 'Should stay suppressed' }],
+            },
+          },
+        }));
+        await flushAsync();
+        expect(dispatchPush).toHaveBeenCalledTimes(2);
+      } finally {
+        pgSpy.mockRestore();
+        unsubscribe();
+      }
+
+      // 4. Desktop-only (no mobile WS) -> ask.question omits preserveIosTokenPushOnMobileForeground
+      mobileWs.emit('close');
+      await flushAsync();
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-ask-desktop-only',
+          ts: Date.now() + 3,
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'toolu_desk_1',
+            questions: [{ question: 'Approve desktop prompt?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(3);
+      const desktopOnlyPayload = vi.mocked(dispatchPush).mock.calls[2]![0];
+      expect(desktopOnlyPayload.suppressTokenPush).toBeUndefined();
+      expect(desktopOnlyPayload.preserveIosTokenPushOnMobileForeground).toBeUndefined();
     });
   });
 
@@ -8520,7 +10208,29 @@ describe('WsBridge', () => {
     it('updates the exact execution row when executionId is provided', async () => {
       const execSpy = vi.fn(async () => ({ changes: 1 }));
       const db = {
-        queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active' }),
+        queryOne: async (sql: string) => {
+          if (sql.includes('FROM cron_jobs')) {
+            return {
+              id: 'job-1',
+              status: 'active',
+              next_run_at: null,
+              expires_at: null,
+              completion_policy: 'recurring',
+            };
+          }
+          if (sql.includes('FROM cron_executions')) {
+            return {
+              id: 'exec-1',
+              status: 'dispatched',
+              detail: null,
+              created_at: Date.now(),
+              trigger_kind: 'scheduled',
+              receipt_state: 'awaiting_receipt',
+              occurrence_meta: JSON.stringify({ isFinalOccurrence: false }),
+            };
+          }
+          return { token_hash: 'valid-hash', owner_status: 'active' };
+        },
         query: async () => [],
         execute: execSpy,
         exec: async () => {},
@@ -8542,10 +10252,13 @@ describe('WsBridge', () => {
       }));
       await flushAsync();
 
-      expect(execSpy).toHaveBeenCalledWith(
-        'UPDATE cron_executions SET detail = $1, status = $2 WHERE id = $4 AND job_id = $5 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $3)',
-        ['busy', 'skipped_busy', serverId, 'exec-1', 'job-1'],
+      const cronUpdateCall = execSpy.mock.calls.find(
+        ([sql]) => typeof sql === 'string' && sql.includes('UPDATE cron_executions'),
       );
+      expect(cronUpdateCall?.[0]).toContain("SET status = 'skipped_busy'");
+      expect(cronUpdateCall?.[0]).toContain('WHERE id = $2');
+      expect(cronUpdateCall?.[0]).toContain("AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')");
+      expect(cronUpdateCall?.[1]).toEqual(['busy', 'exec-1', 'job-1']);
     });
 
     it('collapses cumulative streaming snapshots sent by an older daemon before persistence', async () => {
@@ -8573,9 +10286,53 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(execSpy).toHaveBeenCalledWith(
-        'UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2)',
+        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')",
         ['主人开始今日任务执行并检查结果完成。', serverId, 'exec-stream', 'job-stream'],
       );
+      expect(execSpy).toHaveBeenCalledWith(
+        expect.stringContaining('SET receipt_state = $1'),
+        ['confirmed', 'exec-stream', 'job-stream'],
+      );
+    });
+
+    it('sendCronDispatchNow refuses throwing socket, closed socket, and generation mismatch without queuing into WsBridge reconnect queue', async () => {
+      const db = {
+        queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active' }),
+        query: async () => [],
+        execute: async () => ({ changes: 1 }),
+        exec: async () => {},
+        close: () => {},
+      } as unknown as import('../src/db/client.js').Database;
+
+      const bridge = WsBridge.get(serverId);
+      const daemonWs = new MockWs();
+      bridge.handleDaemonConnection(daemonWs as never, db, {} as never);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+      await flushAsync();
+      daemonWs.sent.length = 0;
+
+      const gen = bridge.daemonConnectionGeneration();
+
+      // 1. Wrong generation rejected without sending or queuing
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e1' }), gen + 99)).toBe(false);
+      expect(daemonWs.sent).toHaveLength(0);
+
+      // 2. Throwing socket.send rejected without queuing
+      const origSend = daemonWs.send.bind(daemonWs);
+      daemonWs.send = () => { throw new Error('EPIPE'); };
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e1' }), gen)).toBe(false);
+      daemonWs.send = origSend;
+
+      // 3. Disconnected socket rejected without queuing
+      daemonWs.readyState = 3; // CLOSED
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e2' }))).toBe(false);
+
+      // Reconnect fresh healthy socket -> verify ZERO stale queued cron.dispatch frames replayed!
+      const freshWs = new MockWs();
+      bridge.handleDaemonConnection(freshWs as never, db, {} as never);
+      freshWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+      await flushAsync();
+      expect(freshWs.sentStrings.filter((s) => s.includes('cron.dispatch'))).toHaveLength(0);
     });
   });
 

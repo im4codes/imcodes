@@ -24,17 +24,31 @@ import { getAuthenticatedCapabilityOwner } from '../capability/capability-author
 import { selectStartupMemoryForBootstrap } from '../context/memory-recall-client.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import {
-  STARTUP_PROJECT_MEMORY_HEADER,
-  STARTUP_SKILL_INDEX_HEADER,
+  buildStartupCloudSkillDocsText,
   buildStartupProjectMemoryText,
   formatRelatedPastWorkSummary,
+  renderStartupManagedSkillsText,
 } from '../../shared/memory-recall-format.js';
+import type { CloudSkillDocIndexResponse, CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
+import {
+  computeCloudSkillDocsAuthorityDigest,
+  fetchCloudSkillDocsIndex,
+  readCloudSkillDocsCacheEpoch,
+} from '../daemon/cloud-docs-mcp-client.js';
+import { readProcessSharedMachineAuthority } from '../daemon/shared-machine-authority-context.js';
+import { getSession } from '../store/session-store.js';
 import { isMemoryScope } from '../../shared/memory-scope.js';
 import { registerMemoryShortRef } from '../context/memory-short-ref.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import { projectionOwnerCache } from '../daemon/memory-projection-owner-cache.js';
 import { matchesContextConsumerNamespace } from '../../shared/actionable-consumer-scope.js';
 import { isMemoryInjectionEnabled } from '../context/memory-injection-toggle.js';
+import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
+import {
+  createSharedMemoryAclSignal,
+  getSharedMemoryAclEpoch,
+  isEnterpriseSharedScope,
+} from '../daemon/shared-context-acl-state.js';
 
 export interface TransportContextBootstrapInput {
   projectDir?: string;
@@ -48,6 +62,11 @@ export interface TransportContextBootstrapInput {
   transportConfig?: Record<string, unknown> | null;
   /** When true, skip the expensive startup-memory build step entirely. */
   startupMemoryAlreadyInjected?: boolean;
+  /** Independent of `startupMemoryAlreadyInjected`: skip Cloud Skill Docs fetch/injection
+   *  once already delivered for this provider conversation. */
+  cloudSkillDocsAlreadyDelivered?: boolean;
+  /** True only when the target provider isolates per-actor turn history across turns. */
+  actorHistoryIsolated?: boolean;
   /**
    * Called as soon as the namespace is known — before any context-store call (freshness,
    * memory-injection toggle, startup memory). A launch that has to give up on the full
@@ -122,11 +141,13 @@ export async function resolveTransportContextBootstrap(
   input: TransportContextBootstrapInput,
 ): Promise<TransportContextBootstrap> {
   const projectDir = input.projectDir?.trim();
+  const cloudDocsDelivered = input.cloudSkillDocsAlreadyDelivered === true;
+  const actorHistoryIsolated = input.actorHistoryIsolated === true;
   const explicitNamespace = parseExplicitContextNamespace(input.transportConfig);
   if (explicitNamespace) {
     return await buildBootstrapResult(explicitNamespace, {
       diagnostics: ['namespace:explicit'],
-    }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+    }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered, actorHistoryIsolated);
   }
 
   let originUrl: string | null | undefined;
@@ -137,7 +158,7 @@ export async function resolveTransportContextBootstrap(
       originUrl = null;
     }
   }
-  const canonical = repositoryIdentityService.resolve({
+  const canonical = await repositoryIdentityService.resolveAsync({
     cwd: projectDir,
     originUrl,
   });
@@ -153,7 +174,7 @@ export async function resolveTransportContextBootstrap(
             remoteProcessedFreshness: resolved.remoteProcessedFreshness,
             retryExhausted: resolved.retryExhausted,
             sharedPolicyOverride: resolved.sharedPolicyOverride,
-          }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+          }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered, actorHistoryIsolated);
         }
         const personalNamespace: ContextNamespace = {
           scope: 'personal',
@@ -163,7 +184,7 @@ export async function resolveTransportContextBootstrap(
           diagnostics: ['namespace:server-personal-fallback', ...(resolved?.diagnostics ?? [])],
           remoteProcessedFreshness: resolved?.remoteProcessedFreshness,
           retryExhausted: resolved?.retryExhausted,
-        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered, actorHistoryIsolated);
       } catch {
         const personalNamespace: ContextNamespace = {
           scope: 'personal',
@@ -171,7 +192,7 @@ export async function resolveTransportContextBootstrap(
         };
         return await buildBootstrapResult(personalNamespace, {
           diagnostics: ['namespace:server-resolution-failed', 'namespace:git-origin'],
-        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered, actorHistoryIsolated);
       }
     }
   }
@@ -182,7 +203,7 @@ export async function resolveTransportContextBootstrap(
   };
   return await buildBootstrapResult(fallbackNamespace, {
     diagnostics: [`namespace:${canonical.kind}`],
-  }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+  }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered, actorHistoryIsolated);
 }
 
 async function buildBootstrapResult(
@@ -195,6 +216,8 @@ async function buildBootstrapResult(
   serverId?: string,
   trustedOwnerId?: string,
   onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+  cloudSkillDocsAlreadyDelivered = false,
+  actorHistoryIsolated = false,
 ): Promise<TransportContextBootstrap> {
   try {
     onNamespaceResolved?.({ namespace, ...extras, diagnostics: [...(extras.diagnostics ?? [])] });
@@ -207,21 +230,31 @@ async function buildBootstrapResult(
   // managedSkillsOnly path also serves a namespace that has auto-injection of
   // recent history/related memory turned off via `memory_injection_set` —
   // managed Skills are a different, still-wanted concept and stay injected.
-  const memoryInjectionEnabled = await isMemoryInjectionEnabled(namespace).catch(() => true);
+  const daemonMemoryEnabled = isMemoryDaemonEnabled();
+  const memoryInjectionEnabled = daemonMemoryEnabled
+    ? await isMemoryInjectionEnabled(namespace).catch(() => true)
+    : false;
+  const includeCloudSkillDocs = !cloudSkillDocsAlreadyDelivered;
   const startupMemory = (skipStartupMemory || !memoryInjectionEnabled)
     ? await buildTransportStartupMemory(namespace, {
         projectDir, sessionId, providerId, serverId, trustedOwnerId,
         managedSkillsOnly: true,
+        includeCloudSkillDocs,
+        actorHistoryIsolated,
       })
-    : await buildTransportStartupMemoryForBootstrap(namespace, projectDir, sessionId, providerId, serverId, trustedOwnerId);
+    : await buildTransportStartupMemoryForBootstrap(namespace, projectDir, sessionId, providerId, serverId, trustedOwnerId, includeCloudSkillDocs, actorHistoryIsolated);
   let localProcessedFreshness: ContextFreshness | undefined;
   const diagnostics = [...(extras.diagnostics ?? [])];
-  try {
-    localProcessedFreshness = await getContextStoreClient().run<ContextFreshness>(
-      'getLocalProcessedFreshness', [namespace],
-    );
-  } catch {
-    diagnostics.push('local-processed-freshness:unavailable');
+  if (daemonMemoryEnabled) {
+    try {
+      localProcessedFreshness = await getContextStoreClient().run<ContextFreshness>(
+        'getLocalProcessedFreshness', [namespace],
+      );
+    } catch {
+      diagnostics.push('local-processed-freshness:unavailable');
+    }
+  } else {
+    diagnostics.push('daemon-memory:disabled');
   }
   return {
     namespace,
@@ -232,6 +265,109 @@ async function buildBootstrapResult(
   };
 }
 
+export interface CanonicalCloudTurnAuthority {
+  state: 'owner' | 'participant' | 'mixed' | 'none';
+  authority: string | null;
+}
+
+export function buildCloudSkillDocsBinding(params: {
+  sharedMachineAuthority?: string | null;
+  token?: string | null;
+  epoch?: string;
+}): CloudSkillDocsBinding | undefined {
+  const sma = params.sharedMachineAuthority?.trim();
+  if (sma) {
+    return {
+      actorKind: 'participant',
+      authorityDigest: computeCloudSkillDocsAuthorityDigest(sma),
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+    };
+  }
+  const token = params.token?.trim();
+  if (!token) return undefined;
+  return {
+    actorKind: 'owner',
+    authorityDigest: computeCloudSkillDocsAuthorityDigest(token),
+    ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+  };
+}
+
+export function buildExpectedCloudSkillDocsBinding(
+  turnOrigin: CanonicalCloudTurnAuthority,
+): CloudSkillDocsBinding | null | undefined {
+  if (turnOrigin.state === 'mixed') return null;
+  if (turnOrigin.state === 'participant') {
+    const sma = turnOrigin.authority?.trim();
+    if (!sma) return null;
+    return {
+      actorKind: 'participant',
+      authorityDigest: computeCloudSkillDocsAuthorityDigest(sma),
+    };
+  }
+  const credentials = getSharedContextRuntimeCredentials();
+  if (!credentials?.token?.trim()) return undefined;
+  return {
+    actorKind: 'owner',
+    authorityDigest: computeCloudSkillDocsAuthorityDigest(credentials.token),
+  };
+}
+
+export async function fetchTurnScopedCloudSkillDocs(options: {
+  sessionId?: string;
+  turnOrigin?: CanonicalCloudTurnAuthority;
+  actorHistoryIsolated?: boolean;
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+}): Promise<{ index: CloudSkillDocIndexResponse | null; binding?: CloudSkillDocsBinding }> {
+  const credentials = getSharedContextRuntimeCredentials();
+  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) {
+    return { index: null };
+  }
+
+  let sharedMachineAuthority: string | undefined;
+  if (options.turnOrigin) {
+    if (options.turnOrigin.state === 'mixed') return { index: null };
+    if (options.turnOrigin.state === 'participant') {
+      const canonical = options.turnOrigin.authority?.trim();
+      if (!canonical) return { index: null };
+      sharedMachineAuthority = canonical;
+    }
+  } else if (options.sessionId) {
+    try {
+      const session = getSession(options.sessionId);
+      if (session?.sessionInstanceId && session?.runtimeEpoch) {
+        const sma = readProcessSharedMachineAuthority(options.sessionId, {
+          sessionInstanceId: session.sessionInstanceId,
+          runtimeEpoch: session.runtimeEpoch,
+        });
+        if (sma.required && !sma.authority) return { index: null };
+        if (sma.authority) sharedMachineAuthority = sma.authority;
+      }
+    } catch {
+      // Session store unavailable in isolated unit tests; continue with daemon credential.
+    }
+  }
+
+  const epoch = readCloudSkillDocsCacheEpoch(credentials.serverId);
+  const index = await fetchCloudSkillDocsIndex({
+    serverUrl: credentials.workerUrl,
+    serverId: credentials.serverId,
+    token: credentials.token,
+    ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+    ...(options.sessionId ? { sessionName: options.sessionId } : {}),
+    ...(options.actorHistoryIsolated !== undefined ? { actorHistoryIsolated: options.actorHistoryIsolated } : {}),
+    timeoutMs: options.timeoutMs ?? BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
+  }, { forceRefresh: options.forceRefresh }).catch(() => null);
+
+  if (!index) return { index: null };
+  const binding = buildCloudSkillDocsBinding({
+    sharedMachineAuthority,
+    token: credentials.token,
+    epoch,
+  });
+  return { index, ...(binding ? { binding } : {}) };
+}
+
 async function buildTransportStartupMemoryForBootstrap(
   namespace: ContextNamespace,
   projectDir?: string,
@@ -239,18 +375,54 @@ async function buildTransportStartupMemoryForBootstrap(
   providerId?: string,
   serverId?: string,
   trustedOwnerId?: string,
+  includeCloudSkillDocs = true,
+  actorHistoryIsolated = false,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   const credentials = getSharedContextRuntimeCredentials();
-  const remoteItems = credentials
-    ? await fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS }).catch(() => [])
-    : [];
-  return buildTransportStartupMemory(namespace, {
+  const acl = createSharedMemoryAclSignal();
+  let remoteStartupVerified = false;
+  let remoteItems: MemorySearchResultItem[] = [];
+  let cloudSkillDocsResult: { index: CloudSkillDocIndexResponse | null; binding?: CloudSkillDocsBinding } = {
+    index: null,
+    binding: undefined,
+  };
+  try {
+    const [fetchedRemote, fetchedDocs] = await Promise.all([
+      credentials
+        ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS })
+            .then((items) => {
+              if (acl.signal.aborted || getSharedMemoryAclEpoch() !== acl.epoch) return [];
+              remoteStartupVerified = true;
+              return items;
+            })
+            .catch(() => [])
+        : Promise.resolve([] as MemorySearchResultItem[]),
+      includeCloudSkillDocs
+        ? fetchTurnScopedCloudSkillDocs({ sessionId, actorHistoryIsolated })
+        : Promise.resolve({ index: null, binding: undefined }),
+    ]);
+    if (!acl.signal.aborted && getSharedMemoryAclEpoch() === acl.epoch) {
+      remoteItems = fetchedRemote;
+      cloudSkillDocsResult = fetchedDocs;
+    }
+  } finally {
+    acl.cleanup();
+  }
+  const effectiveNamespace = isEnterpriseSharedScope(namespace.scope) && !remoteStartupVerified
+    ? { ...namespace, scope: 'personal' as const }
+    : namespace;
+  return buildTransportStartupMemory(effectiveNamespace, {
     projectDir,
     sessionId,
     providerId,
     serverId,
     trustedOwnerId,
+    includeCloudSkillDocs,
+    actorHistoryIsolated,
     remoteItems,
+    expectedAclEpoch: acl.epoch,
+    cloudSkillDocsIndex: cloudSkillDocsResult.index,
+    ...(cloudSkillDocsResult.binding ? { cloudSkillDocsBinding: cloudSkillDocsResult.binding } : {}),
   });
 }
 
@@ -267,28 +439,40 @@ export async function buildTransportStartupMemory(
     skillsFeatureEnabled?: boolean;
     /** Cold restore: refresh only current managed Skill metadata/policy. */
     managedSkillsOnly?: boolean;
+    includeManagedSkills?: boolean;
+    includeCloudSkillDocs?: boolean;
+    actorHistoryIsolated?: boolean;
     remoteItems?: readonly MemorySearchResultItem[];
+    expectedAclEpoch?: number;
+    cloudSkillDocsIndex?: CloudSkillDocIndexResponse | null;
+    cloudSkillDocsBinding?: CloudSkillDocsBinding;
+    turnOrigin?: CanonicalCloudTurnAuthority;
   } = STARTUP_MEMORY_TOTAL_LIMIT,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   try {
     const options = typeof limitOrOptions === 'number'
       ? { limit: limitOrOptions }
       : limitOrOptions;
+    const startAclEpoch = options.expectedAclEpoch ?? getSharedMemoryAclEpoch();
     const limit = options.limit ?? STARTUP_MEMORY_TOTAL_LIMIT;
     // Every startup-memory caller goes through here, including the first-
     // dispatch fallback that runs when the bootstrap produced nothing. With
     // injection turned off for the project only managed Skills may survive.
     const managedSkillsOnly = options.managedSkillsOnly === true
+      || !isMemoryDaemonEnabled()
       || !(await isMemoryInjectionEnabled(namespace).catch(() => true));
-    const remoteItems = managedSkillsOnly ? [] : (options.remoteItems ?? []).filter((item) => (
-      matchesContextConsumerNamespace({
-        scope: item.scope as ContextNamespace['scope'],
-        projectId: item.projectId,
-        ...(item.userId ? { userId: item.userId } : {}),
-        ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
-        ...(item.enterpriseId ? { enterpriseId: item.enterpriseId } : {}),
-      }, namespace)
-    ));
+    const isSharedNamespace = isEnterpriseSharedScope(namespace.scope);
+    const remoteItems = (managedSkillsOnly || getSharedMemoryAclEpoch() !== startAclEpoch)
+      ? []
+      : (options.remoteItems ?? []).filter((item) => (
+          matchesContextConsumerNamespace({
+            scope: item.scope as ContextNamespace['scope'],
+            projectId: item.projectId,
+            ...(item.userId ? { userId: item.userId } : {}),
+            ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
+            ...(item.enterpriseId ? { enterpriseId: item.enterpriseId } : {}),
+          }, namespace)
+        ));
     for (const item of remoteItems) {
       if (item.type === 'processed' && item.originServerId) {
         projectionOwnerCache.set(item.id, item.originServerId);
@@ -299,15 +483,46 @@ export async function buildTransportStartupMemory(
     // Startup memory selection runs in the context-store worker (bounded L3
     // RPC), off the daemon main thread; falls back to the in-process selection
     // when the worker is not warm so startup never blocks the post-ack dispatch.
-    const processedItems = managedSkillsOnly
-      ? []
-      : await selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems);
-    const observationItems = managedSkillsOnly
-      ? []
-      : await selectStartupObservationItems(namespace).catch(() => []);
+    const [rawProcessedItems, rawObservationItems, cloudSkillDocsResult] = await Promise.all([
+      managedSkillsOnly
+        ? Promise.resolve([] as MemorySearchResultItem[])
+        : isSharedNamespace && remoteItems.length === 0
+          ? Promise.resolve([] as MemorySearchResultItem[])
+          : selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems),
+      managedSkillsOnly
+        ? Promise.resolve([] as MemorySearchResultItem[])
+        : selectStartupObservationItems(namespace).catch(() => []),
+      options.includeCloudSkillDocs === false
+        ? Promise.resolve({ index: null, binding: undefined })
+        : options.cloudSkillDocsIndex !== undefined
+        ? Promise.resolve({
+            index: options.cloudSkillDocsIndex,
+            binding: options.cloudSkillDocsBinding,
+          })
+        : fetchTurnScopedCloudSkillDocs({
+            sessionId: options.sessionId,
+            actorHistoryIsolated: options.actorHistoryIsolated,
+            ...(options.turnOrigin ? { turnOrigin: options.turnOrigin } : {}),
+          }),
+    ]);
+    const aclInvalidatedMidFlight = getSharedMemoryAclEpoch() !== startAclEpoch;
+    const processedItems = rawProcessedItems.filter((item) => {
+      if (aclInvalidatedMidFlight && (isEnterpriseSharedScope(item.scope) || remoteIds.has(item.id))) {
+        return false;
+      }
+      if (isSharedNamespace && !remoteIds.has(item.id)) {
+        return false;
+      }
+      return true;
+    });
+    const observationItems = rawObservationItems.filter((item) => !isEnterpriseSharedScope(item.scope));
+    const cloudSkillDocsIndex = aclInvalidatedMidFlight ? null : cloudSkillDocsResult.index;
+    const cloudSkillDocsBinding = aclInvalidatedMidFlight ? undefined : cloudSkillDocsResult.binding;
     const memoryById = new Map([...processedItems, ...observationItems].map((item) => [item.id, item]));
     const processedById = new Map(processedItems.map((item) => [item.id, item]));
-    const skillCandidates = collectSkillStartupCandidates({
+    const skillCandidates = options.includeManagedSkills === false
+      ? []
+      : collectSkillStartupCandidates({
       namespace,
       projectDir: options.projectDir,
       homeDir: options.homeDir,
@@ -333,8 +548,16 @@ export async function buildTransportStartupMemory(
       if (memory) return toTransportMemoryRecallItem(memory, 'local_processed');
       return startupCandidateToTransportMemoryRecallItem(candidate, namespace);
     });
-    if (items.length === 0 || selectedCandidates.length === 0) return undefined;
+    const managedSkills = selectedCandidates
+      .filter((candidate) => candidate.source === 'skill')
+      .map((candidate) => ({ id: candidate.id, text: candidate.text }));
+    const cloudSkillDocsText = cloudSkillDocsIndex
+      ? buildStartupCloudSkillDocsText(cloudSkillDocsIndex)
+      : '';
+    if (items.length === 0 && managedSkills.length === 0 && !cloudSkillDocsText) return undefined;
     const sourceKind = resolveStartupMemorySourceKind(items);
+    const renderedBase = renderStartupMemoryText(selectedCandidates, memoryById);
+    const injectedText = [renderedBase, cloudSkillDocsText].filter(Boolean).join('\n\n');
     return {
       reason: 'startup',
       runtimeFamily: 'transport',
@@ -342,7 +565,14 @@ export async function buildTransportStartupMemory(
       sourceKind,
       injectionSurface: 'message-preamble',
       items,
-      injectedText: renderStartupMemoryText(selectedCandidates, memoryById),
+      injectedText,
+      startupBaseText: renderedBase,
+      ...(managedSkillsOnly ? { managedSkillsOnly: true } : {}),
+      ...(managedSkills.length > 0 ? { managedSkills } : {}),
+      ...(cloudSkillDocsText && cloudSkillDocsIndex ? {
+        cloudSkillDocsIndex,
+        ...(cloudSkillDocsBinding ? { cloudSkillDocsBinding } : {}),
+      } : {}),
     };
   } catch {
     return undefined;
@@ -436,16 +666,7 @@ function renderStartupMemoryText(
   }
   const skillBlocks = selected.filter((candidate) => candidate.source === 'skill');
   if (skillBlocks.length > 0) {
-    sections.push([
-      STARTUP_SKILL_INDEX_HEADER,
-      '<startup-skills-index advisory="true">',
-      'Managed entries are bounded metadata only. When a user invokes one, call capability_status with the exact capabilityId and activate:true. If the named Skill is absent from this budgeted catalog, call capability_list with a narrow query first; legacy entries remain read-on-demand hints.',
-      ...skillBlocks.map((candidate) => [
-        `- [skill] ${formatRelatedPastWorkSummary(candidate.id, 120)}`,
-        candidate.text,
-      ].join('\n')),
-      '</startup-skills-index>',
-    ].join('\n'));
+    sections.push(renderStartupManagedSkillsText(skillBlocks));
   }
   return sections.join('\n\n');
 }

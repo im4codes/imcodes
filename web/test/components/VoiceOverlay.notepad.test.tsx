@@ -12,6 +12,9 @@ const { voiceApi, awake } = vi.hoisted(() => ({
     startListening: vi.fn(),
     stopListening: vi.fn(),
     onAudioLevel: vi.fn(),
+    needsPointerDownGesturePrime: vi.fn(() => false),
+    primeVoiceGesture: vi.fn(() => false),
+    cancelVoiceGesturePrime: vi.fn(),
     activeService: null as { kind: string; label?: string } | null,
   },
   awake: { hold: vi.fn(), release: vi.fn() },
@@ -28,6 +31,9 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
   onAudioLevel: (...args: unknown[]) => voiceApi.onAudioLevel(...args),
   startListening: (...args: unknown[]) => voiceApi.startListening(...args),
   stopListening: (...args: unknown[]) => voiceApi.stopListening(...args),
+  needsPointerDownGesturePrime: () => voiceApi.needsPointerDownGesturePrime(),
+  primeVoiceGesture: (...args: unknown[]) => voiceApi.primeVoiceGesture(...args),
+  cancelVoiceGesturePrime: () => voiceApi.cancelVoiceGesturePrime(),
   getActiveVoiceService: () => voiceApi.activeService,
 }));
 
@@ -86,6 +92,9 @@ beforeEach(() => {
   });
   voiceApi.stopListening.mockReset().mockResolvedValue(undefined);
   voiceApi.onAudioLevel.mockReset();
+  voiceApi.needsPointerDownGesturePrime.mockReset().mockReturnValue(false);
+  voiceApi.primeVoiceGesture.mockReset().mockReturnValue(false);
+  voiceApi.cancelVoiceGesturePrime.mockReset();
   awake.hold.mockReset();
   awake.release.mockReset();
 });
@@ -363,17 +372,26 @@ describe('VoiceOverlay notepad draft and review', () => {
 
   it('asks before discarding an offered draft, then deletes it', async () => {
     seedDraft('first point');
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     renderNotepadOverlay();
     await vi.advanceTimersByTimeAsync(150);
 
+    // Click 1 arms in-place confirmation without deleting draft or calling window.confirm
     fireEvent.click(screen.getByText('voice.notepad_discard'));
-    expect(confirm).toHaveBeenCalledWith('voice.notepad_discard_confirm');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('voice.notepad_discard_confirm')).toBeTruthy();
     expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('first point');
 
-    confirm.mockReturnValue(true);
+    // Escape cancels arming without deleting draft
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByText('voice.notepad_discard')).toBeTruthy();
+    expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('first point');
+
+    // Second discard flow: arm then confirm deletes the draft
     fireEvent.click(screen.getByText('voice.notepad_discard'));
+    fireEvent.click(screen.getByText('voice.notepad_discard_confirm'));
     await vi.advanceTimersByTimeAsync(0);
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(readVoiceNotepadDraft(SCOPE)).toBeNull();
     expect(document.querySelector('.voice-notepad-recovery')).toBeNull();
     // Back to what voice input was opened for: ordinary dictation.
@@ -427,7 +445,7 @@ describe('VoiceOverlay notepad draft and review', () => {
   });
 
   it('discards from review only after confirmation, deleting the draft and sending nothing', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const onSendNotepad = vi.fn();
     const { onClose, onSend } = renderNotepadOverlay({ onSendNotepad });
     await startNotepad();
@@ -436,8 +454,16 @@ describe('VoiceOverlay notepad draft and review', () => {
     fireEvent.click(screen.getByText('voice.notepad_send'));
     await vi.advanceTimersByTimeAsync(0);
 
+    // Click 1 arms in-place confirmation without discarding
     fireEvent.click(document.querySelector('.voice-notepad-discard') as HTMLElement);
-    expect(confirm).toHaveBeenCalledWith('voice.notepad_discard_confirm');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('voice.notepad_discard_confirm')).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('scrap this');
+
+    // Click 2 confirms discard
+    fireEvent.click(document.querySelector('.voice-notepad-discard') as HTMLElement);
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
     expect(onSendNotepad).not.toHaveBeenCalled();
@@ -579,7 +605,7 @@ describe('VoiceOverlay recovered notepad and the composer text', () => {
 });
 
 describe('VoiceOverlay mobile microphone gestures', () => {
-  const pointerProperties = ['onpointerdown', 'onpointerup', 'onpointercancel', 'onlostpointercapture'];
+  const pointerProperties = ['onpointerdown', 'onpointermove', 'onpointerup', 'onpointercancel', 'onlostpointercapture'];
   const descriptors = pointerProperties.map(name => Object.getOwnPropertyDescriptor(HTMLElement.prototype, name));
   beforeAll(() => {
     // Same browser-capability shim used by TaskPairPanelWidth: older jsdom
@@ -594,9 +620,9 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     });
   });
   function mic() { return document.querySelector('.voice-overlay-mic') as HTMLButtonElement; }
-  function pointer(type: string, pointerId = 1) {
+  function pointer(type: string, pointerId = 1, coords: { clientX?: number; clientY?: number } = {}) {
     const event = new Event(type, { bubbles: true });
-    Object.assign(event, { pointerId, button: 0 });
+    Object.assign(event, { pointerId, button: 0, clientX: coords.clientX ?? 0, clientY: coords.clientY ?? 0 });
     fireEvent(mic(), event);
   }
   async function openVoice(onSend = vi.fn(() => 'accepted' as const)) {
@@ -669,6 +695,55 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     pointer('pointercancel'); await vi.advanceTimersByTimeAsync(0);
     expect(voiceApi.stopListening).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('triggers medium haptic once when mic hold activates and cancels hold/haptic on slide-away before activation', async () => {
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+
+    try {
+      await openVoice();
+      fireEvent.click(mic());
+      await vi.advanceTimersByTimeAsync(0); // pause initial listening
+      const startsBefore = voiceApi.startListening.mock.calls.length;
+
+      // Short tap: no haptic
+      pointer('pointerdown', 1, { clientX: 50, clientY: 50 });
+      await vi.advanceTimersByTimeAsync(100);
+      pointer('pointerup', 1, { clientX: 50, clientY: 50 });
+      await vi.advanceTimersByTimeAsync(350);
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Slide finger >18px away before 350ms and hold: cancels timer, no haptic, no recording started
+      pointer('pointerdown', 2, { clientX: 50, clientY: 50 });
+      await vi.advanceTimersByTimeAsync(100);
+      pointer('pointermove', 2, { clientX: 50, clientY: 75 });
+      await vi.advanceTimersByTimeAsync(350);
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(startsBefore);
+      pointer('pointerup', 2, { clientX: 50, clientY: 75 });
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(startsBefore);
+
+      // Long press >= 350ms -> medium (20ms) once & starts recording; subsequent move keeps hold until pointerup
+      const stopsBefore = voiceApi.stopListening.mock.calls.length;
+      pointer('pointerdown', 3, { clientX: 50, clientY: 50 });
+      await vi.advanceTimersByTimeAsync(350);
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      expect(vibrate).toHaveBeenCalledWith(20);
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(startsBefore + 1);
+      pointer('pointermove', 3, { clientX: 50, clientY: 90 });
+      expect(voiceApi.stopListening).toHaveBeenCalledTimes(stopsBefore);
+      pointer('pointerup', 3, { clientX: 50, clientY: 90 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.stopListening).toHaveBeenCalledTimes(stopsBefore + 1);
+      expect(vibrate).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
   });
 
   it('double-taps within 375ms, waits for the final tail and sends once', async () => {
@@ -757,24 +832,21 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     expect(document.querySelector('.voice-overlay-error')?.textContent).toContain('voice.error:Offline audio conversion failed');
     expect(voiceApi.stopListening).toHaveBeenCalledTimes(1);
 
-    // Clicking retry twice while drain is still in flight coalesces and waits for final tail + drain ACK
+    // Clicking retry while drain is still in flight immediately detaches the stuck drain and starts fresh
     const retryBtn = document.querySelector('.voice-overlay-retry') as HTMLElement;
     fireEvent.click(retryBtn);
-    fireEvent.click(retryBtn);
     await vi.advanceTimersByTimeAsync(0);
-    expect(voiceApi.startListening).toHaveBeenCalledTimes(2);
+    expect(voiceApi.startListening).toHaveBeenCalledTimes(3);
+    expect(document.querySelector('.voice-overlay-error')).toBeNull();
+    expect(document.querySelector('.voice-overlay-status')?.textContent).toContain('voice.listening');
 
-    // Final tail arrives during drain before stop resolves, followed by delayed listeningState(false)
-    voiceApi.partialHandler?.('first segment tail');
+    // Old drain settling after fresh start must not clobber the active session
     voiceApi.listeningHandler?.(false);
     releaseDrain();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(voiceApi.startListening).toHaveBeenCalledTimes(3);
-    expect(document.querySelector('.voice-overlay-error')).toBeNull();
-    expect(document.querySelector('.voice-overlay-status')?.textContent).toContain('voice.listening');
     voiceApi.partialHandler?.('second segment');
-    expect(textarea().value).toBe('first segment tail second segment');
+    expect(textarea().value).toBe('first segment second segment');
   });
 
   it('never auto-focuses the textarea on open or partial streaming so the soft keyboard never occludes the Send button', async () => {
@@ -1041,5 +1113,224 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     expect(reducedBlockIdx).toBeGreaterThan(-1);
     expect(reducedOverlaySelectorIdx).toBeGreaterThan(overlayAmbientIdx);
     expect(reducedHoldSelectorIdx).toBeGreaterThan(holdAmbientIdx);
+  });
+
+  it('leaves raw transcript untouched without ImcodesPro and optionally polishes (failing open on timeout/error/close) when ImcodesPro is present', async () => {
+    const onSendNoPro = vi.fn(() => 'accepted' as const);
+    const view1 = render(
+      <VoiceOverlay
+        open
+        initialText="raw non pro transcript"
+        autoStartListening={false}
+        onSend={onSendNoPro}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent.click(screen.getByText('voice.send'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSendNoPro).toHaveBeenCalledWith('raw non pro transcript');
+    view1.unmount();
+
+    const polishTranscript = vi.fn(async ({ text }: { text: string }) => ({
+      text: `${text} -> clean`,
+      polished: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { polishTranscript } },
+    });
+
+    try {
+      // Direct Send never blocks on ImcodesPro polish — sends raw transcript immediately
+      const onSendImmediate = vi.fn(() => 'accepted' as const);
+      const view2 = render(
+        <VoiceOverlay
+          open
+          initialText="dictated text"
+          autoStartListening={false}
+          projectKey={{ projectName: 'myproj', serverId: 'srv-1' }}
+          onSend={onSendImmediate}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.send'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).not.toHaveBeenCalled();
+      expect(onSendImmediate).toHaveBeenCalledWith('dictated text');
+      view2.unmount();
+      localStorage.clear();
+
+      // Notepad openReview asynchronously polishes transcript with ImcodesPro
+      const onSendReview = vi.fn(() => 'accepted' as const);
+      const view3 = render(
+        <VoiceOverlay
+          open
+          initialText="dictated text"
+          autoStartListening={false}
+          projectKey={{ projectName: 'myproj', serverId: 'srv-1' }}
+          onSend={onSendReview}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText(/voice\.notepad$/));
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.notepad_send'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledWith(expect.objectContaining({ text: 'dictated text' }));
+      expect((document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement).value).toBe('dictated text -> clean');
+      fireEvent.click(document.querySelector('.voice-notepad-review-send') as HTMLElement);
+      expect(onSendReview).toHaveBeenCalledWith(
+        'voice.notepad_summary_instruction\n\nvoice.notepad_transcript_label\n\ndictated text -> clean',
+      );
+      view3.unmount();
+      localStorage.clear();
+
+      // Timeout fails open to original raw transcript in review
+      polishTranscript.mockImplementationOnce(() => new Promise(() => { /* hangs */ }));
+      const view4 = render(
+        <VoiceOverlay
+          open
+          initialText="fallback raw"
+          autoStartListening={false}
+          onSend={vi.fn(() => 'accepted' as const)}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText(/voice\.notepad$/));
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.notepad_send'));
+      await vi.advanceTimersByTimeAsync(1500);
+      expect((document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement).value).toBe('fallback raw');
+      view4.unmount();
+      localStorage.clear();
+
+      // Native error fails open to original raw transcript in review
+      polishTranscript.mockRejectedValueOnce(new Error('model unavailable'));
+      const view5 = render(
+        <VoiceOverlay
+          open
+          initialText="error fallback raw"
+          autoStartListening={false}
+          onSend={vi.fn(() => 'accepted' as const)}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText(/voice\.notepad$/));
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.notepad_send'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect((document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement).value).toBe('error fallback raw');
+      view5.unmount();
+      localStorage.clear();
+
+      // Closing overlay while polish is in flight cancels review/send via openSeqRef
+      let resolvePending!: (val: { text: string }) => void;
+      polishTranscript.mockImplementationOnce(() => new Promise((r) => { resolvePending = r; }));
+      const onSendClosed = vi.fn(() => 'accepted' as const);
+      const view6 = render(
+        <VoiceOverlay
+          open
+          initialText="cancel in flight"
+          autoStartListening={false}
+          onSend={onSendClosed}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText(/voice\.notepad$/));
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.notepad_send'));
+      await vi.advanceTimersByTimeAsync(0);
+      view6.rerender(
+        <VoiceOverlay
+          open={false}
+          initialText="cancel in flight"
+          autoStartListening={false}
+          onSend={onSendClosed}
+          onClose={vi.fn()}
+        />,
+      );
+      resolvePending({ text: 'should not send' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-notepad-review-transcript')).toBeNull();
+      expect(onSendClosed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores stale pendingFlush resume waiters from a closed opening so they cannot cancel or mutate a new opening gesture prime', async () => {
+    let releaseOldDrain!: () => void;
+    let rejectOldDrain!: (err: Error) => void;
+    for (const outcome of ['resolve', 'reject'] as const) {
+      voiceApi.startListening.mockClear();
+      voiceApi.stopListening.mockReset().mockResolvedValue(undefined);
+      voiceApi.cancelVoiceGesturePrime.mockClear();
+      voiceApi.primeVoiceGesture.mockClear();
+      voiceApi.needsPointerDownGesturePrime.mockReturnValue(true);
+      voiceApi.primeVoiceGesture.mockReturnValue(true);
+
+      const view = render(
+        <VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(1);
+
+      const mic = () => document.querySelector('.voice-overlay-mic') as HTMLButtonElement;
+      voiceApi.stopListening.mockImplementationOnce(() => new Promise<void>((res, rej) => {
+        releaseOldDrain = res;
+        rejectOldDrain = rej;
+      }));
+
+      // Tap #1 starts drain; tap #2 queues pendingFlush resume waiter for opening #1
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(400);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Close and reopen before the old drain settles
+      view.rerender(
+        <VoiceOverlay open={false} initialText="" autoStartListening={false} onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      view.rerender(
+        <VoiceOverlay open initialText="" autoStartListening={false} onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      voiceApi.cancelVoiceGesturePrime.mockClear();
+
+      // Opening #2 primes on pointerDown
+      const dispatchPointer = (type: string, pointerId: number) => {
+        const el = mic();
+        const eventName = ('on' + type.toLowerCase()) in el ? type.toLowerCase() : type;
+        const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 40, clientY: 40 });
+        Object.defineProperty(ev, 'pointerId', { value: pointerId });
+        fireEvent(el, ev);
+      };
+      dispatchPointer('PointerDown', 11);
+      expect(voiceApi.primeVoiceGesture).toHaveBeenCalledTimes(1);
+
+      // Now old opening #1 drain settles while opening #2's prime is waiting for click
+      if (outcome === 'reject') {
+        rejectOldDrain(new Error('old drain failed'));
+      } else {
+        releaseOldDrain();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+
+      // Opening #2 short-tap click adopts the preserved prime without cancelling it
+      dispatchPointer('PointerUp', 11);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('.voice-overlay-mic-active')).not.toBeNull();
+      view.unmount();
+    }
   });
 });

@@ -50,8 +50,13 @@ export type NodeRoleRefusal = (typeof NODE_ROLE_REFUSAL)[keyof typeof NODE_ROLE_
 export const REMOTE_EXEC_SHELLS = ['powershell', 'cmd', 'bash', 'sh'] as const;
 export type RemoteExecShell = (typeof REMOTE_EXEC_SHELLS)[number];
 
-/** Default one-shot command timeout: 15 minutes. */
-export const REMOTE_EXEC_DEFAULT_TIMEOUT_MS = 900_000;
+/** Default one-shot remote exec shell for an enrolled OS (`powershell` on Windows, `sh` elsewhere). */
+export function defaultRemoteExecShellForOs(os?: EnrollmentOs): RemoteExecShell {
+  return os === 'win' ? 'powershell' : 'sh';
+}
+
+/** Default one-shot command timeout: 30 minutes. */
+export const REMOTE_EXEC_DEFAULT_TIMEOUT_MS = 1_800_000;
 export const REMOTE_EXEC_MIN_TIMEOUT_MS = 1_000;
 /** Hard ceiling accepted by every remote-exec boundary: 1 hour. */
 export const REMOTE_EXEC_MAX_TIMEOUT_MS = 3_600_000;
@@ -260,6 +265,14 @@ export interface EnrollmentBlob {
    * byte ceiling.
    */
   ownerName?: string;
+  /**
+   * Linux x64 only: opt into installing/enabling the Remote Desktop worker
+   * alongside the controlled-node daemon during enrollment.
+   *
+   * Additive-safe JSON field: older nodes ignore unknown keys cleanly, and
+   * omitted / false preserves default headless Linux behavior.
+   */
+  withRemoteDesktop?: boolean;
 }
 
 /** D-A v2 redeem protocol version — explicit, not inferred from optional fields. */
@@ -341,15 +354,28 @@ const ENROLLMENT_MAGIC_BYTE_LENGTH = ENROLLMENT_BLOB_MAGIC.length;
 export const ENROLLMENT_MAX_TRAILER_BYTES =
   ENROLLMENT_BLOB_MAX_BODY_BYTES + ENROLLMENT_MAGIC_BYTE_LENGTH + 4 + 1;
 
+// The bootstrap page embeds this factory as inline JS, so it has no free variables.
+export function createEnrollmentTrailerEncoder(magic: string, version: number, maxBodyBytes: number) {
+  return (blob: EnrollmentBlob): Uint8Array<ArrayBuffer> => {
+    const encoder = new TextEncoder();
+    const body = encoder.encode(JSON.stringify(blob));
+    if (body.length > maxBodyBytes) throw new Error('enrollment_blob_too_large');
+    const trailer = new Uint8Array(body.length + 4 + magic.length + 1);
+    trailer.set(body);
+    new DataView(trailer.buffer).setUint32(body.length, body.length, true);
+    trailer.set(encoder.encode(magic), body.length + 4);
+    trailer[trailer.length - 1] = version;
+    return trailer;
+  };
+}
+
+const encodeEnrollmentTrailerBytes = createEnrollmentTrailerEncoder(
+  ENROLLMENT_BLOB_MAGIC, ENROLLMENT_BLOB_VERSION, ENROLLMENT_BLOB_MAX_BODY_BYTES,
+);
+
 /** Encode the fixed-footer trailer to append to a prebuilt executable. */
 export function encodeEnrollmentTrailer(blob: EnrollmentBlob): Buffer {
-  const body = Buffer.from(JSON.stringify(blob), 'utf8');
-  if (body.length > ENROLLMENT_BLOB_MAX_BODY_BYTES) throw new Error('enrollment_blob_too_large');
-  const len = Buffer.alloc(4);
-  len.writeUInt32LE(body.length, 0);
-  const magic = Buffer.from(ENROLLMENT_BLOB_MAGIC, 'ascii');
-  const version = Buffer.from([ENROLLMENT_BLOB_VERSION]);
-  return Buffer.concat([body, len, magic, version]);
+  return Buffer.from(encodeEnrollmentTrailerBytes(blob).buffer);
 }
 
 /**
@@ -411,6 +437,7 @@ export function decodeEnrollmentTrailerWithRange(
           enrollToken: parsed.enrollToken,
           ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
           ...(ownerName ? { ownerName } : {}),
+          ...(parsed.withRemoteDesktop === true ? { withRemoteDesktop: true } : {}),
         },
         trailerStart,
         trailerLength,

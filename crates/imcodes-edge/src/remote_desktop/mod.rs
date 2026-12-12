@@ -1,0 +1,1362 @@
+pub mod artifact;
+pub mod bridge;
+pub mod ipc;
+pub mod linux_desktop;
+pub(crate) mod windows_session;
+
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::Path;
+
+pub const REMOTE_DESKTOP_PROTOCOL_VERSION: u64 = 2;
+pub const REMOTE_DESKTOP_WORKER_IPC_VERSION: u64 = 1;
+
+pub const REMOTE_DESKTOP_CAPABILITY: &str = "remote.desktop.windows.h264.v2";
+pub const REMOTE_DESKTOP_SESSION_CAPABILITY: &str = "remote.desktop.session.v3";
+
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_PLATFORM_WIN: &str = "remote.desktop.platform.windows.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_PLATFORM_MAC: &str = "remote.desktop.platform.macos.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_PLATFORM_LINUX: &str = "remote.desktop.platform.linux.v1";
+
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_CAPTURE_WIN_DXGI: &str = "remote.desktop.capture.windows.dxgi.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_CAPTURE_MAC_SCK: &str =
+    "remote.desktop.capture.macos.screencapturekit.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_CAPTURE_LINUX_X11: &str = "remote.desktop.capture.linux.x11.v1";
+
+pub const REMOTE_DESKTOP_ENCODER_H264: &str = "remote.desktop.encoder.h264.v1";
+pub const REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY: &str =
+    "remote.desktop.clipboard.explicit.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_DISPLAY_CONTROL_CAPABILITY: &str = "remote.desktop.display.control.v1";
+
+pub const REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT: &str = "remote.desktop.consent.local.v1";
+pub const REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY: &str = "remote.desktop.privacy.capture.v1";
+pub const REMOTE_DESKTOP_ADAPTER_INPUT: &str = "remote.desktop.input.v1";
+pub const REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN: &str = "remote.desktop.lock_screen.v1";
+pub const REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING: &str = "remote.desktop.branding.canonical.v1";
+pub const REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE: &str = "remote.desktop.disclosure.local.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_ADAPTER_SIGNED_SHELL: &str = "remote.desktop.shell.signed.v1";
+pub const REMOTE_DESKTOP_RELAY_CAP_CAPABILITY: &str = "relay.bitrate-cap.v1";
+
+pub const REMOTE_DESKTOP_INSTALLABLE_CAPABILITY: &str = "remote.desktop.windows.installable.v1";
+pub const REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY: &str = "remote.desktop.macos.installable.v1";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_CONFIGURING_CAPABILITY: &str = "remote.desktop.configuring.v1";
+pub const CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY: &str = "remote.desktop.worker.refresh.v1";
+pub const REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY: &str = "remote.desktop.auto_unlock.v1";
+pub const REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY: &str = "remote.desktop.access_paused.v1";
+pub const REMOTE_DESKTOP_ACCESS_STATE_FILE: &str = "remote-desktop-access.json";
+pub const REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG: &str = "local_access_state";
+pub const REMOTE_DESKTOP_TRAFFIC_WORKER_MSG: &str = "remote_desktop.traffic";
+pub const REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT: usize = 200;
+pub const REMOTE_DESKTOP_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+pub const REMOTE_DESKTOP_MSG_PREPARE: &str = "remote_desktop.prepare";
+pub const REMOTE_DESKTOP_MSG_OFFER: &str = "remote_desktop.offer";
+pub const REMOTE_DESKTOP_MSG_ANSWER: &str = "remote_desktop.answer";
+pub const REMOTE_DESKTOP_MSG_ICE: &str = "remote_desktop.ice";
+pub const REMOTE_DESKTOP_MSG_LEASE: &str = "remote_desktop.lease";
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_MSG_MODE_SET: &str = "remote_desktop.mode_set";
+pub const REMOTE_DESKTOP_MSG_MODE_STATE: &str = "remote_desktop.mode_state";
+pub const REMOTE_DESKTOP_MSG_CANCEL: &str = "remote_desktop.cancel";
+pub const REMOTE_DESKTOP_MSG_STOP: &str = "remote_desktop.stop";
+pub const REMOTE_DESKTOP_MSG_STATUS: &str = "remote_desktop.status";
+pub const REMOTE_DESKTOP_MSG_RENEGOTIATE: &str = "remote_desktop.renegotiate";
+pub const REMOTE_DESKTOP_MSG_TERMINAL: &str = "remote_desktop.terminal";
+
+pub const REMOTE_DESKTOP_INSTALL_MSG_REQUEST: &str = "remote_desktop.worker_install";
+pub const REMOTE_DESKTOP_INSTALL_MSG_STATE: &str = "remote_desktop.worker_install_state";
+pub const REMOTE_DESKTOP_PERMISSION_MSG_REQUEST: &str = "remote_desktop.permission_request";
+pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT: &str = "remote_desktop.node_context.current";
+pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE: &str =
+    "remote_desktop.node_context.unavailable";
+
+pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
+    "controlled_node.worker_refresh_request";
+pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS: &str =
+    "controlled_node.worker_refresh_status";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MSG: &str = "controlled_node.auto_unlock";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG: &str = "controlled_node.auto_unlock_result";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED: &str = "unsupported_platform";
+#[allow(dead_code)]
+pub const CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED: &str = "store_failed";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MAX_SECRET_CHARS: usize = 256;
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MAX_REQUEST_ID_CHARS: usize = 128;
+
+pub const REMOTE_DESKTOP_WORKER_HELLO_TYPE: &str = "remote_desktop.worker_hello";
+pub const REMOTE_DESKTOP_WORKER_CRASH_TYPE: &str = "remote_desktop.worker_crash";
+
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER: &str = "stopped_by_controller";
+pub const REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE: &str = "capability_unavailable";
+pub const REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED: &str = "authority_revoked";
+pub const REMOTE_DESKTOP_TERMINAL_WORKER_FAILED: &str = "worker_failed";
+pub const REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR: &str = "protocol_error";
+pub const REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED: &str = "browser_disconnected";
+pub const REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED: &str = "daemon_replaced";
+
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_INSTALL_STATE_MISSING: &str = "missing";
+pub const REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING: &str = "downloading";
+pub const REMOTE_DESKTOP_INSTALL_STATE_INSTALLED: &str = "installed";
+pub const REMOTE_DESKTOP_INSTALL_STATE_FAILED: &str = "failed";
+
+pub const REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
+pub const REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED: &str = "download_failed";
+pub const REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED: &str = "verification_failed";
+pub const REMOTE_DESKTOP_INSTALL_ERROR_NOT_AVAILABLE: &str = "not_available";
+
+pub const WORKER_REFRESH_PHASE_STARTED: &str = "started";
+pub const WORKER_REFRESH_PHASE_SUCCEEDED: &str = "succeeded";
+pub const WORKER_REFRESH_PHASE_FAILED: &str = "failed";
+pub const WORKER_REFRESH_PHASE_DEFERRED: &str = "deferred";
+
+pub const REMOTE_DESKTOP_LIMIT_ID_BYTES: usize = 128;
+pub const REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN: usize = 43;
+pub const REMOTE_DESKTOP_LIMIT_SDP_BYTES: usize = 256 * 1024;
+pub const REMOTE_DESKTOP_LIMIT_ICE_CANDIDATE_BYTES: usize = 16 * 1024;
+pub const REMOTE_DESKTOP_LIMIT_ICE_MID_BYTES: usize = 256;
+pub const REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES: usize = 512;
+pub const REMOTE_DESKTOP_LIMIT_DISPLAY_ID_BYTES: usize = 256;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_ENTRIES: usize = 8;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES: usize = 2048;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_URLS_PER_ENTRY: usize = 8;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES: usize = 256;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES: usize = 512;
+pub const REMOTE_DESKTOP_LIMIT_MAX_RECONNECT_ATTEMPTS: u64 = 4;
+pub const REMOTE_DESKTOP_LIMIT_MAX_PER_MACHINE: u64 = 4;
+pub const REMOTE_DESKTOP_LIMIT_MIN_BITRATE_CAP_BPS: u64 = 250_000;
+pub const REMOTE_DESKTOP_LIMIT_MAX_BITRATE_CAP_BPS: u64 = 20_000_000;
+#[allow(dead_code)]
+pub const REMOTE_DESKTOP_LIMIT_CLOCK_SKEW_TOLERANCE_MS: u64 = 15_000;
+
+pub const REMOTE_DESKTOP_WORKER_SIDECAR_DIR: &str = "remote-desktop-worker";
+pub const REMOTE_DESKTOP_WIN_WORKER_FILENAME: &str = "imcodes-remote-desktop-worker.exe";
+pub const REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX: &str = ".manifest.json";
+pub const REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME: &str = "imcodes-virtual-display.zip";
+pub const REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME: &str =
+    "imcodes-virtual-display.manifest.json";
+pub const REMOTE_DESKTOP_LINUX_WORKER_FILENAME: &str = "imcodes-linux-remote-desktop-worker";
+pub const REMOTE_DESKTOP_LINUX_PLATFORM_DIR: &str = "linux-x64";
+
+pub fn is_remote_desktop_feature_enabled() -> bool {
+    match std::env::var("IMCODES_REMOTE_DESKTOP_ENABLED") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+pub fn is_valid_rd_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= REMOTE_DESKTOP_LIMIT_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_rd_capability(value: &str) -> bool {
+    value.len() == REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_sha256_lower(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeAuthorityContextUpdate {
+    Current {
+        host_id: String,
+        daemon_generation: u64,
+    },
+    Unavailable {
+        daemon_generation: u64,
+    },
+}
+
+/// Validates `remote_desktop.node_context.current` / `unavailable` frames using the
+/// exact key-set and field invariants of `shared/remote-desktop-access.ts`.
+pub fn validate_node_authority_context(val: &Value) -> Result<NodeAuthorityContextUpdate, &'static str> {
+    let obj = val.as_object().ok_or("invalid_object")?;
+    let msg_type = obj.get("type").and_then(|v| v.as_str()).ok_or("missing_type")?;
+    match msg_type {
+        REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT => {
+            if obj.len() != 3 {
+                return Err("unexpected_keys");
+            }
+            let host_id = obj
+                .get("hostId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_rd_id(s))
+                .ok_or("invalid_host_id")?;
+            let daemon_generation = obj
+                .get("daemonGeneration")
+                .and_then(|v| v.as_u64())
+                .ok_or("invalid_daemon_generation")?;
+            Ok(NodeAuthorityContextUpdate::Current {
+                host_id: host_id.to_string(),
+                daemon_generation,
+            })
+        }
+        REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE => {
+            if obj.len() != 2 {
+                return Err("unexpected_keys");
+            }
+            let daemon_generation = obj
+                .get("daemonGeneration")
+                .and_then(|v| v.as_u64())
+                .ok_or("invalid_daemon_generation")?;
+            Ok(NodeAuthorityContextUpdate::Unavailable { daemon_generation })
+        }
+        _ => Err("unsupported_type"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlledNodeAutoUnlockCommand {
+    Set {
+        request_id: String,
+        secret: String,
+    },
+    Clear {
+        request_id: String,
+    },
+}
+
+/// Validates `controlled_node.auto_unlock` frames matching `shared/controlled-node-auto-unlock.ts`.
+pub fn validate_auto_unlock_command(val: &Value) -> Option<ControlledNodeAutoUnlockCommand> {
+    let obj = val.as_object()?;
+    if obj.get("type").and_then(|v| v.as_str()) != Some(CONTROLLED_NODE_AUTO_UNLOCK_MSG) {
+        return None;
+    }
+    let request_id = obj.get("requestId").and_then(|v| v.as_str())?;
+    if request_id.is_empty()
+        || request_id.chars().count() > CONTROLLED_NODE_AUTO_UNLOCK_MAX_REQUEST_ID_CHARS
+    {
+        return None;
+    }
+    let action = obj.get("action").and_then(|v| v.as_str())?;
+    match action {
+        "set" => {
+            if obj.len() != 4 {
+                return None;
+            }
+            let secret = obj.get("secret").and_then(|v| v.as_str())?;
+            if secret.is_empty()
+                || secret.chars().count() > CONTROLLED_NODE_AUTO_UNLOCK_MAX_SECRET_CHARS
+            {
+                return None;
+            }
+            Some(ControlledNodeAutoUnlockCommand::Set {
+                request_id: request_id.to_string(),
+                secret: secret.to_string(),
+            })
+        }
+        "clear" => {
+            if obj.len() != 3 || obj.contains_key("secret") {
+                return None;
+            }
+            Some(ControlledNodeAutoUnlockCommand::Clear {
+                request_id: request_id.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub fn has_symlink_component_from(root: &Path, target: &Path) -> bool {
+    if is_symlink_path(root) {
+        return true;
+    }
+    if let Ok(rel) = target.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if is_symlink_path(&cur) {
+                return true;
+            }
+        }
+        false
+    } else {
+        is_symlink_path(target)
+    }
+}
+
+fn has_exact_keys(
+    obj: &serde_json::Map<String, Value>,
+    required: &[&str],
+    optional: &[&str],
+) -> bool {
+    if required.iter().any(|k| !obj.contains_key(*k)) {
+        return false;
+    }
+    let allowed: HashSet<&str> = required.iter().chain(optional.iter()).copied().collect();
+    obj.keys().all(|k| allowed.contains(k.as_str()))
+}
+
+fn is_bounded_str(val: Option<&Value>, max_bytes: usize) -> bool {
+    val.and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty() && s.len() <= max_bytes)
+}
+
+fn is_access_mode(val: Option<&Value>) -> bool {
+    matches!(val.and_then(|v| v.as_str()), Some("view" | "control"))
+}
+
+fn is_valid_stop_origin(val: Option<&Value>) -> bool {
+    matches!(
+        val.and_then(|v| v.as_str()),
+        Some(
+            "user_close"
+                | "panel_unmount"
+                | "wall_remove"
+                | "wall_close"
+                | "workspace_host_close"
+                | "workspace_close"
+                | "app_sign_out"
+                | "app_unmount"
+                | "standalone_unmount"
+                | "manager_reconnect"
+                | "execution_endpoint_change"
+                | "guest_unmount"
+                | "guest_retry"
+                | "start_failure"
+        )
+    )
+}
+
+fn is_valid_terminal_reason(val: Option<&Value>) -> bool {
+    matches!(
+        val.and_then(|v| v.as_str()),
+        Some(
+            "stopped_by_controller"
+                | "stopped_by_local_user"
+                | "capability_unavailable"
+                | "unsupported_platform"
+                | "authority_revoked"
+                | "authority_expired"
+                | "lease_expired"
+                | "idle_timeout"
+                | "execution_disabled"
+                | "browser_disconnected"
+                | "daemon_replaced"
+                | "worker_failed"
+                | "headless_display"
+                | "media_unavailable"
+                | "negotiation_timeout"
+                | "peer_failed"
+                | "protected_desktop"
+                | "session_limit"
+                | "protocol_error"
+                | "internal_error"
+        )
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IceUrlKind {
+    Stun,
+    Turn,
+}
+
+fn parse_ice_url_kind(url: &str) -> Option<IceUrlKind> {
+    if url.is_empty()
+        || url.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES
+        || url.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once(':')?;
+    if rest.is_empty() || rest.starts_with(':') {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("stuns") {
+        Some(IceUrlKind::Stun)
+    } else if scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns") {
+        Some(IceUrlKind::Turn)
+    } else {
+        None
+    }
+}
+
+fn is_valid_ice_server_entry(val: &Value) -> bool {
+    if let Some(s) = val.as_str() {
+        return parse_ice_url_kind(s).is_some();
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if !has_exact_keys(obj, &["urls"], &["username", "credential"]) {
+        return false;
+    }
+    let url_strs: Vec<&str> = match obj.get("urls") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() || arr.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_URLS_PER_ENTRY {
+                return false;
+            }
+            let Some(strs) = arr.iter().map(|u| u.as_str()).collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            strs
+        }
+        _ => return false,
+    };
+    let mut has_stun = false;
+    let mut has_turn = false;
+    for url in url_strs {
+        match parse_ice_url_kind(url) {
+            Some(IceUrlKind::Stun) => has_stun = true,
+            Some(IceUrlKind::Turn) => has_turn = true,
+            None => return false,
+        }
+    }
+    if has_stun && has_turn {
+        return false;
+    }
+    if has_turn {
+        is_bounded_str(
+            obj.get("username"),
+            REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES,
+        ) && is_bounded_str(
+            obj.get("credential"),
+            REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES,
+        )
+    } else {
+        !obj.contains_key("username") && !obj.contains_key("credential")
+    }
+}
+
+fn has_session_correlation(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("requestId")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_valid_rd_id)
+        && obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_valid_rd_id)
+        && obj
+            .get("capability")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_valid_rd_capability)
+}
+
+pub(crate) fn sanitize_remote_desktop_log_type(msg_type: &str) -> &'static str {
+    match msg_type {
+        REMOTE_DESKTOP_MSG_PREPARE => REMOTE_DESKTOP_MSG_PREPARE,
+        REMOTE_DESKTOP_MSG_LEASE => REMOTE_DESKTOP_MSG_LEASE,
+        REMOTE_DESKTOP_MSG_MODE_STATE => REMOTE_DESKTOP_MSG_MODE_STATE,
+        REMOTE_DESKTOP_MSG_MODE_SET => REMOTE_DESKTOP_MSG_MODE_SET,
+        REMOTE_DESKTOP_MSG_OFFER => REMOTE_DESKTOP_MSG_OFFER,
+        REMOTE_DESKTOP_MSG_ANSWER => REMOTE_DESKTOP_MSG_ANSWER,
+        REMOTE_DESKTOP_MSG_ICE => REMOTE_DESKTOP_MSG_ICE,
+        REMOTE_DESKTOP_MSG_CANCEL => REMOTE_DESKTOP_MSG_CANCEL,
+        REMOTE_DESKTOP_MSG_STOP => REMOTE_DESKTOP_MSG_STOP,
+        REMOTE_DESKTOP_MSG_STATUS => REMOTE_DESKTOP_MSG_STATUS,
+        REMOTE_DESKTOP_MSG_RENEGOTIATE => REMOTE_DESKTOP_MSG_RENEGOTIATE,
+        REMOTE_DESKTOP_MSG_TERMINAL => REMOTE_DESKTOP_MSG_TERMINAL,
+        _ => "unknown_remote_desktop",
+    }
+}
+
+pub(crate) fn format_rejected_remote_desktop_command_log(
+    msg_type: &str,
+    reason: &'static str,
+) -> String {
+    format!(
+        "imcodes-edge: rejected malformed remote_desktop command type={} reason={reason}",
+        sanitize_remote_desktop_log_type(msg_type)
+    )
+}
+
+/// Normalizes already-validated daemon commands into worker-compatible wire JSON
+/// (specifically expanding tolerant `{ "urls": "<str>" }` ICE entries into 1-element arrays
+/// required by native worker `ParseIceServers`).
+pub(crate) fn normalize_daemon_command_for_worker(mut cmd: Value) -> Value {
+    if cmd.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_MSG_PREPARE) {
+        return cmd;
+    }
+    if let Some(entries) = cmd.get_mut("iceServers").and_then(|v| v.as_array_mut()) {
+        for entry in entries.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                if let Some(Value::String(url)) = obj.get("urls").cloned() {
+                    obj.insert("urls".to_string(), Value::Array(vec![Value::String(url)]));
+                }
+            }
+        }
+    }
+    cmd
+}
+
+/// Validates an inbound `remote_desktop.*` daemon command matching `validateRemoteDesktopDaemonCommand`.
+pub fn validate_daemon_command(value: &Value) -> Result<(), &'static str> {
+    let Some(obj) = value.as_object() else {
+        return Err("not_object");
+    };
+    let Some(msg_type) = obj.get("type").and_then(|v| v.as_str()) else {
+        return Err("missing_type");
+    };
+
+    match msg_type {
+        REMOTE_DESKTOP_MSG_PREPARE => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "expiresAt",
+                    "leaseExpiresAt",
+                    "daemonGeneration",
+                    "mode",
+                    "inputEpoch",
+                    "iceServers",
+                ],
+                &["routeGeneration", "reconnectAttempt", "relayBitrateCapBps"],
+            ) || !has_session_correlation(obj)
+            {
+                return Err("prepare_shape");
+            }
+            let expires_at = obj
+                .get("expiresAt")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+                .ok_or("prepare_expires_at")?;
+            let lease_expires_at = obj
+                .get("leaseExpiresAt")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0 && n <= expires_at)
+                .ok_or("prepare_lease_expires_at")?;
+            let _ = lease_expires_at;
+            if obj
+                .get("daemonGeneration")
+                .and_then(|v| v.as_u64())
+                .is_none_or(|n| n == 0)
+            {
+                return Err("prepare_generation");
+            }
+            if !is_access_mode(obj.get("mode")) {
+                return Err("prepare_mode");
+            }
+            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let input_epoch = obj
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .ok_or("prepare_epoch")?;
+            if (mode == "view" && input_epoch != 0) || (mode == "control" && input_epoch == 0) {
+                return Err("prepare_epoch_mode_mismatch");
+            }
+            let Some(ice) = obj.get("iceServers").and_then(|v| v.as_array()) else {
+                return Err("prepare_ice_servers");
+            };
+            if ice.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_ENTRIES
+                || !ice.iter().all(is_valid_ice_server_entry)
+            {
+                return Err("prepare_ice_server_entry");
+            }
+            if let Some(cap) = obj.get("relayBitrateCapBps") {
+                let Some(n) = cap.as_u64() else {
+                    return Err("prepare_bitrate_cap");
+                };
+                if !(REMOTE_DESKTOP_LIMIT_MIN_BITRATE_CAP_BPS
+                    ..=REMOTE_DESKTOP_LIMIT_MAX_BITRATE_CAP_BPS)
+                    .contains(&n)
+                {
+                    return Err("prepare_bitrate_cap_range");
+                }
+            }
+            if let Some(rg) = obj.get("routeGeneration") {
+                if rg.as_u64().is_none() {
+                    return Err("prepare_route_gen");
+                }
+            }
+            if let Some(ra) = obj.get("reconnectAttempt") {
+                if ra
+                    .as_u64()
+                    .is_none_or(|n| n > REMOTE_DESKTOP_LIMIT_MAX_RECONNECT_ATTEMPTS)
+                {
+                    return Err("prepare_reconnect_attempt");
+                }
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_LEASE => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "leaseExpiresAt",
+                    "daemonGeneration",
+                    "mode",
+                    "inputEpoch",
+                ],
+                &["routeGeneration"],
+            ) || !has_session_correlation(obj)
+            {
+                return Err("lease_shape");
+            }
+            if obj
+                .get("leaseExpiresAt")
+                .and_then(|v| v.as_u64())
+                .is_none_or(|n| n == 0)
+                || obj
+                    .get("daemonGeneration")
+                    .and_then(|v| v.as_u64())
+                    .is_none_or(|n| n == 0)
+                || !is_access_mode(obj.get("mode"))
+            {
+                return Err("lease_fields");
+            }
+            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = obj
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .ok_or("lease_epoch")?;
+            if mode == "control" && epoch == 0 {
+                return Err("lease_control_zero_epoch");
+            }
+            if let Some(rg) = obj.get("routeGeneration") {
+                if rg.as_u64().is_none() {
+                    return Err("lease_route_gen");
+                }
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_MODE_STATE => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "mode",
+                    "inputEpoch",
+                    "reason",
+                ],
+                &[],
+            ) || !has_session_correlation(obj)
+                || !is_access_mode(obj.get("mode"))
+            {
+                return Err("mode_state_shape");
+            }
+            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = obj
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .ok_or("mode_state_epoch")?;
+            if mode == "control" && epoch == 0 {
+                return Err("mode_state_control_zero_epoch");
+            }
+            if !matches!(
+                obj.get("reason").and_then(|v| v.as_str()),
+                Some("initial" | "user_selected" | "authority_lost")
+            ) {
+                return Err("mode_state_reason");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_OFFER => {
+            if !has_exact_keys(
+                obj,
+                &["type", "requestId", "sessionId", "capability", "sdp"],
+                &[],
+            ) || !has_session_correlation(obj)
+                || !is_bounded_str(obj.get("sdp"), REMOTE_DESKTOP_LIMIT_SDP_BYTES)
+            {
+                return Err("offer_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_ICE => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "candidate",
+                    "mid",
+                ],
+                &[],
+            ) || !has_session_correlation(obj)
+                || obj
+                    .get("candidate")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|c| c.len() > REMOTE_DESKTOP_LIMIT_ICE_CANDIDATE_BYTES)
+                || !is_bounded_str(obj.get("mid"), REMOTE_DESKTOP_LIMIT_ICE_MID_BYTES)
+            {
+                return Err("ice_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_CANCEL => {
+            if !has_exact_keys(obj, &["type", "requestId", "sessionId", "capability"], &[])
+                || !has_session_correlation(obj)
+            {
+                return Err("cancel_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_STOP => {
+            if (has_exact_keys(obj, &["type", "requestId", "sessionId", "capability"], &[])
+                || (has_exact_keys(
+                    obj,
+                    &[
+                        "type",
+                        "requestId",
+                        "sessionId",
+                        "capability",
+                        "stopOrigin",
+                    ],
+                    &["aggregateBytesReceived"],
+                ) && is_valid_stop_origin(obj.get("stopOrigin"))
+                    && obj
+                        .get("aggregateBytesReceived")
+                        .is_none_or(|v| v.as_u64().is_some())))
+                && has_session_correlation(obj)
+            {
+                Ok(())
+            } else {
+                Err("stop_shape")
+            }
+        }
+        _ => Err("unsupported_daemon_command"),
+    }
+}
+
+/// Validates an outbound worker/daemon `remote_desktop.*` message matching `validateRemoteDesktopDaemonMessage`.
+pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
+    let Some(obj) = value.as_object() else {
+        return Err("not_object");
+    };
+    let Some(msg_type) = obj.get("type").and_then(|v| v.as_str()) else {
+        return Err("missing_type");
+    };
+    match msg_type {
+        REMOTE_DESKTOP_MSG_ANSWER => {
+            if !has_exact_keys(
+                obj,
+                &["type", "requestId", "sessionId", "capability", "sdp"],
+                &[],
+            ) || !has_session_correlation(obj)
+                || !is_bounded_str(obj.get("sdp"), REMOTE_DESKTOP_LIMIT_SDP_BYTES)
+            {
+                return Err("answer_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_ICE => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "candidate",
+                    "mid",
+                ],
+                &[],
+            ) || !has_session_correlation(obj)
+                || obj
+                    .get("candidate")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|c| c.len() > REMOTE_DESKTOP_LIMIT_ICE_CANDIDATE_BYTES)
+                || !is_bounded_str(obj.get("mid"), REMOTE_DESKTOP_LIMIT_ICE_MID_BYTES)
+            {
+                return Err("ice_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_MODE_STATE => validate_daemon_command(value),
+        REMOTE_DESKTOP_MSG_STATUS => {
+            if !has_exact_keys(
+                obj,
+                &[
+                    "type",
+                    "requestId",
+                    "sessionId",
+                    "capability",
+                    "mode",
+                    "inputEpoch",
+                    "state",
+                    "inputEnabled",
+                ],
+                &[
+                    "route",
+                    "selectedDisplayId",
+                    "layoutRevision",
+                    "viewerCount",
+                    "controllerCount",
+                    "signInScreen",
+                    "unlockAvailable",
+                    "autoUnlockSucceeded",
+                    "inputBlocked",
+                    "atomicButtonClick",
+                    "qualityPreference",
+                    "qualityUltra",
+                    "peerConnected",
+                    "dataChannelsReady",
+                    "mediaStarted",
+                    "firstFramePresented",
+                ],
+            ) || !has_session_correlation(obj)
+                || !is_access_mode(obj.get("mode"))
+            {
+                return Err("status_shape");
+            }
+            if !matches!(
+                obj.get("state").and_then(|v| v.as_str()),
+                Some(
+                    "authorizing"
+                        | "preparing"
+                        | "connecting"
+                        | "direct"
+                        | "relayed"
+                        | "switching_display"
+                        | "reconnecting"
+                        | "stopping"
+                        | "stopped"
+                        | "failed"
+                )
+            ) {
+                return Err("status_state");
+            }
+            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = obj
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .ok_or("status_epoch")?;
+            let input_enabled = obj
+                .get("inputEnabled")
+                .and_then(|v| v.as_bool())
+                .ok_or("status_input_enabled")?;
+            if input_enabled && (mode != "control" || epoch == 0) {
+                return Err("status_input_enabled_invariant");
+            }
+            if let Some(route) = obj.get("route") {
+                if !matches!(route.as_str(), Some("lan_direct" | "direct" | "relay")) {
+                    return Err("status_route");
+                }
+            }
+            if let Some(blocked) = obj.get("inputBlocked") {
+                if input_enabled
+                    || !matches!(
+                        blocked.as_str(),
+                        Some(
+                            "no_control"
+                                | "channels"
+                                | "awaiting_frame"
+                                | "select_display"
+                                | "input_unavailable"
+                        )
+                    )
+                {
+                    return Err("status_input_blocked");
+                }
+            }
+            let has_disp = obj.contains_key("selectedDisplayId");
+            let has_rev = obj.contains_key("layoutRevision");
+            if has_disp != has_rev {
+                return Err("status_display_pair");
+            }
+            if has_disp
+                && (!is_bounded_str(
+                    obj.get("selectedDisplayId"),
+                    REMOTE_DESKTOP_LIMIT_DISPLAY_ID_BYTES,
+                ) || obj
+                    .get("layoutRevision")
+                    .and_then(|v| v.as_u64())
+                    .is_none_or(|n| n == 0))
+            {
+                return Err("status_display_fields");
+            }
+            if let Some(vc) = obj.get("viewerCount") {
+                if vc
+                    .as_u64()
+                    .is_none_or(|n| n > REMOTE_DESKTOP_LIMIT_MAX_PER_MACHINE)
+                {
+                    return Err("status_viewer_count");
+                }
+            }
+            if let Some(cc) = obj.get("controllerCount") {
+                if cc
+                    .as_u64()
+                    .is_none_or(|n| n > REMOTE_DESKTOP_LIMIT_MAX_PER_MACHINE)
+                {
+                    return Err("status_controller_count");
+                }
+            }
+            if let (Some(vc), Some(cc)) = (
+                obj.get("viewerCount").and_then(|v| v.as_u64()),
+                obj.get("controllerCount").and_then(|v| v.as_u64()),
+            ) {
+                if cc > vc {
+                    return Err("status_controller_exceeds_viewer");
+                }
+            }
+            for bool_field in [
+                "signInScreen",
+                "unlockAvailable",
+                "atomicButtonClick",
+                "qualityPreference",
+                "qualityUltra",
+                "peerConnected",
+                "dataChannelsReady",
+                "mediaStarted",
+                "firstFramePresented",
+            ] {
+                if let Some(val) = obj.get(bool_field) {
+                    if !val.is_boolean() {
+                        return Err("status_bool_field");
+                    }
+                }
+            }
+            if let Some(val) = obj.get("autoUnlockSucceeded") {
+                if val.as_bool() != Some(true) {
+                    return Err("status_auto_unlock_succeeded");
+                }
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_RENEGOTIATE => {
+            if !has_exact_keys(obj, &["type", "requestId", "sessionId", "capability"], &[])
+                || !has_session_correlation(obj)
+            {
+                return Err("renegotiate_shape");
+            }
+            Ok(())
+        }
+        REMOTE_DESKTOP_MSG_TERMINAL => {
+            if !has_exact_keys(
+                obj,
+                &["type", "requestId", "sessionId", "capability", "reason"],
+                &["detail"],
+            ) || !has_session_correlation(obj)
+                || !is_valid_terminal_reason(obj.get("reason"))
+            {
+                return Err("terminal_shape");
+            }
+            if let Some(detail) = obj.get("detail") {
+                if !detail
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES)
+                {
+                    return Err("terminal_detail");
+                }
+            }
+            Ok(())
+        }
+        _ => Err("unsupported_daemon_message"),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficBytes {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficRecord {
+    pub id: String,
+    pub label: String,
+    pub connected_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub measured: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficHistory {
+    pub total: LocalTrafficBytes,
+    pub connections: Vec<LocalTrafficRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelConnection {
+    pub id: String,
+    pub label: String,
+    pub connected_at: u64,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<LocalTrafficBytes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedWorkerTraffic {
+    pub request_id: String,
+    pub session_id: String,
+    pub capability: String,
+    pub transport_id: String,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+pub fn add_traffic_bytes(left: u64, right: u64) -> u64 {
+    left.saturating_add(right).min(REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+}
+
+/// Validates local worker traffic telemetry matching `shared/remote-desktop-traffic.ts`.
+pub fn validate_worker_traffic(value: &Value) -> Result<ValidatedWorkerTraffic, &'static str> {
+    let obj = value.as_object().ok_or("traffic_object")?;
+    if !has_exact_keys(
+        obj,
+        &[
+            "type",
+            "requestId",
+            "sessionId",
+            "capability",
+            "transportId",
+            "bytesSent",
+            "bytesReceived",
+        ],
+        &[],
+    ) || !has_session_correlation(obj)
+    {
+        return Err("traffic_shape");
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_TRAFFIC_WORKER_MSG) {
+        return Err("traffic_type");
+    }
+    let transport_id = obj
+        .get("transportId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or("traffic_transport_id")?;
+    let bytes_sent = obj
+        .get("bytesSent")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("traffic_bytes_sent")?;
+    let bytes_received = obj
+        .get("bytesReceived")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("traffic_bytes_received")?;
+    Ok(ValidatedWorkerTraffic {
+        request_id: obj["requestId"].as_str().unwrap_or("").to_string(),
+        session_id: obj["sessionId"].as_str().unwrap_or("").to_string(),
+        capability: obj["capability"].as_str().unwrap_or("").to_string(),
+        transport_id: transport_id.to_string(),
+        bytes_sent,
+        bytes_received,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_prepare(ice_servers: Value) -> Value {
+        json!({
+            "type": REMOTE_DESKTOP_MSG_PREPARE,
+            "requestId": "req_ice_1",
+            "sessionId": "sid_ice_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "expiresAt": 9_999_999_999_999u64,
+            "leaseExpiresAt": 9_999_999_999_999u64,
+            "daemonGeneration": 1,
+            "mode": "control",
+            "inputEpoch": 1,
+            "iceServers": ice_servers,
+        })
+    }
+
+    #[test]
+    fn validate_daemon_command_accepts_server_string_stun_and_turn_ice_servers() {
+        let max_turn_url = format!("turns:{}", "a".repeat(2048 - 6));
+        assert_eq!(max_turn_url.len(), 2048);
+        let payload = sample_prepare(json!([
+            "stun:stun.cloudflare.com:3478",
+            "stuns:stun.example.com:5349",
+            {
+                "urls": ["turn:turn.example.com:3478?transport=udp", max_turn_url],
+                "username": "u".repeat(256),
+                "credential": "c".repeat(512),
+            },
+            {
+                "urls": "stun:stun-single.example.com:3478",
+            }
+        ]));
+        assert_eq!(validate_daemon_command(&payload), Ok(()));
+    }
+
+    #[test]
+    fn validate_daemon_command_rejects_malformed_ice_server_boundaries() {
+        let oversized_url = format!("stun:{}", "a".repeat(2049 - 5));
+        assert_eq!(oversized_url.len(), 2049);
+        let invalid_cases = vec![
+            json!(["stun:stun.example.com:3478 "]),
+            json!(["stun:stun.example.com\n:3478"]),
+            json!(["stun:"]),
+            json!(["stun::3478"]),
+            json!(["http:stun.example.com:3478"]),
+            json!([oversized_url]),
+            json!([{ "urls": [] }]),
+            json!([{ "urls": ["stun:a.example:3478"], "extra": 1 }]),
+            json!([{ "urls": ["stun:a.example:3478"], "username": "u", "credential": "c" }]),
+            json!([{ "urls": ["stun:a.example:3478"], "username": Value::Null }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "", "credential": "c" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u".repeat(257), "credential": "c" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u", "credential": "c".repeat(513) }]),
+            json!([{ "urls": ["stun:a.example:3478", "turn:b.example:3478"], "username": "u", "credential": "c" }]),
+            json!((0..9).map(|i| format!("stun:s{i}.example.com:3478")).collect::<Vec<_>>()),
+        ];
+
+        for bad_ice in invalid_cases {
+            let payload = sample_prepare(bad_ice.clone());
+            assert_eq!(
+                validate_daemon_command(&payload),
+                Err("prepare_ice_server_entry"),
+                "expected rejection for {bad_ice}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_and_log_helpers_preserve_contract_and_redact_unknown_types() {
+        let cmd = sample_prepare(json!([
+            "stun:stun.cloudflare.com:3478",
+            { "urls": "stun:single.example.com:3478" },
+            { "urls": ["turn:t.example.com:3478"], "username": "u", "credential": "c" },
+        ]));
+        let normalized = normalize_daemon_command_for_worker(cmd);
+        assert_eq!(normalized["iceServers"][0], json!("stun:stun.cloudflare.com:3478"));
+        assert_eq!(normalized["iceServers"][1]["urls"], json!(["stun:single.example.com:3478"]));
+        assert_eq!(normalized["iceServers"][2]["urls"], json!(["turn:t.example.com:3478"]));
+
+        assert_eq!(
+            format_rejected_remote_desktop_command_log("remote_desktop.prepare", "prepare_ice_server_entry"),
+            "imcodes-edge: rejected malformed remote_desktop command type=remote_desktop.prepare reason=prepare_ice_server_entry"
+        );
+        let secret_log = format_rejected_remote_desktop_command_log(
+            "remote_desktop.secret_cap_leak_tok_123",
+            "unsupported_daemon_command",
+        );
+        assert_eq!(
+            secret_log,
+            "imcodes-edge: rejected malformed remote_desktop command type=unknown_remote_desktop reason=unsupported_daemon_command"
+        );
+        assert!(!secret_log.contains("secret_cap_leak"));
+    }
+
+    fn sample_status_base() -> Value {
+        json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_status_1",
+            "sessionId": "sid_status_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "control",
+            "inputEpoch": 1,
+            "state": "direct",
+            "inputEnabled": true,
+        })
+    }
+
+    #[test]
+    fn validate_daemon_message_accepts_realistic_windows_macos_and_linux_status_routes() {
+        for route in ["lan_direct", "direct", "relay"] {
+            let state = if route == "relay" { "relayed" } else { "direct" };
+            let win_payload = json!({
+                "type": REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_win_1",
+                "sessionId": "sid_win_1",
+                "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+                "mode": "control",
+                "inputEpoch": 2,
+                "state": state,
+                "route": route,
+                "peerConnected": true,
+                "dataChannelsReady": true,
+                "mediaStarted": true,
+                "firstFramePresented": true,
+                "selectedDisplayId": "\\\\.\\DISPLAY1",
+                "layoutRevision": 3,
+                "inputEnabled": true,
+                "atomicButtonClick": true,
+                "qualityPreference": true,
+                "qualityUltra": true,
+                "signInScreen": true,
+                "unlockAvailable": true,
+                "autoUnlockSucceeded": true,
+            });
+            assert_eq!(
+                validate_daemon_message(&win_payload),
+                Ok(()),
+                "windows payload with route={route} should be accepted"
+            );
+
+            let mac_payload = json!({
+                "type": REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_mac_1",
+                "sessionId": "sid_mac_1",
+                "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+                "mode": "control",
+                "inputEpoch": 1,
+                "state": state,
+                "route": route,
+                "signInScreen": false,
+                "unlockAvailable": false,
+                "peerConnected": true,
+                "dataChannelsReady": true,
+                "mediaStarted": true,
+                "firstFramePresented": true,
+                "inputEnabled": true,
+                "atomicButtonClick": true,
+                "qualityPreference": true,
+                "qualityUltra": true,
+                "viewerCount": 1,
+                "controllerCount": 1,
+                "selectedDisplayId": "69733248",
+                "layoutRevision": 1,
+                "autoUnlockSucceeded": true,
+            });
+            assert_eq!(
+                validate_daemon_message(&mac_payload),
+                Ok(()),
+                "macos payload with route={route} should be accepted"
+            );
+        }
+
+        // Linux worker omits `route` completely.
+        let linux_payload = json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_lin_1",
+            "sessionId": "sid_lin_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "control",
+            "inputEpoch": 1,
+            "state": "direct",
+            "peerConnected": true,
+            "dataChannelsReady": true,
+            "qualityPreference": true,
+            "qualityUltra": true,
+            "mediaStarted": true,
+            "firstFramePresented": true,
+            "inputEnabled": true,
+            "selectedDisplayId": "0",
+            "layoutRevision": 1,
+        });
+        assert_eq!(validate_daemon_message(&linux_payload), Ok(()));
+
+        // Realistic view / inputBlocked payload with `route: "direct"`.
+        let blocked_view_payload = json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_view_1",
+            "sessionId": "sid_view_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "view",
+            "inputEpoch": 0,
+            "state": "direct",
+            "route": "direct",
+            "peerConnected": true,
+            "dataChannelsReady": true,
+            "mediaStarted": true,
+            "firstFramePresented": true,
+            "viewerCount": 1,
+            "controllerCount": 0,
+            "inputEnabled": false,
+            "inputBlocked": "no_control",
+        });
+        assert_eq!(validate_daemon_message(&blocked_view_payload), Ok(()));
+    }
+
+    #[test]
+    fn validate_daemon_message_rejects_invalid_routes_and_preserves_status_invariants() {
+        for bad_route in [json!("direct_p2p"), json!(""), json!("unknown"), json!(123), Value::Null] {
+            let mut payload = sample_status_base();
+            payload["route"] = bad_route.clone();
+            assert_eq!(
+                validate_daemon_message(&payload),
+                Err("status_route"),
+                "expected status_route rejection for {bad_route}"
+            );
+        }
+
+        let mut view_input = sample_status_base();
+        view_input["mode"] = json!("view");
+        assert_eq!(
+            validate_daemon_message(&view_input),
+            Err("status_input_enabled_invariant")
+        );
+
+        let mut zero_epoch = sample_status_base();
+        zero_epoch["inputEpoch"] = json!(0);
+        assert_eq!(
+            validate_daemon_message(&zero_epoch),
+            Err("status_input_enabled_invariant")
+        );
+
+        let mut blocked_with_input = sample_status_base();
+        blocked_with_input["inputBlocked"] = json!("awaiting_frame");
+        assert_eq!(
+            validate_daemon_message(&blocked_with_input),
+            Err("status_input_blocked")
+        );
+
+        let mut bad_counts = sample_status_base();
+        bad_counts["viewerCount"] = json!(1);
+        bad_counts["controllerCount"] = json!(2);
+        assert_eq!(
+            validate_daemon_message(&bad_counts),
+            Err("status_controller_exceeds_viewer")
+        );
+
+        let mut half_display = sample_status_base();
+        half_display["selectedDisplayId"] = json!("display-1");
+        assert_eq!(
+            validate_daemon_message(&half_display),
+            Err("status_display_pair")
+        );
+    }
+}

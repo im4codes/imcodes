@@ -20,12 +20,14 @@ import {
 } from '../desktop-window-maximize.js';
 import { RESIZE_DIRS, RESIZE_EDGE_PX, resizeHandleClass, resizeHandleHoverEvents, type ResizeDir } from './window-resize.js';
 import { startFloatingWindowDrag, startFloatingWindowResize } from './window-drag.js';
+import { resolveMobileFloatingPanelZIndex } from '../window-stack.js';
 
 interface Props {
   id: string;
   title: string;
   children: ComponentChildren;
   onClose: () => void;
+  onMinimize?: (event: MouseEvent) => void;
   zIndex?: number;
   onFocus?: () => void;
   onPin?: () => void;
@@ -42,6 +44,7 @@ interface Props {
   isMaximized?: boolean;
   onToggleMaximized?: () => void;
   getMaximizeBounds?: () => WorkspaceBounds | null;
+  maximizeFullViewport?: boolean;
   desktopLayoutCapable?: boolean;
   geometryRequest?: { version: number; geometry: WindowGeometry } | null;
   className?: string;
@@ -53,11 +56,6 @@ interface Props {
 
 const MIN_W = 360;
 const MIN_H = 280;
-// Mobile global layer order:
-// sub-session windows (6000) < server switcher (6500) < modal panels (7000+)
-// < system dialogs (9999+). Desktop stacking remains controlled by callers.
-const MOBILE_FLOATING_PANEL_Z_MIN = 7000;
-const MOBILE_FLOATING_PANEL_Z_OFFSET = 2000;
 
 function currentViewportBounds(
   minW = MIN_W,
@@ -172,6 +170,7 @@ export function FloatingPanel({
   title,
   children,
   onClose,
+  onMinimize,
   zIndex = 2000,
   onFocus,
   onPin,
@@ -188,6 +187,7 @@ export function FloatingPanel({
   isMaximized = false,
   onToggleMaximized,
   getMaximizeBounds,
+  maximizeFullViewport = false,
   desktopLayoutCapable = true,
   geometryRequest = null,
   className,
@@ -349,10 +349,7 @@ export function FloatingPanel({
 
   // Mobile: fullscreen with title bar
   if (isMobile) {
-    const mobileZIndex = Math.max(
-      MOBILE_FLOATING_PANEL_Z_MIN,
-      zIndex + MOBILE_FLOATING_PANEL_Z_OFFSET,
-    );
+    const mobileZIndex = resolveMobileFloatingPanelZIndex(zIndex);
     const isCloudDocsShell = id === 'cloud-docs' || Boolean(className?.includes('cloud-docs-floating-panel'));
     return (
       <div
@@ -366,13 +363,13 @@ export function FloatingPanel({
           maxHeight: isCloudDocsShell ? 'var(--vvh, 100%)' : 'var(--vvh, var(--imcodes-ui-dvh))',
           boxSizing: 'border-box',
           zIndex: mobileZIndex,
-          background: '#0f172a',
+          background: '#12161c',
           display: 'flex',
           flexDirection: 'column',
         }}
       >
-        <div className="floating-panel-safe-area" style={{ height: 'env(safe-area-inset-top, 0px)', flexShrink: 0, background: '#0f172a' }} />
-        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#1e293b', borderBottom: '1px solid #334155', flexShrink: 0 }}>
+        <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: '#12161c' }} />
+        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#181c22', borderBottom: '1px solid rgba(255, 255, 255, 0.12)', flexShrink: 0 }}>
           <span
             title={title}
             style={{
@@ -418,7 +415,8 @@ export function FloatingPanel({
   }
 
   // Desktop: floating window
-  const displayGeom = isDesktopMaximized
+  const isFullViewportMaximized = isDesktopMaximized && maximizeFullViewport;
+  const displayGeom = isDesktopMaximized && !maximizeFullViewport
     ? geometryFromWorkspace(
       getMaximizeBounds?.() ?? fallbackMaximizedGeometry(minW, minH, fitSmallViewport),
     )
@@ -426,13 +424,41 @@ export function FloatingPanel({
   return (
     <div
       ref={panelElRef}
-      className={['floating-panel', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
+      className={['floating-panel', isFullViewportMaximized ? 'is-full-viewport-maximized' : '', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
       data-testid={`floating-panel-${id}`}
       style={{
-        position: 'fixed', left: displayGeom.x, top: displayGeom.y, width: displayGeom.w, height: displayGeom.h,
-        zIndex, display: 'flex', flexDirection: 'column',
-        background: '#0f172a', border: isDesktopMaximized ? '2px solid #3b82f6' : '1px solid #334155', borderRadius: 8,
-        boxShadow: isDesktopMaximized ? '0 0 0 1px rgba(96,165,250,0.45), 0 12px 40px #00000060' : '0 12px 40px #00000060',
+        position: 'fixed',
+        ...(isFullViewportMaximized
+          ? {
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              width: '100%',
+              height: 'var(--vvh, 100%)',
+              maxHeight: 'var(--vvh, 100%)',
+            }
+          : {
+              left: displayGeom.x,
+              top: displayGeom.y,
+              width: displayGeom.w,
+              height: displayGeom.h,
+            }),
+        zIndex: isFullViewportMaximized ? Math.max(zIndex, 9990) : zIndex,
+        display: 'flex',
+        flexDirection: 'column',
+        background: '#12161c',
+        border: isFullViewportMaximized
+          ? 'none'
+          : isDesktopMaximized
+            ? '2px solid rgba(255, 255, 255, 0.36)'
+            : '1px solid rgba(255, 255, 255, 0.16)',
+        borderRadius: isFullViewportMaximized ? 0 : 14,
+        boxShadow: isFullViewportMaximized
+          ? 'none'
+          : isDesktopMaximized
+            ? '0 0 0 1px rgba(255, 255, 255, 0.12), 0 14px 44px rgba(0, 0, 0, 0.56)'
+            : '0 12px 40px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.05)',
         overflow: 'hidden',
         boxSizing: 'border-box',
       }}
@@ -449,8 +475,8 @@ export function FloatingPanel({
         onDblClick={onChromeDoubleClick}
         style={{
           display: 'flex', alignItems: 'center', gap: 8,
-          padding: '6px 12px', background: '#1e293b', cursor: isDesktopMaximized ? 'default' : 'grab',
-          borderBottom: '1px solid #334155', flexShrink: 0, userSelect: 'none', WebkitUserSelect: 'none',
+          padding: '6px 12px', background: '#181c22', cursor: isDesktopMaximized ? 'default' : 'grab',
+          borderBottom: '1px solid rgba(255, 255, 255, 0.12)', flexShrink: 0, userSelect: 'none', WebkitUserSelect: 'none',
         }}
       >
         <span
@@ -493,7 +519,7 @@ export function FloatingPanel({
           />
         )}
         <button
-          onClick={onClose}
+          onClick={onMinimize ?? onClose}
           class="subsession-minimize-btn"
           title={t('window.minimize')}
           aria-label={t('window.minimize')}

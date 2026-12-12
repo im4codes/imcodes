@@ -91,10 +91,17 @@ vi.mock('../src/biometric-auth.js', () => ({
 vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: vi.fn(async () => undefined),
   resetPushBadge: vi.fn(async () => undefined),
+  stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
+  clearNativePushReplyAuth: vi.fn(async () => undefined),
+  getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
+  getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
+  subscribePushNotificationPreferences: vi.fn(() => () => {}),
   subscribePushEnabledServers: vi.fn(() => () => {}),
+  syncPushNotificationPreferences: vi.fn(async () => true),
   commitPushEnabledServers: vi.fn(async () => true),
+  hasUnsyncedPushNotificationEdits: vi.fn(() => false),
   hasUnsyncedPushEnabledServerEdits: vi.fn(() => false),
 }));
 
@@ -103,9 +110,12 @@ vi.mock('../src/ws-client.js', () => ({
     connected = false;
     connectionAttemptInFlight = false;
     messageHandlers: Array<(message: any) => void> = [];
+    sessionHandlers = new Map<string, Set<(message: any) => void>>();
     latencyHandler: ((ms: number) => void) | null = null;
     connect = vi.fn(() => { this.connected = true; });
     disconnect = vi.fn(() => { this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
     subscribeTerminal = vi.fn();
@@ -142,12 +152,32 @@ vi.mock('../src/ws-client.js', () => ({
         this.messageHandlers = this.messageHandlers.filter((h) => h !== handler);
       };
     }
+    onSessionMessage(sessionName: string, handler: (message: any) => void): () => void {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(handler);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(handler);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
+      };
+    }
     onLatency(handler: ((ms: number) => void) | null): void {
       this.latencyHandler = handler;
     }
     onPongLiveness(): void {}
     emit(message: any): void {
       for (const h of [...this.messageHandlers]) h(message);
+      const sessionName = message?.session || message?.sessionName || message?.event?.sessionId || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const h of handlers) h(message);
     }
   },
 }));

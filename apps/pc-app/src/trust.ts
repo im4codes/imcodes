@@ -60,12 +60,17 @@ export function currentTrustedOrigin(
  */
 export class TrustedOriginController {
   private activeOrigin: string | null = null;
+  private navSeq = 0;
   private readonly didNavigateListeners = new Set<(origin: string) => void>();
 
   constructor(
     private readonly store: ServerStore,
     private readonly getWindow: () => TrustedWindowLike | null,
   ) {}
+
+  getNavSeq(): number {
+    return this.navSeq;
+  }
 
   getActiveOrigin(): string | null {
     return this.activeOrigin;
@@ -80,6 +85,7 @@ export class TrustedOriginController {
   }
 
   clearActiveOrigin(): void {
+    this.navSeq += 1;
     this.activeOrigin = null;
     this.store.setLastOrigin(null);
   }
@@ -103,9 +109,38 @@ export class TrustedOriginController {
     if (!win || win.isDestroyed()) {
       throw new Error('Main window is not available');
     }
+    const myNavSeq = ++this.navSeq;
+    const prevOrigin = this.activeOrigin;
+    const prevLastOrigin = this.store.getLastOrigin();
     this.activeOrigin = origin;
     this.store.setLastOrigin(origin);
-    await win.loadURL(origin);
+    try {
+      await win.loadURL(origin);
+    } catch (err) {
+      // Only the current navigation owner may roll back activeOrigin / lastOrigin;
+      // superseded older navigations must never overwrite a newer selection.
+      if (myNavSeq !== this.navSeq) {
+        throw err;
+      }
+      const liveUrl = win && !win.isDestroyed() ? win.webContents.getURL() : '';
+      let reverted = false;
+      if (prevOrigin && liveUrl) {
+        try {
+          if (new URL(liveUrl).origin === prevOrigin) {
+            this.activeOrigin = prevOrigin;
+            this.store.setLastOrigin(prevLastOrigin ?? prevOrigin);
+            reverted = true;
+          }
+        } catch {
+          // Non-URL / error page remains fail-closed below.
+        }
+      }
+      if (!reverted) {
+        this.activeOrigin = null;
+        this.store.setLastOrigin(prevLastOrigin);
+      }
+      throw err;
+    }
     return origin;
   }
 

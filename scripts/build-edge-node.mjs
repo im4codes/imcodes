@@ -1,0 +1,484 @@
+#!/usr/bin/env node
+
+import { createHash } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const REPO_ROOT = resolve(__dirname, '..');
+
+const BUILD_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
+const SHA1_RE = /^[a-f0-9]{40}$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+export const EDGE_TARGETS = {
+  'linux-x64': {
+    fileName: 'imcodes-edge-linux',
+    os: 'linux',
+    arch: 'x64',
+    rustTriples: ['x86_64-unknown-linux-musl'],
+    binName: 'imcodes-edge',
+  },
+  'linux-arm64': {
+    fileName: 'imcodes-edge-linux-arm64',
+    os: 'linux',
+    arch: 'arm64',
+    rustTriples: ['aarch64-unknown-linux-musl'],
+    binName: 'imcodes-edge',
+  },
+  macos: {
+    fileName: 'imcodes-edge-macos',
+    os: 'mac',
+    arch: 'universal',
+    rustTriples: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+    binName: 'imcodes-edge',
+  },
+  'win-x64': {
+    fileName: 'imcodes-edge.exe',
+    os: 'win',
+    arch: 'x64',
+    rustTriples: ['x86_64-pc-windows-msvc'],
+    binName: 'imcodes-edge.exe',
+  },
+};
+
+export function detectHostTargetKey() {
+  if (process.platform === 'darwin') return 'macos';
+  if (process.platform === 'win32') return 'win-x64';
+  if (process.arch === 'arm64') return 'linux-arm64';
+  return 'linux-x64';
+}
+
+function installedRustTargets() {
+  try {
+    const out = execFileSync('rustup', ['target', 'list', '--installed'], { encoding: 'utf8' });
+    return new Set(
+      out
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+const FORBIDDEN_WINDOWS_DYNAMIC_CRT_DLL_RE =
+  /^(?:vcruntime|msvcp|concrt|vcomp)\d+.*\.dll$/i;
+
+export function buildEncodedRustflagsForTriple(
+  triple,
+  {
+    repoRoot = REPO_ROOT,
+    cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo'),
+    existingEncodedRustflags = process.env.CARGO_ENCODED_RUSTFLAGS,
+  } = {},
+) {
+  const flags = [
+    `--remap-path-prefix=${repoRoot}=/src`,
+    ...(cargoHome ? [`--remap-path-prefix=${cargoHome}=/cargo`] : []),
+    ...(existingEncodedRustflags ? String(existingEncodedRustflags).split('\x1f').filter(Boolean) : []),
+  ];
+  if (triple === 'x86_64-pc-windows-msvc') {
+    const hasCrtStatic = flags.some((flag, idx) =>
+      flag === '-Ctarget-feature=+crt-static'
+      || flag.includes('target-feature=+crt-static')
+      || (flag === '-C' && flags[idx + 1] === 'target-feature=+crt-static'),
+    );
+    if (!hasCrtStatic) {
+      flags.push('-C', 'target-feature=+crt-static');
+    }
+  }
+  return flags.join('\x1f');
+}
+
+export function listPeImportDlls(peBytes) {
+  const buf = Buffer.isBuffer(peBytes) ? peBytes : Buffer.from(peBytes);
+  if (buf.length < 0x40 || buf.readUInt16LE(0) !== 0x5a4d) {
+    throw new Error('Invalid PE binary: missing MZ header');
+  }
+  const eLfanew = buf.readUInt32LE(0x3c);
+  if (eLfanew + 24 > buf.length || buf.readUInt32LE(eLfanew) !== 0x00004550) {
+    throw new Error('Invalid PE binary: missing PE signature');
+  }
+  const numberOfSections = buf.readUInt16LE(eLfanew + 6);
+  const sizeOfOptionalHeader = buf.readUInt16LE(eLfanew + 20);
+  const optOff = eLfanew + 24;
+  if (sizeOfOptionalHeader < 2 || optOff + sizeOfOptionalHeader > buf.length) {
+    throw new Error('Invalid PE optional header bounds');
+  }
+  const magic = buf.readUInt16LE(optOff);
+  const numRvaOffset = magic === 0x010b ? 92 : magic === 0x020b ? 108 : -1;
+  if (numRvaOffset < 0 || numRvaOffset + 4 > sizeOfOptionalHeader) {
+    throw new Error(`Unsupported PE optional header magic: 0x${magic.toString(16)}`);
+  }
+  const numberOfRvaAndSizes = buf.readUInt32LE(optOff + numRvaOffset);
+  const dataDirStart = optOff + numRvaOffset + 4;
+  const optEnd = optOff + sizeOfOptionalHeader;
+  const secStart = optEnd;
+  if (secStart + numberOfSections * 40 > buf.length) {
+    throw new Error('Invalid PE section table bounds');
+  }
+
+  const sections = [];
+  for (let i = 0; i < numberOfSections; i += 1) {
+    const off = secStart + i * 40;
+    sections.push({
+      virtualSize: buf.readUInt32LE(off + 8),
+      virtualAddress: buf.readUInt32LE(off + 12),
+      sizeOfRawData: buf.readUInt32LE(off + 16),
+      pointerToRawData: buf.readUInt32LE(off + 20),
+    });
+  }
+
+  const rvaToOffset = (rva) => {
+    if (rva === 0) return null;
+    for (const sec of sections) {
+      const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
+      if (rva >= sec.virtualAddress && rva < sec.virtualAddress + span) {
+        const delta = rva - sec.virtualAddress;
+        if (delta >= sec.sizeOfRawData) return null;
+        const raw = sec.pointerToRawData + delta;
+        return raw < buf.length ? raw : null;
+      }
+    }
+    return null;
+  };
+
+  const readCStringAtRva = (rva) => {
+    const start = rvaToOffset(rva);
+    if (start === null) return null;
+    const limit = Math.min(buf.length, start + 260);
+    let end = start;
+    while (end < limit && buf[end] !== 0) end += 1;
+    if (end === start) return null;
+    return buf.subarray(start, end).toString('utf8');
+  };
+
+  const dlls = [];
+  const seen = new Set();
+  const addDll = (name) => {
+    if (!name) return;
+    if (!seen.has(name)) {
+      seen.add(name);
+      dlls.push(name);
+    }
+  };
+
+  // IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
+  if (numberOfRvaAndSizes > 1 && dataDirStart + 16 <= optEnd) {
+    const importRva = buf.readUInt32LE(dataDirStart + 8);
+    let off = rvaToOffset(importRva);
+    while (off !== null && off + 20 <= buf.length) {
+      const oft = buf.readUInt32LE(off);
+      const ts = buf.readUInt32LE(off + 4);
+      const fwd = buf.readUInt32LE(off + 8);
+      const nameRva = buf.readUInt32LE(off + 12);
+      const ft = buf.readUInt32LE(off + 16);
+      if (oft === 0 && ts === 0 && fwd === 0 && nameRva === 0 && ft === 0) break;
+      addDll(readCStringAtRva(nameRva));
+      off += 20;
+    }
+  }
+
+  // IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
+  if (numberOfRvaAndSizes > 13 && dataDirStart + 14 * 8 <= optEnd) {
+    const delayRva = buf.readUInt32LE(dataDirStart + 13 * 8);
+    let off = rvaToOffset(delayRva);
+    while (off !== null && off + 32 <= buf.length) {
+      const grAttrs = buf.readUInt32LE(off);
+      const szName = buf.readUInt32LE(off + 4);
+      if (grAttrs === 0 && szName === 0) break;
+      if ((grAttrs & 1) !== 0 && szName !== 0) {
+        addDll(readCStringAtRva(szName));
+      }
+      off += 32;
+    }
+  }
+
+  return dlls;
+}
+
+export function assertWindowsBinaryHasNoDynamicCrtImports(peBytes, fileLabel = 'imcodes-edge.exe') {
+  const dlls = listPeImportDlls(peBytes);
+  const forbidden = dlls.filter((dll) => {
+    const base = dll.trim().split(/[\\/]/).pop() ?? dll;
+    return FORBIDDEN_WINDOWS_DYNAMIC_CRT_DLL_RE.test(base);
+  });
+  if (forbidden.length > 0) {
+    throw new Error(
+      `${fileLabel} unexpectedly imports dynamic MSVC runtime DLL(s): ${forbidden.join(', ')} (expected static CRT via -C target-feature=+crt-static)`,
+    );
+  }
+  return dlls;
+}
+
+function runCargoBuild(triple, rustflagsEnv, buildVersion) {
+  const args = ['build', '--release', '-p', 'imcodes-edge', '--target', triple];
+  const env = {
+    ...process.env,
+    IMCODES_BUILD_VERSION: buildVersion,
+    CARGO_ENCODED_RUSTFLAGS: rustflagsEnv,
+  };
+  const res = spawnSync('cargo', args, {
+    cwd: REPO_ROOT,
+    env,
+    stdio: 'inherit',
+  });
+  if (res.status !== 0) {
+    throw new Error(`cargo build failed for ${triple} with exit ${res.status}`);
+  }
+}
+
+function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha256) {
+  if (process.platform !== 'win32') {
+    throw new Error('Windows Authenticode signing requires a Windows host');
+  }
+  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
+    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT must be SHA-1 hex');
+  }
+  const systemRoot = process.env.SystemRoot?.trim();
+  if (!systemRoot) {
+    throw new Error('SystemRoot is required to locate Windows PowerShell');
+  }
+  execFileSync(
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1'),
+      '-Mode',
+      'Sign',
+      '-ArtifactPath',
+      exePath,
+      '-CodeSigningCertificateThumbprint',
+      thumbprint,
+      '-ExpectedSignerSha256',
+      expectedSignerSha256,
+      '-TimestampUrl',
+      process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL?.trim() || 'http://timestamp.digicert.com',
+    ],
+    { stdio: 'inherit' },
+  );
+}
+
+function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false } = {}) {
+  if (process.platform !== 'darwin') {
+    throw new Error('macOS code signing requires a macOS host');
+  }
+  const identity = String(signingIdentity ?? '').trim();
+  if (!identity) {
+    if (!smoke) {
+      throw new Error('Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY');
+    }
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', binPath], { stdio: 'inherit' });
+  } else {
+    if (!SHA1_RE.test(identity)) {
+      throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
+    }
+    runCodesignWithTimestampRetry('/usr/bin/codesign', [
+      '--force',
+      '--timestamp',
+      '--options',
+      'runtime',
+      '--sign',
+      identity,
+      binPath,
+    ]);
+  }
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', binPath], {
+    stdio: 'inherit',
+  });
+}
+
+export async function buildEdgeArtifact({
+  targetKey = detectHostTargetKey(),
+  outDir = join(REPO_ROOT, 'dist-node-exe'),
+  version,
+  smoke = false,
+  authenticodeSignerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256,
+  windowsCertThumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT,
+  macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
+} = {}) {
+  const spec = EDGE_TARGETS[targetKey];
+  if (!spec) {
+    throw new Error(`Unsupported edge build target: ${targetKey}`);
+  }
+  const pkg = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8'));
+  const buildVersion = String(version || process.env.IMCODES_BUILD_VERSION || pkg.version).trim();
+  if (!BUILD_VERSION_RE.test(buildVersion)) {
+    throw new Error(`Invalid build version: ${buildVersion}`);
+  }
+
+  if (spec.os === 'win' && !smoke) {
+    if (!windowsCertThumbprint?.trim() || !authenticodeSignerSha256 || !SHA256_RE.test(authenticodeSignerSha256.trim().toLowerCase())) {
+      throw new Error(
+        'Release win-x64 build requires IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and valid 64-hex IMCODES_WINDOWS_SIGNING_CERT_SHA256 (pass --smoke only for non-release local smoke artifacts)',
+      );
+    }
+  }
+  if (spec.os === 'mac' && !smoke) {
+    const macIdentity = String(macosSigningIdentity ?? '').trim();
+    if (!SHA1_RE.test(macIdentity)) {
+      throw new Error(
+        'Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY (pass --smoke only for non-release local smoke artifacts)',
+      );
+    }
+  }
+
+  const installed = installedRustTargets();
+  for (const requiredTriple of spec.rustTriples) {
+    if (!installed.has(requiredTriple)) {
+      throw new Error(
+        `Missing required Rust target ${requiredTriple} for ${targetKey} (run: rustup target add ${requiredTriple})`,
+      );
+    }
+  }
+
+  const cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo');
+
+  await mkdir(outDir, { recursive: true });
+  const destPath = join(outDir, spec.fileName);
+
+  if (targetKey === 'macos') {
+    if (process.platform !== 'darwin') {
+      throw new Error('Building Universal 2 imcodes-edge-macos requires macOS host tools (lipo)');
+    }
+    const slices = [];
+    for (const triple of spec.rustTriples) {
+      const encodedRustflags = buildEncodedRustflagsForTriple(triple, {
+        repoRoot: REPO_ROOT,
+        cargoHome,
+        existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
+      });
+      runCargoBuild(triple, encodedRustflags, buildVersion);
+      slices.push(join(REPO_ROOT, 'target', triple, 'release', spec.binName));
+    }
+    execFileSync('lipo', ['-create', ...slices, '-output', destPath], { stdio: 'inherit' });
+    const archsOut = execFileSync('lipo', ['-archs', destPath], { encoding: 'utf8' }).trim();
+    const archSet = new Set(archsOut.split(/\s+/).filter(Boolean));
+    if (!archSet.has('arm64') || !archSet.has('x86_64')) {
+      throw new Error(`macOS binary must be Universal 2 (arm64 + x86_64), got: ${archsOut}`);
+    }
+    signAndVerifyMacosExecutable(destPath, macosSigningIdentity, { smoke });
+  } else {
+    const triple = spec.rustTriples[0];
+    const encodedRustflags = buildEncodedRustflagsForTriple(triple, {
+      repoRoot: REPO_ROOT,
+      cargoHome,
+      existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
+    });
+    runCargoBuild(triple, encodedRustflags, buildVersion);
+    const builtPath = join(REPO_ROOT, 'target', triple, 'release', spec.binName);
+    await copyFile(builtPath, destPath);
+    if (spec.os === 'win') {
+      const peBytes = await readFile(destPath);
+      assertWindowsBinaryHasNoDynamicCrtImports(peBytes, spec.fileName);
+    }
+    if (spec.os === 'win' && !smoke) {
+      signAndVerifyWindowsExecutable(
+        destPath,
+        windowsCertThumbprint.trim(),
+        authenticodeSignerSha256.trim().toLowerCase(),
+      );
+    }
+  }
+
+  // Verify embedded `--version` matches buildVersion whenever executable can run on this host OS
+  const hostCanExec =
+    (spec.os === 'mac' && process.platform === 'darwin')
+    || (spec.os === 'win' && process.platform === 'win32')
+    || (spec.os === 'linux' && process.platform === 'linux' && (
+      (spec.arch === 'x64' && process.arch === 'x64')
+      || (spec.arch === 'arm64' && process.arch === 'arm64')
+    ));
+  if (hostCanExec) {
+    const reportedVersion = execFileSync(destPath, ['--version'], { encoding: 'utf8' }).trim();
+    if (reportedVersion !== buildVersion) {
+      throw new Error(`Built binary --version (${reportedVersion}) !== expected buildVersion (${buildVersion})`);
+    }
+  }
+
+  const bytes = await readFile(destPath);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const st = await stat(destPath);
+
+  if (smoke) {
+    const smokeMetaPath = `${destPath}.smoke.json`;
+    const smokeMeta = {
+      smokeOnly: true,
+      fileName: spec.fileName,
+      version: buildVersion,
+      os: spec.os,
+      arch: spec.arch,
+      abiProfile: 'edge',
+      size: st.size,
+      sha256,
+    };
+    await writeFile(smokeMetaPath, `${JSON.stringify(smokeMeta, null, 2)}\n`, 'utf8');
+    return { artifactPath: destPath, manifestPath: smokeMetaPath, manifest: smokeMeta };
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    build: {
+      version: buildVersion,
+    },
+    artifact: {
+      fileName: spec.fileName,
+      os: spec.os,
+      arch: spec.arch,
+      abiProfile: 'edge',
+      size: st.size,
+      sha256,
+      ...(spec.os === 'win' ? { authenticodeSignerSha256: authenticodeSignerSha256.trim().toLowerCase() } : {}),
+    },
+  };
+  const manifestPath = `${destPath}.manifest.json`;
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return { artifactPath: destPath, manifestPath, manifest };
+}
+
+function parseCliArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--target' && i + 1 < argv.length) {
+      opts.targetKey = argv[++i];
+    } else if (arg === '--out-dir' && i + 1 < argv.length) {
+      opts.outDir = resolve(argv[++i]);
+    } else if (arg === '--version' && i + 1 < argv.length) {
+      opts.version = argv[++i];
+    } else if (arg === '--authenticode-signer-sha256' && i + 1 < argv.length) {
+      opts.authenticodeSignerSha256 = argv[++i];
+    } else if (arg === '--smoke') {
+      opts.smoke = true;
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke]');
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === __filename) {
+  buildEdgeArtifact(parseCliArgs(process.argv.slice(2)))
+    .then(({ artifactPath, manifestPath, manifest }) => {
+      console.log(JSON.stringify({ ok: true, artifactPath, manifestPath, size: manifest.artifact?.size ?? manifest.size, sha256: manifest.artifact?.sha256 ?? manifest.sha256 }, null, 2));
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+}

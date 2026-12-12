@@ -44,6 +44,22 @@ import {
   SUPERVISION_WAITING_HEARTBEAT_AUTOMATION_KIND,
 } from '../../../shared/supervision-config.js';
 import { TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '../../../shared/task-pair.js';
+import {
+  DELEGATION_CLAIM_METADATA_FIELD,
+  type DelegationClaimProjection,
+} from '../../../shared/delegation-claim.js';
+import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
+import {
+  SDK_SUBAGENT_DETAIL_KIND,
+  SDK_SUBAGENT_PROVIDER_KINDS,
+  SDK_SUBAGENT_PROVIDERS,
+  SDK_SUBAGENT_SCHEMA_VERSION,
+  SDK_SUBAGENT_STATUS,
+  SDK_SUBAGENT_TASK_TYPES,
+} from '@shared/sdk-subagent-status.js';
+import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../src/timeline/timeline-history-meta.js';
+import { PRE_ASK_FLUSH_REORDER_WINDOW_MS } from '../../src/find-pending-question.js';
+import type { TimelineEvent } from '../../src/ws-client.js';
 
 const chatMarkdownRenderSpy = vi.hoisted(() => vi.fn());
 const showToolCallsPref = vi.hoisted(() => ({
@@ -597,7 +613,7 @@ vi.mock('../../src/components/ChatMarkdown.js', async () => {
   return {
     ChatMarkdown: (props: Parameters<typeof actual.ChatMarkdown>[0]) => {
       chatMarkdownRenderSpy(props.text);
-      if (props.onCloudDocClick || props.onRemoteDesktopClick) {
+      if (props.onCloudDocClick || props.onRemoteDesktopClick || props.onRemoteDesktopQuote || props.text.includes('[RemoteDesktop:')) {
         return <actual.ChatMarkdown {...props} />;
       }
       const { text, onUrlClick } = props;
@@ -829,6 +845,158 @@ describe('ChatView', () => {
       expect(scrollTopValue).toBe(900);
     } finally {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: originalVisibility });
+    }
+  });
+
+  it('defers ChatView resumeGeneration rerender until after foreground paint and cancels if re-hidden', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const prevRaf = window.requestAnimationFrame;
+    const prevCancelRaf = window.cancelAnimationFrame;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const makeEvents = (count: number) => Array.from({ length: count }, (_, index) => ({
+      eventId: `defer-${index}`,
+      type: 'user.message',
+      ts: 1_700_000_000_000 + index,
+      payload: { text: `defer-msg-${index}` },
+    }));
+
+    const { container } = render(
+      <ChatView events={makeEvents(30) as any} loading={false} sessionId="deck_resume_defer" />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 0;
+    let scrollHeightValue = 2_000;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => { scrollTopValue = value; },
+    });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 320 });
+    await waitFor(() => expect(scrollTopValue).toBe(2_000));
+
+    try {
+      vi.useFakeTimers();
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }) as typeof window.requestAnimationFrame;
+      window.cancelAnimationFrame = vi.fn();
+
+      // Hide -> shrink content -> return visible: scrollTop must NOT mutate synchronously on visibilitychange before first paint
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      scrollHeightValue = 1_200;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(scrollTopValue).toBe(2_000);
+
+      // Re-hide before paint fires -> pending resume is cancelled cleanly
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(scrollTopValue).toBe(2_000);
+
+      // Return visible again (after coalesce window) and allow fallback paint completion -> scroll reconciles
+      await vi.advanceTimersByTimeAsync(2_000);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(scrollTopValue).toBe(2_000);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(scrollTopValue).toBe(1_200);
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = prevRaf;
+      window.cancelAnimationFrame = prevCancelRaf;
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+
+  it('does not swallow final resume within coalesce window when earlier visible was cancelled before paint, and restores latest hidden snapshot once', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const prevRaf = window.requestAnimationFrame;
+    const prevCancelRaf = window.cancelAnimationFrame;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const makeEvents = (count: number) => Array.from({ length: count }, (_, index) => ({
+      eventId: `rapid-${index}`,
+      type: 'user.message',
+      ts: 1_700_000_000_000 + index,
+      payload: { text: `rapid-msg-${index}` },
+    }));
+
+    const { container } = render(
+      <ChatView events={makeEvents(30) as any} loading={false} sessionId="deck_resume_rapid" />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 0;
+    const scrollHeightValue = 2_000;
+    let scrollTopWriteCount = 0;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => {
+        scrollTopValue = value;
+        scrollTopWriteCount += 1;
+      },
+    });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 320 });
+    await waitFor(() => expect(scrollTopValue).toBe(2_000));
+
+    try {
+      vi.useFakeTimers();
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }) as typeof window.requestAnimationFrame;
+      window.cancelAnimationFrame = vi.fn();
+
+      // Start scrolled away from bottom (450) and let user-scroll intent grace expire cleanly
+      scrollTopValue = 450;
+      fireEvent.wheel(scrollEl, { deltaY: -20 });
+      fireEvent.scroll(scrollEl);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      // 1. First hidden (450) -> visible -> cancelled before paint
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // 2. Before first paint, scroll position updates to 650 and hides again (20ms later)
+      await vi.advanceTimersByTimeAsync(20);
+      scrollTopValue = 650;
+      fireEvent.scroll(scrollEl);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // 3. Within 500ms coalesce window, return visible (plus duplicate pageshow) after scrollTop drifted to 0
+      await vi.advanceTimersByTimeAsync(30);
+      scrollTopValue = 0;
+      scrollTopWriteCount = 0;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      const pageShow = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(pageShow, 'persisted', { value: true });
+      window.dispatchEvent(pageShow);
+      expect(scrollTopWriteCount).toBe(0);
+
+      // Final visible paint commits ONCE using the last hidden snapshot (650, not swallowed and not old 450)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(scrollTopValue).toBe(650);
+      expect(scrollTopWriteCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = prevRaf;
+      window.cancelAnimationFrame = prevCancelRaf;
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
     }
   });
 
@@ -1820,12 +1988,10 @@ describe('ChatView', () => {
     // Wait past both the 200ms programmatic-scroll watchdog AND the 1200ms
     // suppressLoadOlder window (which the transientTopJump handler keys on).
     await new Promise((resolve) => setTimeout(resolve, 1300));
-    // Use scrollTop=1300 — beyond the disengage threshold (distance=300 > 180)
-    // and well past the transientTopJump threshold (scrollTop=1300 > 100), so
-    // handleScroll cleanly disengages auto-follow without triggering the
-    // mobile-keyboard recovery branch.
-    scrollEl.scrollTop = 1300;
-    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 1800 });
+    // Jump scrollTop with unchanged geometry (`1200`, `distance = 300 > 180` and
+    // `scrollTop = 700 > 100`) so handleScroll cleanly disengages auto-follow
+    // without triggering the transientTopJump or passive-layout-growth paths.
+    scrollEl.scrollTop = 700;
     fireEvent.scroll(scrollEl);
 
     rerender(
@@ -1846,7 +2012,7 @@ describe('ChatView', () => {
     // Give the layout effect a tick to (potentially) fire and confirm it
     // does NOT yank the viewport to bottom.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(scrollEl.scrollTop).toBe(1300);
+    expect(scrollEl.scrollTop).toBe(700);
   });
 
   it('continues following streamed updates in main chat when the user remains near the bottom', async () => {
@@ -1989,10 +2155,8 @@ describe('ChatView', () => {
 
     // Wait past the 200ms watchdog and 1200ms suppressLoadOlder window.
     await new Promise((resolve) => setTimeout(resolve, 1300));
-    // Grow scrollHeight FIRST, then move scrollTop and dispatch — so
-    // handleScroll computes distance against the new layout.
-    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 1800 });
-    scrollEl.scrollTop = 1300;
+    // Move scrollTop upward on unchanged geometry (distance=300 > 180, scrollTop=700 > 100).
+    scrollEl.scrollTop = 700;
     fireEvent.scroll(scrollEl);
 
     rerender(
@@ -2008,7 +2172,7 @@ describe('ChatView', () => {
 
     // Wait for the rAF inside the lastVisibleTs effect to fire.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(scrollEl.scrollTop).toBe(1300);
+    expect(scrollEl.scrollTop).toBe(700);
   });
 
   it('does not auto-resume after idle time while the user remains scrolled away', async () => {
@@ -2034,16 +2198,14 @@ describe('ChatView', () => {
       // watchdog and the 1200 ms suppressLoadOlder window before simulating
       // a real user scroll-up.
       vi.advanceTimersByTime(1300);
-      Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 1800 });
-      // Use scrollTop=1300 — beyond the disengage threshold and well above
-      // the transientTopJump 100 px floor.
-      scrollEl.scrollTop = 1300;
+      // Use scrollTop=700 on unchanged geometry (distance=300 > 180, above 100 px floor).
+      scrollEl.scrollTop = 700;
       fireEvent.scroll(scrollEl);
 
       // Advance past the old 60 s threshold + the old 10 s polling interval.
       vi.advanceTimersByTime(75_000);
 
-      expect(scrollEl.scrollTop).toBe(1300);
+      expect(scrollEl.scrollTop).toBe(700);
     } finally {
       vi.useRealTimers();
     }
@@ -2068,9 +2230,7 @@ describe('ChatView', () => {
     });
 
     await new Promise((resolve) => setTimeout(resolve, 1300));
-    // Grow scrollHeight first, then disengage with a real scroll event.
-    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 1800 });
-    scrollEl.scrollTop = 1300;
+    scrollEl.scrollTop = 700;
     fireEvent.scroll(scrollEl);
 
     rerender(
@@ -2112,8 +2272,7 @@ describe('ChatView', () => {
     });
 
     await new Promise((resolve) => setTimeout(resolve, 1300));
-    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 1800 });
-    scrollEl.scrollTop = 1300;
+    scrollEl.scrollTop = 700;
     fireEvent.scroll(scrollEl);
 
     await waitFor(() => {
@@ -2926,7 +3085,9 @@ describe('ChatView', () => {
     visualViewportMock.height = 620;
     emitVisualViewport('resize');
 
-    expect(scrollTopValue).toBe(1000);
+    await waitFor(() => {
+      expect(scrollTopValue).toBe(1000);
+    });
   });
 
   it('keeps the chat pinned to bottom when the mobile keyboard closes', async () => {
@@ -3147,6 +3308,120 @@ describe('ChatView', () => {
       });
     } finally {
       if (hadTouchStart) (window as Window & { ontouchstart?: unknown }).ontouchstart = originalTouchStart;
+    }
+  });
+
+  it.each([
+    {
+      name: 'hoisted image with prose',
+      type: 'user.message',
+      payload: { text: '#1:(/repo/screen.png) Review this screenshot.' },
+      expectedParts: ['#1:(/repo/screen.png)', 'Review this screenshot.'],
+    },
+    {
+      name: 'image-only message',
+      type: 'user.message',
+      payload: { text: '#3:(/repo/only.png)' },
+      expectedParts: ['#3:(/repo/only.png)'],
+    },
+    {
+      name: 'attachment badges',
+      type: 'user.message',
+      payload: {
+        text: '#9:(/repo/a report.pdf) @/repo/data.txt\nRead these results.',
+        attachments: [{ id: 'att-1', daemonPath: '/repo/a report.pdf' }, { id: 'att-2', daemonPath: '/repo/data.txt' }],
+      },
+      expectedParts: ['#9:(/repo/a report.pdf)', '@/repo/data.txt', 'Read these results.'],
+    },
+    {
+      name: 'assistant local and external media',
+      type: 'assistant.text',
+      payload: {
+        text: 'See [**Report**](/repo/report.pdf), ![Local screenshot](/repo/preview.png), and ![Remote screenshot](https://example.test/screen.png).',
+      },
+      expectedParts: ['Report', '/repo/report.pdf', 'Local screenshot (/repo/preview.png)', 'Remote screenshot (https://example.test/screen.png)'],
+    },
+  ])('copies and quotes $name through the context menu and native Copy', async ({ type, payload, expectedParts }) => {
+    const previousTouchStart = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+    Reflect.deleteProperty(window, 'ontouchstart');
+    const onQuote = vi.fn();
+    const selection = window.getSelection()!;
+    try {
+      const view = render(
+        <ChatView
+          events={[{ eventId: 'copy-event', type, ts: 1000, payload }] as any}
+          loading={false}
+          sessionId="deck_main_brain"
+          serverId="srv-copy"
+          ws={{ fsReadFile: vi.fn() } as any}
+          onQuote={onQuote}
+          onCloudDocClick={vi.fn()}
+        />,
+      );
+      const event = view.container.querySelector('[data-event-id="copy-event"]')!;
+      fireEvent.contextMenu(event);
+      fireEvent.click(view.getByText('common.copy'));
+      const copied = clipboardWriteText.mock.lastCall?.[0];
+      for (const part of expectedParts) expect(copied).toContain(part);
+      expect(copied).not.toMatch(/📎|⬇|👁|data:image/);
+      fireEvent.click(view.getByText('common.quote'));
+      expect(onQuote).toHaveBeenCalledWith(copied);
+
+      const range = document.createRange();
+      range.selectNodeContents(event);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      act(() => document.dispatchEvent(new Event('selectionchange')));
+      fireEvent.click(view.getByText('common.copy'));
+      expect(clipboardWriteText).toHaveBeenLastCalledWith(copied);
+
+      const setData = vi.fn();
+      const copy = new Event('copy', { bubbles: true, cancelable: true });
+      Object.defineProperty(copy, 'clipboardData', { value: { setData } });
+      expect(fireEvent(document.body, copy)).toBe(false);
+      expect(setData).toHaveBeenCalledWith('text/plain', copied);
+
+      for (const tag of ['input', 'textarea', 'div']) {
+        const input = document.createElement(tag);
+        if (tag === 'div') input.setAttribute('contenteditable', 'true');
+        event.appendChild(input);
+        setData.mockClear();
+        expect(fireEvent.copy(input, { clipboardData: { setData } })).toBe(true);
+        expect(setData).not.toHaveBeenCalled();
+        input.remove();
+      }
+
+      fireEvent.click(view.getByText('common.quote'));
+      expect(onQuote).toHaveBeenCalledTimes(2);
+      expect(onQuote).toHaveBeenLastCalledWith(copied);
+    } finally {
+      selection.removeAllRanges();
+      if (previousTouchStart) Object.defineProperty(window, 'ontouchstart', previousTouchStart);
+    }
+  });
+
+  it('copies a hoisted image path from the mobile double-tap zoom dialog', () => {
+    const previousTouchStart = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+    Object.defineProperty(window, 'ontouchstart', { configurable: true, value: null });
+    try {
+      const app = render(
+        <ChatView
+          events={[{ eventId: 'copy-zoom', type: 'user.message', ts: 1000, payload: { text: '#7:(/repo/zoom.png)' } }] as any}
+          loading={false}
+          sessionId="deck_main_brain"
+          ws={{ fsReadFile: vi.fn() } as any}
+        />,
+      );
+      const bubble = app.container.querySelector('[data-event-id="copy-zoom"]')!;
+      expect(bubble.querySelector('.chat-local-image-preview-caption')).toBeTruthy();
+      fireEvent.click(bubble);
+      fireEvent.click(bubble);
+      expect(document.querySelector('.zoom-text-content')?.textContent).toBe('#7:(/repo/zoom.png)');
+      fireEvent.click(screen.getByText('chat.zoom_copy_all'));
+      expect(clipboardWriteText).toHaveBeenCalledWith('#7:(/repo/zoom.png)');
+    } finally {
+      if (previousTouchStart) Object.defineProperty(window, 'ontouchstart', previousTouchStart);
+      else Reflect.deleteProperty(window, 'ontouchstart');
     }
   });
 
@@ -3484,6 +3759,196 @@ describe('ChatView', () => {
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '6000000001');
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, 'srv_beta_01');
     expect(onPreviewFile).not.toHaveBeenCalled();
+  });
+
+  it('wires RemoteDesktop Copy/Quick-Quote buttons in ChatView and strips action buttons on right-click/clipboard copy', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container, rerender } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-rd-q',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:34:00Z').getTime(),
+            payload: { text: '[RemoteDesktop: Alpha Node | id=6000000001] 帮我检查 ./demo.html' },
+          },
+          {
+            eventId: 'evt-assistant-rd-q',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:35:00Z').getTime(),
+            payload: { text: '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01] 并生成 ./demo.html' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onPreviewFile={vi.fn()}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const userQuoteBtn = container.querySelector('.chat-user [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement | null;
+    const assistantQuoteBtn = container.querySelector('.chat-assistant [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement | null;
+    expect(userQuoteBtn).toBeTruthy();
+    expect(assistantQuoteBtn).toBeTruthy();
+
+    fireEvent.click(userQuoteBtn!);
+    expect(onQuote).toHaveBeenCalledWith('^^(6000000001)-(Alpha Node)');
+    expect(onRemoteDesktopClick).not.toHaveBeenCalled();
+
+    // Verify ClipboardEvent copy over the assistant message preserves citation + path while excluding download/preview/copy/quote glyphs
+    const assistantEvent = container.querySelector('.chat-assistant') as HTMLElement;
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(assistantEvent);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const setData = vi.fn();
+    const copy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, 'clipboardData', { value: { setData } });
+    try {
+      expect(fireEvent(document.body, copy)).toBe(false);
+      expect(setData).toHaveBeenCalledWith('text/plain', '已连接 ^^(srv_beta_01)-(Beta Host) 并生成 ./demo.html');
+    } finally {
+      selection.removeAllRanges();
+    }
+
+    // Selection covering only an ignored action button must still intercept copy and write '' rather than falling back to native button text
+    const quoteOnlyBtn = container.querySelector('.chat-assistant [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement;
+    const chromeRange = document.createRange();
+    chromeRange.selectNodeContents(quoteOnlyBtn);
+    selection.removeAllRanges();
+    selection.addRange(chromeRange);
+    const chromeSetData = vi.fn();
+    const chromeCopy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(chromeCopy, 'clipboardData', { value: { setData: chromeSetData } });
+    try {
+      expect(fireEvent(document.body, chromeCopy)).toBe(false);
+      expect(chromeSetData).toHaveBeenCalledWith('text/plain', '');
+    } finally {
+      selection.removeAllRanges();
+    }
+
+    // Preview mode must hide quick quote buttons even if onQuote is provided
+    rerender(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-assistant-rd-q',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:35:00Z').getTime(),
+            payload: { text: '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01]' },
+          },
+        ] as any}
+        loading={false}
+        preview
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+    expect(container.querySelector('[data-testid="chat-remote-desktop-quote-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="chat-remote-desktop-copy-btn"]')).toBeTruthy();
+  });
+
+  it('renders ^^(<id>)-(<name>), ^^(<id>), and balanced-paren ^^(<id>)-(<name>) in ChatView user and assistant messages as clickable chips', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-composer-ref',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:36:00Z').getTime(),
+            payload: { text: '^^(9535523706)-(211) 与 ^^(6000000002) 请看下 ^^(bad id)' },
+          },
+          {
+            eventId: 'evt-assistant-composer-ref',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:37:00Z').getTime(),
+            payload: { text: '已连上 ^^(5338050480)-(Host (win)) 与 `^^(9535523706)-(211)`。' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip')) as HTMLElement[];
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      '211',
+      '6000000002',
+      'Host (win)',
+      '211',
+    ]);
+    expect(container.querySelector('.chat-user')?.textContent).toContain('^^(bad id)');
+
+    fireEvent.click(chips[0]!);
+    fireEvent.click(chips[1]!);
+    fireEvent.click(chips[2]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '9535523706');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '6000000002');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(3, '5338050480');
+
+    const quoteBtns = Array.from(container.querySelectorAll('[data-testid="chat-remote-desktop-quote-btn"]')) as HTMLElement[];
+    fireEvent.click(quoteBtns[1]!);
+    fireEvent.click(quoteBtns[2]!);
+    expect(onQuote).toHaveBeenNthCalledWith(1, '^^(6000000002)');
+    expect(onQuote).toHaveBeenNthCalledWith(2, '^^(5338050480)-(Host (win))');
+  });
+
+  it('round-trips Markdown-punctuated and unmatched-paren display names in ChatView user and assistant messages as single chips', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-punct',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:38:00Z').getTime(),
+            payload: { text: '^^(9535523706)-(Host *prod*) and ^^(6000000003)-(Host \uFF08west)' },
+          },
+          {
+            eventId: 'evt-assistant-punct',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:39:00Z').getTime(),
+            payload: { text: 'Connected ^^(9535523706)-(Host *prod*) and **bold**' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip')) as HTMLElement[];
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      'Host *prod*',
+      'Host \uFF08west',
+      'Host *prod*',
+    ]);
+    expect(Array.from(container.querySelectorAll('strong')).map((el) => el.textContent)).toEqual(['bold']);
+    expect(container.querySelectorAll('em')).toHaveLength(0);
+
+    const quoteBtns = Array.from(container.querySelectorAll('[data-testid="chat-remote-desktop-quote-btn"]')) as HTMLElement[];
+    fireEvent.click(quoteBtns[0]!);
+    fireEvent.click(quoteBtns[1]!);
+    expect(onQuote).toHaveBeenNthCalledWith(1, '^^(9535523706)-(Host *prod*)');
+    expect(onQuote).toHaveBeenNthCalledWith(2, '^^(6000000003)-(Host \uFF08west)');
   });
 
   it('hides split file panel toggle and right file browser when hideFilePanel is true', () => {
@@ -3909,5 +4374,1052 @@ describe('ChatView', () => {
     // 5. Assistant message paths continue formatting clickable links unchanged
     const assistantLinks = Array.from(container.querySelectorAll('.chat-assistant .chat-path-link')).map((el) => el.textContent);
     expect(assistantLinks).toEqual(['src/foo/bar.ts', '/var/log/app.log']);
+  });
+
+  it('localizes tail daemon notices, resolves tail ask.question answers, and short-circuits empty tool/agent scans', () => {
+    const baseEvents = Array.from({ length: 240 }, (_, idx) => ({
+      eventId: `hist-${idx + 1}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1_700_000_000_000 + idx * 100,
+      epoch: 1,
+      seq: idx + 1,
+      sessionId: 'deck_windowed_ops',
+      source: 'daemon',
+      confidence: 'high',
+      payload: idx === 0
+        ? {
+            text: 'Raw old notice outside window',
+            streaming: false,
+            automation: true,
+            automationKind: 'supervision-warning',
+            noticeCode: DAEMON_USER_NOTICE_CODE.SUPERVISION_HUMAN_INPUT_BLOCKER,
+            noticeParams: {},
+          }
+        : { text: `History message ${idx + 1}`, streaming: false },
+    }));
+
+    const tailEvents = [
+      ...baseEvents,
+      {
+        eventId: 'tail-notice',
+        type: 'assistant.text',
+        ts: 1_700_000_100_000,
+        epoch: 1,
+        seq: 241,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          text: '⚠️ Automation returned control because the executing session reported a human-input blocker.',
+          streaming: false,
+          automation: true,
+          automationKind: 'supervision-warning',
+          noticeCode: DAEMON_USER_NOTICE_CODE.SUPERVISION_HUMAN_INPUT_BLOCKER,
+          noticeParams: {},
+        },
+      },
+      {
+        eventId: 'tail-ask',
+        type: 'ask.question',
+        ts: 1_700_000_100_100,
+        epoch: 1,
+        seq: 242,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          toolUseId: 'ask-tail-1',
+          questions: [{ question: 'Pick env', options: [{ label: 'Prod' }, { label: 'Staging' }] }],
+        },
+      },
+      {
+        eventId: 'tail-ask-answer',
+        type: 'user.message',
+        ts: 1_700_000_100_200,
+        epoch: 1,
+        seq: 243,
+        sessionId: 'deck_windowed_ops',
+        source: 'user',
+        confidence: 'high',
+        payload: { text: 'Prod' },
+      },
+    ];
+
+    showToolCallsPref.value = null;
+    const { container, rerender } = render(
+      <ChatView
+        events={tailEvents as any}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+
+    expect(container.textContent).toContain('Localized human-input blocker warning');
+    expect(container.textContent).not.toContain('Raw old notice outside window');
+    const askCard = container.querySelector('[data-event-id="tail-ask"].ask-question-timeline-card');
+    expect(askCard).not.toBeNull();
+    expect(askCard?.classList.contains('ask-question-timeline-card-answered')).toBe(true);
+    expect(askCard?.getAttribute('data-ask-state')).toBe('answered');
+    expect(askCard?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Prod');
+    expect(container.querySelector('.chat-tool-chooser')).toBeNull();
+    expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
+
+    // Adding a tool call flips hasToolEvents without scanning absent agent events,
+    // and keeps the tail ask card answered.
+    rerender(
+      <ChatView
+        events={[
+          ...tailEvents,
+          {
+            eventId: 'tail-tool',
+            type: 'tool.call',
+            ts: 1_700_000_100_300,
+            epoch: 1,
+            seq: 244,
+            sessionId: 'deck_windowed_ops',
+            source: 'daemon',
+            confidence: 'high',
+            payload: { tool: 'Read', input: { file_path: 'README.md' } },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector('.chat-tool-chooser')).not.toBeNull();
+    expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
+    const askCardAfterTool = container.querySelector('[data-event-id="tail-ask"].ask-question-timeline-card');
+    expect(askCardAfterTool?.classList.contains('ask-question-timeline-card-answered')).toBe(true);
+    expect(askCardAfterTool?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Prod');
+  });
+
+  it('keeps prefix slot accesses at zero across 500 vs 8000 rows on verified tail streaming updates while re-deriving on unverified or structural changes', () => {
+    // Initial render reads only the bounded view window ((60 + 24) * 4 = 336 tail events);
+    // guard all prefix slots before the last 350 elements identically at both 500 and 8,000 rows.
+    const wrapPrefixProbe = <T,>(arr: T[], tailGuard = 350): { proxy: T[]; getPrefixReads: () => number } => {
+      let prefixReads = 0;
+      const cutoff = Math.max(0, arr.length - tailGuard);
+      const proxy = new Proxy(arr, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+            const idx = Number(prop);
+            if (idx < cutoff) prefixReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      return { proxy, getPrefixReads: () => prefixReads };
+    };
+
+    const makeHistory = (count: number) => markTimelineHistoryReset(
+      Array.from({ length: count }, (_, idx) => ({
+        eventId: `ev-${idx}`,
+        type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+        ts: 1_700_000_000_000 + idx * 100,
+        epoch: 1,
+        seq: idx + 1,
+        sessionId: 'deck_prefix_probe',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          text: idx === count - 1 ? 'stream start' : `msg-${idx}`,
+          streaming: idx === count - 1,
+        },
+      })),
+    );
+
+    showToolCallsPref.value = true;
+    for (const size of [500, 8_000]) {
+      let current = makeHistory(size);
+      const initialProbe = wrapPrefixProbe(current);
+      const view = render(
+        <ChatView
+          events={initialProbe.proxy as any}
+          loading={false}
+          sessionId="deck_prefix_probe"
+        />,
+      );
+      expect(initialProbe.getPrefixReads()).toBeGreaterThan(0);
+
+      let totalStreamingPrefixReads = 0;
+      for (let chunk = 1; chunk <= 3; chunk += 1) {
+        const lastIdx = current.length - 1;
+        const last = current[lastIdx]!;
+        const nextArr = [...current];
+        nextArr[lastIdx] = {
+          ...last,
+          payload: { ...last.payload, text: `${String(last.payload.text)} +c${chunk}`, streaming: true },
+        };
+        current = markTimelineTailUpdate(current, nextArr, lastIdx);
+        const stepProbe = wrapPrefixProbe(current);
+        view.rerender(
+          <ChatView
+            events={stepProbe.proxy as any}
+            loading={false}
+            sessionId="deck_prefix_probe"
+          />,
+        );
+        totalStreamingPrefixReads += stepProbe.getPrefixReads();
+      }
+      expect(totalStreamingPrefixReads).toBe(0);
+      expect(view.container.textContent).toContain('stream start +c1 +c2 +c3');
+      view.unmount();
+    }
+
+    // Unverified array with identical length and tail eventId (mutated prefix SDK + assignment status)
+    // must NOT trust the prefix cache and must full-rescan so old SDK & assignment events take effect.
+    const delegationProjection: DelegationClaimProjection = {
+      status: 'substantiated',
+      dispatches: [{
+        dispatchId: 'dsp_unverified',
+        taskId: 'tsk_unverified',
+        assignmentId: 'asg_unverified',
+        deliveries: [{
+          target: 'deck_sub_worker',
+          status: 'delivered',
+          execution: {
+            sessionName: 'deck_sub_worker',
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            assignmentStatus: 'delegated',
+            source: 'assignment',
+          },
+        }],
+      }],
+    };
+    const baseVerified = makeHistory(500);
+    baseVerified[450] = {
+      ...baseVerified[450]!,
+      type: 'assistant.text',
+      payload: { text: 'Delegated.', metadata: { [DELEGATION_CLAIM_METADATA_FIELD]: delegationProjection } },
+    };
+    markTimelineHistoryReset(baseVerified);
+    const { container, rerender } = render(
+      <ChatView
+        events={baseVerified as any}
+        loading={false}
+        sessionId="deck_prefix_probe"
+      />,
+    );
+    expect(container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
+    expect(container.querySelector('[data-delegation-dispatch="dsp_unverified"]')?.getAttribute('data-assignment-status'))
+      .toBe('delegated');
+
+    const unverifiedMutated = [...baseVerified];
+    unverifiedMutated[5] = {
+      eventId: 'old-sdk-call',
+      type: 'tool.call',
+      ts: Date.now(),
+      epoch: 1,
+      seq: 6,
+      sessionId: 'deck_prefix_probe',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: {
+        tool: 'Agent',
+        detail: {
+          kind: SDK_SUBAGENT_DETAIL_KIND,
+          meta: {
+            isSdkSubagent: true,
+            schemaVersion: SDK_SUBAGENT_SCHEMA_VERSION,
+            provider: SDK_SUBAGENT_PROVIDERS.CLAUDE_CODE_SDK,
+            providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CLAUDE_TASK,
+            canonicalKey: 'claude:deck_prefix_probe:task-old',
+            normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+            active: true,
+            terminal: false,
+            taskId: 'task-old',
+          },
+        },
+      },
+    } as any;
+    unverifiedMutated[6] = {
+      eventId: 'old-assignment-status',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_046_000,
+      epoch: 1,
+      seq: 7,
+      sessionId: 'deck_prefix_probe',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_unverified', assignmentId: 'asg_unverified', status: 'implementing' },
+    } as any;
+    // Deliberately omit markTimelineTailUpdate: same length and same tail eventId must still rescan.
+    rerender(
+      <ChatView
+        events={unverifiedMutated as any}
+        loading={false}
+        sessionId="deck_prefix_probe"
+      />,
+    );
+    expect(container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('1');
+    expect(container.querySelector('[data-delegation-dispatch="dsp_unverified"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+  });
+
+  it('preserves out-of-window assignment status across streaming tail updates and rejects older timestamps for the same assignment', () => {
+    const projection: DelegationClaimProjection = {
+      status: 'substantiated',
+      dispatches: [{
+        dispatchId: 'dsp_out_of_window',
+        taskId: 'tsk_win',
+        assignmentId: 'asg_win',
+        deliveries: [{
+          target: 'deck_sub_alpha_worker',
+          status: 'delivered',
+          execution: {
+            sessionName: 'deck_sub_alpha_worker',
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            assignmentStatus: 'delegated',
+            source: 'assignment',
+          },
+        }],
+      }],
+    };
+    const filler = Array.from({ length: 240 }, (_, idx) => ({
+      eventId: `win-fill-${idx}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1_700_000_001_000 + idx * 10,
+      epoch: 1,
+      seq: idx + 10,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: `filler-${idx}`, streaming: false },
+    }));
+    const outOfWindowStatus = {
+      eventId: 'asg-status-init',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_010_000,
+      epoch: 1,
+      seq: 1,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'implementing' },
+    };
+    const dispatchCard = {
+      eventId: 'dispatch-in-tail',
+      type: 'assistant.text',
+      ts: 1_700_000_000_000,
+      epoch: 1,
+      seq: 260,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'Dispatched.', metadata: { [DELEGATION_CLAIM_METADATA_FIELD]: projection } },
+    };
+    const userTurnAfterDispatch = {
+      eventId: 'user-after-dispatch',
+      type: 'user.message',
+      ts: 1_700_000_015_000,
+      epoch: 1,
+      seq: 261,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'Continue with the implementation.' },
+    };
+    const tailStream = {
+      eventId: 'tail-stream-asg',
+      type: 'assistant.text',
+      ts: 1_700_000_020_000,
+      epoch: 1,
+      seq: 262,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'chunk 1', streaming: true },
+    };
+
+    let timeline: any[] = markTimelineHistoryReset([
+      outOfWindowStatus,
+      ...filler,
+      dispatchCard,
+      userTurnAfterDispatch,
+      tailStream,
+    ]);
+    const { container, rerender } = render(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Verified streaming tail update keeps the out-of-window status intact.
+    const nextStream = [...timeline];
+    nextStream[nextStream.length - 1] = {
+      ...tailStream,
+      payload: { text: 'chunk 1 chunk 2', streaming: true },
+    };
+    timeline = markTimelineTailUpdate(timeline, nextStream, nextStream.length - 1);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Older-timestamp assignment event for the same assignmentId must not overwrite the newer status.
+    const staleStatus = {
+      eventId: 'asg-status-stale',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_005_000,
+      epoch: 1,
+      seq: 262,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'delegated' },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, staleStatus], timeline.length);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Newer-timestamp assignment event updates the status cleanly.
+    const newerStatus = {
+      eventId: 'asg-status-newer',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_030_000,
+      epoch: 1,
+      seq: 263,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'validated' },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, newerStatus], timeline.length);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('validated');
+  });
+
+  it('keeps the ask card open across a CI callback and renders it unanswered after the assistant continues', () => {
+    const sessionId = 'deck_ci_ask';
+    const onAskAnswer = vi.fn();
+    const question: TimelineEvent = {
+      eventId: 'ci-ask',
+      type: 'ask.question',
+      ts: 1_700_000_040_000,
+      epoch: 1,
+      seq: 1,
+      sessionId,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'ci-question',
+        questions: [{ question: 'Deploy now?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const callback: TimelineEvent = {
+      ...question,
+      eventId: 'ci-callback',
+      type: 'user.message',
+      ts: question.ts + 100,
+      seq: 2,
+      payload: {
+        text: 'CI failed\n[Callback ID: cb_repo_failed | source: repo]',
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      },
+    };
+    const continued: TimelineEvent = {
+      ...question,
+      eventId: 'ci-continued',
+      type: 'assistant.text',
+      ts: question.ts + PRE_ASK_FLUSH_REORDER_WINDOW_MS + 1,
+      seq: 3,
+      payload: { text: 'Continuing after the question expired.' },
+    };
+    const initial = markTimelineHistoryReset([question], true);
+    const renderChat = (events: TimelineEvent[]) => (
+      <ChatView events={events} loading={false} sessionId={sessionId} onAskAnswer={onAskAnswer} />
+    );
+    const { container, rerender } = render(renderChat(initial));
+    const card = () => container.querySelector('.ask-question-timeline-card[data-event-id="ci-ask"]');
+    expect(card()?.getAttribute('data-ask-state')).toBe('pending');
+
+    const withCallback = markTimelineTailUpdate(initial, [...initial, callback], initial.length);
+    rerender(renderChat(withCallback));
+    expect(card()?.getAttribute('data-ask-state')).toBe('pending');
+    expect(card()?.querySelector('.ask-question-compact-answer')).toBeNull();
+
+    rerender(renderChat(markTimelineTailUpdate(withCallback, [...withCallback, continued], withCallback.length)));
+    expect(card()?.querySelector('.ask-question-compact-badge.is-unanswered')).toBeTruthy();
+    expect(card()?.querySelector('.ask-question-compact-answer')).toBeNull();
+  });
+
+  it('forwards event.eventId alongside empty toolUseId when submitting an inline ask answer from ChatView', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const events = [
+      {
+        eventId: 'evt-cv-empty-1',
+        type: 'ask.question',
+        ts: 1_700_000_040_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_inline_cv',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          toolUseId: '',
+          questions: [
+            {
+              header: 'Env',
+              question: 'Pick inline target?',
+              options: [{ label: 'Staging' }, { label: 'Prod' }],
+            },
+          ],
+        },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_inline_cv"
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const firstRadio = container.querySelector('.ask-question-timeline-card input[type="radio"]') as HTMLInputElement;
+    expect(firstRadio).toBeTruthy();
+    fireEvent.click(firstRadio);
+    const submitBtn = container.querySelector('.ask-question-timeline-card button.ask-btn-submit') as HTMLButtonElement;
+    expect(submitBtn).toBeTruthy();
+    fireEvent.click(submitBtn);
+
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer).toHaveBeenCalledWith('', '[Env] Staging', 'evt-cv-empty-1');
+  });
+
+  it('coalesces rapid visualViewport resize frames via requestAnimationFrame and skips synchronous focusin scrollHeight read when auto-following', async () => {
+    const events = [
+      { eventId: 'vv-1', type: 'user.message', ts: 1_700_000_050_000, payload: { text: 'first' } },
+      { eventId: 'vv-2', type: 'assistant.text', ts: 1_700_000_050_001, payload: { text: 'second' } },
+    ];
+    let scrollHeightReads = 0;
+    let scrollHeightValue = 900;
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_vv_raf"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 400;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => { scrollTopValue = value; },
+    });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 300 });
+    Object.defineProperty(scrollEl, 'scrollHeight', {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return scrollHeightValue;
+      },
+    });
+    await waitFor(() => expect(scrollTopValue).toBe(900));
+
+    // While auto-following bottom, focusin must not force a synchronous scrollHeight layout read.
+    const readsAtBottom = scrollHeightReads;
+    document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(scrollHeightReads).toBe(readsAtBottom);
+
+    // Switch out of auto-follow to test reader-anchor restore on coalesced visualViewport resize frames.
+    scrollTopValue = 200;
+    fireEvent.wheel(scrollEl, { deltaY: -20 });
+    scrollEl.dispatchEvent(new Event('scroll'));
+    const readsBeforeFocus = scrollHeightReads;
+
+    document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const readsAfterFocus = scrollHeightReads;
+    expect(readsAfterFocus).toBeGreaterThan(readsBeforeFocus);
+
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextId++;
+      rafQueue.push({ id, cb });
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    try {
+      visualViewportMock.height = 700;
+      emitVisualViewport('resize');
+      visualViewportMock.height = 560;
+      emitVisualViewport('resize');
+      visualViewportMock.height = 460;
+      emitVisualViewport('resize');
+
+      // Multiple visualViewport resize events schedule only one animation frame before measurement.
+      expect(rafQueue).toHaveLength(1);
+      expect(scrollHeightReads).toBe(readsAfterFocus);
+
+      rafQueue[0].cb(16);
+      expect(scrollHeightReads).toBe(readsAfterFocus + 1);
+      expect(scrollTopValue).toBe(200);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it('keeps short ChatView pinned to exact bottom across focusin, multi-step visualViewport resize/scroll, async clientHeight settle, and zero-to-overflow transition', async () => {
+    const initialEvents = Array.from({ length: 4 }, (_, i) => ({
+      eventId: `kb-short-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1000 + i,
+      payload: { text: `short message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_short_pin"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 500; // Starts below overflow (no scrollbar yet).
+    let scrollTopValue = 0;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => {
+        const maxTop = Math.max(0, scrollHeightValue - clientHeightValue);
+        scrollTopValue = Math.max(0, Math.min(value, maxTop));
+      },
+    });
+
+    try {
+      // Initial mount with no overflow: stays at 0, scroll button hidden.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(scrollTopValue).toBe(0);
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+
+      // Zero-overflow -> overflow on keyboard open after tapping textarea.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 360;
+      clientHeightValue = 320; // Now scrollHeight (500) > clientHeight (320) -> maxTop = 180.
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(180);
+      });
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+
+      // Grow content cleanly while pinned, then simulate multi-step keyboard + QuickType + async --vvh shrink.
+      scrollHeightValue = 1200;
+      scrollTopValue = 1200 - 320; // 880, pinned at bottom for clientHeight 320 (grow back to 600 first)
+      clientHeightValue = 600;
+      visualViewportMock.height = 800;
+      emitVisualViewport('resize');
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(600);
+      });
+
+      // Tap textarea again, then multi-step keyboard animation + visualViewport.scroll + async --vvh settle.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 460;
+      clientHeightValue = 420; // old scrollTop 600 is now 180px above new maxTop 780
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(780);
+      });
+
+      // Late QuickType bar + visualViewport.scroll + async --vvh CSS shrink 120ms later.
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 44;
+      emitVisualViewport('scroll');
+      await new Promise((r) => setTimeout(r, 120));
+      clientHeightValue = 370;
+      // Trigger scroll clamp / layout change as browser does during height settle.
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(830); // 1200 - 370
+      });
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+    } finally {
+      visualViewportMock.height = 800;
+      delete (visualViewportMock as { offsetTop?: number }).offsetTop;
+      textarea.remove();
+    }
+  });
+
+  it('preserves scrolled-up reader offset across multi-step keyboard shrink and stays disengaged on upward wheel after focusin', async () => {
+    const initialEvents = Array.from({ length: 6 }, (_, i) => ({
+      eventId: `kb-reader-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 2000 + i,
+      payload: { text: `reader message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_reader_offset"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 1400;
+    let scrollTopValue = 0;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => {
+        const maxTop = Math.max(0, scrollHeightValue - clientHeightValue);
+        scrollTopValue = Math.max(0, Math.min(value, maxTop));
+      },
+    });
+
+    try {
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      // 1. Reader scrolls up first (offset from bottom = 1400 - 300 - 600 = 500), then focuses input.
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      scrollTopValue = 300;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        // Must preserve 500px bottom offset: 1400 - 400 - 500 = 500 (never jump to bottom 1000).
+        expect(scrollTopValue).toBe(500);
+      });
+
+      // Async second shrink (--vvh / candidate bar) keeps the same 500px bottom offset -> 1400 - 360 - 500 = 540.
+      await new Promise((r) => setTimeout(r, 80));
+      clientHeightValue = 360;
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(540);
+      });
+
+      // Keyboard closes WITHOUT any manual scrollTop assignment -> expands back to 600 and restores exact 300!
+      visualViewportMock.height = 800;
+      emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 80));
+      clientHeightValue = 600; // async --vvh expand settle
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(300);
+      });
+      expect(container.querySelector('.chat-scroll-btn')).not.toBeNull();
+
+      // Explicit PageUp keyboard scroll during active keyboard settle window invalidates pending snapshot restoration.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(500);
+      });
+      fireEvent.keyDown(scrollEl, { key: 'PageUp' });
+      scrollTopValue = 160;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      // Even if keyboard then closes asynchronously, pending snapshot was invalidated by PageUp -> stays at 160!
+      visualViewportMock.height = 800;
+      clientHeightValue = 600;
+      emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(160);
+
+      // 2. Re-engage bottom, focus input, shrink keyboard, then immediately wheel UP -> must disengage and NOT snap back.
+      scrollTopValue = 800;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 420;
+      emitVisualViewport('resize');
+
+      // User scrolls up immediately during keyboard transition (even in the same millisecond!).
+      fireEvent.wheel(scrollEl, { deltaY: -100 });
+      scrollTopValue = 220;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      // Wait past the 240ms settle timer + extra tick -> must stay near user's scrolled position, never snap to 980.
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(220);
+
+      // 3. Touch upward-intent drag during active focus + keyboard shrink disengages immediately and never snaps back.
+      visualViewportMock.height = 800;
+      clientHeightValue = 600;
+      emitVisualViewport('resize');
+      scrollTopValue = 800;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+
+      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
+      fireEvent.touchMove(scrollEl, { touches: [{ clientY: 260 }] }); // dragging finger down = scrolling up
+      scrollTopValue = 240;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(240);
+    } finally {
+      visualViewportMock.height = 800;
+      textarea.remove();
+    }
+  });
+
+  it('ignores offsetTop-only visualViewport.scroll jitter during active touch upward drag when keyboard is open', async () => {
+    const initialEvents = Array.from({ length: 6 }, (_, i) => ({
+      eventId: `kb-touch-jitter-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 2500 + i,
+      payload: { text: `jitter message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_touch_jitter"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 1400;
+    let scrollTopValue = 800;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (v: number) => { scrollTopValue = v; },
+    });
+
+    try {
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 40));
+
+      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
+      fireEvent.touchMove(scrollEl, { touches: [{ clientY: 270 }] });
+      scrollTopValue = 260;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      // Simulated outer WKWebView / visualViewport offsetTop jitter mid-drag at unchanged vv.height
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 12;
+      emitVisualViewport('scroll');
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 36;
+      emitVisualViewport('scroll');
+      await new Promise((r) => setTimeout(r, 40));
+
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+      await new Promise((r) => setTimeout(r, 290));
+
+      expect(scrollTopValue).toBe(260);
+    } finally {
+      visualViewportMock.height = 800;
+      delete (visualViewportMock as { offsetTop?: number }).offsetTop;
+      textarea.remove();
+    }
+  });
+
+  it('skips visualViewport/focusin listeners in preview mode and cleans up settle timers on unmount', async () => {
+    const initialEvents = [
+      {
+        eventId: 'kb-preview-1',
+        type: 'assistant.text',
+        ts: 3000,
+        payload: { text: 'preview item' },
+      },
+    ] as any;
+
+    const addDocSpy = vi.spyOn(document, 'addEventListener');
+    const remDocSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const previewRender = render(
+        <ChatView
+          events={initialEvents}
+          loading={false}
+          sessionId="deck_kb_preview"
+          preview={true}
+        />,
+      );
+      expect(addDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(false);
+      previewRender.unmount();
+
+      addDocSpy.mockClear();
+      remDocSpy.mockClear();
+      const normalRender = render(
+        <ChatView
+          events={initialEvents}
+          loading={false}
+          sessionId="deck_kb_unmount"
+        />,
+      );
+      expect(addDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(true);
+
+      document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      emitVisualViewport('resize');
+      normalRender.unmount();
+
+      expect(remDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(true);
+      await new Promise((r) => setTimeout(r, 280));
+    } finally {
+      visualViewportMock.height = 800;
+      addDocSpy.mockRestore();
+      remDocSpy.mockRestore();
+    }
+  });
+
+  it('keeps tagged image attachments rendered as ChatLocalImagePreview using cached local preview first and falling back to fsReadFile on retry', async () => {
+    const { rememberAttachmentPreview, forgetAttachmentPreview } = await import('../../src/attachment-preview-cache.js');
+    const daemonPath = '/Users/dev/.imcodes/uploads/1a122e1e/shot.png';
+    const origCreateObjectURL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const origRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: vi.fn(() => 'blob:local-shot') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: vi.fn() });
+    const fsReadFile = vi.fn().mockReturnValue('req-preview-1');
+    let onMessageCb: ((msg: unknown) => void) | null = null;
+    const ws = {
+      fsReadFile,
+      onMessage: vi.fn((cb: (msg: unknown) => void) => {
+        onMessageCb = cb;
+        return () => {
+          if (onMessageCb === cb) onMessageCb = null;
+        };
+      }),
+    };
+
+    try {
+      rememberAttachmentPreview(daemonPath, new File(['png'], 'shot.png', { type: 'image/png' }));
+
+      const { container } = render(
+        <ChatView
+          events={[
+            {
+              eventId: 'u-img-att',
+              type: 'user.message',
+              ts: 10_000,
+              payload: {
+                text: `#1:(${daemonPath}) 检查一下`,
+                attachments: [
+                  {
+                    id: 'att-img-1',
+                    originalName: 'shot.png',
+                    mime: 'image/png',
+                    size: 1234,
+                    daemonPath,
+                  },
+                ],
+              },
+            },
+          ] as any}
+          loading={false}
+          serverId="srv-img"
+          sessionId="deck_img_test"
+          ws={ws as any}
+        />,
+      );
+
+      // Must NOT strip #1:(daemonPath) into a text-only .chat-user-attachments badge;
+      // ChatLocalImagePreview should render immediately from the cached blob URL without fsReadFile.
+      expect(container.querySelector('.chat-user-attachments')).toBeNull();
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')).not.toBeNull());
+      const img = container.querySelector('.chat-local-image-preview-img') as HTMLImageElement;
+      expect(img.getAttribute('src')).toBe('blob:local-shot');
+      expect(fsReadFile).not.toHaveBeenCalled();
+
+      // If the cached blob URL fails and user retries, it forgets the local URL and reads via fsReadFile.
+      fireEvent.error(img);
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-retry-btn')).not.toBeNull());
+      fireEvent.click(container.querySelector('.chat-local-image-preview-retry-btn') as HTMLButtonElement);
+      await waitFor(() => expect(fsReadFile).toHaveBeenCalledTimes(1));
+      onMessageCb?.({
+        type: 'fs.read_response',
+        requestId: 'req-preview-1',
+        status: 'ok',
+        encoding: 'base64',
+        mimeType: 'image/png',
+        content: 'AAAA',
+      });
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA'));
+    } finally {
+      forgetAttachmentPreview(daemonPath);
+      if (origCreateObjectURL) Object.defineProperty(URL, 'createObjectURL', origCreateObjectURL);
+      else delete (URL as unknown as Record<string, unknown>).createObjectURL;
+      if (origRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', origRevokeObjectURL);
+      else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
+    }
   });
 });

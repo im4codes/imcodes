@@ -3,8 +3,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook, act, cleanup } from '@testing-library/preact';
-import { LOCAL_PREVIEW_HISTORY_MAX } from '@shared/preview-types.js';
-import { stripPreviewAccessTokenFromUpstreamPath } from '@shared/preview-policy.js';
+import { LOCAL_PREVIEW_HISTORY_MAX } from '@shared/local-tcp-tunnel.js';
+import { normalizeLocalWebPreviewPath } from '../src/api.js';
 import {
   useLocalPreviewInputHistory,
   mergeMru,
@@ -26,14 +26,12 @@ const portValidator: PreviewInputValidator = (raw) => {
   return port === null ? null : String(port);
 };
 
-// Path validator: normalize (collapse whitespace -> '/'), strip token. Uses the
-// real shared strip so the test pins the actual production contract.
+// Path validator matching LocalWebPreviewPanel's normalizer.
 const pathValidator: PreviewInputValidator = (raw) => {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  const stripped = stripPreviewAccessTokenFromUpstreamPath(withSlash);
-  return stripped || null;
+  const normalized = normalizeLocalWebPreviewPath(trimmed);
+  return normalized || null;
 };
 
 const PORT_KEY = 'test_port_history';
@@ -99,25 +97,12 @@ describe('useLocalPreviewInputHistory', () => {
     expect(result.current.history).toEqual(['3000']);
   });
 
-  it('strips preview_access_token from path before writing history', () => {
+  it('normalizes relative path without leading slash and preserves query string', () => {
     const { result } = renderHook(() => useLocalPreviewInputHistory(PATH_KEY, pathValidator));
 
-    act(() => { result.current.commit('/app?preview_access_token=secret&page=2'); });
+    act(() => { result.current.commit('app?page=2&sort=asc'); });
 
-    expect(result.current.history).toEqual(['/app?page=2']);
-    // The raw secret never lands in localStorage.
-    expect(localStorage.getItem(PATH_KEY) ?? '').not.toContain('secret');
-    expect(localStorage.getItem(PATH_KEY) ?? '').not.toContain('preview_access_token');
-  });
-
-  it('strips repeated / empty / value-less token forms while keeping other query order', () => {
-    const { result } = renderHook(() => useLocalPreviewInputHistory(PATH_KEY, pathValidator));
-
-    act(() => {
-      result.current.commit('/x?a=1&preview_access_token=one&b=2&preview_access_token=&c=3&preview_access_token');
-    });
-
-    expect(result.current.history).toEqual(['/x?a=1&b=2&c=3']);
+    expect(result.current.history).toEqual(['/app?page=2&sort=asc']);
   });
 
   it('degrades silently when localStorage.setItem throws (quota / private mode)', () => {

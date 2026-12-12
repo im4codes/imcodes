@@ -55,12 +55,15 @@
 import { spawnSync, spawn, execSync } from 'node:child_process';
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync,
-  rmSync, unlinkSync, writeFileSync,
+  renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseWatchdogProcessListing, windowsTaskName } from './windows-daemon-watchdog.mjs';
+import {
+  parseWatchdogProcessListing, windowsTaskName, inspectWindowsDaemonTask,
+  hasManagedWindowsLauncher, hasManagedWindowsStartup,
+} from './windows-daemon-watchdog.mjs';
 
 // IMCODES_HOME is already the state directory.  Otherwise honor an explicit
 // HOME override before falling back to the platform homedir; this keeps
@@ -349,6 +352,21 @@ function resolveNpmPrefix() {
  *  Failure here doesn't block the upgrade — semantic search degrades
  *  gracefully. */
 function sharpRepair(npmPrefix) {
+  const imcodesDir = join(npmPrefix, 'node_modules', 'imcodes');
+  const repairScript = join(imcodesDir, 'dist', 'src', 'util', 'postinstall-sharp-repair.js');
+  if (existsSync(repairScript)) {
+    const result = spawnSync(process.execPath, [repairScript, '--strict'], {
+      cwd: imcodesDir,
+      env: { ...process.env, IMCODES_NPM_BIN: resolveNpmCliJs(NPM_CMD) || NPM_CMD },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, timeout: 6 * 60_000,
+    });
+    if (result.stdout) log(result.stdout.trim());
+    if (result.stderr) log(result.stderr.trim());
+    if (result.status !== 0) log(`sharp repair FAILED [exit ${result.status ?? 'unknown'}]`);
+    return;
+  }
+  // Older target versions without the published repair entrypoint.
   const root = join(npmPrefix, 'node_modules', 'imcodes', 'node_modules');
   const checkDeps = ['sharp', 'detect-libc', 'semver'];
   let broken = false;
@@ -369,7 +387,6 @@ function sharpRepair(npmPrefix) {
       try { cleanTree(dir); } catch { /* ignore */ }
     }
   }
-  const imcodesDir = join(npmPrefix, 'node_modules', 'imcodes');
   const result = spawnNpm(NPM_CMD, ['install', '--no-save', '--ignore-scripts', 'sharp@0.35.5'], {
     cwd: imcodesDir,
     encoding: 'utf8',
@@ -447,6 +464,7 @@ function scheduleTmpDelete() {
  *  upgrade.log files were gone — we couldn't tell why npm install or
  *  verify or any later step had failed.  Now: fail = preserve. */
 let upgradeSucceeded = false;
+let finalOutcome = 'failed';
 
 /** The shared staged-install helper, staged next to this runner (it is a separate file so the swap logic
  *  exists once for POSIX and Windows; it is spawned, never imported). */
@@ -532,27 +550,52 @@ function waitForNewDaemon(killedPids, ms) {
 function relaunchDaemon(shim, stepLabel) {
   trace(7, `pre-repair-watchdog${stepLabel}`);
   log(`regenerating launch chain via repair-watchdog${stepLabel}`);
+  let needsLegacyLaunch = false;
+  let launchRequested = false;
   try {
-    const r = spawnCmdShim(shim, ['repair-watchdog'], {
+    // An older repair-watchdog unconditionally rewrites the task. Commander
+    // rejects this new option before entering that old action, including
+    // when a failed switch rolls back to an old package.
+    const r = spawnCmdShim(shim, ['repair-watchdog', '--preserve-registration'], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true, timeout: FAST_CMD_TIMEOUT_MS,
     });
     if (r.status !== 0) log(`repair-watchdog exit ${r.status}: ${(r.stderr || '').trim()}`);
     trace(7, `post-repair-watchdog${stepLabel}`, `exit=${r.status}`);
+    launchRequested = r.status === 0;
+    needsLegacyLaunch = r.status !== 0 && /unknown option ['"]--preserve-registration['"]/i.test(r.stderr || '');
   } catch (e) {
     log(`repair-watchdog warning: ${e?.message ?? e}`);
   }
-  // Never spawn VBS directly: that creates an unmanaged watchdog Task Scheduler cannot observe or recover.
   trace(8, `pre-scheduled-task-launch${stepLabel}`);
-  log(`starting new watchdog via Task Scheduler${stepLabel}`);
+  // A supported repair command owns its complete launch path. Never bypass
+  // a refusal or failed task start with an unconditional schtasks /Run.
+  if (!needsLegacyLaunch || process.platform !== 'win32') return launchRequested;
+  const vbs = join(IMCODES_HOME, 'daemon-launcher.vbs');
+  const { status } = inspectWindowsDaemonTask(DAEMON_TASK, vbs);
+  if (status === 'missing' && hasManagedWindowsStartup(IMCODES_HOME, DEFAULT_STATE_DIR, DAEMON_TASK)
+    && hasManagedWindowsLauncher(IMCODES_HOME)) {
+    log(`launching existing Startup fallback${stepLabel}`);
+    const child = spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (error) => log(`Startup fallback launch failed: ${error.message}`));
+    child.unref();
+    return !!child.pid;
+  }
+  if (status !== 'healthy' && status !== 'legacy' && status !== 'custom') {
+    log(`previous watchdog registration preserved (${status}); no scheduled launch attempted`);
+    return false;
+  }
+  log(`starting existing watchdog via Task Scheduler${stepLabel}`);
   try {
     const taskStart = spawnSync('schtasks', ['/Run', '/TN', DAEMON_TASK], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true, timeout: FAST_CMD_TIMEOUT_MS,
     });
     trace(8, `post-scheduled-task-launch${stepLabel}`, `exit=${taskStart.status}`);
     if (taskStart.status !== 0) log(`scheduled task start warning [exit ${taskStart.status}]: ${(taskStart.stderr || '').trim()}`);
+    return taskStart.status === 0;
   } catch (e) {
     log(`scheduled task start warning: ${e?.message ?? e}`);
     trace(8, `scheduled-task-launch-failed${stepLabel}`);
+    return false;
   }
 }
 
@@ -698,6 +741,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
   // Downgrade guard for `latest`: a stale mirror can resolve below a local dev build. The daemon keeps running.
   if (TARGET_VER === 'latest' && CURRENT_VER && compareDaemonVersionsLocal(installedVer, CURRENT_VER) < 0) {
     log(`installed ${installedVer} is OLDER than current ${CURRENT_VER} — refusing to downgrade`);
+    finalOutcome = 'refused';
     cleanTree(stagePrefix);
     return false;
   }
@@ -718,11 +762,11 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
 
   const restartPrevious = (why) => {
     log(`${why} — relaunching the previous version`);
-    relaunchDaemon(shim, ' [previous version]');
+    const launchRequested = relaunchDaemon(shim, ' [previous version]');
     // The watchdog parks on upgrade.lock: release it so the relaunched daemon can actually start.
     clearLock();
     const pid = waitForNewDaemon(killed, 45_000);
-    log(pid ? `previous version is running again: PID ${pid}` : 'WARNING: no live daemon after relaunching the previous version — the watchdog will keep retrying');
+    log(pid ? `previous version is running again: PID ${pid}` : 'WARNING: no live daemon after relaunching the previous version' + (launchRequested ? '; watchdog launch requested' : '; watchdog launch not confirmed'));
   };
 
   trace(9, 'pre-switch');
@@ -740,6 +784,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
 
   const rollBack = (why) => {
     log(`ROLLBACK: ${why}`);
+    finalOutcome = 'rolled_back';
     // Hold the lock again: the watchdog must not start a daemon inside the package being put back.
     try { writeFileSync(LOCK, 'upgrade'); } catch { /* the daemon is already stopped; best effort */ }
     killStaleWatchdogs();
@@ -785,7 +830,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
     return false;
   }
 
-  relaunchDaemon(shim, '');
+  const launchRequested = relaunchDaemon(shim, '');
 
   // Step 9: release the lock now -- the watchdog exits :wait_loop and launches the new daemon as soon as the
   // lock is gone, and the health check below needs that daemon. (The `finally` clears it again if a throw skips this.)
@@ -806,7 +851,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
     rollBack('the daemon did not come back on the new package');
     return false;
   } else {
-    log('health check: no daemon was running before, none is expected (the watchdog will start one)');
+    log('health check: no daemon was running before; ' + (launchRequested ? 'watchdog launch requested' : 'watchdog launch not confirmed'));
     trace(10, 'health-check-skipped');
   }
 
@@ -882,6 +927,19 @@ if (process.argv.includes('--help') || process.argv.includes('--dry-run')) {
       trace(99, 'main-exit-fatal');
     })
     .finally(() => {
+      if (SCRIPT_DIR) {
+        try {
+          const resultPath = join(SCRIPT_DIR, 'upgrade-result.json');
+          const tmpResultPath = `${resultPath}.tmp.${process.pid}`;
+          writeFileSync(
+            tmpResultPath,
+            `${JSON.stringify({ status: upgradeSucceeded ? 'ok' : finalOutcome, finishedAt: Date.now() }, null, 2)}\n`,
+          );
+          renameSync(tmpResultPath, resultPath);
+        } catch {
+          // Best-effort diagnostic/lifecycle marker.
+        }
+      }
       const cleared = clearLock();
       log(cleared ? 'lock released' : 'WARNING: failed to release lock — watchdog self-heal will recover');
       if (upgradeSucceeded) {

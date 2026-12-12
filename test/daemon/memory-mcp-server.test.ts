@@ -31,6 +31,8 @@ import {
 import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from '../../shared/capability-management.js';
+import { VOICE_HOTWORDS_MCP_TOOLS } from '../../shared/voice-hotwords.js';
+import { P2P_MCP_TOOL_NAME_LIST } from '../../shared/p2p-mcp-tools.js';
 import { SUPERVISION_MCP_TOOLS } from '../../shared/supervision-mcp-tools.js';
 import { AGENT_DELEGATION_REPLY_ERRORS, buildAgentDelegationSenderLine } from '../../shared/agent-delegation.js';
 import {
@@ -39,6 +41,7 @@ import {
   createResourceOwnerHookWithEpochRefresh,
   mergeDefaultToolDeps,
   postHookSend,
+  resolveOperationGuardTimeoutMs,
 } from '../../src/daemon/memory-mcp-server.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
@@ -75,7 +78,7 @@ vi.mock('../../src/daemon/execution-clone-limits-resolver.js', () => ({
 
 const namespace = { scope: 'user_private', userId: 'user-1', projectId: 'repo-1' };
 
-async function writeSessionStore(home: string, options: { includeLatePeer?: boolean } = {}): Promise<void> {
+async function writeSessionStore(home: string, options: { includeLatePeer?: boolean; includeForeignBrain?: boolean } = {}): Promise<void> {
   const imcodesDir = join(home, '.imcodes');
   await mkdir(imcodesDir, { recursive: true });
   const now = Date.now();
@@ -142,6 +145,22 @@ async function writeSessionStore(home: string, options: { includeLatePeer?: bool
           parentSession: 'deck_proj_brain',
           runtimeType: 'transport',
           label: 'Late',
+        },
+      } : {}),
+      ...(options.includeForeignBrain ? {
+        deck_other_brain: {
+          name: 'deck_other_brain',
+          projectName: 'other',
+          role: 'brain',
+          agentType: 'codex-sdk',
+          projectDir: join(home, 'other'),
+          state: 'idle',
+          restarts: 0,
+          restartTimestamps: [],
+          createdAt: now,
+          updatedAt: now,
+          runtimeType: 'transport',
+          label: 'OtherBrain',
         },
       } : {}),
     },
@@ -390,6 +409,151 @@ describe('memory MCP stdio server', () => {
     }
   });
 
+  it('gives shell_session1 and exec_remote 1800s default / 3600s max guard headroom past 120s without aborting', async () => {
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, [{}], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, [{ timeoutMs: 3_600_000 }], 120_000)).toBe(3_660_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'shell_session1' }], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'shell_session1', timeoutMs: 3_600_000 }], 120_000)).toBe(3_660_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'click' }], 120_000)).toBe(120_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY, [{}], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{ query: 'computer_use_call' }], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'computer_use_call',
+      activate: false,
+      fallbackCall: { name: 'computer_use_call', arguments: { machine: '1472527657', tool: 'shell_session1' } },
+    }], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'computer_use_call',
+      fallbackCall: { name: 'computer_use_call', arguments: { machine: '1472527657', tool: 'shell_session1' } },
+    }], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'exec_remote',
+      fallbackCall: { name: 'exec_remote', arguments: { machine: '1472527657', command: 'make', timeoutMs: 3_600_000 } },
+    }], 120_000)).toBe(3_660_000);
+
+    vi.useFakeTimers();
+    try {
+      const guard = new MemoryMcpResourceGuard({
+        maxConcurrent: 4,
+        maxRssBytes: Number.MAX_SAFE_INTEGER,
+        requestTimeoutMs: 120_000,
+        memoryUsage: () => ({ rss: 1 }),
+      });
+      const caller: McpRuntimeCaller = {
+        transport: 'stdio', userId: 'user-1', namespace, sessionName: 'deck_proj_brain',
+        projectName: 'proj', projectRoot: '/tmp/proj', serverId: 'srv-1', providerId: 'codex-sdk',
+      };
+      let resolveShell!: () => void;
+      let resolveExec!: () => void;
+      const computerUseCall = vi.fn(() => new Promise<{ outcome: 'completed'; result: { correlationId: string; ok: boolean; tool: 'shell_session1'; content: Array<{ type: 'text'; text: string }>; durationMs: number } }>((resolve) => {
+        resolveShell = () => resolve({
+          outcome: 'completed',
+          result: { correlationId: 'corr-1234', ok: true, tool: 'shell_session1', content: [{ type: 'text', text: 'built' }], durationMs: 200_000 },
+        });
+      }));
+      const execRemote = vi.fn(() => new Promise<{ outcome: 'completed'; ok: boolean; exitCode: number; stdout: string; stderr: string; timedOut: boolean; truncated: boolean; durationMs: number }>((resolve) => {
+        resolveExec = () => resolve({ outcome: 'completed', ok: true, exitCode: 0, stdout: 'done', stderr: '', timedOut: false, truncated: false, durationMs: 200_000 });
+      }));
+      const server = createMemoryMcpServer(caller, {
+        machineDeps: {
+          listMachines: async () => [],
+          execRemote,
+          computerUseCall,
+        },
+      }, {}, {}, { resourceGuard: guard, toolCatalogMode: 'static_full' });
+      const client = new Client({ name: 'memory-mcp-long-exec-timeout-test', version: '0.1.0' }, {});
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+        const shellCall = client.callTool(
+          {
+            name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+            arguments: { machine: '1472527657', tool: 'shell_session1', arguments: { command: 'xcodebuild' } },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        const remoteCall = client.callTool(
+          {
+            name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+            arguments: { machine: '1472527657', command: 'make build' },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        // Advance past the old 120s guard default: neither call may be aborted
+        await vi.advanceTimersByTimeAsync(200_000);
+        resolveShell();
+        resolveExec();
+        await expect(shellCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed' } });
+        await expect(remoteCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed', exitCode: 0 } });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('extends guard timeout for mcp_tool_search exact fallbackCall to long machine tools while keeping ordinary discovery at 120s', async () => {
+    vi.useFakeTimers();
+    try {
+      const guard = new MemoryMcpResourceGuard({
+        maxConcurrent: 6,
+        maxRssBytes: Number.MAX_SAFE_INTEGER,
+        requestTimeoutMs: 120_000,
+        memoryUsage: () => ({ rss: 1 }),
+      });
+      const caller: McpRuntimeCaller = {
+        transport: 'stdio', userId: 'user-1', namespace, sessionName: 'deck_proj_brain',
+        projectName: 'proj', projectRoot: '/tmp/proj', serverId: 'srv-1', providerId: 'codex-sdk',
+      };
+      let resolveShell!: () => void;
+      const computerUseCall = vi.fn(() => new Promise<{ outcome: 'completed'; result: { correlationId: string; ok: boolean; tool: 'shell_session1'; content: Array<{ type: 'text'; text: string }>; durationMs: number } }>((resolve) => {
+        resolveShell = () => resolve({
+          outcome: 'completed',
+          result: { correlationId: 'corr-fb-1234', ok: true, tool: 'shell_session1', content: [{ type: 'text', text: 'fallback-built' }], durationMs: 200_000 },
+        });
+      }));
+      const server = createMemoryMcpServer(caller, {
+        machineDeps: {
+          listMachines: async () => [],
+          execRemote: async () => ({ outcome: 'completed' as const, ok: true, exitCode: 0, stdout: '', stderr: '', timedOut: false, truncated: false, durationMs: 1 }),
+          computerUseCall,
+        },
+      }, {}, {}, { resourceGuard: guard, toolCatalogMode: 'dynamic' });
+      const client = new Client({ name: 'memory-mcp-fallback-timeout-test', version: '0.1.0' }, {});
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+        const fallbackCall = client.callTool(
+          {
+            name: MCP_TOOL_DISCOVERY_NAME,
+            arguments: {
+              query: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+              fallbackCall: {
+                name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+                arguments: { machine: '1472527657', tool: 'shell_session1', arguments: { command: 'xcodebuild' } },
+              },
+            },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        // Advance past the outer 120s discovery default: fallbackCall must not abort
+        await vi.advanceTimersByTimeAsync(200_000);
+        resolveShell();
+        await expect(fallbackCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed' } });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('lists the registered shared tools over stdio and does not leak secret env', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'imcodes-mcp-stdio-'));
     const serverConfigPath = join(dir, 'server.json');
@@ -445,6 +609,7 @@ describe('memory MCP stdio server', () => {
         MEMORY_MCP_TOOL_NAMES.CRON_UPDATE,
         MEMORY_MCP_TOOL_NAMES.CRON_DELETE,
       ]));
+      expect(bootstrapNames).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
       expect(bootstrapNames).toContain(MEMORY_MCP_TOOL_NAMES.SESSION_RESTART);
       expect(bootstrapNames).toContain(MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY);
       expect(bootstrapNames).toEqual(expect.arrayContaining(Object.values(ALIAS_MCP_TOOLS)));
@@ -495,6 +660,8 @@ describe('memory MCP stdio server', () => {
         ...MEMORY_MCP_TOOL_NAME_LIST,
         ...Object.values(ALIAS_MCP_TOOLS),
         ...Object.values(MESSAGE_PIN_MCP_TOOLS),
+        ...Object.values(VOICE_HOTWORDS_MCP_TOOLS),
+        ...P2P_MCP_TOOL_NAME_LIST,
         ...CAPABILITY_MCP_TOOL_NAMES,
       ]);
       expect(new Set(listedNames)).toEqual(expectedFullNames);
@@ -1236,6 +1403,85 @@ describe('memory MCP stdio server', () => {
       const refused = await callLazyTool(client, 'send_message', { target: 'deck_sub_peer', message: '/compact', command: true });
       expect(JSON.stringify(refused.structuredContent ?? refused)).toContain(SEND_COMMAND_ERRORS.UNSUPPORTED_DAEMON);
       expect(seen.map((entry) => entry.url)).toEqual([SEND_COMMAND_HOOK_PATH]);
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve, reject) => hookServer.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
+  it('stdio send_message & send_im_message reject cross-project by default with force=true hint and forward force:true to /send and /send-command', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'imcodes-mcp-cross-force-'));
+    await writeSessionStore(home, { includeForeignBrain: true });
+    const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const hookServer = createServer((req, res) => {
+      if (req.method !== 'POST' || (req.url !== '/send' && req.url !== SEND_COMMAND_HOOK_PATH)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        seen.push({ url: req.url ?? '', body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, delivered: true, target: body.to }));
+      });
+    });
+    await new Promise<void>((resolve) => hookServer.listen(0, '127.0.0.1', resolve));
+    const address = hookServer.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    await writeFile(join(home, '.imcodes', 'hook-port'), String(address.port), 'utf8');
+
+    const client = new Client({ name: 'memory-mcp-cross-force-test', version: '0.1.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ['--import', 'tsx', 'src/index.ts', 'memory', 'mcp'],
+      cwd: process.cwd(),
+      env: mcpEnv(home),
+      stderr: 'pipe',
+    });
+    try {
+      await client.connect(transport);
+      const denied = await callLazyTool(client, 'send_message', {
+        target: 'deck_other_brain',
+        message: 'blocked by default',
+      });
+      expect(denied.structuredContent).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+      expect(JSON.stringify(denied.structuredContent ?? denied)).toContain('force=true');
+      expect(seen).toEqual([]);
+
+      const forced = await callLazyTool(client, 'send_im_message', {
+        target: 'deck_other_brain',
+        message: 'cross alert',
+        force: true,
+      });
+      expect(forced.structuredContent).toMatchObject({
+        status: 'accepted',
+        deliveries: [expect.objectContaining({ target: 'deck_other_brain', status: 'delivered' })],
+      });
+
+      const forcedCmd = await callLazyTool(client, 'send_message', {
+        target: 'deck_other_brain',
+        message: ' /status ',
+        command: true,
+        force: true,
+      });
+      expect(forcedCmd.structuredContent).toMatchObject({
+        status: 'accepted',
+        deliveries: [expect.objectContaining({ target: 'deck_other_brain', status: 'delivered' })],
+      });
+
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toEqual({
+        url: '/send',
+        body: expect.objectContaining({ from: 'deck_sub_worker', to: 'deck_other_brain', force: true }),
+      });
+      expect(seen[1]).toEqual({
+        url: SEND_COMMAND_HOOK_PATH,
+        body: { from: 'deck_sub_worker', to: 'deck_other_brain', message: '/status', depth: 0, force: true, deliveryMode: 'append' },
+      });
     } finally {
       await client.close();
       await new Promise<void>((resolve, reject) => hookServer.close((err) => (err ? reject(err) : resolve())));

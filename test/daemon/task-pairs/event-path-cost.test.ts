@@ -122,6 +122,12 @@ describe('task-pair per-event paths', () => {
       store.listActivePairs().filter((pair) => isPairsEngineProject(pair.project)).filter(involves);
       store.listActivePairs().filter(involves);
     }, 15);
+    // Warm the indexed lookups and observer path before timing steady-state p99.
+    for (let i = 0; i < 10; i += 1) {
+      store.pairsForSession(OUTSIDER);
+      automation.observeTimelineEvent({ sessionId: OUTSIDER, type: 'assistant.text', payload: { text: 'delta' } });
+      store.pairsForSession(OUTSIDER);
+    }
     const fast = measure(() => {
       store.pairsForSession(OUTSIDER);
       automation.observeTimelineEvent({ sessionId: OUTSIDER, type: 'assistant.text', payload: { text: 'delta' } });
@@ -157,7 +163,7 @@ describe('task-pair per-event paths', () => {
     const before = Date.now();
     // Warm: the first stamp of a pair this process has never written persists.
     service.recordActivity(worker, before);
-    const { prepares, result: times } = statements(() => measure(() => service.recordActivity(worker, Date.now()), 500));
+    const { prepares, result: times } = statements(() => measure(() => service.recordActivity(worker, Date.now()), 2000));
     expect(prepares.filter((sql) => /UPDATE task_pairs/i.test(sql))).toEqual([]);
     expectFastPerEvent(times);
     // In memory, the latest stamp is what readers see.

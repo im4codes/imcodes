@@ -4,14 +4,28 @@ import { resolve, sep } from 'node:path';
 import { Hono, type Context } from 'hono';
 import type { Env, EnvConfig } from '../env.js';
 import {
+  ANDROID_RELEASE_CHANNEL_HEADER,
+  CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME,
+  CLIENT_DOWNLOAD_RESOLVE_MODES,
+  CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM,
+  CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
+  resolveDesktopManifestArtifactKey,
+  type ClientDownloadResolveResponse,
+} from '../../../shared/client-downloads.js';
+import {
+  ANDROID_RELEASE_MANIFEST_FILENAME,
   extractArtifactDistributionEnv,
+  fetchAndroidReleaseManifest,
   loadReleaseArtifactsManifest,
   resolveArtifactChannel,
   resolveControlledNodeManifestEntryByKey,
   resolveGitHubReleasesUrl,
+  resolvePublicR2ObjectUrl,
   resolveR2ObjectUrl,
   type ArtifactReleaseChannel,
 } from '../services/controlled-node-artifact-distribution.js';
+
+const DOWNLOADS_R2_PROBE_TIMEOUT_MS = 1_000;
 
 interface AndroidTargetSpec {
   kind: 'android';
@@ -113,6 +127,48 @@ export function createDownloadsRoutes(
 ): Hono<{ Bindings: Env }> {
   const routes = new Hono<{ Bindings: Env }>();
 
+  routes.get('/android/manifest', async (c) => {
+    setSecurityHeaders(c);
+    const channelQuery = parseChannelQuery(c.req.query('channel'));
+    if (!channelQuery.valid) {
+      return c.json({ error: 'invalid_channel' }, 400);
+    }
+    const env = extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>);
+    const dir = artifactDirectory()?.trim();
+    const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
+    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
+    const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
+    c.header(ANDROID_RELEASE_CHANNEL_HEADER, channel);
+
+    const resolved = await fetchAndroidReleaseManifest(env, channel, channelQuery.channel);
+    if (resolved.status === 'not_found') {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    if (resolved.status !== 'ok') {
+      const rawFallback = resolveR2ObjectUrl(
+        env,
+        `${channel}/android/${ANDROID_RELEASE_MANIFEST_FILENAME}`,
+      );
+      let fallbackManifestUrl: string | undefined;
+      if (rawFallback) {
+        try {
+          const parsed = new URL(rawFallback);
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+            fallbackManifestUrl = parsed.toString();
+          }
+        } catch {
+          // Omit malformed fallback URLs.
+        }
+      }
+      return c.json({
+        error: 'manifest_unavailable',
+        channel,
+        ...(fallbackManifestUrl ? { fallbackManifestUrl } : {}),
+      }, 503);
+    }
+    return c.json(resolved.manifest, 200);
+  });
+
   routes.get('/latest/:target', async (c) => {
     setSecurityHeaders(c);
     const targetName = c.req.param('target');
@@ -127,41 +183,79 @@ export function createDownloadsRoutes(
     if (!channelQuery.valid) {
       return c.json({ error: 'invalid_channel' }, 400);
     }
+    const resolveJson = c.req.query(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM) === CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE;
+    const respondRedirect = (location: string) => {
+      if (resolveJson) {
+        return c.json<ClientDownloadResolveResponse>(
+          { ok: true, mode: CLIENT_DOWNLOAD_RESOLVE_MODES.REDIRECT, url: location },
+          200,
+        );
+      }
+      c.header('Location', location);
+      return c.body(null, 302);
+    };
 
     const env = extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>);
     const dir = artifactDirectory()?.trim();
     const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
-    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
+    const knownVersion = manifest?.version ?? process.env.APP_VERSION?.trim();
+    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(knownVersion);
     const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
+    const channelKnown = Boolean(channelQuery.channel || knownVersion);
 
     if (spec.kind === 'android') {
       const r2Url = resolveR2ObjectUrl(env, `${channel}/${spec.r2Key}`);
       const location = r2Url ?? resolveGitHubReleasesUrl(env, channel);
-      c.header('Location', location);
-      return c.body(null, 302);
+      return respondRedirect(location);
     }
 
     if (channelQuery.channel && channelQuery.channel !== serverChannel) {
-      c.header('Location', resolveGitHubReleasesUrl(env, channelQuery.channel));
-      return c.body(null, 302);
+      return respondRedirect(resolveGitHubReleasesUrl(env, channelQuery.channel));
     }
+
+    const respondDirectManifest = () => {
+      if (!resolveJson || !channelKnown) return null;
+      const artifactKey = resolveDesktopManifestArtifactKey(targetName);
+      const manifestUrl = resolvePublicR2ObjectUrl(env, `${channel}/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`);
+      if (!artifactKey || !manifestUrl) return null;
+      return c.json<ClientDownloadResolveResponse>(
+        {
+          ok: true,
+          mode: CLIENT_DOWNLOAD_RESOLVE_MODES.MANIFEST,
+          url: null,
+          manifestUrl,
+          artifactKey,
+          channel,
+        },
+        200,
+      );
+    };
 
     if (!dir) {
-      return c.json({ error: 'not_found' }, 404);
+      return respondDirectManifest() ?? c.json({ error: 'not_found' }, 404);
     }
 
-    const resolved = await resolveControlledNodeManifestEntryByKey(dir, env, {
-      asset: spec.asset,
-      os: spec.os,
-      arch: spec.arch,
-    });
+    const resolved = await resolveControlledNodeManifestEntryByKey(
+      dir,
+      env,
+      {
+        asset: spec.asset,
+        os: spec.os,
+        arch: spec.arch,
+      },
+      { r2TimeoutMs: DOWNLOADS_R2_PROBE_TIMEOUT_MS },
+    );
     if (!resolved) {
-      return c.json({ error: 'not_found' }, 404);
+      return respondDirectManifest() ?? c.json({ error: 'not_found' }, 404);
     }
 
     if (resolved.external) {
-      c.header('Location', resolved.external.url);
-      return c.body(null, 302);
+      return respondRedirect(resolved.external.url);
+    }
+
+    if (resolved.r2Status === 'error') {
+      const directManifestResponse = respondDirectManifest();
+      if (directManifestResponse) return directManifestResponse;
     }
 
     const opened = await openVerifiedLocalInstaller(
@@ -171,7 +265,26 @@ export function createDownloadsRoutes(
       resolved.entry.sizeBytes,
     );
     if (!opened) {
+      if (!resolveJson && resolved.r2Status === 'error') {
+        const directR2Url = resolveR2ObjectUrl(env, `${channel}/${resolved.entry.assetFilename}`);
+        if (directR2Url) {
+          const location = directR2Url.includes('?')
+            ? directR2Url
+            : `${directR2Url}?v=${resolved.entry.sha256.slice(0, 16)}`;
+          return respondRedirect(location);
+        }
+      }
       return c.json({ error: 'not_found' }, 404);
+    }
+    if (resolveJson) {
+      try {
+        return c.json<ClientDownloadResolveResponse>(
+          { ok: true, mode: CLIENT_DOWNLOAD_RESOLVE_MODES.STREAM, url: null },
+          200,
+        );
+      } finally {
+        await opened.close();
+      }
     }
 
     const stream = new ReadableStream<Uint8Array>({

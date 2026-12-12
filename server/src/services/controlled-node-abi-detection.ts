@@ -1,12 +1,36 @@
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILES,
   type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
+import type { ControlledNodeArtifactArch } from '../../../shared/controlled-node-artifacts.js';
 
 /** Runs before any executable download. Linux only; macOS/Windows keep their original paths. */
-export function linuxControlledNodeAbiDetectionScript(forcedProfile?: ControlledNodeAbiProfile): string {
+export function linuxControlledNodeAbiDetectionScript(
+  forcedProfile?: ControlledNodeAbiProfile,
+  expectedArch?: ControlledNodeArtifactArch,
+): string {
+  if (forcedProfile === CONTROLLED_NODE_ABI_EDGE) {
+    const linuxArchGuard = expectedArch === 'x64' || expectedArch === 'arm64'
+      ? String.raw`
+    [ "$imcodes_host_arch" = '${expectedArch}' ] || {
+      echo "IM.codes: this command installs the Linux ${expectedArch} build, but this machine is $imcodes_host_arch." >&2
+      exit 1
+    }`
+      : '';
+    return String.raw`
+  imcodes_abi='${CONTROLLED_NODE_ABI_EDGE}'
+  if [ "$imcodes_host_os" = linux ]; then
+    case "$(uname -m)" in
+      x86_64|amd64) imcodes_host_arch=x64 ;;
+      aarch64|arm64) imcodes_host_arch=arm64 ;;
+      *) echo "IM.codes: unsupported Linux architecture $(uname -m)." >&2; exit 1 ;;
+    esac${linuxArchGuard}
+  fi
+`;
+  }
   const { GLIBC217: compat, MODERN: modern } = CONTROLLED_NODE_ABI_PROFILES;
   return String.raw`
   imcodes_abi='__MODERN__'

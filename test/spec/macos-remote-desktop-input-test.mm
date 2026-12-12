@@ -386,13 +386,86 @@ bool TestClipboardShortcutsUseRealBoundInputAndReleaseEveryKey() {
     return false;
   }
   const std::size_t before = fake->key_events.size();
-  return Check(!adapter.EmitClipboardShortcut("KeyC", 0),
-               "expired clipboard action must fail closed") &&
-         Check(!adapter.EmitClipboardShortcut(
-                   "KeyX", std::numeric_limits<std::uint64_t>::max()),
-               "only copy and paste shortcuts are admitted") &&
-         Check(fake->key_events.size() == before,
-               "rejected clipboard action must emit nothing");
+  if (!Check(!adapter.EmitClipboardShortcut("KeyC", 0),
+             "expired clipboard action must fail closed") ||
+      !Check(!adapter.EmitClipboardShortcut(
+                 "KeyX", std::numeric_limits<std::uint64_t>::max()),
+             "only copy and paste shortcuts are admitted") ||
+      !Check(fake->key_events.size() == before,
+             "rejected clipboard action must emit nothing")) {
+    return false;
+  }
+
+  // If the operator is already holding MetaLeft/MetaRight AND ShiftLeft/ShiftRight
+  // (e.g. Win/Linux Ctrl+Shift+V mapped to MetaLeft + ShiftLeft/Right, keeping
+  // modifiers held across paste), EmitClipboardShortcut must temporarily lift
+  // conflicting Shift/Control/Alt modifiers around KeyV and restore them afterward
+  // while keeping MetaLeft/MetaRight held until released via InputLedger.
+  for (const std::string_view held_meta : {"MetaLeft", "MetaRight"}) {
+    auto held_backend = std::make_unique<FakeBackend>();
+    FakeBackend* held_fake = held_backend.get();
+    input::CGEventInputAdapter held_adapter(42, std::move(held_backend));
+    common::InputLedger held_ledger(held_adapter);
+    const auto held_topology = Topology();
+    if (!Check(held_adapter.BindTopology(
+                   held_topology, held_topology.displays[0].display_id),
+               "held-meta topology must bind") ||
+        !Check(held_ledger.ApplyKey(Stamp("controller-a", 1), 7,
+                                    std::string(held_meta), true) ==
+                   common::InputResult::kApplied,
+               "held meta key down must apply") ||
+        !Check(held_ledger.ApplyKey(Stamp("controller-a", 2), 7,
+                                    "ShiftLeft", true) ==
+                   common::InputResult::kApplied,
+               "held ShiftLeft key down must apply") ||
+        !Check(held_ledger.ApplyKey(Stamp("controller-a", 3), 7,
+                                    "ShiftRight", true) ==
+                   common::InputResult::kApplied,
+               "held ShiftRight key down must apply")) {
+      return false;
+    }
+    const std::size_t after_mods_down = held_fake->key_events.size();
+    if (!Check(held_adapter.EmitClipboardShortcut(
+                   "KeyV", std::numeric_limits<std::uint64_t>::max()),
+               "paste with pre-held meta + shifts must succeed")) {
+      return false;
+    }
+    const std::vector<Transition> paste_slice(
+        held_fake->key_events.begin() + after_mods_down,
+        held_fake->key_events.end());
+    const std::vector<Transition> expected_paste_slice = {
+        {"ShiftLeft", false},  {"ShiftRight", false},
+        {"KeyV", true},        {"KeyV", false},
+        {"ShiftRight", true},  {"ShiftLeft", true},
+    };
+    if (!Check(paste_slice == expected_paste_slice,
+               "paste with pre-held meta + shifts must lift shifts around "
+               "KeyV without pressing or releasing MetaLeft") ||
+        !Check(held_adapter.Statistics().emitted_keys == 3,
+               "pre-held meta and both shifts must remain held after "
+               "EmitClipboardShortcut") ||
+        !Check(held_ledger.ApplyKey(Stamp("controller-a", 4), 7, "KeyA", true) ==
+                   common::InputResult::kApplied &&
+                   held_ledger.ApplyKey(Stamp("controller-a", 5), 7, "KeyA",
+                                        false) ==
+                       common::InputResult::kApplied &&
+                   held_ledger.ApplyKey(Stamp("controller-a", 6), 7,
+                                        "ShiftRight", false) ==
+                       common::InputResult::kApplied &&
+                   held_ledger.ApplyKey(Stamp("controller-a", 7), 7,
+                                        "ShiftLeft", false) ==
+                       common::InputResult::kApplied &&
+                   held_ledger.ApplyKey(Stamp("controller-a", 8), 7,
+                                        std::string(held_meta), false) ==
+                       common::InputResult::kApplied,
+               "subsequent Cmd+A chord and final modifier releases must "
+               "succeed cleanly") ||
+        !Check(held_adapter.Statistics().emitted_keys == 0,
+               "final modifier releases must leave zero held keys")) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool TestTopologyAndSequenceFences() {

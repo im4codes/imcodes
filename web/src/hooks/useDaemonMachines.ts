@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { sanitizeServerRemarkForRead } from '@shared/server-remark.js';
 import { apiFetch } from '../api.js';
 import { isServerOnline, type OnlineServerInfo } from '../server-selection.js';
 
@@ -14,7 +15,14 @@ export function useDaemonMachines() {
   const [machines, setMachines] = useState<DaemonMachine[]>([]);
   useEffect(() => {
     void apiFetch<{ servers?: DaemonMachine[] }>('/api/server')
-      .then((response) => setMachines(Array.isArray(response.servers) ? response.servers : []))
+      .then((response) => setMachines(
+        Array.isArray(response.servers)
+          ? response.servers.map((machine) => {
+              const remark = sanitizeServerRemarkForRead(machine.remark);
+              return remark ? { ...machine, remark } : { ...machine, remark: null };
+            })
+          : [],
+      ))
       .catch(() => setMachines([]));
   }, []);
   const onlineMachines = useMemo(() => machines.filter((machine) => isServerOnline(machine)), [machines]);

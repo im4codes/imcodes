@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { App } from './app.js';
 import { CloudDocsPanel } from './components/CloudDocsPanel.js';
 import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
+import { MachineTerminalStandalone } from './components/MachineTerminalStandalone.js';
 import { RemoteDesktopStandalone } from './components/RemoteDesktopStandalone.js';
 import { RemoteDesktopWallStandalone } from './components/RemoteDesktopWallStandalone.js';
 import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
@@ -13,6 +14,7 @@ import {
 import { applyNativePlatformClasses, NATIVE_HOST_EVENT } from './native-platform.js';
 import { initGlobalFontScale } from './global-font.js';
 import { applyUiScale, initUiScale, readUiScale } from './ui-scale.js';
+import { installGlobalZoomedInputCaretFix } from './zoom-caret.js';
 import {
   isRemoteDesktopWallWindow,
   readRemoteDesktopWindowServerId,
@@ -22,9 +24,12 @@ import {
   isCloudDocsStandaloneWindow,
   readCloudDocsWindowParams,
 } from './cloud-docs-window.js';
+import { readMachineTerminalWindowParams } from './machine-terminal-window.js';
 import { hydrateStandaloneAuthFromStorage } from './standalone-auth.js';
 import { ensureRemoteDesktopAppManifestLink, installPwaInstallCapture } from './pwa-install.js';
 import './styles.css';
+import 'katex/dist/katex.min.css';
+import './components/global-task-mode-brief.css';
 import './i18n/index.js';
 // Bundled programmer webfonts (OFL 1.1). JetBrains Mono is the default;
 // Cascadia Mono is available in the chat font picker even when it is not
@@ -51,6 +56,7 @@ marked.use({
 applyNativePlatformClasses();
 initGlobalFontScale();
 initUiScale();
+installGlobalZoomedInputCaretFix();
 window.addEventListener(NATIVE_HOST_EVENT, () => {
   applyNativePlatformClasses();
   applyUiScale(readUiScale());
@@ -68,6 +74,7 @@ const remoteDesktopNativeStepUpEntry = window.location.pathname === REMOTE_DESKT
 const remoteDesktopGuestEntry = window.__IMCODES_REMOTE_DESKTOP_INVITE_REQUESTED__ === true
   || window.location.pathname === '/remote-desktop/access';
 const cloudDocsStandaloneEntry = isCloudDocsStandaloneWindow();
+const machineTerminalParams = readMachineTerminalWindowParams();
 if (remoteDesktopNativeStepUpEntry) {
   render(<RemoteDesktopNativeStepUp />, document.getElementById('app')!);
 } else if (remoteDesktopGuestEntry) {
@@ -99,6 +106,17 @@ if (remoteDesktopNativeStepUpEntry) {
       />
       <DownloadTransferCenter />
     </>,
+    document.getElementById('app')!,
+  );
+} else if (machineTerminalParams) {
+  hydrateStandaloneAuthFromStorage();
+  document.documentElement.classList.add('machine-terminal-standalone-root');
+  render(
+    <MachineTerminalStandalone
+      serverId={machineTerminalParams.serverId}
+      initialShell={machineTerminalParams.shell}
+      accountUserId={machineTerminalParams.accountUserId}
+    />,
     document.getElementById('app')!,
   );
 } else {

@@ -2,11 +2,12 @@
  * Git branch management for auto-fix pipeline.
  * Creates feature branches, tracks commits, merges to base branch.
  */
-import { exec as execCb } from 'child_process';
+import { execFile as execFileCb } from 'child_process';
 import { promisify } from 'util';
+import { isValidBranchName } from '../tracker/branch.js';
 import logger from '../util/logger.js';
 
-const exec = promisify(execCb);
+const execFile = promisify(execFileCb);
 
 export interface BranchInfo {
   name: string;
@@ -25,21 +26,26 @@ export async function createBranch(opts: {
   baseBranch: string;
   cwd: string;
 }): Promise<BranchInfo> {
+  if (!opts.issueId) {
+    throw new Error('Invalid issueId: ""');
+  }
+  assertValidGitRef(opts.baseBranch, 'baseBranch');
   const branchName = buildBranchName(opts.issueId, opts.title);
+  assertValidGitRef(branchName, 'branchName');
 
   try {
     // Ensure we're on the base branch and up to date
-    await gitExec(opts.cwd, `checkout ${opts.baseBranch}`);
-    await gitExec(opts.cwd, 'pull --ff-only').catch(() => {}); // best-effort
+    await gitExec(opts.cwd, ['checkout', opts.baseBranch]);
+    await gitExec(opts.cwd, ['pull', '--ff-only']).catch(() => {}); // best-effort
 
     // Create and switch to feature branch
-    await gitExec(opts.cwd, `checkout -b ${branchName}`);
+    await gitExec(opts.cwd, ['checkout', '-b', branchName]);
     logger.info({ branch: branchName, base: opts.baseBranch }, 'Created feature branch');
 
     return { name: branchName, baseBranch: opts.baseBranch, created: true };
   } catch (err) {
     // Branch may already exist
-    await gitExec(opts.cwd, `checkout ${branchName}`).catch(() => {});
+    await gitExec(opts.cwd, ['checkout', branchName]).catch(() => {});
     logger.warn({ branch: branchName, err }, 'Branch may already exist — switched to it');
     return { name: branchName, baseBranch: opts.baseBranch, created: false };
   }
@@ -49,8 +55,7 @@ export async function createBranch(opts: {
  * Get the current HEAD commit SHA.
  */
 export async function getCurrentSha(cwd: string): Promise<string> {
-  const { stdout } = await exec('git rev-parse HEAD', { cwd });
-  return stdout.trim();
+  return gitExec(cwd, ['rev-parse', 'HEAD']);
 }
 
 /**
@@ -62,13 +67,22 @@ export async function mergeBranch(opts: {
   baseBranch: string;
   cwd: string;
 }): Promise<void> {
-  await gitExec(opts.cwd, `checkout ${opts.baseBranch}`);
+  assertValidGitRef(opts.branchName, 'branchName');
+  assertValidGitRef(opts.baseBranch, 'baseBranch');
+
+  await gitExec(opts.cwd, ['checkout', opts.baseBranch]);
   try {
-    await gitExec(opts.cwd, `merge --no-ff ${opts.branchName} -m "Auto-fix: merge ${opts.branchName}"`);
+    await gitExec(opts.cwd, [
+      'merge',
+      '--no-ff',
+      opts.branchName,
+      '-m',
+      `Auto-fix: merge ${opts.branchName}`,
+    ]);
     logger.info({ branch: opts.branchName, base: opts.baseBranch }, 'Branch merged');
   } catch (err) {
     logger.error({ branch: opts.branchName, err }, 'Merge failed — conflict detected');
-    await gitExec(opts.cwd, 'merge --abort').catch(() => {});
+    await gitExec(opts.cwd, ['merge', '--abort']).catch(() => {});
     throw new Error(`Merge conflict: ${opts.branchName} → ${opts.baseBranch}`);
   }
 }
@@ -77,15 +91,16 @@ export async function mergeBranch(opts: {
  * Check if there are uncommitted changes in the working tree.
  */
 export async function hasUncommittedChanges(cwd: string): Promise<boolean> {
-  const { stdout } = await exec('git status --porcelain', { cwd });
-  return stdout.trim().length > 0;
+  const stdout = await gitExec(cwd, ['status', '--porcelain']);
+  return stdout.length > 0;
 }
 
 /**
  * Push branch to remote origin.
  */
 export async function pushBranch(branchName: string, cwd: string): Promise<void> {
-  await gitExec(cwd, `push origin ${branchName} --set-upstream`);
+  assertValidGitRef(branchName, 'branchName');
+  await gitExec(cwd, ['push', '--set-upstream', 'origin', `refs/heads/${branchName}`]);
   logger.info({ branch: branchName }, 'Branch pushed to origin');
 }
 
@@ -106,7 +121,21 @@ export function buildBranchName(issueId: string, title: string): string {
   return `fix/${issueId}-${slug}`;
 }
 
-async function gitExec(cwd: string, args: string): Promise<string> {
-  const { stdout } = await exec(`git ${args}`, { cwd });
+/** Validate a git ref name before passing it to git CLI argv. */
+function assertValidGitRef(ref: string, label: string): void {
+  if (!isValidBranchName(ref) || ref.startsWith('-') || ref.startsWith('+')) {
+    throw new Error(`Invalid ${label}: "${ref}"`);
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(ref) || ref === '@' || ref.includes('@{') || ref.includes('//')) {
+    throw new Error(`Invalid ${label}: "${ref}"`);
+  }
+  if (ref.split('/').some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.') || seg.endsWith('.lock'))) {
+    throw new Error(`Invalid ${label}: "${ref}"`);
+  }
+}
+
+async function gitExec(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFile('git', args, { cwd });
   return stdout.trim();
 }

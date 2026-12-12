@@ -1,13 +1,15 @@
 import { Hono } from 'hono';
 import { randomBytes } from 'node:crypto';
 import type { Env } from '../env.js';
+import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
-  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_HTTP_REASON,
+  computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
   validateComputerUseFrame,
@@ -19,7 +21,11 @@ import {
 } from '../../../shared/computer-use.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
 import { recordMachineActionAuthorized } from '../security/machine-exec-audit.js';
@@ -41,19 +47,26 @@ export type ComputerUseDispatcher = (
   deadlineMs: number,
 ) => Promise<{ online: boolean; result?: ComputerUseResult }>;
 
-const defaultDispatcher: ComputerUseDispatcher = async (targetServerId, frame, deadlineMs) => {
+async function defaultDispatcher(
+  db: Database,
+  ...[targetServerId, frame, deadlineMs]: Parameters<ComputerUseDispatcher>
+): ReturnType<ComputerUseDispatcher> {
   const bridge = WsBridge.get(targetServerId);
-  if (!bridge.isDaemonConnected()) return { online: false };
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
   const generation = bridge.daemonConnectionGeneration();
   const pending = registerPendingComputerUse(targetServerId, frame.correlationId, generation, deadlineMs);
   const sent = bridge.trySendComputerUse(JSON.stringify(frame), generation);
   if (sent !== 'sent') {
     cancelPendingComputerUse(frame.correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
   const result = await pending;
   return { online: true, ...(result ? { result } : {}) };
-};
+}
 
 function pre(reason: NonNullable<ComputerUseHttpEnvelope['reason']>) {
   return encodeComputerUseHttpEnvelope('not_dispatched', undefined, reason);
@@ -67,13 +80,13 @@ function outcomeFor(dispatch: { online: boolean; result?: ComputerUseResult }): 
 
 export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' | 'timeoutMs'>): number {
   const nodeTimeout = Math.min(
-    frame.timeoutMs ?? COMPUTER_USE_DEFAULT_TIMEOUT_MS,
+    frame.timeoutMs ?? computerUseDefaultTimeoutMs(frame.tool),
     computerUseMaxTimeoutMs(frame.tool),
   );
   return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
 }
 
-export function createMachineComputerUseRoutes(dispatcher: ComputerUseDispatcher = defaultDispatcher) {
+export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
   const routes = new Hono<{ Bindings: Env }>();
 
   routes.post('/', async (c) => {
@@ -118,10 +131,14 @@ export function createMachineComputerUseRoutes(dispatcher: ComputerUseDispatcher
     });
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(MACHINE_ACTION_RATE_LIMIT.WINDOW_MS / 1000));
+      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return c.json(
         pre(gate.wireReason === 'exec_disabled' ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
           : gate.wireReason === 'target_unavailable' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE
-            : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN),
+            : gate.wireReason === 'scoped_auth' ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
+              : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN),
         gate.status,
       );
     }
@@ -148,14 +165,21 @@ export function createMachineComputerUseRoutes(dispatcher: ComputerUseDispatcher
       // Kill switch: access is read again immediately before the dispatch.
       const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
       if (!recheck.ok) {
+        if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+          c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        }
         return c.json(pre(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-          ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
+          ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
+          : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+            ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
+            : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
       }
     }
 
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
-      dispatch = await dispatcher(targetId, v.value, computerUseRelayDeadlineMs(v.value));
+      const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
+      dispatch = await dispatchToTarget(targetId, v.value, computerUseRelayDeadlineMs(v.value));
     } catch {
       return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
     }

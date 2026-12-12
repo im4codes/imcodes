@@ -1,7 +1,9 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
+import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import type { MachineListItem } from '../../src/api/machines.js';
 
 let mockState: {
@@ -134,5 +136,134 @@ describe('MobileRemoteDesktopMenuList', () => {
     fireEvent.click(screen.getByTestId('mobile-remote-menu-group-t1'));
     expect(screen.getByTestId('mobile-remote-node-shared')).toBeTruthy();
     expect(screen.getByTestId('mobile-remote-node-own')).toBeTruthy();
+  });
+
+  it('shows Updating / Restarting only within the reconnect window and reverts to Offline once expired', () => {
+    const now = Date.now();
+    const activeUpgrading = makeMachine({
+      serverId: 'm-upg-live',
+      displayName: 'Upgrading Mac',
+      online: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - 30_000,
+    });
+    const staleUpgrading = makeMachine({
+      serverId: 'm-upg-stale',
+      displayName: 'Dead Mac',
+      online: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+    });
+    const activeWref = makeMachine({
+      serverId: 'm-wref-live',
+      displayName: 'Refreshing Win',
+      online: false,
+      workerRefresh: { attemptId: 'att-1', phase: 'started', recordedAt: now - 30_000 },
+    });
+    const staleWref = makeMachine({
+      serverId: 'm-wref-stale',
+      displayName: 'Stale Win',
+      online: false,
+      workerRefresh: {
+        attemptId: 'att-2',
+        phase: 'started',
+        recordedAt: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+      },
+    });
+    mockState.machines = [activeUpgrading, staleUpgrading, activeWref, staleWref];
+
+    render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} />);
+
+    expect(screen.getByTestId('mobile-remote-node-m-upg-live').getAttribute('title')).toBe('Updating / Restarting…');
+    expect(screen.getByTestId('mobile-remote-node-m-wref-live').getAttribute('title')).toBe('Updating / Restarting…');
+    expect(screen.getByTestId('mobile-remote-node-m-upg-stale').getAttribute('title')).toBe('Offline');
+    expect(screen.getByTestId('mobile-remote-node-m-wref-stale').getAttribute('title')).toBe('Offline');
+  });
+
+  it('automatically transitions multiple idle reconnecting nodes back to Offline sequentially as each window expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      vi.setSystemTime(t0);
+      mockState.machines = [
+        makeMachine({
+          serverId: 'm-early',
+          displayName: 'Early Expiring Node',
+          online: false,
+          upgradeStatus: 'upgrading',
+          lastSeenMs: t0 - (CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 10_000),
+        }),
+        makeMachine({
+          serverId: 'm-later',
+          displayName: 'Later Expiring Node',
+          online: false,
+          workerRefresh: { attemptId: 'att-seq', phase: 'started', recordedAt: t0 - 10_000 },
+        }),
+      ];
+
+      render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} />);
+
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Updating / Restarting…');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Updating / Restarting…');
+
+      // Advance past early node's expiry only: early flips to Offline while later remains reconnecting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Offline');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Updating / Restarting…');
+
+      // Advance past later node's expiry without replacing props/rerender: later also turns Offline.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS);
+      });
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Offline');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Offline');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders machine terminal buttons when onOpenTerminal is provided and gates eligibility', () => {
+    mockState.machines = [
+      makeMachine({
+        serverId: 'm-ok',
+        displayName: 'Terminal Ready',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+      }),
+      makeMachine({
+        serverId: 'm-viewer',
+        displayName: 'Viewer Node',
+        online: true,
+        execEnabled: true,
+        accessRole: 'viewer',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+      }),
+      makeMachine({
+        serverId: 'm-old',
+        displayName: 'Legacy Node',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+
+    const onOpenTerminal = vi.fn();
+    render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} onOpenTerminal={onOpenTerminal} />);
+
+    const okBtn = screen.getByTestId('mobile-remote-node-terminal-m-ok') as HTMLButtonElement;
+    expect(okBtn.disabled).toBe(false);
+    fireEvent.click(okBtn);
+    expect(onOpenTerminal).toHaveBeenCalledWith(expect.objectContaining({ serverId: 'm-ok' }));
+
+    const viewerBtn = screen.getByTestId('mobile-remote-node-terminal-m-viewer') as HTMLButtonElement;
+    expect(viewerBtn.disabled).toBe(true);
+    expect(viewerBtn.title).toBe('Viewers cannot open interactive terminals');
+
+    const oldBtn = screen.getByTestId('mobile-remote-node-terminal-m-old') as HTMLButtonElement;
+    expect(oldBtn.disabled).toBe(true);
+    expect(oldBtn.title).toBe('Interactive terminal requires a newer edge daemon (machine.terminal.v1)');
   });
 });

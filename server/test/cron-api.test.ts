@@ -139,7 +139,27 @@ function makeMockDb() {
       }
 
       if (s.includes('from sub_sessions where server_id')) {
+        if (s.includes('in (')) {
+          return params.slice(1)
+            .filter((id) => id !== 'nonexistent')
+            .map((id) => ({
+              id,
+              server_id: params[0],
+              parent_session: 'deck_myapp_brain',
+              closed_at: null,
+              execution_clone_metadata: null,
+            })) as T[];
+        }
         return [] as T[];
+      }
+
+      if (s.includes('from sessions where server_id')) {
+        if (s.includes('in (')) {
+          return params.slice(1).map((name) => ({
+            name,
+            project_name: String(name).includes('otherproj') ? 'otherproj' : 'myapp',
+          })) as T[];
+        }
       }
 
       if (s.includes('from cron_executions')) {
@@ -1670,6 +1690,82 @@ describe('Cron API routes', () => {
       expect(execBody.executions[0]?.creator_user_id).toBe('user-2');
       expect(execBody.executions[0]?.creator_name).toBe('bob_part');
       expect(execBody.executions[0]?.creator_is_shared).toBe(true);
+    });
+
+    it('batches shared-scope session lookups with IN (...) and skips session queries when cron list is empty', async () => {
+      mockServerOwnerUserId = 'owner-1';
+      mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'share-direct-surface-denied' });
+      mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+        membership: 'none',
+        actor: { kind: 'share', effectiveActorRole: 'participant' },
+      });
+      mockDb.sharedShares.push({
+        id: 'share-proj-1',
+        server_id: 'srv-1',
+        target_kind: 'main',
+        session_name: 'deck_myapp_brain',
+        role: 'participant',
+        target_user_id: 'user-1',
+        created_by: 'owner-1',
+        created_at: 1000,
+        expires_at: null,
+        revoked_at: null,
+      });
+
+      // Boundary: empty list must NOT execute IN () queries
+      const emptySpy = vi.spyOn(mockDb.db, 'query');
+      const emptyRes = await app.request('/api/cron?serverId=srv-1&projectName=myapp&sessionName=deck_myapp_brain');
+      expect(emptyRes.status).toBe(200);
+      expect(await emptyRes.json()).toEqual({ jobs: [] });
+      const emptySqls = emptySpy.mock.calls.map(([sql]) => String(sql).toLowerCase());
+      expect(emptySqls.some((s) => s.includes('from sessions') || s.includes('from sub_sessions'))).toBe(false);
+      emptySpy.mockRestore();
+
+      // Multiple jobs referencing main + sub-sessions -> ONE batched IN (...) query per table (no N+1)
+      for (const [id, targetSession] of [
+        ['job-batch-1', 'deck_myapp_w1'],
+        ['job-batch-2', 'deck_sub_sub-alpha'],
+        ['job-batch-3', 'deck_sub_sub-beta'],
+        ['job-batch-other', 'deck_otherproj_brain'],
+      ] as const) {
+        mockDb.cronJobs.set(id, {
+          id,
+          server_id: 'srv-1',
+          user_id: 'owner-1',
+          name: id,
+          cron_expr: '*/30 * * * *',
+          project_name: 'myapp',
+          target_role: 'brain',
+          target_session_name: targetSession,
+          action: JSON.stringify({ type: 'send', target: targetSession, message: 'ping' }),
+          timezone: null,
+          status: CRON_STATUS.ACTIVE,
+          next_run_at: 2,
+          expires_at: null,
+          created_at: 1000,
+          updated_at: 1000,
+        });
+      }
+
+      const querySpy = vi.spyOn(mockDb.db, 'query');
+      const queryOneSpy = vi.spyOn(mockDb.db, 'queryOne');
+      const res = await app.request('/api/cron?serverId=srv-1&projectName=myapp&sessionName=deck_myapp_brain');
+      expect(res.status).toBe(200);
+      const body = await res.json() as { jobs: Array<{ id: string }> };
+      expect(body.jobs.map((j) => j.id).sort()).toEqual(['job-batch-1', 'job-batch-2', 'job-batch-3'].sort());
+
+      const subQueries = querySpy.mock.calls.filter(([sql]) => String(sql).toLowerCase().includes('from sub_sessions'));
+      const sessionQueries = querySpy.mock.calls.filter(([sql]) => String(sql).toLowerCase().includes('from sessions'));
+      const perRowSessionQueryOnes = queryOneSpy.mock.calls.filter(([sql, params]) => {
+        const l = String(sql).toLowerCase();
+        const isCallerScopeLookup = Array.isArray(params) && params[1] === 'deck_myapp_brain';
+        return !isCallerScopeLookup && (l.includes('from sessions') || l.includes('from sub_sessions'));
+      });
+      expect(subQueries).toHaveLength(1);
+      expect(String(subQueries[0]![0]).toLowerCase()).toContain('in (');
+      expect(sessionQueries).toHaveLength(1);
+      expect(String(sessionQueries[0]![0]).toLowerCase()).toContain('in (');
+      expect(perRowSessionQueryOnes).toHaveLength(0);
     });
   });
 });

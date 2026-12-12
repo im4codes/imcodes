@@ -38,10 +38,19 @@ import { loadCredentials } from '../bind/bind-flow.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import {
   normalizeSupervisorDefaultConfig,
+  parseSupervisorDefaultConfig,
   type SessionSupervisionSnapshot,
   type SupervisorDefaultConfig,
 } from '../../shared/supervision-config.js';
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  resolveDaemonSharedMachineAuthority,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 
 const require = createRequire(import.meta.url);
 suppressSqliteExperimentalWarning();
@@ -120,26 +129,112 @@ let refreshRequestVersion = 0;
 let lastAppliedRefresh = 0;
 let pendingUpdates = 0;
 let updateQueue: Promise<void> = Promise.resolve();
+let lastAppliedRevision: number | null = null;
+let deferredPushedDefaults: { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null = null;
+let pushedDefaultsSeq = 0;
+
+function parseRevision(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+function commitCachedSupervisorDefaults(next: SupervisorDefaultConfig, revision: number | null): void {
+  if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
+    logger.info({
+      backend: next.backend,
+      model: next.model,
+      backupConfigured: !!next.backupBackend,
+      customInstructionsLength: next.customInstructions?.length ?? 0,
+    }, 'supervisor-defaults-cache: defaults changed');
+    persistCachedSupervisorDefaultsToDisk(next);
+  }
+  cachedSupervisorDefaults = next;
+  lastFetchedAt = Date.now();
+  fetchFailing = false;
+  if (revision !== null && (lastAppliedRevision === null || revision >= lastAppliedRevision)) {
+    lastAppliedRevision = revision;
+  }
+}
+
+interface SupervisorDefaultsRequestOptions {
+  loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+}
+
+export class SupervisorDefaultsAuthorityError extends Error {}
+
+function rejectScopeRefusal(response: Response): void {
+  if (response.status === 401 || response.status === 403) {
+    throw new SupervisorDefaultsAuthorityError(`supervision defaults access refused (HTTP ${response.status})`);
+  }
+}
+
+/**
+ * Apply effective defaults pushed directly by the server over the authenticated
+ * WS channel. Used on connect/reconnect and after web/API saves so shared hosts
+ * with CLI control disabled (where daemon-initiated REST GET is forbidden) still
+ * receive authorized device-override and account-level updates immediately.
+ */
+export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?: unknown): boolean {
+  let next: SupervisorDefaultConfig;
+  if (rawDefaults === null) {
+    next = normalizeSupervisorDefaultConfig(null);
+  } else {
+    const parsed = parseSupervisorDefaultConfig(rawDefaults);
+    if (!parsed) return false;
+    next = normalizeSupervisorDefaultConfig(parsed);
+  }
+  const revision = parseRevision(rawRevision);
+  if (revision !== null && lastAppliedRevision !== null && revision < lastAppliedRevision) {
+    return true;
+  }
+  ++cacheRequestVersion;
+  if (pendingUpdates > 0) {
+    const currentDeferredRev = deferredPushedDefaults?.revision ?? null;
+    if (
+      !deferredPushedDefaults
+      || revision === null
+      || currentDeferredRev === null
+      || revision >= currentDeferredRev
+    ) {
+      deferredPushedDefaults = { defaults: next, revision, seq: ++pushedDefaultsSeq };
+    }
+    return true;
+  }
+  commitCachedSupervisorDefaults(next, revision);
+  return true;
+}
 
 /** Exported for tests and for the WS-reconnect hook. */
-export async function refreshSupervisorDefaultsCache(): Promise<void> {
-  if (pendingUpdates > 0) return;
+export async function refreshSupervisorDefaultsCache(options: SupervisorDefaultsRequestOptions = {}): Promise<void> {
+  const verifyAuthority = options.loadSharedMachineAuthority !== undefined;
+  if (pendingUpdates > 0 && !verifyAuthority) return;
   const version = cacheRequestVersion;
   const request = ++refreshRequestVersion;
   const current = () => version === cacheRequestVersion && request > lastAppliedRefresh && pendingUpdates === 0;
-  const creds = await loadCredentials();
-  if (!creds) {
-    // Unbound daemon — nothing to fetch against.
-    return;
-  }
   try {
-    const response = await fetch(
-      `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`,
+    const creds = await loadCredentials();
+    if (!creds) return;
+    const response = await withSharedMachineAuthorityRetry(
       {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${creds.token}` },
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        const res = await fetch(
+          `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`,
+          {
+            method: 'GET',
+            headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+          },
+        );
+        return {
+          result: res,
+          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+        };
       },
     );
+    // Cache ordering can discard a stale value, but cannot turn a denied read into a cached success.
+    if (verifyAuthority) rejectScopeRefusal(response);
     if (!current()) return;
     if (!response.ok) {
       const log = fetchFailing ? logger.debug.bind(logger) : logger.warn.bind(logger);
@@ -147,26 +242,21 @@ export async function refreshSupervisorDefaultsCache(): Promise<void> {
       fetchFailing = true;
       return;
     }
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
+    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
     if (!current()) return;
-    const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
-    if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
-      logger.info({
-        backend: next.backend,
-        model: next.model,
-        backupConfigured: !!next.backupBackend,
-        customInstructionsLength: next.customInstructions?.length ?? 0,
-      }, 'supervisor-defaults-cache: defaults changed');
-      // PostgreSQL remains the source of truth; this just mirrors the new
-      // authoritative value locally so the next restart/upgrade does not
-      // have to wait on a round trip to see it.
-      persistCachedSupervisorDefaultsToDisk(next);
+    const responseRevision = parseRevision(body?.revision);
+    if (responseRevision !== null && lastAppliedRevision !== null && responseRevision < lastAppliedRevision) {
+      return;
     }
-    cachedSupervisorDefaults = next;
+    const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
+    commitCachedSupervisorDefaults(next, responseRevision);
     lastAppliedRefresh = request;
-    lastFetchedAt = Date.now();
-    fetchFailing = false;
+    return;
   } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) {
+      throw new SupervisorDefaultsAuthorityError('could not verify shared-machine authority for supervision defaults', { cause: err.cause });
+    }
+    if (err instanceof SupervisorDefaultsAuthorityError) throw err;
     if (!current()) return;
     const log = fetchFailing ? logger.debug.bind(logger) : logger.warn.bind(logger);
     log({ err }, 'supervisor-defaults-cache: fetch failed — keeping previous value');
@@ -182,7 +272,10 @@ export type SupervisorDefaultsMutation = (current: SupervisorDefaultConfig) => S
  * MCP handler's independent pool/policy patch cannot resurrect an old role.
  * Full-value callers retain their existing explicit replacement semantics.
  */
-export async function updateSupervisorDefaultsCache(update: SupervisorDefaultConfig | SupervisorDefaultsMutation): Promise<SupervisorDefaultConfig | null> {
+export async function updateSupervisorDefaultsCache(
+  update: SupervisorDefaultConfig | SupervisorDefaultsMutation,
+  options: SupervisorDefaultsRequestOptions = {},
+): Promise<SupervisorDefaultConfig | null> {
   ++cacheRequestVersion;
   pendingUpdates++;
   const previous = updateQueue;
@@ -190,38 +283,134 @@ export async function updateSupervisorDefaultsCache(update: SupervisorDefaultCon
   updateQueue = new Promise<void>((resolve) => { release = resolve; });
   await previous;
   try {
+    let currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
     const creds = await loadCredentials();
     if (!creds) return null;
     const endpoint = `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`;
     const signal = AbortSignal.timeout(SUPERVISOR_DEFAULTS_UPDATE_TIMEOUT_MS);
-    let value: SupervisorDefaultConfig;
-    if (typeof update === 'function') {
-      const response = await fetch(endpoint, { method: 'GET', signal, headers: { Authorization: `Bearer ${creds.token}` } });
+    const maxAttempts = typeof update === 'function' ? 4 : 1;
+    let lastConflictBody: { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown } | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let value: SupervisorDefaultConfig;
+      let expectedRevision: number | null = null;
+      let expectedScope: 'account' | 'device' | null = null;
+      if (typeof update === 'function') {
+        const getResponse = await withSharedMachineAuthorityRetry(
+          {
+            initialAuthority: currentAuthority,
+            loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+            refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+          },
+          async (authority) => {
+            currentAuthority = authority;
+            const res = await fetch(endpoint, {
+              method: 'GET', signal, headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+            });
+            return {
+              result: res,
+              authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+            };
+          },
+        );
+        rejectScopeRefusal(getResponse);
+        if (!getResponse.ok) return null;
+        const body = await getResponse.json() as {
+          defaults?: Partial<SupervisorDefaultConfig> | null;
+          revision?: unknown;
+          scope?: unknown;
+        };
+        expectedRevision = parseRevision(body.revision);
+        expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
+        value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
+      } else {
+        value = update;
+      }
+      // Recheck the live turn before a write that follows a read.
+      const latestAuthority = typeof update === 'function'
+        ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
+        : currentAuthority;
+      const seqBeforePut = pushedDefaultsSeq;
+      const putPayload: Record<string, unknown> = { defaults: value };
+      if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
+      if (expectedScope !== null) putPayload.expectedScope = expectedScope;
+      const response = await withSharedMachineAuthorityRetry(
+        {
+          initialAuthority: latestAuthority,
+          loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+        },
+        async (authority) => {
+          const headers = daemonServerAuthHeaders(
+            { ...creds, sharedMachineAuthority: authority },
+            { 'Content-Type': 'application/json' },
+          );
+          const res = await fetch(endpoint, {
+            method: 'PUT',
+            signal,
+            headers,
+            body: JSON.stringify(putPayload),
+          });
+          return {
+            result: res,
+            authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+          };
+        },
+      );
+      rejectScopeRefusal(response);
+      if (response.status === 409 && typeof update === 'function') {
+        lastConflictBody = await response.json().catch(() => null) as {
+          defaults?: Partial<SupervisorDefaultConfig> | null;
+          revision?: unknown;
+        } | null;
+        if (attempt + 1 < maxAttempts) {
+          currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+          continue;
+        }
+        const conflictRev = parseRevision(lastConflictBody?.revision);
+        if (lastConflictBody && 'defaults' in lastConflictBody && (conflictRev === null || lastAppliedRevision === null || conflictRev >= lastAppliedRevision)) {
+          commitCachedSupervisorDefaults(normalizeSupervisorDefaultConfig(lastConflictBody.defaults ?? null), conflictRev);
+        }
+        return null;
+      }
       if (!response.ok) return null;
-      const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
-      value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
-    } else {
-      value = update;
+      const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
+      const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
+      const putRev = parseRevision(body.revision);
+      const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
+      const deferredWins = Boolean(
+        deferred
+        && (
+          (deferred.revision !== null && putRev !== null && deferred.revision > putRev)
+          || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(next))
+        ),
+      );
+      if (deferredWins && deferred) {
+        deferredPushedDefaults = null;
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+        return deferred.defaults;
+      }
+      deferredPushedDefaults = null;
+      commitCachedSupervisorDefaults(next, putRev);
+      return next;
     }
-    const response = await fetch(endpoint, {
-      method: 'PUT',
-      signal,
-      headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ defaults: value }),
-    });
-    if (!response.ok) return null;
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
-    const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
-    cachedSupervisorDefaults = next;
-    lastFetchedAt = Date.now();
-    persistCachedSupervisorDefaultsToDisk(next);
-    return next;
+    return null;
   } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) {
+      throw new SupervisorDefaultsAuthorityError('could not verify shared-machine authority for supervision defaults', { cause: err.cause });
+    }
+    if (err instanceof SupervisorDefaultsAuthorityError) throw err;
     logger.debug({ err }, 'supervisor-defaults-cache: update failed');
     return null;
   } finally {
     pendingUpdates--;
     ++cacheRequestVersion;
+    if (pendingUpdates === 0 && deferredPushedDefaults) {
+      const deferred = deferredPushedDefaults;
+      deferredPushedDefaults = null;
+      if (deferred.revision === null || lastAppliedRevision === null || deferred.revision >= lastAppliedRevision) {
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+      }
+    }
     release();
   }
 }
@@ -304,6 +493,9 @@ export function __resetSupervisorDefaultsCacheForTests(): void {
   fetchFailing = false;
   ++cacheRequestVersion;
   pendingUpdates = 0;
+  lastAppliedRevision = null;
+  deferredPushedDefaults = null;
+  pushedDefaultsSeq = 0;
   try {
     db?.prepare('DELETE FROM supervisor_defaults_cache').run();
   } catch {

@@ -84,6 +84,7 @@ describe('DashboardPage', () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
   });
 
   it('renders segmented tabs with Devices & Shares selected by default and hides inactive visited panels cleanly', async () => {
@@ -277,9 +278,9 @@ describe('DashboardPage', () => {
       expect(keysTab.querySelector('.dashboard-tab-badge')?.textContent).toBe('1');
     });
 
-    // Return to Devices tab: full secret command is shown, NOT <your-api-key> placeholder
+    // Return to Devices tab: full secret commands are shown, NOT <your-api-key> placeholder
     fireEvent.click(devicesTab);
-    expect(screen.getByText(/ONLY_COPY_OF_FIRST_SECRET/)).toBeTruthy();
+    expect(screen.getAllByText(/ONLY_COPY_OF_FIRST_SECRET/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/<your-api-key>/)).toBeNull();
   });
 
@@ -311,5 +312,49 @@ describe('DashboardPage', () => {
       expect(collectLeafKeys(json.dashboard!)).toEqual(expectedDashboardKeys);
       expect(collectLeafKeys(json.api_key!)).toEqual(expectedApiKeyKeys);
     }
+  });
+
+  it('renders Dashboard Crown Pro / Try Pro prestige control only when native Pro is supported or unlocked', async () => {
+    const props = {
+      onSelectServer: vi.fn(),
+      onLogout: vi.fn(),
+      onOpenUsageSummary: vi.fn(),
+      sharedEntries: [],
+      sharedEntriesLoading: false,
+      sharedEntriesLoaded: true,
+      sharedEntriesError: null,
+      openingSharedEntryId: null,
+      onOpenSharedEntry: vi.fn(),
+      onRefreshSharedEntries: vi.fn(),
+    };
+
+    const view = render(<DashboardPage {...props} nativeProSupported={false} proUnlocked={false} />);
+    await screen.findByRole('tab', { name: /dashboard\.tabs\.devices/ });
+    expect(screen.queryByTestId('dashboard-pro-btn')).toBeNull();
+
+    const openPaywall = vi.fn(async () => ({ unlocked: false }));
+    const openSettings = vi.fn(async () => ({ opened: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          openPaywall,
+          openSettings,
+        },
+      },
+    });
+
+    view.rerender(<DashboardPage {...props} nativeProSupported={true} proUnlocked={false} />);
+    const lockedBtn = screen.getByTestId('dashboard-pro-btn');
+    expect(lockedBtn.className).toContain('is-pro-locked');
+    expect(lockedBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+    fireEvent.click(lockedBtn);
+    await waitFor(() => expect(openPaywall).toHaveBeenCalledWith({ reason: 'dashboard' }));
+
+    view.rerender(<DashboardPage {...props} nativeProSupported={true} proUnlocked={true} />);
+    const unlockedBtn = screen.getByTestId('dashboard-pro-btn');
+    expect(unlockedBtn.className).toContain('is-pro-unlocked');
+    fireEvent.click(unlockedBtn);
+    await waitFor(() => expect(openSettings).toHaveBeenCalledTimes(1));
   });
 });

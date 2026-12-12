@@ -5,26 +5,44 @@ import { CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_RUNTIME_ABI_PROFILE, normal
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { EnrollmentBlob, EnrollmentTrailerRange } from '../../shared/remote-exec.js';
 import {
   assertProductionServerUrl,
   defaultCredentialPath,
   defaultInstallIdentityPath,
+  defaultPendingInstallIdentityPath,
+  defaultPendingReenrollmentPath,
   defaultStagedExecutablePath,
   generateInstallIdentity,
+  hashEnrollmentToken,
+  inspectExecutableReceipt,
   loadCredential,
   loadInstallIdentity,
+  loadPendingInstallIdentity,
+  loadPendingReenrollment,
   openVerifiedEnrollmentSource,
   persistCredential,
   persistInstallIdentity,
+  persistPendingInstallIdentity,
+  persistPendingReenrollment,
+  probeControlledNodeCredentialStatus,
   redeemEnrollmentV2,
+  removePendingInstallIdentity,
+  removePendingReenrollment,
   type ControlledNodeCredential,
+  type ControlledNodeCredentialProbeStatus,
   type PendingInstallIdentity,
+  type PendingReenrollmentRecord,
   type StagedExecutableReceipt,
   type VerifiedEnrollmentSource,
 } from './enrollment.js';
+import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
+import {
+  controlledNodeEndpointsPath,
+  resetEndpointStateForCredential,
+} from './server-endpoints.js';
 import {
   assertProcessElevated,
   installDefinition,
@@ -54,6 +72,16 @@ import {
   recoverWindowsUpgradeJournalBackup,
   recoverWindowsUpgradeTransaction,
 } from './upgrade-transaction.js';
+import {
+  computePortForwardIdentityFingerprint,
+  loadOrCreatePortForwardIdentity,
+} from '../daemon/port-forward-crypto.js';
+import {
+  applyTrustedPeerPins,
+  controlledNodePortForwardStateDir,
+  PORT_FORWARD_IDENTITY_BASENAME,
+  type TrustedPeerPinInput,
+} from '../daemon/port-forward-trust-cli.js';
 
 /** Install journal lives beside the credential in the protected directory. */
 export function journalPathFor(credentialPath = defaultCredentialPath()): string {
@@ -94,9 +122,31 @@ export interface ControlledNodeBootstrapDeps {
   openVerifiedEnrollmentSource: (executablePath?: string) => Promise<VerifiedEnrollmentSource>;
   loadInstallIdentity: () => Promise<PendingInstallIdentity | null>;
   persistInstallIdentity: (identity: PendingInstallIdentity) => Promise<void>;
+  /** Protected staged candidate identity for crash-safe pre-enrollment rotation. */
+  loadPendingInstallIdentity?: () => Promise<PendingInstallIdentity | null>;
+  persistPendingInstallIdentity?: (identity: PendingInstallIdentity) => Promise<void>;
+  removePendingInstallIdentity?: () => Promise<void>;
   generateInstallIdentity: () => PendingInstallIdentity;
   redeemEnrollmentV2: (blob: EnrollmentBlob, identity: PendingInstallIdentity) => Promise<ControlledNodeCredential>;
   persistCredential: (credential: ControlledNodeCredential) => Promise<void>;
+  /**
+   * Optional authoritative server validity probe used ONLY during non-stable
+   * installer re-runs when a fresh enrollment blob is present.
+   */
+  probeExistingCredential?: (credential: ControlledNodeCredential) => Promise<ControlledNodeCredentialProbeStatus>;
+  /** Protected pending re-enrollment record lifecycle for idempotent crash recovery. */
+  loadPendingReenrollment?: () => Promise<PendingReenrollmentRecord | null>;
+  persistPendingReenrollment?: (record: PendingReenrollmentRecord) => Promise<void>;
+  removePendingReenrollment?: () => Promise<void>;
+  /** Cross-process exclusive lock wrapping credential/journal state transitions (released before startService). */
+  withProcessLock?: <T>(fn: () => Promise<T>, credentialPath?: string) => Promise<T>;
+  /** Inspect an already-staged executable receipt from disk during crash recovery. */
+  inspectStagedReceipt?: (stagedPath: string) => Promise<StagedExecutableReceipt>;
+  /** Isolate/reset server-endpoints cache when rotating credential or target server. */
+  resetEndpointState?: (
+    next: Pick<ControlledNodeCredential, 'serverId' | 'serverUrl'>,
+    previous: Pick<ControlledNodeCredential, 'serverId' | 'serverUrl'>,
+  ) => Promise<void>;
   installDefinition: (exePath: string) => Promise<ServiceReceipt>;
   inspectDefinition: (receipt: ServiceReceipt) => Promise<ServiceReceipt>;
   /**
@@ -125,6 +175,10 @@ export interface ControlledNodeBootstrapDeps {
   credentialPath: string;
   stagedExecutablePath: string;
   sourceExecutablePath: string;
+  /** Optional owner-supplied relay-independent trusted peers (e.g. `--trust-peer`). */
+  trustedPeers?: readonly TrustedPeerPinInput[];
+  /** Explicit state directory for persistent port-forward Ed25519 identity & trusted peers. */
+  portForwardStateDir?: string;
   now: number;
   warn: (message: string) => void;
   recoverInterruptedUpgrade?: (journal: InstallJournal) => Promise<{
@@ -148,6 +202,8 @@ export type BootstrapResult =
        * anchor will refuse to launch until it is.
        */
       publisherTrustError?: string;
+      portForwardIdentityPublicKey?: string;
+      portForwardIdentityFingerprint?: string;
     }
   | {
       credential: null;
@@ -164,15 +220,32 @@ export type BootstrapResult =
 /** Production deps wired to the real enrollment/installer/journal + fs. */
 export function defaultBootstrapDeps(now: number): ControlledNodeBootstrapDeps {
   const credentialPath = defaultCredentialPath();
+  const pendingReenrollmentPath = defaultPendingReenrollmentPath(credentialPath);
+  const journalPath = journalPathFor(credentialPath);
   const sourceExecutablePath = process.execPath;
   return {
     loadCredential: () => loadCredential(credentialPath),
     openVerifiedEnrollmentSource: (executablePath = sourceExecutablePath) => openVerifiedEnrollmentSource(executablePath),
     loadInstallIdentity: () => loadInstallIdentity(defaultInstallIdentityPath(credentialPath)),
     persistInstallIdentity: (identity) => persistInstallIdentity(identity, defaultInstallIdentityPath(credentialPath)),
+    loadPendingInstallIdentity: () => loadPendingInstallIdentity(defaultPendingInstallIdentityPath(credentialPath)),
+    persistPendingInstallIdentity: (identity) => persistPendingInstallIdentity(identity, defaultPendingInstallIdentityPath(credentialPath)),
+    removePendingInstallIdentity: () => removePendingInstallIdentity(defaultPendingInstallIdentityPath(credentialPath)),
     generateInstallIdentity: () => ({ ...generateInstallIdentity(), sourceExePath: sourceExecutablePath }),
     redeemEnrollmentV2: (blob, identity) => redeemEnrollmentV2(blob, identity),
     persistCredential: (credential) => persistCredential(credential, credentialPath),
+    probeExistingCredential: (credential) => probeControlledNodeCredentialStatus(credential),
+    loadPendingReenrollment: () => loadPendingReenrollment(pendingReenrollmentPath),
+    persistPendingReenrollment: (record) => persistPendingReenrollment(record, pendingReenrollmentPath),
+    removePendingReenrollment: () => removePendingReenrollment(pendingReenrollmentPath),
+    withProcessLock: (fn, lockCredentialPath = credentialPath) => withBootstrapProcessLock(lockCredentialPath, fn),
+    inspectStagedReceipt: (stagedPath) => inspectExecutableReceipt(stagedPath, sourceExecutablePath),
+    resetEndpointState: (next, previous) => resetEndpointStateForCredential(
+      controlledNodeEndpointsPath(journalPath),
+      previous,
+      next,
+      { allowLoopbackHttp: process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL === '1' },
+    ),
     installDefinition: (exePath) => installDefinition(exePath),
     inspectDefinition: (receipt) => inspectDefinition(receipt),
     inspectServiceState: (receipt) => inspectServiceState(receipt),
@@ -202,6 +275,7 @@ export function defaultBootstrapDeps(now: number): ControlledNodeBootstrapDeps {
     writeInstallPhase,
     journalPath: journalPathFor(credentialPath),
     credentialPath,
+    portForwardStateDir: controlledNodePortForwardStateDir(credentialPath),
     stagedExecutablePath: defaultStagedExecutablePath(),
     sourceExecutablePath,
     now,
@@ -409,6 +483,51 @@ async function resolveEnrollmentSource(
   return trailerRange;
 }
 
+function canRestartPreEnrollmentInstall(
+  deps: Pick<ControlledNodeBootstrapDeps, 'enrollmentBlob'>,
+  journal: Pick<
+    InstallJournal,
+    'phase' | 'serverId' | 'serviceName' | 'serviceReceipt' | 'serviceStartRequestedAt' | 'healthyAt'
+  >,
+): boolean {
+  return Boolean(deps.enrollmentBlob)
+    && phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    && phaseIndex(journal.phase) <= phaseIndex('files_staged')
+    && journal.serverId === undefined
+    && journal.serviceName === undefined
+    && journal.serviceReceipt === undefined
+    && journal.serviceStartRequestedAt === undefined
+    && journal.healthyAt === undefined;
+}
+
+function defaultFallbackPendingIdentityPath(deps: Pick<ControlledNodeBootstrapDeps, 'journalPath'>): string {
+  return join(dirname(deps.journalPath), 'pending-install-identity.json');
+}
+
+async function loadPendingCandidateIdentity(deps: ControlledNodeBootstrapDeps): Promise<PendingInstallIdentity | null> {
+  if (deps.loadPendingInstallIdentity) return deps.loadPendingInstallIdentity();
+  return loadPendingInstallIdentity(defaultFallbackPendingIdentityPath(deps));
+}
+
+async function persistPendingCandidateIdentity(
+  deps: ControlledNodeBootstrapDeps,
+  identity: PendingInstallIdentity,
+): Promise<void> {
+  if (deps.persistPendingInstallIdentity) {
+    await deps.persistPendingInstallIdentity(identity);
+    return;
+  }
+  await persistPendingInstallIdentity(identity, defaultFallbackPendingIdentityPath(deps));
+}
+
+async function removePendingCandidateIdentity(deps: ControlledNodeBootstrapDeps): Promise<void> {
+  if (deps.removePendingInstallIdentity) {
+    await deps.removePendingInstallIdentity();
+    return;
+  }
+  await removePendingInstallIdentity(defaultFallbackPendingIdentityPath(deps));
+}
+
 async function ensureIdentityPrepared(
   deps: ControlledNodeBootstrapDeps,
   journal: InstallJournal,
@@ -416,7 +535,84 @@ async function ensureIdentityPrepared(
 ): Promise<{ journal: InstallJournal; identity: PendingInstallIdentity }> {
   assertProductionServerUrl(blob.serverUrl);
   await deps.prepareCredentialDir();
+
+  // Identify the installer the human launched by its CONTENT. The path it was
+  // downloaded to legitimately differs on a retry; the bytes do not. This exe
+  // has already passed release publisher trust and verified-source checks
+  // before reaching here, so the digest below is taken from a trusted artifact.
+  const sourceArtifact = await deps.inspectSourceArtifact(deps.sourceExecutablePath);
+  const targetAbiProfile = deps.abiProfile ?? CONTROLLED_NODE_RUNTIME_ABI_PROFILE;
+  const artifactMismatch = journal.sourceArtifact !== undefined
+    && (journal.sourceArtifact.sha256 !== sourceArtifact.sha256
+      || journal.sourceArtifact.size !== sourceArtifact.size);
+  const abiMismatch = phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    && normalizeControlledNodeAbiProfile(journal.abiProfile) !== targetAbiProfile;
+
   let identity = await deps.loadInstallIdentity();
+  const pendingCandidate = await loadPendingCandidateIdentity(deps);
+  const pendingMatchesJournal = Boolean(
+    pendingCandidate
+    && journal.installId !== undefined
+    && pendingCandidate.installId === journal.installId
+    && journal.nodeTokenHash !== undefined
+    && pendingCandidate.nodeTokenHash === journal.nodeTokenHash,
+  );
+  const primaryMatchesJournal = Boolean(
+    identity
+    && journal.installId !== undefined
+    && identity.installId === journal.installId
+    && journal.nodeTokenHash !== undefined
+    && identity.nodeTokenHash === journal.nodeTokenHash,
+  );
+
+  if (pendingMatchesJournal && !primaryMatchesJournal) {
+    // Journal already committed to `pendingCandidate` in a previous interrupted rotation.
+    // If no fresh stdin rotation is authorizing a newer artifact/ABI, keep refusing any
+    // mismatch BEFORE promoting `pendingCandidate`; otherwise promote `pendingCandidate`
+    // into `install-identity.json` first so a subsequent rotation never overwrites the
+    // only copy of the journal's committed identity.
+    if (artifactMismatch && !canRestartPreEnrollmentInstall(deps, journal)) {
+      throw new Error('controlled node install source executable does not match the journal source artifact');
+    }
+    await deps.persistInstallIdentity(pendingCandidate!);
+    await removePendingCandidateIdentity(deps);
+    identity = pendingCandidate;
+  } else if (pendingCandidate && primaryMatchesJournal) {
+    // Either crash happened before journal reset (old package resumed cleanly) or
+    // after promote before cleanup: remove orphaned/completed candidate file.
+    await removePendingCandidateIdentity(deps);
+  }
+
+  // When a prior install abandoned BEFORE enrolling (no credential.json and journal
+  // <= files_staged) and an explicit fresh stdin enrollment invokes a newer package
+  // or different ABI profile, reset via journal-first two-phase promotion:
+  //   1. Persist candidate identity in protected pending-install-identity.json
+  //      (only after any previously committed candidate was promoted above, so
+  //      install-identity.json ALWAYS retains the current journal's identity).
+  //   2. Atomically reset install-journal.json to credential_prepared pointing at
+  //      the candidate identity + fresh artifact + current deps.now timeline.
+  //   3. Promote candidate identity into install-identity.json, then clean up pending.
+  if ((artifactMismatch || abiMismatch) && canRestartPreEnrollmentInstall(deps, journal)) {
+    deps.warn('controlled node restarting abandoned pre-enrollment install with fresh identity for updated installer artifact');
+    const freshIdentity = deps.generateInstallIdentity();
+    freshIdentity.sourceExePath = deps.sourceExecutablePath;
+    await persistPendingCandidateIdentity(deps, freshIdentity);
+    const resetJournal = await deps.writeInstallPhase(deps.journalPath, 'credential_prepared', {
+      now: deps.now,
+      previous: journal,
+      resetPreEnrollment: true,
+      ...(targetAbiProfile !== CONTROLLED_NODE_ABI_MODERN
+        ? { abiProfile: targetAbiProfile } : {}),
+      installId: freshIdentity.installId,
+      nodeTokenHash: freshIdentity.nodeTokenHash,
+      sourceExePath: freshIdentity.sourceExePath,
+      sourceArtifact,
+    });
+    await deps.persistInstallIdentity(freshIdentity);
+    await removePendingCandidateIdentity(deps);
+    return { journal: resetJournal, identity: freshIdentity };
+  }
+
   const identityAlreadyRequired = phaseIndex(journal.phase) >= phaseIndex('credential_prepared');
   if (!identity && identityAlreadyRequired) {
     throw new Error('controlled node install journal requires a durable install identity; manual recovery required');
@@ -433,21 +629,13 @@ async function ensureIdentityPrepared(
     throw new Error('controlled node install identity does not match journal nodeTokenHash');
   }
 
-  // Identify the installer the human launched by its CONTENT. The path it was
-  // downloaded to legitimately differs on a retry; the bytes do not. This exe
-  // has already passed release publisher trust and verified-source checks
-  // before reaching here, so the digest below is taken from a trusted artifact.
-  const sourceArtifact = await deps.inspectSourceArtifact(deps.sourceExecutablePath);
-
   // P0-1. Compare the running executable against the pinned artifact on EVERY
   // boot, before any phase advances, whether or not the path changed.
   //
   // Checking only when the path moved left the worst case open: drop different
   // bytes at the SAME path the journal already trusts and nothing ever looked.
   // The path is not the identity; these bytes are.
-  if (journal.sourceArtifact !== undefined
-    && (journal.sourceArtifact.sha256 !== sourceArtifact.sha256
-      || journal.sourceArtifact.size !== sourceArtifact.size)) {
+  if (artifactMismatch) {
     throw new Error('controlled node install source executable does not match the journal source artifact');
   }
 
@@ -716,54 +904,488 @@ async function reconcileStableServicePersistence(
   return journal;
 }
 
+function normalizeServerOriginForCompare(serverUrl: string): string {
+  try {
+    return new URL(serverUrl).origin.toLowerCase();
+  } catch {
+    return serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 /**
  * Stage this installer's own executable over the stable copy, unconditionally.
  *
  * Not the resume shortcut: a person who re-runs the installer is asking for
  * these bytes to be the ones that run, so a receipt that happens to still match
- * is not a reason to keep an older image. A package with no enrollment trailer
- * is not an installer and is left alone.
+ * is not a reason to keep an older image.
  */
-async function restageFromInstallerPackage(
+async function restageWithResolvedSource(
   deps: ControlledNodeBootstrapDeps,
   journal: InstallJournal,
+  resolved: ResolvedEnrollmentSource,
+  source: VerifiedEnrollmentSource,
 ): Promise<InstallJournal> {
-  let source: VerifiedEnrollmentSource | null = null;
+  const stagedReceipt = await source.stageTrailerFreeExecutable(
+    deps.stagedExecutablePath,
+    resolved.trailerStart,
+    resolved.windowsAuthenticode,
+  );
+  // Re-running the same package restages identical bytes. Rewriting the
+  // journal for that would churn the phase log and blur the one-phase-at-a-
+  // time crash-recovery reasoning for no gain.
+  const previous = journal.stagedReceipt;
+  if (previous
+    && previous.path === stagedReceipt.path
+    && previous.size === stagedReceipt.size
+    && previous.sha256 === stagedReceipt.sha256) {
+    return journal;
+  }
+  return deps.writeInstallPhase(deps.journalPath, journal.phase, {
+    now: Math.max(deps.now, journal.updatedAt),
+    previous: journal,
+    stagedExePath: deps.stagedExecutablePath,
+    stagedReceipt,
+  });
+}
+
+function ensureBootstrapPortForwardTrust(
+  deps: ControlledNodeBootstrapDeps,
+): { portForwardIdentityPublicKey?: string; portForwardIdentityFingerprint?: string } {
+  if (!deps.portForwardStateDir) return {};
   try {
-    source = await deps.openVerifiedEnrollmentSource(deps.sourceExecutablePath);
-    const resolved = await resolveEnrollmentSource(deps, source);
-    if (!resolved) return journal;
-    const stagedReceipt = await source.stageTrailerFreeExecutable(
+    const kp = loadOrCreatePortForwardIdentity(join(deps.portForwardStateDir, PORT_FORWARD_IDENTITY_BASENAME));
+    if (deps.trustedPeers && deps.trustedPeers.length > 0) {
+      applyTrustedPeerPins(deps.portForwardStateDir, deps.trustedPeers);
+    }
+    return {
+      portForwardIdentityPublicKey: kp.publicKeyB64,
+      portForwardIdentityFingerprint: computePortForwardIdentityFingerprint(kp.publicKeyB64),
+    };
+  } catch (err) {
+    if (deps.trustedPeers && deps.trustedPeers.length > 0) throw err;
+    return {};
+  }
+}
+
+interface BootstrapLockedOutcome {
+  result: BootstrapResult;
+  deferredStartReceipt?: ServiceReceipt;
+}
+
+const BOOTSTRAP_LOCK_TIMEOUT_MS = 30_000;
+
+function isSqliteBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: unknown } | null)?.code;
+  return (code === 'ERR_SQLITE_ERROR' && /database is locked|SQLITE_BUSY/i.test(msg))
+    || /database is locked|SQLITE_BUSY/i.test(msg);
+}
+
+async function runSqliteLockSqlBounded(
+  db: { exec: (sql: string) => void },
+  sql: string,
+  deadline: number,
+  timeoutMessage: string,
+): Promise<void> {
+  while (true) {
+    if (Date.now() >= deadline) {
+      throw new Error(timeoutMessage);
+    }
+    try {
+      db.exec(sql);
+      return;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(timeoutMessage);
+      }
+      const jitter = 5 + Math.floor(Math.random() * 11);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(jitter, remaining)));
+    }
+  }
+}
+
+async function assertLockPathSafe(lockPath: string): Promise<void> {
+  try {
+    const st = await lstat(lockPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`controlled node bootstrap lock path is unsafe: ${lockPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+async function withExclusivePidLockFile<T>(
+  lockFilePath: string,
+  deadline: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  while (true) {
+    await assertLockPathSafe(lockFilePath);
+    try {
+      const handle = await open(lockFilePath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      } finally {
+        await handle.close();
+      }
+      try {
+        return await fn();
+      } finally {
+        await unlink(lockFilePath).catch(() => {});
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const raw = await readFile(lockFilePath, 'utf8');
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === 'number' && !isPidAlive(parsed.pid)) {
+          await unlink(lockFilePath).catch(() => {});
+          continue;
+        }
+      } catch {
+        // Concurrent creator/unlinker; wait until deadline.
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Timed out acquiring controlled node bootstrap lock: ${lockFilePath}`);
+      }
+      const jitter = 5 + Math.floor(Math.random() * 11);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(jitter, remaining)));
+    }
+  }
+}
+
+/**
+ * Acquire an OS-kernel exclusive cross-process lock via SQLite `BEGIN IMMEDIATE`
+ * on `<stateDir>/install-bootstrap.lock.db` (automatically released by the kernel
+ * on crash/SIGKILL), falling back cleanly to `O_CREAT | O_EXCL` only on legacy
+ * runtimes lacking `node:sqlite`.
+ */
+export async function withBootstrapProcessLock<T>(
+  credentialPath: string,
+  fn: () => Promise<T>,
+  options: { lockTimeoutMs?: number } = {},
+): Promise<T> {
+  const dir = dirname(credentialPath);
+  const dirMode = process.platform === 'linux' && dir === '/var/lib/imcodes-node' ? 0o755 : 0o700;
+  await mkdir(dir, { recursive: true, mode: dirMode });
+  const lockDbPath = join(dir, 'install-bootstrap.lock.db');
+  await assertLockPathSafe(lockDbPath);
+
+  const timeoutMs = Math.max(1, Math.floor(options.lockTimeoutMs ?? BOOTSTRAP_LOCK_TIMEOUT_MS));
+  const deadline = Date.now() + timeoutMs;
+
+  let DatabaseSyncCtor: typeof import('node:sqlite')['DatabaseSync'] | null = null;
+  try {
+    suppressSqliteExperimentalWarning();
+    ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
+  } catch {
+    DatabaseSyncCtor = null;
+  }
+
+  if (!DatabaseSyncCtor) {
+    return withExclusivePidLockFile(`${lockDbPath}.pid`, deadline, fn);
+  }
+
+  const db = new DatabaseSyncCtor(lockDbPath);
+  let inTx = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 0;');
+    await runSqliteLockSqlBounded(
+      db,
+      'BEGIN IMMEDIATE;',
+      deadline,
+      `Timed out acquiring controlled node bootstrap lock: ${lockDbPath}`,
+    );
+    inTx = true;
+    // Mutex-only transaction: zero SQLite writes occur inside `fn()`, so once
+    // `BEGIN IMMEDIATE` succeeds, release in `finally` via `ROLLBACK` without
+    // reusing the acquisition deadline against work duration inside `fn()`.
+    return await fn();
+  } finally {
+    if (inTx) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch { /* ignore rollback error */ }
+    }
+    try {
+      db.close();
+    } catch { /* ignore close error */ }
+  }
+}
+
+async function computeCandidateStagedDigest(
+  source: VerifiedEnrollmentSource,
+  stagedExecutablePath: string,
+  trailerStart: number,
+): Promise<PendingReenrollmentRecord['candidateStaged'] | undefined> {
+  if (trailerStart <= 0) return undefined;
+  const hash = createHash('sha256');
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+  while (offset < trailerStart) {
+    const len = Math.min(chunkSize, trailerStart - offset);
+    const chunk = await source.readExactly(offset, len);
+    if (chunk.length !== len) return undefined;
+    hash.update(chunk);
+    offset += len;
+  }
+  return {
+    path: stagedExecutablePath,
+    sha256: hash.digest('hex'),
+    size: trailerStart,
+  };
+}
+
+async function isRunningFromStagedExecutablePath(deps: ControlledNodeBootstrapDeps): Promise<boolean> {
+  if (deps.sourceExecutablePath === deps.stagedExecutablePath) return true;
+  try {
+    const [srcReal, stagedReal] = await Promise.all([
+      realpath(deps.sourceExecutablePath),
+      realpath(deps.stagedExecutablePath),
+    ]);
+    return srcReal === stagedReal;
+  } catch {
+    return false;
+  }
+}
+
+async function inspectRecoveredStagedReceipt(
+  deps: ControlledNodeBootstrapDeps,
+  journal: InstallJournal,
+  record: PendingReenrollmentRecord,
+): Promise<StagedExecutableReceipt | undefined> {
+  const inspectFn = deps.inspectStagedReceipt
+    ?? ((p: string) => inspectExecutableReceipt(p, deps.sourceExecutablePath));
+  try {
+    const inspected = await inspectFn(deps.stagedExecutablePath);
+    if (record.stagedReceipt || record.candidateStaged) {
+      const matchesCandidate = Boolean(
+        record.candidateStaged
+        && inspected.sha256 === record.candidateStaged.sha256
+        && inspected.size === record.candidateStaged.size,
+      );
+      const matchesPendingReceipt = Boolean(
+        record.stagedReceipt
+        && inspected.sha256 === record.stagedReceipt.sha256
+        && inspected.size === record.stagedReceipt.size,
+      );
+      const matchesJournal = Boolean(
+        journal.stagedReceipt
+        && inspected.sha256 === journal.stagedReceipt.sha256
+        && inspected.size === journal.stagedReceipt.size,
+      );
+      if (!matchesCandidate && !matchesPendingReceipt && !matchesJournal) {
+        throw new Error('controlled node staged executable does not match pending reenrollment or journal receipt');
+      }
+    }
+    return inspected;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return record.stagedReceipt;
+    }
+    throw err;
+  }
+}
+
+async function commitPendingReenrollment(
+  deps: ControlledNodeBootstrapDeps,
+  journal: InstallJournal,
+  existing: ControlledNodeCredential,
+  record: PendingReenrollmentRecord,
+  newCredential: ControlledNodeCredential,
+  resolved: ResolvedEnrollmentSource | null,
+  source: VerifiedEnrollmentSource | null,
+  publisherTrustError: string | undefined,
+  options: { startService?: boolean; disposition?: 'handoff_complete' | 'run_runtime' } = {},
+): Promise<BootstrapLockedOutcome> {
+  let sourceArtifact: SourceArtifactIdentity | undefined = record.sourceArtifact;
+  let stagedReceipt: StagedExecutableReceipt | undefined;
+  let updatedRecord = record;
+  if (resolved && source) {
+    sourceArtifact = sourceArtifact ?? await deps.inspectSourceArtifact(deps.sourceExecutablePath);
+    const candidateStaged = !resolved.windowsAuthenticode
+      ? await computeCandidateStagedDigest(source, deps.stagedExecutablePath, resolved.trailerStart)
+      : undefined;
+    updatedRecord = {
+      ...updatedRecord,
+      ...(sourceArtifact ? { sourceArtifact } : {}),
+      ...(candidateStaged ? { candidateStaged } : {}),
+    };
+    await deps.persistPendingReenrollment?.(updatedRecord);
+    stagedReceipt = await source.stageTrailerFreeExecutable(
       deps.stagedExecutablePath,
       resolved.trailerStart,
       resolved.windowsAuthenticode,
     );
-    // Re-running the same package restages identical bytes. Rewriting the
-    // journal for that would churn the phase log and blur the one-phase-at-a-
-    // time crash-recovery reasoning for no gain.
-    const previous = journal.stagedReceipt;
-    if (previous
-      && previous.path === stagedReceipt.path
-      && previous.size === stagedReceipt.size
-      && previous.sha256 === stagedReceipt.sha256) {
-      return journal;
-    }
-    return await deps.writeInstallPhase(deps.journalPath, journal.phase, {
-      now: Math.max(deps.now, journal.updatedAt),
-      previous: journal,
-      stagedExePath: deps.stagedExecutablePath,
+    updatedRecord = {
+      ...updatedRecord,
       stagedReceipt,
-    });
-  } finally {
-    if (source) await source.close().catch(() => {});
+      candidateStaged: {
+        path: stagedReceipt.path,
+        sha256: stagedReceipt.sha256,
+        size: stagedReceipt.size,
+      },
+    };
+    await deps.persistPendingReenrollment?.(updatedRecord);
+  } else {
+    stagedReceipt = await inspectRecoveredStagedReceipt(deps, journal, updatedRecord);
   }
+  const previousEndpointTarget = {
+    serverId: updatedRecord.previousServerId ?? existing.serverId,
+    serverUrl: updatedRecord.previousServerUrl ?? existing.serverUrl,
+  };
+  await deps.resetEndpointState?.(newCredential, previousEndpointTarget);
+  await deps.prepareCredentialDir();
+  await deps.persistInstallIdentity(updatedRecord.identity);
+  await deps.persistCredential(newCredential);
+
+  const cleanupStatus = journal.cleanupStatus && journal.cleanupStatus !== 'pending'
+    ? journal.cleanupStatus
+    : 'skipped';
+  journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
+    now: Math.max(deps.now, journal.updatedAt),
+    previous: journal,
+    installId: updatedRecord.identity.installId,
+    nodeTokenHash: updatedRecord.identity.nodeTokenHash,
+    serverId: newCredential.serverId,
+    stagedExePath: journal.stagedExePath ?? deps.stagedExecutablePath,
+    ...(stagedReceipt ? { stagedReceipt } : {}),
+    sourceExePath: updatedRecord.identity.sourceExePath,
+    ...(sourceArtifact ? { sourceArtifact } : {}),
+    cleanupStatus,
+    allowIdentityRotation: true,
+  });
+  await deps.removePendingReenrollment?.();
+  const pfTrust = ensureBootstrapPortForwardTrust(deps);
+  const serviceStep = await prepareServiceStartRequested(deps, journal, {
+    startService: options.startService,
+  });
+  journal = serviceStep.journal;
+  if (options.startService === false && options.disposition === 'run_runtime') {
+    journal = await reconcileStableServicePersistence(deps, journal);
+  }
+  return {
+    result: {
+      credential: newCredential,
+      disposition: options.disposition ?? 'handoff_complete',
+      journal,
+      publisherTrustError,
+      ...pfTrust,
+    },
+    ...(serviceStep.deferredStartReceipt ? { deferredStartReceipt: serviceStep.deferredStartReceipt } : {}),
+  };
 }
 
-async function ensureServiceStartRequested(
+function isDefinitiveRedeemRejection(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /^enrollment_redeem_failed:(\d{3})(?::|$)/.exec(message);
+  if (match) {
+    const status = Number(match[1]);
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
+  return message === 'enrollment_abi_profile_mismatch'
+    || message === 'enrollment_server_url_invalid'
+    || message === 'enrollment_server_url_must_be_origin'
+    || message === 'enrollment_server_url_must_be_https';
+}
+
+async function reenrollExistingInstallation(
+  deps: ControlledNodeBootstrapDeps,
+  journal: InstallJournal,
+  existing: ControlledNodeCredential,
+  resolved: ResolvedEnrollmentSource,
+  source: VerifiedEnrollmentSource,
+  abiProfile: ControlledNodeAbiProfile,
+  existingPending: PendingReenrollmentRecord | null,
+  publisherTrustError: string | undefined,
+): Promise<BootstrapLockedOutcome> {
+  assertProductionServerUrl(resolved.blob.serverUrl);
+  // Read-only source inspection BEFORE redeem; never overwrite the formal
+  // staged executable until redeemEnrollmentV2 succeeds so a failed redeem
+  // keeps isCurrentExecutableStable === true for the healthy existing service.
+  const sourceArtifact = await deps.inspectSourceArtifact(deps.sourceExecutablePath);
+  await deps.prepareCredentialDir();
+
+  const targetOrigin = normalizeServerOriginForCompare(resolved.blob.serverUrl);
+  const enrollTokenHash = hashEnrollmentToken(resolved.blob.enrollToken);
+  const reusePending = Boolean(
+    existingPending
+    && !existingPending.redeemedCredential
+    && existingPending.targetOrigin === targetOrigin
+    && existingPending.enrollTokenHash === enrollTokenHash
+    && normalizeControlledNodeAbiProfile(existingPending.abiProfile) === abiProfile,
+  );
+  let record: PendingReenrollmentRecord = reusePending && existingPending
+    ? {
+      ...existingPending,
+      ...(existingPending.sourceArtifact ? {} : { sourceArtifact }),
+      ...(existingPending.pendingBlob ? {} : { pendingBlob: resolved.blob }),
+    }
+    : {
+      version: 1,
+      targetOrigin,
+      enrollTokenHash,
+      abiProfile,
+      identity: {
+        ...deps.generateInstallIdentity(),
+        sourceExePath: deps.sourceExecutablePath,
+      },
+      previousServerId: existing.serverId,
+      previousServerUrl: existing.serverUrl,
+      pendingBlob: resolved.blob,
+      sourceArtifact,
+      createdAt: Math.max(deps.now, journal.updatedAt),
+    };
+  if (!reusePending || !existingPending?.sourceArtifact || !existingPending?.pendingBlob) {
+    await deps.persistPendingReenrollment?.(record);
+  }
+
+  let newCredential: ControlledNodeCredential;
+  try {
+    newCredential = await deps.redeemEnrollmentV2(resolved.blob, record.identity);
+  } catch (err) {
+    if (isDefinitiveRedeemRejection(err)) {
+      await deps.removePendingReenrollment?.().catch(() => {});
+    }
+    throw err;
+  }
+  record = { ...record, redeemedCredential: newCredential, pendingBlob: undefined, sourceArtifact };
+  await deps.persistPendingReenrollment?.(record);
+
+  return commitPendingReenrollment(
+    deps,
+    journal,
+    existing,
+    record,
+    newCredential,
+    resolved,
+    source,
+    publisherTrustError,
+    { startService: true, disposition: 'handoff_complete' },
+  );
+}
+
+async function prepareServiceStartRequested(
   deps: ControlledNodeBootstrapDeps,
   journal: InstallJournal,
   options: { startService?: boolean } = {},
-): Promise<InstallJournal> {
+): Promise<{ journal: InstallJournal; deferredStartReceipt?: ServiceReceipt }> {
   journal = await ensureServiceRegistered(deps, journal);
   const receipt = receiptFromJournal(journal);
   if (phaseIndex(journal.phase) < phaseIndex('service_start_requested')) {
@@ -775,8 +1397,10 @@ async function ensureServiceStartRequested(
       serviceReceipt: receipt,
     });
   }
-  if (options.startService !== false) await deps.startService(receipt);
-  return journal;
+  return {
+    journal,
+    ...(options.startService !== false ? { deferredStartReceipt: receipt } : {}),
+  };
 }
 
 /**
@@ -795,7 +1419,39 @@ function isCredentialAclDriftError(error: unknown): boolean {
   return message.startsWith('windows_credential_acl_insecure:') || message === 'credential_permissions_insecure';
 }
 
+const bootstrapSerialQueues = new Map<string, Promise<void>>();
+
+async function withBootstrapSerialLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = bootstrapSerialQueues.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const next = prev.then(() => gate, () => gate);
+  bootstrapSerialQueues.set(lockKey, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (bootstrapSerialQueues.get(lockKey) === next) {
+      bootstrapSerialQueues.delete(lockKey);
+    }
+  }
+}
+
 export async function bootstrapControlledNodeWithDisposition(deps: ControlledNodeBootstrapDeps): Promise<BootstrapResult> {
+  const lockKey = `${deps.credentialPath}\0${deps.journalPath}`;
+  const runLocked = () => bootstrapControlledNodeWithDispositionLocked(deps);
+  const { result, deferredStartReceipt } = await withBootstrapSerialLock(
+    lockKey,
+    () => (deps.withProcessLock ? deps.withProcessLock(runLocked, deps.credentialPath) : runLocked()),
+  );
+  if (deferredStartReceipt) {
+    await deps.startService(deferredStartReceipt);
+  }
+  return result;
+}
+
+async function bootstrapControlledNodeWithDispositionLocked(deps: ControlledNodeBootstrapDeps): Promise<BootstrapLockedOutcome> {
   const abiProfile = deps.abiProfile ?? CONTROLLED_NODE_RUNTIME_ABI_PROFILE;
   let existing: ControlledNodeCredential | null;
   let preloadedJournal: InstallJournal | null = null;
@@ -808,7 +1464,8 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
     if (deps.enrollmentBlob && normalizeControlledNodeAbiProfile(deps.enrollmentBlob.abiProfile) !== abiProfile) {
       throw new Error('controlled node stdin enrollment ABI profile does not match the executable');
     }
-    if (phaseIndex(preloadedJournal.phase) >= phaseIndex('credential_prepared')
+    if (!canRestartPreEnrollmentInstall(deps, preloadedJournal)
+      && phaseIndex(preloadedJournal.phase) >= phaseIndex('credential_prepared')
       && normalizeControlledNodeAbiProfile(preloadedJournal.abiProfile) !== abiProfile) {
       throw new Error('controlled node persisted ABI profile does not match the executable');
     }
@@ -821,8 +1478,10 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
   if (deps.enrollmentBlob && normalizeControlledNodeAbiProfile(deps.enrollmentBlob.abiProfile) !== abiProfile) {
     throw new Error('controlled node stdin enrollment ABI profile does not match the executable');
   }
+  const allowPreEnrollReset = !existing && canRestartPreEnrollmentInstall(deps, journal);
   if ((existing && normalizeControlledNodeAbiProfile(existing.abiProfile) !== abiProfile)
-    || (phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    || (!allowPreEnrollReset
+      && phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
       && normalizeControlledNodeAbiProfile(journal.abiProfile) !== abiProfile)) {
     throw new Error('controlled node persisted ABI profile does not match the executable');
   }
@@ -833,12 +1492,34 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
       deps.warn(`controlled node interrupted upgrade recovery: ${recovery.outcome}`);
     }
     if (recovery.handoff) {
-      return { credential: existing, disposition: 'handoff_complete', journal };
+      return { result: { credential: existing, disposition: 'handoff_complete', journal } };
     }
   }
   const stableRuntime = await deps.isStableRuntime(journal);
+  let preloadedPending: PendingReenrollmentRecord | null = null;
+  let pendingMatchesExisting = false;
+  if (existing) {
+    preloadedPending = (await deps.loadPendingReenrollment?.()) ?? null;
+    const committedMatch = Boolean(
+      preloadedPending?.redeemedCredential
+      && existing.serverId === preloadedPending.redeemedCredential.serverId
+      && existing.token === preloadedPending.redeemedCredential.token,
+    );
+    const previousMatch = Boolean(
+      preloadedPending?.redeemedCredential
+      && preloadedPending.previousServerId !== undefined
+      && existing.serverId === preloadedPending.previousServerId
+      && (
+        preloadedPending.previousServerUrl === undefined
+        || normalizeServerOriginForCompare(preloadedPending.previousServerUrl)
+          === normalizeServerOriginForCompare(existing.serverUrl)
+      ),
+    );
+    pendingMatchesExisting = committedMatch || previousMatch;
+  }
 
-  if (existing && stableRuntime && phaseIndex(journal.phase) >= phaseIndex('service_registered')) {
+  if (existing && stableRuntime && phaseIndex(journal.phase) >= phaseIndex('service_registered')
+    && !(pendingMatchesExisting && preloadedPending?.redeemedCredential)) {
     // A transient maintenance failure on an already healthy stable runtime must
     // not turn the node into a watchdog crash loop; keep serving and retry on
     // the next process start.
@@ -846,9 +1527,17 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
       deps,
       'Windows release publisher trust maintenance failed; continuing stable runtime and retrying later',
     );
-    journal = await ensureServiceStartRequested(deps, journal, { startService: false });
+    journal = (await prepareServiceStartRequested(deps, journal, { startService: false })).journal;
     journal = await reconcileStableServicePersistence(deps, journal);
-    return { credential: existing, disposition: 'run_runtime', journal, publisherTrustError };
+    return {
+      result: {
+        credential: existing,
+        disposition: 'run_runtime',
+        journal,
+        publisherTrustError,
+        ...ensureBootstrapPortForwardTrust(deps),
+      },
+    };
   }
 
   // Anything left here is the downloaded installer, not the service: the stable
@@ -865,29 +1554,208 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
     if (phaseIndex(journal.phase) < phaseIndex('files_staged')) {
       throw new Error('controlled node credential exists before files_staged journal phase; manual recovery required');
     }
-    // Legitimate crash window: the credential fsync completed, but the enrolled
-    // journal write did not. Reconcile exactly one phase before service install.
-    if (journal.phase === 'files_staged') {
-      journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
-        now: deps.now,
-        previous: journal,
-        serverId: existing.serverId,
-      });
+    if (stableRuntime && !(pendingMatchesExisting && preloadedPending?.redeemedCredential)) {
+      if (journal.phase === 'files_staged') {
+        journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
+          now: deps.now,
+          previous: journal,
+          serverId: existing.serverId,
+        });
+      }
+      journal = (await prepareServiceStartRequested(deps, journal, { startService: false })).journal;
+      return {
+        result: {
+          credential: existing,
+          disposition: 'run_runtime',
+          journal,
+          publisherTrustError,
+          ...ensureBootstrapPortForwardTrust(deps),
+        },
+      };
     }
-    // Re-running the downloaded installer means installing ITS bytes. Skipping
-    // that is how an enrolled machine whose stable image had drifted became
-    // permanently un-installable: staging was never reached, and the receipt
-    // check downstream refused every attempt with nothing left to try. Only the
-    // installer does this; the service must never rewrite the image it is
-    // executing from.
-    if (!stableRuntime) journal = await restageFromInstallerPackage(deps, journal);
-    journal = await ensureServiceStartRequested(deps, journal, { startService: !stableRuntime });
-    return {
-      credential: existing,
-      disposition: stableRuntime ? 'run_runtime' : 'handoff_complete',
-      journal,
-      publisherTrustError,
-    };
+
+    let source: VerifiedEnrollmentSource | null = null;
+    try {
+      let activePending = preloadedPending ?? (await deps.loadPendingReenrollment?.()) ?? null;
+      source = await deps.openVerifiedEnrollmentSource(deps.sourceExecutablePath);
+      const resolved = await resolveEnrollmentSource(deps, source);
+      const runningFromStagedPath = await isRunningFromStagedExecutablePath(deps);
+      const bloblessServiceRecovery = runningFromStagedPath || stableRuntime;
+      const targetOrigin = resolved ? normalizeServerOriginForCompare(resolved.blob.serverUrl) : null;
+      const enrollTokenHash = resolved ? hashEnrollmentToken(resolved.blob.enrollToken) : null;
+      const pendingCommittedMatchesExisting = Boolean(
+        activePending?.redeemedCredential
+        && existing.serverId === activePending.redeemedCredential.serverId
+        && existing.token === activePending.redeemedCredential.token,
+      );
+      const pendingMatchesPrevious = Boolean(
+        activePending?.redeemedCredential
+        && activePending.previousServerId !== undefined
+        && existing.serverId === activePending.previousServerId
+        && (
+          activePending.previousServerUrl === undefined
+          || normalizeServerOriginForCompare(activePending.previousServerUrl)
+            === normalizeServerOriginForCompare(existing.serverUrl)
+        ),
+      );
+      const pendingMatchesResolved = Boolean(
+        activePending
+        && resolved
+        && activePending.targetOrigin === targetOrigin
+        && activePending.enrollTokenHash === enrollTokenHash
+        && normalizeControlledNodeAbiProfile(activePending.abiProfile) === abiProfile,
+      );
+      if (activePending?.redeemedCredential && (pendingCommittedMatchesExisting || pendingMatchesPrevious || pendingMatchesResolved)) {
+        if (!resolved) {
+          return await commitPendingReenrollment(
+            deps,
+            journal,
+            existing,
+            activePending,
+            activePending.redeemedCredential,
+            null,
+            null,
+            publisherTrustError,
+            bloblessServiceRecovery
+              ? { startService: false, disposition: 'run_runtime' }
+              : { startService: true, disposition: 'handoff_complete' },
+          );
+        }
+        if (targetOrigin === activePending.targetOrigin) {
+          return await commitPendingReenrollment(
+            deps,
+            journal,
+            existing,
+            activePending,
+            activePending.redeemedCredential,
+            resolved,
+            source,
+            publisherTrustError,
+            { startService: true, disposition: 'handoff_complete' },
+          );
+        }
+        const finalized = await commitPendingReenrollment(
+          deps,
+          journal,
+          existing,
+          activePending,
+          activePending.redeemedCredential,
+          null,
+          null,
+          publisherTrustError,
+          { startService: false, disposition: 'handoff_complete' },
+        );
+        existing = finalized.result.credential!;
+        journal = finalized.result.journal;
+        activePending = null;
+      }
+      if (!resolved && bloblessServiceRecovery) {
+        if (journal.phase === 'files_staged') {
+          journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
+            now: deps.now,
+            previous: journal,
+            serverId: existing.serverId,
+          });
+        }
+        journal = (await prepareServiceStartRequested(deps, journal, { startService: false })).journal;
+        return {
+          result: {
+            credential: existing,
+            disposition: 'run_runtime',
+            journal,
+            publisherTrustError,
+            ...ensureBootstrapPortForwardTrust(deps),
+          },
+        };
+      }
+      if (resolved
+        && activePending
+        && !activePending.redeemedCredential
+        && activePending.targetOrigin === targetOrigin
+        && activePending.enrollTokenHash !== enrollTokenHash
+        && normalizeControlledNodeAbiProfile(activePending.abiProfile) === abiProfile
+        && activePending.pendingBlob) {
+        deps.warn('controlled node resolving prior interrupted re-enrollment request before consuming new enrollment ticket');
+        try {
+          const recoveredCred = await deps.redeemEnrollmentV2(activePending.pendingBlob, activePending.identity);
+          const recoveredPending: PendingReenrollmentRecord = {
+            ...activePending,
+            redeemedCredential: recoveredCred,
+            pendingBlob: undefined,
+          };
+          await deps.persistPendingReenrollment?.(recoveredPending);
+          return await commitPendingReenrollment(
+            deps,
+            journal,
+            existing,
+            recoveredPending,
+            recoveredCred,
+            resolved,
+            source,
+            publisherTrustError,
+            { startService: true, disposition: 'handoff_complete' },
+          );
+        } catch (err) {
+          if (!isDefinitiveRedeemRejection(err)) {
+            throw err;
+          }
+          deps.warn('prior pending enrollment ticket definitively rejected; proceeding with new enrollment ticket');
+          await deps.removePendingReenrollment?.();
+          activePending = null;
+        }
+      }
+      if (resolved) {
+        const serverUrlChanged = normalizeServerOriginForCompare(existing.serverUrl) !== targetOrigin;
+        let shouldReenroll = serverUrlChanged || (pendingMatchesResolved && !activePending?.redeemedCredential);
+        if (serverUrlChanged) {
+          deps.warn('controlled node enrollment serverUrl differs from existing credential; re-enrolling with fresh install identity');
+        } else if (shouldReenroll) {
+          deps.warn('controlled node resuming pending re-enrollment with durable install identity');
+        } else if (deps.probeExistingCredential) {
+          const probeStatus = await deps.probeExistingCredential(existing);
+          if (probeStatus === 'revoked') {
+            shouldReenroll = true;
+            deps.warn('controlled node existing credential was revoked on server; re-enrolling with fresh install identity');
+          }
+        }
+        if (shouldReenroll) {
+          return await reenrollExistingInstallation(
+            deps,
+            journal,
+            existing,
+            resolved,
+            source,
+            abiProfile,
+            activePending,
+            publisherTrustError,
+          );
+        }
+      }
+      if (journal.phase === 'files_staged') {
+        journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
+          now: deps.now,
+          previous: journal,
+          serverId: existing.serverId,
+        });
+      }
+      if (resolved) {
+        journal = await restageWithResolvedSource(deps, journal, resolved, source);
+      }
+      const serviceStep = await prepareServiceStartRequested(deps, journal, { startService: true });
+      journal = serviceStep.journal;
+      return {
+        result: {
+          credential: existing,
+          disposition: 'handoff_complete',
+          journal,
+          publisherTrustError,
+          ...ensureBootstrapPortForwardTrust(deps),
+        },
+        ...(serviceStep.deferredStartReceipt ? { deferredStartReceipt: serviceStep.deferredStartReceipt } : {}),
+      };
+    } finally {
+      if (source) await source.close().catch(() => {});
+    }
   }
 
   let source: VerifiedEnrollmentSource | null = null;
@@ -899,9 +1767,11 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
         throw new Error('controlled node is enrolled but enrollment blob is unavailable; manual recovery required');
       }
       return {
-        credential: null,
-        disposition: 'pending_setup',
-        journal,
+        result: {
+          credential: null,
+          disposition: 'pending_setup',
+          journal,
+        },
       };
     }
 
@@ -914,10 +1784,15 @@ export async function bootstrapControlledNodeWithDisposition(deps: ControlledNod
     const enrolled = await ensureEnrolled(deps, journal, resolved.blob, identity);
     journal = enrolled.journal;
     const credential = enrolled.credential;
+    const pfTrust = ensureBootstrapPortForwardTrust(deps);
 
-    journal = await ensureServiceStartRequested(deps, journal);
+    const serviceStep = await prepareServiceStartRequested(deps, journal, { startService: true });
+    journal = serviceStep.journal;
 
-    return { credential, disposition: 'handoff_complete', journal, publisherTrustError };
+    return {
+      result: { credential, disposition: 'handoff_complete', journal, publisherTrustError, ...pfTrust },
+      ...(serviceStep.deferredStartReceipt ? { deferredStartReceipt: serviceStep.deferredStartReceipt } : {}),
+    };
   } finally {
     if (source) await source.close().catch(() => {});
   }

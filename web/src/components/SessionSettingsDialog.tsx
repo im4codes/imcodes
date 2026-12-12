@@ -7,13 +7,14 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { patchSession, patchSubSession } from '../api.js';
+import { formatCodexPresetError } from './cc-preset-form.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
 import type { WsClient } from '../ws-client.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, TRANSPORT_SESSION_AGENT_TYPES, getSessionRuntimeType, type SessionAgentType } from '@shared/agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '@shared/agy-agent.js';
 import { DAEMON_USER_NOTICE_CODE } from '@shared/daemon-user-notices.js';
 import { loadAgyModelPreference, saveAgyModelPreference } from '../agy-model-preference.js';
 import { isDelegationReplyCapableAgentType } from '@shared/agent-delegation.js';
@@ -26,6 +27,7 @@ import {
   buildTransportConfigWithSupervision,
   hasInvalidSessionSupervisionSnapshot,
   isSupportedSupervisionBackend,
+  type SupervisionSupportedBackend,
   normalizeSupervisorDefaultConfig,
   readSupervisionSnapshotFromTransportConfig,
   resolveSupervisionAuditBlockingSeverities,
@@ -54,10 +56,11 @@ import {
 import {
   type SessionSettingsOpenIntent,
 } from '../session-settings-open-intent.js';
-import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, mergeModelSuggestions } from '../../../src/shared/models/options.js';
+import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
 interface Props {
   serverId: string;
@@ -150,7 +153,7 @@ type SupervisionRuntimeDraft = {
   executionPools?: SupervisionExecutionPoolsConfig;
 };
 
-function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SharedContextRuntimeBackend): string {
+function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SupervisionSupportedBackend): string {
   return t({
     'claude-code-sdk': 'session.agentType.claude_code_sdk',
     'codex-sdk': 'session.agentType.codex_sdk',
@@ -521,6 +524,13 @@ export function SessionSettingsDialog({
   onSaved,
 }: Props) {
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const effectiveSurface = nonDeveloperMode && surface !== 'supervision' ? 'session' : surface;
+  useEffect(() => {
+    if (nonDeveloperMode && surface === 'supervision') {
+      onClose();
+    }
+  }, [nonDeveloperMode, onClose, surface]);
   const isMainSession = !subSessionId && !parentSession;
   const hasPersistedSupervision = useMemo(() => !!(transportConfig && typeof transportConfig === 'object' && transportConfig.supervision), [transportConfig]);
   const hasInvalidPersistedSupervision = useMemo(
@@ -573,12 +583,12 @@ export function SessionSettingsDialog({
   }, [sessionName, subSessionId, type]);
 
   const providerDefaultModel = (nextType: string): string | null => {
-    if (nextType === 'claude-code') return CLAUDE_CODE_MODEL_IDS[0] ?? null;
+    if (nextType === 'claude-code') return DEFAULT_CLAUDE_CODE_MODEL_ID;
     if (nextType === 'codex') return CODEX_MODEL_IDS[0] ?? null;
     if (nextType === 'qwen') return getKnownQwenModelOptions()[0]?.id ?? null;
     const catalog = readCachedTransportModels(`${sessionName.trim()}\0${nextType}\0`, nextType);
     if (nextType === AGY_SDK_PROVIDER_ID) {
-      const stored = loadAgyModelPreference();
+      const stored = sanitizeAgyStartupModel(loadAgyModelPreference());
       if (stored && (!catalog?.models.length || catalog.models.some((model) => model.id === stored))) {
         return stored;
       }
@@ -790,18 +800,18 @@ export function SessionSettingsDialog({
     && !supervisorDefaultsPref.loading
     && supervisorDefaultsPref.error != null;
 
-  const authoritativeSupervisorDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
-    if (!supervisorDefaultsLoadedOk) return null;
-    return normalizeSupervisorDefaultConfig(supervisorDefaultsPref.value);
-  }, [supervisorDefaultsLoadedOk, supervisorDefaultsPref.value]);
-
   const [editedExecutionPools, setEditedExecutionPools] = useState<{
     scopeKey: string;
     pools: SupervisionExecutionPoolsConfig;
   } | null>(null);
+  const [editedDeviceOverride, setEditedDeviceOverride] = useState<{
+    scopeKey: string;
+    enabled: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
+    setEditedDeviceOverride((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setError('');
   }, [defaultsScopeKey]);
 
@@ -809,8 +819,29 @@ export function SessionSettingsDialog({
     ? editedExecutionPools.pools
     : null;
 
+  const serverDeviceOverrideEnabled = supervisorDefaultsLoadedOk && supervisorDefaultsPref.deviceOverrideEnabled;
+  const activeDeviceOverrideEnabled = editedDeviceOverride?.scopeKey === defaultsScopeKey
+    ? editedDeviceOverride.enabled
+    : serverDeviceOverrideEnabled;
+  const canEditAccountDefaults = !supervisorDefaultsLoadedOk || supervisorDefaultsPref.canEditAccountDefaults;
+  const accountDefaultsReadOnly = !activeDeviceOverrideEnabled && !canEditAccountDefaults;
+
+  const authoritativeScopeDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
+    if (!supervisorDefaultsLoadedOk) return null;
+    const scopedConfig = activeDeviceOverrideEnabled
+      ? (supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value)
+      : supervisorDefaultsPref.accountDefaults;
+    return normalizeSupervisorDefaultConfig(scopedConfig);
+  }, [
+    activeDeviceOverrideEnabled,
+    supervisorDefaultsLoadedOk,
+    supervisorDefaultsPref.accountDefaults,
+    supervisorDefaultsPref.deviceDefaults,
+    supervisorDefaultsPref.value,
+  ]);
+
   const updateExecutionPoolsFromUser = (executionPools: SupervisionExecutionPoolsConfig): void => {
-    if (!canControlAutomaticSupervision) return;
+    if (!canControlAutomaticSupervision || accountDefaultsReadOnly) return;
     setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: executionPools });
   };
 
@@ -844,7 +875,7 @@ export function SessionSettingsDialog({
   }), [executionPoolParentSession, executionPoolSessions, sessionName]);
   const brainExecutionModel = resolvePeerAuditNormalizedModelId({ activeModel, requestedModel });
   const rawExecutionPools = activeEditedExecutionPools
-    ?? authoritativeSupervisorDefaults?.executionPools
+    ?? authoritativeScopeDefaults?.executionPools
     ?? normalizeSupervisionExecutionPools(undefined);
   const supervisorDefaultsExecutionPools = useMemo(() => withBrainPrimaryPoolDefault({
     pools: rawExecutionPools,
@@ -854,28 +885,41 @@ export function SessionSettingsDialog({
     brainModel: brainExecutionModel,
   }), [brainExecutionModel, parentSession, rawExecutionPools, type]);
 
+  const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
+    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving) return;
+    setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    if (nextEnabled) {
+      const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
+        ?? supervisorDefaultsExecutionPools;
+      setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
+    } else {
+      setEditedExecutionPools(null);
+    }
+  };
+
   const draftSupervisorDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
-    if (!authoritativeSupervisorDefaults) return null;
+    if (!authoritativeScopeDefaults) return null;
     return {
-      ...authoritativeSupervisorDefaults,
+      ...authoritativeScopeDefaults,
       executionPools: supervisorDefaultsExecutionPools,
     };
-  }, [authoritativeSupervisorDefaults, supervisorDefaultsExecutionPools]);
+  }, [authoritativeScopeDefaults, supervisorDefaultsExecutionPools]);
 
   const nextTransportConfig = useMemo(() => {
     if (!canControlAutomaticSupervision) return transportConfig ?? null;
-    // Strip legacy manual-auditor target fields while transparently preserving
-    // hidden legacy snapshot fields (mode, pairEngine, runtime, limits, etc.).
+    // Strip legacy manual-auditor target fields and any Non-Developer quick override
+    // while transparently preserving Developer snapshot fields (mode, pairEngine, runtime, limits, etc.).
     const {
       auditTargetSessionName: _legacyTarget,
       auditTargetFingerprint: _legacyFingerprint,
       peerAuditPromptVersion: _legacyPeerPrompt,
       auditMode: _legacyAuditMode,
+      nonDeveloperAutoCollaboration: _nonDevIntent,
       ...preservedSupervision
     } = supervision;
     // Never replace persisted session pools with an unhydrated fallback while
     // account defaults are still pending or failed and the user hasn't edited pools.
-    const resolvedSessionExecutionPools = (activeEditedExecutionPools !== null || authoritativeSupervisorDefaults !== null)
+    const resolvedSessionExecutionPools = (activeEditedExecutionPools !== null || authoritativeScopeDefaults !== null)
       ? supervisorDefaultsExecutionPools
       : preservedSupervision.executionPools;
     return buildTransportConfigWithSupervision(transportConfig, {
@@ -891,7 +935,7 @@ export function SessionSettingsDialog({
     });
   }, [
     activeEditedExecutionPools,
-    authoritativeSupervisorDefaults,
+    authoritativeScopeDefaults,
     canControlAutomaticSupervision,
     isMainSession,
     supervision,
@@ -919,19 +963,35 @@ export function SessionSettingsDialog({
     type,
   ]);
 
+  const deviceOverrideChanged = supervisorDefaultsLoadedOk
+    && activeDeviceOverrideEnabled !== serverDeviceOverrideEnabled;
+  const disablingOverrideWithoutAccountEdit = deviceOverrideChanged
+    && !activeDeviceOverrideEnabled
+    && activeEditedExecutionPools === null;
+
   const hasGlobalDefaultsChanges = useMemo(() => {
-    if (!authoritativeSupervisorDefaults || !draftSupervisorDefaults) return false;
-    return JSON.stringify(draftSupervisorDefaults) !== JSON.stringify(authoritativeSupervisorDefaults);
-  }, [authoritativeSupervisorDefaults, draftSupervisorDefaults]);
+    if (!supervisorDefaultsLoadedOk) return false;
+    if (deviceOverrideChanged) return true;
+    if (accountDefaultsReadOnly) return false;
+    if (!authoritativeScopeDefaults || !draftSupervisorDefaults) return false;
+    return JSON.stringify(draftSupervisorDefaults) !== JSON.stringify(authoritativeScopeDefaults);
+  }, [
+    accountDefaultsReadOnly,
+    authoritativeScopeDefaults,
+    deviceOverrideChanged,
+    draftSupervisorDefaults,
+    supervisorDefaultsLoadedOk,
+  ]);
 
   const globalDefaultsSaveBlocked = isSupportedTransport
     && canControlAutomaticSupervision
-    && surface !== 'session'
-    && activeEditedExecutionPools !== null
+    && !nonDeveloperMode
+    && effectiveSurface !== 'session'
+    && (activeEditedExecutionPools !== null || editedDeviceOverride?.scopeKey === defaultsScopeKey)
     && !supervisorDefaultsLoadedOk;
 
   const hasChanges = hasSessionChanges
-    || (surface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
+    || (!nonDeveloperMode && effectiveSurface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
 
   const renderTypeLabel = (value: string): string => {
     switch (value) {
@@ -966,14 +1026,24 @@ export function SessionSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      if (canControlAutomaticSupervision && surface !== 'session' && hasGlobalDefaultsChanges) {
-        if (!draftSupervisorDefaults) {
-          throw new Error(t('session.supervision.defaultsLoadFailed'));
+      if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
+        if (disablingOverrideWithoutAccountEdit) {
+          await supervisorDefaultsPref.saveState(null, {
+            deviceOverrideEnabled: false,
+            ...(canEditAccountDefaults ? { scope: 'account' } : {}),
+          });
+        } else {
+          if (!draftSupervisorDefaults) {
+            throw new Error(t('session.supervision.defaultsLoadFailed'));
+          }
+          await supervisorDefaultsPref.save(draftSupervisorDefaults, {
+            deviceOverrideEnabled: activeDeviceOverrideEnabled,
+            scope: activeDeviceOverrideEnabled ? 'device' : 'account',
+          });
         }
-        await supervisorDefaultsPref.save(draftSupervisorDefaults);
       }
 
-      const providerChanged = surface === 'session' && agentType !== type;
+      const providerChanged = surface !== 'supervision' && agentType !== type;
       const nextProviderModel = providerChanged
         ? (providerModelManuallySelectedRef.current ? sessionModel.trim() || null : providerDefaultModel(agentType))
         : null;
@@ -1029,7 +1099,7 @@ export function SessionSettingsDialog({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatCodexPresetError(err, t, err instanceof Error ? err.message : String(err)));
     } finally {
       setSaving(false);
     }
@@ -1037,9 +1107,15 @@ export function SessionSettingsDialog({
 
   const globalDefaultsValid = useMemo(() => {
     if (!isSupportedTransport) return true;
+    if (accountDefaultsReadOnly || disablingOverrideWithoutAccountEdit) return true;
     return supervisorDefaultsExecutionPools.state === 'configured'
       && supervisorDefaultsExecutionPools.primaryDevelopmentPool.configs.length > 0;
-  }, [isSupportedTransport, supervisorDefaultsExecutionPools]);
+  }, [
+    accountDefaultsReadOnly,
+    disablingOverrideWithoutAccountEdit,
+    isSupportedTransport,
+    supervisorDefaultsExecutionPools,
+  ]);
 
   const supervisionPanel = isSupportedTransport ? (
     <div class="session-settings-supervision-panel">
@@ -1048,9 +1124,36 @@ export function SessionSettingsDialog({
           {t('session.supervision.globalDefaultsTitle')}
         </div>
 
+        {canControlAutomaticSupervision && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: '#cbd5e1', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+              <input
+                type="checkbox"
+                data-testid="device-override-toggle"
+                checked={activeDeviceOverrideEnabled}
+                disabled={saving || !supervisorDefaultsLoadedOk}
+                onChange={(e) => {
+                  const nextEnabled = (e.target as HTMLInputElement).checked;
+                  handleToggleDeviceOverride(nextEnabled);
+                }}
+              />
+              <span>
+                <span>{t('session.supervision.deviceOverrideToggle')}</span>
+                <div class="session-settings-field-help" style={{ marginTop: 2 }}>
+                  {activeDeviceOverrideEnabled
+                    ? t('session.supervision.deviceOverrideHelpActive')
+                    : (canEditAccountDefaults
+                      ? t('session.supervision.deviceOverrideHelpInactive')
+                      : t('session.supervision.deviceOverrideHelpParticipant'))}
+                </div>
+              </span>
+            </label>
+          </div>
+        )}
+
         <SupervisionExecutionPoolsEditor
           t={t}
-          saving={saving || !canControlAutomaticSupervision}
+          saving={saving || !canControlAutomaticSupervision || accountDefaultsReadOnly}
           pools={supervisorDefaultsExecutionPools}
           candidates={executionPoolCandidates}
           onAddPoolSession={onAddPoolSession}
@@ -1123,7 +1226,7 @@ export function SessionSettingsDialog({
               })}
               <div
                 data-testid="audit-non-finding-policy"
-                style={{ marginTop: 8, padding: '8px 10px', borderRadius: 6, background: '#0f172a', color: '#94a3b8', fontSize: 11, lineHeight: 1.5 }}
+                style={{ marginTop: 8, padding: '8px 10px', borderRadius: 6, background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.10)', color: '#94a3b8', fontSize: 11, lineHeight: 1.5 }}
               >
                 <strong style={{ color: '#cbd5e1' }}>{t('session.supervision.auditNonFindingTitle')}</strong>
                 <div>{t('session.supervision.auditNonFindingHelp')}</div>
@@ -1167,7 +1270,7 @@ export function SessionSettingsDialog({
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">
-            {surface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
+            {effectiveSurface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
           </span>
           <button
             type="button"
@@ -1181,7 +1284,9 @@ export function SessionSettingsDialog({
         </div>
 
         <div class="dialog-body session-settings-body">
-          {surface !== 'supervision' && <>
+          {effectiveSurface !== 'supervision' && <>
+          {!nonDeveloperMode && (
+          <>
           {/* Type */}
           <div class="session-settings-field">
             <div class="session-settings-label">{t('session.type')}</div>
@@ -1194,9 +1299,12 @@ export function SessionSettingsDialog({
               style={{ width: '100%' }}
               disabled={saving}
             >
-              {SESSION_AGENT_TYPES.filter((value) => isSessionAgentTypeSelectable(value) || value === agentType).map((value) => (
-                <option key={value} value={value} disabled={!isSessionAgentTypeSelectable(value)} hidden={!isSessionAgentTypeSelectable(value)}>{renderTypeLabel(value)}</option>
-              ))}
+              {SESSION_AGENT_TYPES.filter((value) => isSessionAgentTypeSelectable(value) || value === agentType).map((value) => {
+                const optionDisabled = !isSessionAgentTypeSelectable(value);
+                return (
+                  <option key={value} value={value} disabled={optionDisabled} hidden={optionDisabled}>{renderTypeLabel(value)}</option>
+                );
+              })}
               {agentType && !(SESSION_AGENT_TYPES as readonly string[]).includes(agentType) && (
                 <option key={agentType} value={agentType} disabled hidden>{renderTypeLabel(agentType)}</option>
               )}
@@ -1209,6 +1317,8 @@ export function SessionSettingsDialog({
               <div class="session-settings-label">{t('session.parentSession')}</div>
               <div class="session-settings-readonly">{parentSession}</div>
             </div>
+          )}
+          </>
           )}
 
           {/* Label */}
@@ -1237,14 +1347,16 @@ export function SessionSettingsDialog({
             />
           </div>
 
-          <SessionIdentityTabs
-            serverId={serverId}
-            sessionName={sessionName}
-            projectKey={projectKey}
-            pairTaskId={pairTaskId}
-            ws={ws}
-            disabled={saving}
-          />
+          {!nonDeveloperMode && (
+            <SessionIdentityTabs
+              serverId={serverId}
+              sessionName={sessionName}
+              projectKey={projectKey}
+              pairTaskId={pairTaskId}
+              ws={ws}
+              disabled={saving}
+            />
+          )}
 
           <div class="session-settings-field" data-testid="session-model-settings">
             <div class="session-settings-label">{t('session.modelSettings.label')}</div>
@@ -1316,21 +1428,22 @@ export function SessionSettingsDialog({
             )}
           </div>
 
-          {/* Working directory */}
-          <div class="session-settings-field">
-            <div class="session-settings-label">{t('session.workingDir')}</div>
-            <input
-              class="input"
-              value={initCwd}
-              style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
-              disabled
-              readOnly
-              placeholder={t('session.workingDirPlaceholder')}
-            />
-          </div>
+          {!nonDeveloperMode && (
+            <div class="session-settings-field">
+              <div class="session-settings-label">{t('session.workingDir')}</div>
+              <input
+                class="input"
+                value={initCwd}
+                style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
+                disabled
+                readOnly
+                placeholder={t('session.workingDirPlaceholder')}
+              />
+            </div>
+          )}
           </>}
 
-          {surface !== 'session' && <div class="session-settings-section">
+          {!nonDeveloperMode && effectiveSurface !== 'session' && <div class="session-settings-section">
             <div class="session-settings-section-title">{t('session.supervision.title')}</div>
             {supervisionPanel}
           </div>}
@@ -1340,13 +1453,14 @@ export function SessionSettingsDialog({
 
         <div class="dialog-footer session-settings-footer">
           <button type="button" class="btn btn-secondary" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
-          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (surface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
+          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (!nonDeveloperMode && effectiveSurface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
             {saving ? t('common.loading') : t('common.save')}
           </button>
         </div>
       </div>
     </div>
   );
+  if (nonDeveloperMode && surface === 'supervision') return null;
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 

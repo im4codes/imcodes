@@ -82,6 +82,8 @@ interface MemSummaryRow {
   auditor_model?: string | null;
   auditor: string | null;
   live_summary: string | null;
+  last_audit_json?: string | null;
+  scheduling_json?: string | null;
   is_terminal: boolean;
   needs_attention: boolean;
   started_at?: number | null;
@@ -150,6 +152,16 @@ class InMemoryGlobalTaskDb {
           return [...this.summaries.values()]
             .filter((r) => serverIds.has(r.server_id) && !r.is_terminal)
             .sort((a, b) => b.updated_at - a.updated_at) as unknown as T[];
+        }
+
+        if (norm.includes('select server_id, task_id, status from global_task_pair_summaries')) {
+          const inMatches = [...norm.matchAll(/in \(([^)]+)\)/g)];
+          const srvArgCount = inMatches[0]?.[1]?.split(',').length ?? 0;
+          const serverIds = new Set(params.slice(0, srvArgCount).map(String));
+          const taskIds = new Set(params.slice(srvArgCount).map(String));
+          return [...this.summaries.values()]
+            .filter((r) => serverIds.has(r.server_id) && taskIds.has(r.task_id))
+            .map((r) => ({ server_id: r.server_id, task_id: r.task_id, status: r.status })) as unknown as T[];
         }
 
         if (norm.includes('from global_task_pair_summaries') && norm.includes("status = 'done'")) {
@@ -236,6 +248,9 @@ class InMemoryGlobalTaskDb {
             endedAt,
             executorModel,
             auditorModel,
+            lastAuditParam,
+            schedulingParam,
+            hasChecklistParam,
           ] = params;
 
           const key = this.summaryKey(String(serverId), String(taskId));
@@ -254,7 +269,12 @@ class InMemoryGlobalTaskDb {
           const sAuditor = String(auditor ?? '') || null;
           const sExecModel = String(executorModel ?? '') || null;
           const sAuditModel = (sAuditor === 'none' || sAuditor === '__none__') ? null : (String(auditorModel ?? '') || null);
-          const sLive = String(liveSummary ?? '') || null;
+          const rawLiveParam = String(liveSummary ?? '');
+          const sLive = (rawLiveParam === '' || rawLiveParam === '__NULL__') ? null : rawLiveParam;
+          const rawLastAuditParam = String(lastAuditParam ?? '');
+          const sLastAudit = (rawLastAuditParam === '' || rawLastAuditParam === '__NULL__') ? null : rawLastAuditParam;
+          const rawSchedulingParam = String(schedulingParam ?? '');
+          const sScheduling = (rawSchedulingParam === '' || rawSchedulingParam === '__NULL__') ? null : rawSchedulingParam;
           const bTerminal = Boolean(isTerminal);
           const bAttention = Boolean(needsAttention);
           const nCreated = Number(createdAt ?? 0);
@@ -282,6 +302,8 @@ class InMemoryGlobalTaskDb {
               auditor_model: sAuditModel,
               auditor: sAuditor,
               live_summary: sLive,
+              last_audit_json: sLastAudit,
+              scheduling_json: sScheduling,
               is_terminal: bTerminal,
               needs_attention: bAttention,
               started_at: nStarted,
@@ -291,6 +313,9 @@ class InMemoryGlobalTaskDb {
             });
           } else {
             const isNewerOrEqual = nUpdated >= existing.updated_at;
+            const isChecklistAuthoritative = hasChecklistParam !== undefined
+              ? Number(hasChecklistParam) === 1
+              : nTotal > 0;
             this.summaries.set(key, {
               server_id: String(serverId),
               task_id: String(taskId),
@@ -301,15 +326,31 @@ class InMemoryGlobalTaskDb {
               status: isNewerOrEqual ? String(status) : existing.status,
               flags_json: isNewerOrEqual && sFlags !== '' ? sFlags : existing.flags_json,
               round: isNewerOrEqual && (nRound > 0 || existing.round === 0) ? nRound : existing.round,
-              checklist_total: isNewerOrEqual && nTotal > 0 ? nTotal : existing.checklist_total,
-              checklist_implemented: isNewerOrEqual && nTotal > 0 ? nImpl : existing.checklist_implemented,
-              checklist_audited: isNewerOrEqual && nTotal > 0 ? nAudit : existing.checklist_audited,
+              checklist_total: isNewerOrEqual && isChecklistAuthoritative ? nTotal : existing.checklist_total,
+              checklist_implemented: isNewerOrEqual && isChecklistAuthoritative ? nImpl : existing.checklist_implemented,
+              checklist_audited: isNewerOrEqual && isChecklistAuthoritative ? nAudit : existing.checklist_audited,
               executor_label: sExecLabel ?? existing.executor_label,
               auditor_label: sAuditLabel ?? existing.auditor_label,
               executor_model: sExecModel ?? existing.executor_model ?? null,
               auditor_model: (sAuditor === 'none' || sAuditor === '__none__') ? null : (sAuditModel ?? existing.auditor_model ?? null),
               auditor: sAuditor ?? existing.auditor,
-              live_summary: isNewerOrEqual ? (sLive ?? existing.live_summary) : existing.live_summary,
+              live_summary: !isNewerOrEqual
+                ? existing.live_summary
+                : (rawLiveParam === '__NULL__'
+                  ? null
+                  : (rawLiveParam !== '' ? rawLiveParam : existing.live_summary)),
+              last_audit_json: !isNewerOrEqual
+                ? (existing.last_audit_json ?? null)
+                : (rawLastAuditParam === '__NULL__'
+                  ? null
+                  : (rawLastAuditParam !== '' ? rawLastAuditParam : (existing.last_audit_json ?? null))),
+              scheduling_json: !isNewerOrEqual
+                ? (existing.scheduling_json ?? null)
+                : (bTerminal
+                  ? null
+                  : (rawSchedulingParam === '__NULL__'
+                    ? null
+                    : (rawSchedulingParam !== '' ? rawSchedulingParam : (existing.scheduling_json ?? null)))),
               is_terminal: isNewerOrEqual ? bTerminal : existing.is_terminal,
               needs_attention: !isNewerOrEqual
                 ? existing.needs_attention
@@ -1711,5 +1752,1240 @@ describe('global-task-mode server engine', () => {
     });
     expect(cleared?.executorModel).toBe('claude-opus-4-6-high');
     expect(cleared?.auditorModel).toBeUndefined();
+  });
+
+  it('persists compact lastAudit via last_audit_json, preserves on partial updates, clears on null, and reloads on PG notify envelope', async () => {
+    const now = Date.now();
+    const audit = {
+      verb: 'REWORK' as const,
+      round: 4,
+      counts: { p0: 3, p1: 1, p2: 0, p3: 0, p4: 0 },
+      blocking: ['P0'],
+      blockingCount: 3,
+      findingsCount: 4,
+      summary: '3 P0 defects need fixes.',
+    };
+
+    const saved = await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_audit_db',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'Audit persistence',
+      status: 'rework',
+      round: 4,
+      lastAudit: audit,
+      createdAt: now - 5_000,
+      updatedAt: now - 4_000,
+    });
+    expect(saved?.lastAudit).toEqual(audit);
+
+    // Partial update (e.g. /close or non-verdict event with lastAudit omitted) preserves lastAudit
+    const partial = await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_audit_db',
+      status: 'working',
+      updatedAt: now - 3_000,
+    });
+    expect(partial?.lastAudit).toEqual(audit);
+
+    // Snapshot reload reads persisted lastAudit
+    const snap = await listGlobalTaskSnapshotForUser(db, 'user-a');
+    expect(snap.tasks.find((t) => t.taskId === 'tsk_audit_db')?.lastAudit).toEqual(audit);
+
+    // PG notify envelope carries IDs only and handleNotifyPayload re-fetches full row with lastAudit
+    const testHub = new GlobalTaskHub();
+    await testHub.notifyTaskUpdated(db, 'srv-a', 'tsk_audit_db', saved!);
+    const notifyPayload = memDb.pgNotifies.at(-1)!.payload;
+    expect(Buffer.byteLength(notifyPayload, 'utf8')).toBeLessThan(200);
+    expect(JSON.parse(notifyPayload)).toMatchObject({ kind: 'task', serverId: 'srv-a', taskId: 'tsk_audit_db' });
+    await testHub.stop();
+
+    // Explicit null (e.g. NEXT_ROUND or fleet snapshot without verdict) clears lastAudit
+    const cleared = await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_audit_db',
+      status: 'working',
+      lastAudit: null,
+      updatedAt: now - 1_000,
+    });
+    expect(cleared?.lastAudit).toBeUndefined();
+  });
+
+  it('ignores rejected/held PASS events and unapplied NEXT_ROUND in bridge ingest while honoring applied PASS, fleet_snapshot, and applied NEXT_ROUND', async () => {
+    const bridge = new WsBridge('srv-a') as unknown as {
+      db: Database;
+      ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void>;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    const reworkAudit = {
+      verb: 'REWORK' as const,
+      round: 2,
+      counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+      blocking: ['P0'],
+      blockingCount: 1,
+      findingsCount: 1,
+      summary: 'One P0 remains in R2.',
+    };
+
+    // 1. Seed applied R2 REWORK via event
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 1000,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          projectName: 'imcodes',
+          title: 'Bridge Verdict Consistency',
+          verb: 'REWORK',
+          effect: 'verdict',
+          toStatus: 'rework',
+          round: 2,
+          lastAudit: reworkAudit,
+        },
+      },
+    });
+    let row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.lastAudit).toEqual(reworkAudit);
+
+    // 2. Rejected / held PASS event (effect=verdict_held or effect=recorded, or verdictJudgement=inconsistent) MUST NOT overwrite lastAudit or liveSummary
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2000,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'PASS',
+          effect: 'verdict_held',
+          verdictJudgement: 'inconsistent',
+          toStatus: 'in_audit',
+          round: 3,
+          noticeText: 'Bogus held PASS text',
+          lastAudit: { ...reworkAudit, verb: 'PASS', round: 3, blockingCount: 0, counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 } },
+        },
+      },
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2100,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'PASS',
+          effect: 'recorded',
+          toStatus: 'in_audit',
+          round: 3,
+          noticeText: 'Unauthorized PASS marker recorded only',
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.status).toBe('in_audit');
+    expect(row?.lastAudit).toEqual(reworkAudit);
+    expect(row?.liveSummary).toBe('One P0 remains in R2.');
+
+    // 3. Unapplied NEXT_ROUND (effect=recorded) MUST NOT clear lastAudit
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2200,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'NEXT_ROUND',
+          effect: 'recorded',
+          toStatus: 'in_audit',
+          round: 3,
+          lastAudit: null,
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.lastAudit).toEqual(reworkAudit);
+
+    // 4. Legacy daemon bare PASS without payload.lastAudit MUST NOT fabricate Passed
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2300,
+        payload: {
+          taskId: 'tsk_legacy_bare',
+          projectName: 'imcodes',
+          title: 'Legacy Bare Event',
+          verb: 'PASS',
+          effect: 'verdict',
+          toStatus: 'passed',
+          round: 1,
+          noticeText: 'Legacy daemon plain PASS summary.',
+        },
+      },
+    });
+    const legacyRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_legacy_bare');
+    expect(legacyRow?.lastAudit).toBeUndefined();
+    expect(legacyRow?.liveSummary).toBe('Legacy daemon plain PASS summary.');
+
+    // 5. Applied PASS event + matching fleet_snapshot update consistently to Passed
+    const passAudit = {
+      verb: 'PASS' as const,
+      round: 3,
+      counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+      blocking: ['P0'],
+      blockingCount: 0,
+      findingsCount: 0,
+      summary: 'Clean R3 PASS.',
+    };
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 3000,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'PASS',
+          effect: 'verdict',
+          verdictJudgement: 'consistent',
+          toStatus: 'passed',
+          round: 3,
+          lastAudit: passAudit,
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.status).toBe('passed');
+    expect(row?.lastAudit).toEqual(passAudit);
+
+    // 6. Applied NEXT_ROUND (effect=next_round, lastAudit=null) clears both lastAudit and stale audit liveSummary (so old PASS text does not resurrect)
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 4000,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'NEXT_ROUND',
+          effect: 'next_round',
+          toStatus: 'working',
+          round: 3,
+          lastAudit: null,
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.status).toBe('working');
+    expect(row?.lastAudit).toBeUndefined();
+    expect(row?.liveSummary).toBeUndefined();
+
+    // 6b. Real blocker (blockedNote) stays visible across reopened / NEXT_ROUND / fleet_snapshot without resurrecting old PASS text
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 4100,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'PASS',
+          effect: 'verdict',
+          verdictJudgement: 'consistent',
+          toStatus: 'passed',
+          round: 3,
+          lastAudit: passAudit,
+        },
+      },
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 4200,
+        payload: {
+          taskId: 'tsk_bridge_consistency',
+          verb: 'WORKING',
+          effect: 'reopened',
+          toStatus: 'working',
+          round: 3,
+          flags: ['blocked'],
+          blockedNote: 'SSH target unreachable on port 2222',
+          lastAudit: null,
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.lastAudit).toBeUndefined();
+    expect(row?.liveSummary).toBe('SSH target unreachable on port 2222');
+
+    // fleet_snapshot without verdict or blocker clears stale liveSummary
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_bridge_consistency',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Bridge Verdict Consistency',
+          status: 'working',
+          flags: [],
+          round: 3,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          createdAt: 1000,
+          updatedAt: 4500,
+        },
+      ],
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.lastAudit).toBeUndefined();
+    expect(row?.liveSummary).toBeUndefined();
+
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_bridge_consistency',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Bridge Verdict Consistency',
+          status: 'rework',
+          flags: [],
+          round: 4,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          lastAudit: { ...reworkAudit, round: 4, summary: 'R4 rework from fleet.' },
+          createdAt: 1000,
+          updatedAt: 5000,
+        },
+      ],
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_consistency');
+    expect(row?.lastAudit?.round).toBe(4);
+    expect(row?.lastAudit?.summary).toBe('R4 rework from fleet.');
+  });
+
+  it('persists, preserves across partial updates, and clears scheduling dependencies across bridge ingestion paths', async () => {
+    const db = memDb.asDatabase();
+    const bridge = new WsBridge('srv-a', 'user-a');
+
+    // 1. Timeline queued event with projectPairScheduling envelope persists scheduling & dependencyTitles
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2000,
+        payload: {
+          taskId: 'tsk_bridge_sched',
+          title: 'Dependent rollout',
+          toStatus: 'queued',
+          round: 0,
+          scheduling: {
+            epoch: 1,
+            manual: false,
+            dependsOn: [],
+            since: 2000,
+            writer: 'brain',
+            dependencyCount: 1,
+            details: {
+              brief: {
+                dependsOn: ['tsk_up_1'],
+                note: 'Waiting for migration pair',
+                dependencyTitles: {
+                  tsk_up_1: 'Run DB schema migration',
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    let row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_sched');
+    expect(row?.status).toBe('queued');
+    expect(row?.scheduling).toEqual({
+      dependsOn: ['tsk_up_1'],
+      dependencyTitles: { tsk_up_1: 'Run DB schema migration' },
+      note: 'Waiting for migration pair',
+    });
+
+    // 2. Partial queued timeline event without scheduling preserves stored scheduling_json
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 2500,
+        payload: {
+          taskId: 'tsk_bridge_sched',
+          verb: 'CHECK',
+          toStatus: 'queued',
+          round: 0,
+        },
+      },
+    });
+
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_sched');
+    expect(row?.scheduling).toEqual({
+      dependsOn: ['tsk_up_1'],
+      dependencyTitles: { tsk_up_1: 'Run DB schema migration' },
+      note: 'Waiting for migration pair',
+    });
+
+    // 3. Console task extractor also parses scheduling on queued/paused pairs
+    const consoleInput = (bridge as unknown as {
+      extractSummaryInputFromConsoleTask: (task: Record<string, unknown>, scope?: Record<string, unknown>) => unknown;
+    }).extractSummaryInputFromConsoleTask({
+      taskId: 'tsk_console_paused',
+      title: 'Console paused pair',
+      pair: {
+        status: 'paused',
+        brain: 'deck_proj_brain',
+        flags: [],
+        round: 1,
+        scheduling: {
+          manual: true,
+          dependsOn: ['tsk_up_2'],
+          dependencyTitles: { tsk_up_2: 'Warm cache' },
+          note: 'Paused during canary',
+        },
+        createdAt: 1000,
+        updatedAt: 3000,
+      },
+    }, { projectName: 'imcodes' }) as Parameters<typeof upsertGlobalTaskSummary>[1];
+
+    await upsertGlobalTaskSummary(db, consoleInput);
+    const pausedRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_console_paused');
+    expect(pausedRow?.scheduling).toEqual({
+      manual: true,
+      dependsOn: ['tsk_up_2'],
+      dependencyTitles: { tsk_up_2: 'Warm cache' },
+      note: 'Paused during canary',
+    });
+
+    // 4. Transition to working via timeline event or fleet_snapshot without scheduling clears it
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 3500,
+        payload: {
+          taskId: 'tsk_bridge_sched',
+          verb: 'STARTED',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    });
+    row = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_bridge_sched');
+    expect(row?.status).toBe('working');
+    expect(row?.scheduling).toBeUndefined();
+
+    // 5. Authoritative fleet_snapshot clears stale scheduling on queued pair when omitted (legacy daemon/unblocked)
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_console_paused',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Console paused pair',
+          status: 'queued',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: 1000,
+          updatedAt: 4000,
+        },
+      ],
+    });
+    const unblockedRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_console_paused');
+    expect(unblockedRow?.status).toBe('queued');
+    expect(unblockedRow?.scheduling).toBeUndefined();
+
+    // 6. Snapshot endpoint / query preserves scheduling on waiting pairs
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_console_paused',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Console paused pair',
+          status: 'queued',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_bridge_sched'],
+            dependencyTitles: { tsk_bridge_sched: 'Dependent rollout' },
+          },
+          createdAt: 1000,
+          updatedAt: 4500,
+        },
+      ],
+    });
+    const snapshot = await listGlobalTaskSnapshotForUser(db, 'user-a');
+    expect(snapshot.tasks.find((t) => t.taskId === 'tsk_console_paused')?.scheduling).toEqual({
+      dependsOn: ['tsk_bridge_sched'],
+      dependencyTitles: { tsk_bridge_sched: 'Dependent rollout' },
+    });
+
+    // 7. Orthogonal PAUSE/RESUME on an active `working` pair (fromStatus='working', toStatus='working')
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 5000,
+        payload: {
+          taskId: 'tsk_working_pause',
+          title: 'Active implementation paused mid-work',
+          verb: 'PAUSE',
+          effect: 'scheduled',
+          fromStatus: 'working',
+          toStatus: 'working',
+          round: 1,
+          scheduling: {
+            epoch: 2,
+            manual: true,
+            dependsOn: [],
+            since: 5000,
+            writer: 'deck_proj_brain',
+            note: 'Holding working pair for dependency decision',
+            dependencyCount: 0,
+            details: {
+              brief: {
+                dependsOn: [],
+                note: 'Holding working pair for dependency decision',
+              },
+            },
+          },
+        },
+      },
+    });
+
+    let workingPaused = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_working_pause');
+    expect(workingPaused?.status).toBe('working');
+    expect(workingPaused?.scheduling).toEqual({
+      manual: true,
+      note: 'Holding working pair for dependency decision',
+    });
+    expect((await listGlobalTaskSnapshotForUser(db, 'user-a')).tasks.find((t) => t.taskId === 'tsk_working_pause')?.scheduling).toEqual({
+      manual: true,
+      note: 'Holding working pair for dependency decision',
+    });
+
+    // Partial non-execution event (CHECK) without scheduling preserves active pause on `working`
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 5200,
+        payload: {
+          taskId: 'tsk_working_pause',
+          verb: 'CHECK',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    });
+    workingPaused = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_working_pause');
+    expect(workingPaused?.scheduling?.manual).toBe(true);
+
+    // RESUME event (`manual: false, dependsOn: []` even carrying leftover `note`) clears scheduling
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 5500,
+        payload: {
+          taskId: 'tsk_working_pause',
+          verb: 'RESUME',
+          effect: 'recorded',
+          fromStatus: 'working',
+          toStatus: 'working',
+          round: 1,
+          scheduling: {
+            epoch: 3,
+            manual: false,
+            dependsOn: [],
+            resumePending: true,
+            since: 5500,
+            writer: 'deck_proj_brain',
+            dependencyCount: 0,
+            details: {
+              brief: {
+                dependsOn: [],
+                note: 'Stale note should not survive empty wait',
+              },
+            },
+          },
+        },
+      },
+    });
+    workingPaused = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_working_pause');
+    expect(workingPaused?.status).toBe('working');
+    expect(workingPaused?.scheduling).toBeUndefined();
+
+    // Pause again via `in_audit` + fleet_snapshot, then clear via authoritative fleet_snapshot without scheduling
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_working_pause',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Active implementation paused mid-work',
+          status: 'in_audit',
+          flags: [],
+          round: 2,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_bridge_sched'],
+            dependencyTitles: { tsk_bridge_sched: 'Dependent rollout' },
+          },
+          createdAt: 4900,
+          updatedAt: 6000,
+        },
+      ],
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_working_pause'))?.scheduling).toEqual({
+      dependsOn: ['tsk_bridge_sched'],
+      dependencyTitles: { tsk_bridge_sched: 'Dependent rollout' },
+    });
+
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_working_pause',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Active implementation paused mid-work',
+          status: 'in_audit',
+          flags: [],
+          round: 2,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          createdAt: 4900,
+          updatedAt: 6500,
+        },
+      ],
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_working_pause'))?.scheduling).toBeUndefined();
+
+    // 8. Aged-out done dependency (outside 2d/50-row terminal window) keeps completedDepIds status fallback while terminal window stays bounded
+    const now = Date.now();
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_aged_done_a',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'Aged Done Upstream A',
+      status: 'done',
+      createdAt: now - (5 * 24 * 60 * 60 * 1000),
+      updatedAt: now - (5 * 24 * 60 * 60 * 1000),
+    });
+    // Force aged terminal row in summaries directly (beyond 2-day sync window) to simulate natural expiration from snapshot window
+    memDb.summaries.set('srv-a\u0000tsk_aged_done_a', {
+      server_id: 'srv-a',
+      task_id: 'tsk_aged_done_a',
+      project_name: 'imcodes',
+      brain_session: 'deck_proj_brain',
+      brain_label: 'Project Brain',
+      title: 'Aged Done Upstream A',
+      status: 'done',
+      flags_json: '[]',
+      round: 1,
+      checklist_total: 1,
+      checklist_implemented: 1,
+      checklist_audited: 1,
+      executor_label: null,
+      auditor_label: null,
+      executor_model: null,
+      auditor_model: null,
+      auditor: null,
+      live_summary: null,
+      last_audit_json: null,
+      scheduling_json: null,
+      is_terminal: true,
+      needs_attention: false,
+      started_at: now - (5 * 24 * 60 * 60 * 1000),
+      ended_at: now - (5 * 24 * 60 * 60 * 1000),
+      created_at: now - (5 * 24 * 60 * 60 * 1000),
+      updated_at: now - (5 * 24 * 60 * 60 * 1000),
+    });
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_pending_b',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Active Upstream B',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 10_000,
+          updatedAt: now - 5_000,
+        },
+        {
+          taskId: 'tsk_child_waiting_aged',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Long-waiting downstream child',
+          status: 'queued',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_aged_done_a', 'tsk_pending_b'],
+            // Omit completedDepIds here to also exercise server-side fallback from global_task_pair_summaries
+            dependencyTitles: {
+              tsk_aged_done_a: 'Aged Done Upstream A',
+              tsk_pending_b: 'Active Upstream B',
+            },
+          },
+          createdAt: now - 9_000,
+          updatedAt: now - 1_000,
+        },
+      ],
+    });
+
+    const agedSnapshot = await listGlobalTaskSnapshotForUser(db, 'user-a');
+    expect(agedSnapshot.tasks.find((t) => t.taskId === 'tsk_aged_done_a')).toBeUndefined();
+    expect(agedSnapshot.tasks.find((t) => t.taskId === 'tsk_child_waiting_aged')?.scheduling).toEqual({
+      dependsOn: ['tsk_aged_done_a', 'tsk_pending_b'],
+      completedDepIds: ['tsk_aged_done_a'],
+      dependencyTitles: {
+        tsk_aged_done_a: 'Aged Done Upstream A',
+        tsk_pending_b: 'Active Upstream B',
+      },
+    });
+
+    // Single-task read + PG notify UPSERT after a live child update (compatible old daemon without completedDepIds)
+    // must keep completedDepIds=['tsk_aged_done_a'] consistent with snapshot!
+    const receivedFrames: GlobalTaskServerFrame[] = [];
+    const hub = new GlobalTaskHub();
+    const subscriberWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { receivedFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await hub.handleConnection(subscriberWs, 'user-a', db);
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now + 100,
+        payload: {
+          taskId: 'tsk_child_waiting_aged',
+          title: 'Long-waiting downstream child (renamed)',
+          verb: 'CHECK',
+          toStatus: 'queued',
+          round: 0,
+        },
+      },
+    });
+    await hub.handleNotifyPayload(
+      JSON.stringify({ kind: 'task', serverId: 'srv-a', taskId: 'tsk_child_waiting_aged', ts: now + 100 }),
+      db,
+    );
+    const singleRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_child_waiting_aged');
+    expect(singleRow?.title).toBe('Long-waiting downstream child (renamed)');
+    expect(singleRow?.scheduling?.completedDepIds).toEqual(['tsk_aged_done_a']);
+    const upsertFrame = receivedFrames.find(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_child_waiting_aged',
+    );
+    expect(upsertFrame?.task.title).toBe('Long-waiting downstream child (renamed)');
+    expect(upsertFrame?.task.scheduling).toEqual({
+      dependsOn: ['tsk_aged_done_a', 'tsk_pending_b'],
+      completedDepIds: ['tsk_aged_done_a'],
+      dependencyTitles: {
+        tsk_aged_done_a: 'Aged Done Upstream A',
+        tsk_pending_b: 'Active Upstream B',
+      },
+    });
+
+    // Genuine RESUME/clear on the child still clears scheduling cleanly
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now + 200,
+        payload: {
+          taskId: 'tsk_child_waiting_aged',
+          verb: 'RESUME',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    });
+    await hub.handleNotifyPayload(
+      JSON.stringify({ kind: 'task', serverId: 'srv-a', taskId: 'tsk_child_waiting_aged', ts: now + 200 }),
+      db,
+    );
+    const clearedUpsert = [...receivedFrames]
+      .reverse()
+      .find((f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_child_waiting_aged');
+    expect(clearedUpsert?.task.status).toBe('working');
+    expect(clearedUpsert?.task.scheduling).toBeUndefined();
+    await hub.stop();
+  });
+
+  it('overwrites stale 2/4 or 0/3 checklist counts immediately when a PASS/DONE TASK_PAIR_TIMELINE_EVENT arrives with payload.checklist', async () => {
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    const now = Date.now();
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_live_checklist_sync',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'Sync checklist from timeline event',
+      status: 'in_audit',
+      flags: [],
+      round: 1,
+      checklist: { total: 4, implemented: 2, audited: 1 },
+      createdAt: now - 5_000,
+      updatedAt: now,
+    });
+
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now,
+        payload: {
+          taskId: 'tsk_live_checklist_sync',
+          verb: 'PASS',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+    const afterPass = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_live_checklist_sync');
+    expect(afterPass?.status).toBe('passed');
+    expect(afterPass?.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
+
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_no_auditor_stale',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'No auditor live checklist sync',
+      status: 'working',
+      flags: [],
+      round: 0,
+      auditor: 'none',
+      checklist: { total: 3, implemented: 0, audited: 0 },
+      createdAt: now - 5_000,
+      updatedAt: now + 10,
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now + 20,
+        payload: {
+          taskId: 'tsk_no_auditor_stale',
+          verb: 'DONE',
+          toStatus: 'done',
+          auditor: 'none',
+          round: 0,
+          checklist: { total: 3, implemented: 3, audited: 0 },
+        },
+      },
+    });
+    const afterDone = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_no_auditor_stale');
+    expect(afterDone?.status).toBe('done');
+    expect(afterDone?.checklist).toEqual({ total: 3, implemented: 3, audited: 0 });
+  });
+
+  it('zeroes checklist when explicit empty {0,0,0} arrives via BRIEF_UPDATED or fleet_snapshot, while legacy partial events preserve and older timestamps never regress', async () => {
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void>;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    // Seed active task with 3 items at ts=200
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 200,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          title: 'Zero checklist clear',
+          verb: 'CHECK',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 3, implemented: 1, audited: 0 });
+
+    // Explicit BRIEF_UPDATED removing all checklist items ({0,0,0}) at ts=201 MUST reset to 0/0/0
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 201,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 0, implemented: 0, audited: 0 });
+
+    // Re-add 2 items at ts=202
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 202,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 2, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Legacy/partial event omitting checklist (or missing audited) at ts=203 MUST preserve {2,0,0}
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 203,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'WORKING',
+          toStatus: 'working',
+          round: 0,
+        },
+      },
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 203,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'WORKING',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Stale older event (ts=199) with explicit {0,0,0} or {5,5,5} MUST NOT roll back newer state
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 199,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Explicit fleet_snapshot with {0,0,0} at ts=204 resets to {0,0,0}
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_zero_clear',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Zero checklist clear',
+          status: 'done',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: 100,
+          updatedAt: 204,
+        },
+      ],
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 0, implemented: 0, audited: 0 });
+  });
+
+  it('serializes same-millisecond concurrent WsBridge task_pair.event frames so delayed CHECKLIST_AUTO_TICK cannot overwrite later PASS/DONE', async () => {
+    const subscriberFrames: GlobalTaskServerFrame[] = [];
+    const hub = globalTaskHub;
+    const subscriberWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { subscriberFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await hub.handleConnection(subscriberWs, 'user-a', db);
+
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    // Delay only the first DB read for tsk_same_ms_race so without bridge serialization
+    // the second frame (PASS 4/4/4 at ts=300) would finish before the first (4/4/2 at ts=300)
+    // and then get overwritten back down to 4/4/2!
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+    let hitCount = 0;
+    const origQueryOne = db.queryOne.bind(db);
+    const wrappedDb: Database = {
+      ...db,
+      queryOne: async <T>(sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM global_task_pair_summaries') && params?.[1] === 'tsk_same_ms_race') {
+          hitCount += 1;
+          if (hitCount === 1) {
+            await firstReadGate;
+          }
+        }
+        return origQueryOne<T>(sql, params);
+      },
+      query: db.query.bind(db),
+      execute: db.execute.bind(db),
+    };
+
+    const sameTs = 300;
+    const pTick = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'CHECKLIST_AUTO_TICK',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 2 },
+        },
+      },
+    });
+    const pPass = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'PASS',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+    const pDone = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'DONE',
+          toStatus: 'done',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+
+    // Yield once so pTick enters the delayed queryOne; pPass and pDone must wait in queue.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hitCount).toBe(1);
+    releaseFirstRead();
+    await Promise.all([pTick, pPass, pDone]);
+
+    const finalRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_same_ms_race');
+    expect(finalRow?.status).toBe('done');
+    expect(finalRow?.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
+    const upserts = subscriberFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_same_ms_race',
+    );
+    expect(upserts.at(-1)?.task.status).toBe('done');
+    expect(upserts.at(-1)?.task.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
+  });
+
+  it('serializes GlobalTaskHub.handleNotifyPayload per (serverId, taskId) under delayed recipient ACL checks and preserves legitimate rework/zero transitions', async () => {
+    const hub = new GlobalTaskHub();
+    const sentFrames: GlobalTaskServerFrame[] = [];
+    const subscriberWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { sentFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+
+    await hub.handleConnection(subscriberWs, 'user-a', db);
+    sentFrames.length = 0;
+
+    // Seed intermediate row: passed with 4/4 impl, 2/4 audit at same ms ts=300
+    const sameTs = 300;
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'PG NOTIFY ordered task',
+      status: 'passed',
+      flags: [],
+      round: 1,
+      checklist: { total: 4, implemented: 4, audited: 2 },
+      createdAt: 100,
+      updatedAt: sameTs,
+    });
+
+    // Gate the first ACL resolution inside broadcastTaskUpsert so without per-task queue
+    // notification #1 (passed 4/4/2) would resolve after notification #2 (done 4/4/4) and emit out of order!
+    const hubInternal = hub as unknown as {
+      collectAuthorizedRecipients(serverId: string, active: boolean, sessionName: string, subset?: ReadonlySet<unknown>): Promise<unknown[]>;
+    };
+    const origCollect = hubInternal.collectAuthorizedRecipients.bind(hub);
+    let releaseFirstAcl!: () => void;
+    const firstAclGate = new Promise<void>((resolve) => { releaseFirstAcl = resolve; });
+    let aclCalls = 0;
+    hubInternal.collectAuthorizedRecipients = async (serverId, active, sessionName, subset) => {
+      aclCalls += 1;
+      if (aclCalls === 1) {
+        await firstAclGate;
+      }
+      return origCollect(serverId, active, sessionName, subset);
+    };
+
+    const payload = JSON.stringify({
+      kind: 'task',
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      ts: sameTs,
+    });
+
+    // Fire PG notification #1 (reads DB while row is passed 4/4/2 and blocks in ACL check)
+    const p1 = hub.handleNotifyPayload(payload, db);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(aclCalls).toBe(1);
+
+    // Meanwhile DB advances at the exact same ts=300 to done 4/4/4 and PG notifications #2 & #3 arrive
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'done',
+      checklist: { total: 4, implemented: 4, audited: 4 },
+      updatedAt: sameTs,
+    });
+    const p2 = hub.handleNotifyPayload(payload, db);
+
+    // Release first ACL check -> p1 broadcasts first (4/4/2), then p2 reads latest DB row (done 4/4/4) and broadcasts last!
+    releaseFirstAcl();
+    await Promise.all([p1, p2]);
+
+    const taskUpserts = sentFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_pg_notify_order',
+    );
+    expect(taskUpserts.map((u) => [u.task.status, u.task.checklist.audited, u.task.updatedAt])).toEqual([
+      ['passed', 2, sameTs],
+      ['done', 4, sameTs],
+    ]);
+
+    // Legitimate regression / REWORK uncheck & zero-count BRIEF_UPDATED are NOT swallowed by monotonic count checks
+    sentFrames.length = 0;
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'rework',
+      checklist: { total: 4, implemented: 2, audited: 1 },
+      updatedAt: sameTs + 1,
+    });
+    await hub.handleNotifyPayload(payload, db);
+
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'working',
+      checklist: { total: 0, implemented: 0, audited: 0 },
+      updatedAt: sameTs + 2,
+    });
+    await hub.handleNotifyPayload(payload, db);
+
+    const uncheckUpserts = sentFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_pg_notify_order',
+    );
+    expect(uncheckUpserts.map((u) => [u.task.status, u.task.checklist])).toEqual([
+      ['rework', { total: 4, implemented: 2, audited: 1 }],
+      ['working', { total: 0, implemented: 0, audited: 0 }],
+    ]);
+
+    await hub.stop();
   });
 });

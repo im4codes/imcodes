@@ -441,6 +441,7 @@ bool X11InputAdapter::MovePointer(const common::LogicalPoint& point) {
     return false;
   }
   XSync(display, False);
+  if (on_activity_) on_activity_();
   return true;
 }
 
@@ -526,6 +527,7 @@ bool X11InputAdapter::EmitKey(std::string_view key, bool pressed) {
   XSync(display, False);
   if (pressed) held_keys_.insert(code);
   else held_keys_.erase(code);
+  if (on_activity_) on_activity_();
   return true;
 }
 
@@ -538,6 +540,7 @@ bool X11InputAdapter::EmitButton(std::string_view button, bool pressed) {
   XSync(display, False);
   if (pressed) held_buttons_.insert(number);
   else held_buttons_.erase(number);
+  if (on_activity_) on_activity_();
   return true;
 }
 
@@ -559,6 +562,7 @@ bool X11InputAdapter::EmitWheel(double delta_x, double delta_y) {
     emit(delta_x > 0 ? 7 : 6, static_cast<int>(std::abs(delta_x)));
   }
   XSync(display, False);
+  if (on_activity_) on_activity_();
   return true;
 }
 
@@ -659,6 +663,7 @@ bool X11InputAdapter::EmitText(std::string_view text) {
 
   for (const KeyCode code : suspended) XTestFakeKeyEvent(display, code, True, 0);
   XSync(display, False);
+  if (ok && on_activity_) on_activity_();
   return ok;
 }
 
@@ -812,13 +817,20 @@ enum class FocusTargetKind {
 
 bool IdentityMatchesTerminal(std::string_view class_name,
                              std::string_view instance_name) noexcept {
+  // These WM_CLASS identifiers use Ctrl+Shift+C/V. Match the whole
+  // identifier so similarly named GUI windows keep the regular shortcuts.
+  for (std::string_view name : {"zutty", "sakura", "roxterm", "guake"}) {
+    if (class_name == name || instance_name == name) return true;
+  }
+
   auto contains = [](std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
   };
   static constexpr std::string_view kTerminals[] = {
       "xterm", "terminal", "konsole", "gnome-terminal", "xfce4-terminal",
-      "alacritty", "kitty", "wezterm", "foot", "urxvt", "rxvt", "tilix",
-      "terminator", "ptyxis", "kgx", "ghostty"};
+      "mate-terminal", "lxterminal", "qterminal", "alacritty", "kitty",
+      "wezterm", "foot", "urxvt", "rxvt", "tilix", "terminator", "ptyxis",
+      "kgx", "ghostty"};
   for (std::string_view name : kTerminals) {
     if (contains(class_name, name) || contains(instance_name, name)) {
       return true;
@@ -910,9 +922,46 @@ FocusTargetKind ClassifyFocusedWindow(Display* display) noexcept {
 bool InjectShortcut(Display* display, bool terminal, KeySym key) noexcept {
   if (display == nullptr) return false;
   const KeyCode control = XKeysymToKeycode(display, XK_Control_L);
+  const KeyCode control_r = XKeysymToKeycode(display, XK_Control_R);
   const KeyCode shift = terminal ? XKeysymToKeycode(display, XK_Shift_L) : 0;
+  const KeyCode shift_l = XKeysymToKeycode(display, XK_Shift_L);
+  const KeyCode shift_r = XKeysymToKeycode(display, XK_Shift_R);
   const KeyCode target = XKeysymToKeycode(display, key);
   if (control == 0 || target == 0 || (terminal && shift == 0)) return false;
+
+  char keymap[32] = {};
+  XQueryKeymap(display, keymap);
+  auto is_down = [&](KeyCode kc) noexcept {
+    return kc != 0 && (keymap[kc / 8] & (1 << (kc % 8))) != 0;
+  };
+
+  const bool control_already_held = is_down(control) || is_down(control_r);
+  const bool shift_already_held = is_down(shift_l) || is_down(shift_r);
+
+  // Temporarily lift conflicting modifiers (e.g. Super/Alt, or Shift when
+  // targeting a non-terminal) and restore them afterwards so we neither emit
+  // broken combos nor leave externally held modifiers (like Control from Mac
+  // Cmd) out of sync with X11InputAdapter::held_keys_.
+  std::vector<KeyCode> restorable;
+  auto maybe_temporarily_release = [&](KeySym sym) {
+    const KeyCode kc = XKeysymToKeycode(display, sym);
+    if (kc == 0 || !is_down(kc)) return;
+    if (kc == control || kc == control_r) return;
+    if (terminal && (kc == shift_l || kc == shift_r)) return;
+    if (std::find(restorable.begin(), restorable.end(), kc) != restorable.end()) {
+      return;
+    }
+    if (XTestFakeKeyEvent(display, kc, False, CurrentTime) != 0) {
+      restorable.push_back(kc);
+    }
+  };
+  for (KeySym sym : {XK_Alt_L, XK_Alt_R, XK_Super_L, XK_Super_R, XK_Meta_L, XK_Meta_R}) {
+    maybe_temporarily_release(sym);
+  }
+  if (!terminal) {
+    maybe_temporarily_release(XK_Shift_L);
+    maybe_temporarily_release(XK_Shift_R);
+  }
 
   std::vector<KeyCode> pressed;
   auto transition = [&](KeyCode keycode, bool down) {
@@ -927,15 +976,20 @@ bool InjectShortcut(Display* display, bool terminal, KeySym key) noexcept {
     return true;
   };
 
-  bool ok = transition(control, true);
-  if (ok && terminal) ok = transition(shift, true);
+  bool ok = true;
+  if (!control_already_held) ok = transition(control, true);
+  if (ok && terminal && !shift_already_held) ok = transition(shift, true);
   if (ok) ok = transition(target, true);
   if (ok) ok = transition(target, false);
-  if (ok && terminal) ok = transition(shift, false);
-  if (ok) ok = transition(control, false);
+  if (ok && terminal && !shift_already_held) ok = transition(shift, false);
+  if (ok && !control_already_held) ok = transition(control, false);
   while (!pressed.empty()) {
     XTestFakeKeyEvent(display, pressed.back(), False, CurrentTime);
     pressed.pop_back();
+  }
+  while (!restorable.empty()) {
+    XTestFakeKeyEvent(display, restorable.back(), True, CurrentTime);
+    restorable.pop_back();
   }
   XFlush(display);
   return ok;
@@ -1239,16 +1293,21 @@ X11ClipboardAdapter::ReadSelectionStatus X11ClipboardAdapter::ReadSelection(
     if (XGetWindowProperty(display, req_window, property, 0, max_words, True,
                            AnyPropertyType, &actual_type, &actual_format, &items,
                            &bytes_after, &data) != Success) {
-      return ReadSelectionStatus::kUnavailable;
+      continue;
     }
-    if (actual_type == incr || bytes_after > 0 ||
-        items > imcodes::rd::kMaxClipboardTextBytes) {
+    const std::size_t element_bytes =
+        (actual_format == 8 || actual_format == 16 || actual_format == 32)
+            ? static_cast<std::size_t>(actual_format / 8)
+            : 1;
+    const bool exceeds_max_bytes =
+        items > (imcodes::rd::kMaxClipboardTextBytes / element_bytes);
+    if (actual_type == incr || bytes_after > 0 || exceeds_max_bytes) {
       if (data != nullptr) XFree(data);
       return ReadSelectionStatus::kRejected;
     }
-    if (data == nullptr || actual_format != 8) {
+    if (data == nullptr || actual_format != 8 || items == 0) {
       if (data != nullptr) XFree(data);
-      return ReadSelectionStatus::kUnavailable;
+      continue;
     }
 
     const bool treat_as_utf8 =
@@ -1561,7 +1620,6 @@ bool X11DisplayAdapter::SetScale(std::string_view, double) {
 namespace {
 constexpr int kDisclosureWidth = 300;
 constexpr int kDisclosureHeight = 34;
-constexpr int kIdleDisclosureWidth = 54;
 constexpr int kDisclosureMargin = 0;
 // A strong, unmistakable color -- the same "this is being watched" register
 // screen-recording indicators everywhere use, not a color that could be
@@ -1583,19 +1641,77 @@ ReadinessState X11DisclosureAdapter::ProbeReadiness() {
                                      : ReadinessState::kUnavailable;
 }
 
-void X11DisclosureAdapter::Draw() {
+void DrawX11TinyRobot(Display* display, Window window, GC gc, int x, int y,
+                      int frame, bool active, unsigned long background,
+                      unsigned long foreground) {
+  static constexpr int kAntennaDy[4] = {0, -2, -1, 0};
+  static constexpr int kEyeDx[4] = {0, 1, 0, -1};
+  static constexpr int kRightArmDy[4] = {0, -2, -4, -2};
+  static constexpr int kLeftArmDy[4] = {0, -1, 0, -2};
+  const int f = active ? (frame & 3) : 0;
+  const int ant_dy = active ? kAntennaDy[f] : 0;
+  const int eye_dx = active ? kEyeDx[f] : 0;
+  const int rarm_dy = active ? kRightArmDy[f] : 0;
+  const int larm_dy = active ? kLeftArmDy[f] : 0;
+
+  XSetForeground(display, gc, foreground);
+  // Antenna stem + glowing orb.
+  XFillRectangle(display, window, gc, x + 9, y + 3 + ant_dy, 2, 3);
+  XFillRectangle(display, window, gc, x + 8, y + 1 + ant_dy, 4, 3);
+
+  // Articulated side arms.
+  XFillRectangle(display, window, gc, x + 1, y + 10 + larm_dy, 2, 5);
+  XFillRectangle(display, window, gc, x + 17, y + 10 + rarm_dy, 2, 5);
+
+  // Robot head block + contrasting eyes + chin line.
+  XFillRectangle(display, window, gc, x + 4, y + 6, 12, 11);
+  XSetForeground(display, gc, background);
+  const int eye_h = (active && f == 2) ? 1 : 3;
+  const int eye_y = y + 9 + (active && f == 2 ? 1 : 0);
+  XFillRectangle(display, window, gc, x + 6 + eye_dx, eye_y, 2, eye_h);
+  XFillRectangle(display, window, gc, x + 12 + eye_dx, eye_y, 2, eye_h);
+  XFillRectangle(display, window, gc, x + 7, y + 14, 6, 1);
+  XSetForeground(display, gc, foreground);
+}
+
+void X11DisclosureAdapter::SnapshotActivity(std::int64_t now_ms,
+                                            bool* active,
+                                            int* frame) const noexcept {
+  std::lock_guard<std::mutex> lock(activity_mutex_);
+  *active = activity_state_.IsActive(now_ms);
+  *frame = activity_state_.Frame(now_ms);
+}
+
+int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
+  if (!collapsed_.load()) return kDisclosureWidth;
+  bool activity_active = false;
+  int frame = 0;
+  SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
+  return common::LocalIndicatorCollapsedWidth(viewers_.load(),
+                                              controllers_.load(),
+                                              activity_active);
+}
+
+void X11DisclosureAdapter::NotifyActivity() noexcept {
+  std::lock_guard<std::mutex> lock(activity_mutex_);
+  activity_state_.RecordEvent(NowMicroseconds() / 1000);
+}
+
+void X11DisclosureAdapter::DrawLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
-  std::string text;
-  {
-    std::lock_guard<std::mutex> lock(text_mutex_);
-    text = text_;
-  }
+  const std::string text = text_;
   GC gc = reinterpret_cast<GC>(gc_);
   const auto viewers = viewers_.load();
   const auto controllers = controllers_.load();
   const bool collapsed = collapsed_.load();
-  const int width = collapsed ? kIdleDisclosureWidth : kDisclosureWidth;
+  bool activity_active = false;
+  int frame = 0;
+  SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
+  // Draw strictly against the already-presented X11 window geometry; only
+  // ResizeDisclosureLocked / XCreateWindow updates actual_window_width_.
+  const int width = actual_window_width_;
+  last_drawn_frame_ = activity_active ? frame : -1;
   const unsigned long background = access_paused_.load()
       ? 0x747E89
       : controllers > 0
@@ -1610,12 +1726,28 @@ void X11DisclosureAdapter::Draw() {
     XDrawString(display, window_, gc, 7, kDisclosureHeight / 2 + 5,
                 arrow, 1);
     const std::string badge = common::LocalIndicatorBadgeText(viewers);
-    if (!badge.empty()) {
+    if (width >= common::kLocalIndicatorActiveWidth &&
+        (viewers > 0 || controllers > 0 || activity_active)) {
+      DrawX11TinyRobot(display, window_, gc, 20, 7, frame, activity_active,
+                       background, kDisclosureForeground);
+      if (!badge.empty()) {
+        XFillArc(display, window_, gc, 46, 5, 24, 24, 0, 360 * 64);
+        XSetForeground(display, gc, background);
+        XDrawString(display, window_, gc, badge.size() > 1 ? 51 : 55,
+                    kDisclosureHeight / 2 + 5, badge.c_str(),
+                    static_cast<int>(badge.size()));
+      } else {
+        XFillArc(display, window_, gc, 54, 13, 8, 8, 0, 360 * 64);
+      }
+    } else if (!badge.empty()) {
       XFillArc(display, window_, gc, 26, 5, 24, 24, 0, 360 * 64);
       XSetForeground(display, gc, background);
       XDrawString(display, window_, gc, badge.size() > 1 ? 31 : 35,
                   kDisclosureHeight / 2 + 5, badge.c_str(),
                   static_cast<int>(badge.size()));
+    } else {
+      const char* idle = access_paused_.load() ? "||" : "ai";
+      XDrawString(display, window_, gc, 28, kDisclosureHeight / 2 + 5, idle, 2);
     }
   } else {
     XDrawString(display, window_, gc, 12, kDisclosureHeight / 2 + 5,
@@ -1627,67 +1759,95 @@ void X11DisclosureAdapter::Draw() {
   XFlush(display);
 }
 
-void X11DisclosureAdapter::ResizeDisclosure() {
+void X11DisclosureAdapter::ResizeDisclosureLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
   const int screen = DefaultScreen(display);
-  const int width = collapsed_.load() ? kIdleDisclosureWidth : kDisclosureWidth;
+  const int width = DesiredWidthLocked();
   XMoveResizeWindow(display, window_,
                     DisplayWidth(display, screen) - width - kDisclosureMargin,
                     kDisclosureMargin, width, kDisclosureHeight);
+  actual_window_width_ = width;
   XMapRaised(display, window_);
-  Draw();
+  DrawLocked();
 }
 
 void X11DisclosureAdapter::RedrawLoop() {
   Display* display = Dpy(connection_);
   while (running_.load(std::memory_order_relaxed)) {
-    // XCheckWindowEvent, not XNextEvent/XPending: this Display connection is
-    // shared with the capture/input/clipboard adapters (each running on its
-    // own thread), and a plain XNextEvent here would dequeue events
-    // belonging to THEM -- most dangerously the clipboard adapter's
-    // SelectionRequest events, silently breaking clipboard while this
-    // indicator is showing. XCheckWindowEvent only ever removes events for
-    // this exact window and mask, leaving everything else in the queue for
-    // its own owner to find.
-    XEvent event;
-    while (XCheckWindowEvent(display, window_, ExposureMask | ButtonPressMask,
-                             &event)) {
-      if (event.type == Expose) Draw();
-      if (event.type == ButtonPress && event.xbutton.button == Button1) {
-        const bool collapsed = collapsed_.load();
-        const int width = collapsed ? kIdleDisclosureWidth : kDisclosureWidth;
-        if (collapsed || event.xbutton.x >= width - 30) {
-          collapsed_ = !collapsed;
-          collapse_deadline_ms_ = !collapsed && viewers_.load() > 0
-              ? NowMicroseconds() / 1000 +
-                    common::kLocalIndicatorAutoCollapseDelayMs
-              : 0;
-          ResizeDisclosure();
-          continue;
-        }
-        const pid_t child = fork();
-        if (child == 0) {
-          const pid_t launcher = fork();
-          if (launcher == 0) {
-            // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
-            // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
-            if (common::RequestLocalManagementWindow()) _exit(0);
-            execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
-                   static_cast<char*>(nullptr));
-            _exit(127);
+    bool open_management = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      // XCheckWindowEvent, not XNextEvent/XPending: this Display connection is
+      // shared with the capture/input/clipboard adapters (each running on its
+      // own thread), and a plain XNextEvent here would dequeue events
+      // belonging to THEM -- most dangerously the clipboard adapter's
+      // SelectionRequest events, silently breaking clipboard while this
+      // indicator is showing. XCheckWindowEvent only ever removes events for
+      // this exact window and mask, leaving everything else in the queue for
+      // its own owner to find.
+      XEvent event;
+      bool saw_expose = false;
+      while (XCheckWindowEvent(display, window_, ExposureMask | ButtonPressMask,
+                               &event)) {
+        if (event.type == Expose) saw_expose = true;
+        if (event.type == ButtonPress && event.xbutton.button == Button1) {
+          const bool collapsed = collapsed_.load();
+          const int width = actual_window_width_;
+          if (collapsed || event.xbutton.x >= width - 30) {
+            collapsed_ = !collapsed;
+            collapse_deadline_ms_ = !collapsed && viewers_.load() > 0
+                ? NowMicroseconds() / 1000 +
+                      common::kLocalIndicatorAutoCollapseDelayMs
+                : 0;
+            ResizeDisclosureLocked();
+            saw_expose = false;
+            continue;
           }
-          _exit(launcher < 0 ? 127 : 0);
+          open_management = true;
         }
-        if (child > 0) waitpid(child, nullptr, 0);
+      }
+      if (saw_expose) {
+        if (DesiredWidthLocked() != actual_window_width_) {
+          ResizeDisclosureLocked();
+        } else {
+          DrawLocked();
+        }
+      }
+      const std::int64_t now_ms = NowMicroseconds() / 1000;
+      const std::int64_t deadline = collapse_deadline_ms_.load();
+      if (!collapsed_.load() && deadline > 0 &&
+          now_ms >= deadline && viewers_.load() > 0) {
+        collapsed_ = true;
+        collapse_deadline_ms_ = 0;
+        ResizeDisclosureLocked();
+      } else if (collapsed_.load()) {
+        bool activity_active = false;
+        int frame = 0;
+        SnapshotActivity(now_ms, &activity_active, &frame);
+        if (DesiredWidthLocked() != actual_window_width_) {
+          ResizeDisclosureLocked();
+        } else if (activity_active ? frame != last_drawn_frame_
+                                   : last_drawn_frame_ != -1) {
+          DrawLocked();
+        }
       }
     }
-    const std::int64_t deadline = collapse_deadline_ms_.load();
-    if (!collapsed_.load() && deadline > 0 &&
-        NowMicroseconds() / 1000 >= deadline && viewers_.load() > 0) {
-      collapsed_ = true;
-      collapse_deadline_ms_ = 0;
-      ResizeDisclosure();
+    if (open_management) {
+      const pid_t child = fork();
+      if (child == 0) {
+        const pid_t launcher = fork();
+        if (launcher == 0) {
+          // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
+          // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
+          if (common::RequestLocalManagementWindow()) _exit(0);
+          execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
+                 static_cast<char*>(nullptr));
+          _exit(127);
+        }
+        _exit(launcher < 0 ? 127 : 0);
+      }
+      if (child > 0) waitpid(child, nullptr, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -1698,33 +1858,27 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   Display* display = Dpy(connection_);
   if (display == nullptr) return false;
 
-  {
-    std::lock_guard<std::mutex> lock(text_mutex_);
-    text_ = viewers == 0
-        ? (access_paused_.load() ? "||" : "ai")
-        : "\xE2\x97\x8F " + std::string(common::kAiDeskProductName) + ": " +
-              std::to_string(viewers) +
-              " viewer(s), " + std::to_string(controllers) + " controlling";
-  }
-  const std::uint32_t previous_viewers = viewers_.exchange(viewers);
-  const std::uint32_t previous_controllers = controllers_.exchange(controllers);
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  text_ = viewers == 0
+      ? (access_paused_.load() ? "||" : "ai")
+      : "\xE2\x97\x8F " + std::string(common::kAiDeskProductName) + ": " +
+            std::to_string(viewers) +
+            " viewer(s), " + std::to_string(controllers) + " controlling";
+  viewers_.store(viewers);
+  controllers_.store(controllers);
   if (viewers == 0) {
     collapsed_ = true;
     collapse_deadline_ms_ = 0;
-  } else if (viewers != previous_viewers || controllers != previous_controllers) {
-    collapsed_ = false;
-    collapse_deadline_ms_ = NowMicroseconds() / 1000 +
-        common::kLocalIndicatorAutoCollapseDelayMs;
   }
 
   if (window_ != 0) {
-    ResizeDisclosure();
+    ResizeDisclosureLocked();
     return true;
   }
 
   const int screen = DefaultScreen(display);
   const int screen_width = DisplayWidth(display, screen);
-  const int width = collapsed_.load() ? kIdleDisclosureWidth : kDisclosureWidth;
+  const int width = DesiredWidthLocked();
   const int x = screen_width - width - kDisclosureMargin;
   const int y = kDisclosureMargin;
 
@@ -1744,10 +1898,11 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
       kDisclosureHeight, 0, CopyFromParent, InputOutput, CopyFromParent,
       CWOverrideRedirect | CWBackPixel | CWEventMask, &attributes);
   if (window_ == 0) return false;
+  actual_window_width_ = width;
   gc_ = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(
       XCreateGC(display, window_, 0, nullptr)));
   XMapRaised(display, window_);
-  Draw();
+  DrawLocked();
 
   running_ = true;
   redraw_thread_ = std::thread(&X11DisclosureAdapter::RedrawLoop, this);
@@ -1761,17 +1916,22 @@ void X11DisclosureAdapter::Hide() noexcept {
 }
 
 void X11DisclosureAdapter::SetAccessPaused(bool paused) noexcept {
+  std::lock_guard<std::mutex> lock(state_mutex_);
   access_paused_ = paused;
   if (viewers_.load() == 0) {
-    std::lock_guard<std::mutex> lock(text_mutex_);
     text_ = paused ? "||" : "ai";
   }
-  Draw();
+  if (DesiredWidthLocked() != actual_window_width_) {
+    ResizeDisclosureLocked();
+  } else {
+    DrawLocked();
+  }
 }
 
 void X11DisclosureAdapter::DestroyWindow() noexcept {
   running_ = false;
   if (redraw_thread_.joinable()) redraw_thread_.join();
+  std::lock_guard<std::mutex> lock(state_mutex_);
   Display* display = Dpy(connection_);
   if (display != nullptr && window_ != 0) {
     if (gc_ != 0) XFreeGC(display, reinterpret_cast<GC>(gc_));

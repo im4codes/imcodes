@@ -1,7 +1,20 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { startAuthentication } from '@simplewebauthn/browser';
-import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupWithPasskey, updateDisplayName } from '../api.js';
+import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupWithPasskey, updateDisplayName, type MeResponse } from '../api.js';
+import {
+  bindUserEmail,
+  extractAuthErrorDetails,
+  fetchEmailAuthConfig,
+  mapEmailAuthErrorCode,
+  sendEmailVerificationCode,
+} from '../api/email-auth.js';
+import {
+  EMAIL_AUTH_PURPOSE,
+  EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+  isValidEmail,
+  isValidEmailOtp,
+} from '@shared/email-auth.js';
 import {
   TTS_DEFAULT_MODEL,
   TTS_DEFAULT_RESPONSE_FORMAT,
@@ -15,6 +28,7 @@ import {
   type TtsResponseFormat,
 } from '@shared/tts-config.js';
 import { isNative } from '../native.js';
+import { hasNativeProPlugin, openNativeProSettings, setNativeProLiveActivityPreferences } from '../pro-extension.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -25,18 +39,29 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   resolveEffectivePushEnabledServerIds,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
 import {
+  disableAndroidBackgroundPush,
+  enableAndroidBackgroundPush,
   fetchPushNotificationSettings,
+  getAndroidBackgroundPushStatus,
   getLocalPushNotificationPreferences,
   getLocalPushEnabledServers,
+  isAndroidBackgroundPushSupportedBuild,
+  requestAndroidBatteryOptimizationExemption,
+  requestAndroidNotificationPermission,
+  subscribeAndroidBackgroundPushStatus,
+  subscribePushNotificationPreferences,
   syncPushNotificationPreferences,
   commitPushEnabledServers,
   subscribePushEnabledServers,
   hasUnsyncedPushNotificationEdits,
   hasUnsyncedPushEnabledServerEdits,
+  type AndroidBackgroundPushStatus,
 } from '../push-notifications.js';
 import {
   getDesktopNotificationPermission,
@@ -49,9 +74,15 @@ import {
 } from '../desktop-notifications.js';
 import { GuidePage } from './GuidePage.js';
 import { PasskeyManager } from '../components/PasskeyManager.js';
+import { AccountSwitcher } from '../components/AccountSwitcher.js';
+import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
 import { OfflineVoiceModelSection } from '../components/OfflineVoiceModelSection.js';
+import { VoiceHotwordsSection } from '../components/VoiceHotwordsSection.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../constants/prefs.js';
+import { parseBooleanish, usePref } from '../hooks/usePref.js';
+import type { VoiceHotwordProjectInput } from '../voice-hotwords.js';
 import type { KeyboardShortcutOverrides } from '../keyboard-shortcuts.js';
 import {
   formatGlobalFontDelta,
@@ -122,8 +153,19 @@ interface Props {
   displayName: string | null;
   username: string | null;
   hasPassword: boolean;
+  emailAuthEnabled?: boolean;
+  userEmail?: string | null;
+  emailVerified?: boolean;
   isAdmin?: boolean;
   serverUrl?: string | null;
+  activeProjectName?: string | null;
+  activeProjectKey?: VoiceHotwordProjectInput;
+  serverNamesById?: Record<string, string> | null;
+  focusTarget?: {
+    section: 'voice-hotwords';
+    projectKey?: VoiceHotwordProjectInput;
+    token: number;
+  } | null;
   initialTab?: SettingsTab;
   shortcutOverrides?: KeyboardShortcutOverrides;
   onChangeShortcutOverrides?: (
@@ -132,25 +174,52 @@ interface Props {
   onBack: () => void;
   onDisplayNameChanged: (name: string) => void;
   onUserAuthUpdated: (next: { username: string | null; hasPassword: boolean }) => void;
+  accounts?: SavedAccountInfo[];
+  activeUserId?: string | null;
+  maxAccounts?: number;
+  switchingUserId?: string | null;
+  accountSwitchError?: string | null;
+  onSwitchAccount?: (userId: string) => void | Promise<void>;
+  onAddAccount?: () => void;
+  onSignOutAccount?: (userId: string) => void | Promise<void>;
+  onSignOutAll?: () => void | Promise<void>;
 }
 
 export function SettingsPage({
   displayName,
   username,
   hasPassword,
+  emailAuthEnabled: emailAuthEnabledProp,
+  userEmail: userEmailProp,
+  emailVerified: emailVerifiedProp,
   isAdmin = false,
   serverUrl,
+  activeProjectName,
+  activeProjectKey,
+  serverNamesById,
+  focusTarget = null,
   initialTab = 'profile',
   shortcutOverrides,
   onChangeShortcutOverrides,
   onBack,
   onDisplayNameChanged,
   onUserAuthUpdated,
+  accounts = [],
+  activeUserId = null,
+  maxAccounts,
+  switchingUserId = null,
+  accountSwitchError = null,
+  onSwitchAccount,
+  onAddAccount,
+  onSignOutAccount,
+  onSignOutAll,
 }: Props) {
   const { t, i18n } = useTranslation();
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
+  const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
+  const autoDictateEnabled = autoDictatePref.value === true;
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
   const [ttsRate, setTtsRate] = useState<number>(() => getTtsSpeechRate());
   const [ttsMode, setLocalTtsMode] = useState<TtsEngineMode>(() => getTtsMode());
@@ -280,7 +349,10 @@ export function SettingsPage({
     };
   }, [currentLang]);
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<SettingsTab>(
+    focusTarget?.section === 'voice-hotwords' ? 'profile' : initialTab,
+  );
+  const voiceHotwordsRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const [editingName, setEditingName] = useState(false);
@@ -297,8 +369,21 @@ export function SettingsPage({
   const [oldPw, setOldPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
+  const [pwEmailCode, setPwEmailCode] = useState('');
+  const [pwEmailSending, setPwEmailSending] = useState(false);
+  const [pwEmailCooldown, setPwEmailCooldown] = useState(0);
   const [pwSaving, setPwSaving] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [emailAuthEnabled, setEmailAuthEnabled] = useState(emailAuthEnabledProp === true);
+  const [boundEmail, setBoundEmail] = useState<string | null>(userEmailProp ?? null);
+  const [boundEmailVerified, setBoundEmailVerified] = useState(emailVerifiedProp === true);
+  const [bindEmailInput, setBindEmailInput] = useState('');
+  const [bindEmailCode, setBindEmailCode] = useState('');
+  const [bindEmailSending, setBindEmailSending] = useState(false);
+  const [bindEmailCooldown, setBindEmailCooldown] = useState(0);
+  const [bindEmailSaving, setBindEmailSaving] = useState(false);
+  const [bindEmailMsg, setBindEmailMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [pushPreferences, setPushPreferences] = useState<PushNotificationType[]>(() =>
     getLocalPushNotificationPreferences(),
@@ -310,6 +395,9 @@ export function SettingsPage({
     getLocalDesktopNotificationsEnabled(),
   );
   const [desktopNotifRequesting, setDesktopNotifRequesting] = useState(false);
+  const showAndroidBgPush = typeof isAndroidBackgroundPushSupportedBuild === 'function' && isAndroidBackgroundPushSupportedBuild();
+  const [androidBgStatus, setAndroidBgStatus] = useState<AndroidBackgroundPushStatus | null>(null);
+  const [androidBgBusy, setAndroidBgBusy] = useState(false);
   const [pushEnabledServers, setPushEnabledServers] = useState<string[] | null>(() =>
     getLocalPushEnabledServers(),
   );
@@ -347,6 +435,74 @@ export function SettingsPage({
   };
 
   useEffect(() => {
+    if (!showAndroidBgPush) return undefined;
+    let cancelled = false;
+    const unsubscribe = typeof subscribeAndroidBackgroundPushStatus === 'function'
+      ? subscribeAndroidBackgroundPushStatus((status) => {
+        if (!cancelled) setAndroidBgStatus(status);
+      })
+      : () => {};
+    const refresh = () => {
+      if (typeof getAndroidBackgroundPushStatus === 'function') {
+        void getAndroidBackgroundPushStatus().then((status) => {
+          if (!cancelled && status) setAndroidBgStatus(status);
+        }).catch(() => {});
+      }
+    };
+    refresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+    };
+  }, [showAndroidBgPush]);
+
+  const handleToggleAndroidBackgroundPush = async () => {
+    if (androidBgBusy) return;
+    setAndroidBgBusy(true);
+    try {
+      const currentlyEnabled = Boolean(androidBgStatus?.enabled);
+      if (currentlyEnabled) {
+        if (typeof disableAndroidBackgroundPush === 'function') {
+          const next = await disableAndroidBackgroundPush();
+          if (next) setAndroidBgStatus(next);
+        }
+      } else if (typeof enableAndroidBackgroundPush === 'function') {
+        const next = await enableAndroidBackgroundPush();
+        if (next) setAndroidBgStatus(next);
+      }
+    } finally {
+      setAndroidBgBusy(false);
+    }
+  };
+
+  const handleRequestAndroidNotificationPerm = async () => {
+    if (androidBgBusy || typeof requestAndroidNotificationPermission !== 'function') return;
+    setAndroidBgBusy(true);
+    try {
+      const next = await requestAndroidNotificationPermission();
+      if (next) setAndroidBgStatus(next);
+    } finally {
+      setAndroidBgBusy(false);
+    }
+  };
+
+  const handleRequestAndroidBatteryExemption = async () => {
+    if (androidBgBusy || typeof requestAndroidBatteryOptimizationExemption !== 'function') return;
+    setAndroidBgBusy(true);
+    try {
+      const next = await requestAndroidBatteryOptimizationExemption();
+      if (next) setAndroidBgStatus(next);
+    } finally {
+      setAndroidBgBusy(false);
+    }
+  };
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -358,6 +514,13 @@ export function SettingsPage({
 
   useEffect(() => {
     let unmounted = false;
+    const unsubscribeTypes = typeof subscribePushNotificationPreferences === 'function'
+      ? subscribePushNotificationPreferences((next) => {
+        if (!unmounted) {
+          setPushPreferences(next);
+        }
+      })
+      : () => {};
     const unsubscribe = typeof subscribePushEnabledServers === 'function'
       ? subscribePushEnabledServers((next) => {
         if (!unmounted) {
@@ -378,6 +541,7 @@ export function SettingsPage({
     });
     return () => {
       unmounted = true;
+      unsubscribeTypes();
       unsubscribe();
     };
   }, []);
@@ -460,11 +624,23 @@ export function SettingsPage({
     }
   };
 
+  useEffect(() => {
+    if (focusTarget?.section !== 'voice-hotwords') return;
+    setActiveTab('profile');
+    const raf = requestAnimationFrame(() => {
+      voiceHotwordsRef.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusTarget?.section, focusTarget?.token]);
+
   const togglePushType = (type: PushNotificationType) => {
     userEditedPushRef.current = true;
     setPushPreferences((prev) => {
       const next = prev.includes(type) ? prev.filter((item) => item !== type) : [...prev, type];
       void syncPushNotificationPreferences(next);
+      if (type === PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION && typeof setNativeProLiveActivityPreferences === 'function') {
+        void setNativeProLiveActivityPreferences(!next.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION));
+      }
       return next;
     });
   };
@@ -615,6 +791,123 @@ export function SettingsPage({
     }
   };
 
+  useEffect(() => {
+    if (emailAuthEnabledProp !== undefined) setEmailAuthEnabled(emailAuthEnabledProp);
+    if (userEmailProp !== undefined) setBoundEmail(userEmailProp);
+    if (emailVerifiedProp !== undefined) setBoundEmailVerified(emailVerifiedProp);
+    if (activeTab !== 'security') return;
+    let cancelled = false;
+    if (emailAuthEnabledProp === undefined) {
+      void fetchEmailAuthConfig()
+        .then((res) => {
+          if (!cancelled && res && typeof res.emailAuthEnabled === 'boolean') {
+            setEmailAuthEnabled(res.emailAuthEnabled);
+          }
+        })
+        .catch(() => {});
+    }
+    if (userEmailProp === undefined) {
+      void apiFetch<MeResponse>('/api/auth/user/me')
+        .then((me) => {
+          if (!cancelled && me && typeof me.id === 'string') {
+            setBoundEmail(me.email ?? null);
+            setBoundEmailVerified(Boolean(me.email_verified));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, emailAuthEnabledProp, userEmailProp, emailVerifiedProp]);
+
+  useEffect(() => {
+    if (bindEmailCooldown <= 0) return;
+    const timer = setTimeout(() => setBindEmailCooldown((prev) => (prev > 0 ? prev - 1 : 0)), 1000);
+    return () => clearTimeout(timer);
+  }, [bindEmailCooldown]);
+
+  useEffect(() => {
+    if (pwEmailCooldown <= 0) return;
+    const timer = setTimeout(() => setPwEmailCooldown((prev) => (prev > 0 ? prev - 1 : 0)), 1000);
+    return () => clearTimeout(timer);
+  }, [pwEmailCooldown]);
+
+  const settingsAuthErrorMessage = (err: unknown, fallbackKey: string): string => {
+    const { code, retryAfterMs } = extractAuthErrorDetails(err);
+    const emailMsg = mapEmailAuthErrorCode(t, 'settings', code, retryAfterMs);
+    if (emailMsg) return emailMsg;
+    if (code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS) {
+      const minutes = Math.max(1, Math.ceil((retryAfterMs ?? 60_000) / 60_000));
+      return t('login.too_many_attempts', { minutes });
+    }
+    return t(fallbackKey);
+  };
+
+  const handleSendBindEmailCode = async () => {
+    setBindEmailMsg(null);
+    if (!isValidEmail(bindEmailInput)) {
+      setBindEmailMsg({ type: 'err', text: t('settings.invalid_email') });
+      return;
+    }
+    setBindEmailSending(true);
+    try {
+      await sendEmailVerificationCode({
+        email: bindEmailInput.trim(),
+        purpose: EMAIL_AUTH_PURPOSE.BIND_EMAIL,
+        lang: currentLang,
+      });
+      setBindEmailCooldown(EMAIL_OTP_RESEND_COOLDOWN_SECONDS);
+    } catch (err) {
+      setBindEmailMsg({ type: 'err', text: settingsAuthErrorMessage(err, 'settings.email_send_failed') });
+    } finally {
+      setBindEmailSending(false);
+    }
+  };
+
+  const handleBindEmail = async () => {
+    setBindEmailMsg(null);
+    if (!isValidEmail(bindEmailInput)) {
+      setBindEmailMsg({ type: 'err', text: t('settings.invalid_email') });
+      return;
+    }
+    if (!isValidEmailOtp(bindEmailCode)) {
+      setBindEmailMsg({ type: 'err', text: t('settings.email_code_required') });
+      return;
+    }
+    setBindEmailSaving(true);
+    try {
+      const res = await bindUserEmail(bindEmailInput.trim(), bindEmailCode.trim());
+      setBoundEmail(res.email);
+      setBoundEmailVerified(Boolean(res.email_verified));
+      setBindEmailInput('');
+      setBindEmailCode('');
+      setBindEmailMsg({ type: 'ok', text: t('settings.email_bound_success') });
+    } catch (err) {
+      setBindEmailMsg({ type: 'err', text: settingsAuthErrorMessage(err, 'settings.email_code_invalid') });
+    } finally {
+      setBindEmailSaving(false);
+    }
+  };
+
+  const handleSendChangePwEmailCode = async () => {
+    setPwMsg(null);
+    setPwEmailSending(true);
+    try {
+      await sendEmailVerificationCode({
+        purpose: EMAIL_AUTH_PURPOSE.PASSWORD_CHANGE,
+        lang: currentLang,
+      });
+      setPwEmailCooldown(EMAIL_OTP_RESEND_COOLDOWN_SECONDS);
+    } catch (err) {
+      setPwMsg({ type: 'err', text: settingsAuthErrorMessage(err, 'settings.email_send_failed') });
+    } finally {
+      setPwEmailSending(false);
+    }
+  };
+
+  const requiresEmailChangeCode = emailAuthEnabled && boundEmailVerified && Boolean(boundEmail);
+
   const handleChangePw = async () => {
     setPwMsg(null);
     if (newPw !== confirmPw) {
@@ -626,15 +919,24 @@ export function SettingsPage({
       setPwMsg({ type: 'err', text: t(`settings.${complexity.errorKey}`) });
       return;
     }
+    if (requiresEmailChangeCode && !isValidEmailOtp(pwEmailCode)) {
+      setPwMsg({ type: 'err', text: t('settings.email_code_required') });
+      return;
+    }
     setPwSaving(true);
     try {
-      await passwordChange(oldPw, newPw);
+      if (requiresEmailChangeCode) {
+        await passwordChange(oldPw, newPw, pwEmailCode.trim());
+      } else {
+        await passwordChange(oldPw, newPw);
+      }
       setPwMsg({ type: 'ok', text: t('settings.password_changed') });
       setOldPw('');
       setNewPw('');
       setConfirmPw('');
-    } catch {
-      setPwMsg({ type: 'err', text: t('settings.password_error') });
+      setPwEmailCode('');
+    } catch (err) {
+      setPwMsg({ type: 'err', text: settingsAuthErrorMessage(err, 'settings.password_error') });
     } finally {
       setPwSaving(false);
     }
@@ -654,6 +956,8 @@ export function SettingsPage({
     width: '18px',
     height: '18px',
     flexShrink: '0',
+    colorScheme: 'dark',
+    accentColor: '#38bdf8',
   };
 
   const checkboxTextWrapStyle: Record<string, string> = {
@@ -712,7 +1016,7 @@ export function SettingsPage({
         height: '100%',
         minHeight: 0,
         overflow: 'hidden',
-        background: '#0a0e1a',
+        background: '#080b10',
         color: '#e2e8f0',
       }}
     >
@@ -886,9 +1190,47 @@ export function SettingsPage({
                 </div>
               </div>
 
+              <div class="settings-card" data-testid="settings-voice-input-card">
+                <h2 class="settings-card-heading">
+                  {t('settings.voice_input_title')}
+                </h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                      <div style={inlineLabelStyle}>{t('settings.auto_dictate_on_focus')}</div>
+                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                        {t('settings.auto_dictate_on_focus_desc')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoDictateEnabled}
+                      aria-label={t('settings.auto_dictate_on_focus')}
+                      data-testid="settings-auto-dictate-toggle"
+                      class={autoDictateEnabled ? 'settings-btn-primary' : 'settings-btn-secondary'}
+                      style={{ minWidth: 64, padding: '6px 12px', fontSize: '12px' }}
+                      onClick={() => {
+                        void autoDictatePref.save(!autoDictateEnabled);
+                      }}
+                    >
+                      {autoDictateEnabled ? t('common.on', { defaultValue: 'On' }) : t('common.off', { defaultValue: 'Off' })}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <OfflineVoiceModelSection />
 
               <SharedVoiceSection />
+
+              <VoiceHotwordsSection
+                sectionRef={voiceHotwordsRef}
+                currentProjectName={activeProjectKey !== undefined ? activeProjectKey : activeProjectName}
+                targetProjectKey={focusTarget?.section === 'voice-hotwords' ? focusTarget.projectKey : undefined}
+                targetProjectToken={focusTarget?.section === 'voice-hotwords' ? focusTarget.token : undefined}
+                serverNamesById={serverNamesById}
+              />
 
               <div class="settings-card" data-testid="settings-tts-card">
                 <h2 class="settings-card-heading">
@@ -1466,6 +1808,40 @@ export function SettingsPage({
                 )}
               </div>
 
+              {onSwitchAccount && onAddAccount && onSignOutAccount && onSignOutAll && (
+                <div class="settings-card">
+                  <h2 class="settings-card-heading">
+                    {t('settings.accounts_heading')}
+                  </h2>
+                  <AccountSwitcher
+                    accounts={accounts}
+                    activeUserId={activeUserId}
+                    maxAccounts={maxAccounts}
+                    switchingUserId={switchingUserId}
+                    error={accountSwitchError}
+                    onSwitchAccount={onSwitchAccount}
+                    onAddAccount={onAddAccount}
+                    onSignOutAccount={onSignOutAccount}
+                    onSignOutAll={onSignOutAll}
+                  />
+                </div>
+              )}
+
+              {hasNativeProPlugin() && (
+                <div class="settings-card" data-testid="pro-extension-settings-card">
+                  <button
+                    type="button"
+                    class="settings-btn-secondary"
+                    data-testid="pro-extension-manage-btn"
+                    onClick={() => {
+                      void openNativeProSettings();
+                    }}
+                  >
+                    {t('settings.pro_extension_manage')}
+                  </button>
+                </div>
+              )}
+
               <footer class="settings-legal-footer">
                 <a
                   href="https://im.codes/privacy.html"
@@ -1539,6 +1915,107 @@ export function SettingsPage({
                 </div>
               )}
 
+              {showAndroidBgPush && (
+                <div class="settings-card" data-testid="android-bg-push-settings-card">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                    <div style={inlineLabelStyle}>{t('settings.push_android_bg_label')}</div>
+                    <span
+                      data-testid="android-bg-push-status-badge"
+                      style={{
+                        fontSize: '11px',
+                        fontWeight: '600',
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        background: androidBgStatus?.connectionState === 'connected'
+                          ? 'rgba(34, 197, 94, 0.16)'
+                          : androidBgStatus?.connectionState === 'auth_error'
+                            ? 'rgba(239, 68, 68, 0.18)'
+                            : 'rgba(148, 163, 184, 0.16)',
+                        color: androidBgStatus?.connectionState === 'connected'
+                          ? '#4ade80'
+                          : androidBgStatus?.connectionState === 'auth_error'
+                            ? '#f87171'
+                            : '#cbd5e1',
+                      }}
+                    >
+                      {t(
+                        androidBgStatus?.connectionState === 'connected'
+                          ? 'settings.push_android_bg_status_connected'
+                          : androidBgStatus?.connectionState === 'connecting'
+                            ? 'settings.push_android_bg_status_connecting'
+                            : androidBgStatus?.connectionState === 'waiting_network'
+                              ? 'settings.push_android_bg_status_waiting_network'
+                              : androidBgStatus?.connectionState === 'auth_error'
+                                ? 'settings.push_android_bg_status_auth_error'
+                                : 'settings.push_android_bg_status_stopped',
+                      )}
+                    </span>
+                  </div>
+                  <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: '#e2e8f0' }}>
+                    {t('settings.push_android_bg_title')}
+                  </h2>
+                  <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
+                    {t('settings.push_android_bg_desc')}
+                  </p>
+
+                  <label class="settings-checkbox-row" style={{ marginBottom: '12px' }}>
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.push_android_bg_toggle_title')}
+                      data-testid="android-bg-push-toggle"
+                      checked={Boolean(androidBgStatus?.enabled)}
+                      disabled={androidBgBusy}
+                      onChange={() => void handleToggleAndroidBackgroundPush()}
+                      style={checkboxStyle}
+                    />
+                    <div style={checkboxTextWrapStyle}>
+                      <div style={checkboxTitleStyle}>{t('settings.push_android_bg_toggle_title')}</div>
+                      <div style={checkboxDescStyle}>{t('settings.push_android_bg_toggle_desc')}</div>
+                    </div>
+                  </label>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                    {androidBgStatus?.notificationsGranted ? (
+                      <span
+                        data-testid="android-bg-push-notif-granted"
+                        style={{ color: '#4ade80', fontSize: '12px', fontWeight: '500' }}
+                      >
+                        ✓ {t('settings.push_android_perm_granted')}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        class="settings-btn-primary"
+                        data-testid="android-bg-push-notif-perm-btn"
+                        disabled={androidBgBusy}
+                        onClick={() => void handleRequestAndroidNotificationPerm()}
+                      >
+                        {t('settings.push_android_notif_perm_btn')}
+                      </button>
+                    )}
+
+                    {androidBgStatus?.batteryOptimizationIgnored ? (
+                      <span
+                        data-testid="android-bg-push-battery-granted"
+                        style={{ color: '#4ade80', fontSize: '12px', fontWeight: '500' }}
+                      >
+                        ✓ {t('settings.push_android_battery_granted')}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        class="settings-btn-secondary"
+                        data-testid="android-bg-push-battery-btn"
+                        disabled={androidBgBusy}
+                        onClick={() => void handleRequestAndroidBatteryExemption()}
+                      >
+                        {t('settings.push_android_battery_btn')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Push Notification Preferences */}
               <div class="settings-card" data-testid="push-notification-settings-card">
                 <div style={inlineLabelStyle}>{t('settings.push_notifications_label')}</div>
@@ -1591,6 +2068,20 @@ export function SettingsPage({
                     <div style={checkboxTextWrapStyle}>
                       <div style={checkboxTitleStyle}>{t('settings.push_session_error_title')}</div>
                       <div style={checkboxDescStyle}>{t('settings.push_session_error_desc')}</div>
+                    </div>
+                  </label>
+
+                  <label class="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.push_subsession_title')}
+                      checked={pushPreferences.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)}
+                      onChange={() => togglePushType(PUSH_NOTIFICATION_TYPE_SUBSESSION)}
+                      style={checkboxStyle}
+                    />
+                    <div style={checkboxTextWrapStyle}>
+                      <div style={checkboxTitleStyle}>{t('settings.push_subsession_title')}</div>
+                      <div style={checkboxDescStyle}>{t('settings.push_subsession_desc')}</div>
                     </div>
                   </label>
                 </div>
@@ -1658,6 +2149,24 @@ export function SettingsPage({
                         <span style={securityBadgeStyle}>{t('settings.push_security_highest_badge')}</span>
                       </div>
                       <div style={checkboxDescStyle}>{t('settings.push_remote_desktop_desc')}</div>
+                    </div>
+                  </label>
+                </div>
+
+                {/* Group 4: Live Activity & Widgets */}
+                <div style={pushGroupTitleStyle}>{t('settings.push_group_live_activity')}</div>
+                <div style={{ display: 'grid', gap: '8px' }}>
+                  <label class="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.push_live_activity_main_only_title')}
+                      checked={!pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION)}
+                      onChange={() => togglePushType(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION)}
+                      style={checkboxStyle}
+                    />
+                    <div style={checkboxTextWrapStyle}>
+                      <div style={checkboxTitleStyle}>{t('settings.push_live_activity_main_only_title')}</div>
+                      <div style={checkboxDescStyle}>{t('settings.push_live_activity_main_only_desc')}</div>
                     </div>
                   </label>
                 </div>
@@ -1821,18 +2330,132 @@ export function SettingsPage({
                     onInput={(e) => setConfirmPw((e.target as HTMLInputElement).value)}
                     class="settings-input"
                   />
+                  {requiresEmailChangeCode && (
+                    <>
+                      <p style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.5, marginTop: 0, marginBottom: '8px' }}>
+                        {t('settings.email_change_pw_hint', { email: boundEmail })}
+                      </p>
+                      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          placeholder={t('settings.email_code_placeholder')}
+                          value={pwEmailCode}
+                          onInput={(e) => setPwEmailCode((e.target as HTMLInputElement).value)}
+                          class="settings-input"
+                          style={{ marginBottom: 0, flex: '1 1 auto', minWidth: 0 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSendChangePwEmailCode}
+                          disabled={pwEmailSending || pwEmailCooldown > 0}
+                          class="settings-btn-secondary"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          {pwEmailCooldown > 0
+                            ? t('settings.resend_email_code', { seconds: pwEmailCooldown })
+                            : t('settings.send_email_code')}
+                        </button>
+                      </div>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={handleChangePw}
-                    disabled={pwSaving || !oldPw || !newPw || !confirmPw}
+                    disabled={pwSaving || !oldPw || !newPw || !confirmPw || (requiresEmailChangeCode && !isValidEmailOtp(pwEmailCode))}
                     class="settings-btn-primary settings-submit-btn"
-                    style={{ opacity: (!oldPw || !newPw || !confirmPw) ? '0.5' : '1' }}
+                    style={{
+                      opacity: (!oldPw || !newPw || !confirmPw || (requiresEmailChangeCode && !isValidEmailOtp(pwEmailCode)))
+                        ? '0.5'
+                        : '1',
+                    }}
                   >
                     {pwSaving ? t('common.loading') : t('settings.change_password_btn')}
                   </button>
                   {pwMsg && (
                     <div style={{ marginTop: '8px', fontSize: '13px', color: messageColor(pwMsg.type) }}>
                       {pwMsg.text}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {emailAuthEnabled && (
+                <div class="settings-card" data-testid="settings-email-card">
+                  <h2 class="settings-card-heading">
+                    {t('settings.email_title')}
+                  </h2>
+                  {boundEmail && boundEmailVerified ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                        <span style={{ color: '#e2e8f0', fontSize: '14px', overflowWrap: 'anywhere' }}>{boundEmail}</span>
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            color: '#4ade80',
+                            background: 'rgba(34, 197, 94, 0.14)',
+                            border: '1px solid rgba(34, 197, 94, 0.35)',
+                            borderRadius: '4px',
+                            padding: '1px 6px',
+                          }}
+                        >
+                          {t('settings.email_verified_badge')}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, marginTop: 0, marginBottom: '12px' }}>
+                        {t('settings.email_unbound_hint')}
+                      </p>
+                      <input
+                        type="email"
+                        placeholder={t('settings.email_placeholder')}
+                        value={bindEmailInput}
+                        onInput={(e) => setBindEmailInput((e.target as HTMLInputElement).value)}
+                        class="settings-input"
+                      />
+                      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          placeholder={t('settings.email_code_placeholder')}
+                          value={bindEmailCode}
+                          onInput={(e) => setBindEmailCode((e.target as HTMLInputElement).value)}
+                          class="settings-input"
+                          style={{ marginBottom: 0, flex: '1 1 auto', minWidth: 0 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSendBindEmailCode}
+                          disabled={bindEmailSending || bindEmailCooldown > 0 || !bindEmailInput.trim()}
+                          class="settings-btn-secondary"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          {bindEmailCooldown > 0
+                            ? t('settings.resend_email_code', { seconds: bindEmailCooldown })
+                            : t('settings.send_email_code')}
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          onClick={handleBindEmail}
+                          disabled={bindEmailSaving || !bindEmailInput.trim() || !isValidEmailOtp(bindEmailCode)}
+                          class="settings-btn-primary settings-submit-btn"
+                          style={{ opacity: (!bindEmailInput.trim() || !isValidEmailOtp(bindEmailCode)) ? '0.5' : '1' }}
+                        >
+                          {bindEmailSaving ? t('common.loading') : t('settings.bind_email_btn')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {bindEmailMsg && (
+                    <div style={{ marginTop: '8px', fontSize: '13px', color: messageColor(bindEmailMsg.type) }}>
+                      {bindEmailMsg.text}
                     </div>
                   )}
                 </div>

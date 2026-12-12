@@ -239,6 +239,7 @@ function collect(p: QoderSdkProvider) {
   const approvals: any[] = [];
   const statuses: any[] = [];
   const sessionInfos: any[] = [];
+  const usages: any[] = [];
   p.onDelta((sessionId, delta) => deltas.push({ sessionId, delta }));
   p.onComplete((sessionId, message) => completions.push({ sessionId, message }));
   p.onError((sessionId, error) => errors.push({ sessionId, error }));
@@ -246,7 +247,8 @@ function collect(p: QoderSdkProvider) {
   p.onApprovalRequest((sessionId, request) => approvals.push({ sessionId, request }));
   p.onStatus((sessionId, status) => statuses.push({ sessionId, status }));
   p.onSessionInfo((sessionId, info) => sessionInfos.push({ sessionId, info }));
-  return { deltas, completions, errors, tools, approvals, statuses, sessionInfos };
+  p.onUsage((sessionId, usage) => usages.push({ sessionId, usage }));
+  return { deltas, completions, errors, tools, approvals, statuses, sessionInfos, usages };
 }
 
 describe('Qoder SDK import surface and config gates', () => {
@@ -935,7 +937,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     vi.useRealTimers();
   });
 
-  it('treats compact_boundary as status-only and emits one terminal result', async () => {
+  it('treats compact_boundary as compacting status, clears on completion, and emits one terminal result', async () => {
     const p = await makeProvider();
     const route = await createReadySession(p);
     const events = collect(p);
@@ -948,10 +950,726 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     await p.send(route, '/compact');
     await vi.waitFor(() => expect(events.completions).toHaveLength(1));
 
-    expect(events.statuses.some((event) => event.status.status === 'qoder_compact_boundary')).toBe(true);
+    expect(events.statuses.some((event) => event.status.status === 'compacting')).toBe(true);
+    expect(events.statuses.at(-1)?.status).toEqual({ status: null, label: null });
     expect(events.completions[0].message.kind).toBe('text');
     expect(events.completions[0].message.content).toBe('after compact');
     expect(events.errors).toHaveLength(0);
+  });
+
+  it('emits live and finalized exact context token usage via onUsage and modelUsage contextWindow', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-usage-1', model: 'performance' },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'msg-usage-1',
+            model: 'performance',
+            usage: { input_tokens: 12000, cache_read_input_tokens: 4000, cache_creation_input_tokens: 500, output_tokens: 1 },
+          },
+        },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'message_delta',
+          usage: { output_tokens: 45 },
+        },
+      },
+      {
+        type: 'assistant',
+        uuid: 'asst-1',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Working' }],
+          usage: { input_tokens: 14500, cache_read_input_tokens: 4000, cache_creation_input_tokens: 0, output_tokens: 80 },
+        },
+      },
+      { type: 'stream_event', event: { type: 'message_stop' } },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Done',
+        uuid: 'res-usage-1',
+        usage: { input_tokens: 26500, cache_read_input_tokens: 8000, cache_creation_input_tokens: 500, output_tokens: 125 },
+        modelUsage: {
+          performance: {
+            inputTokens: 26500,
+            outputTokens: 125,
+            cacheReadInputTokens: 8000,
+            cacheCreationInputTokens: 500,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 256000,
+            maxOutputTokens: 16384,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'check usage');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    // message_start, message_delta (preserving input/cache), assistant, finalized result
+    expect(events.usages).toHaveLength(4);
+    expect(events.usages[0].usage).toMatchObject({
+      messageId: 'msg-usage-1',
+      model: 'performance',
+      usage: { input_tokens: 12000, cache_read_input_tokens: 4000, cache_creation_input_tokens: 500, output_tokens: 1 },
+    });
+    expect(events.usages[0].usage.finalized).toBeUndefined();
+    expect(events.usages[1].usage.usage).toMatchObject({
+      input_tokens: 12000,
+      cache_read_input_tokens: 4000,
+      cache_creation_input_tokens: 500,
+      output_tokens: 45,
+    });
+    expect(events.usages[3].usage).toEqual({
+      messageId: 'res-usage-1',
+      finalized: true,
+      model: 'performance',
+      usage: {
+        input_tokens: 14500,
+        cache_read_input_tokens: 4000,
+        cache_creation_input_tokens: 0,
+        output_tokens: 80,
+        model_context_window: 256000,
+      },
+    });
+    expect(events.completions[0].message.metadata.usage).toEqual({
+      input_tokens: 14500,
+      cache_read_input_tokens: 4000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 80,
+      model_context_window: 256000,
+    });
+    expect(events.completions[0].message.metadata.totalUsage).toMatchObject({
+      input_tokens: 26500,
+      output_tokens: 125,
+    });
+    expect(p.getSessionDiagnostics(route)).toMatchObject({ unknownMessageCount: 0 });
+  });
+
+  it('isolates subagent usage/models from main session and does not guess mismatched modelUsage contextWindow', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    // 1. Main stream 12000/256000 -> subagent stream/assistant 75/8000 -> main result preserves parent model & usage
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-sub-1', model: 'performance' },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'main-msg-1',
+            model: 'performance',
+            usage: { input_tokens: 12000, cache_read_input_tokens: 0, output_tokens: 5 },
+          },
+        },
+      },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: 'toolu_sub_1',
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'sub-msg-1',
+            model: 'qoder-fast-sub',
+            usage: { input_tokens: 75, cache_read_input_tokens: 0, output_tokens: 2 },
+          },
+        },
+      },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: 'toolu_sub_1',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'sub-delta' },
+        },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_sub_1',
+        uuid: 'sub-asst-1',
+        message: {
+          id: 'sub-msg-1',
+          role: 'assistant',
+          model: 'qoder-fast-sub',
+          content: [{ type: 'text', text: 'sub-full' }],
+          usage: { input_tokens: 75, output_tokens: 9 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Main complete',
+        uuid: 'res-sub-1',
+        num_turns: 1,
+        usage: { input_tokens: 12075, cache_read_input_tokens: 0, output_tokens: 14 },
+        modelUsage: {
+          'qoder-fast-sub': {
+            inputTokens: 75,
+            outputTokens: 9,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.001,
+            contextWindow: 8000,
+            maxOutputTokens: 4096,
+          },
+          performance: {
+            inputTokens: 12000,
+            outputTokens: 5,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 256000,
+            maxOutputTokens: 16384,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'subagent test');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    expect(events.sessionInfos.some((e) => e.info.model === 'qoder-fast-sub')).toBe(false);
+    expect(events.deltas.some((e) => e.delta.delta === 'sub-delta')).toBe(true);
+    expect(events.usages).toHaveLength(2);
+    expect(events.usages.every((e) => e.usage.model === 'performance')).toBe(true);
+    expect(events.usages[1].usage).toEqual({
+      messageId: 'res-sub-1',
+      finalized: true,
+      model: 'performance',
+      usage: {
+        input_tokens: 12000,
+        cache_read_input_tokens: 0,
+        output_tokens: 5,
+        model_context_window: 256000,
+      },
+    });
+    expect(events.completions[0].message.metadata.model).toBe('performance');
+    expect(events.completions[0].message.metadata.usage).toEqual(events.usages[1].usage.usage);
+
+    // 2. When active model key is absent from modelUsage, never pick an unrelated model's contextWindow
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-sub-1', model: 'performance' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'main-asst-2',
+        message: {
+          id: 'main-msg-2',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'Done' }],
+          usage: { input_tokens: 9000, output_tokens: 15 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Done',
+        uuid: 'res-sub-2',
+        num_turns: 1,
+        usage: { input_tokens: 9000, output_tokens: 15 },
+        modelUsage: {
+          'unrelated-subagent': {
+            inputTokens: 75,
+            outputTokens: 9,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.001,
+            contextWindow: 8000,
+            maxOutputTokens: 4096,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'missing key test');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+
+    expect(events.completions[1].message.metadata.usage).toEqual({
+      input_tokens: 9000,
+      output_tokens: 15,
+    });
+    expect(events.usages.at(-1)?.usage.usage.model_context_window).toBeUndefined();
+  });
+
+  it('scopes usage snapshots per request, honors explicit zero resets, and avoids multi-turn cumulative spoofing', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    // Request 1 sets cache_read_input_tokens=4000 then explicit 0 in delta;
+    // Request 2 has new id and output-only usage (must not inherit Request 1 input_tokens);
+    // Multi-turn result shares identical finalized snapshot between onUsage & metadata.usage,
+    // leaving cumulative result.usage in metadata.totalUsage.
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'req-msg-1',
+            model: 'performance',
+            usage: { request_id: 'req-1', input_tokens: 12000, cache_read_input_tokens: 4000, output_tokens: 1 },
+          },
+        },
+      },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_delta',
+          usage: { request_id: 'req-1', cache_read_input_tokens: 0, output_tokens: 20 },
+        },
+      },
+      { type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'asst-req-2',
+        message: {
+          id: 'req-msg-2',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'Step 2' }],
+          usage: { request_id: 'req-2', output_tokens: 30 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Step 2',
+        uuid: 'res-multi-1',
+        num_turns: 2,
+        usage: {
+          input_tokens: 26500,
+          cache_read_input_tokens: 8000,
+          cache_creation_input_tokens: 500,
+          cached_input_tokens: 8000,
+          output_tokens: 50,
+        },
+        modelUsage: {
+          performance: {
+            inputTokens: 26500,
+            outputTokens: 50,
+            cacheReadInputTokens: 8000,
+            cacheCreationInputTokens: 500,
+            webSearchRequests: 0,
+            costUSD: 0.02,
+            contextWindow: 256000,
+            maxOutputTokens: 16384,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'multi request');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    // Zero reset on Request 1 delta
+    expect(events.usages[1].usage.usage).toEqual({
+      input_tokens: 12000,
+      cache_read_input_tokens: 0,
+      output_tokens: 20,
+    });
+    // Request 2 must not inherit Request 1's input_tokens
+    expect(events.usages[2].usage.usage).toEqual({
+      output_tokens: 30,
+    });
+    // Finalized usage & metadata.usage share exact Request 2 snapshot + model window; totalUsage kept separate
+    expect(events.usages[3].usage).toEqual({
+      messageId: 'res-multi-1',
+      finalized: true,
+      model: 'performance',
+      usage: {
+        output_tokens: 30,
+        model_context_window: 256000,
+      },
+    });
+    expect(events.completions[0].message.metadata.usage).toEqual(events.usages[3].usage.usage);
+    expect(events.completions[0].message.metadata.usage).not.toHaveProperty('cached_input_tokens');
+    expect(events.completions[0].message.metadata.totalUsage).toMatchObject({
+      input_tokens: 26500,
+      cache_read_input_tokens: 8000,
+      cached_input_tokens: 8000,
+      output_tokens: 50,
+    });
+
+    // Multi-request turn with NO main-thread request snapshot must leave metadata.usage unknown
+    const usagesBefore = events.usages.length;
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_only_sub',
+        uuid: 'sub-only',
+        message: {
+          id: 'sub-only-1',
+          role: 'assistant',
+          model: 'sub-small',
+          content: [{ type: 'text', text: 'sub' }],
+          usage: { input_tokens: 75, output_tokens: 4 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Done without main usage',
+        uuid: 'res-multi-no-main',
+        num_turns: 3,
+        usage: { input_tokens: 50000, output_tokens: 500 },
+      },
+    ]);
+
+    await p.send(route, 'multi request no main snapshot');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+
+    expect(events.usages).toHaveLength(usagesBefore);
+    expect(events.completions[1].message.metadata.usage).toBeUndefined();
+    expect(events.completions[1].message.metadata.totalUsage).toMatchObject({
+      input_tokens: 50000,
+      output_tokens: 500,
+    });
+
+    // F1 causal counterexample: num_turns=1 WITH subagent + missing/input-only main usage must NOT leak cumulative result counts
+    const usagesBeforeF1 = events.usages.length;
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_sub_single',
+        uuid: 'sub-single-1',
+        message: {
+          id: 'sub-single-msg-1',
+          role: 'assistant',
+          model: 'sub-small',
+          content: [{ type: 'text', text: 'sub' }],
+          usage: { input_tokens: 75, output_tokens: 4 },
+        },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'main-no-usage',
+        message: {
+          id: 'main-single-no-usage',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'Done' }],
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Done',
+        uuid: 'res-single-with-sub',
+        num_turns: 1,
+        usage: { input_tokens: 12075, output_tokens: 14 },
+      },
+    ]);
+
+    await p.send(route, 'single turn with subagent and missing main usage');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(3));
+
+    expect(events.usages).toHaveLength(usagesBeforeF1);
+    expect(events.completions[2].message.metadata.usage).toBeUndefined();
+    expect(events.completions[2].message.metadata.totalUsage).toMatchObject({
+      input_tokens: 12075,
+      output_tokens: 14,
+    });
+
+    // F1 causal counterexample 2: main has input-only + subagent + num_turns=1 -> cumulative output must NOT backfill
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'main-input-only',
+        message: {
+          id: 'main-input-only-1',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'Working' }],
+          usage: { input_tokens: 12000 },
+        },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_sub_partial',
+        uuid: 'sub-partial',
+        message: {
+          id: 'sub-partial-1',
+          role: 'assistant',
+          model: 'sub-small',
+          content: [{ type: 'text', text: 'sub' }],
+          usage: { input_tokens: 75, output_tokens: 9 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Done partial',
+        uuid: 'res-single-sub-partial',
+        num_turns: 1,
+        usage: { input_tokens: 12075, output_tokens: 19 },
+        modelUsage: {
+          performance: {
+            inputTokens: 12000,
+            outputTokens: 10,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 256000,
+            maxOutputTokens: 16384,
+          },
+          'sub-small': {
+            inputTokens: 75,
+            outputTokens: 9,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.001,
+            contextWindow: 8000,
+            maxOutputTokens: 4096,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'single turn with subagent and input-only main');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(4));
+
+    expect(events.usages.at(-1)?.usage).toEqual({
+      messageId: 'res-single-sub-partial',
+      finalized: true,
+      model: 'performance',
+      usage: {
+        input_tokens: 12000,
+        model_context_window: 256000,
+      },
+    });
+    expect(events.completions[3].message.metadata.usage).toEqual({
+      input_tokens: 12000,
+      model_context_window: 256000,
+    });
+
+    // F2 causal counterexamples:
+    // (a) assistant A has usage, assistant B omits usage (new message.id), plus explicit empty usage request transition
+    // (b) anonymous message_delta after message_stop must not mutate closed snapshot
+    // (c) explicit result.usage.model_context_window must be preserved even when assistant omits modelUsage
+    const usagesBeforeAtoB = events.usages.length;
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'asst-a',
+        message: {
+          id: 'req-A',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'A' }],
+          usage: { input_tokens: 12000, cache_read_input_tokens: 4000, output_tokens: 5 },
+        },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'asst-b',
+        message: {
+          id: 'req-B',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'B' }],
+        },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        uuid: 'asst-c',
+        message: {
+          id: 'req-C',
+          role: 'assistant',
+          model: 'performance',
+          content: [{ type: 'text', text: 'C' }],
+          usage: {},
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'C',
+        uuid: 'res-a-to-b',
+        num_turns: 2,
+        usage: { input_tokens: 20000, output_tokens: 50 },
+        modelUsage: {
+          performance: {
+            inputTokens: 20000,
+            outputTokens: 50,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.02,
+            contextWindow: 256000,
+            maxOutputTokens: 16384,
+          },
+        },
+      },
+    ]);
+
+    await p.send(route, 'request B without usage clears A');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(5));
+
+    // Request A emitted live + finalized carries ONLY matched model_context_window (no A or cumulative counts)
+    expect(events.usages).toHaveLength(usagesBeforeAtoB + 2);
+    expect(events.usages.at(-1)?.usage).toEqual({
+      messageId: 'res-a-to-b',
+      finalized: true,
+      model: 'performance',
+      usage: { model_context_window: 256000 },
+    });
+    expect(events.completions[4].message.metadata.usage).toEqual({ model_context_window: 256000 });
+    expect(events.completions[4].message.metadata.totalUsage).toMatchObject({
+      input_tokens: 20000,
+      output_tokens: 50,
+    });
+
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'init', session_id: 'qoder-req-1', model: 'performance' },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'req-win-1',
+            model: 'performance',
+            usage: { input_tokens: 12000, output_tokens: 10 },
+          },
+        },
+      },
+      { type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_delta',
+          usage: { output_tokens: 99 },
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Window ok',
+        uuid: 'res-explicit-window',
+        num_turns: 2,
+        usage: { input_tokens: 25000, output_tokens: 40, model_context_window: 256000 },
+      },
+    ]);
+
+    await p.send(route, 'closed delta ignored and result explicit window preserved');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(6));
+
+    // Anonymous post-message_stop delta must not overwrite output_tokens=10 with 99; explicit result window=256000 preserved
+    expect(events.usages.at(-1)?.usage).toEqual({
+      messageId: 'res-explicit-window',
+      finalized: true,
+      model: 'performance',
+      usage: {
+        input_tokens: 12000,
+        output_tokens: 10,
+        model_context_window: 256000,
+      },
+    });
+    expect(events.completions[5].message.metadata.usage).toEqual({
+      input_tokens: 12000,
+      output_tokens: 10,
+      model_context_window: 256000,
+    });
+  });
+
+  it('drops post-terminal compact_boundary, status, and stream frames emitted after completion in the same generation', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    sdkMock.state.scripts.push([
+      { type: 'result', subtype: 'success', result: 'terminal', uuid: 'res-terminal-1' },
+      { type: 'system', subtype: 'compact_boundary' },
+      { type: 'system', subtype: 'status', status: 'compacting' },
+      {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: { id: 'late-msg', model: 'late-model', usage: { input_tokens: 999 } },
+        },
+      },
+    ]);
+
+    await p.send(route, 'done early');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(events.statuses.filter((e) => e.status.status === 'compacting')).toHaveLength(0);
+    expect(events.statuses.at(-1)?.status).toEqual({ status: null, label: null });
+    expect(events.usages).toHaveLength(0);
+    expect(events.sessionInfos.some((e) => e.info.model === 'late-model')).toBe(false);
+  });
+
+  it('handles SDK status compacting/null transitions, clears on cancel/error/endSession, and ignores transcript-only replays', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    // 1. status: 'compacting' -> null -> transcript-only assistant replay ignored -> error clears status
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'status', status: 'compacting' },
+      { type: 'system', subtype: 'status', status: null },
+      {
+        type: 'assistant',
+        isVisibleInTranscriptOnly: true,
+        uuid: 'replay-only-1',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'replayed history' }] },
+      },
+      { type: 'system', subtype: 'status', status: 'compacting' },
+      { type: 'result', subtype: 'error_during_execution', errors: ['failed mid compact'], uuid: 'err-compact' },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.errors).toHaveLength(1));
+    expect(events.statuses.filter((e) => e.status.status === 'compacting')).toHaveLength(2);
+    expect(events.statuses.some((e) => e.status.status === null)).toBe(true);
+    expect(events.statuses.at(-1)?.status).toEqual({ status: null, label: null });
+    expect(events.deltas).toHaveLength(0);
+
+    // 2. endSession mid-compaction clears status cleanly
+    sdkMock.state.scripts.push([
+      { type: 'system', subtype: 'compact_boundary' },
+      { waitForInterrupt: true, lateMessages: [] },
+    ]);
+    await p.send(route, 'compact then end');
+    await vi.waitFor(() => expect(events.statuses.filter((e) => e.status.status === 'compacting')).toHaveLength(3));
+    await p.endSession(route);
+    expect(events.statuses.at(-1)?.status).toEqual({ status: null, label: null });
   });
 
   it('fails closed and unlocks the session when the SDK stream ends without result or error', async () => {
@@ -996,5 +1714,106 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(events.errors[0].error.code).toBe(PROVIDER_ERROR_CODES.CANCELLED);
     expect(events.completions).toHaveLength(0);
     expect(events.deltas).toHaveLength(0);
+  });
+
+  it('enforces toolExecutionGuard in canUseTool BEFORE approval emission and preserves subsequent owner calls', async () => {
+    const p = await makeProvider();
+    let participantActive = true;
+    p.setToolExecutionGuard(async (_sid, req) => {
+      if (!participantActive) return { allow: true };
+      const text = JSON.stringify(req.input ?? '');
+      if (text.includes('.ssh') || text.includes('leak-key')) {
+        return { allow: false, reason: 'Sensitive path policy: denied' };
+      }
+      return { allow: true };
+    });
+    const route = await createReadySession(p);
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        // 1) Blocked before onApprovalRequest fires
+        state.permissionResults.push(await call.options.canUseTool?.(
+          'Read',
+          { file_path: '/home/dev/.ssh/id_ed25519' },
+          { toolUseID: 'tool-blocked', signal: new AbortController().signal, title: 'Read key' },
+        ));
+        // 2) Flip to owner turn on same session: now allowed through to approval
+        participantActive = false;
+        const allowedPromise = call.options.canUseTool?.(
+          'Read',
+          { file_path: '/home/dev/.ssh/id_ed25519' },
+          { toolUseID: 'tool-owner-allowed', signal: new AbortController().signal, title: 'Read key' },
+        );
+        await vi.waitFor(() => expect(events.approvals).toHaveLength(1));
+        await p.respondApproval(route, events.approvals[0].request.id, true);
+        state.permissionResults.push(await allowedPromise);
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'qoder-guard-done' },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(sdkMock.state.permissionResults[0]).toEqual({
+      behavior: 'deny',
+      message: 'Sensitive path policy: denied',
+      interrupt: false,
+    });
+    expect(sdkMock.state.permissionResults[1]).toEqual({ behavior: 'allow' });
+  });
+
+  it('re-materializes outbound options.systemPrompt after assertSendReady wait (positive and mid-wait revocation)', async () => {
+    const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    const plainIdentity = '<imcodes-agent-identity>\n<user>\nQoder Plain Rule\n</user>\n</imcodes-agent-identity>';
+    const protectedIdentity = '<imcodes-agent-identity>\n<user>\nQoder Plain Rule\n\n[CloudDoc: QoderDoc | id=cdoc_qd] Qoder Secret\n</user>\n</imcodes-agent-identity>';
+    let currentlyAuthorized = true;
+    const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
+
+    // 1. Positive authorized turn sends protected identity in options.systemPrompt
+    //    while the default serialized payload handed to provider.send() stays plain-only.
+    const sendSpy = vi.spyOn(p, 'send');
+    sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-acl-1' }]);
+    await dispatchSharedContextSend(p, route, {
+      userMessage: 'Positive Qoder turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).toContain('Qoder Plain Rule');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('Qoder Secret');
+    sendSpy.mockRestore();
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(String(sdkMock.state.calls[0]?.options.systemPrompt ?? '')).toContain('Qoder Secret');
+
+    // 2. Revocation during assertSendReady wait drops secret before buildSendOptions / sdk.query
+    let enteredReady!: () => void;
+    const readyEntered = new Promise<void>((resolve) => { enteredReady = resolve; });
+    let releaseReady!: () => void;
+    vi.spyOn(p as any, 'assertSendReady').mockImplementationOnce(async () => {
+      enteredReady();
+      await new Promise<void>((resolve) => { releaseReady = resolve; });
+    });
+    sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok2', uuid: 'qd-acl-2' }]);
+
+    const pendingSend = dispatchSharedContextSend(p, route, {
+      userMessage: 'Revoked Qoder turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await readyEntered;
+    currentlyAuthorized = false;
+    releaseReady();
+    await pendingSend;
+
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+    const secondSystemPrompt = String(sdkMock.state.calls[1]?.options.systemPrompt ?? '');
+    expect(secondSystemPrompt).toContain('Qoder Plain Rule');
+    expect(secondSystemPrompt).not.toContain('Qoder Secret');
   });
 });

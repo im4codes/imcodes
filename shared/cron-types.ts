@@ -6,8 +6,71 @@ import type { SharedActorEnvelope } from './tab-sharing.js';
 
 export type CronActionType = 'command' | 'p2p' | 'send';
 
+export const EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE = 'external_cli_restricted' as const;
+export const EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION = 1 as const;
+
+/**
+ * Restricted external-CLI cron schedules only permit structured `send` and
+ * `selfManaged: true` `command` actions (never raw arbitrary commands or P2P).
+ */
+export function isAllowedExternalCliRestrictedCronAction(
+  action: { type?: unknown; selfManaged?: unknown } | null | undefined,
+): boolean {
+  if (!action || typeof action !== 'object') return false;
+  if (action.type === 'send') return true;
+  return action.type === 'command' && action.selfManaged === true;
+}
+
+export interface ExternalCliRestrictedPersistedCronAction {
+  type: typeof EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE;
+  version: typeof EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION;
+  action: CronSendAction | CronCommandAction;
+}
+
+export function isExternalCliRestrictedPersistedCronAction(
+  raw: unknown,
+): raw is ExternalCliRestrictedPersistedCronAction {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  if (record.type !== EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE) return false;
+  if (record.version !== EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION) return false;
+  if (!record.action || typeof record.action !== 'object' || Array.isArray(record.action)) return false;
+  return isAllowedExternalCliRestrictedCronAction(record.action as { type?: unknown; selfManaged?: unknown });
+}
+
+export function wrapExternalCliRestrictedCronAction(
+  action: CronAction,
+): ExternalCliRestrictedPersistedCronAction {
+  if (!isAllowedExternalCliRestrictedCronAction(action)) {
+    throw new Error('external_cli_cron_action_not_allowed');
+  }
+  return {
+    type: EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE,
+    version: EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION,
+    action: action as CronSendAction | CronCommandAction,
+  };
+}
+
+export function unwrapCronActionForRead(
+  raw: unknown,
+): { wrapped: boolean; validWrapper: boolean; action: unknown } {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as { type?: unknown }).type === EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE) {
+    if (isExternalCliRestrictedPersistedCronAction(raw)) {
+      return { wrapped: true, validWrapper: true, action: raw.action };
+    }
+    return { wrapped: true, validWrapper: false, action: null };
+  }
+  return { wrapped: false, validWrapper: false, action: raw };
+}
+
 /** Static capability advertised by daemons supporting exact scoped cron send binding & self-delivery. */
 export const CRON_EXACT_SEND_CAPABILITY_V1 = 'cron_exact_send_v1';
+
+/** Static capability advertised by daemons whose durable ledger releases skipped_busy & reports accepted/delivered/failed states. */
+export const CRON_DELIVERY_LEDGER_CAPABILITY_V2 = 'cron_delivery_ledger_v2';
+
+/** Fail-closed error code returned when managed enterprise accounts/shared daemons attempt local daemon cron operations in v1. */
+export const CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR = 'enterprise_cron_local_dispatch_disabled' as const;
 
 /**
  * Body `error` of a cron API 401 for a request that names a server (`X-Server-Id`) but carries no credential at all: a
@@ -441,6 +504,9 @@ export interface CronDispatchMessage {
   [SHARED_MACHINE_AUTHORITY_FIELD]?: string;
   /** Server-resolved participant envelope paired with sharedMachineAuthority. */
   sharedActor?: SharedActorEnvelope;
+  /** Explicit enterprise marker used for defense-in-depth refusal on local daemons. */
+  enterpriseManaged?: boolean;
+  enterpriseId?: string;
   action: CronAction;
 }
 
@@ -450,6 +516,8 @@ export interface CronCommandResultMessage {
   executionId?: string;
   detail: string;
   status?: 'manual_trigger' | 'dispatched' | 'partial' | 'skipped_busy' | 'error';
+  /** Distinguishes daemon ledger duplicates (`accepted` in-flight vs `delivered` vs `failed`). */
+  ledgerState?: 'accepted' | 'delivered' | 'failed';
 }
 
 // ── Job status ───────────────────────────────────────────────────────────

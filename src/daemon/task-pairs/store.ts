@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { normalizeAuditBlockingSeverities } from '../../../shared/audit-convergence.js';
+import { finalizeSqliteLegacyScrub } from '../../store/sqlite-secure-scrub.js';
 import {
   TASK_PAIR_BRAIN_NOTICE_STATUSES,
   TASK_PAIR_DEFAULT_MAX_CONCURRENCY,
@@ -30,6 +31,7 @@ import {
 } from '../../../shared/task-pair.js';
 import { assertNotRealImcodesPathInTests } from '../../util/test-home-guard.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { randomUUID } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
@@ -92,6 +94,9 @@ export interface TaskPairLiveness {
   participantRecoveryCount?: number;
   participantRecoveryAttempts?: number;
   participantRecoveryLastAt?: number;
+  participantRecoveryEpisodeKey?: string;
+  participantRecoveryGenerations?: Record<string, number>;
+  participantRecoveryErrorActive?: Record<string, boolean>;
   participantRecoveryEscalatedAt?: number;
   /** Runtime/restart identity for the last recovery state message delivered. */
   participantRecoveryRestartId?: string;
@@ -262,6 +267,19 @@ function participantsOf(pair: StoredTaskPair): string[] {
   return [...new Set([pair.state.executor, pair.state.auditor, pair.state.brain])].filter((session): session is string => !!session);
 }
 
+const ROLE_APPLYING_EFFECTS_BY_VERB: Readonly<Record<string, ReadonlySet<string>>> = {
+  QUEUE: new Set(['created', 'updated', 'reopened']),
+  DISPATCH: new Set(['created', 'dispatched']),
+  REASSIGN: new Set(['reassigned', 'reassigned_auditor']),
+  STARTED: new Set(['created']),
+  WORKING: new Set(['created']),
+  READY_FOR_AUDIT: new Set(['created']),
+};
+
+function isAppliedRoleAssignmentEvent(verb: string, effect: string): boolean {
+  return Boolean(ROLE_APPLYING_EFFECTS_BY_VERB[verb]?.has(effect));
+}
+
 function pairKey(project: string, taskId: string): string {
   return `${project}\u0000${taskId}`;
 }
@@ -278,6 +296,14 @@ export class TaskPairStore {
    */
   #activeIndex: ActivePairIndex | undefined;
   readonly #livenessDbWriteAt = new Map<string, number>();
+  readonly #legacyRoleAssignedCache = new Map<string, { executorAssignedAt?: number; auditorAssignedAt?: number }>();
+  /**
+   * Both owner and participant machine authority JWTs stay strictly in daemon RAM
+   * (never persisted to SQLite). Participant provenance (`kind = 'participant'`,
+   * `actor_user_id`) remains persisted with `authority = NULL` so restarts fail
+   * closed without ever upgrading a participant pair to owner authority.
+   */
+  readonly #inMemoryPrivateAuthorities = new Map<string, TaskPairPrivateAuthority>();
   /**
    * Activity stamps not yet written: the newest liveness of each pair whose
    * last stamp was deferred. Every read overlays it, so a reader (or a state
@@ -302,6 +328,7 @@ export class TaskPairStore {
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
+      PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS task_pairs (
         project TEXT NOT NULL,
         task_id TEXT NOT NULL,
@@ -401,6 +428,22 @@ export class TaskPairStore {
         if (!columns.some((column) => column.name === 'details_json')) throw error;
       }
     }
+    // Scrub any legacy plaintext JWTs persisted by older daemons, vacuuming freed B-tree pages and
+    // verifying PRAGMA wal_checkpoint(TRUNCATE) succeeded before persisting the completion marker.
+    const scrubMarkerKey = 'private_authority_ram_only_scrub_v1';
+    const scrubbedMeta = this.getMeta(scrubMarkerKey) === '1';
+    const deletedOwners = Number(this.#db.prepare("DELETE FROM task_pair_private_authority WHERE kind != 'participant'").run().changes ?? 0);
+    const clearedParticipantTokens = Number(this.#db.prepare('UPDATE task_pair_private_authority SET authority = NULL WHERE authority IS NOT NULL').run().changes ?? 0);
+    finalizeSqliteLegacyScrub({
+      db: this.#db,
+      isFileBacked: dbPath !== ':memory:',
+      scrubbedRows: deletedOwners + clearedParticipantTokens,
+      alreadyCompleted: scrubbedMeta,
+      markCompleted: () => this.setMeta(scrubMarkerKey, '1'),
+      clearCompleted: () => {
+        this.#db.prepare('DELETE FROM task_pair_meta WHERE key = ?').run(scrubMarkerKey);
+      },
+    });
   }
 
   close(): void {
@@ -409,7 +452,9 @@ export class TaskPairStore {
     this.#livenessFlushTimer = undefined;
     this.#activeIndex = undefined;
     this.#livenessDbWriteAt.clear();
+    this.#legacyRoleAssignedCache.clear();
     this.#pendingLiveness.clear();
+    this.#inMemoryPrivateAuthorities.clear();
     this.#db.close();
   }
 
@@ -800,6 +845,10 @@ export class TaskPairStore {
     }
     this.#pendingLiveness.delete(pairKey(project, state.taskId));
     this.#livenessDbWriteAt.delete(pairKey(project, state.taskId));
+    const key = pairKey(project, state.taskId);
+    for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+      if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
+    }
     this.#refreshIndexEntry(project, state.taskId);
     for (const listener of this.#listeners) {
       try { listener(project, state.taskId); } catch { /* observers never break a write */ }
@@ -892,6 +941,52 @@ export class TaskPairStore {
       event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
     );
+    if (Number(result.changes) > 0 && isAppliedRoleAssignmentEvent(event.verb, event.effect)) {
+      const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
+      for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+        if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
+      }
+    }
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Insert or update an idempotency-keyed outcome event when a prior failed
+   * delivery attempt later succeeds (scoped to same project/task_id/verb,
+   * and refusing to overwrite already-settled effects such as sent/queued).
+   */
+  upsertEvent(event: TaskPairEventRecord, options?: { unlessExistingEffects?: readonly string[] }): boolean {
+    const guarded = (options?.unlessExistingEffects ?? []).filter((value) => typeof value === 'string' && value.length > 0);
+    const guardClause = guarded.length > 0
+      ? ` AND task_pair_events.effect NOT IN (${guarded.map(() => '?').join(', ')})`
+      : '';
+    const result = this.#db.prepare(`
+      INSERT INTO task_pair_events (id, project, task_id, writer, role, verb, attrs_json, effect, unusual, source, from_status, to_status, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        writer = excluded.writer,
+        role = excluded.role,
+        attrs_json = excluded.attrs_json,
+        effect = excluded.effect,
+        unusual = excluded.unusual,
+        source = excluded.source,
+        from_status = excluded.from_status,
+        to_status = excluded.to_status,
+        at = excluded.at
+      WHERE task_pair_events.project = excluded.project
+        AND task_pair_events.task_id = excluded.task_id
+        AND task_pair_events.verb = excluded.verb${guardClause}
+    `).run(
+      event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
+      event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
+      ...guarded,
+    );
+    if (Number(result.changes) > 0 && isAppliedRoleAssignmentEvent(event.verb, event.effect)) {
+      const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
+      for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+        if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
+      }
+    }
     return Number(result.changes) > 0;
   }
 
@@ -899,24 +994,77 @@ export class TaskPairStore {
     return !!this.#db.prepare('SELECT 1 FROM task_pair_events WHERE id = ?').get(id);
   }
 
+  getEventById(id: string): TaskPairEventRecord | null {
+    const row = this.#db.prepare('SELECT * FROM task_pair_events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? eventFromRow(row) : null;
+  }
+
   listEvents(project: string, taskId: string, limit = 100): TaskPairEventRecord[] {
     const rows = this.#db.prepare('SELECT * FROM task_pair_events WHERE project = ? AND task_id = ? ORDER BY at DESC LIMIT ?')
       .all(project, taskId, limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: String(row.id),
-      project: String(row.project),
-      taskId: String(row.task_id),
-      writer: String(row.writer),
-      role: String(row.role) as TaskPairRole,
-      verb: String(row.verb),
-      attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
-      effect: String(row.effect),
-      unusual: Number(row.unusual) === 1,
-      source: String(row.source) as TaskPairEventSource,
-      ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
-      ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
-      at: Number(row.at),
-    }));
+    return rows.map(eventFromRow);
+  }
+
+  /**
+   * Recover role-assignment timestamps for active legacy pairs persisted before
+   * `executorAssignedAt`/`auditorAssignedAt` existed, using durable `task_pair_events`.
+   */
+  getLegacyRoleAssignedAt(
+    project: string,
+    state: Pick<TaskPairState, 'taskId' | 'executor' | 'auditor' | 'executorAssignedAt' | 'auditorAssignedAt'>,
+  ): { executorAssignedAt?: number; auditorAssignedAt?: number } {
+    const needExec = Boolean(state.executor && state.executorAssignedAt === undefined);
+    const needAud = Boolean(state.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR && state.auditorAssignedAt === undefined);
+    if (!needExec && !needAud) return {};
+    const cacheKey = `${pairKey(project, state.taskId)}\u0000${state.executor ?? ''}\u0000${state.auditor ?? ''}`;
+    const cached = this.#legacyRoleAssignedCache.get(cacheKey);
+    if (cached) return cached;
+    const rows = this.#db.prepare(
+      `SELECT verb, writer, attrs_json, effect, at
+       FROM task_pair_events
+       WHERE project = ? AND task_id = ?
+         AND (
+           (verb = 'QUEUE' AND effect IN ('created', 'updated', 'reopened'))
+           OR (verb = 'DISPATCH' AND effect IN ('created', 'dispatched'))
+           OR (verb = 'REASSIGN' AND effect IN ('reassigned', 'reassigned_auditor'))
+           OR (verb IN ('STARTED', 'WORKING', 'READY_FOR_AUDIT') AND effect = 'created')
+         )
+       ORDER BY at ASC, rowid ASC`,
+    ).all(project, state.taskId) as Array<{ verb: string; writer: string; attrs_json: string; effect: string; at: number }>;
+    let curExec: string | undefined;
+    let curExecAt: number | undefined;
+    let curAud: string | undefined;
+    let curAudAt: number | undefined;
+    for (const row of rows) {
+      if (!isAppliedRoleAssignmentEvent(row.verb, row.effect)) continue;
+      let attrs: Record<string, string>;
+      try {
+        attrs = JSON.parse(String(row.attrs_json)) as Record<string, string>;
+      } catch {
+        continue;
+      }
+      const at = Number(row.at);
+      if (!Number.isFinite(at) || at <= 0) continue;
+      const nextExec = attrs.executor
+        || (row.effect === 'created' && (row.verb === 'STARTED' || row.verb === 'WORKING' || row.verb === 'READY_FOR_AUDIT')
+          ? row.writer
+          : undefined);
+      if (nextExec && nextExec !== curExec) {
+        curExec = nextExec;
+        curExecAt = at;
+      }
+      if (attrs.auditor && attrs.auditor !== curAud) {
+        curAud = attrs.auditor;
+        curAudAt = attrs.auditor === TASK_PAIR_NO_AUDITOR ? undefined : at;
+      }
+    }
+    const resolved: { executorAssignedAt?: number; auditorAssignedAt?: number } = {
+      ...(needExec && curExec === state.executor && curExecAt ? { executorAssignedAt: curExecAt } : {}),
+      ...(needAud && curAud === state.auditor && curAudAt ? { auditorAssignedAt: curAudAt } : {}),
+    };
+    if (this.#legacyRoleAssignedCache.size >= 500) this.#legacyRoleAssignedCache.clear();
+    this.#legacyRoleAssignedCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   /**
@@ -1069,13 +1217,20 @@ export class TaskPairStore {
     this.#db.prepare(
       'DELETE FROM task_pair_private_authority WHERE NOT EXISTS (SELECT 1 FROM task_pairs WHERE task_pairs.project = task_pair_private_authority.project AND task_pairs.task_id = task_pair_private_authority.task_id)',
     ).run();
+    for (const key of this.#inMemoryPrivateAuthorities.keys()) {
+      const sep = key.indexOf('\u0000');
+      const project = sep >= 0 ? key.slice(0, sep) : '';
+      const taskId = sep >= 0 ? key.slice(sep + 1) : '';
+      const exists = this.#db.prepare('SELECT 1 FROM task_pairs WHERE project = ? AND task_id = ?').get(project, taskId);
+      if (!exists) this.#inMemoryPrivateAuthorities.delete(key);
+    }
     this.#activeIndex = undefined;
   }
 
   /**
-   * Persist per-pair machine authority in a private table never projected into TaskPairState,
-   * timeline events, WS console snapshots, or MCP projections.
-   * Participant-bound pairs fail closed and can never be upgraded to owner authority.
+   * Persist per-pair participant provenance (`kind='participant'`, `authority=NULL`) while keeping
+   * ALL machine authority JWTs (both owner and participant) strictly in daemon RAM.
+   * Participant-bound pairs fail closed after restart and can never upgrade to owner authority.
    */
   recordPrivateAuthority(
     project: string,
@@ -1085,52 +1240,86 @@ export class TaskPairStore {
       | { kind: 'participant'; actorUserId: string; authority: string | null; updatedAt?: number },
   ): void {
     const now = entry.updatedAt ?? Date.now();
+    const key = pairKey(project, taskId);
     if (entry.kind === 'participant') {
-      const actorUserId = entry.actorUserId.trim() || 'participant';
-      const authority = typeof entry.authority === 'string' && entry.authority.trim() ? entry.authority.trim() : null;
+      const incomingActor = entry.actorUserId.trim() || 'participant';
+      const incomingAuthority = typeof entry.authority === 'string' && entry.authority.trim() ? entry.authority.trim() : null;
+      const existingRow = this.#db.prepare(
+        'SELECT kind, actor_user_id FROM task_pair_private_authority WHERE project = ? AND task_id = ?',
+      ).get(project, taskId) as { kind?: string; actor_user_id?: string | null } | undefined;
+      const existingMem = this.#inMemoryPrivateAuthorities.get(key);
+      const dbActor = existingRow?.kind === 'participant'
+        ? ((typeof existingRow.actor_user_id === 'string' && existingRow.actor_user_id.trim()) ? existingRow.actor_user_id.trim() : 'participant')
+        : null;
+      const memActor = existingMem?.kind === 'participant'
+        ? (existingMem.actorUserId.trim() || 'participant')
+        : null;
+      // Preserve real-human provenance monotonically across restarts and later non-human/other-actor updates.
+      const existingRealHuman = (dbActor && dbActor !== IMCODES_EXTERNAL_CLI_SENDER)
+        ? dbActor
+        : ((memActor && memActor !== IMCODES_EXTERNAL_CLI_SENDER) ? memActor : null);
+      let actorUserId = incomingActor;
+      let authority = incomingAuthority;
+      if (existingRealHuman) {
+        if (incomingActor === IMCODES_EXTERNAL_CLI_SENDER) {
+          actorUserId = existingRealHuman;
+          authority = null;
+        } else if (incomingActor !== existingRealHuman) {
+          actorUserId = 'participant';
+          authority = null;
+        }
+      } else if ((dbActor === IMCODES_EXTERNAL_CLI_SENDER || memActor === IMCODES_EXTERNAL_CLI_SENDER)
+        && incomingActor !== IMCODES_EXTERNAL_CLI_SENDER) {
+        authority = null;
+      }
       this.#db.prepare(`
         INSERT INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at)
-        VALUES (?, ?, 'participant', ?, ?, ?)
+        VALUES (?, ?, 'participant', ?, NULL, ?)
         ON CONFLICT (project, task_id) DO UPDATE SET
           kind = 'participant',
           actor_user_id = excluded.actor_user_id,
-          authority = excluded.authority,
+          authority = NULL,
           updated_at = excluded.updated_at
-      `).run(project, taskId, actorUserId, authority, now);
+      `).run(project, taskId, actorUserId, now);
+      this.#inMemoryPrivateAuthorities.set(key, {
+        kind: 'participant',
+        actorUserId,
+        authority,
+        updatedAt: now,
+      });
       return;
     }
     const authority = entry.authority.trim();
     if (!authority) return;
-    this.#db.prepare(`
-      INSERT INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at)
-      VALUES (?, ?, 'owner', NULL, ?, ?)
-      ON CONFLICT (project, task_id) DO UPDATE SET
-        kind = 'owner',
-        actor_user_id = NULL,
-        authority = excluded.authority,
-        updated_at = excluded.updated_at
-      WHERE task_pair_private_authority.kind != 'participant'
-    `).run(project, taskId, authority, now);
+    const existing = this.#db.prepare('SELECT kind FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
+      .get(project, taskId) as { kind?: string } | undefined;
+    if (existing?.kind === 'participant' || this.#inMemoryPrivateAuthorities.get(key)?.kind === 'participant') return;
+    this.#inMemoryPrivateAuthorities.set(key, { kind: 'owner', authority, updatedAt: now });
+  }
+
+  clearInMemoryPrivateAuthorities(): void {
+    this.#inMemoryPrivateAuthorities.clear();
   }
 
   getPrivateAuthority(project: string, taskId: string): TaskPairPrivateAuthority | undefined {
-    const row = this.#db.prepare('SELECT kind, actor_user_id, authority, updated_at FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
-      .get(project, taskId) as { kind: string; actor_user_id: string | null; authority: string | null; updated_at: number } | undefined;
-    if (!row) return undefined;
-    const updatedAt = Number(row.updated_at ?? 0);
-    if (row.kind === 'participant') {
+    const key = pairKey(project, taskId);
+    const row = this.#db.prepare('SELECT kind, actor_user_id, updated_at FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
+      .get(project, taskId) as { kind: string; actor_user_id: string | null; updated_at: number } | undefined;
+    const mem = this.#inMemoryPrivateAuthorities.get(key);
+    if (row?.kind === 'participant') {
+      const updatedAt = Number(row.updated_at ?? 0);
       return {
         kind: 'participant',
         actorUserId: typeof row.actor_user_id === 'string' && row.actor_user_id.trim() ? row.actor_user_id.trim() : 'participant',
-        authority: typeof row.authority === 'string' && row.authority.trim() ? row.authority.trim() : null,
+        authority: mem?.kind === 'participant' ? mem.authority : null,
         updatedAt,
       };
     }
-    if (row.kind === 'owner' && typeof row.authority === 'string' && row.authority.trim()) {
+    if (mem?.kind === 'owner') {
       return {
         kind: 'owner',
-        authority: row.authority.trim(),
-        updatedAt,
+        authority: mem.authority,
+        updatedAt: mem.updatedAt,
       };
     }
     return undefined;
@@ -1181,7 +1370,15 @@ export class TaskPairStore {
     if (hasParticipant) {
       const allParticipant = entries.every((entry): entry is Extract<TaskPairPrivateAuthority, { kind: 'participant' }> => entry?.kind === 'participant');
       if (!allParticipant) {
-        return { kind: 'participant', actorUserId: 'participant', authority: null, updatedAt: Date.now() };
+        const hasHumanParticipant = entries.some(
+          (entry) => entry?.kind === 'participant' && entry.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER,
+        );
+        return {
+          kind: 'participant',
+          actorUserId: hasHumanParticipant ? 'participant' : IMCODES_EXTERNAL_CLI_SENDER,
+          authority: null,
+          updatedAt: Date.now(),
+        };
       }
       const actors = new Set(entries.map((entry) => entry.actorUserId));
       const singleActor = actors.size === 1 ? [...actors][0]! : 'participant';
@@ -1245,6 +1442,25 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     ...(Number.isFinite(Number(raw.participantRecoveryCount)) ? { participantRecoveryCount: Number(raw.participantRecoveryCount) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryAttempts)) ? { participantRecoveryAttempts: Number(raw.participantRecoveryAttempts) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryLastAt)) ? { participantRecoveryLastAt: Number(raw.participantRecoveryLastAt) } : {}),
+    ...(typeof raw.participantRecoveryEpisodeKey === 'string' ? { participantRecoveryEpisodeKey: raw.participantRecoveryEpisodeKey } : {}),
+    ...(raw.participantRecoveryGenerations && typeof raw.participantRecoveryGenerations === 'object' && !Array.isArray(raw.participantRecoveryGenerations)
+      ? {
+          participantRecoveryGenerations: Object.fromEntries(
+            Object.entries(raw.participantRecoveryGenerations as Record<string, unknown>)
+              .filter(([, v]) => Number.isFinite(Number(v)))
+              .map(([k, v]) => [k, Number(v)]),
+          ),
+        }
+      : {}),
+    ...(raw.participantRecoveryErrorActive && typeof raw.participantRecoveryErrorActive === 'object' && !Array.isArray(raw.participantRecoveryErrorActive)
+      ? {
+          participantRecoveryErrorActive: Object.fromEntries(
+            Object.entries(raw.participantRecoveryErrorActive as Record<string, unknown>)
+              .filter(([, v]) => v === true)
+              .map(([k]) => [k, true as const]),
+          ),
+        }
+      : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryEscalatedAt)) ? { participantRecoveryEscalatedAt: Number(raw.participantRecoveryEscalatedAt) } : {}),
     ...(typeof raw.participantRecoveryRestartId === 'string' ? { participantRecoveryRestartId: raw.participantRecoveryRestartId } : {}),
     ...(typeof raw.participantObservedExecutorEpoch === 'string' ? { participantObservedExecutorEpoch: raw.participantObservedExecutorEpoch } : {}),
@@ -1284,6 +1500,24 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     liveness,
     queueOrder: Number(row.queue_order),
     ...(row.legacy_task_id ? { legacyTaskId: String(row.legacy_task_id) } : {}),
+  };
+}
+
+function eventFromRow(row: Record<string, unknown>): TaskPairEventRecord {
+  return {
+    id: String(row.id),
+    project: String(row.project),
+    taskId: String(row.task_id),
+    writer: String(row.writer),
+    role: String(row.role) as TaskPairRole,
+    verb: String(row.verb),
+    attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
+    effect: String(row.effect),
+    unusual: Number(row.unusual) === 1,
+    source: String(row.source) as TaskPairEventSource,
+    ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
+    ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
+    at: Number(row.at),
   };
 }
 

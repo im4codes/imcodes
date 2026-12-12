@@ -9,7 +9,6 @@ import {
   DEFAULT_CONTEXT_MODEL_BY_BACKEND,
   DEFAULT_PRIMARY_CONTEXT_BACKEND,
   OPENCODE_FALLBACK_MODEL_IDS,
-  SHARED_CONTEXT_RUNTIME_BACKENDS,
   inferSharedContextRuntimeBackend,
   isKnownSharedContextModelForBackend,
   normalizeSharedContextPresetValue,
@@ -281,8 +280,21 @@ export const SUPERVISION_TRANSPORT_CONFIG_KEY = 'supervision' as const;
 /** The only supervision field safe to project through a shared-tab boundary. */
 export const SUPERVISION_MODE_PROJECTION_KEY = 'supervisionMode' as const;
 export const SUPERVISION_USER_DEFAULT_PREF_KEY = 'supervision.user_default' as const;
+export const SUPERVISION_DEFAULTS_REVISION_PREF_KEY = 'supervision.defaults_revision' as const;
+export const SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX = 'supervision.server_override:' as const;
 
-export const SUPERVISION_SUPPORTED_BACKENDS = SHARED_CONTEXT_RUNTIME_BACKENDS;
+export function supervisorServerOverridePrefKey(serverId: string): string {
+  return `${SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX}${serverId.trim()}`;
+}
+
+export const SUPERVISION_SUPPORTED_BACKENDS = [
+  'claude-code-sdk',
+  'codex-sdk',
+  'agy-sdk',
+  'opencode-sdk',
+  'openclaw',
+] as const satisfies readonly SharedContextRuntimeBackend[];
+export type SupervisionSupportedBackend = typeof SUPERVISION_SUPPORTED_BACKENDS[number];
 export const SUPERVISION_SUPPORTED_TARGET_SESSION_TYPES = TRANSPORT_SESSION_AGENT_TYPES;
 export const SUPERVISION_UNSUPPORTED_TARGET_SESSION_TYPES = PROCESS_SESSION_AGENT_TYPES;
 export const SUPERVISION_SUPPORTED_UI_LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
@@ -1199,7 +1211,8 @@ export type SessionSupervisionSnapshotIssue =
   | 'invalid_audit_target_name'
   | 'missing_audit_target_fingerprint'
   | 'invalid_audit_target_fingerprint'
-  | 'invalid_peer_audit_prompt_version';
+  | 'invalid_peer_audit_prompt_version'
+  | 'invalid_non_developer_auto_collaboration';
 export interface ParsedTaskRunTerminalState {
   state: TaskRunTerminalState | null;
   markerCount: number;
@@ -1282,6 +1295,12 @@ export interface SessionSupervisionSnapshot extends SupervisorDefaultConfig {
   auditBlockingSeverities?: AuditSeverity[];
   /** Project supervision engine chosen on the Brain (`pairs` default; `legacy` = manual rollback). */
   pairEngine?: TaskPairEngine;
+  /**
+   * Explicit session-level Non-Developer one-click auto-collaboration override (`on` / `off`).
+   * Preserves existing `pairEngine` and per-project settings for Developer Mode while letting the
+   * Non-Developer toggle control actual automatic pair heartbeat on the session.
+   */
+  nonDeveloperAutoCollaboration?: 'on' | 'off';
   /** Brain's maximum of open pairs. */
   pairMaxConcurrency?: number;
   taskRunPromptVersion: string;
@@ -1338,9 +1357,9 @@ function normalizeNonNegativeInteger(value: unknown, fallback: number): number {
   return int >= 0 ? int : fallback;
 }
 
-export function isSupportedSupervisionBackend(value: string | null | undefined): value is SharedContextRuntimeBackend {
+export function isSupportedSupervisionBackend(value: string | null | undefined): value is SupervisionSupportedBackend {
   const trimmed = trimString(value);
-  return !!trimmed && SUPERVISION_SUPPORTED_BACKENDS.includes(trimmed as SharedContextRuntimeBackend);
+  return !!trimmed && (SUPERVISION_SUPPORTED_BACKENDS as readonly string[]).includes(trimmed);
 }
 
 export function isSupportedSupervisionTargetSessionType(value: string | null | undefined): boolean {
@@ -1426,6 +1445,93 @@ export function parseSupervisorDefaultConfig(value: unknown): SupervisorDefaultC
   return normalizeSupervisorDefaultConfig(value);
 }
 
+export type SupervisorDefaultsEffectiveScope = 'account' | 'device' | 'none';
+
+export interface SupervisorServerOverrideConfig {
+  enabled: boolean;
+  defaults: SupervisorDefaultConfig | null;
+}
+
+export interface EffectiveSupervisorDefaultsResolution {
+  defaults: SupervisorDefaultConfig | null;
+  accountDefaults: SupervisorDefaultConfig | null;
+  deviceDefaults: SupervisorDefaultConfig | null;
+  deviceOverrideEnabled: boolean;
+  effectiveScope: SupervisorDefaultsEffectiveScope;
+}
+
+export function parseSupervisorServerOverrideConfig(
+  value: unknown,
+): SupervisorServerOverrideConfig | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.enabled !== 'boolean') return null;
+  let defaults: SupervisorDefaultConfig | null = null;
+  if (value.defaults !== undefined && value.defaults !== null) {
+    const parsedDefaults = parseSupervisorDefaultConfig(value.defaults);
+    if (!parsedDefaults) return null;
+    defaults = parsedDefaults;
+  }
+  return {
+    enabled: value.enabled,
+    defaults,
+  };
+}
+
+export function parseSupervisorDefaultsJson(
+  raw: string | null | undefined,
+): SupervisorDefaultConfig | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return parseSupervisorDefaultConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function parseSupervisorServerOverrideJson(
+  raw: string | null | undefined,
+): SupervisorServerOverrideConfig | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return parseSupervisorServerOverrideConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEffectiveSupervisorDefaults(
+  accountDefaults: SupervisorDefaultConfig | null,
+  serverOverride: SupervisorServerOverrideConfig | null,
+): EffectiveSupervisorDefaultsResolution {
+  const deviceDefaults = serverOverride?.defaults ?? null;
+  const deviceOverrideEnabled = serverOverride?.enabled === true;
+  if (deviceOverrideEnabled) {
+    return {
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+    };
+  }
+  if (accountDefaults) {
+    return {
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+    };
+  }
+  return {
+    defaults: null,
+    accountDefaults: null,
+    deviceDefaults,
+    deviceOverrideEnabled: false,
+    effectiveScope: 'none',
+  };
+}
+
 export function getSessionSupervisionSnapshotIssues(
   value: unknown,
 ): SessionSupervisionSnapshotIssue[] {
@@ -1451,6 +1557,14 @@ export function getSessionSupervisionSnapshotIssues(
   }
   if (record.peerAuditPromptVersion != null && !validTargetName) {
     if (!issues.includes('invalid_peer_audit_prompt_version')) issues.push('invalid_peer_audit_prompt_version');
+  }
+
+  if (
+    record.nonDeveloperAutoCollaboration != null
+    && record.nonDeveloperAutoCollaboration !== 'on'
+    && record.nonDeveloperAutoCollaboration !== 'off'
+  ) {
+    issues.push('invalid_non_developer_auto_collaboration');
   }
 
   // `off` remains a valid persisted state because Quick audit may remember a
@@ -1638,6 +1752,9 @@ export function normalizeSessionSupervisionSnapshot(
       ? { auditBlockingSeverities: normalizeAuditBlockingSeverities(merged.auditBlockingSeverities) }
       : {}),
     ...(merged.pairEngine === 'pairs' || merged.pairEngine === 'legacy' ? { pairEngine: merged.pairEngine } : {}),
+    ...(merged.nonDeveloperAutoCollaboration === 'on' || merged.nonDeveloperAutoCollaboration === 'off'
+      ? { nonDeveloperAutoCollaboration: merged.nonDeveloperAutoCollaboration }
+      : {}),
     ...(typeof merged.pairMaxConcurrency === 'number' && Number.isFinite(merged.pairMaxConcurrency) && merged.pairMaxConcurrency >= 1
       ? { pairMaxConcurrency: Math.floor(merged.pairMaxConcurrency) }
       : {}),
@@ -1800,6 +1917,7 @@ export function buildTransportConfigWithSupervision(
     && (normalized.executionPools.primaryDevelopmentPool.configs.length > 0
       || normalized.executionPools.economyTaskPool.configs.length > 0);
   const hasPairSettings = normalized.pairEngine !== undefined
+    || normalized.nonDeveloperAutoCollaboration !== undefined
     || normalized.pairMaxConcurrency !== undefined;
   const hasAuditSettings = normalized.auditBlockingSeverities !== undefined;
   if (normalized.mode === SUPERVISION_MODE.OFF
@@ -1874,7 +1992,61 @@ export function mergeTransportConfigPreservingSupervision(
   return incoming;
 }
 
-export function getSupportedSupervisionBackendOptions(): readonly SharedContextRuntimeBackend[] {
+export function normalizeTransportConfigVersion(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+export interface ResolveVersionedTransportConfigOptions {
+  existingConfig: Record<string, unknown> | undefined;
+  existingVersion: unknown;
+  hasIncomingConfig: boolean;
+  incomingConfig: Record<string, unknown> | null | undefined;
+  incomingVersion: unknown;
+  layerExistingOnUnversionedInit?: boolean;
+}
+
+export interface ResolvedVersionedTransportConfig {
+  transportConfig: Record<string, unknown> | undefined;
+  transportConfigVersion?: number;
+}
+
+/**
+ * Reconcile a record's `transportConfig` and its monotonic `transportConfigVersion`
+ * across rebuilds and reconnect projections so stale/unversioned projections never
+ * overwrite an already-versioned local config or steal its newer version.
+ */
+export function resolveVersionedTransportConfig(
+  opts: ResolveVersionedTransportConfigOptions,
+): ResolvedVersionedTransportConfig {
+  const existingVersion = normalizeTransportConfigVersion(opts.existingVersion);
+  const incomingVersion = normalizeTransportConfigVersion(opts.incomingVersion);
+  const incomingNormalized = opts.incomingConfig ?? undefined;
+
+  if (existingVersion !== undefined) {
+    if (incomingVersion === undefined || incomingVersion <= existingVersion) {
+      return {
+        transportConfig: opts.existingConfig,
+        transportConfigVersion: existingVersion,
+      };
+    }
+    return {
+      transportConfig: opts.hasIncomingConfig ? incomingNormalized : opts.existingConfig,
+      transportConfigVersion: incomingVersion,
+    };
+  }
+
+  const nextConfig = opts.hasIncomingConfig
+    ? (opts.layerExistingOnUnversionedInit
+      ? (opts.incomingConfig ? { ...(opts.existingConfig ?? {}), ...opts.incomingConfig } : opts.existingConfig)
+      : (incomingNormalized ?? opts.existingConfig))
+    : opts.existingConfig;
+  return {
+    transportConfig: nextConfig,
+    ...(incomingVersion !== undefined ? { transportConfigVersion: incomingVersion } : {}),
+  };
+}
+
+export function getSupportedSupervisionBackendOptions(): readonly SupervisionSupportedBackend[] {
   return SUPERVISION_SUPPORTED_BACKENDS;
 }
 
@@ -1889,6 +2061,7 @@ export function getSupervisionModelOptions(backend: SharedContextRuntimeBackend)
     case 'opencode-sdk':
       return OPENCODE_FALLBACK_MODEL_IDS;
     case 'openclaw':
+    case 'server-proxy':
       return [];
   }
 }

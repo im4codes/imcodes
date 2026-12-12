@@ -25,6 +25,7 @@ import type {
   SessionConfig,
   SessionInfoUpdate,
   ToolCallEvent,
+  ToolExecutionGuard,
   TransportProvider,
   ProviderDelegationNotification,
 } from '../transport-provider.js';
@@ -42,6 +43,7 @@ import {
 } from '../../../shared/agent-delegation.js';
 import type { AgentMessage, MessageDelta } from '../../../shared/agent-message.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
+import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import {
   MEMORY_MCP_PROVIDER_STATUS_REASON,
@@ -414,6 +416,16 @@ export class MuseCodeSdkProvider implements TransportProvider {
   private sessions = new Map<string, MuseSessionState>();
   private mcpRegistration: MuseMcpEnsureResult | null = null;
   private unregisterUsageReader: (() => void) | null = null;
+  private toolExecutionGuard?: ToolExecutionGuard;
+  private participantTurnResolver?: (sessionId: string) => boolean;
+
+  setToolExecutionGuard(guard: ToolExecutionGuard): void {
+    this.toolExecutionGuard = guard;
+  }
+
+  setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.participantTurnResolver = resolver;
+  }
 
   private deltaCallbacks = new Set<(sessionId: string, delta: MessageDelta) => void>();
   private completeCallbacks = new Set<(sessionId: string, message: AgentMessage) => void>();
@@ -729,7 +741,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
     state.currentText = '';
 
     const normalized = normalizeProviderPayload(payload, attachments, extraSystemPrompt);
-    const isSlashControl = normalized.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(normalized.userMessage);
     const sessionSystemText = getProviderSystemTextParts(normalized).sessionSystemText;
     const sessionContractKey = sessionSystemContractKey(sessionSystemText);
     const includeSessionSystemText = !isSlashControl && shouldInjectSessionSystemContract(
@@ -1145,14 +1157,37 @@ export class MuseCodeSdkProvider implements TransportProvider {
     }
   }
 
-  private handleApprovalRequest(routeId: string, request: MuseApprovalRequest): Promise<ApprovalDecisionInput> {
-    return new Promise<ApprovalDecisionInput>((resolve) => {
-      const state = this.sessions.get(routeId);
-      if (!state) {
-        resolve({ choiceId: request.availableChoices[0]?.choiceId ?? '' });
-        return;
+  private async handleApprovalRequest(routeId: string, request: MuseApprovalRequest): Promise<ApprovalDecisionInput> {
+    const state = this.sessions.get(routeId);
+    if (!state) {
+      return { choiceId: request.availableChoices[0]?.choiceId ?? '' };
+    }
+    if (this.toolExecutionGuard) {
+      try {
+        const decision = await this.toolExecutionGuard(routeId, {
+          toolName: request.toolName,
+          input: request.rawArgs ?? request,
+          cwd: state.cwd,
+          toolUseId: request.toolCallId || request.approvalId,
+        });
+        if (!decision.allow) {
+          const denyChoice = request.availableChoices.find(
+            (c: { decision?: string }) => c.decision === 'denied' || c.decision === 'deniedPolicyAmendment',
+          ) ?? request.availableChoices[0];
+          return { choiceId: denyChoice?.choiceId ?? '' };
+        }
+      } catch (err) {
+        if (this.participantTurnResolver?.(routeId) === true) {
+          logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed during participant turn; failing closed');
+          const denyChoice = request.availableChoices.find(
+            (c: { decision?: string }) => c.decision === 'denied' || c.decision === 'deniedPolicyAmendment',
+          ) ?? request.availableChoices[0];
+          return { choiceId: denyChoice?.choiceId ?? '' };
+        }
+        logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed; forwarding approval');
       }
-
+    }
+    return await new Promise<ApprovalDecisionInput>((resolve) => {
       const approvalId = request.approvalId;
       const approvalReq: ApprovalRequest = {
         id: approvalId,
@@ -1218,6 +1253,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
             models,
             defaultModel: models.some((m) => m.id === 'muse-spark-1.3') ? 'muse-spark-1.3' : (models[0]?.id || 'muse-spark-1.3'),
             isAuthenticated: true,
+            modelCatalogSource: 'live',
           };
           this.modelCache = { at: now, list };
           return list;
@@ -1231,6 +1267,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
       models: DEFAULT_MUSE_MODELS,
       defaultModel: DEFAULT_MUSE_MODELS[0].id,
       isAuthenticated: true,
+      modelCatalogSource: 'static-fallback',
     };
     this.modelCache = { at: now, list: fallbackList };
     return fallbackList;

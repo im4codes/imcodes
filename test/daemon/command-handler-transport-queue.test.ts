@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_IDENTITY_SESSION_MAX_CHARS } from '../../shared/session-identity.js';
+import { PendingQuestionRegistry } from '../../src/agent/pending-question-registry.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +32,10 @@ import {
   MEMORY_WS,
 } from '../../shared/memory-ws.js';
 import { MEMORY_MANAGEMENT_CONTEXT_FIELD } from '../../shared/memory-management-context.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
+import { createIsolatedSharedContextDb, cleanupIsolatedSharedContextDb } from '../util/shared-context-db.js';
+import { clearCapabilityAuthorizationKeys, setCapabilityAuthority } from '../../src/capability/capability-authorization.js';
 import { MEMORY_MANAGEMENT_ERROR_CODES } from '../../shared/memory-management.js';
 import { MEMORY_FEATURE_CONFIG_MSG, MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
 import {
@@ -44,6 +49,7 @@ import {
   PREFERENCE_CONTEXT_START,
   PREFERENCE_FEATURE_ENV_KEY,
   PREFERENCE_IDEMPOTENCY_PREFIX,
+  PREFERENCE_MCP_IDEMPOTENCY_PREFIX,
   PREFERENCE_INGEST_OBSERVATION_CLASS,
   PREFERENCE_INGEST_OBSERVATION_STATE,
   PREFERENCE_INGEST_ORIGIN,
@@ -53,6 +59,7 @@ import { TIMELINE_CURSOR_DIRECTIONS, TIMELINE_MESSAGES, TIMELINE_RESPONSE_STATUS
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { DEFAULT_CLAUDE_CODE_MODEL_ID } from '../../src/shared/models/options.js';
 import { RETIRED_SUPERVISION_EXECUTION_AUDIT_READY_MARKER } from '../../shared/supervision-config.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
@@ -64,6 +71,10 @@ import { TransportSessionRuntime } from '../../src/agent/transport-session-runti
 import type { TransportProvider } from '../../src/agent/transport-provider.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import { resetMemoryFeatureConfigStoreForTests } from '../../src/store/memory-feature-config-store.js';
+import {
+  clearProcessSharedMachineAuthoritiesForTests,
+  readProcessSharedMachineAuthority,
+} from '../../src/daemon/shared-machine-authority-context.js';
 import logger from '../../src/util/logger.js';
 
 const {
@@ -96,6 +107,7 @@ const {
   recordMemoryHitsMock,
   listContextObservationsMock,
   deleteContextObservationMock,
+  updateContextObservationTextMock,
   ensureContextNamespaceMock,
   promoteContextObservationMock,
   writeContextObservationMock,
@@ -105,6 +117,7 @@ const {
   ensureProviderConnectedMock,
   getPresetModelCatalogMock,
   getPresetMock,
+  getHermesPresetTransportConfigMock,
   loadPresetsMock,
   lookupAttachmentMock,
   buildSessionListMock,
@@ -146,6 +159,7 @@ const {
   recordMemoryHitsMock: vi.fn(),
   listContextObservationsMock: vi.fn(() => []),
   deleteContextObservationMock: vi.fn(() => true),
+  updateContextObservationTextMock: vi.fn(),
   ensureContextNamespaceMock: vi.fn(() => ({
     id: 'pref-namespace',
     key: 'pref-key',
@@ -162,6 +176,7 @@ const {
   ensureProviderConnectedMock: vi.fn(),
   getPresetModelCatalogMock: vi.fn(),
   getPresetMock: vi.fn().mockResolvedValue(undefined),
+  getHermesPresetTransportConfigMock: vi.fn().mockResolvedValue({ env: {} }),
   getCodexRuntimeConfigMock: vi.fn().mockResolvedValue({}),
   loadPresetsMock: vi.fn().mockResolvedValue([]),
   lookupAttachmentMock: vi.fn(() => undefined),
@@ -276,9 +291,6 @@ vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   lookupAttachment: lookupAttachmentMock,
 }));
 
-vi.mock('../../src/daemon/preview-relay.js', () => ({
-  handlePreviewCommand: vi.fn(),
-}));
 
 vi.mock('../../src/daemon/provider-sessions.js', () => ({
   listProviderSessions: vi.fn(() => []),
@@ -305,7 +317,9 @@ vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/daemon/cc-presets.js')>(),
   getPreset: getPresetMock,
   getPresetModelCatalog: getPresetModelCatalogMock,
+  getHermesPresetTransportConfig: getHermesPresetTransportConfigMock,
   loadPresets: loadPresetsMock,
+  loadPresetsWithVersion: async () => ({ presets: await loadPresetsMock(), version: 'test-presets-v1' }),
 }));
 
 vi.mock('../../src/context/memory-search.js', () => ({
@@ -322,6 +336,7 @@ vi.mock('../../src/context/memory-search.js', () => ({
 vi.mock('../../src/store/context-store.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/store/context-store.js')>()),
   deleteContextObservation: deleteContextObservationMock,
+  updateContextObservationText: updateContextObservationTextMock,
   getProcessedProjectionStats: getProcessedProjectionStatsMock,
   queryPendingContextEvents: queryPendingContextEventsMock,
   queryProcessedProjections: queryProcessedProjectionsMock,
@@ -399,6 +414,7 @@ import {
   switchSessionModelNow,
   resetSessionCommandDedupForTests,
   resetAskAnswerLedgerForTests,
+  recordSurfacedAskQuestionForTests,
   switchSessionThinkingNow,
   restartSessionNow,
   __invalidateTransportListModelsCacheForTests,
@@ -1109,7 +1125,7 @@ describe('handleWebCommand transport queue behavior', () => {
       undefined,
       undefined,
       undefined,
-      { queuePlacement: 'front' },
+      { queuePlacement: 'front', askAnswer: true },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_transport_brain',
@@ -1168,7 +1184,7 @@ describe('handleWebCommand transport queue behavior', () => {
     }, serverLink as any);
     await flushAsync();
 
-    expect(send).toHaveBeenCalledWith('picked B', undefined, undefined, undefined, { queuePlacement: 'front' });
+    expect(send).toHaveBeenCalledWith('picked B', undefined, undefined, undefined, { queuePlacement: 'front', askAnswer: true });
     expect(cancel).toHaveBeenCalledTimes(1);
     // The drain emits the visible user.message for the queued entry; emitting it
     // here too would render the answer twice.
@@ -1212,6 +1228,75 @@ describe('handleWebCommand transport queue behavior', () => {
     beforeEach(() => {
       resetAskAnswerLedgerForTests();
       resetSessionCommandDedupForTests();
+    });
+
+    it.each(['queued', 'sent'] as const)('delivers multiple async answers with %s admission without cancelling the turn', async (admission) => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain', agentType: 'codex-sdk', runtimeType: 'transport',
+      });
+      const send = vi.fn(() => admission);
+      const cancel = vi.fn(async () => {});
+      const resolvePendingQuestion = vi.fn(() => 'mismatch');
+      getProviderMock.mockReturnValue({ id: 'codex-sdk', resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      const q1 = 'codex-async-question:q1';
+      const q2 = 'codex-async-question:q2';
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q1, 'Pick region');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q2, 'Pick language');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'sync-newer');
+      const reply = (toolUseId: string, commandId: string, answer: string) => {
+        handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', toolUseId, commandId, answer }, serverLink as any);
+      };
+      reply(q1, 'async-answer-1', 'region A');
+      await flushAsync();
+      reply(q1, 'async-answer-1', 'region A');
+      reply(q1, 'duplicate-answer-1', 'region B');
+      reply(q2, 'async-answer-2', 'language B');
+      await flushAsync();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0]).toEqual(['region A', 'async-answer-1', undefined, undefined,
+        expect.objectContaining({ deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND, timelineCommitted: true,
+          providerText: expect.stringContaining('Pick region') })]);
+      expect(send.mock.calls[1]).toEqual(['language B', 'async-answer-2', undefined, undefined,
+        expect.objectContaining({ deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND, timelineCommitted: true,
+          providerText: expect.stringContaining('Pick language') })]);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(resolvePendingQuestion).not.toHaveBeenCalled();
+      expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([q1, q2]);
+      expect(ackCalls('duplicate-answer-1')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED })]);
+    });
+
+    it('recovers an async question from the exact session history after reconnect and rejects stale or answered ids', async () => {
+      getSessionMock.mockReturnValue({ name: 'deck_transport_brain', agentType: 'codex-sdk', runtimeType: 'transport' });
+      const send = vi.fn(() => 'sent');
+      const cancel = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      const q1 = 'codex-async-question:persisted';
+      const q2 = 'codex-async-question:closed';
+      const ask = (toolUseId: string) => ({ type: 'ask.question', payload: {
+        nonBlocking: true, toolUseId, questions: [{ question: 'Review?' }],
+      } });
+      const history = [ask(q1), ask(q2), { type: 'user.message', payload: { askToolUseId: q2, text: 'Done' } }];
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? history as any : []
+      ));
+      try {
+        for (const [sessionName, toolUseId, commandId] of [
+          ['deck_other_brain', q1, 'other-session-async-answer'],
+          ['deck_transport_brain', q2, 'closed-async-answer'],
+          ['deck_transport_brain', q1, 'reconnect-async-answer'],
+        ]) {
+          handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName, toolUseId, commandId, answer: 'Answer' }, serverLink as any);
+          await flushAsync();
+        }
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(cancel).not.toHaveBeenCalled();
+        expect(ackCalls('other-session-async-answer')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('closed-async-answer')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('reconnect-async-answer')).toEqual([expect.objectContaining({ status: 'accepted' })]);
+      } finally {
+        vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async () => []);
+      }
     });
 
     it('resolves a paused question in place, records the answer in the timeline and acks the delivery', async () => {
@@ -1394,6 +1479,801 @@ describe('handleWebCommand transport queue behavior', () => {
         process.off('unhandledRejection', unhandled);
       }
       expect(unhandled).not.toHaveBeenCalled();
+    });
+
+    it('rejects a stale ask.answer for Q1 when Q2 is waiting (or already surfaced) without resolving Q2 or falling back', async () => {
+      const { PendingQuestionRegistry } = await import('../../src/agent/pending-question-registry.js');
+      const registry = new PendingQuestionRegistry<{ answer: string }>();
+      const q2Promise = registry.wait('deck_transport_brain', {
+        timeoutMs: 5_000,
+        fallback: { answer: 'timeout' },
+        toolUseId: 'toolu_q2',
+      });
+      const send = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel: vi.fn(async () => {}) });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: (s: string, a: string, tid?: string) => registry.resolveIfMatches(s, { answer: a }, tid),
+      });
+
+      // Stale answer from Q1 arrives while Q2 is active -> must reject with QUESTION_MISMATCH and keep Q2 pending.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Answer for Q1',
+        commandId: 'ans-q1-stale',
+        toolUseId: 'toolu_q1',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(ackCalls('ans-q1-stale')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(send).not.toHaveBeenCalled();
+      expect(registry.has('deck_transport_brain')).toBe(true);
+
+      // Even after Q2 times out / completes, if Q2 was surfaced on the session, Q1 must still fail with QUESTION_MISMATCH.
+      registry.release('deck_transport_brain');
+      await q2Promise;
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'toolu_q2');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Answer for Q1 after timeout',
+        commandId: 'ans-q1-late',
+        toolUseId: 'toolu_q1',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-q1-late')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(send).not.toHaveBeenCalled();
+
+      // Missing toolUseId with requireToolUseId -> TOOL_USE_ID_REQUIRED
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'No ID',
+        commandId: 'ans-no-tid',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-no-tid')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED,
+      })]);
+    });
+
+    it('preserves sharedActor and turn authority across in_place, front-queue, and fallback ask.answer delivery', async () => {
+      const sharedActor = {
+        actorUserId: 'shared-user-1',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+
+      // 1. in_place binds active turn origin via recordInPlaceAnswerOrigin and stamps user.message
+      const recordInPlaceAnswerOrigin = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        recordInPlaceAnswerOrigin,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'resolved'),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Yes in place',
+        commandId: 'ans-sh-1',
+        toolUseId: 'toolu_sh_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_in_place',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(recordInPlaceAnswerOrigin).toHaveBeenCalledWith(expect.objectContaining({
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_in_place',
+      }));
+      expect(userMessageEmits()[0]?.[2]).toMatchObject({
+        sharedActor,
+        askToolUseId: 'toolu_sh_1',
+      });
+
+      // 2. front-queue runtime.send receives sharedActor & sharedMachineAuthority metadata
+      const send = vi.fn(() => 'queued');
+      const cancel = vi.fn(async () => {});
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+      });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Queued answer',
+        commandId: 'ans-sh-2',
+        toolUseId: 'toolu_sh_2',
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_queued',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledWith(
+        'Queued answer',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          sharedActor,
+          sharedMachineAuthority: 'trg_share_queued',
+        }),
+      );
+    });
+
+    it('binds ownerMachineAuthority cleanly across transport in_place/front-queue and process ask.answer paths', async () => {
+      clearProcessSharedMachineAuthoritiesForTests();
+
+      // 1. Owner transport in_place binds ownerMachineAuthority via recordInPlaceAnswerOrigin
+      const recordInPlaceAnswerOrigin = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        recordInPlaceAnswerOrigin,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'resolved'),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Owner pick in place',
+        commandId: 'ans-own-1',
+        toolUseId: 'toolu_own_1',
+        ownerMachineAuthority: 'trg_owner_in_place',
+      }, serverLink as any);
+      await flushAsync();
+      expect(recordInPlaceAnswerOrigin).toHaveBeenCalledWith(expect.objectContaining({
+        ownerMachineAuthority: 'trg_owner_in_place',
+      }));
+
+      // 2. Owner transport front-queue runtime.send receives ownerMachineAuthority metadata
+      const send = vi.fn(() => 'queued');
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Owner pick queued',
+        commandId: 'ans-own-2',
+        toolUseId: 'toolu_own_2',
+        ownerMachineAuthority: 'trg_owner_queued',
+      }, serverLink as any);
+      await flushAsync();
+      expect(send).toHaveBeenCalledWith(
+        'Owner pick queued',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          ownerMachineAuthority: 'trg_owner_queued',
+        }),
+      );
+
+      // 3. Process/tmux ask.answer binds ownerMachineAuthority cleanly for subsequent MCP/HTTP checks
+      getSessionMock.mockImplementation((name: string) => (
+        name === 'deck_proc_brain'
+          ? {
+              name: 'deck_proc_brain',
+              projectName: 'proc_proj',
+              role: 'brain',
+              agentType: 'claude-code',
+              runtimeType: 'process',
+              state: 'idle',
+              sessionInstanceId: 'inst-proc-ask',
+              runtimeEpoch: 'epoch-proc-ask',
+            }
+          : {
+              name: 'deck_transport_brain',
+              projectName: 'transport_proj',
+              role: 'brain',
+              agentType: 'mock-provider',
+              runtimeType: 'transport',
+            }
+      ));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_brain',
+        answer: 'Process pick',
+        commandId: 'ans-proc-own',
+        toolUseId: 'toolu_proc_1',
+        ownerMachineAuthority: 'trg_owner_proc',
+      }, serverLink as any);
+      await new Promise((r) => setTimeout(r, 220));
+      await flushAsync();
+
+      expect(readProcessSharedMachineAuthority(
+        'deck_proc_brain',
+        { sessionInstanceId: 'inst-proc-ask', runtimeEpoch: 'epoch-proc-ask' },
+      )).toMatchObject({
+        required: false,
+        authority: 'trg_owner_proc',
+      });
+      expect(ackCalls('ans-proc-own')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.TERMINAL,
+      })]);
+    });
+
+    it('rejects ask.answer with DELIVERY_FAILED when async provider reply fails and never falls back to runtime.send', async () => {
+      const send = vi.fn(() => 'sent');
+      const resolvePendingQuestionAsync = vi.fn(async () => 'failed' as const);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-fail',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-oc-fail-1',
+        toolUseId: 'toolu_oc_1',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'Approve',
+        'toolu_oc_1',
+        expect.objectContaining({
+          onBeforeSubmit: expect.any(Function),
+          onLateSettled: expect.any(Function),
+        }),
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(ackCalls('ans-oc-fail-1')).toEqual([expect.objectContaining({
+        commandId: 'ans-oc-fail-1',
+        session: 'deck_transport_brain',
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+      expect(userMessageEmits()).toEqual([]);
+    });
+
+    it('settled commandId replays exact match but rejects changed question, session, actor, or answer with COMMAND_ID_CONFLICT', async () => {
+      const answerPendingQuestion = vi.fn(() => true);
+      getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')).toHaveLength(1);
+      expect(ackCalls('ans-settled-1')[0]).toMatchObject({ status: 'accepted', session: 'deck_transport_brain' });
+
+      // Exact same commandId + session + question + actor + answer replays accepted without re-delivering
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(answerPendingQuestion).toHaveBeenCalledTimes(1);
+      expect(ackCalls('ans-settled-1')).toHaveLength(2);
+      expect(ackCalls('ans-settled-1')[1]).toMatchObject({ status: 'accepted', session: 'deck_transport_brain' });
+
+      // Reuse settled commandId for different question / answer / session / actor -> COMMAND_ID_CONFLICT
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option B',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_2',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')).toHaveLength(3);
+      expect(ackCalls('ans-settled-1')[2]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'other_session',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')[3]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+        session: 'other_session',
+      });
+    });
+
+    it('holds question claim on OpenCode unconfirmed timeout until late rejection and pre-binds participant authority before submit', async () => {
+      const callOrder: string[] = [];
+      let lateSettledCb: ((outcome: 'resolved' | 'failed') => void) | undefined;
+      const rollbackMock = vi.fn();
+      const commitMock = vi.fn();
+      const beginInPlaceAnswerOrigin = vi.fn(() => {
+        callOrder.push('beginInPlaceAnswerOrigin');
+        return { commit: commitMock, rollback: rollbackMock };
+      });
+      const send = vi.fn(() => 'sent');
+      const resolvePendingQuestionAsync = vi.fn(async (
+        _s: string,
+        _a: string,
+        _id?: string,
+        opts?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+      ) => {
+        expect(opts?.onBeforeSubmit?.()).toBe(true);
+        callOrder.push('providerSubmit');
+        lateSettledCb = opts?.onLateSettled;
+        return 'unconfirmed' as const;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-unconf',
+        beginInPlaceAnswerOrigin,
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-unconf',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-1',
+        toolUseId: 'toolu_unconf_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(callOrder).toEqual(['beginInPlaceAnswerOrigin', 'providerSubmit']);
+      expect(commitMock).toHaveBeenCalledTimes(1);
+      expect(rollbackMock).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(ackCalls('ans-unconf-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      // Retry with a different commandId while unconfirmed -> rejected ALREADY_ANSWERED, never falls back to runtime.send
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-2',
+        toolUseId: 'toolu_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-unconf-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+      expect(send).not.toHaveBeenCalled();
+
+      // When provider late-rejects explicitly, claim releases so a retry can submit cleanly
+      lateSettledCb?.('failed');
+      resolvePendingQuestionAsync.mockResolvedValueOnce('resolved' as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-3',
+        toolUseId: 'toolu_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-unconf-3')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
+    });
+
+    it('upgrades settled DELIVERY_UNCONFIRMED ledger to accepted on late resolved and preserves DELIVERY_UNCONFIRMED on external_terminal', async () => {
+      let lateSettledCb: ((outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void) | undefined;
+      const beginInPlaceAnswerOrigin = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
+      const resolvePendingQuestionAsync = vi.fn(async (
+        _s: string,
+        _a: string,
+        _id?: string,
+        opts?: {
+          onBeforeSubmit?: () => boolean;
+          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void;
+        },
+      ) => {
+        expect(opts?.onBeforeSubmit?.()).toBe(true);
+        lateSettledCb = opts?.onLateSettled;
+        return 'unconfirmed' as const;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-late-res',
+        beginInPlaceAnswerOrigin,
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-late-res',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+      // 1. Timeout -> external SSE terminal ('external_terminal') -> late HTTP resolution ('resolved')
+      // updates settled ledger entry to accepted and replays accepted on same commandId with no second RPC
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-res-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      lateSettledCb?.('external_terminal');
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-res-1')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
+
+      lateSettledCb?.('resolved');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
+      expect(ackCalls('ans-late-res-1')[2]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
+
+      // 2. External terminal SSE settlement alone preserves DELIVERY_UNCONFIRMED and stops retries without forging accepted
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-1',
+        toolUseId: 'toolu_ext_term_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-ext-term-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      lateSettledCb?.('external_terminal');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-1',
+        toolUseId: 'toolu_ext_term_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(2);
+      expect(ackCalls('ans-ext-term-1')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-2',
+        toolUseId: 'toolu_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-ext-term-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+
+      // 3. Late explicit rejection: converges same commandId from DELIVERY_UNCONFIRMED to DELIVERY_FAILED,
+      // releases claim only when retryable !== false, and preserves claim when retryable === false
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry',
+        toolUseId: 'toolu_late_rej_retry',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      lateSettledCb?.('failed', { retryable: true });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry',
+        toolUseId: 'toolu_late_rej_retry',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      resolvePendingQuestionAsync.mockResolvedValueOnce('resolved' as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry-2',
+        toolUseId: 'toolu_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry-2')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
+
+      // Now test non-retryable late rejection (external SSE closed pending question first)
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed',
+        toolUseId: 'toolu_late_rej_closed',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      lateSettledCb?.('external_terminal');
+      lateSettledCb?.('failed', { retryable: false });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed',
+        toolUseId: 'toolu_late_rej_closed',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-closed')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed-2',
+        toolUseId: 'toolu_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-closed-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+    });
+
+    it('falls back to queued message on idle runtime when timed-out sync question has no active pending entry, while failing closed if an active entry cannot bind', async () => {
+      const registry = new PendingQuestionRegistry<boolean>();
+      let hasActiveDispatch = false;
+      const beginInPlaceAnswerOrigin = vi.fn(() => (hasActiveDispatch ? { commit: vi.fn(), rollback: vi.fn() } : null));
+      const send = vi.fn(() => 'queued');
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-sync-idle',
+        beginInPlaceAnswerOrigin,
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'claude-code-sdk',
+        resolvePendingQuestion: (
+          sessionId: string,
+          _answer: string,
+          expectedToolUseId?: string,
+          opts?: { onBeforeSubmit?: () => boolean },
+        ) => registry.resolveIfMatches(sessionId, true, expectedToolUseId, opts?.onBeforeSubmit),
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-sync-idle',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+
+      // Case A: Timed-out question (no pending entry) on idle runtime -> must NOT call beginInPlaceAnswerOrigin and must fall back to runtime.send
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option B',
+        commandId: 'ans-sync-idle-1',
+        toolUseId: 'toolu_sync_idle_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_sync_idle_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(beginInPlaceAnswerOrigin).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledWith(
+        'Option B',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          sharedActor,
+          sharedMachineAuthority: 'trg_sync_idle_1',
+          queuePlacement: 'front',
+        }),
+      );
+      expect(ackCalls('ans-sync-idle-1')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.QUEUED,
+      });
+
+      // Case B: Active pending entry exists, but runtime cannot bind origin (returns null) -> fail closed without settling entry
+      const waitPromise = registry.wait('deck_transport_brain', {
+        timeoutMs: 5_000,
+        fallback: false,
+        toolUseId: 'toolu_sync_active_fail',
+      });
+      hasActiveDispatch = false;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-sync-active-1',
+        toolUseId: 'toolu_sync_active_fail',
+        sharedActor,
+        sharedMachineAuthority: 'trg_sync_active_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(beginInPlaceAnswerOrigin).toHaveBeenCalledTimes(1);
+      expect(registry.has('deck_transport_brain')).toBe(true);
+      expect(ackCalls('ans-sync-active-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      registry.release('deck_transport_brain');
+      await expect(waitPromise).resolves.toBe(false);
+    });
+
+    it('preserves askToolUseId and askAnswerCommandId across queued front-queue runtime.send and !providerSessionId resend fallback', async () => {
+      const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+      clearAllResend();
+
+      // 1. Queued runtime.send preserves askToolUseId & askAnswerCommandId
+      const send = vi.fn(() => 'queued');
+      const cancel = vi.fn(async () => {});
+      getProviderMock.mockReturnValue({ id: 'mock-provider' });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send,
+        cancel,
+        pendingEntries: [{ clientMessageId: 'ans-q-attr', text: 'Queued choice' }],
+        pendingVersion: 2,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Queued choice',
+        commandId: 'ans-q-attr',
+        toolUseId: 'toolu_q_attr',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledWith(
+        'Queued choice',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          askAnswer: true,
+          askToolUseId: 'toolu_q_attr',
+          askAnswerCommandId: 'ans-q-attr',
+        }),
+      );
+
+      // 2. Fallback into handleSend when !providerSessionId persists askToolUseId & askAnswerCommandId into resend queue
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: null,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Resend choice',
+        commandId: 'ans-resend-attr',
+        toolUseId: 'toolu_resend_attr',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(getResendEntries('deck_transport_brain')).toEqual([
+        expect.objectContaining({
+          text: 'Resend choice',
+          askToolUseId: 'toolu_resend_attr',
+          askAnswerCommandId: 'ans-resend-attr',
+        }),
+      ]);
+      clearAllResend();
     });
   });
 
@@ -2145,6 +3025,24 @@ describe('handleWebCommand transport queue behavior', () => {
       projectDir: sessionWorkingTempDir!,
       fresh: true,
       requestedModel: 'moonshot-v1-auto,thinking',
+    })));
+  });
+
+  it('forwards ccPreset when starting a kimi-sdk main session', async () => {
+    handleWebCommand({
+      type: 'session.start',
+      project: 'transport',
+      dir: sessionWorkingTempDir!,
+      agentType: 'kimi-sdk',
+      ccPreset: 'glm5.3',
+      requestedModel: 'glm-5.3-flash',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'deck_transport_brain',
+      agentType: 'kimi-sdk',
+      ccPreset: 'glm5.3',
+      requestedModel: 'glm-5.3-flash',
+      fresh: true,
     })));
   });
 
@@ -3916,6 +4814,25 @@ describe('handleWebCommand transport queue behavior', () => {
     }));
   });
 
+  it('serves passive transport.list_models for claude-code-sdk with DEFAULT_CLAUDE_CODE_MODEL_ID without connecting provider', async () => {
+    getProviderMock.mockReturnValue(undefined);
+
+    handleWebCommand({ type: 'transport.list_models', agentType: 'claude-code-sdk', requestId: 'passive-claude-models' }, serverLink as any);
+    await waitForAsync(() => serverLink.send.mock.calls.some((call) => (
+      (call[0] as Record<string, unknown>).type === 'transport.models_response'
+        && (call[0] as Record<string, unknown>).requestId === 'passive-claude-models'
+    )));
+
+    expect(ensureProviderConnectedMock).not.toHaveBeenCalled();
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'transport.models_response',
+      agentType: 'claude-code-sdk',
+      requestId: 'passive-claude-models',
+      defaultModel: DEFAULT_CLAUDE_CODE_MODEL_ID,
+      models: expect.arrayContaining([expect.objectContaining({ id: 'opus[1M]' })]),
+    }));
+  });
+
   it('serves a CC preset model catalog without starting a provider runtime', async () => {
     getPresetModelCatalogMock.mockResolvedValue({
       preset: { name: 'MiniMax', env: {} },
@@ -3973,6 +4890,7 @@ describe('handleWebCommand transport queue behavior', () => {
         env: { ANTHROPIC_API_KEY: 'owner-secret' },
         defaultModel: 'MiniMax-M2.7',
       }],
+      version: 'test-presets-v1',
     });
   });
 
@@ -5412,6 +6330,27 @@ describe('handleWebCommand transport queue behavior', () => {
       expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({ name: 'deck_sub_idle', requestedModel: 'sonnet' }));
     });
 
+    it('preserves explicit Claude model IDs (claude-fable-5-1 and claude-fable-6) end-to-end without collapsing to fable/opus aliases', async () => {
+      for (const explicitModel of ['claude-fable-5-1', 'claude-fable-6']) {
+        const setAgentId = vi.fn();
+        upsertSessionMock.mockClear();
+        getSessionMock.mockReturnValue({
+          name: 'deck_sub_cc1', projectName: 'p', role: 'w1', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running', activeModel: 'sonnet',
+        });
+        getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-cc1', setAgentId, pendingCount: 0 });
+
+        const result = await switchSessionModelNow('deck_sub_cc1', explicitModel);
+
+        expect(result).toMatchObject({ ok: true, model: explicitModel, previousModel: 'sonnet' });
+        expect(setAgentId).toHaveBeenCalledWith(explicitModel);
+        expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+          name: 'deck_sub_cc1',
+          requestedModel: explicitModel,
+          activeModel: explicitModel,
+        }));
+      }
+    });
+
     it('refuses an unknown model for a validated provider and returns the valid list', async () => {
       const setAgentId = vi.fn();
       getSessionMock.mockReturnValue({
@@ -6005,6 +6944,141 @@ describe('handleWebCommand transport queue behavior', () => {
     finish({ status: 'stopped_and_dispatched' });
     await flushAsync();
     expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({ commandId: 'stop-replaced', status: 'error', error: expect.stringContaining('instance changed') }));
+  });
+
+  it('SESSION_CANCEL Stop & Send cancels active turn and drains deferred participant message instead of failing with deferred', async () => {
+    const createdAt = Date.now();
+    const recipient = { sessionInstanceId: 'stop-deferred-inst', runtimeEpoch: 'stop-deferred-epoch' };
+    const provider = makeRuntimeProvider(vi.fn().mockResolvedValue(undefined));
+    provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    (provider.createSession as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('sess-1')
+      .mockResolvedValueOnce('sess-rotated');
+    provider.cancelAndWait = vi.fn(async (sid: string) => {
+      await (provider.cancel as ReturnType<typeof vi.fn>)(sid);
+    });
+    const runtime = new TransportSessionRuntime(
+      provider,
+      'deck_transport_brain',
+      recipient,
+      { sessionCreatedAt: createdAt },
+    );
+    await runtime.initialize({
+      sessionKey: 'deck_transport_brain',
+      sessionName: 'deck_transport_brain',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: createdAt,
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+    runtime.send('owner active turn', 'stop-cmd-A');
+    await flushAsync();
+    runtime.send('participant queued msg', 'stop-cmd-B', undefined, undefined, {
+      sharedActor: {
+        actorUserId: 'participant-1',
+        actorDisplayName: 'P',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+        actionId: 'cmd-share-stop-deferred',
+        primaryShareId: 'share-1',
+        authorizedAt: createdAt - 10,
+        queuedAt: createdAt - 5,
+        snapshot: {
+          target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_transport_brain' },
+          effectiveRole: 'participant',
+          historyCutoffAt: createdAt - 20,
+          authorizedAt: createdAt - 10,
+          primaryShareId: 'share-1',
+          coveringShareIds: ['share-1'],
+          expiresAt: null,
+          nextCoverageRecheckAt: null,
+        },
+      },
+    });
+    getTransportRuntimeMock.mockReturnValue(runtime);
+    getSessionMock.mockReturnValue({
+      name: 'deck_transport_brain',
+      runtimeType: 'transport',
+      sessionInstanceId: recipient.sessionInstanceId,
+      runtimeEpoch: recipient.runtimeEpoch,
+      createdAt,
+    });
+
+    handleWebCommand({
+      type: DAEMON_COMMAND_TYPES.SESSION_CANCEL,
+      sessionName: 'deck_transport_brain',
+      commandId: 'cmd-stop-deferred',
+      stopAndSendPendingMessageIds: ['stop-cmd-B'],
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(provider.cancel).toHaveBeenCalledOnce();
+    expect(provider.send).toHaveBeenCalledTimes(2);
+    expect(provider.send).toHaveBeenLastCalledWith('sess-rotated', expect.objectContaining({
+      userMessage: 'participant queued msg',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      commandId: 'cmd-stop-deferred',
+      status: 'accepted',
+      stopQueueOutcome: 'stopped_and_dispatched',
+    }));
+    expect(serverLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      commandId: 'cmd-stop-deferred',
+      status: 'error',
+    }));
+  });
+
+  it('SESSION_CANCEL Stop & Send keeps rejected and retry as errors without cancelling the active turn', async () => {
+    for (const mode of ['rejected', 'retry'] as const) {
+      serverLink.send.mockClear();
+      const createdAt = Date.now();
+      const recipient = { sessionInstanceId: `stop-${mode}-inst`, runtimeEpoch: `stop-${mode}-epoch` };
+      const provider = makeRuntimeProvider(vi.fn().mockResolvedValue(undefined));
+      provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      provider.cancelAndWait = vi.fn(async (sid: string) => {
+        await (provider.cancel as ReturnType<typeof vi.fn>)(sid);
+      });
+      const runtime = new TransportSessionRuntime(
+        provider,
+        'deck_transport_brain',
+        recipient,
+        { sessionCreatedAt: createdAt },
+      );
+      await runtime.initialize({ sessionKey: 'deck_transport_brain', sessionName: 'deck_transport_brain' });
+      runtime.send('active turn', `stop-${mode}-A`);
+      await flushAsync();
+      runtime.send('queued msg', `stop-${mode}-B`);
+      runtime.pendingDrainAdmission = () => (mode === 'rejected' ? 'stale' : 'retry');
+      getTransportRuntimeMock.mockReturnValue(runtime);
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        runtimeType: 'transport',
+        sessionInstanceId: recipient.sessionInstanceId,
+        runtimeEpoch: recipient.runtimeEpoch,
+        createdAt,
+      });
+
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_CANCEL,
+        sessionName: 'deck_transport_brain',
+        commandId: `cmd-stop-${mode}`,
+        stopAndSendPendingMessageIds: [`stop-${mode}-B`],
+      }, serverLink as any);
+      await flushAsync();
+      await flushAsync();
+
+      expect(provider.cancel).not.toHaveBeenCalled();
+      expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        commandId: `cmd-stop-${mode}`,
+        status: 'error',
+        error: `Stop queue admission not confirmed: ${mode}`,
+      }));
+    }
   });
 
   it('appends selected queued messages to the active turn and emits authoritative delivery facts', async () => {
@@ -6916,6 +7990,48 @@ describe('handleWebCommand transport queue behavior', () => {
     }));
   });
 
+  it('validates /model against preset catalog for kimi-sdk preset sessions', async () => {
+    const setAgentId = vi.fn();
+    getPresetMock.mockResolvedValue({
+      name: 'glm5.3',
+      env: {},
+      contextWindow: 1_000_000,
+      availableModels: [{ id: 'glm-5.3-flash' }, { id: 'glm-5.3' }],
+      defaultModel: 'glm-5.3[1m]',
+    });
+    getSessionMock.mockReturnValue({
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'kimi-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      ccPreset: 'glm5.3',
+      presetContextWindow: 1_000_000,
+      requestedModel: 'glm-5.3-flash',
+    });
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'provider-route-1',
+      setAgentId,
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model glm-5.3',
+      commandId: 'cmd-model-kimi-preset',
+    }, serverLink as any);
+    await flushAsync();
+
+    expect(getPresetMock).toHaveBeenCalledWith('glm5.3');
+    expect(setAgentId).toHaveBeenCalledWith('glm-5.3');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'glm-5.3',
+      activeModel: 'glm-5.3',
+      modelDisplay: 'glm-5.3',
+    }));
+  });
+
   it('switches model for grok-sdk transport sessions via /model', async () => {
     const setAgentId = vi.fn();
     getProviderMock.mockReturnValue({
@@ -7641,6 +8757,247 @@ describe('handleWebCommand transport queue behavior', () => {
     });
   });
 
+  function storedPreference(id: string, userId: string, text: string) {
+    return {
+      id,
+      namespaceId: 'pref-' + userId,
+      scope: PREFERENCE_INGEST_SCOPE,
+      class: PREFERENCE_INGEST_OBSERVATION_CLASS,
+      origin: PREFERENCE_INGEST_ORIGIN,
+      fingerprint: id + '-fingerprint',
+      content: {
+        text,
+        ownerUserId: userId,
+        createdByUserId: userId,
+        idempotencyKey: [PREFERENCE_MCP_IDEMPOTENCY_PREFIX, userId, PREFERENCE_INGEST_SCOPE + ':' + userId, id].join('\u0000'),
+      },
+      textHash: id + '-hash',
+      sourceEventIds: [id],
+      state: PREFERENCE_INGEST_OBSERVATION_STATE,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+  }
+
+  it.each([true, undefined])('queries, edits, injects and deletes legacy preferences for a verified owner (isServerOwner=%s)', async (isServerOwner) => {
+    enablePreferenceFeature();
+    const owner = 'preference-owner';
+    const serverId = 'pref-owner-server';
+    const link = { ...serverLink, getServerId: () => serverId };
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    const legacyOwner = LEGACY_DAEMON_LOCAL_USER_ID;
+    const realStore = await vi.importActual<typeof import('../../src/store/context-store.js')>('../../src/store/context-store.js');
+    const dbDir = await createIsolatedSharedContextDb('legacy-preferences');
+    const seed = (id: string, userId: string, text: string) => {
+      const observation = storedPreference(id, userId, text);
+      const namespace = realStore.ensureContextNamespace({ scope: PREFERENCE_INGEST_SCOPE, userId, name: 'preferences' });
+      return realStore.writeContextObservation({
+        namespaceId: namespace.id,
+        scope: observation.scope,
+        class: observation.class,
+        origin: observation.origin,
+        fingerprint: computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey: PREFERENCE_INGEST_SCOPE + ':' + userId }),
+        content: observation.content,
+        text,
+        sourceEventIds: observation.sourceEventIds,
+        state: observation.state,
+      });
+    };
+    listContextObservationsMock.mockImplementation(realStore.listContextObservations);
+    updateContextObservationTextMock.mockImplementation(realStore.updateContextObservationText);
+    deleteContextObservationMock.mockImplementation(realStore.deleteContextObservation);
+    const wire = {
+      actorId: owner, userId: owner, role: 'user', source: 'server_bridge', serverId,
+      ...(isServerOwner !== undefined ? { isServerOwner } : {}),
+    };
+    const manage = async (type: string, requestId: string, args: Record<string, unknown> = {}) => {
+      handleWebCommand({ type, requestId, ...args, [MEMORY_MANAGEMENT_CONTEXT_FIELD]: wire }, link as any);
+      await waitForAsync(() => link.send.mock.calls.some(([message]) => message.requestId === requestId));
+      return link.send.mock.calls.find(([message]) => message.requestId === requestId)![0];
+    };
+    const transportSend = vi.fn(() => 'sent');
+    getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+    const sendAsOwner = async (id: string) => {
+      const commandId = id + '-' + String(isServerOwner);
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId, userId: owner, origin: 'user_keyboard' }, link as any);
+      await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === commandId));
+      return transportSend.mock.calls.find((call) => call[1] === commandId)?.[3];
+    };
+    try {
+      const legacy = seed('legacy-pref', legacyOwner, 'Legacy preference text');
+      const own = seed('owner-pref', owner, 'Canonical preference text');
+      const other = seed('other-pref', 'other-user', 'Another user preference text');
+      const all = await manage(MEMORY_WS.PREF_QUERY, 'legacy-pref-query', { userId: owner });
+      expect(all.records.map((record: { id: string }) => record.id).sort()).toEqual([legacy.id, own.id].sort());
+      const onlyLegacy = await manage(MEMORY_WS.PREF_QUERY, 'legacy-only-query', { userId: legacyOwner });
+      expect(onlyLegacy.records.map((record: { id: string }) => record.id)).toEqual([legacy.id]);
+      expect((await manage(MEMORY_WS.PREF_QUERY, 'other-pref-query', { userId: other.content.ownerUserId })).records).toEqual([]);
+      const before = await sendAsOwner('legacy-pref-before');
+      expect(before).toContain(legacy.content.text);
+      expect(before).toContain(own.content.text);
+      expect(before).not.toContain(other.content.text);
+
+      const newText = 'Edited legacy preference';
+      expect(await manage(MEMORY_WS.PREF_UPDATE, 'legacy-pref-update', { id: legacy.id, text: newText })).toMatchObject({ success: true });
+      expect(updateContextObservationTextMock).toHaveBeenCalledWith(expect.objectContaining({
+        observationId: legacy.id, ownerUserId: legacyOwner, createdByUserId: legacyOwner, updatedByUserId: owner,
+      }));
+      const updatedRecords = (await manage(MEMORY_WS.PREF_QUERY, 'legacy-pref-updated')).records;
+      expect(updatedRecords).toHaveLength(2);
+      expect(updatedRecords).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: legacy.id, userId: legacyOwner, text: newText }),
+        expect.objectContaining({ id: own.id }),
+      ]));
+      expect(realStore.listContextObservations().find((row) => row.id === legacy.id)).toMatchObject({
+        namespaceId: legacy.namespaceId,
+        content: { ownerUserId: legacyOwner, idempotencyKey: legacy.content.idempotencyKey, text: newText },
+      });
+      const after = await sendAsOwner('legacy-pref-after');
+      expect(after).not.toContain(legacy.content.text);
+      expect(after).toContain(newText);
+      expect(after).toContain(own.content.text);
+      expect(await manage(MEMORY_WS.PREF_UPDATE, 'legacy-pref-duplicate', {
+        id: legacy.id, text: own.content.text,
+      })).toMatchObject({ success: true });
+      const deduplicated = await sendAsOwner('legacy-pref-deduplicated');
+      expect(deduplicated?.split(String(own.content.text))).toHaveLength(2);
+      expect(await manage(MEMORY_WS.PREF_DELETE, 'legacy-pref-delete', { id: legacy.id })).toMatchObject({ success: true });
+      expect(deleteContextObservationMock).toHaveBeenCalledWith(legacy.id);
+      expect(realStore.listContextObservations({ state: 'active' }).find((row) => row.id === legacy.id)).toBeUndefined();
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+      listContextObservationsMock.mockImplementation(() => []);
+      updateContextObservationTextMock.mockReset();
+      deleteContextObservationMock.mockImplementation(() => true);
+      await cleanupIsolatedSharedContextDb(dbDir);
+    }
+  });
+
+  it.each([
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: false },
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: undefined },
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: true },
+    { userId: 'preference-owner', binding: 'preference-owner', isServerOwner: false },
+    { userId: 'preference-owner', binding: undefined, isServerOwner: undefined },
+  ])('denies unverified legacy preference management: %o', async ({ userId, binding, isServerOwner }) => {
+    enablePreferenceFeature();
+    const serverId = 'pref-unverified-server';
+    if (binding) expect(setCapabilityAuthority(binding, serverId, 1, [], [])).toBe(true);
+    const legacy = storedPreference('legacy-private-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Private historical preference');
+    const own = storedPreference('own-private-pref', userId, 'User preference');
+    listContextObservationsMock.mockImplementation(() => [legacy, own]);
+    const wire = {
+      actorId: userId, userId, role: 'user', source: 'server_bridge', serverId,
+      ...(isServerOwner !== undefined ? { isServerOwner } : {}),
+      boundProjects: [{ canonicalRepoId: 'github.com/acme/repo' }],
+    };
+    try {
+      for (const request of [
+        { type: MEMORY_WS.PREF_QUERY, requestId: 'denied-pref-query' },
+        { type: MEMORY_WS.PREF_QUERY, requestId: 'denied-pref-filter', userId: LEGACY_DAEMON_LOCAL_USER_ID },
+        { type: MEMORY_WS.PREF_UPDATE, requestId: 'denied-pref-update', id: legacy.id, text: 'Updated text' },
+        { type: MEMORY_WS.PREF_DELETE, requestId: 'denied-pref-delete', id: legacy.id },
+      ]) {
+        handleWebCommand({ ...request, [MEMORY_MANAGEMENT_CONTEXT_FIELD]: wire }, serverLink as any);
+        await waitForAsync(() => serverLink.send.mock.calls.some(([message]) => message.requestId === request.requestId));
+      }
+      const byId = (id: string) => serverLink.send.mock.calls.find(([message]) => message.requestId === id)![0];
+      expect(byId('denied-pref-query').records).toEqual([expect.objectContaining({ id: own.id })]);
+      expect(byId('denied-pref-filter').records).toEqual([]);
+      for (const id of ['denied-pref-update', 'denied-pref-delete']) {
+        expect(byId(id)).toMatchObject({ success: false, errorCode: MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER });
+      }
+      expect(updateContextObservationTextMock).not.toHaveBeenCalled();
+      expect(deleteContextObservationMock).not.toHaveBeenCalled();
+    } finally {
+      if (binding) clearCapabilityAuthorizationKeys(binding, serverId);
+      listContextObservationsMock.mockImplementation(() => []);
+    }
+  });
+
+  it.each([false, true])('loads only the participant’s own preferences for collaborative sends (sharedActor=%s)', async (hasSharedActor) => {
+    enablePreferenceFeature();
+    const owner = 'preference-owner';
+    const participant = 'preference-participant';
+    const serverId = 'pref-shared-server';
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    try {
+      listContextObservationsMock.mockReturnValueOnce([
+        storedPreference('legacy-shared-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Historical owner preference'),
+        storedPreference('canonical-shared-pref', owner, 'Canonical owner preference'),
+        storedPreference('participant-pref', participant, 'Participant preference'),
+      ]);
+      const transportSend = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+      getSessionMock.mockReturnValue({
+        ...getSessionMock(), contextNamespace: { scope: 'personal', userId: owner, projectId: 'github.com/acme/repo' },
+      });
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId: 'participant-pref-send-' + hasSharedActor, origin: 'user_keyboard',
+        ...(hasSharedActor
+          ? { sharedActor: { actorUserId: participant, effectiveActorRole: 'participant', origin: 'shared-server' } }
+          : { userId: participant }),
+      }, { ...serverLink, getServerId: () => serverId } as any);
+      await waitForAsync(() => transportSend.mock.calls.length > 0);
+      const context = transportSend.mock.calls[0]?.[3];
+      expect(context).toContain('Participant preference');
+      expect(context).not.toContain('Historical owner preference');
+      expect(context).not.toContain('Canonical owner preference');
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+    }
+  });
+
+  it('does not inherit session preferences for a remote send without a sender identity', async () => {
+    enablePreferenceFeature();
+    const serverId = 'pref-unidentified-server';
+    const owner = 'preference-owner';
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    try {
+      getSessionMock.mockReturnValue({
+        ...getSessionMock(), contextNamespace: { scope: 'user_private', userId: owner },
+      });
+      const transportSend = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId: 'preference-unidentified-send', origin: 'user_keyboard' },
+      { ...serverLink, getServerId: () => serverId } as any);
+      await waitForAsync(() => transportSend.mock.calls.length > 0);
+      expect(listContextObservationsMock).not.toHaveBeenCalled();
+      expect(transportSend.mock.calls[0]?.[0]).toBe('Run tests');
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+    }
+  });
+
+  it('accepts an explicit bridge owner context before a capability owner binding arrives, but sends without the binding exclude daemon-local', async () => {
+    enablePreferenceFeature();
+    const userId = 'preference-owner';
+    const serverId = 'pref-unbound-server';
+    const legacy = storedPreference('legacy-unbound-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Legacy preference text');
+    const own = storedPreference('own-unbound-pref', userId, 'Explicit owner preference');
+    const link = { ...serverLink, getServerId: () => serverId };
+    listContextObservationsMock.mockReturnValueOnce([legacy, own]).mockReturnValueOnce([legacy, own]);
+    handleWebCommand({
+      type: MEMORY_WS.PREF_QUERY,
+      requestId: 'bridge-owner-pref',
+      [MEMORY_MANAGEMENT_CONTEXT_FIELD]: { actorId: userId, userId, role: 'user', source: 'server_bridge', serverId, isServerOwner: true },
+    }, link as any);
+    await waitForAsync(() => link.send.mock.calls.some(([message]) => message.requestId === 'bridge-owner-pref'));
+    expect(link.send.mock.calls.find(([message]) => message.requestId === 'bridge-owner-pref')![0].records).toEqual([
+      expect.objectContaining({ id: legacy.id }), expect.objectContaining({ id: own.id }),
+    ]);
+
+    const transportSend = vi.fn(() => 'sent');
+    getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+    handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+      commandId: 'pref-unbound-send', origin: 'user_keyboard', userId }, link as any);
+    await waitForAsync(() => transportSend.mock.calls.length > 0);
+    expect(transportSend.mock.calls[0]?.[3]).toContain(own.content.text);
+    expect(transportSend.mock.calls[0]?.[3]).not.toContain(legacy.content.text);
+  });
+
   it('exposes trusted preference records through shared memory management messages', async () => {
     enablePreferenceFeature();
     listContextObservationsMock.mockReturnValueOnce([
@@ -7860,6 +9217,231 @@ describe('handleWebCommand transport queue behavior', () => {
       expect(queueTaskIntentMock).not.toHaveBeenCalled();
       expect(registerTaskIntentMock).not.toHaveBeenCalled();
       expect(transportSend).toHaveBeenCalled();
+    });
+  });
+
+  describe('Hermes preset confirmed model switch', () => {
+    const hermesRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'hermes-acp',
+      runtimeType: 'transport',
+      state: 'idle',
+      ccPreset: 'glm5.3',
+      requestedModel: 'glm-5.3-flash',
+      activeModel: 'glm-5.3-flash',
+      modelDisplay: 'glm-5.3-flash',
+      presetContextWindow: 1_000_000,
+      sessionInstanceId: 'hermes-inst-1',
+      runtimeEpoch: 1,
+      providerSessionId: 'hermes-route-1',
+    };
+
+    beforeEach(() => {
+      getPresetMock.mockResolvedValue({
+        name: 'glm5.3',
+        env: { ANTHROPIC_MODEL: 'glm-5.3-flash' },
+        availableModels: [{ id: 'glm-5.3-flash' }, { id: 'glm-5' }],
+      });
+      getHermesPresetTransportConfigMock.mockResolvedValue({
+        env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: 'glm-5' },
+        model: 'glm-5',
+        contextWindow: 1_000_000,
+        systemPrompt: 'Authoritative runtime model: glm-5.',
+      });
+    });
+
+    it('refuses Hermes preset switch when ACP rejects without mutating systemPrompt, record, or emitting switched notice', async () => {
+      const setSystemPrompt = vi.fn();
+      const applyAgentId = vi.fn().mockRejectedValue(new Error('Session is busy; switch models while the session is idle'));
+      getSessionMock.mockReturnValue(hermesRecord);
+      getTransportRuntimeMock.mockReturnValue({
+        supportsConfirmedModelSelection: true,
+        providerSessionId: 'hermes-route-1',
+        applyAgentId,
+        setSystemPrompt,
+        pendingCount: 0,
+        sending: false,
+        getStatus: () => 'running',
+      });
+
+      const result = await switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+
+      expect(result).toMatchObject({
+        ok: false,
+        code: SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
+        error: 'Session is busy; switch models while the session is idle',
+      });
+      expect(applyAgentId).toHaveBeenCalledWith('glm-5');
+      expect(setSystemPrompt).not.toHaveBeenCalled();
+      expect(upsertSessionMock).not.toHaveBeenCalled();
+      expect(emitMock).not.toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'assistant.text',
+        expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED }),
+        expect.any(Object),
+      );
+    });
+
+    it('records pending requestedModel and MODEL_SWITCH_PENDING on NEXT_START without mutating activeModel, systemPrompt, or emitting usage/MODEL_SWITCHED', async () => {
+      const setSystemPrompt = vi.fn();
+      const applyAgentId = vi.fn().mockResolvedValue('next_start');
+      getSessionMock.mockReturnValue({ ...hermesRecord, providerSessionId: undefined });
+      getTransportRuntimeMock.mockReturnValue({
+        supportsConfirmedModelSelection: true,
+        providerSessionId: undefined,
+        applyAgentId,
+        setSystemPrompt,
+        pendingCount: 0,
+        sending: false,
+        getStatus: () => 'idle',
+      });
+
+      const result = await switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+
+      expect(result).toMatchObject({ ok: true, model: 'glm-5', previousModel: 'glm-5.3-flash', applied: 'next_start' });
+      expect(setSystemPrompt).not.toHaveBeenCalled();
+      expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: expect.objectContaining({ hermesPendingModelSwitch: 'glm-5' }),
+      }));
+      expect(emitMock).not.toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'usage.update',
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(emitMock).not.toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'assistant.text',
+        expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED }),
+        expect.anything(),
+      );
+      expect(emitMock).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'assistant.text',
+        expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.MODEL_SWITCH_PENDING }),
+        expect.anything(),
+      );
+
+      // Unloaded runtime (undefined) likewise records pending state cleanly without premature activeModel/notification
+      upsertSessionMock.mockClear();
+      emitMock.mockClear();
+      getSessionMock.mockReturnValue({ ...hermesRecord, providerSessionId: undefined });
+      getTransportRuntimeMock.mockReturnValue(undefined);
+      const unloadedRes = await switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+      expect(unloadedRes).toMatchObject({ ok: true, model: 'glm-5', applied: 'next_start' });
+      expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        transportConfig: expect.objectContaining({ hermesPendingModelSwitch: 'glm-5' }),
+      }));
+      expect(emitMock).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'assistant.text',
+        expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.MODEL_SWITCH_PENDING }),
+        expect.anything(),
+      );
+      expect(emitMock).not.toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'usage.update',
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('confirms LIVE switch and rejects if runtime ownership changes mid-flight', async () => {
+      const setSystemPrompt = vi.fn();
+      let resolveSwitch!: (val: string) => void;
+      const applyAgentId = vi.fn().mockImplementation(
+        () => new Promise<string>((resolve) => { resolveSwitch = resolve; }),
+      );
+      getSessionMock.mockReturnValue(hermesRecord);
+      getTransportRuntimeMock.mockReturnValue({
+        supportsConfirmedModelSelection: true,
+        providerSessionId: 'hermes-route-1',
+        applyAgentId,
+        setSystemPrompt,
+        pendingCount: 0,
+        sending: false,
+        getStatus: () => 'idle',
+      });
+
+      // Live confirmation
+      const okPromise = switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+      await flushAsync();
+      resolveSwitch('live');
+      const okRes = await okPromise;
+      expect(okRes).toMatchObject({ ok: true, model: 'glm-5', applied: 'live' });
+      expect(setSystemPrompt).toHaveBeenCalledWith('Authoritative runtime model: glm-5.');
+      expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5',
+      }));
+
+      // Ownership change mid-flight refuses without mutating new owner
+      upsertSessionMock.mockClear();
+      setSystemPrompt.mockClear();
+      const racePromise = switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+      await flushAsync();
+      getSessionMock.mockReturnValue({ ...hermesRecord, sessionInstanceId: 'hermes-inst-2' });
+      resolveSwitch('live');
+      const raceRes = await racePromise;
+      expect(raceRes).toMatchObject({ ok: false, code: SESSION_MODEL_CONTROL_ERROR.SESSION_CHANGED });
+      expect(setSystemPrompt).not.toHaveBeenCalled();
+      expect(upsertSessionMock).not.toHaveBeenCalled();
+    });
+
+    it('uses running delegate route snapshot instead of mutated cc-presets.json on LIVE Hermes hot switch', async () => {
+      const setSystemPrompt = vi.fn();
+      const applyAgentId = vi.fn().mockResolvedValue('live');
+      getSessionMock.mockReturnValue(hermesRecord);
+      getTransportRuntimeMock.mockReturnValue({
+        supportsConfirmedModelSelection: true,
+        providerSessionId: 'hermes-route-1',
+        applyAgentId,
+        setSystemPrompt,
+        pendingCount: 0,
+        sending: false,
+        getStatus: () => 'idle',
+      });
+      getProviderMock.mockImplementation((providerId: string) => (
+        providerId === 'hermes-acp'
+          ? {
+              getRoutePresetSnapshot: (routeId: string) => (
+                routeId === 'hermes-route-1'
+                  ? {
+                      presetSlug: 'glm5-3',
+                      presetName: 'glm5.3',
+                      authType: 'anthropic',
+                      baseUrl: 'https://old-live-route.example/api/anthropic',
+                      contextWindow: 1_000_000,
+                    }
+                  : undefined
+              ),
+            }
+          : undefined
+      ));
+      getHermesPresetTransportConfigMock.mockResolvedValue({
+        env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: 'glm-9' },
+        model: 'glm-9',
+        contextWindow: 128_000,
+        systemPrompt: 'Authoritative provider endpoint: https://mutated-live.example/v1. Authoritative runtime model: glm-9.',
+      });
+
+      const res = await switchSessionModelNow('deck_transport_brain', 'glm-5', undefined, serverLink as any);
+      expect(res).toMatchObject({ ok: true, model: 'glm-5', applied: 'live' });
+      expect(getHermesPresetTransportConfigMock).not.toHaveBeenCalled();
+      expect(setSystemPrompt).toHaveBeenCalledWith(
+        expect.stringContaining('Authoritative provider endpoint: https://old-live-route.example/api/anthropic.'),
+      );
+      expect(setSystemPrompt).toHaveBeenCalledWith(
+        expect.stringContaining('Authoritative runtime model: glm-5.'),
+      );
+      getProviderMock.mockReset();
     });
   });
 

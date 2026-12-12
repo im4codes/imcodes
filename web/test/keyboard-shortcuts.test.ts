@@ -4,16 +4,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MAC_VOICE_INLINE_MODIFIER,
+  DEFAULT_MAIN_TAB_QUICK_MODIFIERS,
+  DEFAULT_SUBSESSION_QUICK_MODIFIERS,
   DEFAULT_TASK_PAIR_SPLIT_MODIFIERS,
   applyMacVoiceInlineModifier,
+  applyMainTabQuickModifiers,
   applyShortcutSlotOverride,
   applySubSessionQuickModifiers,
   applyTaskPairSplitModifiers,
+  areMainTabQuickModifiersEqual,
   areSubSessionQuickModifiersEqual,
   canHandleGlobalNavigationShortcut,
   canHandleOpenSettingsShortcut,
   canHandleReturnToMainWindowShortcut,
+  canHandleSidebarToggleShortcut,
   canHandleStandaloneRemoteDesktopTabShortcut,
+  canHandleToggleRemoteDesktopShortcut,
   canHandleToggleTaskModeShortcut,
   chordFromKeyboardEvent,
   cycleOrderedId,
@@ -23,23 +29,30 @@ import {
   formatShortcutKeycaps,
   formatShortcutModifierKeycaps,
   formatSubSessionQuickModifierKeycaps,
+  getDefaultMainTabQuickModifiers,
   getDefaultSecondaryShortcuts,
   getDefaultShortcuts,
   getDefaultSubSessionQuickModifiers,
   getDefaultTaskPairSplitModifiers,
   isMacPlatform,
+  matchMainTabQuickShortcut,
   matchesOpenSettingsShortcut,
+  matchesReservedAppShortcutForTerminal,
   matchesShortcutChord,
+  matchesSidebarToggleShortcut,
   matchNavigationShortcutAction,
   matchNavigationShortcutBinding,
   matchSubSessionQuickShortcut,
   matchTaskPairSplitQuickShortcut,
   normalizeShortcutChordString,
+  parseModifierDigitChord,
+  setActiveAppShortcutConfig,
   parseShortcutChord,
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcuts,
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
+  resolveMainTabQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   sanitizeMacVoiceInlineModifier,
@@ -63,6 +76,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Alt+l',
       subSessionCloseAll: 'Ctrl+0',
       toggleTaskMode: 'Ctrl+Shift+t',
+      toggleRemoteDesktop: 'Ctrl+Shift+d',
     });
 
     expect(getDefaultShortcuts(false)).toEqual({
@@ -72,6 +86,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Alt+l',
       subSessionCloseAll: 'Ctrl+0',
       toggleTaskMode: 'Ctrl+Shift+t',
+      toggleRemoteDesktop: 'Ctrl+Shift+d',
     });
 
     expect(getDefaultSecondaryShortcuts(true)).toEqual({
@@ -81,6 +96,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Ctrl+d',
       subSessionCloseAll: null,
       toggleTaskMode: null,
+      toggleRemoteDesktop: null,
     });
 
     expect(getDefaultSecondaryShortcuts(false)).toEqual({
@@ -90,6 +106,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: null,
       subSessionCloseAll: null,
       toggleTaskMode: null,
+      toggleRemoteDesktop: null,
     });
   });
 
@@ -162,6 +179,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Alt+l',
       subSessionCloseAll: 'Ctrl+0',
       toggleTaskMode: 'Ctrl+Shift+t',
+      toggleRemoteDesktop: 'Ctrl+Shift+d',
     });
     expect(resolveKeyboardShortcuts({ tabPrev: 'Meta+ArrowLeft', tabNext: 'Meta+ArrowRight' }, true)).toEqual({
       serverPrev: 'Alt+i',
@@ -170,6 +188,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Meta+ArrowRight',
       subSessionCloseAll: 'Ctrl+0',
       toggleTaskMode: 'Ctrl+Shift+t',
+      toggleRemoteDesktop: 'Ctrl+Shift+d',
     });
     expect(resolveKeyboardShortcuts(clean, false)).toEqual({
       serverPrev: 'Alt+ArrowUp',
@@ -178,6 +197,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: 'Alt+l',
       subSessionCloseAll: 'Ctrl+0',
       toggleTaskMode: 'Ctrl+Shift+t',
+      toggleRemoteDesktop: 'Ctrl+Shift+d',
     });
 
     // Dual-slot sanitization, legacy backward compatibility, and non-resurrecting clear semantics
@@ -188,6 +208,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: { primary: 'Alt+l', secondary: 'Ctrl+d' },
       subSessionCloseAll: { primary: 'Ctrl+0', secondary: null },
       toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
     });
 
     const dirtyDual = sanitizeShortcutOverrides({
@@ -213,6 +234,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: { primary: 'Alt+l', secondary: 'Ctrl+ArrowRight' },
       subSessionCloseAll: { primary: 'Ctrl+0', secondary: null },
       toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
     });
     expect(resolveKeyboardShortcutSlots({}, false)).toEqual({
       serverPrev: { primary: 'Alt+i', secondary: null },
@@ -221,6 +243,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: { primary: 'Alt+l', secondary: null },
       subSessionCloseAll: { primary: 'Ctrl+0', secondary: null },
       toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
     });
 
     // applyShortcutSlotOverride persists explicit null for cleared non-null defaults and prunes redundant defaults
@@ -467,6 +490,7 @@ describe('keyboard-shortcuts core helpers', () => {
       tabNext: { primary: 'Alt+l', secondary: null },
       subSessionCloseAll: { primary: 'Ctrl+0', secondary: 'Alt+l' },
       toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
     })).toEqual({
       serverPrev: { secondary: [{ action: 'serverNext', slot: 'secondary' }] },
       serverNext: { secondary: [{ action: 'serverPrev', slot: 'secondary' }] },
@@ -505,6 +529,39 @@ describe('keyboard-shortcuts core helpers', () => {
       { key: 'K', code: 'KeyK', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
       customTaskModeSlots,
     )).toEqual({ action: 'toggleTaskMode', slot: 'secondary', chord: 'Meta+Shift+k' });
+
+    // toggleRemoteDesktop default Ctrl+Shift+D matches both uppercase 'D' and lowercase 'd' on Mac and non-Mac,
+    // stays distinct from macOS tabNext secondary Ctrl+D, and supports custom overrides + clear/conflict
+    expect(formatShortcutKeycaps('Ctrl+Shift+d', true)).toEqual(['⌃', '⇧', 'D']);
+    expect(formatShortcutKeycaps('Ctrl+Shift+d', false)).toEqual(['Ctrl', 'Shift', 'D']);
+    for (const slots of [macSlots, resolveKeyboardShortcutSlots({}, false)]) {
+      expect(matchNavigationShortcutBinding(
+        { key: 'D', code: 'KeyD', metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
+        slots,
+      )).toEqual({ action: 'toggleRemoteDesktop', slot: 'primary', chord: 'Ctrl+Shift+d' });
+      expect(matchNavigationShortcutBinding(
+        { key: 'd', code: 'KeyD', metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
+        slots,
+      )).toEqual({ action: 'toggleRemoteDesktop', slot: 'primary', chord: 'Ctrl+Shift+d' });
+    }
+    expect(matchNavigationShortcutBinding(
+      { key: 'd', code: 'KeyD', metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      macSlots,
+    )).toEqual({ action: 'tabNext', slot: 'secondary', chord: 'Ctrl+d' });
+
+    const customRdSlots = resolveKeyboardShortcutSlots({ toggleRemoteDesktop: 'Alt+r', secondary: { toggleRemoteDesktop: 'Meta+Shift+d' } }, true);
+    expect(matchNavigationShortcutBinding(
+      { key: 'D', code: 'KeyD', metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
+      customRdSlots,
+    )).toBeNull();
+    expect(matchNavigationShortcutBinding(
+      { key: '®', code: 'KeyR', metaKey: false, ctrlKey: false, altKey: true, shiftKey: false },
+      customRdSlots,
+    )).toEqual({ action: 'toggleRemoteDesktop', slot: 'primary', chord: 'Alt+r' });
+    expect(matchNavigationShortcutBinding(
+      { key: 'D', code: 'KeyD', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
+      customRdSlots,
+    )).toEqual({ action: 'toggleRemoteDesktop', slot: 'secondary', chord: 'Meta+Shift+d' });
   });
 
   it('sorts tabs matching SessionTabs visual order (pinned first, then tabOrder) and cycles with wrap-around', () => {
@@ -559,11 +616,12 @@ describe('keyboard-shortcuts core helpers', () => {
       viewMode: 'chat',
     })).toBe(false);
 
+    // Terminal viewMode still allows app-level navigation shortcuts (highest priority)
     expect(canHandleGlobalNavigationShortcut(composer, composer, {
       hasBlockingOverlay: false,
       isMobile: false,
       viewMode: 'terminal',
-    })).toBe(false);
+    })).toBe(true);
 
     const recorder = document.createElement('button');
     recorder.setAttribute('data-shortcut-recording', 'true');
@@ -618,9 +676,18 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(canHandleGlobalNavigationShortcut(xtermTa, xtermTa, {
       hasBlockingOverlay: false,
       isMobile: false,
+      viewMode: 'terminal',
+    })).toBe(true);
+    xterm.remove();
+
+    const nonXtermTa = document.createElement('textarea');
+    document.body.appendChild(nonXtermTa);
+    expect(canHandleGlobalNavigationShortcut(nonXtermTa, nonXtermTa, {
+      hasBlockingOverlay: false,
+      isMobile: false,
       viewMode: 'chat',
     })).toBe(false);
-    xterm.remove();
+    nonXtermTa.remove();
 
     const remoteCanvas = document.createElement('canvas');
     remoteCanvas.setAttribute('data-remote-desktop-surface', 'true');
@@ -772,10 +839,11 @@ describe('keyboard-shortcuts core helpers', () => {
     subWin.remove();
   });
 
-  it('sanitizes, formats, applies, and matches configurable sub-session quick modifiers (0..9)', () => {
-    expect(getDefaultSubSessionQuickModifiers()).toEqual(['ctrl']);
-    expect(resolveSubSessionQuickModifiers(undefined)).toEqual(['ctrl']);
-    expect(resolveSubSessionQuickModifiers({ subSessionQuickModifiers: [] })).toEqual(['ctrl']);
+  it('sanitizes, formats, applies, and matches configurable sub-session quick modifiers (1..9)', () => {
+    expect(DEFAULT_SUBSESSION_QUICK_MODIFIERS).toEqual(['alt']);
+    expect(getDefaultSubSessionQuickModifiers()).toEqual(['alt']);
+    expect(resolveSubSessionQuickModifiers(undefined)).toEqual(['alt']);
+    expect(resolveSubSessionQuickModifiers({ subSessionQuickModifiers: [] })).toEqual(['alt']);
 
     expect(sanitizeSubSessionQuickModifiers(['shift', 'control', 'CMD', 'alt', 'ctrl'])).toEqual([
       'ctrl',
@@ -784,7 +852,7 @@ describe('keyboard-shortcuts core helpers', () => {
       'meta',
     ]);
     expect(sanitizeSubSessionQuickModifiers(['invalid'])).toBeUndefined();
-    expect(sanitizeSubSessionQuickModifiers('ctrl')).toBeUndefined();
+    expect(sanitizeSubSessionQuickModifiers('alt')).toBeUndefined();
 
     expect(sanitizeShortcutOverrides({
       tabNext: 'Alt+ArrowRight',
@@ -802,11 +870,11 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(resolveSubSessionQuickModifiers(withCombo)).toEqual(['ctrl', 'shift']);
     expect(areSubSessionQuickModifiersEqual(['ctrl', 'shift'], ['shift', 'ctrl'])).toBe(true);
 
-    const resetBack = applySubSessionQuickModifiers(withCombo, ['ctrl']);
+    const resetBack = applySubSessionQuickModifiers(withCombo, ['alt']);
     expect(resetBack).toEqual({});
     expect(applySubSessionQuickModifiers(withCombo, [])).toEqual({});
 
-    expect(formatSubSessionQuickModifierKeycaps(['ctrl'], false)).toEqual(['Ctrl']);
+    expect(formatSubSessionQuickModifierKeycaps(['alt'], false)).toEqual(['Alt']);
     expect(formatSubSessionQuickModifierKeycaps(['ctrl', 'alt', 'shift', 'meta'], false)).toEqual([
       'Ctrl',
       'Alt',
@@ -820,34 +888,34 @@ describe('keyboard-shortcuts core helpers', () => {
       '⌘',
     ]);
 
-    // Default Ctrl + 1..9 / 0
+    // Default Alt + 1..9 (including macOS Option+1 producing e.key === '¡' with e.code === 'Digit1')
     expect(matchSubSessionQuickShortcut({
-      key: '1',
+      key: '¡',
       code: 'Digit1',
-      ctrlKey: true,
-      altKey: false,
+      ctrlKey: false,
+      altKey: true,
       shiftKey: false,
       metaKey: false,
-    }, ['ctrl'])).toEqual({ kind: 'open', index: 0 });
+    }, ['alt'])).toEqual({ kind: 'open', index: 0 });
     expect(matchSubSessionQuickShortcut({
       key: '9',
       code: 'Numpad9',
-      ctrlKey: true,
-      altKey: false,
+      ctrlKey: false,
+      altKey: true,
       shiftKey: false,
       metaKey: false,
-    }, ['ctrl'])).toEqual({ kind: 'open', index: 8 });
+    }, ['alt'])).toEqual({ kind: 'open', index: 8 });
     // 0 is no longer hardcoded in matchSubSessionQuickShortcut; it is a normal configurable ShortcutActionId (subSessionCloseAll)
     expect(matchSubSessionQuickShortcut({
-      key: '0',
+      key: 'º',
       code: 'Digit0',
-      ctrlKey: true,
-      altKey: false,
+      ctrlKey: false,
+      altKey: true,
       shiftKey: false,
       metaKey: false,
-    }, ['ctrl'])).toBeNull();
+    }, ['alt'])).toBeNull();
 
-    // Exact modifier match: Ctrl+Shift+Digit1 must NOT fire when configured modifier is ['ctrl']
+    // Exact modifier match: Ctrl+Shift+Digit1 must NOT fire when configured modifier is ['alt']
     expect(matchSubSessionQuickShortcut({
       key: '!',
       code: 'Digit1',
@@ -855,7 +923,7 @@ describe('keyboard-shortcuts core helpers', () => {
       altKey: false,
       shiftKey: true,
       metaKey: false,
-    }, ['ctrl'])).toBeNull();
+    }, ['alt'])).toBeNull();
 
     // When configured modifier is ['ctrl', 'shift'], e.code Digit1 matches even with e.key === '!'
     expect(matchSubSessionQuickShortcut({
@@ -881,12 +949,12 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(matchSubSessionQuickShortcut({
       key: '1',
       code: 'Digit1',
-      ctrlKey: true,
-      altKey: false,
+      ctrlKey: false,
+      altKey: true,
       shiftKey: false,
       metaKey: false,
       isComposing: true,
-    }, ['ctrl'])).toBeNull();
+    }, ['alt'])).toBeNull();
   });
 
   it('sanitizes, resolves, and applies Mac inline voice double-tap modifier overrides', () => {
@@ -984,6 +1052,82 @@ describe('keyboard-shortcuts core helpers', () => {
       metaKey: false,
       isComposing: true,
     }, ['ctrl', 'shift'])).toBeNull();
+  });
+
+  it('defaults mainTabQuickModifiers to Ctrl, supports backward-compatible overrides, and matches Ctrl+Digit1..9 and custom Option+Digit', () => {
+    expect(DEFAULT_MAIN_TAB_QUICK_MODIFIERS).toEqual(['ctrl']);
+    expect(getDefaultMainTabQuickModifiers()).toEqual(['ctrl']);
+    expect(resolveMainTabQuickModifiers(undefined)).toEqual(['ctrl']);
+    expect(resolveMainTabQuickModifiers({ subSessionQuickModifiers: ['ctrl', 'alt'] })).toEqual(['ctrl']);
+    expect(resolveMainTabQuickModifiers({ mainTabQuickModifiers: [] })).toEqual(['ctrl']);
+
+    expect(sanitizeShortcutOverrides({ mainTabQuickModifiers: ['shift', 'ctrl'] })).toEqual({
+      mainTabQuickModifiers: ['ctrl', 'shift'],
+    });
+    expect(applyMainTabQuickModifiers({}, ['ctrl', 'alt'])).toEqual({
+      mainTabQuickModifiers: ['ctrl', 'alt'],
+    });
+    expect(applyMainTabQuickModifiers({ mainTabQuickModifiers: ['ctrl', 'alt'] }, ['ctrl'])).toEqual({});
+    expect(areMainTabQuickModifiersEqual(['shift', 'ctrl'], ['ctrl', 'shift'])).toBe(true);
+    expect(areMainTabQuickModifiersEqual(['ctrl'], ['ctrl', 'alt'])).toBe(false);
+
+    // Default Ctrl+1..9
+    expect(matchMainTabQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+    }, ['ctrl'])).toEqual({ kind: 'selectMainTab', index: 0 });
+    expect(matchMainTabQuickShortcut({
+      key: '9',
+      code: 'Numpad9',
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+    }, ['ctrl'])).toEqual({ kind: 'selectMainTab', index: 8 });
+    // Backward-compatible explicit ['alt'] override with macOS Option+1 producing e.key === '¡' while e.code === 'Digit1'
+    expect(matchMainTabQuickShortcut({
+      key: '¡',
+      code: 'Digit1',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+    }, ['alt'])).toEqual({ kind: 'selectMainTab', index: 0 });
+    // Extra modifier or digit 0 or IME composing must NOT match
+    expect(matchMainTabQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+    }, ['ctrl'])).toBeNull();
+    expect(matchMainTabQuickShortcut({
+      key: '0',
+      code: 'Digit0',
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+    }, ['ctrl'])).toBeNull();
+    expect(matchMainTabQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      isComposing: true,
+    }, ['ctrl'])).toBeNull();
+
+    expect(parseModifierDigitChord('Alt+1')).toEqual({ modifiers: ['alt'], digit: 1 });
+    expect(parseModifierDigitChord('Ctrl+Shift+9')).toEqual({ modifiers: ['ctrl', 'shift'], digit: 9 });
+    expect(parseModifierDigitChord('Alt+0')).toBeNull();
+    expect(parseModifierDigitChord('Alt+j')).toBeNull();
   });
 
   it('allows non-text input controls and non-modal aria-modal="false" dialogs while blocking text inputs and modals', () => {
@@ -1145,8 +1289,8 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(canHandleGlobalNavigationShortcut(xtermTa, xtermTa, {
       hasBlockingOverlay: false,
       isMobile: false,
-      viewMode: 'chat',
-    })).toBe(false);
+      viewMode: 'terminal',
+    })).toBe(true);
 
     floatingPanel.remove();
     subWin.remove();
@@ -1248,6 +1392,102 @@ describe('keyboard-shortcuts core helpers', () => {
     composer.remove();
   });
 
+  it('allows toggleRemoteDesktop in Workspace, composer, terminals, and Remote Desktop / Wall surfaces while blocking mobile, IME, recording, and modal dialogs', () => {
+    const composer = document.createElement('div');
+    composer.className = 'controls-input';
+    composer.contentEditable = 'true';
+    document.body.appendChild(composer);
+    composer.focus();
+
+    expect(canHandleToggleRemoteDesktopShortcut(composer, composer, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(true);
+
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    xterm.appendChild(xtermTa);
+    document.body.appendChild(xterm);
+    xtermTa.focus();
+    expect(canHandleToggleRemoteDesktopShortcut(xtermTa, xtermTa, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(true);
+    xterm.remove();
+
+    const rdWin = document.createElement('div');
+    rdWin.className = 'remote-desktop-workspace-window';
+    const rdCanvas = document.createElement('canvas');
+    rdCanvas.className = 'remote-desktop-canvas';
+    rdCanvas.setAttribute('data-remote-desktop-surface', 'true');
+    rdCanvas.tabIndex = 0;
+    rdWin.appendChild(rdCanvas);
+    document.body.appendChild(rdWin);
+    rdCanvas.focus();
+    expect(canHandleToggleRemoteDesktopShortcut(rdCanvas, rdCanvas, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(true);
+
+    // Wall picker uses aria-modal="false" and must not act as a blocking dialog
+    const wallWin = document.createElement('div');
+    wallWin.className = 'remote-desktop-wall-window';
+    const wallPicker = document.createElement('div');
+    wallPicker.setAttribute('role', 'dialog');
+    wallPicker.setAttribute('aria-modal', 'false');
+    const wallBtn = document.createElement('button');
+    wallPicker.appendChild(wallBtn);
+    wallWin.appendChild(wallPicker);
+    document.body.appendChild(wallWin);
+    wallBtn.focus();
+    expect(canHandleToggleRemoteDesktopShortcut(wallBtn, wallBtn, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(true);
+    wallWin.remove();
+
+    expect(canHandleToggleRemoteDesktopShortcut(rdCanvas, rdCanvas, {
+      hasBlockingOverlay: false,
+      isMobile: true,
+    })).toBe(false);
+    expect(canHandleToggleRemoteDesktopShortcut(rdCanvas, rdCanvas, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+      isComposing: true,
+    })).toBe(false);
+    expect(canHandleToggleRemoteDesktopShortcut(rdCanvas, rdCanvas, {
+      hasBlockingOverlay: true,
+      isMobile: false,
+    })).toBe(false);
+
+    const recorder = document.createElement('button');
+    recorder.setAttribute('data-shortcut-recording', 'true');
+    document.body.appendChild(recorder);
+    expect(canHandleToggleRemoteDesktopShortcut(recorder, recorder, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(false);
+    recorder.remove();
+
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    const modalInput = document.createElement('input');
+    modal.appendChild(modalInput);
+    document.body.appendChild(modal);
+    modalInput.focus();
+    expect(canHandleToggleRemoteDesktopShortcut(modalInput, modalInput, {
+      hasBlockingOverlay: false,
+      isMobile: false,
+    })).toBe(false);
+    modal.remove();
+
+    rdWin.remove();
+    composer.remove();
+  });
+
   it('allows standalone Remote Desktop tab shortcuts on RD surfaces and fullscreen while blocking forms, pickers, modals, and IME', () => {
     const rdPanel = document.createElement('div');
     rdPanel.className = 'remote-desktop-panel';
@@ -1291,5 +1531,88 @@ describe('keyboard-shortcuts core helpers', () => {
     modal.remove();
 
     rdPanel.remove();
+  });
+
+  it('allows sidebar toggle and reserved app shortcuts inside xterm while passing unbound slots and normal shell keys', () => {
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    xterm.appendChild(xtermTa);
+    document.body.appendChild(xterm);
+    xtermTa.focus();
+
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, false)).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false }, false)).toBe(false);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false }, true)).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, true)).toBe(false);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, false)).toBe(false);
+    expect(canHandleSidebarToggleShortcut(xtermTa, xtermTa, { isMobile: false, hasBlockingOverlay: false })).toBe(true);
+
+    // Non-xterm textarea, Remote Desktop surface, and shortcut recorder remain blocked
+    const plainTa = document.createElement('textarea');
+    document.body.appendChild(plainTa);
+    expect(canHandleSidebarToggleShortcut(plainTa, plainTa, { isMobile: false, hasBlockingOverlay: false })).toBe(false);
+    plainTa.remove();
+
+    const rdCanvas = document.createElement('canvas');
+    rdCanvas.className = 'remote-desktop-canvas';
+    document.body.appendChild(rdCanvas);
+    expect(canHandleSidebarToggleShortcut(rdCanvas, rdCanvas, { isMobile: false, hasBlockingOverlay: false })).toBe(false);
+    rdCanvas.remove();
+
+    // Default active shortcuts reserve Alt+L, Alt+1, Ctrl+1, Ctrl+Shift+1, Ctrl+0, Ctrl+Shift+T, Ctrl+Shift+D, Ctrl+B, Ctrl+,
+    setActiveAppShortcutConfig(null);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '1', code: 'Digit1', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '1', code: 'Digit1', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '!', code: 'Digit1', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '0', code: 'Digit0', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'T', code: 'KeyT', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'D', code: 'KeyD', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+
+    // Normal shell control keys (Ctrl+C, Ctrl+Z, Ctrl+L) must NOT be reserved
+    expect(matchesReservedAppShortcutForTerminal({ key: 'c', code: 'KeyC', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'z', code: 'KeyZ', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+
+    // Explicitly cleared slot (`subSessionCloseAll: null`) lets Ctrl+0 pass through to xterm
+    const slots = {
+      serverPrev: { primary: 'Alt+i', secondary: null },
+      serverNext: { primary: 'Alt+k', secondary: null },
+      tabPrev: { primary: 'Alt+j', secondary: null },
+      tabNext: { primary: 'Alt+l', secondary: null },
+      subSessionCloseAll: { primary: null, secondary: null },
+      toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
+    };
+    setActiveAppShortcutConfig({
+      slots,
+      subSessionQuickModifiers: ['alt'],
+      taskPairSplitModifiers: ['ctrl', 'shift'],
+      mainTabQuickModifiers: ['ctrl'],
+      isMobile: false,
+      hasBlockingOverlay: false,
+    });
+    expect(matchesReservedAppShortcutForTerminal({ key: '0', code: 'Digit0', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    // Shortcut recording suppresses reservation
+    const recorder = document.createElement('button');
+    recorder.setAttribute('data-shortcut-recording', 'true');
+    document.body.appendChild(recorder);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    recorder.remove();
+
+    setActiveAppShortcutConfig(null);
+    // On macOS, fixed sidebar toggle reserves Cmd+B while leaving Ctrl+B free for emacs/shell cursor-backward
+    const origNavPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    try {
+      expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+      expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: false, shiftKey: false, metaKey: true, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: origNavPlatform });
+    }
+    xterm.remove();
   });
 });

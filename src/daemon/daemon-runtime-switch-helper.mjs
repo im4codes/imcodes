@@ -920,7 +920,10 @@ export function updateSystemdExecStartContent(existingContent, newExecStart) {
 export function updateLaunchdProgramArgsPlist(existingXml, programArgs) {
   const arrayBody = programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`).join('\n');
   const replacement = `<key>ProgramArguments</key>\n  <array>\n${arrayBody}\n  </array>`;
-  if (/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/u.test(existingXml)) {
+  const currentArray = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/u.exec(existingXml);
+  if (currentArray) {
+    const current = [...currentArray[1].matchAll(/<string>([\s\S]*?)<\/string>/gu)].map(match => match[1]);
+    if (current.length === programArgs.length && current.every((arg, index) => arg === escapeXml(programArgs[index]))) return existingXml;
     return existingXml.replace(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/u, replacement);
   }
   if (/<dict>/u.test(existingXml)) {
@@ -981,6 +984,10 @@ export function prepareServiceLaunchTarget(spec) {
       if (updated === existingText) return null;
       writeFileAtomicSync(filePath, updated, 'utf8');
     } else {
+      const current = execFileSync('plutil', ['-extract', 'ProgramArguments', 'json', '-o', '-', filePath], {
+        encoding: 'utf8', timeout: 10_000,
+      });
+      if (JSON.stringify(JSON.parse(current)) === JSON.stringify(spec.programArguments)) return null;
       execFileSync('plutil', ['-replace', 'ProgramArguments', '-json', JSON.stringify(spec.programArguments), filePath], {
         stdio: 'pipe',
         timeout: 10_000,
@@ -1097,7 +1104,7 @@ export function restartDaemonService(spec) {
       if (oldIdentity) {
         stopVerifiedDaemon(oldIdentity, { platform, graceMs: 3_000 });
       }
-      const res = spawnSync('launchctl', ['load', '-w', launchAgentPath], { stdio: 'pipe', encoding: 'utf8' });
+      const res = spawnSync('launchctl', ['load', launchAgentPath], { stdio: 'pipe', encoding: 'utf8' });
       if (res.status !== 0) {
         log(`launchctl load failed (${res.status}): ${(res.stderr || '').trim()}`);
         return { ok: false, mode: 'launchd' };

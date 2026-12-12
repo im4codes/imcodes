@@ -18,6 +18,7 @@ import { identityPromptHash } from '../../src/util/identity-prompt-hash.js';
 import {
   authorizeEmptySessionStoreWrite,
   configureSessionStoreWriteAuthority,
+  drainSessionStoreForTests,
   findSessionByProviderSessionId,
   flushStore,
   getSession,
@@ -117,16 +118,16 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  setSessionDbRowWriteHookForTests(null);
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  // The store schedules an online snapshot of the database after its first flush and writes it into
-  // `home` asynchronously; removing the directory under it made rm() fail with ENOTEMPTY (macOS CI /
-  // load), so wait for it first, and let rm retry for the terminated export worker's last file.
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    setSessionDbRowWriteHookForTests(null);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await drainSessionStoreForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('incognito durable session-store isolation', () => {
@@ -1069,5 +1070,96 @@ describe('listSessions', () => {
     await flushStore();
     await fresh();
     expect(listSessions().map((s) => s.name).sort()).toEqual(['deck_realproj_a', 'deck_realproj_b']);
+  });
+});
+
+describe('drainSessionStoreForTests teardown barrier ordering', () => {
+  it('cancels pending writeTimer, waits for an already-queued debounced write, and drains the resulting compat export and snapshot before reset', async () => {
+    await fresh();
+    upsertSession(record('deck_drain_base'));
+    await flushStore();
+    await drainSessionStoreForTests();
+
+    // Remove warmup artifacts so post-drain assertions prove this round created fresh outputs.
+    await rm(join(dir, 'sessions.json'), { force: true });
+    await rm(`${sessionDbPathForHome(home)}.bak.1`, { force: true });
+    expect(existsSync(join(dir, 'sessions.json'))).toBe(false);
+    expect(existsSync(`${sessionDbPathForHome(home)}.bak.1`)).toBe(false);
+
+    setSessionStoreBackupIntervalMsForTests(0);
+    setSessionStoreSweepSliceMsForTests(0);
+    const completedBefore = sessionsJsonCompatExportStatsForTests().completed;
+
+    // Force only Date forward so the real debounced writeTimer triggers a yielding sweep.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 31_000);
+
+    let drainPromise: Promise<void> | undefined;
+    let releaseSweepYield: (() => void) | null = null;
+    let setTimeoutSpy: ReturnType<typeof vi.spyOn> | undefined;
+    let setImmediateSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+    try {
+      let markSweepPaused!: () => void;
+      const sweepPaused = new Promise<void>((resolve) => {
+        markSweepPaused = resolve;
+      });
+      const origSetTimeout = globalThis.setTimeout;
+      setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        setTimeoutSpy?.mockRestore();
+        return origSetTimeout((...cbArgs: unknown[]) => {
+          setImmediateSpy = vi.spyOn(globalThis, 'setImmediate').mockImplementationOnce(((immFn: (...immArgs: unknown[]) => void, ...immArgs: unknown[]) => {
+            releaseSweepYield = () => immFn(...immArgs);
+            markSweepPaused();
+            return {} as ReturnType<typeof setImmediate>;
+          }) as typeof setImmediate);
+          fn(...cbArgs);
+        }, delay, ...args);
+      }) as typeof setTimeout);
+
+      // Arm the real debounced writeTimer (no flushStore()), then wait for writeQueue to enter findChangedSessions().
+      upsertSession(record('deck_drain_queued'));
+      setTimeoutSpy.mockRestore();
+
+      await sweepPaused;
+      setImmediateSpy?.mockRestore();
+
+      let drainResolved = false;
+      drainPromise = drainSessionStoreForTests().then(() => {
+        drainResolved = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(drainResolved).toBe(false);
+      expect(sessionsJsonCompatExportStatsForTests().completed).toBe(completedBefore);
+      expect(existsSync(join(dir, 'sessions.json'))).toBe(false);
+      expect(existsSync(`${sessionDbPathForHome(home)}.bak.1`)).toBe(false);
+
+      const release = releaseSweepYield;
+      releaseSweepYield = null;
+      release?.();
+      await drainPromise;
+
+      expect(drainResolved).toBe(true);
+      expect(persistedSessions(home).deck_drain_queued).toBeDefined();
+      expect(sessionsJsonCompatExportStatsForTests().completed).toBeGreaterThan(completedBefore);
+      expect(existsSync(join(dir, 'sessions.json'))).toBe(true);
+      expect(existsSync(`${sessionDbPathForHome(home)}.bak.1`)).toBe(true);
+    } finally {
+      setTimeoutSpy?.mockRestore();
+      setImmediateSpy?.mockRestore();
+      const release = releaseSweepYield;
+      releaseSweepYield = null;
+      release?.();
+      await drainPromise?.catch(() => undefined);
+      vi.useRealTimers();
+    }
+
+    // Next, arm only the debounced writeTimer without letting it fire; drainSessionStoreForTests()
+    // must cancel the timer instead of forcing an uncommitted write to disk.
+    upsertSession(record('deck_drain_debounced_only'));
+    await drainSessionStoreForTests();
+    await sleep(600);
+    expect(persistedSessions(home).deck_drain_debounced_only).toBeUndefined();
   });
 });

@@ -115,6 +115,31 @@ function createInMemoryMcpCloudDocsDb() {
         return [...shares.values()]
           .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id === teamId) as unknown as T[];
       }
+      if (s.includes("FROM cloud_doc_shares WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = ANY($1::text[])")) {
+        const teamIds = new Set((params[0] as string[]) ?? []);
+        return [...shares.values()]
+          .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id && teamIds.has(r.target_team_id)) as unknown as T[];
+      }
+      if (s === 'SELECT DISTINCT user_id FROM cloud_doc_folders WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...new Set([...folders.values()].filter((f) => ids.has(f.id)).map((f) => f.user_id))].map((user_id) => ({ user_id })) as unknown as T[];
+      }
+      if (s === 'SELECT DISTINCT user_id FROM cloud_docs WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...new Set([...docs.values()].filter((d) => ids.has(d.id)).map((d) => d.user_id))].map((user_id) => ({ user_id })) as unknown as T[];
+      }
+      if (s.includes('FROM users WHERE id = ANY($1::text[])')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...users.values()].filter((u) => ids.has(u.id)) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...folders.values()].filter((f) => userIds.has(f.user_id)) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_docs WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...docs.values()].filter((d) => userIds.has(d.user_id)) as unknown as T[];
+      }
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
         const userId = params[0] as string;
         return [...folders.values()].filter((f) => f.user_id === userId) as unknown as T[];
@@ -149,6 +174,9 @@ function createInMemoryMcpCloudDocsDb() {
 
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: true } as unknown as T;
+      }
       if (s.includes('WHERE id = $1 OR lower(username) = lower($1)')) {
         const ident = String(params[0] ?? '').toLowerCase();
         const byId = users.get(params[0] as string);
@@ -224,9 +252,20 @@ function createInMemoryMcpCloudDocsDb() {
         return (d ? { ...d } : null) as unknown as T | null;
       }
       if (s.startsWith('INSERT INTO cloud_docs')) {
-        const [id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at] =
-          params as [string, string, string | null, string, string, string, number, string, string, number, number, number, number | null];
-        const row: CloudDocRow = { id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at };
+        const [
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
+        ];
+        const row: CloudDocRow = {
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        };
         docs.set(id, row);
         return { ...row } as unknown as T;
       }
@@ -240,26 +279,7 @@ function createInMemoryMcpCloudDocsDb() {
           id,
           userId,
           expectedVersion,
-          nextName,
-          nextExt,
-          nextMimeType,
-          hasFolderId,
-          nextFolderId,
-        ] = params as [
-          string,
-          number,
-          string,
-          number,
-          number,
-          string,
-          string,
-          number,
-          string | null | undefined,
-          string | null | undefined,
-          string | null | undefined,
-          boolean | undefined,
-          string | null | undefined,
-        ];
+        ] = params as [string, number, string, number, number, string, string, number];
         const row = docs.get(id);
         if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
         row.storage_key = storage_key;
@@ -267,22 +287,55 @@ function createInMemoryMcpCloudDocsDb() {
         row.content_sha256 = content_sha256;
         row.doc_version = doc_version;
         row.updated_at = updated_at;
-        if (typeof nextName === 'string') row.name = nextName;
-        if (typeof nextExt === 'string') row.ext = nextExt;
-        if (typeof nextMimeType === 'string') row.mime_type = nextMimeType;
-        if (hasFolderId === true) row.folder_id = nextFolderId ?? null;
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const nameMatch = /\bname = \$(\d+)/.exec(setPart);
+        if (nameMatch) row.name = params[Number(nameMatch[1]) - 1] as string;
+        const extMatch = /\bext = \$(\d+)/.exec(setPart);
+        if (extMatch) row.ext = params[Number(extMatch[1]) - 1] as string;
+        const mimeMatch = /\bmime_type = \$(\d+)/.exec(setPart);
+        if (mimeMatch) row.mime_type = params[Number(mimeMatch[1]) - 1] as string;
+        const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
+        if (folderMatch) row.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto'.*? THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
+          row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
+        }
         return { ...row } as unknown as T;
       }
-      if (s.startsWith('UPDATE cloud_docs SET name = $1')) {
-        const [name, ext, mime_type, folder_id, updated_at, id, userId, expectedVersion] =
-          params as [string, string, string, string | null, number, string, string, number];
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
-        row.name = name;
-        row.ext = ext;
-        row.mime_type = mime_type;
-        row.folder_id = folder_id;
-        row.updated_at = updated_at;
+        if (!row || row.user_id !== userId) return null;
+        if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        return { ...row } as unknown as T;
+      }
+      if (s.startsWith('UPDATE cloud_doc_folders SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
         return { ...row } as unknown as T;
       }
       if (s.includes('FROM recent_documents WHERE user_id = $1 AND source_key = $2')) {
@@ -355,6 +408,14 @@ function createInMemoryMcpCloudDocsDb() {
         const [id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at] =
           params as [string, 'doc' | 'folder', string, 'team' | 'user', string | null, string | null, 'viewer' | 'editor', boolean, string, number, number];
         shares.set(id, { id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at, revoked_at: null });
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND revoked_at IS NULL')) {
+        const [revoked_at, updated_at, id] = params as [number, number, string];
+        const row = shares.get(id);
+        if (!row || row.revoked_at !== null) return { changes: 0 };
+        row.revoked_at = revoked_at;
+        row.updated_at = updated_at;
         return { changes: 1 };
       }
       if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND created_by = $4')) {
@@ -665,6 +726,7 @@ describe('cloud docs MCP tools', () => {
     // Controlled node credentials are still rejected at the server boundary
     const ctrlDeps = createDaemonCloudDocsToolDeps({
       loadCredential: async () => ({ serverUrl: SERVER_URL, serverId: 'srv-ctrl', token: 'srv-ctrl-token' }),
+      loadSharedMachineAuthority: async () => null,
       fetchImpl: appFetchAdapter(),
     });
     expect(await ctrlDeps.runCli(['list'])).toMatchObject({

@@ -1,0 +1,3 @@
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS cli_control_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS cli_control_team_ids TEXT[] DEFAULT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS cli_control_runtime_status TEXT NOT NULL DEFAULT 'disabled';

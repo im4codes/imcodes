@@ -7,14 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h, type ComponentProps } from 'preact';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 
-const { probeDirectConnectivityMock, directFileStatusListeners } = vi.hoisted(() => ({
+const { probeDirectConnectivityMock, directFileStatusListeners, i18nOverrides } = vi.hoisted(() => ({
   probeDirectConnectivityMock: vi.fn(),
   directFileStatusListeners: new Set<(status: 'none' | 'direct' | 'relay') => void>(),
+  i18nOverrides: {} as Record<string, string>,
 }));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, vars?: Record<string, unknown>) => {
+      if (Object.prototype.hasOwnProperty.call(i18nOverrides, key)) return i18nOverrides[key];
       if (key === 'subsessionBar.subs_count') return `Subs (${vars?.count ?? 0})`;
       if (key === 'subsessionBar.add_sub_session_short') return '+ sub-session';
       if (key === 'subsessionBar.p2p_discussions') return 'Team discussions';
@@ -311,6 +313,8 @@ describe('SubSessionBar', () => {
   });
 
   afterEach(() => {
+    for (const k of Object.keys(i18nOverrides)) delete i18nOverrides[k];
+    vi.unstubAllGlobals();
     cleanup();
     vi.useRealTimers();
   });
@@ -722,6 +726,38 @@ describe('SubSessionBar', () => {
     // prefers-reduced-motion the marquee stops, so the collapsed/rail button
     // needs a static running mark exactly like the expanded card has.
     expect(runningCard.querySelector('.subcard-running')).not.toBeNull();
+    runningView.unmount();
+
+    const dualMarkView = render(
+      <SubSessionBar
+        subSessions={[
+          makeSubSession({ id: 'idle-none', state: 'idle' }),
+          makeSubSession({ id: 'dual-dots', state: 'running', ccPresetId: 'custom-preset' }),
+          makeSubSession({ id: 'custom-error', state: 'error', ccPresetId: 'custom-preset' }),
+        ]}
+        openIds={new Set()}
+        collapsed={true}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const noMarkCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="idle-none"]') as HTMLButtonElement;
+    expect(noMarkCard.querySelector('.subsession-card-marks')).toBeNull();
+    const dualDotCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="dual-dots"]') as HTMLButtonElement;
+    const marksRow = dualDotCard.querySelector('.subsession-card-marks') as HTMLElement;
+    expect(marksRow).not.toBeNull();
+    expect(marksRow.querySelector('.subsession-card-custom-api')).not.toBeNull();
+    expect(marksRow.querySelector('.subcard-running')).not.toBeNull();
+    const customErrCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="custom-error"]') as HTMLButtonElement;
+    const errMarks = customErrCard.querySelector('.subsession-card-marks') as HTMLElement;
+    expect(errMarks.querySelector('.subsession-card-custom-api')).not.toBeNull();
+    expect(errMarks.querySelector('.subsession-card-badge')).not.toBeNull();
   });
 
   it('assigns ordered accent colors to collapsed buttons and cycles after the palette', () => {
@@ -1514,6 +1550,127 @@ describe('SubSessionBar', () => {
     }
   });
 
+  it('triggers medium haptic on drag activation and single light haptic per cross-button swap, never on short tap or move-cancel', async () => {
+    vi.useFakeTimers();
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+    const originalElementFromPoint = document.elementFromPoint;
+
+    const subSessions = [
+      makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_sub-a', label: 'a' }),
+      makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_sub-b', label: 'b' }),
+      makeSubSession({ id: 'sub-c', sessionName: 'deck_sub_sub-c', label: 'c' }),
+    ];
+
+    const view = render(
+      <SubSessionBar
+        subSessions={subSessions}
+        openIds={new Set()}
+        collapsed={true}
+        desktopLayoutCapable={false}
+        serverId="srv-1"
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    const first = view.container.querySelector('[data-sub-id="sub-a"]') as HTMLElement;
+    const second = view.container.querySelector('[data-sub-id="sub-b"]') as HTMLElement;
+    const third = view.container.querySelector('[data-sub-id="sub-c"]') as HTMLElement;
+    let currentOver: Element | null = second;
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: vi.fn(() => currentOver),
+    });
+
+    try {
+      // Short tap: no haptic
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(100); });
+      fireEvent.touchEnd(first);
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Move-cancel (>15px before 400ms): no haptic
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      fireEvent.touchMove(first, { touches: [{ clientX: 35, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(450); });
+      fireEvent.touchEnd(first);
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Long-press activation -> medium (20ms), swap onto sub-b -> light (10ms) once even with jitter over sub-b, then sub-c -> light (10ms), drop commit -> success (18ms)
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      currentOver = second;
+      fireEvent.touchMove(first, { touches: [{ clientX: 20, clientY: 10 }] });
+      fireEvent.touchMove(first, { touches: [{ clientX: 22, clientY: 10 }] });
+      expect(vibrate.mock.calls).toEqual([[20], [10]]);
+
+      currentOver = third;
+      fireEvent.touchMove(first, { touches: [{ clientX: 40, clientY: 10 }] });
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10]]);
+
+      fireEvent.touchEnd(first);
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10], [18]]);
+
+      // Dragging >8px without swapping (order unchanged) does NOT emit success on drop
+      vibrate.mockClear();
+      currentOver = first;
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 25, clientY: 10 }] });
+      fireEvent.touchEnd(first);
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      // Swapping and then swapping back to original order does NOT emit success on drop
+      vibrate.mockClear();
+      const draggedCard = view.container.querySelector('[data-sub-id="sub-b"]') as HTMLElement;
+      const targetCard = view.container.querySelector('[data-sub-id="sub-c"]') as HTMLElement;
+      currentOver = targetCard;
+      fireEvent.touchStart(draggedCard, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 25, clientY: 10 }] }); // swaps sub-b (idx 0) with sub-c (idx 1) -> [sub-c, sub-b, sub-a]
+      currentOver = draggedCard;
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 15, clientY: 10 }] }); // resets lastSwapOverId
+      currentOver = targetCard;
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 20, clientY: 10 }] }); // swaps back -> [sub-b, sub-c, sub-a]
+      fireEvent.touchEnd(draggedCard);
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10]]);
+
+      // touchCancel after swap does NOT emit success
+      vibrate.mockClear();
+      currentOver = second;
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 25, clientY: 10 }] });
+      fireEvent.touchCancel(first);
+      expect(vibrate.mock.calls).toEqual([[20], [10]]);
+
+      // Safe no-op when navigator.vibrate is unavailable
+      Object.defineProperty(navigator, 'vibrate', { configurable: true, value: undefined });
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 20, clientY: 10 }] });
+      fireEvent.touchEnd(first);
+    } finally {
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true,
+        value: originalElementFromPoint,
+      });
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
   it('fails safe when jsdom does not provide elementFromPoint during touch drag', async () => {
     vi.useFakeTimers();
     const onOpen = vi.fn();
@@ -1741,15 +1898,20 @@ describe('SubSessionBar', () => {
     expect(onTogglePin).toHaveBeenCalledWith('sub-1');
   });
 
-  it('renders pinned compact sessions before unpinned sessions and supports rename', () => {
+  it('renders pinned compact sessions before unpinned sessions and supports in-app rename dialog without window.prompt', () => {
     const onRename = vi.fn();
-    vi.stubGlobal('prompt', vi.fn(() => 'renamed'));
+    const onOpen = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
     const view = render(
       <SubSessionBar
-        subSessions={[makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_a' }), makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_b' })]}
+        subSessions={[
+          makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_a', label: 'alpha' }),
+          makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_b', label: 'beta' }),
+        ]}
         openIds={new Set()}
         collapsed
-        onOpen={vi.fn()}
+        onOpen={onOpen}
         onClose={vi.fn()}
         onRestart={vi.fn()}
         onRenameSubSession={onRename}
@@ -1763,8 +1925,390 @@ describe('SubSessionBar', () => {
     expect(Array.from(view.container.querySelectorAll('[data-sub-id]')).map((node) => (node as HTMLElement).dataset.subId)).toEqual(['sub-b', 'sub-a']);
     fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-b"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
     fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    const overlay = document.body.querySelector('.ask-dialog-overlay') as HTMLDivElement | null;
+    const dialog = document.body.querySelector('form.ask-dialog[data-testid="subsession-rename-dialog"]') as HTMLFormElement | null;
+    const input = document.body.querySelector('input.ask-custom-input[data-testid="subsession-rename-input"]') as HTMLInputElement | null;
+    expect(overlay).not.toBeNull();
+    expect(dialog).not.toBeNull();
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('beta');
+    expect(document.activeElement).toBe(input);
+    expect(input!.selectionStart).toBe(0);
+    expect(input!.selectionEnd).toBe('beta'.length);
+
+    fireEvent.input(input!, { target: { value: '  renamed  ' } });
+    fireEvent.keyDown(input!, { key: 'Enter' });
+
     expect(onRename).toHaveBeenCalledWith('sub-b', 'renamed');
-    vi.unstubAllGlobals();
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+  });
+
+  it('trims whitespace-only sub-session rename submission to null, guards IME Enter, and dismisses cleanly on Cancel, Escape, and backdrop', () => {
+    const onRename = vi.fn();
+    const onOpen = vi.fn();
+    const outerKeyDown = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
+    document.addEventListener('keydown', outerKeyDown);
+
+    try {
+      const view = render(
+        <SubSessionBar
+          subSessions={[makeSubSession({ id: 'sub-1', label: 'worker' })]}
+          openIds={new Set()}
+          collapsed
+          onOpen={onOpen}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={onRename}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      const openRenameDialog = () => {
+        fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+        fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+      };
+
+      // 1. IME composing Enter (isComposing / keyCode 229) must NOT submit or close
+      openRenameDialog();
+      let input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      fireEvent.input(input, { target: { value: '中文' } });
+      fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+      fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+      expect(onRename).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).not.toBeNull();
+
+      // 2. Clicking inside dialog stops propagation and whitespace-only Save clears label to null
+      fireEvent.mouseDown(input);
+      fireEvent.click(input);
+      expect(onOpen).not.toHaveBeenCalled();
+      fireEvent.input(input, { target: { value: '   ' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+      expect(onRename).toHaveBeenCalledWith('sub-1', null);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 3. Cancel button dismisses without renaming
+      openRenameDialog();
+      input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      fireEvent.input(input, { target: { value: 'temp' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-cancel"]') as HTMLButtonElement);
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 4. Escape dismisses and stops propagation
+      openRenameDialog();
+      input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      outerKeyDown.mockClear();
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(outerKeyDown).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 5. Backdrop click dismisses without renaming
+      openRenameDialog();
+      const overlay = document.body.querySelector('[data-testid="subsession-rename-overlay"]') as HTMLDivElement;
+      fireEvent.click(overlay);
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+      expect(promptSpy).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', outerKeyDown);
+    }
+  });
+
+  it('closes the rename dialog safely if the target sub-session disappears and localizes context menu Close via common.close', () => {
+    const zhCn = JSON.parse(readFileSync(join(LOCALE_DIR, 'zh-CN.json'), 'utf8')) as {
+      common: { close: string; cancel: string; save: string };
+      session: { rename_plain: string };
+    };
+    i18nOverrides['common.close'] = zhCn.common.close;
+    i18nOverrides['common.cancel'] = zhCn.common.cancel;
+    i18nOverrides['common.save'] = zhCn.common.save;
+    i18nOverrides['session.rename_plain'] = zhCn.session.rename_plain;
+
+    const onClose = vi.fn();
+    const onRename = vi.fn();
+    const view = render(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-1', label: 'worker' })]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Localized context menu Close item in zh-CN ("关闭")
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+    const closeBtn = document.body.querySelector('[data-testid="subsession-context-close"]') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn.textContent).toBe('关闭');
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalledWith('sub-1');
+
+    // Open rename dialog, then remove target sub-session remotely -> dialog closes cleanly
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).not.toBeNull();
+    expect(document.body.querySelector('#subsession-rename-dialog-title')?.textContent).toBe(zhCn.session.rename_plain);
+    expect(document.body.querySelector('[data-testid="subsession-rename-cancel"]')?.textContent).toBe(zhCn.common.cancel);
+    expect(document.body.querySelector('[data-testid="subsession-rename-submit"]')?.textContent).toBe(zhCn.common.save);
+
+    view.rerender(
+      <SubSessionBar
+        subSessions={[]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+    expect(onRename).not.toHaveBeenCalled();
+  });
+
+  it('renders unified icons and plain labels across all sub-session context menu items and handles pin/unpin/dismissal/clamping', () => {
+    const en = JSON.parse(readFileSync(join(LOCALE_DIR, 'en.json'), 'utf8')) as {
+      common: { close: string };
+      session: { rename_plain: string; pin_plain: string; unpin_plain: string; restart_plain: string };
+    };
+    i18nOverrides['common.close'] = en.common.close;
+    i18nOverrides['session.rename_plain'] = en.session.rename_plain;
+    i18nOverrides['session.pin_plain'] = en.session.pin_plain;
+    i18nOverrides['session.unpin_plain'] = en.session.unpin_plain;
+    i18nOverrides['session.restart_plain'] = en.session.restart_plain;
+
+    const onRestart = vi.fn();
+    const onClose = vi.fn();
+    const onTogglePin = vi.fn();
+    const sub1 = makeSubSession({ id: 'sub-1', sessionName: 'deck_sub_sub-1', label: 'worker-1' });
+    const sub2 = makeSubSession({ id: 'sub-2', sessionName: 'deck_sub_sub-2', label: 'worker-2' });
+
+    const view = render(
+      <SubSessionBar
+        subSessions={[sub1, sub2]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        onToggleSubSessionPin={onTogglePin}
+        pinnedSubSessionIds={new Set(['deck_sub_sub-2'])}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Unpinned sub-1: all 4 items render with matching SessionActionMenuIcon + label and restart_plain (no ↺)
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 9999, clientY: 9999 });
+    const menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(menu).not.toBeNull();
+    expect(Number.parseFloat(menu.style.left)).toBeLessThanOrEqual(window.innerWidth - 260 - 8);
+    expect(Number.parseFloat(menu.style.top)).toBeLessThanOrEqual(window.innerHeight - 180 - 8);
+
+    const expected: Array<[string, string, string]> = [
+      ['subsession-context-rename', 'session-action-menu-icon-rename', en.session.rename_plain],
+      ['subsession-context-pin', 'session-action-menu-icon-pin', en.session.pin_plain],
+      ['subsession-context-restart', 'session-action-menu-icon-restart', en.session.restart_plain],
+      ['subsession-context-close', 'session-action-menu-icon-close', en.common.close],
+    ];
+    for (const [testId, iconClass, label] of expected) {
+      const btn = menu.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement;
+      expect(btn).not.toBeNull();
+      expect(btn.classList.contains('session-action-menu-item')).toBe(true);
+      expect(btn.querySelector(`.${iconClass} svg`)).not.toBeNull();
+      expect(btn.querySelector('.session-action-menu-label')?.textContent).toBe(label);
+      expect(btn.textContent).toBe(label);
+    }
+    const restartBtn = menu.querySelector('[data-testid="subsession-context-restart"]') as HTMLButtonElement;
+    expect(restartBtn.textContent).not.toContain('↺');
+    expect(menu.querySelector('[data-testid="subsession-context-close"]')?.classList.contains('subsession-context-menu-danger')).toBe(true);
+
+    fireEvent.click(restartBtn);
+    expect(onRestart).toHaveBeenCalledWith('sub-1');
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Pinned by sessionName (sub-2) renders unpin icon and Escape dismisses
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-2"]') as HTMLButtonElement, { clientX: 0, clientY: 0 });
+    const clampedMenu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(clampedMenu.style.left).toBe('8px');
+    expect(clampedMenu.style.top).toBe('8px');
+    const unpinBtn = clampedMenu.querySelector('[data-testid="subsession-context-pin"]') as HTMLButtonElement;
+    expect(unpinBtn.querySelector('.session-action-menu-icon-unpin svg')).not.toBeNull();
+    expect(unpinBtn.querySelector('.session-action-menu-label')?.textContent).toBe(en.session.unpin_plain);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Pinned by sub.id and dismissed on outside mousedown
+    view.rerender(
+      <SubSessionBar
+        subSessions={[sub1]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        onToggleSubSessionPin={onTogglePin}
+        pinnedSubSessionIds={new Set(['sub-1'])}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 40, clientY: 40 });
+    expect(document.body.querySelector('[data-testid="subsession-context-pin"] .session-action-menu-icon-unpin svg')).not.toBeNull();
+    fireEvent.mouseDown(document.body);
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Without onToggleSubSessionPin, only 3 items render and stay aligned
+    view.rerender(
+      <SubSessionBar
+        subSessions={[sub1]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 40, clientY: 40 });
+    const menuWithoutPin = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(menuWithoutPin.querySelector('[data-testid="subsession-context-pin"]')).toBeNull();
+    const visibleButtons = Array.from(menuWithoutPin.querySelectorAll('button[role="menuitem"]'));
+    expect(visibleButtons).toHaveLength(3);
+    expect(visibleButtons.every((btn) => btn.classList.contains('session-action-menu-item'))).toBe(true);
+  });
+
+  it('keeps long-label 3-item and 4-item context menus inside the viewport at bottom-right and narrow edges', () => {
+    i18nOverrides['session.rename_plain'] = 'Very long localized rename label that reaches max width';
+    i18nOverrides['session.pin_plain'] = 'Pin';
+    i18nOverrides['session.restart_plain'] = 'Restart';
+    i18nOverrides['common.close'] = 'Close';
+
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    const origGetBCR = HTMLElement.prototype.getBoundingClientRect;
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 });
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        if (this.dataset?.testid === 'subsession-context-menu') {
+          const itemCount = this.querySelectorAll('button[role="menuitem"]').length;
+          const width = Math.min(260, window.innerWidth - 16);
+          const height = itemCount === 4 ? 170 : 130;
+          return {
+            x: 0,
+            y: 0,
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+            width,
+            height,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return origGetBCR.call(this);
+      };
+
+      const sub1 = makeSubSession({ id: 'sub-1', sessionName: 'deck_sub_sub-1', label: 'worker-1' });
+      const view = render(
+        <SubSessionBar
+          subSessions={[sub1]}
+          openIds={new Set()}
+          collapsed
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={vi.fn()}
+          onToggleSubSessionPin={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      // 4-item long-label menu at bottom-right (1275, 715) stays within [8, vw - 8] x [8, vh - 8]
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
+      let menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(4);
+      let left = Number.parseFloat(menu.style.left);
+      let top = Number.parseFloat(menu.style.top);
+      expect(left).toBe(1012);
+      expect(left + 260).toBeLessThanOrEqual(1280 - 8);
+      expect(top).toBe(542);
+      expect(top + 170).toBeLessThanOrEqual(720 - 8);
+
+      // 3-item long-label menu (without onToggleSubSessionPin) at bottom-right also fits cleanly
+      view.rerender(
+        <SubSessionBar
+          subSessions={[sub1]}
+          openIds={new Set()}
+          collapsed
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
+      menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(3);
+      left = Number.parseFloat(menu.style.left);
+      top = Number.parseFloat(menu.style.top);
+      expect(left).toBe(1012);
+      expect(left + 260).toBeLessThanOrEqual(1280 - 8);
+      expect(top).toBe(582);
+      expect(top + 130).toBeLessThanOrEqual(720 - 8);
+
+      // Narrow viewport (< 260px) clamps left to 8px and CSS max-width keeps right <= vw - 8
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 220 });
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 210, clientY: 715 });
+      menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      left = Number.parseFloat(menu.style.left);
+      expect(left).toBe(8);
+      expect(left + (220 - 16)).toBeLessThanOrEqual(220 - 8);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetBCR;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+    }
   });
 
   it('uses saved codex preference as legacy fallback for collapsed model-less codex-sdk sessions', () => {
@@ -3030,5 +3574,253 @@ describe('SubSessionBar', () => {
     expect(view.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(8);
     expect(view.container.querySelectorAll('.subcard-preview-placeholder')).toHaveLength(2);
     view.unmount();
+  });
+
+  it('positions the shared badge straddling the top-right corner outside card bounds across horizontal bar and vertical rail', () => {
+    const sharedOutSub = makeSubSession({ id: 'shared-out-1', sessionName: 'deck_sub_shared_out', label: 'out' });
+    const sharedAccessSub = makeSubSession({ id: 'shared-acc-2', sessionName: 'deck_sub_shared_acc', label: 'in' });
+    const sharedStates = new Map([
+      [sharedOutSub.id, { outgoing: true, effectiveRole: 'participant', status: 'active' } as any],
+      [sharedAccessSub.id, { outgoing: false, effectiveRole: 'viewer', status: 'active' } as any],
+    ]);
+    const p2pSet = new Set([sharedOutSub.sessionName, sharedAccessSub.sessionName]);
+    const pinnedSet = new Set([sharedOutSub.id, sharedAccessSub.id]);
+
+    const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const cardCssRules = [
+      css.match(/\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.share-state-indicator-icon-only\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-seq\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-team\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-pin\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-rail\s*\{[^}]*\}/)?.[0],
+    ].filter(Boolean).join('\n');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cardCssRules;
+    document.head.appendChild(styleEl);
+
+    try {
+      const barView = render(
+        <SubSessionBar
+          subSessions={[sharedOutSub, sharedAccessSub]}
+          openIds={new Set([sharedOutSub.id])}
+          focusedSubId={sharedOutSub.id}
+          collapsed
+          desktopLayoutCapable={false}
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          p2pSessionLabels={p2pSet}
+          pinnedSubSessionIds={pinnedSet}
+          sharedSubSessionStates={sharedStates}
+        />,
+      );
+
+      for (const sub of [sharedOutSub, sharedAccessSub]) {
+        const card = barView.container.querySelector(`.subsession-card[data-sub-id="${sub.id}"]`) as HTMLButtonElement;
+        const shareBadge = card.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(shareBadge).toBeTruthy();
+        expect(shareBadge.classList.contains('share-state-indicator-icon-only')).toBe(true);
+        const shareStyle = window.getComputedStyle(shareBadge);
+        expect(shareStyle.position).toBe('absolute');
+        expect(shareStyle.top).toBe('-7px');
+        expect(shareStyle.right).toBe('-6px');
+        expect(shareStyle.zIndex).toBe('4');
+        expect(shareStyle.marginLeft).toBe('0px');
+        expect(shareStyle.width).toBe('14px');
+        expect(shareStyle.height).toBe('14px');
+        expect(card.querySelector(':scope > .subsession-card-pin')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-seq')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-team')).toBeTruthy();
+        expect(window.getComputedStyle(card).minHeight).toBe('54px');
+      }
+      expect(barView.container.querySelector('[data-sub-id="shared-out-1"] > .share-state-indicator-shared-out')).toBeTruthy();
+      barView.unmount();
+
+      const railHost = document.createElement('aside');
+      document.body.append(railHost);
+      try {
+        const railView = render(
+          <SubSessionBar
+            subSessions={[sharedOutSub, sharedAccessSub]}
+            openIds={new Set([sharedOutSub.id])}
+            collapsed
+            desktopLayoutCapable
+            desktopLayout={SUBSESSION_DESKTOP_LAYOUT.VERTICAL}
+            verticalRailHost={railHost}
+            onOpen={vi.fn()}
+            onClose={vi.fn()}
+            onRestart={vi.fn()}
+            ws={null}
+            connected
+            onDiff={vi.fn()}
+            onHistory={vi.fn()}
+            p2pSessionLabels={p2pSet}
+            pinnedSubSessionIds={pinnedSet}
+            sharedSubSessionStates={sharedStates}
+          />,
+        );
+        const railCard = railHost.querySelector(`.subsession-card-rail[data-sub-id="${sharedOutSub.id}"]`) as HTMLButtonElement;
+        const railShare = railCard.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(railShare).toBeTruthy();
+        const railShareStyle = window.getComputedStyle(railShare);
+        expect(railShareStyle.position).toBe('absolute');
+        expect(railShareStyle.top).toBe('-7px');
+        expect(railShareStyle.right).toBe('-6px');
+        expect(railShareStyle.zIndex).toBe('4');
+        expect(window.getComputedStyle(railCard).minHeight).toBe('48px');
+        railView.unmount();
+      } finally {
+        railHost.remove();
+      }
+    } finally {
+      styleEl.remove();
+    }
+  });
+
+  it('opens desktop context menu and elevated z-index rename dialog from expanded sub-session cards while ignoring editable inputs and mobile contextmenu', () => {
+    const onOpen = vi.fn();
+    const onRename = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
+
+    const view = render(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-exp-1', sessionName: 'deck_sub_exp1', label: 'exp-one' })]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable
+        onOpen={onOpen}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        pinnedSubSessionIds={new Set()}
+        onToggleSubSessionPin={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    const dragWrap = view.container.querySelector('.subcard-drag-wrap') as HTMLDivElement;
+    const preview = view.container.querySelector('[data-testid="subsession-preview-sub-exp-1"]') as HTMLDivElement;
+    expect(dragWrap).not.toBeNull();
+    expect(preview).not.toBeNull();
+
+    // Right-clicking editable controls inside an expanded card must preserve native menu & not open subsession context menu
+    const textarea = document.createElement('textarea');
+    const textInput = document.createElement('input');
+    const select = document.createElement('select');
+    const editableDiv = document.createElement('div');
+    editableDiv.setAttribute('contenteditable', 'true');
+    preview.append(textarea, textInput, select, editableDiv);
+
+    for (const el of [textarea, textInput, select, editableDiv]) {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 });
+      el.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    }
+
+    // Right-clicking non-editable expanded card surface opens context menu without opening window
+    fireEvent.contextMenu(preview, { clientX: 80, clientY: 90 });
+    const ctxMenu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement | null;
+    expect(ctxMenu).not.toBeNull();
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Clicking Rename opens SubSessionRenameDialog stacked above the context menu (>= 20010)
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    const overlay = document.body.querySelector('[data-testid="subsession-rename-overlay"]') as HTMLDivElement | null;
+    const renameInput = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement | null;
+    expect(overlay).not.toBeNull();
+    expect(Number(overlay!.style.zIndex)).toBeGreaterThanOrEqual(20010);
+    expect(Number(overlay!.style.zIndex)).toBeGreaterThan(20000);
+    expect(renameInput?.value).toBe('exp-one');
+
+    fireEvent.input(renameInput!, { target: { value: '  expanded renamed  ' } });
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+    expect(onRename).toHaveBeenCalledWith('sub-exp-1', 'expanded renamed');
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+    // Mobile (desktopLayoutCapable=false) still suppresses expanded contextmenu
+    view.rerender(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-exp-1', sessionName: 'deck_sub_exp1', label: 'exp-one' })]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={onOpen}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        pinnedSubSessionIds={new Set()}
+        onToggleSubSessionPin={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('.subcard-drag-wrap') as HTMLDivElement, { clientX: 40, clientY: 50 });
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    view.unmount();
+  });
+
+  it('caps expanded preview cards at 8 on mobile while retaining 24-card capacity on desktop', () => {
+    const fourteenSubs = Array.from({ length: 14 }, (_, idx) => makeSubSession({
+      id: `cap-${idx + 1}`,
+      sessionName: `deck_sub_cap_${idx + 1}`,
+      label: `cap-${idx + 1}`,
+    }));
+
+    // Mobile (desktopLayoutCapable=false): max 8 expanded cards, remaining 6 as overflow pills
+    const mobileView = render(
+      <SubSessionBar
+        subSessions={fourteenSubs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(mobileView.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(8);
+    expect(mobileView.getByTestId('subsession-overflow-pills').querySelectorAll('.subsession-pill')).toHaveLength(6);
+
+    // Desktop (desktopLayoutCapable=true): renders all 14 within the 24-card desktop budget
+    mobileView.rerender(
+      <SubSessionBar
+        subSessions={fourteenSubs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={true}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(mobileView.queryByTestId('subsession-overflow-pills')).toBeNull();
+    expect(mobileView.container.querySelectorAll('.subcard-drag-wrap')).toHaveLength(14);
+    mobileView.unmount();
   });
 });

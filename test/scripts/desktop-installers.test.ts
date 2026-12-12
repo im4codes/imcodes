@@ -14,10 +14,14 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { detectInstalledAgentsWithMetadata } from '../../src/agent/agent-availability.js';
+import { planDesktopInstallerCompatibility } from '../../shared/desktop-installer-compatibility.js';
+import { probeDesktopInstallEnvironment } from '../../src/node/desktop-installer-probe.js';
 // @ts-expect-error ESM script module
 import { buildLinuxInstallers } from '../../scripts/build-linux-installer.mjs';
 // @ts-expect-error ESM script module
@@ -824,7 +828,9 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(issText).toContain('-ApplyServices');
 
     const ps1Text = readFileSync(res.ps1Path, 'utf8');
-    expect(ps1Text).toContain("ValidateSet('Probe', 'Plan', 'PreInstall', 'PostInstall', 'CleanupTmp', 'Rollback')");
+    expect(ps1Text).toContain(
+      "ValidateSet('Probe', 'Plan', 'PreInstall', 'PostInstall', 'InstallOpenCode', 'CleanupTmp', 'Rollback')",
+    );
     expect(ps1Text).toContain('imcodes-node-watchdog');
     expect(ps1Text).toContain('Resolve-CanonicalWindowsPath');
     // PowerShell 5.1 NativeCommandError regression: must remove junctions/symlinks/dirs via Remove-PathSafely, never cmd /c rmdir 2>$null
@@ -2200,7 +2206,7 @@ exec "$@"
       join(fakeBin, 'id'),
       `#!/bin/sh
 if [ "$1" = "-u" ] && [ "$#" -eq 1 ]; then echo "0"; exit 0; fi
-if [ "$1" = "-u" ] && [ "$#" -eq 2 ]; then echo "1000"; exit 0; fi
+if [ "$1" = "-u" ] && [ "$#" -eq 2 ]; then echo "59999"; exit 0; fi
 exec /usr/bin/id "$@"
 `,
       { mode: 0o755 },
@@ -2605,4 +2611,943 @@ if (-not ($script:schtasksCalls -contains '/End /TN imcodes-node')) { throw 'mis
       }
     },
   );
+
+  it.each(['linux', 'darwin'] as const)(
+    'installs OpenCode CLI idempotently and non-blockingly in POSIX (%s) postinstall before service start',
+    async (os) => {
+    const root = makeTempDir(`imcodes-oc-${os}-`);
+    const rtDir = createFakeRuntimeDir(root, os, '0.9.5');
+    mkdirSync(join(rtDir, 'package', 'dist', 'src', 'node'), { recursive: true });
+    writeFileSync(join(rtDir, 'package', 'dist', 'src', 'node', 'install-opencode-cli.js'), '// stub\n', 'utf8');
+
+    const runnerPath = join(root, `phase-a-${os}.sh`);
+    const scriptText = renderPosixPhaseARunnerScript({
+      platform: os,
+      version: '0.9.5',
+      cliWrapperContent: '#!/bin/sh\necho ok\n',
+    });
+    writeFileSync(runnerPath, scriptText, { mode: 0o755 });
+
+    expect(scriptText).toContain('install_opencode_cli_best_effort');
+    expect(scriptText).toContain('run_as_target_unix_user');
+    expect(scriptText).toContain('install-opencode-cli.js" --home "$EFF_HOME" --strict');
+    expect(scriptText.lastIndexOf('install_opencode_cli_best_effort\n\nif [ "$CLEAN_EXPIRED_TMP"')).toBeLessThan(
+      scriptText.lastIndexOf('if [ "$PRESERVE_AUTOSTART" -eq 0 ]; then'),
+    );
+    expect(scriptText.lastIndexOf('install_opencode_cli_best_effort\n\nif [ "$CLEAN_EXPIRED_TMP"')).toBeLessThan(
+      scriptText.lastIndexOf('if [ "$APPLY_SERVICES" -eq 1 ]; then'),
+    );
+
+    // Build fake staged release dir + hook logging invocation order
+    const traceFile = join(root, 'trace.log');
+    const fakeHook = join(root, 'oc-hook.sh');
+    writeFileSync(
+      fakeHook,
+      `#!/bin/sh
+echo "OC_HOOK args=$*" >> "${traceFile}"
+home_arg=""
+while [ $# -gt 0 ]; do
+case "$1" in
+  --home) home_arg="$2"; shift 2 ;;
+  *) shift ;;
+esac
+done
+mkdir -p "$home_arg/.opencode/bin"
+printf '#!/bin/sh\necho 2.4.2\n' > "$home_arg/.opencode/bin/opencode"
+chmod 755 "$home_arg/.opencode/bin/opencode"
+`,
+      { mode: 0o755 },
+    );
+
+    const failHook = join(root, 'oc-fail-hook.sh');
+    writeFileSync(
+      failHook,
+      `#!/bin/sh
+echo "OC_FAIL_HOOK" >> "${traceFile}"
+exit 42
+`,
+      { mode: 0o755 },
+    );
+
+    const fakeSvcBin = join(root, os === 'linux' ? 'fake-systemctl.sh' : 'fake-launchctl.sh');
+    writeFileSync(
+      fakeSvcBin,
+      `#!/bin/sh
+echo "SVC args=$*" >> "${traceFile}"
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    // Case 1: isolated mode with no hook/registry does NOT invoke node installer or create .opencode
+    const isoDefault = join(root, 'iso-default');
+    const homeDefault = join(root, 'home-default');
+    mkdirSync(join(isoDefault, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoDefault, 'daemon-runtime', 'releases', '0.9.5')]);
+    const outDefault = execFileSync(
+      runnerPath,
+      ['--isolated-root', isoDefault, '--home', homeDefault, '--confirm-fda-switch', '--no-service-control'],
+      { env: { ...process.env, IMCODES_OPENCODE_INSTALL_HOOK: '', IMCODES_OPENCODE_REGISTRY: '' }, encoding: 'utf8' },
+    );
+    expect(outDefault).toContain('INSTALL_OK');
+    expect(existsSync(join(homeDefault, '.opencode'))).toBe(false);
+
+    // Case 2: hook runs BEFORE service start/restart and installs ~/.opencode/bin/opencode
+    const isoHook = join(root, 'iso-hook');
+    const homeHook = join(root, 'home-hook');
+    mkdirSync(join(isoHook, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoHook, 'daemon-runtime', 'releases', '0.9.5')]);
+    const outHook = execFileSync(
+      runnerPath,
+      ['--isolated-root', isoHook, '--home', homeHook, '--confirm-fda-switch', '--apply-services'],
+      {
+        env: {
+          ...process.env,
+          IMCODES_OPENCODE_INSTALL_HOOK: fakeHook,
+          ...(os === 'linux' ? { IMCODES_SYSTEMCTL_BIN: fakeSvcBin } : { IMCODES_LAUNCHCTL_BIN: fakeSvcBin }),
+        },
+        encoding: 'utf8',
+      },
+    );
+    expect(outHook).toContain('INSTALL_OK');
+    expect(existsSync(join(homeHook, '.opencode', 'bin', 'opencode'))).toBe(true);
+    const traceLines = readFileSync(traceFile, 'utf8').trim().split('\n');
+    const ocIdx = traceLines.findIndex((l) => l.startsWith('OC_HOOK'));
+    const svcStartIdx = traceLines.findIndex(
+      (l) => l.startsWith('SVC') && (l.includes('restart') || l.includes('start') || l.includes('bootstrap') || l.includes('kickstart')),
+    );
+    expect(ocIdx).toBeGreaterThanOrEqual(0);
+    expect(svcStartIdx).toBeGreaterThan(ocIdx);
+
+    // Case 3: IMCODES_SKIP_OPENCODE=1 skips hook cleanly
+    const isoSkip = join(root, 'iso-skip');
+    const homeSkip = join(root, 'home-skip');
+    mkdirSync(join(isoSkip, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSkip, 'daemon-runtime', 'releases', '0.9.5')]);
+    execFileSync(
+      runnerPath,
+      ['--isolated-root', isoSkip, '--home', homeSkip, '--confirm-fda-switch', '--no-service-control'],
+      { env: { ...process.env, IMCODES_SKIP_OPENCODE: '1', IMCODES_OPENCODE_INSTALL_HOOK: fakeHook }, encoding: 'utf8' },
+    );
+    expect(existsSync(join(homeSkip, '.opencode'))).toBe(false);
+
+    // Case 4: failing OpenCode install stays strictly non-blocking
+    const isoFail = join(root, 'iso-fail');
+    const homeFail = join(root, 'home-fail');
+    mkdirSync(join(isoFail, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoFail, 'daemon-runtime', 'releases', '0.9.5')]);
+    const outFail = execFileSync(
+      runnerPath,
+      ['--isolated-root', isoFail, '--home', homeFail, '--confirm-fda-switch', '--no-service-control'],
+      { env: { ...process.env, IMCODES_OPENCODE_INSTALL_HOOK: failHook }, encoding: 'utf8' },
+    );
+    expect(outFail).toContain('INSTALL_OK');
+
+    // Case 5: default node invocation wires --home "$EFF_HOME" --strict --no-fallback --isolated-test cleanly and stays isolated
+    let externalHits = 0;
+    const forbiddenExternalSrv = createServer((_req, res) => {
+      externalHits += 1;
+      res.statusCode = 500;
+      res.end('should-never-hit');
+    });
+    await new Promise<void>((resolve) => forbiddenExternalSrv.listen(0, '127.0.0.1', resolve));
+    const externalPort = (forbiddenExternalSrv.address() as { port: number }).port;
+    try {
+      const isoNode = join(root, 'iso-node');
+      const homeNode = join(root, 'home-node');
+      mkdirSync(join(isoNode, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      mkdirSync(join(homeNode, '.imcodes'), { recursive: true });
+      writeFileSync(
+        join(homeNode, '.imcodes', 'install.json'),
+        JSON.stringify({ registry: `http://127.0.0.1:${externalPort}` }),
+        'utf8',
+      );
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoNode, 'daemon-runtime', 'releases', '0.9.5')]);
+      const nodeExecTrace = join(root, `node-exec-${os}.log`);
+      const isoNodeBin = join(isoNode, 'daemon-runtime', 'releases', '0.9.5', 'bin', 'node');
+      const compiledOcJs = join(process.cwd(), 'dist', 'src', 'node', 'install-opencode-cli.js');
+      if (existsSync(compiledOcJs)) {
+        writeFileSync(
+          join(isoNode, 'daemon-runtime', 'releases', '0.9.5', 'package', 'dist', 'src', 'node', 'install-opencode-cli.js'),
+          readFileSync(compiledOcJs),
+        );
+        writeFileSync(
+          isoNodeBin,
+          `#!/bin/sh\necho "NODE_EXEC args=$*" >> "${nodeExecTrace}"\nPATH="" exec "${process.execPath}" "$@"\n`,
+          { mode: 0o755 },
+        );
+      } else {
+        writeFileSync(
+          isoNodeBin,
+          `#!/bin/sh\necho "NODE_EXEC args=$*" >> "${nodeExecTrace}"\nexit 1\n`,
+          { mode: 0o755 },
+        );
+      }
+      const resNode = spawnSync(
+        runnerPath,
+        ['--isolated-root', isoNode, '--home', homeNode, '--confirm-fda-switch', '--no-service-control'],
+        {
+          env: {
+            ...process.env,
+            IMCODES_OPENCODE_INSTALL_HOOK: '',
+            IMCODES_OPENCODE_REGISTRY: 'http://127.0.0.1:9',
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(resNode.status).toBe(0);
+      expect(resNode.stdout).toContain('INSTALL_OK');
+      expect(resNode.stderr).toContain('WARNING: OpenCode CLI install failed (non-blocking)');
+      const nodeTraceText = readFileSync(nodeExecTrace, 'utf8');
+      expect(nodeTraceText).toContain('install-opencode-cli.js');
+      expect(nodeTraceText).toContain('--strict');
+      expect(nodeTraceText).toContain('--isolated-test');
+      expect(nodeTraceText).toContain('--no-fallback');
+      expect(externalHits).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => forbiddenExternalSrv.close(() => resolve()));
+    }
+
+    // Case 6: root installer drops privileges via runuser to target user, and warns/skips when no non-root target user resolves
+    const realIdBin = execFileSync('which', ['id'], { encoding: 'utf8' }).trim();
+    const fakePrivBin = join(root, 'fake-priv-bin');
+    mkdirSync(fakePrivBin, { recursive: true });
+    const privTrace = join(root, 'priv-trace.log');
+    writeFileSync(
+      join(fakePrivBin, 'id'),
+      `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$#" -eq 1 ]; then
+echo 0
+exit 0
+fi
+exec "${realIdBin}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(fakePrivBin, 'runuser'),
+      `#!/bin/sh
+if [ "$1" = "-u" ]; then
+target="$2"
+shift 2
+[ "$1" = "--" ] && shift
+echo "RUNUSER_DROP user=$target cmd=$*" >> "${privTrace}"
+exec "$@"
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const isoPriv = join(root, 'iso-priv');
+    const homePriv = join(root, 'home-priv');
+    mkdirSync(join(isoPriv, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoPriv, 'daemon-runtime', 'releases', '0.9.5')]);
+    const outPriv = execFileSync(
+      runnerPath,
+      ['--isolated-root', isoPriv, '--home', homePriv, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: {
+          ...process.env,
+          PATH: `${fakePrivBin}:${process.env.PATH ?? ''}`,
+          SUDO_USER: process.env.USER || execFileSync(realIdBin, ['-un'], { encoding: 'utf8' }).trim(),
+          IMCODES_OPENCODE_INSTALL_HOOK: fakeHook,
+        },
+        encoding: 'utf8',
+      },
+    );
+    expect(outPriv).toContain('INSTALL_OK');
+    expect(existsSync(join(homePriv, '.opencode', 'bin', 'opencode'))).toBe(true);
+    expect(readFileSync(privTrace, 'utf8')).toContain('RUNUSER_DROP user=');
+
+    // Missing non-root target user warns & skips cleanly when running as simulated uid 0
+    const fakeRootOnlyBin = join(root, 'fake-root-only-bin');
+    mkdirSync(fakeRootOnlyBin, { recursive: true });
+    const realStatBin = execFileSync('which', ['stat'], { encoding: 'utf8' }).trim();
+    writeFileSync(
+      join(fakeRootOnlyBin, 'id'),
+      `#!/bin/sh
+if [ "$1" = "-u" ]; then echo 0; exit 0; fi
+if [ "$1" = "-un" ]; then echo root; exit 0; fi
+exec "${realIdBin}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(fakeRootOnlyBin, 'stat'),
+      `#!/bin/sh
+case "$*" in
+*"%U"*|*"%Su"*) echo root; exit 0 ;;
+esac
+exec "${realStatBin}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const isoNoUser = join(root, 'iso-no-user');
+    const homeNoUser = join(root, 'home-no-user');
+    mkdirSync(join(isoNoUser, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoNoUser, 'daemon-runtime', 'releases', '0.9.5')]);
+    const resNoUser = spawnSync(
+      runnerPath,
+      ['--isolated-root', isoNoUser, '--home', homeNoUser, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: {
+          ...process.env,
+          PATH: `${fakeRootOnlyBin}:${process.env.PATH ?? ''}`,
+          SUDO_USER: '',
+          USER: 'root',
+          LOGNAME: 'root',
+          IMCODES_OPENCODE_INSTALL_HOOK: fakeHook,
+        },
+        encoding: 'utf8',
+      },
+    );
+    expect(resNoUser.status).toBe(0);
+    expect(resNoUser.stdout).toContain('INSTALL_OK');
+    expect(resNoUser.stderr).toContain('unable to resolve non-root target user');
+    expect(existsSync(join(homeNoUser, '.opencode'))).toBe(false);
+
+    // Case 7: symlinked .opencode/bin escaping isolated home is refused non-blockingly without writing outside target
+    const isoSym = join(root, 'iso-sym');
+    const homeSym = join(root, 'home-sym');
+    const outsideSymDir = makeTempDir(`imcodes-oc-outside-${os}-`);
+    mkdirSync(join(isoSym, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    mkdirSync(join(homeSym, '.opencode'), { recursive: true });
+    symlinkSync(outsideSymDir, join(homeSym, '.opencode', 'bin'));
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSym, 'daemon-runtime', 'releases', '0.9.5')]);
+    const resSym = spawnSync(
+      runnerPath,
+      ['--isolated-root', isoSym, '--home', homeSym, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: { ...process.env, IMCODES_OPENCODE_INSTALL_HOOK: fakeHook },
+        encoding: 'utf8',
+      },
+    );
+    expect(resSym.status).toBe(0);
+    expect(resSym.stdout).toContain('INSTALL_OK');
+    expect(resSym.stderr).toContain('refusing symlinked OpenCode target path');
+    expect(readdirSync(outsideSymDir)).toEqual([]);
+
+    // Leaf binary symlink escaping home into sentinel file is rejected BEFORE hook runs
+    const isoLeaf = join(root, 'iso-leaf');
+    const homeLeaf = join(root, 'home-leaf');
+    const sentinelDir = makeTempDir(`imcodes-oc-sentinel-${os}-`);
+    const sentinelFile = join(sentinelDir, 'sentinel.txt');
+    writeFileSync(sentinelFile, 'SENTINEL_UNTOUCHED', 'utf8');
+    mkdirSync(join(isoLeaf, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    mkdirSync(join(homeLeaf, '.opencode', 'bin'), { recursive: true });
+    symlinkSync(sentinelFile, join(homeLeaf, '.opencode', 'bin', 'opencode'));
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoLeaf, 'daemon-runtime', 'releases', '0.9.5')]);
+    const resLeaf = spawnSync(
+      runnerPath,
+      ['--isolated-root', isoLeaf, '--home', homeLeaf, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: { ...process.env, IMCODES_OPENCODE_INSTALL_HOOK: fakeHook },
+        encoding: 'utf8',
+      },
+    );
+    expect(resLeaf.status).toBe(0);
+    expect(resLeaf.stdout).toContain('INSTALL_OK');
+    expect(resLeaf.stderr).toContain('refusing symlinked OpenCode target path');
+    expect(readFileSync(sentinelFile, 'utf8')).toBe('SENTINEL_UNTOUCHED');
+
+    // Case 8: LaunchAgent plist / Linux systemd inherited PATH extension keeps pre-existing agents AND discovers opencode
+    if (os === 'darwin') {
+      const plistPath = join(homeHook, 'Library', 'LaunchAgents', 'imcodes.daemon.plist');
+      const plistXml = readFileSync(plistPath, 'utf8');
+      const pathMatch = plistXml.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/);
+      expect(pathMatch).toBeTruthy();
+      const plistSparsePath = pathMatch![1];
+      expect(plistSparsePath).toContain('/opt/homebrew/bin:/usr/local/bin:');
+      expect(plistSparsePath).toContain(join(homeHook, '.opencode', 'bin'));
+      const macProbe = await detectInstalledAgentsWithMetadata({
+        deps: {
+          platform: 'darwin',
+          homeDir: homeHook,
+          env: { PATH: plistSparsePath },
+        },
+      });
+      expect(macProbe.agents.opencode).toEqual({ installed: true });
+    } else {
+      // Case 8 (Linux): keep direct bundled Node ExecStart so both Node & POSIX upgrade probes recognize
+      // imcodes.service (no environment.d / systemctl set-environment writes), while daemon home lookup discovers ~/.opencode/bin
+      const isoSys = join(root, 'iso-sys');
+      const homeSys = join(root, 'home-sys');
+      const nixAgentDir = join(root, 'nix-agents-bin');
+      mkdirSync(nixAgentDir, { recursive: true });
+      writeFileSync(join(nixAgentDir, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+      const envDSentinelDir = makeTempDir('imcodes-envd-sentinel-');
+      const envDSentinel = join(envDSentinelDir, 'sentinel.conf');
+      writeFileSync(envDSentinel, 'ENVD_UNTOUCHED', 'utf8');
+      mkdirSync(join(homeSys, '.config', 'environment.d'), { recursive: true });
+      symlinkSync(envDSentinel, join(homeSys, '.config', 'environment.d', '99-imcodes-opencode.conf'));
+
+      mkdirSync(join(isoSys, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSys, 'daemon-runtime', 'releases', '0.9.5')]);
+      execFileSync(
+        runnerPath,
+        ['--isolated-root', isoSys, '--home', homeSys, '--confirm-fda-switch', '--apply-services'],
+        {
+          env: { ...process.env, IMCODES_OPENCODE_INSTALL_HOOK: fakeHook, IMCODES_SYSTEMCTL_BIN: fakeSvcBin },
+          encoding: 'utf8',
+        },
+      );
+      expect(readFileSync(envDSentinel, 'utf8')).toBe('ENVD_UNTOUCHED');
+
+      const svcPath = join(homeSys, '.config', 'systemd', 'user', 'imcodes.service');
+      const unitText = readFileSync(svcPath, 'utf8');
+      expect(unitText).not.toContain('Environment="PATH=');
+      const expectedNode = join(isoSys, 'daemon-runtime', 'current', 'bin', 'node');
+      const expectedEntry = join(isoSys, 'daemon-runtime', 'current', 'package', 'dist', 'src', 'index.js');
+      expect(unitText).toContain(`ExecStart=${expectedNode} ${expectedEntry} start --foreground`);
+
+      // Re-running BOTH Node probe/planner and POSIX fallback plan on generated unit preserves bundled upgrade behavior
+      const nodeProbe = probeDesktopInstallEnvironment({
+        platform: 'linux',
+        isolatedRoot: isoSys,
+        homeDir: homeSys,
+        daemonRuntimeRoot: join(isoSys, 'daemon-runtime'),
+        autostartPath: svcPath,
+        cliPath: join(isoSys, 'bin', 'imcodes'),
+        env: { PATH: `${nixAgentDir}:/usr/bin`, HOME: homeSys },
+      });
+      const nodePlan = planDesktopInstallerCompatibility(nodeProbe);
+      expect(nodePlan.preserveUserDaemonAutostart).toBe(false);
+      expect(nodePlan.stopUserDaemonTask).toBe(true);
+      expect(nodePlan.switchToBundledRuntime).toBe(true);
+
+      const posixPlanOut = execFileSync(
+        runnerPath,
+        ['--phase', 'plan', '--isolated-root', isoSys, '--home', homeSys],
+        { encoding: 'utf8' },
+      );
+      expect(posixPlanOut).toContain('preserve_autostart=0');
+      expect(posixPlanOut).toContain('stop_daemon=1');
+
+      // Sparse user-service PATH without ~/.opencode/bin discovers BOTH existing agent (codex) AND ~/.opencode/bin/opencode
+      const linuxProbe = await detectInstalledAgentsWithMetadata({
+        deps: {
+          platform: 'linux',
+          homeDir: homeSys,
+          env: { PATH: `${nixAgentDir}:/usr/bin` },
+        },
+      });
+      expect(linuxProbe.agents.codex).toEqual({ installed: true });
+      expect(linuxProbe.agents.opencode).toEqual({ installed: true });
+    }
+    },
+    60_000,
+  );
+
+  it('wires OpenCode CLI auto-install cleanly into Windows installer ps1 and single-transaction PostInstall Inno Setup', async () => {
+    const ps1 = renderWindowsPhaseAInstallerPs1({ version: '2026.11.7132-dev.7022', cliWrapperContent: '@echo off\r\n' });
+    expect(ps1).toContain('function Install-OpenCodeCliBestEffort');
+    expect(ps1).toContain('function Test-IsElevatedOrSystemProcess');
+    expect(ps1).toContain('function Test-PathHasReparsePoint');
+    expect(ps1.indexOf("if ($Mode -eq 'InstallOpenCode')")).toBeLessThan(
+      ps1.indexOf('$plan = Invoke-PhaseAProbe'),
+    );
+    expect(ps1).toContain("$containerTargets = if ($Mode -eq 'InstallOpenCode')");
+    expect(ps1).not.toContain('IMCodesUnElevRunner');
+    expect(ps1).not.toContain('Sync-OpenCodeProcessPath');
+    expect(ps1).not.toContain('$DeferUserDaemon');
+    expect(ps1).not.toContain('$ActivateUserDaemon');
+    expect(ps1).toContain('Assert-SafeTargetPath $ocBinDir $RealProfile -EntryMode');
+    expect(ps1).toContain('install-opencode-cli.js');
+    expect(ps1).toContain('--isolated-test');
+    expect(ps1).toContain('--strict');
+    expect(ps1).not.toContain('install-opencode-cli.js --home $HomeDir 2>&1 | Out-Null');
+    expect(ps1).toContain('IMCODES_SKIP_OPENCODE');
+    expect(ps1).toContain('Add-UserPathEntry');
+    expect(ps1.indexOf('Install-OpenCodeCliBestEffort\nRemove-Item')).toBeLessThan(
+      ps1.indexOf('Register-WindowsServices $plan $stoppedDaemon'),
+    );
+
+    const iss = renderWindowsInnoSetupIss({ version: '2026.11.7132-dev.7022' });
+    const runSection = iss.slice(iss.indexOf('[Run]'), iss.indexOf('[UninstallRun]'));
+    const ocIdx = runSection.indexOf('-Mode InstallOpenCode');
+    const postIdx = runSection.indexOf('-Mode PostInstall');
+    expect(ocIdx).toBeGreaterThan(-1);
+    expect(postIdx).toBeGreaterThan(ocIdx);
+    expect(runSection).not.toContain('-Mode ApplyServices');
+    expect(runSection).not.toContain('-DeferUserDaemon');
+    expect(runSection).not.toContain('-ActivateUserDaemon');
+    expect(runSection).toContain('-SkipOpenCode');
+    expect(runSection).toContain('-ApplyServices');
+    expect(runSection).toContain('runasoriginaluser');
+
+    // Sparse Windows service PATH still resolves %USERPROFILE%\.opencode\bin\opencode.exe via home lookup
+    const winHome = 'C:\\Users\\alice';
+    const expectedWinOc = 'C:\\Users\\alice\\.opencode\\bin\\opencode.exe';
+    const winProbe = await detectInstalledAgentsWithMetadata({
+      deps: {
+        platform: 'win32',
+        homeDir: winHome,
+        env: { PATH: 'C:\\Windows\\System32' },
+        isElevated: false,
+        isExecutableFile: async (p) => p.toLowerCase() === expectedWinOc.toLowerCase(),
+      },
+    });
+    expect(winProbe.agents.opencode).toEqual({ installed: true });
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'runs Windows PostInstall OpenCode hook before Register-WindowsServices and handles opt-out & non-blocking failure',
+    () => {
+      const root = makeTempDir('imcodes-win-oc-');
+      const ps1Path = join(root, 'imcodes-windows-installer.ps1');
+      writeFileSync(
+        ps1Path,
+        renderWindowsPhaseAInstallerPs1({ version: '2026.11.7132-dev.7022', cliWrapperContent: '@echo off\r\n' }),
+        'utf8',
+      );
+      const isoRoot = join(root, 'iso');
+      const nodeRoot = join(isoRoot, 'ProgramData', 'imcodes-node');
+      const runtimeRoot = join(isoRoot, 'ProgramFiles', 'IM.codes', 'daemon-runtime');
+      mkdirSync(nodeRoot, { recursive: true });
+      mkdirSync(join(runtimeRoot, 'releases', '2026.11.7132-dev.7022'), { recursive: true });
+
+      const tracePath = join(root, 'win-trace.txt');
+      const ocHook = join(root, 'oc-hook.ps1');
+      writeFileSync(
+        ocHook,
+        `param([string]$HomeDir)\nAdd-Content -LiteralPath '${tracePath.replace(/'/g, "''")}' -Value "OC:$HomeDir"\n`,
+        'utf8',
+      );
+      const ocFailHook = join(root, 'oc-fail.ps1');
+      writeFileSync(
+        ocFailHook,
+        `param([string]$HomeDir)\nAdd-Content -LiteralPath '${tracePath.replace(/'/g, "''")}' -Value "OC_FAIL:$HomeDir"\nexit 5\n`,
+        'utf8',
+      );
+
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+          '-Mode', 'PostInstall', '-IsolatedRoot', isoRoot, '-Version', '2026.11.7132-dev.7022',
+          '-RuntimeRoot', runtimeRoot, '-NodeRoot', nodeRoot, '-OpenCodeInstallHook', ocHook,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(readFileSync(tracePath, 'utf8')).toContain('OC:');
+
+      const logFailPath = join(root, 'win-oc-fail.log');
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+          '-Mode', 'PostInstall', '-IsolatedRoot', isoRoot, '-Version', '2026.11.7132-dev.7022',
+          '-RuntimeRoot', runtimeRoot, '-NodeRoot', nodeRoot, '-OpenCodeInstallHook', ocFailHook, '-LogPath', logFailPath,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(readFileSync(tracePath, 'utf8')).toContain('OC_FAIL:');
+      expect(readFileSync(logFailPath, 'utf8')).toContain('WARNING: OpenCode CLI install hook failed');
+
+      // Failing offline isolated install with install-opencode-cli.js logs warning cleanly in PostInstall log
+      const runtimeBinDir = join(runtimeRoot, 'releases', '2026.11.7132-dev.7022');
+      const runtimeNode = join(runtimeBinDir, 'node.exe');
+      const runtimeOcJs = join(runtimeBinDir, 'package', 'dist', 'src', 'node', 'install-opencode-cli.js');
+      mkdirSync(join(runtimeBinDir, 'package', 'dist', 'src', 'node'), { recursive: true });
+      writeFileSync(runtimeNode, readFileSync(process.execPath));
+      writeFileSync(
+        runtimeOcJs,
+        `console.error('[opencode-install] WARNING: attempt from http://127.0.0.1:9 failed'); process.exit(process.argv.includes('--strict') ? 1 : 0);\n`,
+        'utf8',
+      );
+      const logOfflinePath = join(root, 'win-oc-offline.log');
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+          '-Mode', 'InstallOpenCode', '-IsolatedRoot', isoRoot, '-Version', '2026.11.7132-dev.7022',
+          '-RuntimeRoot', runtimeRoot, '-NodeRoot', nodeRoot, '-LogPath', logOfflinePath,
+        ],
+        {
+          env: { ...process.env, IMCODES_OPENCODE_REGISTRY: 'http://127.0.0.1:9' },
+          encoding: 'utf8',
+        },
+      );
+      const offlineLog = readFileSync(logOfflinePath, 'utf8');
+      expect(offlineLog).toContain('WARNING: OpenCode CLI install failed exit=1');
+
+      // Clean install 2-step sequence matching Inno [Run]:
+      // Step 1: non-elevated InstallOpenCode runs WITHOUT touching NodeRoot/snapshot.json
+      // Step 2: PostInstall -SkipOpenCode -ApplyServices runs once and calls ActivateUserDaemon once without injecting .opencode\bin into process PATH
+      const cleanIso = join(root, 'iso-clean-seq');
+      const cleanNode = join(cleanIso, 'ProgramData', 'imcodes-node');
+      const cleanRt = join(cleanIso, 'ProgramFiles', 'IM.codes', 'daemon-runtime');
+      const cleanRel = join(cleanRt, 'releases', '2026.11.7132-dev.7022');
+      mkdirSync(cleanNode, { recursive: true });
+      mkdirSync(join(cleanRel, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(cleanRel, 'node.exe'), readFileSync(process.execPath));
+      writeFileSync(join(cleanRel, 'package', 'dist', 'src', 'index.js'), 'console.log("daemon");\n');
+      const svcTracePath = join(root, 'win-clean-svc-trace.txt');
+      const svcHookPath = join(root, 'win-svc-hook.ps1');
+      writeFileSync(
+        svcHookPath,
+        `param([string]$Action, [string]$PayloadJson)
+$hasOcInProcPath = ($env:PATH -like '*\\.opencode\\bin*')
+Add-Content -LiteralPath '${svcTracePath.replace(/'/g, "''")}' -Value "$Action|ocProcPath=$hasOcInProcPath"
+`,
+        'utf8',
+      );
+      const ocPopulateHook = join(root, 'win-oc-populate.ps1');
+      writeFileSync(
+        ocPopulateHook,
+        `param([string]$HomeDir)
+$b = Join-Path (Join-Path $HomeDir '.opencode') 'bin'
+New-Item -ItemType Directory -Force -Path $b | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $b 'opencode.exe'), 'MZ-fake-opencode')
+`,
+        'utf8',
+      );
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+          '-Mode', 'InstallOpenCode', '-IsolatedRoot', cleanIso,
+          '-Version', '2026.11.7132-dev.7022', '-RuntimeRoot', cleanRt,
+          '-OpenCodeInstallHook', ocPopulateHook,
+        ],
+        { encoding: 'utf8' },
+      );
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-ApplyServices', '-IsolatedRoot', cleanIso,
+          '-Version', '2026.11.7132-dev.7022', '-RuntimeRoot', cleanRt, '-NodeRoot', cleanNode, '-ServiceHookScript', svcHookPath,
+        ],
+        { encoding: 'utf8' },
+      );
+      const svcTraceLines = readFileSync(svcTracePath, 'utf8').trim().split(/\r?\n/);
+      const activateLines = svcTraceLines.filter((l) => l.startsWith('ActivateUserDaemon|'));
+      expect(activateLines).toHaveLength(1);
+      expect(activateLines[0]).toContain('ocProcPath=False');
+
+      // Protected/PermissionDenied NodeRoot MUST NOT abort InstallOpenCode, while PostInstall still runs Invoke-PhaseAProbe
+      const lockedIso = join(root, 'iso-locked-node');
+      const lockedNode = join(lockedIso, 'ProgramData', 'imcodes-node');
+      const lockedRt = join(lockedIso, 'ProgramFiles', 'IM.codes', 'daemon-runtime');
+      mkdirSync(lockedNode, { recursive: true });
+      mkdirSync(join(lockedRt, 'releases', '2026.11.7132-dev.7022'), { recursive: true });
+      const lockedTrace = join(root, 'locked-oc-trace.txt');
+      const lockedHook = join(root, 'locked-oc-hook.ps1');
+      writeFileSync(
+        lockedHook,
+        `param([string]$HomeDir)\nAdd-Content -LiteralPath '${lockedTrace.replace(/'/g, "''")}' -Value "LOCKED_OK:$HomeDir"\n`,
+        'utf8',
+      );
+      const acct = `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ''}${process.env.USERNAME ?? ''}`;
+      if (acct) {
+        execFileSync('icacls.exe', [lockedNode, '/deny', `${acct}:(OI)(CI)F`], { stdio: 'ignore' });
+      }
+      try {
+        execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+            '-Mode', 'InstallOpenCode', '-IsolatedRoot', lockedIso,
+            '-Version', '2026.11.7132-dev.7022', '-RuntimeRoot', lockedRt, '-NodeRoot', lockedNode,
+            '-OpenCodeInstallHook', lockedHook,
+          ],
+          { encoding: 'utf8' },
+        );
+        expect(readFileSync(lockedTrace, 'utf8')).toContain('LOCKED_OK:');
+      } finally {
+        if (acct) {
+          execFileSync('icacls.exe', [lockedNode, '/remove:d', acct], { stdio: 'ignore' });
+        }
+      }
+    },
+  );
+
+  it('wires default agent CLIs (codex, claude, agy) into POSIX and Windows installer templates cleanly', () => {
+    for (const os of ['linux', 'darwin'] as const) {
+      const root = makeTempDir(`imcodes-default-clis-${os}-`);
+      const rtDir = createFakeRuntimeDir(root, os, '0.9.5');
+      mkdirSync(join(rtDir, 'package', 'dist', 'src', 'node'), { recursive: true });
+      writeFileSync(join(rtDir, 'package', 'dist', 'src', 'node', 'install-opencode-cli.js'), '// stub\n', 'utf8');
+      writeFileSync(join(rtDir, 'package', 'dist', 'src', 'node', 'install-default-agent-clis.js'), '// stub\n', 'utf8');
+
+      const runnerPath = join(root, `phase-a-${os}.sh`);
+      const scriptText = renderPosixPhaseARunnerScript({
+        platform: os,
+        version: '0.9.5',
+        cliWrapperContent: '#!/bin/sh\necho ok\n',
+      });
+      writeFileSync(runnerPath, scriptText, { mode: 0o755 });
+
+      expect(scriptText).toContain('install_default_agent_clis_best_effort()');
+      expect(scriptText).toContain('install-default-agent-clis.js" --home "$EFF_HOME" --skip-opencode');
+      expect(scriptText).toContain('IMCODES_SKIP_AGENT_CLIS');
+
+      const traceFile = join(root, 'default-clis-trace.log');
+      const defaultHook = join(root, 'default-clis-hook.sh');
+      writeFileSync(
+        defaultHook,
+        `#!/bin/sh
+echo "DEFAULT_CLIS_HOOK args=$*" >> "${traceFile}"
+home_arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --home) home_arg="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$home_arg/.codex/bin" "$home_arg/.local/bin"
+printf '#!/bin/sh\necho 0.172.0\n' > "$home_arg/.codex/bin/codex"
+printf '#!/bin/sh\necho 2.1.332\n' > "$home_arg/.local/bin/claude"
+chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
+`,
+        { mode: 0o755 },
+      );
+
+      // Hook runs non-blockingly and populates .codex/bin/codex + .local/bin/claude even when IMCODES_SKIP_OPENCODE=1
+      const isoRun = join(root, 'iso-run');
+      const homeRun = join(root, 'home-run');
+      mkdirSync(join(isoRun, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoRun, 'daemon-runtime', 'releases', '0.9.5')]);
+      const outRun = execFileSync(
+        runnerPath,
+        ['--isolated-root', isoRun, '--home', homeRun, '--confirm-fda-switch', '--no-service-control'],
+        {
+          env: {
+            ...process.env,
+            IMCODES_SKIP_OPENCODE: '1',
+            IMCODES_DEFAULT_CLIS_INSTALL_HOOK: defaultHook,
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(outRun).toContain('INSTALL_OK');
+      expect(existsSync(join(homeRun, '.opencode', 'bin', 'opencode'))).toBe(false);
+      expect(existsSync(join(homeRun, '.codex', 'bin', 'codex'))).toBe(true);
+      expect(existsSync(join(homeRun, '.local', 'bin', 'claude'))).toBe(true);
+      expect(readFileSync(traceFile, 'utf8')).toContain('--skip-opencode');
+
+      // IMCODES_SKIP_AGENT_CLIS=1 skips all CLI installs cleanly
+      const isoSkipAll = join(root, 'iso-skip-all');
+      const homeSkipAll = join(root, 'home-skip-all');
+      mkdirSync(join(isoSkipAll, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSkipAll, 'daemon-runtime', 'releases', '0.9.5')]);
+      execFileSync(
+        runnerPath,
+        ['--isolated-root', isoSkipAll, '--home', homeSkipAll, '--confirm-fda-switch', '--no-service-control'],
+        {
+          env: {
+            ...process.env,
+            IMCODES_SKIP_AGENT_CLIS: '1',
+            IMCODES_DEFAULT_CLIS_INSTALL_HOOK: defaultHook,
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(existsSync(join(homeSkipAll, '.codex'))).toBe(false);
+      expect(existsSync(join(homeSkipAll, '.local', 'bin', 'claude'))).toBe(false);
+      expect(existsSync(join(homeSkipAll, '.local', 'bin', 'agy'))).toBe(false);
+
+      // Compiled install-default-agent-clis.js wires --home "$EFF_HOME" --skip-opencode --registry ... --no-fallback --isolated-test
+      const isoNode = join(root, 'iso-default-node');
+      const homeNode = join(root, 'home-default-node');
+      mkdirSync(join(isoNode, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoNode, 'daemon-runtime', 'releases', '0.9.5')]);
+      const nodeTrace = join(root, `default-node-${os}.log`);
+      writeFileSync(
+        join(isoNode, 'daemon-runtime', 'releases', '0.9.5', 'bin', 'node'),
+        `#!/bin/sh\necho "NODE_CALL args=$*" >> "${nodeTrace}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const outNode = execFileSync(
+        runnerPath,
+        ['--isolated-root', isoNode, '--home', homeNode, '--confirm-fda-switch', '--no-service-control'],
+        {
+          env: {
+            ...process.env,
+            IMCODES_SKIP_OPENCODE: '1',
+            IMCODES_DEFAULT_CLIS_INSTALL_HOOK: '',
+            IMCODES_NPM_REGISTRY: 'http://127.0.0.1:9',
+            IMCODES_AGY_MANIFEST_BASE_URL: 'http://127.0.0.1:9',
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(outNode).toContain('INSTALL_OK');
+      const nodeTraceText = readFileSync(nodeTrace, 'utf8');
+      expect(nodeTraceText).toContain('install-default-agent-clis.js');
+      expect(nodeTraceText).toContain('--skip-opencode');
+      expect(nodeTraceText).toContain('--isolated-test');
+      expect(nodeTraceText).toContain('--no-fallback');
+
+      // Symlinked .codex target refuses installation cleanly without failing installer
+      const isoSym = join(root, 'iso-sym');
+      const homeSym = join(root, 'home-sym');
+      mkdirSync(join(isoSym, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+      mkdirSync(homeSym, { recursive: true });
+      const decoy = join(root, 'decoy');
+      mkdirSync(decoy, { recursive: true });
+      symlinkSync(decoy, join(homeSym, '.codex'));
+      execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSym, 'daemon-runtime', 'releases', '0.9.5')]);
+      const symRes = spawnSync(
+        runnerPath,
+        ['--isolated-root', isoSym, '--home', homeSym, '--confirm-fda-switch', '--no-service-control'],
+        { env: { ...process.env, IMCODES_DEFAULT_CLIS_INSTALL_HOOK: defaultHook }, encoding: 'utf8' },
+      );
+      expect(symRes.status).toBe(0);
+      expect(symRes.stderr).toContain('refusing symlinked agent CLI target path');
+      expect(existsSync(join(decoy, 'bin', 'codex'))).toBe(false);
+    }
+
+    const ps1 = renderWindowsPhaseAInstallerPs1({ version: '2026.11.7132-dev.7022', cliWrapperContent: '@echo off\r\n' });
+    expect(ps1).toContain('function Install-DefaultAgentClisBestEffort');
+    expect(ps1).toContain('install-default-agent-clis.js');
+    expect(ps1).toContain('DefaultAgentClisInstallHook');
+    expect(ps1).toContain('IMCODES_SKIP_AGENT_CLIS');
+    expect(ps1).toContain("$codexBinDir = Join-Path $codexBaseDir 'bin'");
+    expect(ps1).toContain("$localBinDir = Join-Path $localBaseDir 'bin'");
+    expect(ps1).toContain('function Test-WindowsCliPathsSafe');
+    expect(ps1).toContain('[System.Management.Automation.PowerShell]::Create()');
+  });
+
+  it('runs POSIX default agent CLIs concurrently when unified JS is present and isolates single-CLI symlinks without blocking siblings', () => {
+    const root = makeTempDir('imcodes-posix-conc-');
+    const runnerPath = join(root, 'phase-a-linux.sh');
+    writeFileSync(
+      runnerPath,
+      renderPosixPhaseARunnerScript({
+        platform: 'linux',
+        version: '0.9.5',
+        cliWrapperContent: '#!/bin/sh\necho ok\n',
+      }),
+      { mode: 0o755 },
+    );
+
+    const rtDir = join(root, 'stage-rt');
+    mkdirSync(join(rtDir, 'bin'), { recursive: true });
+    mkdirSync(join(rtDir, 'package', 'dist', 'src', 'node'), { recursive: true });
+    writeFileSync(join(rtDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '0.9.5' }));
+    writeFileSync(join(rtDir, 'package', 'dist', 'src', 'index.js'), 'console.log("ok");\n');
+    writeFileSync(join(rtDir, 'package', 'dist', 'src', 'node', 'install-opencode-cli.js'), '// oc\n');
+    writeFileSync(join(rtDir, 'package', 'dist', 'src', 'node', 'install-default-agent-clis.js'), '// default\n');
+    const traceFile = join(root, 'unified-node.log');
+    writeFileSync(
+      join(rtDir, 'bin', 'node'),
+      `#!/bin/sh\necho "NODE_CALL args=$*" >> "${traceFile}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    // 1. Symlinked .local/bin/claude only sets --skip-claude; codex, opencode, and agy are still passed to install-default-agent-clis.js!
+    const isoSym = join(root, 'iso-single-sym');
+    const homeSym = join(root, 'home-single-sym');
+    const decoy = join(root, 'decoy');
+    mkdirSync(join(isoSym, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoSym, 'daemon-runtime', 'releases', '0.9.5')]);
+    mkdirSync(join(homeSym, '.local', 'bin'), { recursive: true });
+    mkdirSync(decoy, { recursive: true });
+    symlinkSync(decoy, join(homeSym, '.local', 'bin', 'claude'));
+
+    const resSym = spawnSync(
+      runnerPath,
+      ['--isolated-root', isoSym, '--home', homeSym, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: {
+          ...process.env,
+          IMCODES_OPENCODE_INSTALL_HOOK: '',
+          IMCODES_DEFAULT_CLIS_INSTALL_HOOK: '',
+          IMCODES_NPM_REGISTRY: 'http://127.0.0.1:9',
+          IMCODES_AGY_MANIFEST_BASE_URL: 'http://127.0.0.1:9',
+        },
+        encoding: 'utf8',
+      },
+    );
+    expect(resSym.status).toBe(0);
+    expect(resSym.stderr).toContain('refusing symlinked agent CLI target path (claude:');
+    const traceText = readFileSync(traceFile, 'utf8');
+    expect(traceText).toContain('install-default-agent-clis.js');
+    expect(traceText).toContain('--skip-claude');
+    expect(traceText).not.toContain('--skip-codex');
+    expect(traceText).not.toContain('--skip-agy');
+    expect(traceText).not.toContain('--skip-opencode');
+
+    // 2. Hook mode runs slow OpenCode hook concurrently with fast default-CLIs hook (gate ensures deterministic ordering without fragile sleep race)
+    const isoConc = join(root, 'iso-conc');
+    const homeConc = join(root, 'home-conc');
+    mkdirSync(join(isoConc, 'daemon-runtime', 'releases', '0.9.5'), { recursive: true });
+    execFileSync('cp', ['-R', `${rtDir}/.`, join(isoConc, 'daemon-runtime', 'releases', '0.9.5')]);
+    const orderFile = join(root, 'hook-order.log');
+    const defaultReadyFlag = join(root, 'default-done.flag');
+    const slowOcHook = join(root, 'slow-oc-hook.sh');
+    const fastDefaultHook = join(root, 'fast-default-hook.sh');
+    writeFileSync(
+      slowOcHook,
+      `#!/bin/sh\ni=0\nwhile [ ! -f "${defaultReadyFlag}" ] && [ "$i" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\necho "OC_DONE" >> "${orderFile}"\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      fastDefaultHook,
+      `#!/bin/sh\necho "DEFAULT_DONE" >> "${orderFile}"\ntouch "${defaultReadyFlag}"\n`,
+      { mode: 0o755 },
+    );
+
+    const resConc = execFileSync(
+      runnerPath,
+      ['--isolated-root', isoConc, '--home', homeConc, '--confirm-fda-switch', '--no-service-control'],
+      {
+        env: {
+          ...process.env,
+          IMCODES_OPENCODE_INSTALL_HOOK: slowOcHook,
+          IMCODES_DEFAULT_CLIS_INSTALL_HOOK: fastDefaultHook,
+        },
+        encoding: 'utf8',
+      },
+    );
+    expect(resConc).toContain('INSTALL_OK');
+    const orderLines = readFileSync(orderFile, 'utf8').trim().split('\n');
+    expect(orderLines).toEqual(['DEFAULT_DONE', 'OC_DONE']);
+
+    // Verify Windows Add-InstalledCliUserPathEntries re-validates reparse-point safety before touching User PATH
+    const winPs1 = renderWindowsPhaseAInstallerPs1({ version: '2026.11.7132-dev.7022', cliWrapperContent: '@echo off\r\n' });
+    const addPathSection = winPs1.slice(
+      winPs1.indexOf('function Add-InstalledCliUserPathEntries'),
+      winPs1.indexOf('function Install-DefaultAgentClisBestEffort'),
+    );
+    expect(addPathSection).toContain("Test-WindowsCliPathsSafe 'OpenCode'");
+    expect(addPathSection).toContain("Test-WindowsCliPathsSafe 'Codex'");
+    expect(addPathSection).toContain("Test-WindowsCliPathsSafe 'Claude'");
+    expect(addPathSection).toContain("Test-WindowsCliPathsSafe 'Antigravity'");
+    expect(addPathSection).toContain('-Quiet');
+
+    // Host Windows execution test: Add-InstalledCliUserPathEntries must ignore reparse/junction .codex\bin while keeping safe siblings
+    if (process.platform === 'win32') {
+      const winRoot = makeTempDir('imcodes-win-path-junction-');
+      const fakeHome = join(winRoot, 'home');
+      const outsideCodexBin = join(winRoot, 'outside-codex-bin');
+      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+      mkdirSync(outsideCodexBin, { recursive: true });
+      writeFileSync(join(outsideCodexBin, 'codex.exe'), 'evil');
+      execFileSync('cmd.exe', ['/c', 'mklink', '/J', join(fakeHome, '.codex', 'bin'), outsideCodexBin]);
+      mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true });
+      writeFileSync(join(fakeHome, '.local', 'bin', 'agy.exe'), 'safe');
+      const psProbe = `
+        $IsolatedRoot = ''
+        $AllowSystemRoot = $true
+        $RealProfile = '${fakeHome.replace(/'/g, "''")}'
+        $recorded = @()
+        function Write-InstallerLog([string]$M) {}
+        function Add-UserPathEntry([string]$D) { $script:recorded += $D }
+        function Test-PathHasReparsePoint([string]$P) {
+          if (Test-Path -LiteralPath $P) { return [bool]((Get-Item -LiteralPath $P -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
+          return $false
+        }
+        ${winPs1.slice(winPs1.indexOf('function Test-WindowsCliPathsSafe'), winPs1.indexOf('function Install-DefaultAgentClisBestEffort'))}
+        Add-InstalledCliUserPathEntries '${fakeHome.replace(/'/g, "''")}'
+        $recorded -join ';'
+      `;
+      const res = execFileSync('powershell.exe', ['-NoProfile', '-Command', psProbe], { encoding: 'utf8' }).trim();
+      expect(res.toLowerCase()).not.toContain('.codex\\bin');
+      expect(res.toLowerCase()).toContain('.local\\bin');
+    }
+  });
 });

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="theme-color" content="#0a0e1a" />
-    <title>IM.codes — The IM for agents</title>
+    <title>IM.codes — AI Force Workbench · Your Dedicated AI Squad</title>
     <meta name="description" content="A specialized instant messenger for AI agents. Keep long-running coding-agent sessions within reach from mobile or web, with terminal, files, git, localhost preview, notifications, and multi-agent workflows built in." />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
@@ -27,7 +27,7 @@
           var(--splash-bg);
         font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', 'JetBrains Mono', monospace;
         overflow: hidden;
-        transition: opacity 0.12s ease, visibility 0.12s ease;
+        transition: opacity 0.08s ease, visibility 0.08s ease;
       }
       #splash.splash-exit { opacity: 0; visibility: hidden; pointer-events: none; }
 
@@ -50,7 +50,7 @@
           linear-gradient(rgba(0, 255, 180, 0.03) 1px, transparent 1px),
           linear-gradient(90deg, rgba(0, 255, 180, 0.03) 1px, transparent 1px);
         background-size: 60px 60px;
-        animation: gridPulse 2.4s ease-in-out infinite;
+        animation: gridPulse 1.6s ease-in-out infinite;
       }
 
       @keyframes gridPulse {
@@ -58,17 +58,63 @@
         50% { opacity: 0.7; }
       }
 
+      .splash-avatar-wrap {
+        position: relative; z-index: 2;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        margin-bottom: 12px;
+      }
+
       .splash-avatar {
         position: relative; z-index: 2;
+        display: block;
         width: var(--splash-avatar-size);
         height: var(--splash-avatar-size);
-        margin-bottom: 12px;
         object-fit: contain;
         filter:
           drop-shadow(0 0 14px rgba(34, 211, 238, 0.34))
           drop-shadow(0 10px 30px rgba(0, 0, 0, 0.34));
         opacity: 0;
-        animation: avatarBoot 0.34s ease-out 0.08s forwards;
+        animation: avatarBoot 0.16s ease-out 0.02s forwards;
+      }
+
+      .splash-pro-crown {
+        display: none;
+        position: absolute;
+        top: calc(var(--splash-avatar-size) * -0.17);
+        left: 50%;
+        width: calc(var(--splash-avatar-size) * 0.44);
+        height: auto;
+        transform: translateX(-50%) rotate(-6deg);
+        transform-origin: center bottom;
+        pointer-events: none;
+        z-index: 3;
+        filter:
+          drop-shadow(0 2px 6px rgba(0, 0, 0, 0.68))
+          drop-shadow(0 0 14px rgba(245, 196, 81, 0.55));
+        opacity: 0;
+        animation: crownBoot 0.16s ease-out 0.02s forwards;
+      }
+
+      .splash-pro-pill {
+        display: none;
+        position: relative; z-index: 2;
+        align-items: center;
+        justify-content: center;
+        margin-top: 10px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(245, 196, 81, 0.55);
+        background: linear-gradient(135deg, rgba(161, 108, 22, 0.44), rgba(24, 20, 14, 0.92));
+        color: #fef3c7;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.22em;
+        text-indent: 0.22em;
+        box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.24), 0 0 16px rgba(245, 196, 81, 0.22);
+        opacity: 0;
+        animation: fadeUp 0.14s ease-out 0.28s forwards;
       }
 
       /* Logo container — two-line layout */
@@ -88,13 +134,37 @@
         font-size: clamp(56px, 14vw, 96px);
       }
 
+      .splash-im-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: baseline;
+      }
+
+      .splash-logo-pro-crown {
+        display: none;
+        position: absolute;
+        top: -0.17em;
+        left: 50%;
+        width: 0.44em;
+        height: auto;
+        transform: translateX(-50%) rotate(-6deg);
+        transform-origin: center bottom;
+        pointer-events: none;
+        z-index: 3;
+        filter:
+          drop-shadow(0 2px 6px rgba(0, 0, 0, 0.68))
+          drop-shadow(0 0 12px rgba(245, 196, 81, 0.55));
+        opacity: 0;
+        animation: crownBoot 0.16s ease-out 0.05s forwards;
+      }
+
       /* "IM" — glitch decode */
       .splash-im {
         color: #e0f0ff;
         text-shadow:
           0 0 20px rgba(96, 165, 250, 0.5),
           0 0 60px rgba(96, 165, 250, 0.2);
-        animation: glitchIn 0.45s ease-out both;
+        animation: glitchIn 0.18s ease-out both;
       }
 
       /* "." — cursor blink then stay */
@@ -103,7 +173,7 @@
         text-shadow:
           0 0 12px rgba(0, 255, 180, 0.8),
           0 0 40px rgba(0, 255, 180, 0.3);
-        animation: dotAppear 0.12s ease-out 0.36s both;
+        animation: dotAppear 0.08s ease-out 0.14s both;
       }
 
       /* Bottom line: "codes" — type out */
@@ -116,7 +186,7 @@
         white-space: nowrap;
         text-align: center;
         clip-path: inset(0 100% 0 0);
-        animation: revealCodes 0.32s steps(5, end) 0.5s forwards;
+        animation: revealCodes 0.14s steps(5, end) 0.18s forwards;
         margin-top: 4px;
       }
 
@@ -130,7 +200,7 @@
         text-indent: 0.2em;
         text-transform: uppercase;
         opacity: 0;
-        animation: fadeUp 0.34s ease-out 0.88s forwards;
+        animation: fadeUp 0.14s ease-out 0.28s forwards;
       }
 
       /* Progress beam */
@@ -141,7 +211,7 @@
       .splash-beam::after {
         content: ''; position: absolute; top: 0; left: -40%; width: 40%; height: 100%;
         background: linear-gradient(90deg, transparent, #00ffb4, transparent);
-        animation: beamSweep 0.9s ease-in-out infinite;
+        animation: beamSweep 0.65s ease-in-out infinite;
       }
 
       /* Horizontal scan line */
@@ -149,7 +219,7 @@
         position: absolute; left: 0; right: 0; height: 1px;
         z-index: 3; pointer-events: none;
         background: linear-gradient(90deg, transparent 10%, rgba(0, 255, 180, 0.15) 50%, transparent 90%);
-        animation: scanDown 1.7s linear infinite;
+        animation: scanDown 1.1s linear infinite;
       }
 
       @keyframes glitchIn {
@@ -162,6 +232,11 @@
       @keyframes avatarBoot {
         0% { opacity: 0; transform: translateY(8px) scale(0.96); filter: blur(3px) drop-shadow(0 0 0 rgba(34, 211, 238, 0)); }
         100% { opacity: 1; transform: translateY(0) scale(1); }
+      }
+
+      @keyframes crownBoot {
+        0% { opacity: 0; transform: translateX(-50%) translateY(8px) scale(0.94) rotate(-9deg); }
+        100% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1) rotate(-6deg); }
       }
 
       @keyframes dotAppear {
@@ -188,17 +263,147 @@
         0% { top: -2%; }
         100% { top: 102%; }
       }
+
+      /* ── Pro Obsidian-Gold Splash Variant ── */
+      html.pro-unlocked body {
+        background: #080b10;
+      }
+      html.pro-unlocked #splash {
+        background:
+          radial-gradient(circle at 50% 44%, rgba(245, 196, 81, 0.14), rgba(212, 161, 62, 0.04) 36%, transparent 66%),
+          #080b10;
+      }
+      html.pro-unlocked #splash::before {
+        background: repeating-linear-gradient(
+          0deg,
+          transparent,
+          transparent 2px,
+          rgba(245, 196, 81, 0.018) 2px,
+          rgba(245, 196, 81, 0.018) 4px
+        );
+      }
+      html.pro-unlocked #splash::after {
+        background-image:
+          linear-gradient(rgba(245, 196, 81, 0.04) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(245, 196, 81, 0.04) 1px, transparent 1px);
+      }
+      html.pro-unlocked .splash-avatar-wrap::before {
+        content: '';
+        position: absolute;
+        inset: -12%;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(245, 196, 81, 0.24) 0%, rgba(212, 161, 62, 0.08) 48%, transparent 72%);
+        pointer-events: none;
+        z-index: 1;
+      }
+      html.pro-unlocked .splash-avatar-wrap {
+        margin-bottom: clamp(16px, 2.2vw, 24px);
+      }
+      html.pro-unlocked .splash-avatar {
+        filter:
+          drop-shadow(0 0 18px rgba(245, 196, 81, 0.42))
+          drop-shadow(0 10px 30px rgba(0, 0, 0, 0.5));
+      }
+      html.pro-unlocked .splash-pro-crown {
+        display: block;
+      }
+      html.pro-unlocked .splash-logo-pro-crown {
+        display: block;
+      }
+      html.pro-unlocked .splash-pro-pill {
+        display: inline-flex;
+      }
+      html.pro-unlocked .splash-im {
+        color: #fef3c7;
+        text-shadow:
+          0 0 22px rgba(245, 196, 81, 0.42),
+          0 0 60px rgba(212, 161, 62, 0.2);
+      }
+      html.pro-unlocked .splash-dot {
+        color: #f5c451;
+        text-shadow:
+          0 0 14px rgba(245, 196, 81, 0.85),
+          0 0 42px rgba(245, 196, 81, 0.35);
+      }
+      html.pro-unlocked .splash-codes {
+        color: #d6c394;
+      }
+      html.pro-unlocked .splash-sub {
+        color: #a68b4b;
+      }
+      html.pro-unlocked .splash-beam::after {
+        background: linear-gradient(90deg, transparent, #f5c451, #fde68a, transparent);
+      }
+      html.pro-unlocked .splash-scan {
+        background: linear-gradient(90deg, transparent 10%, rgba(245, 196, 81, 0.22) 50%, transparent 90%);
+      }
     </style>
+    <script>
+      try {
+        window.__imcodesSplashFirstPaintMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+          ? performance.now()
+          : 0;
+        if (window.localStorage && window.localStorage.getItem('imcodes_pro_theme_unlocked') === '1') {
+          document.documentElement.classList.add('pro-unlocked');
+          var themeMeta = document.querySelector('meta[name="theme-color"]');
+          if (themeMeta) themeMeta.setAttribute('content', '#080b10');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="splash">
       <div class="splash-scan"></div>
-      <img class="splash-avatar" src="/imcodes-robot-avatar.png" alt="" aria-hidden="true" draggable="false" />
+      <div class="splash-avatar-wrap">
+        <svg class="splash-pro-crown" viewBox="0 0 40 28" fill="none" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="splashProCrownGrad" x1="6" y1="3" x2="34" y2="25" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#fef3c7" />
+              <stop offset="45%" stop-color="#f5c451" />
+              <stop offset="100%" stop-color="#b8832a" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M7.5 21.5L4.5 9.2l8.5 5.4L20 5.2l7 9.4 8.5-5.4-3 12.3H7.5Z"
+            fill="url(#splashProCrownGrad)"
+            stroke="#fde68a"
+            stroke-width="1.35"
+            stroke-linejoin="round"
+          />
+          <rect x="7.8" y="22.8" width="24.4" height="3.2" rx="1.6" fill="url(#splashProCrownGrad)" stroke="#fde68a" stroke-width="0.9" />
+          <circle cx="4.5" cy="8.2" r="1.7" fill="#fef3c7" />
+          <circle cx="20" cy="4.2" r="2.1" fill="#fef3c7" />
+          <circle cx="35.5" cy="8.2" r="1.7" fill="#fef3c7" />
+        </svg>
+        <img class="splash-avatar" src="/imcodes-robot-avatar.png" alt="" aria-hidden="true" draggable="false" />
+      </div>
       <div class="splash-logo">
-        <div class="splash-top"><span class="splash-im">IM</span><span class="splash-dot">.</span></div>
+        <div class="splash-top">
+          <span class="splash-im-wrap"><svg class="splash-logo-pro-crown" viewBox="0 0 40 28" fill="none" aria-hidden="true" focusable="false">
+              <defs>
+                <linearGradient id="splashLogoProCrownGrad" x1="6" y1="3" x2="34" y2="25" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#fef3c7" />
+                  <stop offset="45%" stop-color="#f5c451" />
+                  <stop offset="100%" stop-color="#b8832a" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M7.5 21.5L4.5 9.2l8.5 5.4L20 5.2l7 9.4 8.5-5.4-3 12.3H7.5Z"
+                fill="url(#splashLogoProCrownGrad)"
+                stroke="#fde68a"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <rect x="7.8" y="22.8" width="24.4" height="3.2" rx="1.6" fill="url(#splashLogoProCrownGrad)" stroke="#fde68a" stroke-width="0.9" />
+              <circle cx="4.5" cy="8.2" r="1.7" fill="#fef3c7" />
+              <circle cx="20" cy="4.2" r="2.1" fill="#fef3c7" />
+              <circle cx="35.5" cy="8.2" r="1.7" fill="#fef3c7" />
+            </svg><span class="splash-im">IM</span></span><span class="splash-dot">.</span>
+        </div>
         <span class="splash-codes">codes</span>
       </div>
       <div class="splash-sub">initializing</div>
+      <div class="splash-pro-pill" aria-hidden="true">PRO</div>
       <div class="splash-beam"></div>
     </div>
     <div id="app"></div>

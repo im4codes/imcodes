@@ -5,6 +5,7 @@ export const PENDING_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
 
 const DB_NAME = 'imcodes_pending_uploads_v2';
 const DB_VERSION = 1;
+const STORAGE_STEP_TIMEOUT_MS = 10_000;
 const META_STORE_NAME = 'pending_uploads';
 const CHUNK_STORE_NAME = 'pending_upload_chunks';
 
@@ -21,6 +22,7 @@ export interface PendingUploadMeta {
   chunkSize: number;
   complete: boolean;
   createdAt: number;
+  preferRelay?: boolean;
 }
 
 interface PendingUploadChunkRecord {
@@ -80,59 +82,85 @@ function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined';
 }
 
-function openPendingDb(): Promise<IDBDatabase> {
-  if (cachedDbPromise) return cachedDbPromise;
-  cachedDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(META_STORE_NAME)) {
-          const metaStore = db.createObjectStore(META_STORE_NAME, { keyPath: 'clientUploadId' });
-          metaStore.createIndex('by_composer', 'composerKey', { unique: false });
-          metaStore.createIndex('by_createdAt', 'createdAt', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(CHUNK_STORE_NAME)) {
-          const chunkStore = db.createObjectStore(CHUNK_STORE_NAME, {
-            keyPath: ['clientUploadId', 'chunkIndex'],
-          });
-          chunkStore.createIndex('by_upload', 'clientUploadId', { unique: false });
-        }
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          cachedDbPromise = null;
-        };
-        resolve(db);
-      };
-      request.onerror = () => {
-        cachedDbPromise = null;
-        reject(request.error ?? new Error('indexeddb_open_failed'));
-      };
-    } catch (error) {
-      cachedDbPromise = null;
-      reject(error);
-    }
+/** Storage is best effort: a wedged WebView database must not gate transport forever. */
+function withStorageDeadline<T>(run: Promise<T>, onTimeout?: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error('pending_upload_storage_timeout'));
+      onTimeout?.();
+    }, STORAGE_STEP_TIMEOUT_MS);
+    run.then(resolve, reject).finally(() => clearTimeout(timeout));
   });
-  return cachedDbPromise;
 }
 
-function runGetAll<T>(source: IDBObjectStore | IDBIndex, query?: IDBValidKey | IDBKeyRange): Promise<T[]> {
-  return new Promise((resolve, reject) => {
+function abortTransaction(tx: IDBTransaction): void {
+  try { tx.abort(); } catch { /* Already finished. */ }
+}
+
+function openPendingDb(): Promise<IDBDatabase> {
+  if (cachedDbPromise) return cachedDbPromise;
+  let expired = false;
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onblocked = () => {
+      expired = true;
+      reject(new Error('indexeddb_open_blocked'));
+    };
+    request.onupgradeneeded = () => {
+      if (expired) {
+        if (request.transaction) abortTransaction(request.transaction);
+        return;
+      }
+      const db = request.result;
+      if (!db.objectStoreNames.contains(META_STORE_NAME)) {
+        const metaStore = db.createObjectStore(META_STORE_NAME, { keyPath: 'clientUploadId' });
+        metaStore.createIndex('by_composer', 'composerKey', { unique: false });
+        metaStore.createIndex('by_createdAt', 'createdAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(CHUNK_STORE_NAME)) {
+        const chunkStore = db.createObjectStore(CHUNK_STORE_NAME, {
+          keyPath: ['clientUploadId', 'chunkIndex'],
+        });
+        chunkStore.createIndex('by_upload', 'clientUploadId', { unique: false });
+      }
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (expired) {
+        db.close();
+        reject(new Error('indexeddb_open_expired'));
+        return;
+      }
+      db.onversionchange = () => {
+        db.close();
+        if (cachedDbPromise === bounded) cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => reject(request.error ?? new Error('indexeddb_open_failed'));
+  });
+  const bounded = withStorageDeadline(pending, () => { expired = true; }).catch((error) => {
+    if (cachedDbPromise === bounded) cachedDbPromise = null;
+    throw error;
+  });
+  cachedDbPromise = bounded;
+  return bounded;
+}
+
+function runGetAll<T>(source: IDBObjectStore, query?: IDBValidKey | IDBKeyRange): Promise<T[]> {
+  return withStorageDeadline(new Promise((resolve, reject) => {
     const req = query !== undefined ? source.getAll(query) : source.getAll();
     req.onsuccess = () => resolve((req.result as T[] | undefined) ?? []);
     req.onerror = () => reject(req.error ?? new Error('indexeddb_get_all_failed'));
-  });
+  }), () => abortTransaction(source.transaction));
 }
 
 function awaitTx(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return withStorageDeadline(new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error ?? new Error('indexeddb_tx_aborted'));
     tx.onerror = () => reject(tx.error ?? new Error('indexeddb_tx_failed'));
-  });
+  }), () => abortTransaction(tx));
 }
 
 function deleteUploadChunks(chunkStore: IDBObjectStore, clientUploadId: string): void {
@@ -190,6 +218,7 @@ export async function persistPendingUploadFile(options: {
   composerKey: string;
   file: File;
   signal?: AbortSignal;
+  preferRelay?: boolean;
 }): Promise<{ persisted: boolean; snapshotFile: File | null }> {
   const { clientUploadId, signal } = options;
   if (signal?.aborted) throw createAbortError();
@@ -230,8 +259,9 @@ async function persistPendingUploadFileSerial(options: {
   composerKey: string;
   file: File;
   signal?: AbortSignal;
+  preferRelay?: boolean;
 }): Promise<{ persisted: boolean; snapshotFile: File | null }> {
-  const { clientUploadId, serverId, sessionName, composerKey, file, signal } = options;
+  const { clientUploadId, serverId, sessionName, composerKey, file, signal, preferRelay } = options;
   let db: IDBDatabase;
   try {
     db = await openPendingDb();
@@ -255,6 +285,7 @@ async function persistPendingUploadFileSerial(options: {
     chunkSize: PENDING_UPLOAD_CHUNK_BYTES,
     complete: false,
     createdAt,
+    ...(preferRelay ? { preferRelay: true } : {}),
   };
 
   try {
@@ -302,7 +333,7 @@ async function persistPendingUploadFileSerial(options: {
       }
       const start = chunkIndex * PENDING_UPLOAD_CHUNK_BYTES;
       const end = Math.min(file.size, start + PENDING_UPLOAD_CHUNK_BYTES);
-      const buf = await readBlobArrayBuffer(file.slice(start, end, mimeType));
+      const buf = await withStorageDeadline(readBlobArrayBuffer(file.slice(start, end, mimeType)));
       if (signal?.aborted) {
         await deletePendingUpload(clientUploadId);
         throw createAbortError();
@@ -327,6 +358,7 @@ async function persistPendingUploadFileSerial(options: {
     await awaitTx(finalizeTx);
 
     const snapshotFile = await readChunkedFileFromDb(db, completeMeta);
+    if (signal?.aborted) throw createAbortError();
     return { persisted: true, snapshotFile };
   } catch (error) {
     await deletePendingUpload(clientUploadId);

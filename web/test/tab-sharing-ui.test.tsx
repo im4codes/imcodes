@@ -6,6 +6,7 @@ import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { useState } from 'preact/hooks';
 import { SessionTabs } from '../src/components/SessionTabs.js';
 import { ShareSessionDialog } from '../src/components/ShareSessionDialog.js';
 import { SharedEntriesPanel } from '../src/components/SharedEntriesPanel.js';
@@ -28,6 +29,8 @@ const apiMocks = vi.hoisted(() => ({
   createShare: vi.fn(),
   updateShare: vi.fn(),
   revokeShare: vi.fn(),
+  getMyServerPrivateDevicePolicy: vi.fn(),
+  updateMyServerPrivateDevicePolicy: vi.fn(),
 }));
 
 vi.mock('../src/api.js', async (importOriginal) => {
@@ -38,6 +41,8 @@ vi.mock('../src/api.js', async (importOriginal) => {
     createShare: apiMocks.createShare,
     updateShare: apiMocks.updateShare,
     revokeShare: apiMocks.revokeShare,
+    getMyServerPrivateDevicePolicy: apiMocks.getMyServerPrivateDevicePolicy,
+    updateMyServerPrivateDevicePolicy: apiMocks.updateMyServerPrivateDevicePolicy,
   };
 });
 
@@ -82,6 +87,7 @@ const messages: Record<string, string> = {
   'share.manage.roleFor': 'Role for {{user}}',
   'share.manage.revoke': 'Revoke',
   'share.manage.revokeConfirm': 'Revoke access for {{user}}?',
+  'share.manage.revokeConfirmShort': 'Revoke?',
   'share.sharedWithMe.title': 'Shared with me',
   'share.sharedWithMe.empty': 'No shared tabs or servers',
   'share.sharedWithMe.refresh': 'Refresh shared access',
@@ -117,6 +123,9 @@ const messages: Record<string, string> = {
   'session.stop_plain': 'Stop',
   'session.clone.menu': 'Copy session',
   'session.unpin_to_stop': 'Unpin to stop',
+  'session.message_input_aria': 'Message input',
+  'session.composer_resize_top_edge_aria': 'Resize message input from top edge',
+  'openspec.changes_title': 'OpenSpec changes',
 };
 
 describe('share provenance permission matrix', () => {
@@ -537,7 +546,8 @@ describe('collaborative tab sharing UI', () => {
   });
 
   it('lets managers update and revoke existing shares from the share dialog', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
+    const confirmSpy = vi.fn(() => true);
+    vi.stubGlobal('confirm', confirmSpy);
     apiMocks.listSharesForTarget.mockResolvedValue([
       {
         id: 'share-1',
@@ -580,8 +590,14 @@ describe('collaborative tab sharing UI', () => {
     fireEvent.input(roleSelect);
     await waitFor(() => expect(apiMocks.updateShare).toHaveBeenCalledWith('srv-1', 'share-1', { role: 'participant' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    const revokeBtn = screen.getByRole('button', { name: 'Revoke' });
+    fireEvent.click(revokeBtn);
+    expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(revokeBtn.textContent).toBe('Revoke?');
+    fireEvent.click(revokeBtn);
     await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledWith('srv-1', 'share-1'));
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(await screen.findByText('Revoked')).not.toBeNull();
   });
 
@@ -867,5 +883,544 @@ describe('collaborative tab sharing UI', () => {
     const source = readFileSync(join(WEB_ROOT, 'src/components/SessionControls.tsx'), 'utf8');
     expect(source).toContain("t('share.menu.shareTab')");
     expect(source).toContain('onShareSession(activeSession, subSessionId ?? null)');
+  });
+
+  it('renders deduplicated Participant self-protection toggles for direct shares AND group-only servers, and lets external refreshes override settled state', async () => {
+    let resolvePatch!: () => void;
+    const onTogglePrivateDeviceBlock = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { resolvePatch = resolve; }),
+    );
+    const Harness = ({ serverBlocked }: { serverBlocked: boolean }) => {
+      const [localServerVal, setLocalServerVal] = useState<boolean | null>(null);
+      const effectiveBlocked = localServerVal ?? serverBlocked;
+      return (
+        <SharedEntriesPanel
+          entries={[
+            {
+              id: 'share-1',
+              serverId: 'srv-1',
+              serverName: 'Team Workstation',
+              role: 'participant',
+              status: 'active',
+              blockMyPrivateDevices: effectiveBlocked,
+              targetLabel: 'Tab A',
+              target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+            },
+            {
+              id: 'share-2',
+              serverId: 'srv-1',
+              serverName: 'Team Workstation',
+              role: 'participant',
+              status: 'active',
+              blockMyPrivateDevices: effectiveBlocked,
+              targetLabel: 'Tab B',
+              target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_b_brain' },
+            },
+          ]}
+          groupServers={[
+            { id: 'srv-grp', name: 'Group Only Host', isOwner: false, blockMyPrivateDevices: false },
+            { id: 'srv-own', name: 'Own Host', isOwner: true, blockMyPrivateDevices: false },
+          ]}
+          onOpen={() => {}}
+          onRefresh={() => {}}
+          onTogglePrivateDeviceBlock={async (serverId, next) => {
+            await onTogglePrivateDeviceBlock(serverId, next);
+            setLocalServerVal(next);
+          }}
+        />
+      );
+    };
+
+    const view = render(<Harness serverBlocked={false} />);
+
+    // Direct entries deduplicated + group-only server included + owned server excluded
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-own"]')).toHaveLength(0);
+
+    const checkbox = document.querySelector('[data-testid="shared-private-policy-srv-1"] input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    // While PATCH is in-flight, optimistic override shows checked=true
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect(onTogglePrivateDeviceBlock).toHaveBeenCalledWith('srv-1', true);
+    });
+    expect(checkbox.checked).toBe(true);
+
+    // Finish PATCH -> settled value becomes srv prop; external refresh resetting server value to false MUST become visible!
+    resolvePatch();
+    await waitFor(() => {
+      expect(checkbox.disabled).toBe(false);
+    });
+    view.rerender(
+      <SharedEntriesPanel
+        entries={[{
+          id: 'share-1',
+          serverId: 'srv-1',
+          serverName: 'Team Workstation',
+          role: 'participant',
+          status: 'active',
+          blockMyPrivateDevices: false,
+          targetLabel: 'Tab A',
+          target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+        }]}
+        groupServers={[{ id: 'srv-grp', name: 'Group Only Host', isOwner: false, blockMyPrivateDevices: true }]}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onTogglePrivateDeviceBlock}
+      />,
+    );
+    expect((document.querySelector('[data-testid="shared-private-policy-srv-1"] input') as HTMLInputElement).checked).toBe(false);
+    expect((document.querySelector('[data-testid="shared-private-policy-srv-grp"] input') as HTMLInputElement).checked).toBe(true);
+
+    // Group-only member with zero direct shares still renders the self-service toggle!
+    view.rerender(
+      <SharedEntriesPanel
+        entries={[]}
+        groupServers={[{ id: 'srv-grp', name: 'Group Only Host', isOwner: false, blockMyPrivateDevices: false }]}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onTogglePrivateDeviceBlock}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+  });
+
+  it('filters private device policy toggles by activeServerId, hiding other servers and secondary badges', () => {
+    const onToggle = vi.fn();
+    const entries: any[] = [
+      {
+        id: 'share-1',
+        serverId: 'srv-1',
+        serverName: 'Invited Server 1',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab A',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+      },
+    ];
+    const groupServers = [
+      { id: 'srv-grp', name: 'Invited Server 2', isOwner: false, blockMyPrivateDevices: true },
+      { id: 'srv-own', name: 'My Own Machine', isOwner: true, blockMyPrivateDevices: false },
+    ];
+
+    // 1. When activeServerId is "srv-1": only srv-1 toggle is shown, srv-grp and srv-own are hidden.
+    // Because participantServers.length === 1, the secondary server name badge is hidden.
+    const view = render(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-1"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-own"]')).toHaveLength(0);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    // 2. Dynamic switch to "srv-grp": only srv-grp toggle is shown, srv-1 is hidden.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-grp"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    // 3. Switch to owned machine "srv-own": 0 policy toggles rendered.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-own"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 4. activeServerId={null} or "": 0 policy toggles rendered.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId={null}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 5. activeServerId={undefined} (DashboardPage behavior): all candidate servers rendered with badges.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+    expect(document.querySelectorAll('.shared-private-policy-server')).toHaveLength(2);
+  });
+
+  it('forwards activeServerId through MobileSharedEntriesMenu to filter policy toggles', () => {
+    const onToggle = vi.fn();
+    const entries: any[] = [
+      {
+        id: 'share-1',
+        serverId: 'srv-1',
+        serverName: 'Invited Server 1',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab A',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+      },
+    ];
+    const groupServers = [
+      { id: 'srv-grp', name: 'Invited Server 2', isOwner: false, blockMyPrivateDevices: false },
+    ];
+
+    const view = render(
+      <MobileSharedEntriesMenu
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-1"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(0);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    view.rerender(
+      <MobileSharedEntriesMenu
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-grp"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+  });
+
+  it('handles concurrent policy toggles across server switch: switching from A to B while A is saving allows B to save without dropping', async () => {
+    let resolveA!: () => void;
+    let resolveB!: () => void;
+    const patchA = new Promise<void>((r) => { resolveA = r; });
+    const patchB = new Promise<void>((r) => { resolveB = r; });
+    const onToggle = vi.fn((serverId: string, _next: boolean) => {
+      if (serverId === 'srv-A') return patchA;
+      if (serverId === 'srv-B') return patchB;
+      return Promise.resolve();
+    });
+
+    const entries: any[] = [
+      {
+        id: 'share-a',
+        serverId: 'srv-A',
+        serverName: 'Server A',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab A',
+        target: { kind: 'main', serverId: 'srv-A', sessionName: 'deck_a' },
+      },
+      {
+        id: 'share-b',
+        serverId: 'srv-B',
+        serverName: 'Server B',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab B',
+        target: { kind: 'main', serverId: 'srv-B', sessionName: 'deck_b' },
+      },
+    ];
+
+    // 1. Mount with activeServerId="srv-A"
+    const view = render(
+      <SharedEntriesPanel
+        entries={entries}
+        activeServerId="srv-A"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+
+    const checkboxA = document.querySelector('[data-testid="shared-private-policy-srv-A"] input') as HTMLInputElement;
+    expect(checkboxA).not.toBeNull();
+    expect(checkboxA.checked).toBe(false);
+
+    // 2. Click A to trigger save -> A's patch is in flight
+    fireEvent.click(checkboxA);
+    expect(onToggle).toHaveBeenCalledWith('srv-A', true);
+    expect(checkboxA.disabled).toBe(true);
+
+    // 3. User switches to server B while A's PATCH is still in flight!
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        activeServerId="srv-B"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+
+    // 4. Server B must be rendered, checked=false, and NOT disabled by A's in-flight save!
+    const checkboxB = document.querySelector('[data-testid="shared-private-policy-srv-B"] input') as HTMLInputElement;
+    expect(checkboxB).not.toBeNull();
+    expect(checkboxB.checked).toBe(false);
+    expect(checkboxB.disabled).toBe(false);
+
+    // 5. User clicks B -> B's save must NOT be dropped!
+    fireEvent.click(checkboxB);
+    expect(onToggle).toHaveBeenCalledWith('srv-B', true);
+    expect(checkboxB.disabled).toBe(true);
+
+    // 6. Complete B first, then complete A (reverse order completion)
+    resolveB();
+    await waitFor(() => {
+      expect(checkboxB.disabled).toBe(false);
+    });
+
+    resolveA();
+    expect(onToggle).toHaveBeenCalledTimes(2);
+    expect(onToggle).toHaveBeenNthCalledWith(1, 'srv-A', true);
+    expect(onToggle).toHaveBeenNthCalledWith(2, 'srv-B', true);
+  });
+
+  it('strictly excludes owned servers and viewer-only shares from private device policy toggles while including group and direct participant servers', () => {
+    const onToggle = vi.fn();
+    const entries: any[] = [
+      // Direct whole-server participant: eligible
+      {
+        id: 'share-srv-direct',
+        serverId: 'srv-direct',
+        serverName: 'Direct Participant Server',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Direct Server',
+        target: { kind: 'server', serverId: 'srv-direct' },
+      },
+      // Direct whole-server viewer: NOT eligible
+      {
+        id: 'share-srv-viewer',
+        serverId: 'srv-viewer',
+        serverName: 'Direct Viewer Server',
+        role: 'viewer',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Viewer Server',
+        target: { kind: 'server', serverId: 'srv-viewer' },
+      },
+      // Direct tab viewer: NOT eligible
+      {
+        id: 'share-tab-viewer',
+        serverId: 'srv-tab-viewer',
+        serverName: 'Tab Viewer Server',
+        role: 'viewer',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab Viewer',
+        target: { kind: 'main', serverId: 'srv-tab-viewer', sessionName: 'deck_v' },
+      },
+      // Direct tab shared back to owner of an owned server: NOT eligible
+      {
+        id: 'share-tab-owned',
+        serverId: 'srv-own',
+        serverName: 'My Machine Shared Back',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab Owned',
+        target: { kind: 'main', serverId: 'srv-own', sessionName: 'deck_o' },
+      },
+    ];
+
+    const groupServers = [
+      // Group server where isOwner is false: eligible
+      { id: 'srv-grp', name: 'Group Participant Server', isOwner: false, blockMyPrivateDevices: false },
+      // Owned server where isOwner is true: NOT eligible
+      { id: 'srv-own', name: 'My Own Machine', isOwner: true, blockMyPrivateDevices: false },
+    ];
+
+    // 1. When on group participant server (srv-grp): policy toggle appears
+    const view = render(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-grp"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+
+    // 2. When on direct whole-server participant (srv-direct): policy toggle appears
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-direct"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-direct"]')).toHaveLength(1);
+
+    // 3. When on direct whole-server viewer (srv-viewer): NO toggle
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-viewer"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 4. When on direct tab viewer server (srv-tab-viewer): NO toggle
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-tab-viewer"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 5. When on owned server (srv-own): NO toggle (even with a participant tab share pointing to it)
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-own"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+  });
+
+  it('SharedEntriesPanel: renders policy toggle for active group and participant machine, hides for owned and viewer', () => {
+    const onToggle = vi.fn();
+    const groupServers = [
+      { id: 'srv-group', name: 'Group Machine', isOwner: false, blockMyPrivateDevices: true },
+    ];
+    const sharedEntries = [
+      {
+        id: 'share-1',
+        serverId: 'srv-direct',
+        serverName: 'Direct Machine',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        target: { kind: 'server', serverId: 'srv-direct' },
+      },
+      {
+        id: 'share-2',
+        serverId: 'srv-viewer',
+        serverName: 'Viewer Machine',
+        role: 'viewer',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        target: { kind: 'server', serverId: 'srv-viewer' },
+      },
+    ];
+
+    // 1. When activeServerId is 'srv-group', renders toggle for srv-group (checked: true)
+    const { unmount: unmount1 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-group"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    const groupRow = document.querySelector('[data-testid="shared-private-policy-srv-group"]');
+    expect(groupRow).not.toBeNull();
+    const groupCb = groupRow?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(groupCb.checked).toBe(true);
+    unmount1();
+
+    // 2. When activeServerId is 'srv-direct', renders toggle for srv-direct (checked: false)
+    const { unmount: unmount2 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-direct"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    const directRow = document.querySelector('[data-testid="shared-private-policy-srv-direct"]');
+    expect(directRow).not.toBeNull();
+    const directCb = directRow?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(directCb.checked).toBe(false);
+    unmount2();
+
+    // 3. When activeServerId is 'srv-viewer' (viewer-only), renders NO toggle
+    const { unmount: unmount3 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-viewer"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelector('.shared-private-policy-row')).toBeNull();
+    unmount3();
+
+    // 4. When activeServerId is null (e.g. Owned machine with no policy), renders NO toggle
+    const { unmount: unmount4 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId={null}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelector('.shared-private-policy-row')).toBeNull();
+    unmount4();
   });
 });

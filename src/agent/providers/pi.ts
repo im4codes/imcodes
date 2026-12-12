@@ -39,7 +39,7 @@ import {
   SESSION_OWNERSHIP,
   normalizeProviderPayload,
 } from '../transport-provider.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
@@ -53,6 +53,7 @@ import { parseAskQuestionAnswers, type AskQuestionItem } from '../../../shared/a
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   isSessionControlCommandText,
+  isSlashControlCommandText,
 } from '../../../shared/session-control-commands.js';
 import {
   PI_ASSISTANT_EVENT,
@@ -80,8 +81,8 @@ import {
 } from '../../../shared/memory-ws.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
-import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
 import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import {
@@ -94,6 +95,7 @@ import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaborati
 import { setSessionIncognito, withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 
 const RPC_TIMEOUT_MS = 30_000;
+const COMPACT_RPC_TIMEOUT_MS = 180_000;
 const SHUTDOWN_GRACE_MS = 3_000;
 const MODEL_CACHE_TTL_MS = 30_000;
 const DEFAULT_EXTENSION_UI_TIMEOUT_MS = 5 * 60 * 1_000;
@@ -134,6 +136,9 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** Error returned by the child Pi RPC process itself (`success: false`). */
+class PiRpcResponseError extends Error {}
+
 interface PiSessionState {
   routeId: string;
   piSessionId: string;
@@ -142,6 +147,9 @@ interface PiSessionState {
   cwd: string;
   env?: Record<string, string>;
   requestedModel?: string;
+  pendingModelSelection?: { rawModel: string; selectionVersion: number };
+  pendingModelSwitch?: Promise<void> | null;
+  modelSelectionVersion?: number;
   model?: string;
   provider?: string;
   effort?: TransportEffortLevel;
@@ -164,6 +172,8 @@ interface PiSessionState {
   terminalError: string | null;
   terminalAborted: boolean;
   lastUsage?: ProviderUsageUpdate['usage'];
+  modelContextWindow?: { provider: string; modelId: string; contextWindow: number };
+  catalogContextWindows?: Map<string, number>;
   sessionSystemTextInjected?: string;
   pendingSessionSystemText?: string;
   toolNames: Map<string, string>;
@@ -204,13 +214,19 @@ function stringifyToolResult(value: unknown): string | undefined {
   try { return JSON.stringify(value); } catch { return String(value); }
 }
 
-function modelInfo(value: unknown): { id?: string; name?: string; provider?: string } {
+function modelInfo(value: unknown): { id?: string; name?: string; provider?: string; contextWindow?: number } {
   const model = asRecord(value);
+  const contextWindow = numeric(model?.contextWindow);
   return {
     id: typeof model?.id === 'string' ? model.id : undefined,
     name: typeof model?.name === 'string' ? model.name : undefined,
     provider: typeof model?.provider === 'string' ? model.provider : undefined,
+    ...(contextWindow !== undefined && contextWindow > 0 ? { contextWindow } : {}),
   };
+}
+
+function modelWindowKey(provider: string | undefined, modelId: string): string {
+  return JSON.stringify([provider?.trim() ?? '', modelId.trim()]);
 }
 
 function resolveAttachmentImageMime(attachment: TransportAttachment): string | null {
@@ -310,7 +326,6 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
   private readonly questions = new PendingQuestionRegistry<PiQuestionOutcome>();
   private readonly pendingQuestionMeta = new Map<string, PiPendingQuestionMeta>();
   private modelCache: { at: number; value: ProviderModelList } | null = null;
-  private modelContextWindows = new Map<string, number>();
   private deltaCallbacks: Array<(sessionId: string, delta: MessageDelta) => void> = [];
   private completeCallbacks: Array<(sessionId: string, message: AgentMessage) => void> = [];
   private errorCallbacks: Array<(sessionId: string, error: ProviderError) => void> = [];
@@ -329,7 +344,6 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     this.questions.releaseAll();
     this.pendingQuestionMeta.clear();
     this.modelCache = null;
-    this.modelContextWindows.clear();
     this.config = null;
     logger.info({ provider: this.id }, 'Pi provider disconnected');
   }
@@ -402,13 +416,26 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     this.sessions.delete(sessionId);
   }
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
-      if (!this.questions.has(routeId)) return false;
-      return this.questions.resolve(routeId, { cancelled: false, answer });
+      if (!this.questions.has(routeId)) return 'no_pending';
+      return this.questions.resolveIfMatches(routeId, { cancelled: false, answer }, expectedToolUseId, options?.onBeforeSubmit);
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
+  }
+
+  hasPendingQuestion(sessionId: string): boolean {
+    return this.questions.has(sessionId);
   }
 
   refreshSessionSystemText(sessionId: string): void {
@@ -461,14 +488,14 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const state = this.sessions.get(sessionId);
     if (!state) throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Unknown session ${sessionId}`, false);
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
-    if (isSessionControlCommandText(payload.userMessage, 'compact')) {
+    if (typeof payload.userMessage === 'string' && isSessionControlCommandText(payload.userMessage, 'compact')) {
       if (state.incognito && state.hasStartedChild && !state.child) {
         throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
       }
       await this.compactSession(state);
       return;
     }
-    const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(payload.userMessage);
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const includeSessionSystemText = !isSlashControl && !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
     const message = isSlashControl
@@ -482,27 +509,46 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
 
     return withSessionPrivacy(state.sessionName ?? state.routeId, state.incognito === true, async () => {
       this.emitStatus(sessionId, state, { status: 'working', label: null });
-      state.turnGeneration++;
+      const generation = ++state.turnGeneration;
       await this.ensureChild(state);
+      await this.flushPendingModelSelection(state);
+      await this.ensureChild(state);
+      let outboundPayload: ProviderContextPayload;
+      try {
+        outboundPayload = rematerializeOutboundPayload(payload);
+      } catch (err) {
+        this.clearStatus(sessionId, state);
+        throw err;
+      }
+      const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+      const outboundIncludeSessionSystemText = !isSlashControl
+        && !!outboundSessionSystemText
+        && state.sessionSystemTextInjected !== outboundSessionSystemText;
+      const outboundMessage = isSlashControl
+        ? (outboundPayload.assembledMessage || outboundPayload.userMessage)
+        : composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
+      const capturedChild = state.child;
       this.resetTurn(state);
       state.currentMessageId = `${state.routeId}:${randomUUID()}`;
       state.turnActive = true;
       state.cancelled = false;
-      state.pendingSessionSystemText = includeSessionSystemText ? sessionSystemText : undefined;
+      state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
       try {
         const response = await this.request(state, {
           type: PI_RPC_COMMAND.PROMPT,
-          message,
+          message: outboundMessage,
           ...(images.length > 0 ? { images } : {}),
         });
         const data = asRecord(response.data);
-        if (data?.disposition === 'handled') {
+        if (data?.disposition === 'handled' && state.child === capturedChild && state.turnGeneration === generation) {
           this.finishTurn(state);
         }
       } catch (error) {
-        state.turnActive = false;
-        this.clearStatus(sessionId, state);
-        this.resetTurn(state);
+        if (state.child === capturedChild && state.turnGeneration === generation) {
+          state.turnActive = false;
+          this.clearStatus(sessionId, state);
+          this.resetTurn(state);
+        }
         throw this.makeError(
           PROVIDER_ERROR_CODES.PROVIDER_ERROR,
           error instanceof Error ? error.message : String(error),
@@ -514,60 +560,103 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
 
   private async compactSession(state: PiSessionState): Promise<void> {
     const sessionId = state.routeId;
+    if (state.turnActive) {
+      throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Pi compact failed: session has an active turn', true);
+    }
     return withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, async () => {
       this.emitStatus(sessionId, state, { status: 'working', label: 'Compacting...' });
-      state.turnGeneration++;
-      await this.ensureChild(state);
+      const generation = ++state.turnGeneration;
+      try {
+        await this.ensureChild(state);
+        await this.flushPendingModelSelection(state);
+        await this.ensureChild(state);
+      } catch (error) {
+        if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
+        throw error;
+      }
+      const stdin = state.child?.stdin;
+      if (!stdin || stdin.destroyed) {
+        if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
+        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Pi RPC process is unavailable', true);
+      }
+      const capturedChild = state.child;
       this.resetTurn(state);
       state.turnActive = true;
       state.compacting = true;
       state.cancelled = false;
-      try {
-        const response = await this.request(state, { type: PI_RPC_COMMAND.COMPACT });
-        state.turnActive = false;
-        state.compacting = false;
-        this.clearStatus(sessionId, state);
-        if (state.cancelled) {
+      const ownsCompactTurn = (): boolean =>
+        !state.disposed
+        && this.sessions.get(sessionId) === state
+        && Boolean(capturedChild)
+        && state.child === capturedChild
+        && state.turnGeneration === generation
+        && state.turnActive
+        && Boolean(state.compacting);
+      void this.request(state, { type: PI_RPC_COMMAND.COMPACT }, COMPACT_RPC_TIMEOUT_MS).then(
+        (response) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
+          if (!ownsCompactTurn()) return;
+          const wasCancelled = state.cancelled;
+          if (wasCancelled) this.stopConfirmations.complete(capturedChild!);
+          state.turnActive = false;
+          state.compacting = false;
+          this.clearStatus(sessionId, state);
           this.resetTurn(state);
-          return;
-        }
-        state.sessionSystemTextInjected = undefined;
-        state.pendingSessionSystemText = undefined;
-        const data = asRecord(response.data);
-        const completion: AgentMessage = {
-          id: `${state.routeId}:context-compaction:${Date.now()}`,
-          sessionId,
-          kind: 'system',
-          role: 'system',
-          content: 'Pi context compacted.',
-          timestamp: Date.now(),
-          status: 'complete',
-          metadata: {
-            provider: this.id,
-            event: PI_RPC_FRAME.COMPACTION_END,
-            [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
-            ...(!state.incognito && state.piSessionId ? { resumeId: state.piSessionId } : {}),
-            ...(typeof data?.summary === 'string' ? { summary: data.summary } : {}),
-            ...(typeof data?.firstKeptEntryId === 'string' ? { firstKeptEntryId: data.firstKeptEntryId } : {}),
-          },
-        };
-        this.resetTurn(state);
-        for (const cb of this.completeCallbacks) cb(sessionId, completion);
-      } catch (error) {
-        state.turnActive = false;
-        state.compacting = false;
-        this.clearStatus(sessionId, state);
-        const wasCancelled = state.cancelled;
-        this.resetTurn(state);
-        if (wasCancelled) return;
-        const providerError = this.makeError(
-          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-          `Pi compact failed: ${error instanceof Error ? error.message : String(error)}`,
-          true,
-        );
-        this.emitError(sessionId, providerError);
-        throw providerError;
-      }
+          if (wasCancelled) {
+            state.cancelled = false;
+            this.emitError(sessionId, {
+              code: PROVIDER_ERROR_CODES.CANCELLED,
+              message: 'Turn cancelled',
+              recoverable: true,
+            });
+            return;
+          }
+          this.refreshSessionSystemText(sessionId);
+          const data = asRecord(response.data);
+          const completion: AgentMessage = {
+            id: `${state.routeId}:context-compaction:${Date.now()}`,
+            sessionId,
+            kind: 'system',
+            role: 'system',
+            content: 'Pi context compacted.',
+            timestamp: Date.now(),
+            status: 'complete',
+            metadata: {
+              provider: this.id,
+              event: PI_RPC_FRAME.COMPACTION_END,
+              [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
+              ...(!state.incognito && state.piSessionId ? { resumeId: state.piSessionId } : {}),
+              ...(typeof data?.summary === 'string' ? { summary: data.summary } : {}),
+              ...(typeof data?.firstKeptEntryId === 'string' ? { firstKeptEntryId: data.firstKeptEntryId } : {}),
+            },
+          };
+          for (const cb of this.completeCallbacks) cb(sessionId, completion);
+        }),
+        (error) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
+          if (!ownsCompactTurn()) return;
+          const wasCancelled = state.cancelled;
+          const isChildRpcTerminal = error instanceof PiRpcResponseError;
+          state.turnActive = false;
+          state.compacting = false;
+          this.clearStatus(sessionId, state);
+          this.resetTurn(state);
+          if (wasCancelled && isChildRpcTerminal) {
+            this.stopConfirmations.complete(capturedChild!);
+            state.cancelled = false;
+            this.emitError(sessionId, {
+              code: PROVIDER_ERROR_CODES.CANCELLED,
+              message: 'Turn cancelled',
+              recoverable: true,
+            });
+            return;
+          }
+          const providerError = this.makeError(
+            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            `Pi compact failed: ${error instanceof Error ? error.message : String(error)}`,
+            true,
+          );
+          this.emitError(sessionId, providerError);
+        }),
+      );
     });
   }
 
@@ -622,32 +711,104 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const model = agentId.trim();
     if (!state || !model || state.requestedModel === model) return;
     state.requestedModel = model;
+    const selectionVersion = (state.modelSelectionVersion ?? 0) + 1;
+    state.modelSelectionVersion = selectionVersion;
     const child = state.child;
-    if (child && !state.turnActive) {
-      const slash = model.indexOf('/');
-      const provider = slash > 0 ? model.slice(0, slash) : (state.provider ?? state.llmConfig?.provider);
-      const modelId = slash > 0 ? model.slice(slash + 1) : model;
-      if (provider && modelId) {
-        void this.request(state, { type: PI_RPC_COMMAND.SET_MODEL, provider, modelId })
-          .then(() => {
-            state.model = modelId;
-            state.provider = provider;
-            this.emitInfo(sessionId, { model: modelId });
-            void this.syncAvailableThinkingLevels(state);
-          })
-          .catch(() => {
-            if (!state.incognito && state.child === child && !state.disposed) {
-              this.detachChild(state);
-              void this.stopChild(state, child);
-            }
-          });
-        return;
-      }
+    if (!child) {
+      state.pendingModelSelection = undefined;
+      return;
     }
-    if (state.incognito) return;
-    if (child) {
-      this.detachChild(state);
-      void this.stopChild(state, child);
+    if (state.turnActive || !state.hasStartedChild || state.pendingModelSwitch) {
+      state.pendingModelSelection = { rawModel: model, selectionVersion };
+      return;
+    }
+    state.pendingModelSelection = undefined;
+    void this.applyPiModelSelection(state, child, model, selectionVersion);
+  }
+
+  private resolvePiModelTarget(state: PiSessionState, model: string): { provider?: string; modelId: string } {
+    const activeProvider = state.llmConfig?.provider ?? state.provider;
+    if (activeProvider && model.startsWith(`${activeProvider}/`)) {
+      return { provider: activeProvider, modelId: model.slice(activeProvider.length + 1) };
+    }
+    if (state.llmConfig?.provider && state.llmConfig.availableModels?.includes(model)) {
+      return { provider: state.llmConfig.provider, modelId: model };
+    }
+    const slash = model.indexOf('/');
+    return {
+      provider: slash > 0 ? model.slice(0, slash) : activeProvider,
+      modelId: slash > 0 ? model.slice(slash + 1) : model,
+    };
+  }
+
+  private applyPiModelSelection(
+    state: PiSessionState,
+    child: ChildProcess,
+    rawModel: string,
+    selectionVersion: number,
+  ): Promise<void> {
+    const { provider, modelId } = this.resolvePiModelTarget(state, rawModel);
+    const isLatestIntent = (): boolean =>
+      state.child === child
+      && !state.disposed
+      && (state.modelSelectionVersion ?? 0) === selectionVersion;
+    if (!provider || !modelId) {
+      if (!state.incognito && !state.turnActive && isLatestIntent()) {
+        state.modelContextWindow = undefined;
+        state.catalogContextWindows = undefined;
+        this.detachChild(state);
+        return this.stopChild(state, child);
+      }
+      return Promise.resolve();
+    }
+    const op = this.request(state, { type: PI_RPC_COMMAND.SET_MODEL, provider, modelId })
+      .then((response) => {
+        if (!isLatestIntent()) return;
+        const switched = modelInfo(response.data);
+        state.model = switched.id ?? modelId;
+        state.provider = switched.provider ?? provider;
+        this.setSessionModelContextWindow(state, state.provider, state.model, switched.contextWindow);
+        this.emitInfo(state.routeId, { model: state.model });
+        void this.syncAvailableThinkingLevels(state);
+      })
+      .catch(() => {
+        if (!state.incognito && !state.turnActive && isLatestIntent()) {
+          state.modelContextWindow = undefined;
+          state.catalogContextWindows = undefined;
+          this.detachChild(state);
+          void this.stopChild(state, child);
+        }
+      })
+      .finally(() => {
+        if (state.pendingModelSwitch !== op) return;
+        state.pendingModelSwitch = null;
+        if (
+          !state.turnActive
+          && state.hasStartedChild
+          && state.child === child
+          && !state.disposed
+          && state.pendingModelSelection
+        ) {
+          const next = state.pendingModelSelection;
+          state.pendingModelSelection = undefined;
+          void this.applyPiModelSelection(state, child, next.rawModel, next.selectionVersion);
+        }
+      });
+    state.pendingModelSwitch = op;
+    return op;
+  }
+
+  private async flushPendingModelSelection(state: PiSessionState): Promise<void> {
+    while (state.pendingModelSwitch || (state.pendingModelSelection && state.child)) {
+      if (state.pendingModelSwitch) {
+        await state.pendingModelSwitch;
+        continue;
+      }
+      const pending = state.pendingModelSelection!;
+      state.pendingModelSelection = undefined;
+      if (state.child) {
+        await this.applyPiModelSelection(state, state.child, pending.rawModel, pending.selectionVersion);
+      }
     }
   }
 
@@ -687,27 +848,28 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       }
       const models: ProviderModelInfo[] = [];
       const seen = new Set<string>();
+      const catalogContextWindows = new Map<string, number>();
       for (const entry of rawModels) {
         const record = asRecord(entry);
         const rawId = typeof record?.id === 'string' ? record.id.trim() : '';
         if (!rawId) continue;
         const provider = typeof record?.provider === 'string' ? record.provider.trim() : '';
+        const contextWindow = numeric(record?.contextWindow);
+        if (contextWindow !== undefined && contextWindow > 0) {
+          catalogContextWindows.set(modelWindowKey(provider, rawId), contextWindow);
+        }
         const id = provider && !rawId.includes('/') ? `${provider}/${rawId}` : rawId;
         if (seen.has(id)) continue;
         seen.add(id);
         const rawName = typeof record?.name === 'string' && record.name.trim() ? record.name.trim() : rawId;
         const name = provider && !rawName.startsWith(provider) ? `${provider} · ${rawName}` : rawName;
-        const contextWindow = numeric(record?.contextWindow);
-        if (contextWindow !== undefined && contextWindow > 0) {
-          this.modelContextWindows.set(id, contextWindow);
-          this.modelContextWindows.set(rawId, contextWindow);
-        }
         models.push({
           id,
           name,
           ...(record?.reasoning === true ? { supportsReasoningEffort: true } : {}),
         });
       }
+      probeState.catalogContextWindows = catalogContextWindows;
       const list: ProviderModelList = {
         models,
         ...(models.length > 0 ? { isAuthenticated: true } : {}),
@@ -746,11 +908,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
 
   private buildMemoryMcp(config: SessionConfig): PiSessionState['memoryMcp'] {
     if (config.incognito) return undefined;
-    const server = getDefaultMcpServers(config, {
-      // Pi owns the complete paginated refresh + generation proof and can
-      // therefore consume standard tools/list_changed without stale schemas.
-      toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC,
-    })[IMCODES_MEMORY_MCP_SERVER_NAME];
+    const server = getDefaultMcpServers(config)[IMCODES_MEMORY_MCP_SERVER_NAME];
     return server ? { command: server.command, args: server.args, env: server.env } : undefined;
   }
 
@@ -762,6 +920,8 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       await state.startPromise;
       return;
     }
+    state.pendingModelSelection = undefined;
+    state.pendingModelSwitch = null;
     const privacyKey = state.sessionName ?? state.routeId;
     const isPrivate = state.incognito === true;
     const executable = resolveExecutableForSpawn(resolvePiBinary());
@@ -799,6 +959,8 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       },
     ));
     state.child = child;
+    state.modelContextWindow = undefined;
+    state.catalogContextWindows = undefined;
     // Crash coverage: if the daemon dies without running teardown, the startup
     // sweep reaps this group using the registry's process-start fingerprint.
     state.agentResource = bindAgentProcessResource(state.resourceOwner ?? null, child);
@@ -854,6 +1016,8 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     this.releasePendingQuestions(state, true);
     state.child = null;
     state.startPromise = null;
+    state.pendingModelSelection = undefined;
+    state.pendingModelSwitch = null;
     const error = new Error('Pi RPC process disconnected');
     for (const pending of state.pending.values()) {
       clearTimeout(pending.timer);
@@ -1003,6 +1167,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     void this.questions.wait(sessionId, {
       timeoutMs,
       fallback: { cancelled: true },
+      toolUseId: requestId,
     }).then((outcome) => {
       if (this.pendingQuestionMeta.get(sessionId) !== meta) return;
       this.pendingQuestionMeta.delete(sessionId);
@@ -1028,15 +1193,15 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     });
   }
 
-  private request(state: PiSessionState, command: PiRpcCommand): Promise<PiRpcResponse> {
+  private request(state: PiSessionState, command: PiRpcCommand, timeoutMs = RPC_TIMEOUT_MS): Promise<PiRpcResponse> {
     const stdin = state.child?.stdin;
     if (!stdin || stdin.destroyed) return Promise.reject(new Error('Pi RPC process is unavailable'));
     const id = command.id ?? randomUUID();
     return new Promise<PiRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         state.pending.delete(id);
-        reject(new Error(`Pi RPC ${command.type} timed out after ${RPC_TIMEOUT_MS}ms`));
-      }, RPC_TIMEOUT_MS);
+        reject(new Error(`Pi RPC ${command.type} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       timer.unref?.();
       state.pending.set(id, { resolve, reject, timer });
       try {
@@ -1075,7 +1240,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       clearTimeout(pending.timer);
       state.pending.delete(frame.id!);
       if (frame.success) pending.resolve(frame);
-      else pending.reject(new Error(frame.error || `Pi RPC ${frame.command} failed`));
+      else pending.reject(new PiRpcResponseError(frame.error || `Pi RPC ${frame.command} failed`));
       return;
     }
     const event = asRecord(frame);
@@ -1141,7 +1306,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
         this.emitStatus(sessionId, state, { status: 'working', label: 'Compacting...' });
         return;
       case PI_RPC_FRAME.COMPACTION_END:
-        state.sessionSystemTextInjected = undefined;
+        this.refreshSessionSystemText(sessionId);
         if (!state.compacting) {
           if (state.turnActive) {
             this.emitStatus(sessionId, state, { status: 'working', label: null });
@@ -1179,12 +1344,21 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const text = extractTextContent(message.content);
     if (text) state.committedSegments.push(text);
     const info = modelInfo(message);
+    const prevProvider = state.provider?.trim() ?? '';
+    const prevModel = state.model?.trim() ?? '';
     // Pi assistant messages carry `model` as the model id string, whereas
     // get_state returns the full model object. Accept both authoritative shapes
     // so usage/final metadata follows provider switches made by Pi itself.
     const messageModel = typeof message.model === 'string' ? message.model : info.id;
     if (messageModel) state.model = messageModel;
     if (info.provider) state.provider = info.provider;
+    const nextProvider = state.provider?.trim() ?? '';
+    const nextModel = state.model?.trim() ?? '';
+    if (info.contextWindow !== undefined) {
+      this.setSessionModelContextWindow(state, nextProvider, nextModel, info.contextWindow);
+    } else if (nextProvider !== prevProvider || nextModel !== prevModel) {
+      state.modelContextWindow = undefined;
+    }
     this.captureUsage(state, message.usage);
     if (message.stopReason === 'error') state.terminalError = typeof message.errorMessage === 'string' ? message.errorMessage : 'Pi turn failed';
     if (message.stopReason === 'aborted') state.terminalAborted = true;
@@ -1193,10 +1367,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
   private captureUsage(state: PiSessionState, value: unknown): void {
     const usage = asRecord(value);
     if (!usage) return;
-    const contextWindow = state.model
-      ? (this.modelContextWindows.get(state.provider ? `${state.provider}/${state.model}` : state.model)
-        ?? this.modelContextWindows.get(state.model))
-      : undefined;
+    const contextWindow = this.resolveSessionModelContextWindow(state);
     const normalized = {
       ...(numeric(usage.input) !== undefined ? { input_tokens: numeric(usage.input) } : {}),
       ...(numeric(usage.output) !== undefined ? { output_tokens: numeric(usage.output) } : {}),
@@ -1249,11 +1420,41 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     for (const cb of this.completeCallbacks) cb(state.routeId, completion);
   }
 
+  private setSessionModelContextWindow(
+    state: PiSessionState,
+    provider: string | undefined,
+    modelId: string | undefined,
+    contextWindow: number | undefined,
+  ): void {
+    const rawId = modelId?.trim();
+    if (!rawId || contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+      state.modelContextWindow = undefined;
+      return;
+    }
+    state.modelContextWindow = {
+      provider: provider?.trim() ?? '',
+      modelId: rawId,
+      contextWindow,
+    };
+  }
+
+  private resolveSessionModelContextWindow(state: PiSessionState): number | undefined {
+    const rawId = state.model?.trim();
+    if (!rawId) return undefined;
+    const provider = state.provider?.trim() ?? '';
+    const snapshot = state.modelContextWindow;
+    if (snapshot && snapshot.provider === provider && snapshot.modelId === rawId) {
+      return snapshot.contextWindow;
+    }
+    return state.catalogContextWindows?.get(modelWindowKey(provider, rawId));
+  }
+
   private applyStateResponse(state: PiSessionState, value: unknown): void {
     const data = asRecord(value);
     const model = modelInfo(data?.model);
     if (model.id) state.model = model.id;
     if (model.provider) state.provider = model.provider;
+    this.setSessionModelContextWindow(state, state.provider, state.model, model.contextWindow);
     const effort = data?.thinkingLevel;
     if (isTransportEffortLevel(effort)) state.effort = effort;
     this.emitInfo(state.routeId, {

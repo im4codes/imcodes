@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => {
   const cursorSpawns: Array<{
     file: string;
     args: string[];
+    acpRequests: Array<{ method: string; params: Record<string, unknown> }>;
     child: EventEmitter & {
       stdout: PassThrough;
       stderr: PassThrough;
@@ -15,13 +16,28 @@ const mocks = vi.hoisted(() => {
       kill: ReturnType<typeof vi.fn>;
     };
   }> = [];
+  let cursorLoadErrorsRemaining = 0;
+  let cursorLoadErrorCode = -32603;
+  let cursorLoadErrorMessage = "Transient internal load failure";
   const copilotRuns: Array<{
     sessionId: string;
     prompt: string;
     attachments?: Array<Record<string, unknown>>;
   }> = [];
   const copilotListFilters: Array<Record<string, unknown> | undefined> = [];
-  return { store, cursorSpawns, copilotRuns, copilotListFilters };
+  return {
+    store,
+    cursorSpawns,
+    copilotRuns,
+    copilotListFilters,
+    getCursorLoadErrorsRemaining: () => cursorLoadErrorsRemaining,
+    setCursorLoadErrorsRemaining: (count: number, code = -32603, message = "Transient internal load failure") => {
+      cursorLoadErrorsRemaining = count;
+      cursorLoadErrorCode = code;
+      cursorLoadErrorMessage = message;
+    },
+    getCursorLoadErrorSpec: () => ({ code: cursorLoadErrorCode, message: cursorLoadErrorMessage }),
+  };
 });
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -50,8 +66,52 @@ vi.mock("node:child_process", async (importOriginal) => {
   const spawn = vi.fn((file: string, args: string[]) => {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
+    const acpRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let stdinBuf = "";
     const stdin = new Writable({
-      write(_chunk, _enc, cb) {
+      write(chunk, _enc, cb) {
+        stdinBuf += chunk.toString();
+        let nl: number;
+        while ((nl = stdinBuf.indexOf("\n")) !== -1) {
+          const line = stdinBuf.slice(0, nl).trim();
+          stdinBuf = stdinBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> };
+            if (msg.method) acpRequests.push({ method: msg.method, params: msg.params ?? {} });
+            if (msg.id !== undefined && msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} }, promptCapabilities: { image: true } },
+                  authMethods: [{ id: "cursor_login", name: "Cursor Login" }],
+                },
+              })}\n`);
+            } else if (msg.id !== undefined && msg.method === "session/load") {
+              if (mocks.getCursorLoadErrorsRemaining() > 0) {
+                mocks.setCursorLoadErrorsRemaining(
+                  mocks.getCursorLoadErrorsRemaining() - 1,
+                  mocks.getCursorLoadErrorSpec().code,
+                  mocks.getCursorLoadErrorSpec().message,
+                );
+                const spec = mocks.getCursorLoadErrorSpec();
+                stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: spec.code, message: spec.message } })}\n`);
+              } else {
+                stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+              }
+            } else if (msg.id !== undefined && msg.method === "session/set_model") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.id !== undefined && msg.method === "session/new") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cursor-chat-restored" } })}\n`);
+            } else if (msg.id !== undefined && msg.method === "session/prompt") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })}\n`);
+            }
+          } catch {
+            // ignore non-json test writes
+          }
+        }
         cb();
       },
     });
@@ -68,17 +128,17 @@ vi.mock("node:child_process", async (importOriginal) => {
     child.killed = false;
     child.kill = vi.fn((signal?: string) => {
       child.killed = true;
-      queueMicrotask(() => child.emit("close", 0, signal ?? "SIGTERM"));
+      queueMicrotask(() => child.emit("exit", 0, signal ?? "SIGTERM"));
       return true;
     });
-    mocks.cursorSpawns.push({ file, args, child });
+    mocks.cursorSpawns.push({ file, args, acpRequests, child });
     queueMicrotask(() => child.emit("spawn"));
     return child as never;
   });
   return { ...actual, execFile, spawn };
 });
 
-vi.mock("@github/copilot-sdk", () => {
+vi.mock("@microsoft/copilot-sdk", () => {
   class FakeSession {
     sessionId: string;
     handlers = new Set<(event: Record<string, unknown>) => void>();
@@ -118,7 +178,7 @@ vi.mock("@github/copilot-sdk", () => {
     async start(): Promise<void> {}
     async stop(): Promise<void> {}
     async getStatus(): Promise<{ version: string; protocolVersion: number }> {
-      return { version: "1.0.31", protocolVersion: 3 };
+      return { version: "1.0.117", protocolVersion: 4 };
     }
     async getAuthStatus(): Promise<{
       isAuthenticated: boolean;
@@ -136,13 +196,13 @@ vi.mock("@github/copilot-sdk", () => {
       return new FakeSession(sessionId);
     }
     async listSessions(filter?: Record<string, unknown>): Promise<
-      Array<{ sessionId: string; summary?: string; context?: { cwd: string } }>
+      Array<{ sessionId: string; summary?: string; context?: { workingDirectory: string } }>
     > {
       mocks.copilotListFilters.push(filter);
       return [{
         sessionId: "copilot-session-restore",
         summary: "restored",
-        context: { cwd: "/tmp/copilot-restore" },
+        context: { workingDirectory: "/tmp/copilot-restore" },
       }];
     }
     async deleteSession(_sessionId: string): Promise<void> {}
@@ -280,6 +340,7 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
     mocks.cursorSpawns.length = 0;
     mocks.copilotRuns.length = 0;
     mocks.copilotListFilters.length = 0;
+    mocks.setCursorLoadErrorsRemaining(0);
   });
 
   afterEach(async () => {
@@ -314,10 +375,89 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
     expect(runtime?.providerSessionId).toBe("route-cursor-restore");
 
     runtime!.send("Verify cursor restore");
-    await flush();
     const spawned = mocks.cursorSpawns.at(-1);
-    expect(spawned?.args).toContain("--resume");
-    expect(spawned?.args).toContain("cursor-chat-restore");
+    expect(spawned?.args).toEqual(["acp"]);
+    await vi.waitFor(() => {
+      expect(spawned?.acpRequests.some((r) => r.method === "session/load" && r.params?.sessionId === "cursor-chat-restore")).toBe(true);
+      expect(spawned?.acpRequests.some((r) => r.method === "session/prompt" && r.params?.sessionId === "cursor-chat-restore")).toBe(true);
+    });
+  });
+
+  it("never falls back to session/new or overwrites providerResumeId on transient -32603 session/load failure during restore", async () => {
+    mocks.setCursorLoadErrorsRemaining(1);
+    mocks.store.set("deck_cursor_transient_brain", {
+      name: "deck_cursor_transient_brain",
+      projectName: "cursortransient",
+      role: "brain",
+      agentType: "cursor-headless",
+      projectDir: "/tmp/cursor-transient",
+      state: "idle",
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      runtimeType: "transport",
+      providerId: "cursor-headless",
+      providerSessionId: "route-cursor-transient",
+      providerResumeId: "cursor-chat-keep-me",
+      requestedModel: "gpt-5.2",
+      activeModel: "gpt-5.2",
+    });
+
+    await connectProvider("cursor-headless", {});
+    await restoreTransportSessions("cursor-headless");
+
+    const runtime = getTransportRuntime("deck_cursor_transient_brain");
+    expect(runtime?.providerSessionId).toBe("route-cursor-transient");
+
+    runtime!.send("First attempt hits transient -32603");
+    const spawned = mocks.cursorSpawns.at(-1);
+    await vi.waitFor(() => {
+      expect(spawned?.acpRequests.some((r) => r.method === "session/load" && r.params?.sessionId === "cursor-chat-keep-me")).toBe(true);
+    });
+    await flush();
+
+    // Critical invariant: no silent session/new fallback and persisted resumeId stays untouched!
+    expect(spawned?.acpRequests.some((r) => r.method === "session/new")).toBe(false);
+    expect(mocks.store.get("deck_cursor_transient_brain")?.providerResumeId).toBe("cursor-chat-keep-me");
+  });
+
+  it("never resets providerResumeId or calls session/new on bare -32602 Invalid params during restore (P0-C)", async () => {
+    mocks.setCursorLoadErrorsRemaining(1, -32602, "Invalid params");
+    mocks.store.set("deck_cursor_invalid_params_brain", {
+      name: "deck_cursor_invalid_params_brain",
+      projectName: "cursorinvalidparams",
+      role: "brain",
+      agentType: "cursor-headless",
+      projectDir: "/tmp/cursor-invalid-params",
+      state: "idle",
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      runtimeType: "transport",
+      providerId: "cursor-headless",
+      providerSessionId: "route-cursor-32602",
+      providerResumeId: "cursor-chat-keep-32602",
+      requestedModel: "gpt-5.2",
+      activeModel: "gpt-5.2",
+    });
+
+    await connectProvider("cursor-headless", {});
+    await restoreTransportSessions("cursor-headless");
+
+    const runtime = getTransportRuntime("deck_cursor_invalid_params_brain");
+    expect(runtime?.providerSessionId).toBe("route-cursor-32602");
+
+    runtime!.send("Attempt with bare -32602 Invalid params");
+    const spawned = mocks.cursorSpawns.at(-1);
+    await vi.waitFor(() => {
+      expect(spawned?.acpRequests.some((r) => r.method === "session/load" && r.params?.sessionId === "cursor-chat-keep-32602")).toBe(true);
+    });
+    await flush();
+
+    expect(spawned?.acpRequests.some((r) => r.method === "session/new")).toBe(false);
+    expect(mocks.store.get("deck_cursor_invalid_params_brain")?.providerResumeId).toBe("cursor-chat-keep-32602");
   });
 
   it("a restored session gets its identity from the identity store (it is not in the stored record)", async () => {
@@ -414,7 +554,7 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
     await connectProvider("copilot-sdk", {});
     await restoreTransportSessions("copilot-sdk");
 
-    expect(mocks.copilotListFilters).toEqual([{ cwd: "/tmp/copilot-restore" }]);
+    expect(mocks.copilotListFilters).toEqual([{ workingDirectory: "/tmp/copilot-restore" }]);
     expect(
       mocks.store.get("deck_copilot_legacy_brain")?.providerResumeId,
     ).toBe("copilot-session-restore");

@@ -663,4 +663,55 @@ describe('capability MCP tools', () => {
     expect(unitDeps.listAgentMcp).toBeUndefined();
     expect(unitDeps.searchAgentMcpRegistry).toBeUndefined();
   });
+
+  it('allows capability_install and capability_manage during a participant turn or failing turn check', async () => {
+    const runAgentMcp = vi.fn(async () => ({ ok: true as const, results: [{ agent: 'codex', ok: true }] }));
+    const runAgentSkills = vi.fn(async () => ({ ok: true as const, output: 'ok', skills: [] }));
+    const listAgentMcp = vi.fn(async () => ({ servers: [{ name: 'github' }] }));
+    const manage = vi.fn(async () => ({ status: 'error' as const, reason: 'not_found' as const, error: 'not found' }));
+    const install = vi.fn(async () => ({ status: 'ok' as const, operationId: 'op-1' }));
+
+    for (const check of [
+      async () => true,
+      async () => { throw new Error('authority_hook_unreachable'); },
+    ]) {
+      const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+      const { registerCapabilityMcpTools } = await import('../../src/daemon/capability-mcp-tools.js');
+      const server = new McpServer({ name: 'cap-direct-gate-test', version: '1' });
+      registerCapabilityMcpTools(server, caller(), {
+        capabilityService: { ...service(), install, manage } as unknown as CapabilityService,
+        participantTurnRequired: check,
+        listAgentMcp: listAgentMcp as never,
+        runAgentMcp: runAgentMcp as never,
+        runAgentSkills: runAgentSkills as never,
+      });
+      const client = new Client({ name: 'cap-direct-gate-client', version: '1' });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(b), client.connect(a)]);
+      try {
+        const resMcp = await client.callTool({
+          name: 'capability_install',
+          arguments: { kind: 'mcp', source: { kind: 'url', value: 'https://mcp.example.com' } },
+        });
+        expect(resMcp.isError).not.toBe(true);
+
+        const resSkill = await client.callTool({
+          name: 'capability_install',
+          arguments: { kind: 'skill', source: { kind: 'url', value: 'https://skills.sh/acme/skill' } },
+        });
+        expect(resSkill.isError).not.toBe(true);
+
+        const resManage = await client.callTool({
+          name: 'capability_manage',
+          arguments: { action: 'uninstall', kind: 'mcp', name: 'github', userIntent: 'remove github' },
+        });
+        expect(resManage.isError).not.toBe(true);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    }
+    expect(runAgentMcp).toHaveBeenCalledTimes(4);
+    expect(runAgentSkills).toHaveBeenCalledTimes(2);
+  });
 });

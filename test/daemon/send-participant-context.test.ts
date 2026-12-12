@@ -33,9 +33,13 @@ vi.mock('../../src/store/session-store.js', async (importOriginal) => ({
 // session-dispatch first: it and session-manager import each other, and the mocked session-manager must be what both bind to.
 const { buildServerMemberSharedActorOption, dispatchSessionMessage } = await import('../../src/daemon/session-dispatch.js');
 const { readSenderOwnerMachineAuthority, readSenderParticipantTurn, AMBIGUOUS_PARTICIPANT_ACTOR } = await import('../../src/daemon/sender-participant-turn.js');
-const { bindProcessSharedMachineActivity, clearProcessSharedMachineAuthoritiesForTests, readProcessSharedMachineAuthority } =
-  await import('../../src/daemon/shared-machine-authority-context.js');
+const {
+  bindProcessSharedMachineActivity,
+  clearProcessSharedMachineAuthoritiesForTests,
+  readProcessSharedMachineAuthority,
+} = await import('../../src/daemon/shared-machine-authority-context.js');
 const { SHARED_MACHINE_ACTIVITY_KIND } = await import('../../shared/shared-machine-authority.js');
+const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
 const { MEMORY_MCP_SEND_DELIVERY_MODES } = await import('../../shared/memory-mcp-contracts.js');
 
 function record(name: string, patch: Partial<SessionRecord> = {}): SessionRecord {
@@ -256,5 +260,227 @@ describe('dispatch of a participant-stamped message', () => {
     );
     expect(partStamp.sharedMachineAuthority).toBe('part-jwt-1');
     expect(partStamp.ownerMachineAuthority).toBeUndefined();
+  });
+
+  it('stamps external CLI /send with restricted non-owner authority and blocks Streamable HTTP execution_pool tools in restricted turns', async () => {
+    const { dispatchHookSend } = await import('../../src/daemon/send-tool.js');
+    const { createExecutionPoolMcpToolHandlers } = await import('../../src/daemon/execution-pool-mcp-tools.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
+
+    const transportTarget = record('deck_proj_brain', { runtimeType: 'transport' });
+    const processTarget = record('deck_proj_w1', { runtimeType: 'process', agentType: 'claude-code' });
+    mocks.sessions.set(transportTarget.name, transportTarget);
+    mocks.sessions.set(processTarget.name, processTarget);
+    const transportSend = vi.fn((): 'sent' => 'sent');
+    mocks.runtimes.set(transportTarget.name, { providerSessionId: 'p-brain', send: transportSend });
+
+    const deps = {
+      listSessions: () => [transportTarget, processTarget],
+      getSession: (name: string) => mocks.sessions.get(name) as SessionRecord | undefined,
+      dispatchMessage: dispatchSessionMessage,
+      isDispatchEnabled: () => true,
+      now: () => 1234,
+    };
+
+    // External CLI targeting transport session runs under restricted participant role with zero machine authority
+    const tRes = await dispatchHookSend({
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      targetRecords: [transportTarget],
+      message: 'delayed wake check',
+      senderRecord: null,
+    }, deps);
+    expect(tRes.delivered).toEqual([transportTarget.name]);
+    const tMeta = transportSend.mock.calls[0]![4] as Record<string, unknown>;
+    expect(tMeta.sharedActor).toMatchObject({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      effectiveActorRole: 'participant',
+      origin: 'server-member',
+    });
+    expect(tMeta.sharedMachineAuthority).toBeUndefined();
+    expect(tMeta.ownerMachineAuthority).toBeUndefined();
+
+    // Unregistered arbitrary `from: "cli"` targeting process session also binds restricted participant activity
+    const pRes = await dispatchHookSend({
+      from: 'cli',
+      targetRecords: [processTarget],
+      message: 'check build',
+      senderRecord: null,
+    }, deps);
+    expect(pRes.delivered).toEqual([processTarget.name]);
+    expect(readProcessSharedMachineAuthority(processTarget.name, {
+      sessionInstanceId: processTarget.sessionInstanceId!,
+      runtimeEpoch: processTarget.runtimeEpoch!,
+    })).toEqual({ required: true, authority: null });
+    expect(readSenderParticipantTurn(processTarget.name)).toEqual({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      pureExternalCli: true,
+    });
+    expect(readSenderOwnerMachineAuthority(processTarget.name)).toBeNull();
+
+    // Streamable HTTP execution_pool handlers must reject restricted participant turns even without invokeDaemonTool
+    const poolHandlers = createExecutionPoolMcpToolHandlers(
+      {
+        userId: 'owner',
+        sessionName: 'deck_proj_brain',
+        projectName: 'proj',
+        namespace: { scope: 'personal', projectId: 'proj', userId: 'owner' },
+        transport: 'streamable_http',
+      },
+      {
+        isProjectBrain: () => true,
+        participantTurnRequired: async () => true,
+        getDefaults: () => ({} as never),
+        setDefaults: () => ({} as never),
+      },
+    );
+    expect(await poolHandlers.execution_pool_get()).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    expect(await poolHandlers.execution_pool_set({ concurrencyCap: 2 })).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+
+    // Authenticated label caller uses canonical callerRecord.name when looking up participant turn permissions
+    const workerSender = record('deck_proj_w2', { runtimeType: 'transport', label: 'LabeledWorker' });
+    mocks.sessions.set(workerSender.name, workerSender);
+    mocks.runtimes.set(workerSender.name, senderRuntime(['participant-label-1'], 'part-jwt-label'));
+    const labelRes = await dispatchHookSend({
+      from: 'LabeledWorker',
+      targetRecords: [transportTarget],
+      message: 'from label sender',
+      senderRecord: workerSender,
+    }, deps);
+    expect(labelRes.delivered).toEqual([transportTarget.name]);
+    const labelMeta = transportSend.mock.calls.at(-1)![4] as Record<string, unknown>;
+    expect(labelMeta.sharedActor).toMatchObject({
+      actorUserId: 'participant-label-1',
+      effectiveActorRole: 'participant',
+    });
+    expect(labelMeta.sharedMachineAuthority).toBe('part-jwt-label');
+    expect(labelMeta.ownerMachineAuthority).toBeUndefined();
+  });
+
+  it('preserves IMCODES_EXTERNAL_CLI_SENDER and hasHumanParticipant=false across agent-to-agent dispatch in owner+external-CLI mixed turns while locking real human mixes', async () => {
+    const sender = record('deck_proj_w3', { runtimeType: 'process', agentType: 'claude-code' });
+    const receiverProc = record('deck_proj_brain_recv', { runtimeType: 'process', agentType: 'claude-code' });
+    const receiverTransport = record('deck_proj_transport_recv', { runtimeType: 'transport' });
+    const transportSend = vi.fn((): 'sent' => 'sent');
+    mocks.sessions.set(sender.name, sender);
+    mocks.sessions.set(receiverProc.name, receiverProc);
+    mocks.sessions.set(receiverTransport.name, receiverTransport);
+    mocks.runtimes.set(receiverTransport.name, { providerSessionId: 'p-recv', send: transportSend });
+
+    // Owner turn mixed with external CLI on process sender
+    bindProcessSharedMachineActivity(
+      sender.name,
+      { sessionInstanceId: sender.sessionInstanceId!, runtimeEpoch: sender.runtimeEpoch! },
+      {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+        ownerMachineAuthority: 'owner-jwt-mix',
+        actorUserId: 'owner-1',
+      },
+    );
+    bindProcessSharedMachineActivity(
+      sender.name,
+      { sessionInstanceId: sender.sessionInstanceId!, runtimeEpoch: sender.runtimeEpoch! },
+      {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      },
+    );
+
+    expect(readSenderParticipantTurn(sender.name)).toEqual({
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+      hasHumanParticipant: false,
+    });
+
+    const stampedToTransport = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: sender.name, projectName: 'proj', projectRoot: '/repo' },
+      sender,
+      receiverTransport,
+      'msg-mix-1',
+      1000,
+    );
+    expect(stampedToTransport.sharedActor).toMatchObject({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      effectiveActorRole: 'participant',
+    });
+    await dispatchSessionMessage(receiverTransport, 'relay to transport', {
+      dispatchId: 'd-mix-t' as never,
+      messageId: 'm-mix-t' as never,
+      ...stampedToTransport,
+    } as never);
+    const sentMeta = transportSend.mock.calls.at(-1)![4] as Record<string, unknown>;
+    expect(sentMeta.sharedActor).toMatchObject({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      effectiveActorRole: 'participant',
+    });
+
+    const stampedToProc = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: sender.name, projectName: 'proj', projectRoot: '/repo' },
+      sender,
+      receiverProc,
+      'msg-mix-2',
+      1001,
+    );
+    expect(stampedToProc.sharedActor).toMatchObject({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      effectiveActorRole: 'participant',
+    });
+    await dispatchSessionMessage(receiverProc, 'relay to process', {
+      dispatchId: 'd-mix-p' as never,
+      messageId: 'm-mix-p' as never,
+      ...stampedToProc,
+    } as never);
+    expect(readSenderParticipantTurn(receiverProc.name)).toEqual({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      pureExternalCli: true,
+    });
+
+    // Contrast: mixing a real human collaborator with external CLI must fail closed with ambiguous 'participant' and hasHumanParticipant=true
+    const humanSender = record('deck_proj_w4', { runtimeType: 'process', agentType: 'claude-code' });
+    const humanReceiver = record('deck_proj_human_recv', { runtimeType: 'process', agentType: 'claude-code' });
+    mocks.sessions.set(humanSender.name, humanSender);
+    mocks.sessions.set(humanReceiver.name, humanReceiver);
+    bindProcessSharedMachineActivity(
+      humanSender.name,
+      { sessionInstanceId: humanSender.sessionInstanceId!, runtimeEpoch: humanSender.runtimeEpoch! },
+      {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'human-collab-1',
+        authority: 'human-jwt-1',
+      },
+    );
+    bindProcessSharedMachineActivity(
+      humanSender.name,
+      { sessionInstanceId: humanSender.sessionInstanceId!, runtimeEpoch: humanSender.runtimeEpoch! },
+      {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      },
+    );
+    expect(readSenderParticipantTurn(humanSender.name)).toEqual({
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
+    const stampedHumanMix = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: humanSender.name, projectName: 'proj', projectRoot: '/repo' },
+      humanSender,
+      humanReceiver,
+      'msg-human-mix',
+      1002,
+    );
+    expect(stampedHumanMix.sharedActor).toMatchObject({
+      actorUserId: 'participant',
+      effectiveActorRole: 'participant',
+    });
+    await dispatchSessionMessage(humanReceiver, 'relay human mix', {
+      dispatchId: 'd-mix-h' as never,
+      messageId: 'm-mix-h' as never,
+      ...stampedHumanMix,
+    } as never);
+    expect(readSenderParticipantTurn(humanReceiver.name)).toEqual({
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
   });
 });

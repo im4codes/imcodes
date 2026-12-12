@@ -425,4 +425,56 @@ describe('ChatView attachment download', () => {
     resolvePicker({ canceled: false, handleId: 'h-reentry', name: 'report.pdf' });
     await waitFor(() => expect(downloadAttachmentToCenter).toHaveBeenCalledTimes(1));
   });
+
+  it('renders live metadata #N:(path) attachments consistently with historical compact badges (icon, #N index, basename, full-path title) while preserving opaque handles', async () => {
+    const fullPath = '/home/k/.imcodes/uploads/d75527e9c455adc3300dc90ac97c6e59/ScreenRecording_12-12-2026 04-32-07_1.mp4';
+    const events = [
+      makeEvent({
+        type: 'user.message',
+        payload: {
+          text: `#1:(${fullPath})`,
+          attachments: [{
+            id: 'd75527e9c455adc3300dc90ac97c6e59',
+            originalName: 'ScreenRecording_12-12-2026 04-32-07_1.mp4',
+            daemonPath: fullPath,
+            mime: 'video/mp4',
+            size: 20480,
+          }],
+        },
+      }),
+      makeEvent({
+        type: 'user.message',
+        payload: {
+          text: `#1:(${fullPath})`,
+        },
+      }),
+    ];
+
+    const { container } = render(<ChatView events={events} loading={false} serverId="srv-1" sessionId="deck_main" />);
+    const bubbles = Array.from(container.querySelectorAll('.chat-user.chat-user-origin-user'));
+    expect(bubbles).toHaveLength(2);
+
+    const [liveBubble, histBubble] = bubbles;
+    for (const bubble of [liveBubble, histBubble]) {
+      const badge = bubble.querySelector('.chat-path-actions-badge');
+      expect(badge).toBeTruthy();
+      expect(badge?.querySelector('.chat-path-badge-icon [data-file-icon="video"]')).toBeTruthy();
+      expect(badge?.querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+      const link = badge?.querySelector('.chat-path-link');
+      expect(link?.textContent).toContain('ScreenRecording_12-12-2026 04-32-07_1.mp4');
+      expect(link?.getAttribute('title')).toBe(fullPath);
+      expect(bubble.querySelector('[data-copy-text]')?.getAttribute('data-copy-text')).toBe(`#1:(${fullPath})`);
+      expect(bubble.textContent).not.toContain('/home/k/.imcodes/uploads');
+    }
+
+    const liveButtons = Array.from(liveBubble.querySelectorAll('.chat-attachment-row button'));
+    fireEvent.click(liveButtons[0]);
+    await waitFor(() => expect(previewAttachment).toHaveBeenCalledWith(
+      'srv-1', 'd75527e9c455adc3300dc90ac97c6e59', 'deck_main',
+    ));
+    fireEvent.click(liveButtons[1]);
+    await waitFor(() => expect(downloadAttachmentToCenter).toHaveBeenCalledWith(
+      'srv-1', 'd75527e9c455adc3300dc90ac97c6e59', 'ScreenRecording_12-12-2026 04-32-07_1.mp4', 'deck_main', null,
+    ));
+  });
 });

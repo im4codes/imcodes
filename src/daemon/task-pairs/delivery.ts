@@ -16,6 +16,13 @@ import { getSession } from '../../store/session-store.js';
 import { timelineEmitter } from '../timeline-emitter.js';
 import { getTransportRuntime } from '../../agent/session-manager.js';
 import { dispatchSessionMessage, type SessionDispatchActorOption } from '../session-dispatch.js';
+import {
+  AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
+  markTreeSessionActive,
+  markTreeSessionIdleIfInactive,
+  readActiveTreeAuthorityForSession,
+} from '../shared-machine-authority-context.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { createSendDispatchId, type SendMessageId } from '../../../shared/send-message-id.js';
 import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../../shared/memory-mcp-contracts.js';
 import type { SharedActorEnvelope } from '../../../shared/tab-sharing.js';
@@ -78,6 +85,14 @@ export function resetTaskPairDeliveryInFlightForTests(): void {
   inFlightTaskPairMessages.clear();
 }
 
+export function hasInFlightTaskPairMessageForSession(sessionName: string): boolean {
+  const prefix = `${sessionName}\u0000`;
+  for (const key of inFlightTaskPairMessages) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 function buildTaskPairParticipantActor(
   target: string,
   actorUserId: string,
@@ -116,6 +131,29 @@ function buildTaskPairParticipantActor(
   };
 }
 
+function resolveLiveTreeActorUserId(
+  liveTree: NonNullable<ReturnType<typeof readActiveTreeAuthorityForSession>>,
+  resolved: ReturnType<ReturnType<typeof getTaskPairStore>['getPrivateAuthorityForDelivery']>,
+): string {
+  const resolvedHasRealHuman = Boolean(
+    resolved?.kind === 'participant' && resolved.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER,
+  );
+  if (resolvedHasRealHuman && resolved?.kind === 'participant') {
+    return (liveTree.actorUserId && liveTree.actorUserId !== AMBIGUOUS_TREE_PARTICIPANT_ACTOR
+      && liveTree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER)
+      ? liveTree.actorUserId
+      : resolved.actorUserId;
+  }
+  if (
+    liveTree.hasHumanParticipant === false
+    || liveTree.pureExternalCli === true
+    || liveTree.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+  ) {
+    return IMCODES_EXTERNAL_CLI_SENDER;
+  }
+  return liveTree.actorUserId || AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
+}
+
 function resolveTaskPairDeliveryAuthority(
   target: string,
   taskId: string,
@@ -124,10 +162,59 @@ function resolveTaskPairDeliveryAuthority(
   actionId: string,
   now: number,
 ): SessionDispatchActorOption | undefined {
+  const liveTree = readActiveTreeAuthorityForSession(target);
   const resolved = getTaskPairStore().getPrivateAuthorityForDelivery(target, taskId, bindings, authorityBindings);
-  if (!resolved) return undefined;
+  const blockLiveTreeAsParticipant = Boolean(
+    liveTree
+    && (
+      (liveTree.kind === 'participant' && !liveTree.authority)
+      || (liveTree.kind === 'mixed' && !(liveTree.hasHumanParticipant === false && resolved?.kind === 'owner'))
+    ),
+  );
+  if (blockLiveTreeAsParticipant && liveTree) {
+    return {
+      sharedActor: buildTaskPairParticipantActor(
+        target,
+        resolveLiveTreeActorUserId(liveTree, resolved),
+        actionId,
+        now,
+      ),
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+    };
+  }
+  if (liveTree?.kind === 'participant') {
+    const actorUserId = resolveLiveTreeActorUserId(liveTree, resolved);
+    if (
+      resolved && (
+        resolved.kind === 'owner'
+        || (resolved.actorUserId && liveTree.actorUserId && resolved.actorUserId !== liveTree.actorUserId)
+      )
+    ) {
+      return {
+        sharedActor: buildTaskPairParticipantActor(target, actorUserId, actionId, now),
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+      };
+    }
+    return {
+      sharedActor: buildTaskPairParticipantActor(target, actorUserId, actionId, now),
+      ...(liveTree.authority ? { sharedMachineAuthority: liveTree.authority } : {}),
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+    };
+  }
+  if (!resolved) {
+    return liveTree?.kind === 'owner' && liveTree.authority
+      ? { ownerMachineAuthority: liveTree.authority }
+      : undefined;
+  }
   if (resolved.kind === 'owner') {
-    return { ownerMachineAuthority: resolved.authority };
+    const authority = liveTree?.kind === 'owner' && liveTree.authority ? liveTree.authority : resolved.authority;
+    return { ownerMachineAuthority: authority };
+  }
+  if (liveTree?.kind === 'owner') {
+    return {
+      sharedActor: buildTaskPairParticipantActor(target, resolved.actorUserId, actionId, now),
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+    };
   }
   return {
     sharedActor: buildTaskPairParticipantActor(target, resolved.actorUserId, actionId, now),
@@ -221,6 +308,7 @@ async function deliverTaskPairMessage(
   // reconnect even though no duplicate transport send occurred.
   if (hasPendingTaskPairMessage(target, taskId, reason, dedupeScope)) return 'skipped_pending';
   inFlightTaskPairMessages.add(dedupeKey);
+  markTreeSessionActive(target);
   try {
     timelineEmitter.emit(target, 'user.message', {
       text,
@@ -249,5 +337,6 @@ async function deliverTaskPairMessage(
     return 'failed';
   } finally {
     inFlightTaskPairMessages.delete(dedupeKey);
+    markTreeSessionIdleIfInactive(target);
   }
 }

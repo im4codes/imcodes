@@ -3,6 +3,8 @@ import { mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_MSG,
+  REMOTE_DESKTOP_TERMINAL_REASON,
   isRemoteDesktopMessageType,
 } from '../../shared/remote-desktop.js';
 import { isRemoteDesktopFeatureEnabled } from '../../shared/remote-desktop-feature.js';
@@ -77,6 +79,7 @@ function workerExecutablePath(root: string): string {
 export interface RemoteDesktopWorkerLike extends RemoteDesktopCommandTarget {
   close(): void;
   activeConnections?(): readonly unknown[];
+  hasTrackedSessions?(): boolean;
 }
 
 export interface DaemonRemoteDesktopDeps {
@@ -129,6 +132,8 @@ export class DaemonRemoteDesktop {
   private installing: Promise<void> | null = null;
   private installingLoginScreen: Promise<void> | null = null;
   private pendingAutoUpdate = false;
+  private prepareInFlight = 0;
+  private upgradeCommitFenceDepth = 0;
 
   constructor(private readonly deps: DaemonRemoteDesktopDeps) {
     this.platform = deps.platform ?? process.platform;
@@ -136,6 +141,18 @@ export class DaemonRemoteDesktop {
     this.root = deps.root ?? daemonRemoteDesktopRoot();
     this.trustedSignerSha256 = deps.trustedSignerSha256 ?? REMOTE_DESKTOP_COMPILED_SIGNER_SHA256;
     this.artifact = this.supported() ? this.resolveArtifact() : null;
+  }
+
+  /** Synchronously fence new RD PREPARE admissions during final upgrade handoff. */
+  tryAcquireUpgradeCommitFence(): (() => void) | null {
+    if (this.hasActiveConnections()) return null;
+    this.upgradeCommitFenceDepth += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.upgradeCommitFenceDepth = Math.max(0, this.upgradeCommitFenceDepth - 1);
+    };
   }
 
   /** Whether this host could serve remote control at all. */
@@ -201,15 +218,37 @@ export class DaemonRemoteDesktop {
       return true;
     }
     if (typeof message.type !== 'string' || !isRemoteDesktopMessageType(message.type)) return false;
+    const isPrepare = message.type === REMOTE_DESKTOP_MSG.PREPARE;
+    if (isPrepare && this.upgradeCommitFenceDepth > 0) {
+      if (
+        typeof message.requestId === 'string'
+        && typeof message.sessionId === 'string'
+        && typeof message.capability === 'string'
+      ) {
+        this.deps.send({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          capability: message.capability,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE,
+        });
+      }
+      return true;
+    }
     const host = this.host ?? this.startHost();
-    await dispatchRemoteDesktopCommand({
-      message,
-      enabled: host !== null,
-      // `enabled: false` short-circuits before the target is consulted, so the
-      // placeholder below is never reached with a missing worker.
-      target: host ?? { handle: async () => false },
-      send: (reply) => this.deps.send(reply),
-    });
+    if (isPrepare) this.prepareInFlight += 1;
+    try {
+      await dispatchRemoteDesktopCommand({
+        message,
+        enabled: host !== null,
+        // `enabled: false` short-circuits before the target is consulted, so the
+        // placeholder below is never reached with a missing worker.
+        target: host ?? { handle: async () => false },
+        send: (reply) => this.deps.send(reply),
+      });
+    } finally {
+      if (isPrepare) this.prepareInFlight -= 1;
+    }
     if (this.pendingAutoUpdate && !this.workerBusy()) void this.install({ checkLatest: true });
     return true;
   }
@@ -377,12 +416,18 @@ export class DaemonRemoteDesktop {
     }
   }
 
-  private workerBusy(): boolean {
+  hasActiveConnections(): boolean {
     try {
+      if (this.prepareInFlight > 0) return true;
       if (!this.host) return false;
+      if (this.host.hasTrackedSessions?.()) return true;
       if (!this.host.activeConnections) return true;
       return this.host.activeConnections().length > 0;
     } catch { return true; }
+  }
+
+  private workerBusy(): boolean {
+    return this.hasActiveConnections();
   }
 
   /**

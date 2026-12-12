@@ -706,4 +706,295 @@ describe('AtPicker', () => {
     rerender(pickerWithQuery('src/index'));
     expect(screen.queryByText('agents')).toBeNull();
   });
+
+  it('renders semantic <button type="button"> back buttons that prevent blur and return to chooser across all 6 sub-categories', async () => {
+    const { container } = render(pickerWithQuery('', { serverId: 'srv1' }));
+    // chooser has 6 options: [files(0), team(1), agents(2), aliases(3), skills(4), machines(5)]
+    const categories: Array<{ idx: number; expectedBackHighlightIdx: number }> = [
+      { idx: 0, expectedBackHighlightIdx: 0 }, // files
+      { idx: 1, expectedBackHighlightIdx: 1 }, // team
+      { idx: 2, expectedBackHighlightIdx: 0 }, // agents
+      { idx: 3, expectedBackHighlightIdx: 3 }, // aliases
+      { idx: 4, expectedBackHighlightIdx: 4 }, // skills
+      { idx: 5, expectedBackHighlightIdx: 5 }, // machines
+    ];
+
+    for (const { idx, expectedBackHighlightIdx } of categories) {
+      const chooserOptions = container.querySelectorAll('[role="listbox"] > [role="option"]');
+      expect(chooserOptions).toHaveLength(6);
+      fireEvent.click(chooserOptions[idx] as HTMLElement);
+      await flush();
+
+      const backBtn = container.querySelector('button[type="button"]') as HTMLButtonElement | null;
+      expect(backBtn).not.toBeNull();
+      expect(backBtn?.textContent).toContain('← back');
+      expect(backBtn?.closest('[role="listbox"]')).toBeNull();
+
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      backBtn!.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+
+      fireEvent.click(backBtn!);
+      const restoredOptions = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+      expect(restoredOptions).toHaveLength(6);
+      expect(restoredOptions[expectedBackHighlightIdx]?.getAttribute('aria-selected')).toBe('true');
+      expect(restoredOptions[expectedBackHighlightIdx]?.getAttribute('data-hl')).toBe('true');
+    }
+  });
+
+  it('exposes valid role="listbox", role="option", and aria-selected across chooser, files, team, skills, agents, and empty states', async () => {
+    listAgentSkillsMock.mockResolvedValue([
+      { name: 'writer', description: 'Concise prose', source: 'team/skills' },
+      { name: 'reviewer', description: 'Code review', source: 'team/skills' },
+    ]);
+
+    let wsHandler: ((msg: unknown) => void) | null = null;
+    const sent: Array<Record<string, unknown>> = [];
+    const wsClient = {
+      connected: true,
+      send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); }),
+      onMessage: vi.fn((cb: (msg: unknown) => void) => {
+        wsHandler = cb;
+        return () => { wsHandler = null; };
+      }),
+    };
+
+    const { container, rerender } = render(
+      <AtPicker
+        query=""
+        sessions={[
+          { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
+          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_worker2', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onSelectSkill={vi.fn()}
+        onLaunchTeam={vi.fn()}
+        onClose={vi.fn()}
+        visible
+      />,
+    );
+
+    // 1. Chooser: role="listbox" with ArrowDown/ArrowUp updating aria-selected
+    const chooserListbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(chooserListbox).not.toBeNull();
+    let options = Array.from(chooserListbox.querySelectorAll('[role="option"]'));
+    expect(options).toHaveLength(6);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false', 'false', 'false', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowUp' });
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false']);
+
+    // 2. Team: listbox wraps only combo options (not back button or footer hint)
+    fireEvent.click(options[1] as HTMLElement);
+    const teamListbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(teamListbox).not.toBeNull();
+    expect(teamListbox.querySelector('button')).toBeNull();
+    const teamOptions = Array.from(teamListbox.querySelectorAll('[role="option"]'));
+    expect(teamOptions.length).toBeGreaterThan(1);
+    expect(teamOptions[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(teamOptions[1]?.getAttribute('aria-selected')).toBe('false');
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(teamOptions[0]?.getAttribute('aria-selected')).toBe('false');
+    expect(teamOptions[1]?.getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(container.querySelector('button[type="button"]') as HTMLButtonElement);
+
+    // 3. Agents: listbox options track aria-selected and keep disabled self row aria-disabled="true" + aria-selected="false"
+    options = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+    fireEvent.click(options[2] as HTMLElement);
+    const agentListbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    const agentOptions = Array.from(agentListbox.querySelectorAll('[role="option"]'));
+    expect(agentOptions).toHaveLength(3);
+    expect(agentOptions[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(agentOptions[1]?.getAttribute('aria-selected')).toBe('false');
+    expect(agentOptions[2]?.getAttribute('aria-disabled')).toBe('true');
+    expect(agentOptions[2]?.getAttribute('aria-selected')).toBe('false');
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(agentOptions[0]?.getAttribute('aria-selected')).toBe('false');
+    expect(agentOptions[1]?.getAttribute('aria-selected')).toBe('true');
+    expect(agentOptions[2]?.getAttribute('aria-selected')).toBe('false');
+    fireEvent.click(container.querySelector('button[type="button"]') as HTMLButtonElement);
+
+    // 4. Skills: listbox options track aria-selected
+    options = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+    fireEvent.click(options[4] as HTMLElement);
+    await flush();
+    const skillListbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    const skillOptions = Array.from(skillListbox.querySelectorAll('[role="option"]'));
+    expect(skillOptions).toHaveLength(2);
+    expect(skillOptions.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(skillOptions.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true']);
+    fireEvent.click(container.querySelector('button[type="button"]') as HTMLButtonElement);
+
+    // 5. Empty states must NOT receive role="option" (aliases, machines, agents-empty, files-empty)
+    options = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+    fireEvent.click(options[3] as HTMLElement); // aliases empty
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(0);
+    expect(screen.getByText('empty').getAttribute('role')).toBeNull();
+    fireEvent.click(container.querySelector('button[type="button"]') as HTMLButtonElement);
+
+    options = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+    fireEvent.click(options[5] as HTMLElement); // machines empty
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(0);
+    expect(screen.getByText('empty').getAttribute('role')).toBeNull();
+    fireEvent.click(container.querySelector('button[type="button"]') as HTMLButtonElement);
+
+    // 6. Files: empty placeholder has no role="option"; results render inside role="listbox" with aria-selected
+    rerender(
+      <AtPicker
+        query="app"
+        sessions={[]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+        visible
+      />,
+    );
+    expect(screen.getByText('no_files_found').getAttribute('role')).toBeNull();
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(0);
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    const reqId = sent.at(-1)?.requestId;
+    act(() => {
+      wsHandler?.({
+        type: 'file.search_response',
+        requestId: reqId,
+        results: ['src/app.tsx', 'src/App.css'],
+      });
+    });
+
+    const fileOptions = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
+    expect(fileOptions).toHaveLength(2);
+    expect(fileOptions.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(fileOptions.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true']);
+  });
+
+  it('allows focused Back button Enter/Space activation and Tab traversal without selecting populated options across files, team, agents, and skills', async () => {
+    listAgentSkillsMock.mockResolvedValue([
+      { name: 'writer', description: 'Concise prose', source: 'team/skills' },
+    ]);
+
+    let wsHandler: ((msg: unknown) => void) | null = null;
+    const sent: Array<Record<string, unknown>> = [];
+    const wsClient = {
+      connected: true,
+      send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); }),
+      onMessage: vi.fn((cb: (msg: unknown) => void) => {
+        wsHandler = cb;
+        return () => { wsHandler = null; };
+      }),
+    };
+    const onSelectFile = vi.fn();
+    const onSelectDelegateAgent = vi.fn();
+    const onSelectSkill = vi.fn();
+    const onLaunchTeam = vi.fn();
+    const onClose = vi.fn();
+
+    const { container, rerender } = render(
+      <AtPicker
+        query=""
+        sessions={[
+          { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
+          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={onSelectFile}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={onSelectDelegateAgent}
+        onSelectSkill={onSelectSkill}
+        onLaunchTeam={onLaunchTeam}
+        onClose={onClose}
+        visible
+      />,
+    );
+
+    const assertFocusedBackPreservesKeys = (expectedReturnCategory?: string) => {
+      const backBtn = container.querySelector('button[type="button"][data-at-picker-back="true"]') as HTMLButtonElement;
+      expect(backBtn).not.toBeNull();
+      backBtn.focus();
+      expect(document.activeElement).toBe(backBtn);
+
+      for (const key of ['Enter', ' ', 'Tab', 'ArrowDown']) {
+        const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        backBtn.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      expect(onSelectFile).not.toHaveBeenCalled();
+      expect(onSelectDelegateAgent).not.toHaveBeenCalled();
+      expect(onSelectSkill).not.toHaveBeenCalled();
+      expect(onLaunchTeam).not.toHaveBeenCalled();
+
+      fireEvent.click(backBtn);
+      expect(container.querySelectorAll('[role="listbox"] > [role="option"]')).toHaveLength(6);
+      if (expectedReturnCategory) {
+        expect(container.querySelector('[data-hl="true"]')?.textContent).toContain(expectedReturnCategory);
+      }
+    };
+
+    // 1. Populated Agents
+    fireEvent.click(screen.getByText('agents'));
+    expect(screen.getByText('worker1')).toBeDefined();
+    assertFocusedBackPreservesKeys('files');
+
+    // 2. Populated Team
+    fireEvent.click(screen.getByText('team'));
+    assertFocusedBackPreservesKeys('team');
+
+    // 3. Populated Skills
+    fireEvent.click(screen.getAllByText('category')[1]);
+    await flush();
+    expect(screen.getByText('writer')).toBeDefined();
+    assertFocusedBackPreservesKeys('category');
+
+    // 4. Populated Files
+    rerender(
+      <AtPicker
+        query="app"
+        sessions={[]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={onSelectFile}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={onSelectDelegateAgent}
+        onSelectSkill={onSelectSkill}
+        onLaunchTeam={onLaunchTeam}
+        onClose={onClose}
+        visible
+      />,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    const reqId = sent.at(-1)?.requestId;
+    act(() => {
+      wsHandler?.({
+        type: 'file.search_response',
+        requestId: reqId,
+        results: ['src/app.tsx'],
+      });
+    });
+    expect(screen.getByText('app.tsx')).toBeDefined();
+    assertFocusedBackPreservesKeys('files');
+  });
 });

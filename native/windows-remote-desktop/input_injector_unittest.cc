@@ -382,6 +382,285 @@ TEST(InputArbiterTest, CopyShortcutAlwaysReleasesControlAndC) {
   EXPECT_NE(dispatched[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
 }
 
+TEST(InputArbiterTest, PasteShortcutLiftsHeldShiftsWithoutReleasingHeldControl) {
+  RecordingInput recording;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) {
+    return recording.Send(count, values, size);
+  });
+
+  // Clean keyboard emits pure Ctrl+V down/up.
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(recording.events.size(), 4u);
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_rshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_RSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_v = static_cast<WORD>(
+      MapVirtualKeyW('V', MAPVK_VK_TO_VSC_EX));
+  EXPECT_EQ(recording.events[0].ki.wScan, scan_ctrl);
+  EXPECT_EQ(recording.events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[1].ki.wScan, scan_v);
+  EXPECT_EQ(recording.events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[2].ki.wScan, scan_v);
+  EXPECT_NE(recording.events[2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[3].ki.wScan, scan_ctrl);
+  EXPECT_NE(recording.events[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  // When controller holds ControlLeft + ShiftLeft + ShiftRight across
+  // Ctrl+Shift+V paste, PasteShortcut lifts both Shifts around KeyV while
+  // keeping ControlLeft down, restores both Shifts afterward, and leaves
+  // subsequent controller releases clean.
+  recording.events.clear();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ControlLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 3), 7, "ShiftRight", true),
+            common::InputResult::kApplied);
+  const std::size_t before_paste = recording.events.size();
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(recording.events.size(), before_paste + 6u);
+  // ShiftLeft UP, ShiftRight UP, KeyV DOWN, KeyV UP, ShiftRight DOWN, ShiftLeft DOWN
+  EXPECT_EQ(recording.events[before_paste + 0].ki.wScan, scan_lshift);
+  EXPECT_NE(recording.events[before_paste + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 1].ki.wScan, scan_rshift);
+  EXPECT_NE(recording.events[before_paste + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 2].ki.wScan, scan_v);
+  EXPECT_EQ(recording.events[before_paste + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 3].ki.wScan, scan_v);
+  EXPECT_NE(recording.events[before_paste + 3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 4].ki.wScan, scan_rshift);
+  EXPECT_EQ(recording.events[before_paste + 4].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 5].ki.wScan, scan_lshift);
+  EXPECT_EQ(recording.events[before_paste + 5].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  const std::size_t before_release = recording.events.size();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 4), 7, "ShiftRight", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 5), 7, "ShiftLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 6), 7, "ControlLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(recording.events.size(), before_release + 3u);
+  EXPECT_EQ(recording.events[before_release + 0].ki.wScan, scan_rshift);
+  EXPECT_NE(recording.events[before_release + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_release + 1].ki.wScan, scan_lshift);
+  EXPECT_NE(recording.events[before_release + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_release + 2].ki.wScan, scan_ctrl);
+  EXPECT_NE(recording.events[before_release + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
+TEST(InputArbiterTest, PasteShortcutLiftFailureRollsBackWithoutPendingRelease) {
+  std::size_t dispatch_count = 0;
+  std::size_t fail_on_dispatch = 0;
+  std::vector<INPUT> events;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) -> UINT {
+    EXPECT_EQ(size, static_cast<int>(sizeof(INPUT)));
+    ++dispatch_count;
+    if (fail_on_dispatch != 0 && dispatch_count == fail_on_dispatch) {
+      return 0;
+    }
+    events.insert(events.end(), values, values + count);
+    return count;
+  });
+
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_rshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_RSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_a = static_cast<WORD>(
+      MapVirtualKeyW('A', MAPVK_VK_TO_VSC_EX));
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ControlLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 3), 7, "ShiftRight", true),
+            common::InputResult::kApplied);
+  events.clear();
+
+  // Fail the second temporary modifier UP (ShiftRight UP) while ShiftLeft UP
+  // succeeds: ShiftLeft must roll back DOWN, ShiftRight must NOT enter
+  // pending_key_releases_ while still owned by peer-a, and RetryPendingReleases
+  // must stay a no-op with all 3 modifiers intact for subsequent keys.
+  fail_on_dispatch = dispatch_count + 2;
+  EXPECT_FALSE(input.PasteShortcut("clipboard-owner"));
+  EXPECT_TRUE(input.RetryPendingReleases());
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[0].ki.wScan, scan_lshift);
+  EXPECT_NE(events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[1].ki.wScan, scan_lshift);
+  EXPECT_EQ(events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  const std::size_t before_key_a = events.size();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 4), 7, "KeyA", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 5), 7, "KeyA", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(events.size(), before_key_a + 2u);
+  EXPECT_EQ(events[before_key_a + 0].ki.wScan, scan_a);
+  EXPECT_EQ(events[before_key_a + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[before_key_a + 1].ki.wScan, scan_a);
+  EXPECT_NE(events[before_key_a + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  const std::size_t before_release = events.size();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 6), 7, "ShiftRight", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 7), 7, "ShiftLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 8), 7, "ControlLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(events.size(), before_release + 3u);
+  EXPECT_EQ(events[before_release + 0].ki.wScan, scan_rshift);
+  EXPECT_NE(events[before_release + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[before_release + 1].ki.wScan, scan_lshift);
+  EXPECT_NE(events[before_release + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[before_release + 2].ki.wScan, scan_ctrl);
+  EXPECT_NE(events[before_release + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
+TEST(InputArbiterTest, PasteShortcutRestoreFailureResyncsLedgerAndOsState) {
+  std::size_t dispatch_count = 0;
+  std::size_t fail_on_dispatch = 0;
+  std::vector<INPUT> events;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) -> UINT {
+    EXPECT_EQ(size, static_cast<int>(sizeof(INPUT)));
+    ++dispatch_count;
+    if (fail_on_dispatch != 0 && dispatch_count == fail_on_dispatch) {
+      return 0;
+    }
+    events.insert(events.end(), values, values + count);
+    return count;
+  });
+
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_rshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_RSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_v = static_cast<WORD>(
+      MapVirtualKeyW('V', MAPVK_VK_TO_VSC_EX));
+  const WORD scan_a = static_cast<WORD>(
+      MapVirtualKeyW('A', MAPVK_VK_TO_VSC_EX));
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ControlLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 3), 7, "ShiftRight", true),
+            common::InputResult::kApplied);
+  events.clear();
+
+  // Fail the second restore DOWN (ShiftLeft DOWN) after ShiftLeft UP (1),
+  // ShiftRight UP (2), KeyV DOWN (3), KeyV UP (4), ShiftRight DOWN (5).
+  // Fail-closed ReleaseAll must release ShiftRight + ControlLeft cleanly and
+  // clear InputLedger so delayed releases do not emit stray KEYUPs and a fresh
+  // ShiftLeft press emits ShiftLeft DOWN again.
+  fail_on_dispatch = dispatch_count + 6;
+  EXPECT_FALSE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(events.size(), 7u);
+  EXPECT_EQ(events[0].ki.wScan, scan_lshift);
+  EXPECT_NE(events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[1].ki.wScan, scan_rshift);
+  EXPECT_NE(events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[2].ki.wScan, scan_v);
+  EXPECT_EQ(events[2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[3].ki.wScan, scan_v);
+  EXPECT_NE(events[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[4].ki.wScan, scan_rshift);
+  EXPECT_EQ(events[4].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[5].ki.wScan, scan_ctrl);
+  EXPECT_NE(events[5].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[6].ki.wScan, scan_rshift);
+  EXPECT_NE(events[6].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  const std::size_t before_stale_ups = events.size();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 4), 7, "ShiftRight", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 5), 7, "ShiftLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 6), 7, "ControlLeft", false),
+            common::InputResult::kApplied);
+  EXPECT_EQ(events.size(), before_stale_ups);
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 7), 7, "KeyA", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 8), 7, "KeyA", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(events.size(), before_stale_ups + 2u);
+  EXPECT_EQ(events[before_stale_ups + 0].ki.wScan, scan_a);
+  EXPECT_EQ(events[before_stale_ups + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[before_stale_ups + 1].ki.wScan, scan_a);
+  EXPECT_NE(events[before_stale_ups + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 9), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 10), 7, "ShiftLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(events.size(), before_stale_ups + 4u);
+  EXPECT_EQ(events[before_stale_ups + 2].ki.wScan, scan_lshift);
+  EXPECT_EQ(events[before_stale_ups + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[before_stale_ups + 3].ki.wScan, scan_lshift);
+  EXPECT_NE(events[before_stale_ups + 3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
+TEST(InputArbiterTest,
+     PasteShortcutFailsClosedWhileConflictingModifierReleaseIsPending) {
+  std::size_t dispatch_count = 0;
+  std::set<std::size_t> fail_dispatches;
+  std::vector<INPUT> events;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) -> UINT {
+    EXPECT_EQ(size, static_cast<int>(sizeof(INPUT)));
+    ++dispatch_count;
+    if (fail_dispatches.contains(dispatch_count)) {
+      return 0;
+    }
+    events.insert(events.end(), values, values + count);
+    return count;
+  });
+
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_v = static_cast<WORD>(
+      MapVirtualKeyW('V', MAPVK_VK_TO_VSC_EX));
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  // First ShiftLeft UP fails -> ShiftLeft stays physically held and enters
+  // pending_key_releases_.
+  fail_dispatches = {2, 3};
+  EXPECT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", false),
+            common::InputResult::kAdapterFailure);
+  events.clear();
+
+  // Entry retry on dispatch 3 ALSO fails: PasteShortcut must fail closed
+  // WITHOUT sending ControlLeft or KeyV (no corrupted Ctrl+Shift+V chord).
+  EXPECT_FALSE(input.PasteShortcut("clipboard-owner"));
+  EXPECT_TRUE(events.empty());
+
+  // Once the pending ShiftLeft UP retry succeeds on the next PasteShortcut,
+  // ShiftLeft UP runs first and is followed by a clean Ctrl+V down/up chord.
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(events.size(), 5u);
+  EXPECT_EQ(events[0].ki.wScan, scan_lshift);
+  EXPECT_NE(events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[1].ki.wScan, scan_ctrl);
+  EXPECT_EQ(events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[2].ki.wScan, scan_v);
+  EXPECT_EQ(events[2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[3].ki.wScan, scan_v);
+  EXPECT_NE(events[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[4].ki.wScan, scan_ctrl);
+  EXPECT_NE(events[4].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
 TEST(InputArbiterTest, EncodesTextAsBoundedUnicodeInputPairs) {
   RecordingInput recording;
   InputArbiter input([&](UINT count, LPINPUT values, int size) {

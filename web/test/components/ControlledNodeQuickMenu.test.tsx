@@ -9,22 +9,27 @@ import type { MachineListItem } from '../../src/api/machines.js';
 
 const refetch = vi.fn(async (): Promise<MachineListItem[] | null> => null);
 let machines: MachineListItem[] = [];
+let machinesError: unknown | null = null;
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
-vi.mock('../../src/hooks/useMachines.js', () => ({
-  useMachines: () => ({
-    machines,
-    filtered: machines,
-    loaded: true,
-    loading: false,
-    error: null,
-    stale: false,
-    refetch,
-  }),
-}));
+vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../../src/hooks/useMachines.js')>();
+  return {
+    ...orig,
+    useMachines: () => ({
+      machines,
+      filtered: machines,
+      loaded: true,
+      loading: false,
+      error: machinesError,
+      stale: machinesError != null,
+      refetch,
+    }),
+  };
+});
 
 import { ControlledNodeQuickMenu } from '../../src/components/ControlledNodeQuickMenu.js';
 import { ControlledNodeMachineMenu } from '../../src/components/ControlledNodeMachineMenu.js';
@@ -35,6 +40,7 @@ import { resetRemoteDesktopWindowNoticeForTests } from '../../src/remote-desktop
 afterEach(() => {
   cleanup();
   machines = [];
+  machinesError = null;
   vi.clearAllMocks();
   localStorage.clear();
 });
@@ -85,8 +91,13 @@ describe('ControlledNodeQuickMenu', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
     expect(refetch).toHaveBeenCalledTimes(1);
     expect(await screen.findByText('Desktop One')).toBeTruthy();
-    expect(screen.getByText('Offline Two')).toBeTruthy();
+    expect(screen.queryByText('Offline Two')).toBeNull();
     expect(screen.getByText('Linux Three')).toBeTruthy();
+    expect(screen.getByTestId('controlled-node-quick-status-online').getAttribute('aria-pressed')).toBe('true');
+
+    // Switching to All reveals offline machines as disabled rows.
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-all'));
+    expect(screen.getByText('Offline Two')).toBeTruthy();
 
     // The whole row is the control; the only other per-row button is the
     // "open in a new window" one on its right (checked in its own test).
@@ -134,6 +145,8 @@ describe('ControlledNodeQuickMenu', () => {
     const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
     fireEvent.click(trigger);
     await screen.findByText('Desktop One');
+    expect(screen.queryByText('Offline Two')).toBeNull();
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-all'));
 
     const buttons = screen.getAllByRole('menuitem', { name: 'remote_desktop.open_new_window' });
     expect(buttons).toHaveLength(2);
@@ -177,7 +190,9 @@ describe('ControlledNodeQuickMenu', () => {
 
     expect(screen.queryByRole('menuitem', { name: 'remote_desktop.open_new_window' })).toBeNull();
     expect(screen.getByRole('menuitem', { name: 'remote_desktop.wall_short_title' })).toBeTruthy();
+    expect(screen.queryByText('Offline Two')).toBeNull();
 
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-all'));
     const rows = screen.getAllByRole('menuitem').filter((item) => item.classList.contains('controlled-node-quick-row'));
     expect(rows).toHaveLength(2);
     fireEvent.click(rows[0]!);
@@ -524,5 +539,360 @@ describe('ControlledNodeQuickMenu group tabs', () => {
     expect(onConnectById).toHaveBeenCalledWith();
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     openSpy.mockRestore();
+  });
+});
+
+describe('ControlledNodeQuickMenu search box', () => {
+  it('filters machines by displayName, nodeId, refName, and remark, updates count, clears, and resets on close', async () => {
+    machines = [
+      node({
+        serverId: 's-1',
+        nodeId: '8435862698',
+        refName: 'linping-edge',
+        displayName: 'Linping Win',
+        remark: 'GPU Cluster',
+      }),
+      node({
+        serverId: 's-2',
+        nodeId: '9988776655',
+        refName: 'office-mac',
+        displayName: 'Studio Mac',
+        remark: 'Build host',
+      }),
+      node({
+        serverId: 's-3',
+        nodeId: '1122334455',
+        refName: 'backup-box',
+        displayName: 'Backup Node',
+      }),
+    ];
+
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
+    fireEvent.click(trigger);
+
+    const menu = await screen.findByRole('menu');
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' }) as HTMLInputElement;
+    const countBadge = () => menu.querySelector('.controlled-node-quick-count')?.textContent;
+
+    expect(searchInput.value).toBe('');
+    expect(countBadge()).toBe('3');
+    expect(screen.queryByRole('button', { name: 'controlled_nodes.search_clear' })).toBeNull();
+
+    // Filter by remark
+    fireEvent.input(searchInput, { target: { value: 'gpu' } });
+    await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(screen.getByText('Linping Win')).toBeTruthy();
+    expect(screen.queryByText('Studio Mac')).toBeNull();
+
+    // Clear button shows while non-empty; clicking clears, focuses search input, and restores count
+    const clearBtn = screen.getByRole('button', { name: 'controlled_nodes.search_clear' });
+    fireEvent.click(clearBtn);
+    await waitFor(() => expect(countBadge()).toBe('3'));
+    expect(searchInput.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+    expect(screen.queryByRole('button', { name: 'controlled_nodes.search_clear' })).toBeNull();
+
+    // Filter by nodeId and refName
+    fireEvent.input(searchInput, { target: { value: '998877' } });
+    await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(screen.getByText('Studio Mac')).toBeTruthy();
+
+    fireEvent.input(searchInput, { target: { value: 'backup-box' } });
+    await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(screen.getByText('Backup Node')).toBeTruthy();
+
+    // Zero matches show no_matching_machines without error state
+    fireEvent.input(searchInput, { target: { value: 'no-such-host-xyz' } });
+    await waitFor(() => expect(countBadge()).toBe('0'));
+    const emptyState = menu.querySelector('.controlled-node-quick-state');
+    expect(emptyState?.textContent).toBe('controlled_nodes.no_matching_machines');
+    expect(emptyState?.classList.contains('is-error')).toBe(false);
+
+    // Close & reopen resets searchQuery
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    fireEvent.click(trigger);
+    const reopenedInput = await screen.findByRole('searchbox', { name: 'controlled_nodes.search_placeholder' }) as HTMLInputElement;
+    expect(reopenedInput.value).toBe('');
+    expect(screen.getByRole('menu').querySelector('.controlled-node-quick-count')?.textContent).toBe('3');
+  });
+
+  it('composes search with MachineGroupTabs and navigates from search box to filtered machine rows on ArrowDown', async () => {
+    machines = [
+      node({ serverId: 'own-1', nodeId: '1000000001', refName: 'alpha-own', displayName: 'Alpha Own', accessRole: 'owner', teamIds: ['t-ops'], teamNames: ['Ops'] }),
+      node({ serverId: 'own-2', nodeId: '1000000002', refName: 'beta-own', displayName: 'Beta Own', accessRole: 'owner' }),
+      node({ serverId: 'shared-1', nodeId: '1000000003', refName: 'alpha-shared', displayName: 'Alpha Shared', accessRole: 'viewer', teamIds: ['t-ops'], teamNames: ['Ops'] }),
+    ];
+
+    const onSelect = vi.fn();
+    render(
+      <ControlledNodeQuickMenu
+        onOpenRemoteDesktop={onSelect}
+        onOpenRemoteDesktopWall={() => {}}
+        onConnectById={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+    const menu = await screen.findByRole('menu');
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+
+    // Default group is "direct" (own-1 + own-2); typing "alpha" searches across groups:
+    // Alpha Own (in direct, first, unbadged) + Alpha Shared (in Ops, second, badged).
+    fireEvent.input(searchInput, { target: { value: 'alpha' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('2'));
+    const directRows = Array.from(menu.querySelectorAll('.controlled-node-quick-list .controlled-node-quick-row'));
+    expect(directRows[0]?.textContent).toContain('Alpha Own');
+    expect(directRows[0]?.classList.contains('is-other-group')).toBe(false);
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-1"]')).toBeNull();
+    expect(directRows[1]?.textContent).toContain('Alpha Shared');
+    expect(directRows[1]?.classList.contains('is-other-group')).toBe(true);
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')?.textContent).toBe('Ops');
+
+    // Searching "beta" from Ops group (where own-2 does not live) still surfaces Beta Own badged as other-group.
+    fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-t-ops"]') as HTMLButtonElement);
+    fireEvent.input(searchInput, { target: { value: 'beta' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1'));
+    expect(screen.getByText('Beta Own')).toBeTruthy();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-2"]')?.textContent).toBe('controlled_nodes.group_direct');
+
+    // Switching back to "alpha" under Ops group shows Alpha Own + Alpha Shared with NO other-group badges.
+    fireEvent.input(searchInput, { target: { value: 'alpha' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('2'));
+    expect(screen.getByText('Alpha Own')).toBeTruthy();
+    expect(screen.getByText('Alpha Shared')).toBeTruthy();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-1"]')).toBeNull();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')).toBeNull();
+
+    // ArrowDown from search input focuses first machine row in .controlled-node-quick-list (not header titleAction!)
+    searchInput.focus();
+    expect(document.activeElement).toBe(searchInput);
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' });
+    const firstListRow = menu.querySelector('.controlled-node-quick-list .controlled-node-quick-row');
+    expect(document.activeElement).toBe(firstListRow);
+
+    // Escape closes menu cleanly even while search input was used
+    searchInput.focus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  });
+
+  it('keeps empty search behavior safe when no machines exist', async () => {
+    machines = [];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+    const menu = await screen.findByRole('menu');
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+    expect(menu.querySelector('.controlled-node-quick-state')?.textContent).toBe('controlled_nodes.empty');
+    fireEvent.input(searchInput, { target: { value: 'abc' } });
+    expect(menu.querySelector('.controlled-node-quick-state')?.textContent).toBe('controlled_nodes.empty');
+    expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0');
+  });
+
+  it('shows no_matching_machines without error banner when cached machines exist but background refetch failed', async () => {
+    machines = [
+      node({ serverId: 's-1', nodeId: '8435862698', refName: 'cached-box', displayName: 'Cached Box' }),
+    ];
+    machinesError = new Error('network timeout');
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+    const menu = await screen.findByRole('menu');
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+    expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1');
+    expect(menu.querySelector('.controlled-node-quick-state.is-error')).toBeNull();
+
+    // Non-matching search over stale cache must display no_matching_machines (no error banner)
+    fireEvent.input(searchInput, { target: { value: 'missing-host' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0'));
+    const stateEl = menu.querySelector('.controlled-node-quick-state');
+    expect(stateEl?.textContent).toBe('controlled_nodes.no_matching_machines');
+    expect(stateEl?.classList.contains('is-error')).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('still shows the error banner when error occurs with empty cache', async () => {
+    machines = [];
+    machinesError = new Error('offline');
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('controlled_nodes.refresh_error');
+    expect(alert.classList.contains('is-error')).toBe(true);
+  });
+});
+
+describe('ControlledNodeQuickMenu status filter', () => {
+  it('defaults to online-only, switches between Online/Offline/All with groups and search, and resets on reopen', async () => {
+    machines = [
+      node({ serverId: 'on-direct', displayName: 'Online Direct', online: true, teamIds: [], teamNames: [] }),
+      node({ serverId: 'off-direct', displayName: 'Offline Direct', online: false, teamIds: [], teamNames: [] }),
+      node({
+        serverId: 'on-ops',
+        displayName: 'Online Ops',
+        online: true,
+        accessRole: 'participant',
+        teamIds: ['t-ops'],
+        teamNames: ['Ops'],
+      }),
+      node({
+        serverId: 'off-ops',
+        displayName: 'Offline Ops',
+        online: false,
+        accessRole: 'participant',
+        teamIds: ['t-ops'],
+        teamNames: ['Ops'],
+      }),
+    ];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+
+    const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
+    fireEvent.click(trigger);
+
+    const menu = await screen.findByRole('menu');
+    const onlineBtn = screen.getByTestId('controlled-node-quick-status-online');
+    const offlineBtn = screen.getByTestId('controlled-node-quick-status-offline');
+    const allBtn = screen.getByTestId('controlled-node-quick-status-all');
+    const countBadge = () => menu.querySelector('.controlled-node-quick-count')?.textContent;
+    const statusPillCounts = () => ({
+      online: onlineBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+      offline: offlineBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+      all: allBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+    });
+
+    // Defaults to Online inside default group (Direct); pill counts reflect full Direct group scope
+    expect(onlineBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(offlineBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(allBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(countBadge()).toBe('1');
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
+    expect(screen.getByText('Online Direct')).toBeTruthy();
+    expect(screen.queryByText('Offline Direct')).toBeNull();
+
+    // Switch to Offline (still scoped to Direct group): pill counts stay invariant across status tabs
+    fireEvent.click(offlineBtn);
+    await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
+    expect(offlineBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('Offline Direct')).toBeTruthy();
+    expect(screen.queryByText('Online Direct')).toBeNull();
+
+    // Search across groups while in Offline filter: pill counts update to matched scope
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+    fireEvent.input(searchInput, { target: { value: 'Ops' } });
+    await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
+    expect(screen.getByText('Offline Ops')).toBeTruthy();
+    expect(screen.queryByText('Online Ops')).toBeNull();
+
+    // Search with zero matches -> all three pills show 0 cleanly
+    fireEvent.input(searchInput, { target: { value: 'no-such-node' } });
+    await waitFor(() => expect(countBadge()).toBe('0'));
+    expect(statusPillCounts()).toEqual({ online: '0', offline: '0', all: '0' });
+
+    // Restore Ops search and switch to All -> shows both Online Ops and Offline Ops, counts stay 1/1/2
+    fireEvent.input(searchInput, { target: { value: 'Ops' } });
+    fireEvent.click(allBtn);
+    await waitFor(() => expect(countBadge()).toBe('2'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
+    expect(screen.getByText('Online Ops')).toBeTruthy();
+    expect(screen.getByText('Offline Ops')).toBeTruthy();
+
+    // Clear search and pick Ops tab -> still in All mode showing both Ops nodes
+    fireEvent.input(searchInput, { target: { value: '' } });
+    fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-t-ops"]') as HTMLButtonElement);
+    await waitFor(() => expect(countBadge()).toBe('2'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
+    expect(screen.getByText('Online Ops')).toBeTruthy();
+    expect(screen.getByText('Offline Ops')).toBeTruthy();
+
+    // Switch to All group tab -> pill counts aggregate across Direct + Ops (2 online + 2 offline = 4 all)
+    fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-all"]') as HTMLButtonElement);
+    await waitFor(() => expect(countBadge()).toBe('4'));
+    expect(statusPillCounts()).toEqual({ online: '2', offline: '2', all: '4' });
+
+    // Close and reopen -> resets statusFilter back to default Online
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    fireEvent.click(trigger);
+    await screen.findByRole('menu');
+    expect(screen.getByTestId('controlled-node-quick-status-online').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('Online Ops')).toBeTruthy();
+    expect(screen.queryByText('Offline Ops')).toBeNull();
+  });
+
+  it('shows 0/0/0 status counts on empty machine list and all-online / all-offline boundaries', async () => {
+    machines = [];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+
+    const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
+    fireEvent.click(trigger);
+    await screen.findByRole('menu');
+
+    const pillCount = (status: 'online' | 'offline' | 'all') =>
+      screen.getByTestId(`controlled-node-quick-status-${status}`)
+        .querySelector('.controlled-nodes-filter-pill-count')?.textContent;
+
+    expect(pillCount('online')).toBe('0');
+    expect(pillCount('offline')).toBe('0');
+    expect(pillCount('all')).toBe('0');
+
+    // All online: offline count is 0 while online == all
+    machines = [
+      node({ serverId: 'on-1', displayName: 'Online One', online: true }),
+      node({ serverId: 'on-2', displayName: 'Online Two', online: true }),
+    ];
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    fireEvent.click(trigger);
+    await screen.findByRole('menu');
+    expect(pillCount('online')).toBe('2');
+    expect(pillCount('offline')).toBe('0');
+    expect(pillCount('all')).toBe('2');
+  });
+
+  it('shows empty filter state when all machines are offline, reveals them on Offline/All, and keeps Arrow/Escape navigation working', async () => {
+    machines = [
+      node({ serverId: 'off-1', displayName: 'Offline Only 1', online: false }),
+      node({ serverId: 'off-2', displayName: 'Offline Only 2', online: false }),
+    ];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+
+    const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
+    fireEvent.click(trigger);
+    const menu = await screen.findByRole('menu');
+
+    // Empty under default Online filter without hiding status pills
+    expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0');
+    expect(menu.querySelector('.controlled-node-quick-state')?.textContent).toBe('controlled_nodes.no_matching_machines');
+    expect(screen.getByTestId('controlled-node-quick-status-online').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('0');
+    expect(screen.getByTestId('controlled-node-quick-status-offline').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('2');
+    expect(screen.getByTestId('controlled-node-quick-status-all').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('2');
+
+    // Switching to Offline reveals both machines
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-offline'));
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('2'));
+    expect(screen.getByText('Offline Only 1')).toBeTruthy();
+    expect(screen.getByText('Offline Only 2')).toBeTruthy();
+
+    // Keyboard navigation from search input still targets list menuitems and Escape closes cleanly
+    machines = [
+      node({ serverId: 'on-1', displayName: 'Online Nav 1', online: true }),
+      node({ serverId: 'off-1', displayName: 'Offline Only 1', online: false }),
+    ];
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-online'));
+    await waitFor(() => expect(screen.getByText('Online Nav 1')).toBeTruthy());
+
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+    searchInput.focus();
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' });
+    const firstRow = menu.querySelector('.controlled-node-quick-list .controlled-node-quick-row');
+    expect(document.activeElement).toBe(firstRow);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(document.activeElement).toBe(trigger);
   });
 });

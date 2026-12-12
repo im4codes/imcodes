@@ -12,7 +12,10 @@ import {
   NATIVE_HOST_EVENT,
   applyNativePlatformClasses,
   getPcAppBridge,
+  isAndroidDevice,
+  isConstrainedMobileRuntime,
   isDesignedForIpadMac,
+  isMobilePhone,
   isNativeMacDesktop,
   isPcAppDesktop,
   isPcAppInlineVoiceSupported,
@@ -179,6 +182,12 @@ describe('native platform detection and uniform UI scaling', () => {
     expect(appDelegate).toContain('"native-1x"');
     expect(appDelegate).toContain('"designed-for-ipad"');
     expect(appDelegate).toContain('"none"');
+    expect(appDelegate).toContain('applicationDidReceiveMemoryWarning');
+    expect(appDelegate).toContain('WKWebsiteDataTypeMemoryCache');
+    expect(appDelegate).toContain("CustomEvent('imcodes:memory-warning')");
+    expect(appDelegate).toContain('WebContentNavigationProxy');
+    expect(appDelegate).toContain('webViewWebContentProcessDidTerminate');
+    expect(appDelegate).toContain('WebContentTerminationTracker');
 
     const otaStart = appDelegate.indexOf('private static let nativeBundledBuildIdKey');
     expect(otaStart).toBeGreaterThan(0);
@@ -369,5 +378,223 @@ describe('native platform detection and uniform UI scaling', () => {
         updater: { quitAndInstall: async () => true },
       },
     })).toBe(false);
+  });
+
+  it('accurately identifies mobile phones while strictly excluding desktop browsers, PC App, Mac Catalyst, Designed-for-iPad Mac, iPads, and tablets', () => {
+    // Mobile phones (iPhone, iPod, Android phone)
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)', maxTouchPoints: 5 },
+      innerWidth: 390,
+    })).toBe(true);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => false, getPlatform: () => 'web' },
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 },
+      innerWidth: 390,
+    })).toBe(true);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'iPod', userAgent: 'Mozilla/5.0 (iPod touch; CPU iPhone OS 14_0 like Mac OS X)', maxTouchPoints: 5 },
+      innerWidth: 320,
+    })).toBe(true);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 },
+      innerWidth: 360,
+    })).toBe(true);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => false, getPlatform: () => 'web' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36', maxTouchPoints: 5 },
+      innerWidth: 393,
+    })).toBe(true);
+
+    // Desktop browsers (including narrow width)
+    expect(isMobilePhone({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' },
+      innerWidth: 1440,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' },
+      innerWidth: 360,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0' },
+      innerWidth: 1920,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0' },
+      innerWidth: 1200,
+    })).toBe(false);
+
+    // Electron PC App (even at narrow width)
+    expect(isMobilePhone({
+      pcApp: { isElectron: true, platform: 'darwin' },
+      innerWidth: 1200,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      pcApp: { isElectron: true, platform: 'darwin' },
+      innerWidth: 360,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      pcApp: { isElectron: true, platform: 'win32' },
+      innerWidth: 360,
+    })).toBe(false);
+
+    // Designed-for-iPad Mac and Mac Catalyst
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', maxTouchPoints: 0 },
+      nativeHost: { isMacDesktop: true, scaleMode: 'designed-for-ipad' },
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', maxTouchPoints: 0 },
+      nativeHost: { isMacDesktop: true, scaleMode: 'native-1x' },
+    })).toBe(false);
+
+    // iPad / iPadOS (Safari, desktop-mode, Capacitor)
+    expect(isMobilePhone({
+      navigator: { platform: 'iPad', userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)', maxTouchPoints: 5 },
+      innerWidth: 1024,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/604.1', maxTouchPoints: 5 },
+      innerWidth: 1024,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      navigator: { platform: 'iPad', userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)', maxTouchPoints: 5 },
+      innerWidth: 834,
+    })).toBe(false);
+
+    // Capacitor desktop mode iPad in 500px narrow window must remain false (tablet, not phone)
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      nativeHost: { isMacDesktop: false },
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', maxTouchPoints: 5 },
+      innerWidth: 500,
+    })).toBe(false);
+
+    // Android tablet
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 },
+      innerWidth: 900,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'Linux aarch64', userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 Chrome/130.0 Safari/537.36', maxTouchPoints: 5 },
+      innerWidth: 1200,
+    })).toBe(false);
+
+    expect(isMobilePhone({
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14; Tablet) AppleWebKit/537.36', maxTouchPoints: 5 },
+    })).toBe(false);
+
+    // Android UA carrying both Tablet and Mobile tokens on 900px tablet must remain false
+    expect(isMobilePhone({
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14; Tablet) AppleWebKit/537.36 Mobile Safari/537.36', maxTouchPoints: 5 },
+      innerWidth: 900,
+    })).toBe(false);
+
+    // Synthetic Capacitor fallback without explicit UA tokens
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      innerWidth: 375,
+    })).toBe(true);
+
+    expect(isMobilePhone({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
+      innerWidth: 1024,
+    })).toBe(false);
+  });
+
+  it('detects Android native and Android browsers while excluding iOS, Mac, and desktop platforms', () => {
+    expect(isAndroidDevice({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)' },
+    })).toBe(true);
+
+    expect(isAndroidDevice({
+      navigator: {
+        platform: 'Linux armv8l',
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+      },
+    })).toBe(true);
+
+    expect(isAndroidDevice({
+      capacitor: nativeIos,
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' },
+    })).toBe(false);
+
+    expect(isAndroidDevice({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+    })).toBe(false);
+
+    expect(isAndroidDevice({
+      navigator: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      pcApp: { platform: 'win32', isElectron: true },
+    })).toBe(false);
+  });
+
+  it('detects constrained native mobile runtimes while excluding desktop, Electron, and Mac Catalyst/Designed-for-iPad', () => {
+    const html = document.createElement('html');
+    expect(isConstrainedMobileRuntime(env({
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', maxTouchPoints: 5 },
+      matchMedia: () => ({ matches: false }),
+    }), html)).toBe(true);
+
+    expect(isConstrainedMobileRuntime({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 },
+    }, html)).toBe(true);
+
+    // Mac Catalyst / Designed-for-iPad must remain false
+    expect(isConstrainedMobileRuntime(env({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 },
+      nativeHost: { isMacDesktop: true, pageZoomApplied: true, scaleMode: 'native-page-zoom' },
+    }), html)).toBe(false);
+
+    // Electron PC App and plain web browsers must remain false
+    expect(isConstrainedMobileRuntime({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 Electron/45.3.3' },
+      pcApp: { platform: 'darwin', isElectron: true },
+    }, html)).toBe(false);
+    expect(isConstrainedMobileRuntime({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' },
+    }, html)).toBe(false);
+
+    // Synthetic data-native-platform="ios" without native-mac-desktop is constrained mobile; with native-mac-desktop is false
+    html.setAttribute('data-native-platform', 'ios');
+    expect(isConstrainedMobileRuntime({ navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' } }, html)).toBe(true);
+    html.classList.add(IOS_MAC_DESKTOP_CLASS);
+    expect(isConstrainedMobileRuntime({ navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' } }, html)).toBe(false);
+  });
+
+  it('separates SceneDelegate/AppDelegate routine background trim from true handleMemoryWarning()', () => {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const sceneDelegate = readFileSync(resolve(dir, '../ios/App/App/SceneDelegate.swift'), 'utf8');
+    const appDelegate = readFileSync(resolve(dir, '../ios/App/App/AppDelegate.swift'), 'utf8');
+    expect(sceneDelegate).toMatch(/func sceneDidEnterBackground[\s\S]*AppDelegate\.shared\?\.handleSceneDidEnterBackground\(\)/);
+    expect(appDelegate).toMatch(/func applicationDidEnterBackground[\s\S]*handleSceneDidEnterBackground\(\)/);
+    const bgFnMatch = appDelegate.match(/func handleSceneDidEnterBackground\(\)[\s\S]*?\n    \}/);
+    expect(bgFnMatch?.[0]).toBeTruthy();
+    expect(bgFnMatch?.[0]).toContain("imcodes:background-trim");
+    expect(bgFnMatch?.[0]).not.toContain('handleMemoryWarning()');
+    expect(appDelegate).toMatch(/func applicationDidReceiveMemoryWarning[\s\S]*handleMemoryWarning\(\)/);
+    expect(appDelegate).toContain('URLCache.shared.removeAllCachedResponses()');
+    expect(appDelegate).toContain('WKWebsiteDataTypeMemoryCache');
+    expect(appDelegate).toContain("imcodes:memory-warning");
   });
 });

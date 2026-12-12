@@ -1462,7 +1462,11 @@ describe('FileBrowser', () => {
       } as unknown as ServerMessage);
     });
 
-    await waitFor(() => expect(view.container.textContent).toContain(MINIMAL_DOCX_TEXT), { timeout: 5000 });
+    await waitFor(() => {
+      const frame = view.container.querySelector('iframe[data-testid="docx-preview-frame"]');
+      expect(frame?.getAttribute('sandbox')).toBe('');
+      expect(frame?.getAttribute('srcdoc')).toContain(MINIMAL_DOCX_TEXT);
+    }, { timeout: 5000 });
 
     // Bytes came over the authenticated chunked URL, never back through the WS.
     const downloadCall = fetchMock.mock.calls.find(([callUrl]) => {
@@ -1692,7 +1696,7 @@ describe('FileBrowser', () => {
   it('multi-select: onConfirm receives all checked paths', async () => {
     const onConfirm = vi.fn();
     const { ws, respond } = makeWsFactory();
-    const { getByText } = render(
+    const { getByText, container } = render(
       <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath="/home/user" onConfirm={onConfirm} />,
     );
 
@@ -1709,7 +1713,10 @@ describe('FileBrowser', () => {
     fireEvent.click(getCheckbox('a.ts'));
     fireEvent.click(getCheckbox('b.ts'));
 
-    fireEvent.click(getByText('Insert 2'));
+    const confirmBtn = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+    expect(confirmBtn.getAttribute('aria-label')).toBe('Insert 2');
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')?.textContent).toBe('2');
+    fireEvent.click(confirmBtn);
     expect(onConfirm).toHaveBeenCalledWith(
       expect.arrayContaining(['/home/user/a.ts', '/home/user/b.ts']),
     );
@@ -1747,40 +1754,75 @@ describe('FileBrowser', () => {
     expect(factory.fsListDir).toHaveBeenLastCalledWith(longSegmentPath, true, false);
   });
 
-  it('copies the current directory path from the footer next to Select', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    const currentPath = '/home/user/some-extremely-long-folder-name-that-would-dominate-mobile/project';
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    });
+  it('omits the bottom footer in panel mode and copies path via icon button beside Quote', async () => {
+    vi.useFakeTimers();
+    try {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      const currentPath = '/home/user/some-extremely-long-folder-name-that-would-dominate-mobile/project';
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      const { ws, respond } = makeWsFactory();
+      const { container } = render(
+        <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath={currentPath} onConfirm={vi.fn()} />,
+      );
+
+      await act(async () => {
+        respond([{ name: 'proposal.md', isDir: false }], currentPath);
+      });
+
+      expect(container.querySelector('.fb-footer')).toBeNull();
+      expect(container.querySelector('.fb-current-path-strip')).toBeNull();
+
+      const copyButton = container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]') as HTMLButtonElement;
+      const confirmButton = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+      expect(copyButton).toBeTruthy();
+      expect(confirmButton).toBeTruthy();
+      expect(copyButton.nextElementSibling).toBe(confirmButton);
+      expect(copyButton.querySelector('svg')).toBeTruthy();
+      expect(confirmButton.querySelector('svg')).toBeTruthy();
+      expect(copyButton.textContent).toBe('');
+      expect(copyButton.getAttribute('aria-label')).toBe('Copy path');
+      expect(copyButton.classList.contains('is-copied')).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(copyButton);
+        await Promise.resolve();
+      });
+
+      expect(writeText).toHaveBeenCalledWith(currentPath);
+      expect(copyButton.getAttribute('aria-label')).toBe('Copied!');
+      expect(copyButton.classList.contains('is-copied')).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(copyButton.getAttribute('aria-label')).toBe('Copy path');
+      expect(copyButton.classList.contains('is-copied')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps modal footer with Cancel and primary confirm button without footer copy-path button', async () => {
     const { ws, respond } = makeWsFactory();
-    const { getByText, container } = render(
-      <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath={currentPath} onConfirm={vi.fn()} />,
+    const { container, getByText } = render(
+      <FileBrowser ws={ws} mode="dir-only" layout="modal" initialPath="/home/user" onConfirm={vi.fn()} onClose={vi.fn()} />,
     );
 
     await act(async () => {
-      respond([{ name: 'proposal.md', isDir: false }], currentPath);
+      respond([], '/home/user');
     });
 
     const footer = container.querySelector('.fb-footer') as HTMLElement;
-    const copyButton = getByText('Copy path') as HTMLButtonElement;
-    const selectButton = getByText('Select') as HTMLButtonElement;
-
-    expect(container.querySelector('.fb-current-path-strip')).toBeNull();
-    expect(copyButton.parentElement).toBe(footer);
-    expect(copyButton.nextElementSibling).toBe(selectButton);
-
-    await act(async () => {
-      fireEvent.click(copyButton);
-      await Promise.resolve();
-    });
-
-    expect(writeText).toHaveBeenCalledWith(currentPath);
-    await waitFor(() => expect(getByText('Copied!')).toBeDefined());
+    expect(footer).toBeTruthy();
+    expect(footer.querySelector('.fb-footer-copy-path')).toBeNull();
+    expect(getByText('Cancel')).toBeTruthy();
+    expect(getByText('Select')).toBeTruthy();
   });
 
-  it('keeps desktop copy-path and select actions visible beside the current path', async () => {
+  it('keeps copy-path and quote icon actions visible beside the current path', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const onConfirm = vi.fn();
     const currentPath = '/home/user/projects';
@@ -1801,6 +1843,10 @@ describe('FileBrowser', () => {
     const [copyButton, selectButton] = Array.from(actions.querySelectorAll<HTMLButtonElement>('button'));
     expect(copyButton?.getAttribute('aria-label')).toBe('Copy path');
     expect(selectButton?.getAttribute('aria-label')).toBe('Select');
+    expect(copyButton?.querySelector('svg')).toBeTruthy();
+    expect(selectButton?.querySelector('svg')).toBeTruthy();
+    expect(copyButton?.textContent).toBe('');
+    expect(selectButton?.textContent).toBe('');
 
     await act(async () => {
       copyButton?.click();
@@ -1814,7 +1860,7 @@ describe('FileBrowser', () => {
 
   it('deselects a path when clicked again in multi-select', async () => {
     const { ws, respond } = makeWsFactory();
-    const { getByText } = render(
+    const { getByText, container } = render(
       <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />,
     );
 
@@ -1825,10 +1871,124 @@ describe('FileBrowser', () => {
     // In file-multi mode, selection is via checkbox only (not row click)
     const checkbox = getByText('a.ts').closest('.fb-node')!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     fireEvent.click(checkbox);  // select (Insert 1)
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')?.textContent).toBe('1');
     fireEvent.click(checkbox);  // deselect → back to Select
 
-    // When nothing is selected, button reverts to 'Select' label
-    expect(getByText('Select')).toBeDefined();
+    const confirmBtn = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+    expect(confirmBtn.getAttribute('aria-label')).toBe('Select');
+    expect(confirmBtn.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')).toBeNull();
+  });
+
+  it('middle-collapses deep breadcrumb paths (>3 segments), expands on click, and leaves <=3 segment paths uncollapsed', async () => {
+    const deepPath = '/home/user/workspace/packages/core/src';
+    const { ws, respond } = makeWsFactory();
+    const { container } = render(
+      <FileBrowser ws={ws} mode="dir-only" layout="panel" initialPath={deepPath} onConfirm={vi.fn()} />,
+    );
+
+    await act(async () => {
+      respond([], deepPath);
+    });
+
+    const segTexts = () => Array.from(container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent);
+    expect(segTexts()).toEqual(['/', 'core', 'src']);
+    const ellipsis = container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]') as HTMLButtonElement;
+    expect(ellipsis).toBeTruthy();
+    expect(ellipsis.textContent).toBe('…');
+    expect(ellipsis.getAttribute('title')).toBe('home / user / workspace / packages');
+
+    // Expand intermediate segments via ellipsis click
+    fireEvent.click(ellipsis);
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeNull();
+    expect(segTexts()).toEqual(['/', 'home', 'user', 'workspace', 'packages', 'core', 'src']);
+
+    // Navigating to another deep path resets expansion back to collapsed state
+    const firstSeg = container.querySelector('.fb-breadcrumb-seg[title="/"]') as HTMLElement;
+    await act(async () => {
+      fireEvent.click(firstSeg);
+    });
+    await act(async () => {
+      respond([], '/a/b/c/d');
+    });
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    expect(segTexts()).toEqual(['/', 'c', 'd']);
+
+    // <= 3 segments never render ellipsis
+    await act(async () => {
+      fireEvent.click(container.querySelector('.fb-breadcrumb-seg[title="/"]') as HTMLElement);
+    });
+    await act(async () => {
+      respond([], '/a/b');
+    });
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeNull();
+    expect(segTexts()).toEqual(['/', 'a', 'b']);
+  });
+
+  it('middle-collapses Windows and CJK deep breadcrumb paths while keeping actions intact', async () => {
+    const winPath = 'C:\\Users\\alice\\Documents\\workspace\\project';
+    const winHarness = makeWsFactory();
+    const winView = render(
+      <FileBrowser ws={winHarness.ws} mode="dir-only" layout="panel" initialPath={winPath} onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      winHarness.respond([], winPath);
+    });
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    expect(Array.from(winView.container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent)).toEqual([
+      'C:\\', 'workspace', 'project',
+    ]);
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]')).toBeTruthy();
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')).toBeTruthy();
+
+    const cjkPath = '/用户目录/研发工作区/非常长的中文项目目录名称需要缩短显示/子目录/文档';
+    const cjkHarness = makeWsFactory();
+    const cjkView = render(
+      <FileBrowser ws={cjkHarness.ws} mode="dir-only" layout="panel" initialPath={cjkPath} onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      cjkHarness.respond([], cjkPath);
+    });
+    expect(cjkView.container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    const cjkSegs = Array.from(cjkView.container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent);
+    expect(cjkSegs).toEqual(['/', '子目录', '文档']);
+  });
+
+  it('keeps Copy button when hideBreadcrumbConfirm hides Quote button, and verifies unified icon/CSS contracts', async () => {
+    const { ws, respond } = makeWsFactory();
+    const { container } = render(
+      <FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/home/user" hideBreadcrumbConfirm onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      respond([], '/home/user');
+    });
+
+    expect(container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')).toBeNull();
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const fbSrc = readFileSync(resolve(__dirname, '../../src/components/FileBrowser.tsx'), 'utf8');
+    const chatSrc = readFileSync(resolve(__dirname, '../../src/components/ChatView.tsx'), 'utf8');
+    const cssSrc = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    expect(fbSrc).toContain("from './ActionIcons.js'");
+    expect(chatSrc).toContain("from './ActionIcons.js'");
+    expect(cssSrc).not.toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.fb-breadcrumb-actions\s*\{\s*display:\s*none/);
+
+    // Verify QuoteIcon rendered in fb-breadcrumb-confirm-btn uses quotation marks with hanging tails (not hollow boxes)
+    const confirmView = render(
+      <FileBrowser ws={makeWsFactory().ws} mode="file-single" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />,
+    );
+    const confirmBtn = confirmView.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]');
+    const quoteSvg = confirmBtn?.querySelector('svg');
+    expect(quoteSvg?.getAttribute('viewBox')).toBe('0 0 24 24');
+    expect(quoteSvg?.getAttribute('width')).toBe('13');
+    expect(quoteSvg?.getAttribute('height')).toBe('13');
+    const paths = Array.from(quoteSvg?.querySelectorAll('path') ?? []).map((el) => el.getAttribute('d'));
+    expect(paths).toEqual([
+      'M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4',
+      'M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4',
+    ]);
   });
 
   it('shows already-inserted badge for paths in alreadyInserted', async () => {
@@ -2063,8 +2223,7 @@ describe('FileBrowser', () => {
 
   it('does not delete from the right-click menu until the confirmation is accepted', async () => {
     const { ws, respond, fsDelete } = makeWsFactory();
-    const originalConfirm = window.confirm;
-    window.confirm = vi.fn(() => false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     try {
       render(<FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />);
       await act(async () => { respond([{ name: 'foo.ts', isDir: false }], '/home/user'); });
@@ -2074,23 +2233,27 @@ describe('FileBrowser', () => {
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
 
-      expect(window.confirm).toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fsDelete).not.toHaveBeenCalled();
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
       expect(fsDelete).not.toHaveBeenCalled();
 
-      window.confirm = vi.fn(() => true);
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
 
       expect(fsDelete).toHaveBeenCalledWith('/home/user/foo.ts');
     } finally {
-      window.confirm = originalConfirm;
+      confirmSpy.mockRestore();
     }
   });
 
   it('passes the owning session when deleting from the right-click menu', async () => {
     const { ws, respond, fsDelete } = makeWsFactory();
-    const originalConfirm = window.confirm;
-    window.confirm = vi.fn(() => true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     try {
       render(
         <FileBrowser
@@ -2109,9 +2272,15 @@ describe('FileBrowser', () => {
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
 
+      // Opens non-blocking in-app confirmation without calling window.confirm or deleting yet
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fsDelete).not.toHaveBeenCalled();
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
       expect(fsDelete).toHaveBeenCalledWith('/home/user/foo.ts', 'deck_proj_brain');
     } finally {
-      window.confirm = originalConfirm;
+      confirmSpy.mockRestore();
     }
   });
 
@@ -5591,5 +5760,289 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       fetchSpy.mockRestore();
       globalThis.ResizeObserver = prevResizeObserver;
     }
+  });
+
+  it('renders independent Relay Download button iff isServerR2RelayEnabled() and passes preferRelay=true', async () => {
+    const { setServerR2RelayEnabled, saveFileRelayMode } = await import('../../src/r2-relay-preference.js');
+    const { FILE_RELAY_MODE } = await import('../../../shared/r2-relay.js');
+    api.configureExpectedUserId('fb-r2-user');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      setServerR2RelayEnabled(false);
+      const { ws } = makeWsFactory();
+      const view = render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          serverId="srv-1"
+          sessionName="deck_project_brain"
+          initialPreview={{ status: 'ok', path: '/home/user/report.pdf', content: 'preview', downloadId: 'preview-handle' }}
+          onConfirm={vi.fn()}
+        />,
+      );
+      expect(view.queryByTestId('fb-r2-download-btn')).toBeNull();
+
+      await act(async () => {
+        setServerR2RelayEnabled(true);
+      });
+      saveFileRelayMode('fb-r2-user', FILE_RELAY_MODE.R2);
+
+      const r2Btn = view.getByTestId('fb-r2-download-btn');
+      fireEvent.click(r2Btn);
+      await waitFor(() => expect(directFileTransferMocks.downloadPreviewWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+        ws,
+        serverId: 'srv-1',
+        previewHandle: 'preview-handle',
+        preferRelay: true,
+      })));
+      const firstCallOpts = directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0] as {
+        httpFallback?: () => Promise<void>;
+      };
+      expect(typeof firstCallOpts.httpFallback).toBe('function');
+      fetchSpy.mockClear();
+      anchorClick.mockClear();
+      await firstCallOpts.httpFallback!();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+      expect(anchorClick.mock.instances[0]!.href).toContain('/api/server/srv-1/uploads/preview-handle/download');
+
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockClear();
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_file' }));
+      await waitFor(() => expect(directFileTransferMocks.downloadPreviewWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+      const secondCallOpts = directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0] as {
+        httpFallback?: () => Promise<void>;
+      };
+      fetchSpy.mockClear();
+      anchorClick.mockClear();
+      await secondCallOpts.httpFallback!();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+      expect(anchorClick.mock.instances[0]!.href).toContain('/api/server/srv-1/uploads/preview-handle/download');
+    } finally {
+      anchorClick.mockRestore();
+      fetchSpy.mockRestore();
+      localStorage.clear();
+      setServerR2RelayEnabled(false);
+      api.configureExpectedUserId(null);
+    }
+  });
+
+  it('cleans up fetchHandleFromRead ws.onMessage listener on 10s timeout and fails fast offline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ws } = makeWsFactory();
+      const listenerSet = new Set<(m: ServerMessage) => void>();
+      const origOnMessage = ws.onMessage.bind(ws);
+      ws.onMessage = vi.fn((cb: (m: ServerMessage) => void) => {
+        listenerSet.add(cb);
+        const origOff = origOnMessage(cb);
+        return () => {
+          listenerSet.delete(cb);
+          origOff();
+        };
+      }) as typeof ws.onMessage;
+
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockRejectedValue(new Error('stale handle'));
+      directFileTransferMocks.isDirectFileTransferStaleHandleError.mockReturnValue(true);
+
+      const view = render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          serverId="srv-1"
+          sessionName="deck_project_brain"
+          initialPreview={{ status: 'ok', path: '/home/user/report.pdf', content: 'preview', downloadId: 'stale-handle' }}
+          onConfirm={vi.fn()}
+        />,
+      );
+
+      const listenersAfterMount = listenerSet.size;
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_file' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Stale-handle refresh invoked fetchHandleFromRead, registering one extra ws.onMessage listener
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+      expect(listenerSet.size).toBe(listenersAfterMount + 1);
+
+      // Advance past the 10_000ms fetchHandleFromRead timeout -> off() MUST remove the listener
+      await act(async () => {
+        vi.advanceTimersByTime(10_001);
+        await Promise.resolve();
+      });
+      expect(listenerSet.size).toBe(listenersAfterMount);
+
+      // Offline ws.connected === false fails fast in fetchHandleFromRead without calling fsReadFile or registering a listener
+      (ws.fsReadFile as ReturnType<typeof vi.fn>).mockClear();
+      (ws as { connected: boolean }).connected = false;
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_expired' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ws.fsReadFile).not.toHaveBeenCalled();
+      expect(listenerSet.size).toBe(listenersAfterMount);
+    } finally {
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockResolvedValue(undefined);
+      directFileTransferMocks.isDirectFileTransferStaleHandleError.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks in-app confirmation before discarding unsaved edits when switching files and honors Escape/Cancel', async () => {
+    const { ws, respond, sendMsg } = makeWsFactory();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          onConfirm={vi.fn()}
+        />,
+      );
+      await act(async () => {
+        respond([
+          { name: 'a.ts', isDir: false },
+          { name: 'b.ts', isDir: false },
+        ], '/home/user');
+      });
+
+      fireEvent.click(screen.getByText('a.ts'));
+      await act(async () => {
+        sendMsg({ type: 'fs.read_response', requestId: 'mock-read-id', path: '/home/user/a.ts', status: 'ok', content: 'const a = 1;\n', mtime: 1 });
+      });
+
+      const editBtn = await screen.findByText('fileBrowser.edit');
+      fireEvent.click(editBtn);
+      await screen.findByTestId('mock-file-editor-content');
+
+      await act(async () => {
+        (fileEditorPropsState.content?.onDirtyChange as ((dirty: boolean) => void) | undefined)?.(true);
+        (fileEditorPropsState.content?.onContentChange as ((val: string) => void) | undefined)?.('const a = 2;\n');
+      });
+
+      // Switching to b.ts while dirty prompts in-app without calling window.confirm
+      fireEvent.click(screen.getByText('b.ts'));
+      const dialog = screen.getByTestId('fb-confirm-dialog');
+      expect(dialog).toBeTruthy();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+
+      // Escape dismisses confirmation without switching away from dirty a.ts
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+
+      // Confirming discard proceeds to read b.ts
+      fireEvent.click(screen.getByText('b.ts'));
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(2);
+      expect(ws.fsReadFile).toHaveBeenLastCalledWith('/home/user/b.ts');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('invalidates pending delete confirmation across ws/session switches and avoids re-arming autoPreview after Cancel while dirty', async () => {
+    const first = makeWsFactory();
+    const second = makeWsFactory();
+    const { rerender } = render(
+      <FileBrowser
+        ws={first.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_alpha_brain"
+        onConfirm={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      first.respond([
+        { name: 'a.ts', isDir: false },
+        { name: 'b.ts', isDir: false },
+      ], '/home/user');
+    });
+
+    // 1. Open Delete confirm under first ws/session, then switch ws & session -> pending confirm closes without deleting
+    fireEvent.contextMenu(screen.getByText('a.ts').closest('.fb-node')!);
+    fireEvent.click(screen.getByText('Delete'));
+    expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    expect(first.fsDelete).not.toHaveBeenCalled();
+    expect(second.fsDelete).not.toHaveBeenCalled();
+
+    await act(async () => {
+      second.respond([
+        { name: 'a.ts', isDir: false },
+        { name: 'b.ts', isDir: false },
+      ], '/home/user');
+    });
+
+    // 2. Edit a.ts dirty -> autoPreviewPath triggers discard confirm -> Escape/Cancel dismisses -> subsequent prop update does not re-arm
+    fireEvent.click(screen.getByText('a.ts'));
+    await act(async () => {
+      second.sendMsg({ type: 'fs.read_response', requestId: 'mock-read-id', path: '/home/user/a.ts', status: 'ok', content: 'const a = 1;\n', mtime: 1 });
+    });
+    fireEvent.click(await screen.findByText('fileBrowser.edit'));
+    await screen.findByTestId('mock-file-editor-content');
+    await act(async () => {
+      (fileEditorPropsState.content?.onDirtyChange as ((dirty: boolean) => void) | undefined)?.(true);
+      (fileEditorPropsState.content?.onContentChange as ((val: string) => void) | undefined)?.('const a = 2;\n');
+    });
+
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        autoPreviewPath="/home/user/b.ts"
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    const readCountAfterCancel = (second.ws.fsReadFile as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    // Re-render with updated initialPreview while still dirty: must NOT re-open the declined autoPreview confirm
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        autoPreviewPath="/home/user/b.ts"
+        initialPreview={{ status: 'loading', path: '/home/user/b.ts' }}
+        skipAutoPreviewIfLoading
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    expect(second.ws.fsReadFile).toHaveBeenCalledTimes(readCountAfterCancel);
   });
 });

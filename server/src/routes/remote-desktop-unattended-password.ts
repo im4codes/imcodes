@@ -11,13 +11,14 @@ import {
   validateRemoteDesktopPasswordMutation,
   type RemoteDesktopPasswordMutation,
 } from '../../../shared/remote-desktop-access.js';
-import { resolveRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
+import { requireRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
 import {
   RemoteDesktopUnattendedPasswordProofService,
   UNATTENDED_PASSWORD_PROOF_REFUSAL,
   UNATTENDED_PASSWORD_MUTATION_ERROR,
   UNATTENDED_PASSWORD_PUBLIC_RATE_LIMITED,
   UnattendedPasswordMutationError,
+  UnattendedPasswordPolicyDeniedError,
   createServerUnattendedPasswordPepperRing,
   mutateUnattendedPassword,
   selectUnattendedPasswordServerSecret,
@@ -41,8 +42,9 @@ remoteDesktopUnattendedPasswordRoutes.use('/*', async (c, next) => {
 });
 
 remoteDesktopUnattendedPasswordRoutes.post('/remote-desktop/unattended-password', async (c) => {
-  const session = await resolveRemoteDesktopAccountSession(c);
-  if (!session) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
   const body = await c.req.json().catch(() => null);
   const parsed = parseOwnerMutationRequest(body);
   if (!parsed) return c.json({ error: UNATTENDED_PASSWORD_MUTATION_ERROR.INVALID }, 400);
@@ -63,6 +65,9 @@ remoteDesktopUnattendedPasswordRoutes.post('/remote-desktop/unattended-password'
     if (!used.ok) return c.json({ error: UNATTENDED_PASSWORD_MUTATION_ERROR.STEP_UP }, 403);
     return c.json({ ...used.result, replayed: used.replayed });
   } catch (error) {
+    if (error instanceof UnattendedPasswordPolicyDeniedError) {
+      return c.json(error.reason ? { error: error.code, reason: error.reason } : { error: error.code }, error.status);
+    }
     if (error instanceof UnattendedPasswordMutationError) {
       const status = error.code === UNATTENDED_PASSWORD_MUTATION_ERROR.NOT_OWNER ? 403 : 409;
       return c.json({ error: error.code }, status);
@@ -81,10 +86,10 @@ export function createRemoteDesktopUnattendedPasswordPublicRoutes(
 ): Hono<RouteEnv> {
   const routes = new Hono<RouteEnv>();
   routes.post('/remote-desktop/unattended-password/proof', async (c) => {
-    const accountSession = await resolveRemoteDesktopAccountSession(c);
-    if (!accountSession) {
-      return c.json({ error: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED }, 401);
-    }
+    const auth = await requireRemoteDesktopAccountSession(c, {
+      unauthenticatedError: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED,
+    });
+    if (!auth.ok) return auth.response;
     const body = await c.req.json().catch(() => null);
     const parsed = parsePublicProofRequest(body);
     if (!parsed) return fixedPublicResponse(PUBLIC_UNAVAILABLE_BODY, 404);
@@ -96,6 +101,7 @@ export function createRemoteDesktopUnattendedPasswordPublicRoutes(
         password: parsed.password,
         browserPublicKeySpki: parsed.browserPublicKeySpki,
         browserKeyThumbprint: parsed.browserKeyThumbprint,
+        actorUserId: auth.session.userId,
         source: (c.get('clientIp' as never) as string | undefined) ?? 'unknown',
         now: Date.now(),
         onRefusal: (reason) => { refusal = reason; },

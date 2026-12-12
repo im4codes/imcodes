@@ -18,11 +18,13 @@
 #include <sysexits.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
 #include <string>
 
 #include "macos_disclosure_control.h"
@@ -31,6 +33,12 @@
 namespace {
 
 namespace macos = imcodes::remote_desktop::macos;
+
+volatile std::sig_atomic_t g_disclosure_activity_ping = 0;
+
+void OnDisclosureActivitySignal(int) noexcept {
+  g_disclosure_activity_ping = 1;
+}
 
 constexpr char kProbeArgument[] = "--imcodes-remote-desktop-probe";
 constexpr char kViewersArgument[] = "--viewers";
@@ -91,6 +99,52 @@ int RunDisclosure(std::uint32_t viewers,
 
   bool stop_requested = false;
   bool window_gone = false;
+  // Install the optional input-activity signal handler BEFORE unblocking
+  // SIGUSR1 and BEFORE RunDisclosureStartup / emit_ready; if installation fails,
+  // explicitly block/ignore SIGUSR1 before Ready so worker input signals cannot
+  // terminate the visible disclosure with SIG_DFL.
+  const macos::DisclosureActivitySignalMode signal_mode =
+      macos::ConfigureDisclosureActivitySignal({
+          .install_handler =
+              []() {
+                struct sigaction sa {};
+                sa.sa_handler = &OnDisclosureActivitySignal;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = SA_RESTART;
+                return ::sigaction(SIGUSR1, &sa, nullptr) == 0;
+              },
+          .set_signal_blocked =
+              [](bool block) {
+                sigset_t mask{};
+                sigemptyset(&mask);
+                sigaddset(&mask, SIGUSR1);
+                return ::pthread_sigmask(block ? SIG_BLOCK : SIG_UNBLOCK, &mask,
+                                         nullptr) == 0;
+              },
+          .ignore_signal =
+              []() {
+                struct sigaction sa {};
+                sa.sa_handler = SIG_IGN;
+                sigemptyset(&sa.sa_mask);
+                return ::sigaction(SIGUSR1, &sa, nullptr) == 0 ||
+                       std::signal(SIGUSR1, SIG_IGN) != SIG_ERR;
+              },
+      });
+  if (signal_mode == macos::DisclosureActivitySignalMode::kUnsafeAbort) {
+    std::fprintf(stderr,
+                 "macos_remote_desktop_disclosure_activity_signal_unsafe\n");
+    if (!probe_only) {
+      (void)EmitEvent(macos::DisclosureEvent::kFailed, generation);
+    }
+    return EX_OSERR;
+  }
+  const bool activity_signal_ready =
+      signal_mode == macos::DisclosureActivitySignalMode::kReady;
+  if (!activity_signal_ready) {
+    std::fprintf(stderr,
+                 "macos_remote_desktop_disclosure_activity_signal_unavailable\n");
+  }
+
   macos::MacosLocalDisclosureAdapter adapter(
       [&](std::uint64_t) noexcept { stop_requested = true; }, options);
 
@@ -141,16 +195,24 @@ int RunDisclosure(std::uint32_t viewers,
                          NSApplicationActivationPolicyAccessory];
             }
             while (!stop_requested && !window_gone) {
+              if (activity_signal_ready && g_disclosure_activity_ping != 0) {
+                g_disclosure_activity_ping = 0;
+                adapter.NotifyInputActivity();
+              }
               @autoreleasepool {
                 NSEvent* event = [NSApp
                     nextEventMatchingMask:NSEventMaskAny
                                 untilDate:[NSDate
                                               dateWithTimeIntervalSinceNow:
-                                                  0.25]
+                                                  0.12]
                                    inMode:NSDefaultRunLoopMode
                                   dequeue:YES];
                 if (event != nil)
                   [NSApp sendEvent:event];
+              }
+              if (activity_signal_ready && g_disclosure_activity_ping != 0) {
+                g_disclosure_activity_ping = 0;
+                adapter.NotifyInputActivity();
               }
               if (!adapter.IsVisible())
                 window_gone = true;

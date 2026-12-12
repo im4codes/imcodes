@@ -1,7 +1,11 @@
 import { ALIAS_MCP_TOOLS } from './alias-types.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from './capability-management.js';
+import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
+import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
+import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
+import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -119,8 +123,17 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: 'managed-machines',
-    summary: 'List authorized managed machines and execute bounded remote commands.',
-    tools: Object.freeze([MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]),
+    aliases: Object.freeze(['machine', 'machines', 'rename machine', 'remark', 'group', 'groups', '受控节点', '重命名', '备注', '分组']),
+    summary: 'List, rename, set remark, manage groups, and execute remote commands on authorized controlled machines.',
+    tools: Object.freeze([
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
+      MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+      MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+      MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+      MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+      MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+    ]),
   }),
   Object.freeze({
     id: 'file-transfer-computer-use',
@@ -149,6 +162,31 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
     ]),
   }),
+  Object.freeze({
+    id: 'port-forwarding',
+    aliases: Object.freeze(['port forward', 'port forwarding', 'p2p', 'tunnel', '端口转发', '端口映射']),
+    summary: 'Open, list, and close E2E encrypted P2P/relay TCP port-forwarding tunnels (port_forward_open, port_forward_list, port_forward_close).',
+    tools: Object.freeze([
+      MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+      MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
+      MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
+    ]),
+  }),
+  Object.freeze({
+    id: 'voice-hotwords',
+    aliases: Object.freeze(['voice hotwords', 'hotwords', '语音热词', '热词']),
+    summary: 'Read and write synced project/user voice ASR hotwords (voice_hotwords_get, voice_hotwords_set).',
+    tools: Object.freeze([
+      VOICE_HOTWORDS_MCP_TOOLS.GET,
+      VOICE_HOTWORDS_MCP_TOOLS.SET,
+    ]),
+  }),
+  Object.freeze({
+    id: 'p2p',
+    aliases: Object.freeze(['team', 'discussion', 'team discussion', 'p2p discussion', '团队讨论']),
+    summary: 'Start, inspect, list, and cancel Team P2P multi-agent discussions (p2p_start, p2p_status, p2p_list, p2p_cancel).',
+    tools: Object.freeze([...P2P_MCP_TOOL_NAME_LIST]),
+  }),
 ]);
 
 
@@ -164,10 +202,11 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
  * memory administration remain explicit-on-demand.
  */
 export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freeze([
-  // delegation + audit receipts
+  // delegation + pair creation + audit receipts
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
+  MEMORY_MCP_TOOL_NAMES.PAIR_CREATE,
   // Pair inspection/config (pair_list, pair_get, pair max-concurrency) stays
   // out of the always-active bootstrap: it would push the dynamic catalog
   // over MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES. It remains discoverable via
@@ -241,3 +280,40 @@ export const MCP_TOOL_DISCOVERY_STATUS = Object.freeze({
 export const MCP_TOOL_DISCOVERY_REASON = Object.freeze({
   VALIDATION_FAILED: 'validation_failed',
 });
+
+export const LONG_RUNNING_MACHINE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+  MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE,
+  MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
+]);
+
+export const LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS =
+  Math.max(REMOTE_EXEC_MAX_TIMEOUT_MS, COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS) + 75_000;
+
+/**
+ * Build `@modelcontextprotocol/sdk` `Client.callTool` options: SDK defaults
+ * `timeout` to 60s when omitted, so attach full machine headroom for long
+ * machine execution/transfer tools (including `mcp_tool_search` fallbackCall),
+ * while leaving ordinary calls unchanged (`undefined` when no `signal`).
+ */
+export function mcpClientCallOptions(
+  toolName: string,
+  signal?: AbortSignal,
+  args?: unknown,
+): { signal?: AbortSignal; timeout?: number } | undefined {
+  let effectiveName = toolName;
+  if (toolName === MCP_TOOL_DISCOVERY_NAME && args && typeof args === 'object' && !Array.isArray(args)) {
+    const fallbackCall = (args as { fallbackCall?: unknown }).fallbackCall;
+    if (fallbackCall && typeof fallbackCall === 'object' && !Array.isArray(fallbackCall)) {
+      const targetName = (fallbackCall as { name?: unknown }).name;
+      if (typeof targetName === 'string') effectiveName = targetName;
+    }
+  }
+  const needsLongTimeout = LONG_RUNNING_MACHINE_MCP_TOOLS.has(effectiveName);
+  if (!signal && !needsLongTimeout) return undefined;
+  return {
+    ...(signal ? { signal } : {}),
+    ...(needsLongTimeout ? { timeout: LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS } : {}),
+  };
+}

@@ -34,6 +34,16 @@
 export const DESKTOP_WINDOW_STACK_BASE_Z = 7000;
 export const DESKTOP_WINDOW_STACK_STRIDE = 10;
 
+// Mobile global layer order:
+// sub-session windows (6000) < server switcher (6500) < modal panels (7000+)
+// < system dialogs / guest overlay (20000+). Desktop stacking remains controlled by callers.
+export const MOBILE_FLOATING_PANEL_Z_MIN = 7000;
+export const MOBILE_FLOATING_PANEL_Z_OFFSET = 2000;
+
+export function resolveMobileFloatingPanelZIndex(zIndex: number): number {
+  return Math.max(MOBILE_FLOATING_PANEL_Z_MIN, zIndex + MOBILE_FLOATING_PANEL_Z_OFFSET);
+}
+
 /**
  * Stable identity helpers — these strings are also persisted as
  * `FloatingPanel` geometry keys (`localStorage["rcc_float_${id}"]`), so
@@ -57,6 +67,7 @@ export const DESKTOP_WINDOW_IDS = {
   sharedContextManagement: 'shared-context-management',
   sharedContextDiagnostics: 'shared-context-diagnostics',
   cloudDocs: 'cloud-docs',
+  machineTerminal: 'machine-terminal',
   localWebPreview: (serverId: string) => `local-web-preview-${serverId}`,
   remoteDesktop: (serverId: string) => `remote-desktop-${serverId}`,
   subSession: (subId: string) => `sub:${subId}`,
@@ -77,6 +88,7 @@ export const DESKTOP_WINDOW_KINDS = {
   sharedContextManagement: 'shared-context-management',
   sharedContextDiagnostics: 'shared-context-diagnostics',
   cloudDocs: 'cloud-docs',
+  machineTerminal: 'machine-terminal',
   subSession: 'sub-session',
   subsessionFileBrowser: 'subsession-filebrowser',
   subsessionRepo: 'subsession-repo',
@@ -116,8 +128,8 @@ function sameMeta(a: DesktopWindowMeta, b: DesktopWindowMeta): boolean {
  */
 export class MutableDesktopWindowStack {
   private readonly entries = new Map<string, InternalEntry>();
-  private nextRootOrder = 1;
-  private nextChildOrder = 1;
+  private nextRootOrder = 0;
+  private nextChildOrder = 0;
 
   /**
    * Idempotent register. Returns true iff the entry was newly added OR an
@@ -136,8 +148,8 @@ export class MutableDesktopWindowStack {
     this.entries.set(id, {
       id,
       meta: { ...meta },
-      order: isChild ? 0 : this.nextRootOrder++,
-      childOrder: isChild ? this.nextChildOrder++ : 0,
+      order: isChild ? 0 : ++this.nextRootOrder,
+      childOrder: isChild ? ++this.nextChildOrder : 0,
     });
     return true;
   }

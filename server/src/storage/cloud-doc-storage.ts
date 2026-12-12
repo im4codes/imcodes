@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,20 +8,27 @@ import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
 } from '../../../shared/cloud-docs.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
+import { PayloadTooLargeError } from '../util/bounded-stream.js';
 
 export interface CloudDocWriteResult {
   sizeBytes: number;
   sha256: string;
 }
 
+export interface CloudDocStatResult {
+  sizeBytes: number;
+}
+
 export interface CloudDocStorage {
   write(storageKey: string, bytes: Buffer): Promise<CloudDocWriteResult>;
   read(storageKey: string): Promise<Buffer>;
+  stat?(storageKey: string): Promise<CloudDocStatResult | null>;
+  readStream?(storageKey: string, maxBytes?: number): Promise<ReadableStream<Uint8Array>>;
   exists(storageKey: string): Promise<boolean>;
   delete(storageKey: string): Promise<void>;
 }
 
-const STORAGE_KEY_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9._-]+)?$/;
+export const STORAGE_KEY_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9._-]+)?$/;
 
 export function resolveCloudDocsStorageDir(configuredDir?: string | null, nodeEnv?: string): string {
   const trimmed = configuredDir?.trim();
@@ -97,6 +105,51 @@ export class LocalCloudDocStorage implements CloudDocStorage {
   async read(storageKey: string): Promise<Buffer> {
     const targetPath = this.resolveSafePath(storageKey);
     return fs.readFile(targetPath);
+  }
+
+  async stat(storageKey: string): Promise<CloudDocStatResult | null> {
+    const targetPath = this.resolveSafePath(storageKey);
+    try {
+      const st = await fs.stat(targetPath);
+      if (!st.isFile()) return null;
+      return { sizeBytes: st.size };
+    } catch {
+      return null;
+    }
+  }
+
+  async readStream(storageKey: string, maxBytes = CLOUD_DOCS_MAX_UPLOAD_BYTES): Promise<ReadableStream<Uint8Array>> {
+    const targetPath = this.resolveSafePath(storageKey);
+    const st = await fs.stat(targetPath);
+    if (!st.isFile()) {
+      const err = new Error('ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (st.size > maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    const nodeStream = createReadStream(targetPath);
+    let total = 0;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        nodeStream.on('data', (chunk: string | Buffer) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          total += buf.byteLength;
+          if (total > maxBytes) {
+            nodeStream.destroy();
+            controller.error(new PayloadTooLargeError());
+            return;
+          }
+          controller.enqueue(new Uint8Array(buf));
+        });
+        nodeStream.on('end', () => controller.close());
+        nodeStream.on('error', (err) => controller.error(err));
+      },
+      cancel() {
+        nodeStream.destroy();
+      },
+    });
   }
 
   async exists(storageKey: string): Promise<boolean> {

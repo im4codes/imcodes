@@ -37,6 +37,25 @@ const okDeps: MachineToolDeps = {
       durationMs: 4,
     },
   }),
+  renameMachine: ({ displayName }) => ({ ok: true, machine: CONTROLLED_NODE_ID_MIN, serverId: 'srv-1', displayName }),
+  setMachineRemark: ({ remark }) => ({ ok: true, machine: CONTROLLED_NODE_ID_MIN, serverId: 'srv-1', remark }),
+  listMachineGroups: () => ({ ok: true, groups: [{ id: 'team-1', name: 'Ops', role: 'owner' }] }),
+  addMachineToGroup: ({ teamId, groupName }) => ({
+    ok: true,
+    machine: CONTROLLED_NODE_ID_MIN,
+    serverId: 'srv-1',
+    teamId: teamId ?? 'team-1',
+    groupName: groupName ?? 'Ops',
+    member: true,
+  }),
+  removeMachineFromGroup: ({ teamId, groupName }) => ({
+    ok: true,
+    machine: CONTROLLED_NODE_ID_MIN,
+    serverId: 'srv-1',
+    teamId: teamId ?? 'team-1',
+    groupName: groupName ?? 'Ops',
+    member: false,
+  }),
 };
 
 type PublishedSchema = {
@@ -69,12 +88,22 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     const call = byName.get(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL);
     const sendFile = byName.get(MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE);
     const fetchFile = byName.get(MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE);
+    const rename = byName.get(MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE);
+    const remark = byName.get(MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK);
+    const listGroups = byName.get(MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS);
+    const addGroup = byName.get(MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP);
+    const removeGroup = byName.get(MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP);
     expect(exec).toBeTruthy();
     expect(list).toBeTruthy();
     expect(docs).toBeTruthy();
     expect(call).toBeTruthy();
     expect(sendFile?.outputSchema).toBeTruthy();
     expect(fetchFile?.outputSchema).toBeTruthy();
+    expect(rename?.outputSchema).toBeTruthy();
+    expect(remark?.outputSchema).toBeTruthy();
+    expect(listGroups?.outputSchema).toBeTruthy();
+    expect(addGroup?.outputSchema).toBeTruthy();
+    expect(removeGroup?.outputSchema).toBeTruthy();
     expect(Object.keys(exec!.inputSchema.properties ?? {})).not.toContain('idempotencyKey');
     expect(exec!.outputSchema).toBeTruthy();
     expect(list!.outputSchema).toBeTruthy();
@@ -84,7 +113,7 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     const timeoutMs = (exec!.inputSchema.properties as Record<string, { minimum?: number }>).timeoutMs;
     expect(timeoutMs?.minimum).toBe(1000);
     const computerUseTimeout = (call!.inputSchema.properties as Record<string, { minimum?: number; maximum?: number }>).timeoutMs;
-    expect(computerUseTimeout).toMatchObject({ minimum: 1_000, maximum: 900_000 });
+    expect(computerUseTimeout).toMatchObject({ minimum: 1_000, maximum: 3_600_000 });
     await client.close();
   });
 
@@ -166,8 +195,10 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     expect(call.isError).toBeFalsy();
     expect(call.structuredContent).toMatchObject({ status: 'ok', outcome: 'completed', result: { ok: true, content: [{ text: 'apps' }] } });
 
-    const shell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 900_000 } });
+    const shell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 3_600_000 } });
     expect(shell.isError).toBeFalsy();
+    const overlongShell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 3_600_001 } });
+    expect(overlongShell.isError).toBe(true);
     const overlongGui = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'list_apps', timeoutMs: 120_001 } });
     expect(overlongGui.isError).toBe(true);
     await client.close();
@@ -351,12 +382,19 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     }
   });
 
-  it('tools/call list_machines returns machines carrying role + os', async () => {
-    const client = await connect(okDeps);
+  it('tools/call list_machines returns machines carrying role + os and optional teamIds/teamNames', async () => {
+    const client = await connect({
+      ...okDeps,
+      listMachines: () => [
+        { name: CONTROLLED_NODE_ID_MIN, displayName: 'Win Box', os: 'win', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED, teamIds: ['t1'], teamNames: ['Ops'] },
+        { name: CONTROLLED_NODE_ID_MIN, displayName: 'Legacy Box', os: 'linux', online: true, execEnabled: false, role: NODE_ROLE.CONTROLLED },
+      ],
+    });
     const res = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: {} });
     expect(res.isError).toBeFalsy();
     const machines = (res.structuredContent as { machines: Array<Record<string, unknown>> }).machines;
-    expect(machines[0]).toMatchObject({ name: CONTROLLED_NODE_ID_MIN, role: 'controlled', os: 'win', online: true });
+    expect(machines[0]).toEqual({ name: CONTROLLED_NODE_ID_MIN, displayName: 'Win Box', role: 'controlled', os: 'win', online: true, execEnabled: true, teamIds: ['t1'], teamNames: ['Ops'] });
+    expect(machines[1]).toEqual({ name: CONTROLLED_NODE_ID_MIN, displayName: 'Legacy Box', role: 'controlled', os: 'linux', online: true, execEnabled: false });
     await client.close();
   });
 
@@ -368,6 +406,90 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     const res = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: {} });
     expect(res.isError).toBe(true);
     expect(mcpToolPayload(res).reason).toBe('control_plane_unavailable');
+    await client.close();
+  });
+
+  it('registers and executes machine management tools with schema/validation parity', async () => {
+    const renameMachine = vi.fn(okDeps.renameMachine!);
+    const setMachineRemark = vi.fn(okDeps.setMachineRemark!);
+    const listMachineGroups = vi.fn(okDeps.listMachineGroups!);
+    const addMachineToGroup = vi.fn(okDeps.addMachineToGroup!);
+    const removeMachineFromGroup = vi.fn(okDeps.removeMachineFromGroup!);
+    const client = await connect({
+      ...okDeps,
+      renameMachine,
+      setMachineRemark,
+      listMachineGroups,
+      addMachineToGroup,
+      removeMachineFromGroup,
+    });
+
+    const renamed = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, displayName: '  Lab Node  ' },
+    });
+    expect(renamed.isError).toBeFalsy();
+    expect(renamed.structuredContent).toEqual({
+      status: 'ok',
+      machine: CONTROLLED_NODE_ID_MIN,
+      serverId: 'srv-1',
+      displayName: 'Lab Node',
+    });
+    expect(renameMachine).toHaveBeenCalledWith(expect.objectContaining({ machine: CONTROLLED_NODE_ID_MIN, displayName: 'Lab Node' }));
+
+    const badRename = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, displayName: '   ' },
+    });
+    expect(badRename.isError).toBe(true);
+    expect(mcpToolPayload(badRename)).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    const setRem = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, remark: '  GPU host  ' },
+    });
+    expect(setRem.isError).toBeFalsy();
+    expect(setRem.structuredContent).toMatchObject({ status: 'ok', remark: 'GPU host' });
+
+    const clearRem = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, remark: '' },
+    });
+    expect(clearRem.isError).toBeFalsy();
+    expect(clearRem.structuredContent).toMatchObject({ status: 'ok', remark: null });
+
+    const badRem = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, remark: 'a'.repeat(21) },
+    });
+    expect(badRem.isError).toBe(true);
+    expect(mcpToolPayload(badRem)).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    const listed = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS, arguments: {} });
+    expect(listed.isError).toBeFalsy();
+    expect(listed.structuredContent).toEqual({ status: 'ok', groups: [{ id: 'team-1', name: 'Ops', role: 'owner' }] });
+
+    const added = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, groupName: 'Ops' },
+    });
+    expect(added.isError).toBeFalsy();
+    expect(added.structuredContent).toMatchObject({ status: 'ok', teamId: 'team-1', groupName: 'Ops', member: true });
+
+    const missingGroupArg = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN },
+    });
+    expect(missingGroupArg.isError).toBe(true);
+    expect(mcpToolPayload(missingGroupArg)).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    const removed = await client.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+      arguments: { machine: CONTROLLED_NODE_ID_MIN, teamId: 'team-1' },
+    });
+    expect(removed.isError).toBeFalsy();
+    expect(removed.structuredContent).toMatchObject({ status: 'ok', teamId: 'team-1', member: false });
+
     await client.close();
   });
 });

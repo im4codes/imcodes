@@ -13,6 +13,7 @@ import {
   getCloudDocExt,
   getCloudDocMeta,
 } from '../../../shared/cloud-docs.js';
+import { resolveOfficeEngine } from '../../../shared/office-engine.js';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import { resolveOnlyOfficeJwtSecret, resolveTrustedOnlyOfficeDownloadUrl } from '../routes/onlyoffice.js';
@@ -374,7 +375,9 @@ async function downloadOnlyOfficeArtifact(
 export interface ExecuteDocBuilderOptions {
   env: Pick<
     Env,
+    | 'OFFICE_ENGINE'
     | 'ONLYOFFICE_ENABLED'
+    | 'COLLABORA_ENABLED'
     | 'ONLYOFFICE_INTERNAL_URL'
     | 'ONLYOFFICE_PUBLIC_URL'
     | 'ONLYOFFICE_JWT_SECRET'
@@ -1123,7 +1126,15 @@ export async function executeOnlyOfficeDocBuilder(
     CLOUD_DOC_DOCBUILDER_MAX_TIMEOUT_MS,
   );
 
-  if (options.env.ONLYOFFICE_ENABLED !== 'true') {
+  const activeEngine = resolveOfficeEngine(options.env);
+  if (activeEngine === 'collabora') {
+    throw new OnlyOfficeServiceError(
+      CLOUD_DOC_ERROR_CODES.DOCBUILDER_REQUIRES_ONLYOFFICE,
+      'ONLYOFFICE DocBuilder is not supported when OFFICE_ENGINE=collabora',
+      400,
+    );
+  }
+  if (activeEngine !== 'onlyoffice') {
     throw new OnlyOfficeServiceError(
       CLOUD_DOC_ERROR_CODES.ONLYOFFICE_DISABLED,
       'ONLYOFFICE integration is disabled',
@@ -1301,7 +1312,9 @@ export async function executeOnlyOfficeDocBuilder(
 export interface ConvertViaOnlyOfficeOptions {
   env: Pick<
     Env,
+    | 'OFFICE_ENGINE'
     | 'ONLYOFFICE_ENABLED'
+    | 'COLLABORA_ENABLED'
     | 'ONLYOFFICE_INTERNAL_URL'
     | 'ONLYOFFICE_PUBLIC_URL'
     | 'ONLYOFFICE_JWT_SECRET'
@@ -1333,7 +1346,7 @@ interface ConverterHttpResponse {
 export async function convertViaOnlyOfficeConverter(
   options: ConvertViaOnlyOfficeOptions,
 ): Promise<ConvertViaOnlyOfficeResult> {
-  if (options.env.ONLYOFFICE_ENABLED !== 'true') {
+  if (resolveOfficeEngine(options.env) !== 'onlyoffice') {
     throw new OnlyOfficeServiceError(
       CLOUD_DOC_ERROR_CODES.ONLYOFFICE_DISABLED,
       'ONLYOFFICE integration is disabled',

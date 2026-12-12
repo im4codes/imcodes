@@ -4,9 +4,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
-import { resetPushNotificationPreferencesStateForTesting } from '../src/push-notifications.js';
+import {
+  resetAndroidBackgroundPushStateForTesting,
+  resetPushNotificationPreferencesStateForTesting,
+} from '../src/push-notifications.js';
+import { resetNativeProLiveActivitySyncForTesting } from '../src/pro-extension.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
@@ -51,10 +57,12 @@ vi.mock('react-i18next', () => ({
         'settings.push_waiting_input_desc': 'Send push when asking a question',
         'settings.push_session_error_title': 'Session Errors & Exceptions',
         'settings.push_session_error_desc': 'Send push on error',
+        'settings.push_subsession_title': 'Sub-Session Notifications',
+        'settings.push_subsession_desc': 'Also push idle, question, and error notifications for sub-sessions (main sessions only by default)',
         'settings.push_group_task_pair': 'Task Lifecycle',
         'settings.push_task_pair_done_title': 'Task Done (DONE)',
         'settings.push_task_pair_done_desc': 'Notify when task is done',
-        'settings.push_task_pair_paused_title': 'Task Paused / Awaiting Decision (PAUSED)',
+        'settings.push_task_pair_paused_title': 'Task Paused (PAUSED)',
         'settings.push_task_pair_paused_desc': 'Notify when task is paused',
         'settings.push_task_pair_audit_title': 'Audit & Intermediate Steps (Audit & Rework)',
         'settings.push_task_pair_audit_desc': 'Intermediate steps',
@@ -62,6 +70,9 @@ vi.mock('react-i18next', () => ({
         'settings.push_security_highest_badge': 'Highest Security Alert',
         'settings.push_remote_desktop_title': 'Remote Desktop Auto-Unlock Alert',
         'settings.push_remote_desktop_desc': 'Highest severity alert',
+        'settings.push_group_live_activity': 'Dynamic Island & Widgets',
+        'settings.push_live_activity_main_only_title': 'Main Sessions Only (Dynamic Island & Widgets)',
+        'settings.push_live_activity_main_only_desc': 'Enabled by default',
         'settings.push_servers_label': 'Allowed Servers',
         'settings.push_servers_title': 'Push Notification Servers',
         'settings.push_servers_desc': 'All servers are disabled by default.',
@@ -84,6 +95,7 @@ describe('SettingsPage push notification settings', () => {
   beforeEach(() => {
     localStorage.clear();
     resetPushNotificationPreferencesStateForTesting();
+    resetNativeProLiveActivitySyncForTesting();
     apiFetchMock.mockReset().mockResolvedValue({
       ok: true,
       types: DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -122,15 +134,17 @@ describe('SettingsPage push notification settings', () => {
     const taskCompleteCb = screen.getByLabelText('Task Complete / Session Idle') as HTMLInputElement;
     const waitingInputCb = screen.getByLabelText('Waiting for User Input / Question') as HTMLInputElement;
     const sessionErrorCb = screen.getByLabelText('Session Errors & Exceptions') as HTMLInputElement;
+    const subsessionCb = screen.getByLabelText('Sub-Session Notifications') as HTMLInputElement;
     const taskPairDoneCb = screen.getByLabelText('Task Done (DONE)') as HTMLInputElement;
-    const taskPairPausedCb = screen.getByLabelText('Task Paused / Awaiting Decision (PAUSED)') as HTMLInputElement;
+    const taskPairPausedCb = screen.getByLabelText('Task Paused (PAUSED)') as HTMLInputElement;
     const taskPairAuditCb = screen.getByLabelText('Audit & Intermediate Steps (Audit & Rework)') as HTMLInputElement;
     const remoteDesktopCb = screen.getByLabelText('Remote Desktop Auto-Unlock Alert') as HTMLInputElement;
 
-    // Default states: 6 checked, 1 (audit) unchecked
+    // Default states: 6 checked, 2 (subsession + audit) unchecked
     expect(taskCompleteCb.checked).toBe(true);
     expect(waitingInputCb.checked).toBe(true);
     expect(sessionErrorCb.checked).toBe(true);
+    expect(subsessionCb.checked).toBe(false);
     expect(taskPairDoneCb.checked).toBe(true);
     expect(taskPairPausedCb.checked).toBe(true);
     expect(taskPairAuditCb.checked).toBe(false); // default OFF per requirements
@@ -183,6 +197,59 @@ describe('SettingsPage push notification settings', () => {
       expect(body.types).not.toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
       expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
     });
+
+    // Turn ON subsession opt-in toggle
+    const subsessionCb = screen.getByLabelText('Sub-Session Notifications') as HTMLInputElement;
+    expect(subsessionCb.checked).toBe(false);
+    fireEvent.click(subsessionCb);
+    expect(subsessionCb.checked).toBe(true);
+
+    await waitFor(() => {
+      const calls = apiFetchMock.mock.calls;
+      const lastCall = calls[calls.length - 1];
+      expect(lastCall[0]).toBe('/api/push/preferences');
+      const body = JSON.parse(lastCall[1].body as string);
+      expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+    });
+
+    // Dynamic Island & Widgets: Main Sessions Only is ON by default; toggling OFF adds live_activity_subsession and notifies native Pro bridge
+    const setLiveActivityPreferencesMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          setLiveActivityPreferences: setLiveActivityPreferencesMock,
+        },
+      },
+    });
+    try {
+      const mainOnlyCb = screen.getByLabelText('Main Sessions Only (Dynamic Island & Widgets)') as HTMLInputElement;
+      expect(mainOnlyCb.checked).toBe(true);
+      fireEvent.click(mainOnlyCb);
+      expect(mainOnlyCb.checked).toBe(false);
+
+      await waitFor(() => {
+        const calls = apiFetchMock.mock.calls;
+        const lastCall = calls[calls.length - 1];
+        expect(lastCall[0]).toBe('/api/push/preferences');
+        const body = JSON.parse(lastCall[1].body as string);
+        expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+        expect(setLiveActivityPreferencesMock).toHaveBeenCalledWith({ mainSessionsOnly: false });
+      });
+
+      fireEvent.click(mainOnlyCb);
+      expect(mainOnlyCb.checked).toBe(true);
+      await waitFor(() => {
+        const calls = apiFetchMock.mock.calls;
+        const lastCall = calls[calls.length - 1];
+        expect(lastCall[0]).toBe('/api/push/preferences');
+        const body = JSON.parse(lastCall[1].body as string);
+        expect(body.types).not.toContain(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+        expect(setLiveActivityPreferencesMock).toHaveBeenCalledWith({ mainSessionsOnly: true });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('renders server checklist unchecked by default, syncs server selection, and tolerates deleted server IDs', async () => {
@@ -643,5 +710,144 @@ describe('SettingsPage push notification settings', () => {
       vi.unstubAllGlobals();
       if (OriginalNotification) globalThis.Notification = OriginalNotification;
     }
+  });
+
+  it('renders Android BackgroundPush card exclusively on withoutFcm Android and triggers permission requests', async () => {
+    const bgState = {
+      supported: true,
+      hasFcm: false,
+      enabled: false,
+      running: false,
+      connectionState: 'stopped' as const,
+      notificationsGranted: false,
+      batteryOptimizationIgnored: false,
+    };
+    const pluginMock = {
+      getStatus: vi.fn(async () => ({ ...bgState })),
+      requestNotificationPermission: vi.fn(async () => {
+        bgState.notificationsGranted = true;
+        return { supported: true, granted: true };
+      }),
+      requestIgnoreBatteryOptimizations: vi.fn(async () => {
+        bgState.batteryOptimizationIgnored = true;
+        return { supported: true, granted: true };
+      }),
+      start: vi.fn(async () => {
+        bgState.enabled = true;
+        bgState.running = true;
+        bgState.connectionState = 'connected' as never;
+        return { supported: true, started: true };
+      }),
+      stop: vi.fn(async () => {
+        bgState.enabled = false;
+        bgState.running = false;
+        bgState.connectionState = 'stopped';
+        return { supported: true, stopped: true };
+      }),
+      consumePendingNotification: vi.fn(async () => ({ notification: null })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+    };
+
+    try {
+      // withFcm build hides Android BackgroundPush card completely
+      (globalThis as Record<string, unknown>).__PUSH_FCM__ = true;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'android',
+        Plugins: { BackgroundPush: pluginMock },
+      };
+      resetAndroidBackgroundPushStateForTesting();
+      const withFcmRender = render(
+        <SettingsPage
+          displayName="Ada"
+          username="ada"
+          hasPassword={true}
+          initialTab="notifications"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
+      expect(screen.queryByTestId('android-bg-push-settings-card')).toBeNull();
+      withFcmRender.unmount();
+
+      // withoutFcm build renders controls and invokes native permission dialogs
+      (globalThis as Record<string, unknown>).__PUSH_FCM__ = false;
+      localStorage.setItem('imcodes.android_background_push_enabled', '0');
+      resetAndroidBackgroundPushStateForTesting();
+      const { initPushNotifications } = await import('../src/push-notifications.js');
+      await initPushNotifications('deck_test_key', 'https://selfhosted.example.com');
+
+      render(
+        <SettingsPage
+          displayName="Ada"
+          username="ada"
+          hasPassword={true}
+          initialTab="notifications"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByTestId('android-bg-push-settings-card')).toBeDefined();
+      const notifBtn = await screen.findByTestId('android-bg-push-notif-perm-btn');
+      fireEvent.click(notifBtn);
+      await waitFor(() => expect(pluginMock.requestNotificationPermission).toHaveBeenCalledTimes(1));
+      await screen.findByTestId('android-bg-push-notif-granted');
+
+      const batteryBtn = await screen.findByTestId('android-bg-push-battery-btn');
+      fireEvent.click(batteryBtn);
+      await waitFor(() => expect(pluginMock.requestIgnoreBatteryOptimizations).toHaveBeenCalledTimes(1));
+      await screen.findByTestId('android-bg-push-battery-granted');
+
+      const toggle = screen.getByTestId('android-bg-push-toggle') as HTMLInputElement;
+      fireEvent.click(toggle);
+      await waitFor(() => expect(pluginMock.start).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(toggle.checked).toBe(true));
+
+      fireEvent.click(toggle);
+      await waitFor(() => expect(pluginMock.stop).toHaveBeenCalledTimes(1));
+    } finally {
+      delete (globalThis as Record<string, unknown>).__PUSH_FCM__;
+      delete (globalThis as Record<string, unknown>).Capacitor;
+      resetAndroidBackgroundPushStateForTesting();
+    }
+  });
+
+  it('applies dark color-scheme and sky accent styling to Settings checkboxes in TSX and CSS', async () => {
+    apiFetchMock.mockResolvedValue({
+      ok: true,
+      types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      defaultTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      enabledServerIds: null,
+    });
+
+    const { container } = render(
+      <SettingsPage
+        displayName="Ada"
+        username="ada"
+        hasPassword={true}
+        initialTab="notifications"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const checkboxes = await waitFor(() => {
+      const list = Array.from(container.querySelectorAll<HTMLInputElement>('.settings-checkbox-row input[type="checkbox"]'));
+      expect(list.length).toBeGreaterThan(0);
+      return list;
+    });
+    for (const checkbox of checkboxes) {
+      expect(checkbox.style.colorScheme).toBe('dark');
+      expect(['#38bdf8', 'rgb(56, 189, 248)']).toContain(checkbox.style.accentColor);
+    }
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.settings-checkbox-row\s+input\[type="checkbox"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*accent-color:\s*#38bdf8;/);
   });
 });

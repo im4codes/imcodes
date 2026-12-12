@@ -1,10 +1,23 @@
 import { MachineGroupTabs } from './MachineGroupTabs.js';
-import { machineGroupsOf, machinesInGroup, resolveMachineGroup, useRememberedMachineGroup } from '../machine-grouping.js';
+import {
+  formatOtherGroupBadge,
+  machineGroupsOf,
+  resolveMachineGroup,
+  searchMachinesAcrossGroups,
+  useRememberedMachineGroup,
+} from '../machine-grouping.js';
+import { filterMachines } from '../hooks/useMachines.js';
 import { useState, useRef, useEffect, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
-import { apiFetch } from '../api.js';
+import * as apiModule from '../api.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
+import {
+  notifyQuickDataReconnect,
+  notifyQuickDataUpdatedFromServer,
+  registerQuickDataSyncListeners,
+  type QuickDataReconnectOptions,
+} from '../stores/quick-data-sync.js';
 import { FileBrowser } from './file-browser-lazy.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { AliasApiError } from '../api/aliases.js';
@@ -21,6 +34,13 @@ import type { WsClient } from '../ws-client.js';
 import type { MachineListItem } from '../api/machines.js';
 import type { JSX, RefObject } from 'preact';
 import { DEFAULT_QUICK_PHRASES, getDefaultQuickCommands } from '../quick-commands.js';
+import { copyToClipboard } from '../util/clipboard.js';
+import { tryBuildAliasDirectLink } from '../util/direct-link.js';
+import {
+  QUICK_DATA_CUSTOM_LIST_MAX,
+  QUICK_DATA_HISTORY_MAX,
+  isSyncableQuickDataEntry,
+} from '@shared/quick-data.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import {
   VERIFICATION_MACHINE_KINDS,
@@ -31,8 +51,10 @@ import {
 import { listVerificationMachines, setVerificationMachine } from '../api/verification-machines.js';
 
 export interface QuickData {
-  history: string[];                        // cross-session
-  sessionHistory: Record<string, string[]>; // per-session, keyed by session name
+  history: string[];                                                 // cross-session
+  sessionHistory: Record<string, string[]>;                          // per-session, keyed by session name
+  historyTimestamps?: Record<string, number>;                        // epoch ms per history text
+  sessionHistoryTimestamps?: Record<string, Record<string, number>>; // epoch ms per session + text
   commands: string[];
   phrases: string[];
 }
@@ -41,8 +63,9 @@ export const EMPTY_QUICK_DATA: QuickData = { history: [], sessionHistory: {}, co
 
 // ── Built-in defaults (not stored in D1, cannot be deleted) ───────────────
 
-const SESSION_HISTORY_MAX = 50;
-const GLOBAL_HISTORY_MAX = 50;
+export const SESSION_HISTORY_MAX = QUICK_DATA_HISTORY_MAX;
+export const GLOBAL_HISTORY_MAX = QUICK_DATA_HISTORY_MAX;
+export const CUSTOM_LIST_MAX = QUICK_DATA_CUSTOM_LIST_MAX;
 
 // ── Data helpers ──────────────────────────────────────────────────────────
 
@@ -50,27 +73,151 @@ function dedupPrepend(list: string[], text: string, max: number): string[] {
   return [text, ...list.filter((h) => h !== text)].slice(0, max);
 }
 
-export function recordHistoryEntry(data: QuickData, text: string, sessionName?: string): QuickData {
+function validTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+function readOwnRecordValue<V>(record: Record<string, V> | undefined, key: string): V | undefined {
+  if (!record || typeof record !== 'object') return undefined;
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function mapWithEntry<V>(record: Record<string, V> | undefined, key: string, value: V): Record<string, V> {
+  const entries = new Map<string, V>(record && typeof record === 'object' ? Object.entries(record) : []);
+  entries.set(key, value);
+  return Object.fromEntries(entries);
+}
+
+function pruneTimestampMap(entries: readonly string[], rawMap: unknown): Record<string, number> | undefined {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return undefined;
+  const allowed = new Set(entries);
+  const pruned = new Map<string, number>();
+  for (const [key, rawVal] of Object.entries(rawMap as Record<string, unknown>)) {
+    if (!allowed.has(key)) continue;
+    const ts = validTimestamp(rawVal);
+    if (ts !== undefined) pruned.set(key, ts);
+  }
+  return pruned.size > 0 ? Object.fromEntries(pruned) : undefined;
+}
+
+function pruneSessionTimestampMaps(
+  sessionHistory: Record<string, string[]>,
+  rawMaps: unknown,
+): Record<string, Record<string, number>> | undefined {
+  if (!rawMaps || typeof rawMaps !== 'object' || Array.isArray(rawMaps)) return undefined;
+  const pruned = new Map<string, Record<string, number>>();
+  for (const [session, rawMap] of Object.entries(rawMaps as Record<string, unknown>)) {
+    const entries = readOwnRecordValue(sessionHistory, session);
+    if (!entries || entries.length === 0) continue;
+    const cleaned = pruneTimestampMap(entries, rawMap);
+    if (cleaned) pruned.set(session, cleaned);
+  }
+  return pruned.size > 0 ? Object.fromEntries(pruned) : undefined;
+}
+
+function buildQuickDataWithPrunedTimestamps(
+  nextHistory: string[],
+  nextSessionHistory: Record<string, string[]>,
+  nextHistoryTs: unknown,
+  nextSessionTs: unknown,
+  commands: string[],
+  phrases: string[],
+): QuickData {
+  const historyTimestamps = pruneTimestampMap(nextHistory, nextHistoryTs);
+  const sessionHistoryTimestamps = pruneSessionTimestampMaps(nextSessionHistory, nextSessionTs);
+  return {
+    history: nextHistory,
+    sessionHistory: nextSessionHistory,
+    ...(historyTimestamps ? { historyTimestamps } : {}),
+    ...(sessionHistoryTimestamps ? { sessionHistoryTimestamps } : {}),
+    commands,
+    phrases,
+  };
+}
+
+export function recordHistoryEntry(data: QuickData, text: string, sessionName?: string, now = Date.now()): QuickData {
   const trimmed = text.trim();
   if (!trimmed) return data;
-  const next: QuickData = {
-    ...data,
-    history: dedupPrepend(data.history, trimmed, GLOBAL_HISTORY_MAX),
-  };
+  const ts = validTimestamp(now) ?? Math.trunc(Date.now());
+  const nextHistory = dedupPrepend(data.history, trimmed, GLOBAL_HISTORY_MAX);
+  const nextHistoryTs = mapWithEntry(data.historyTimestamps, trimmed, ts);
+  let nextSessionHistory = data.sessionHistory;
+  let nextSessionTs = data.sessionHistoryTimestamps;
   if (sessionName) {
-    const prev = data.sessionHistory[sessionName] ?? [];
-    next.sessionHistory = {
-      ...data.sessionHistory,
-      [sessionName]: dedupPrepend(prev, trimmed, SESSION_HISTORY_MAX),
-    };
+    const prev = readOwnRecordValue(data.sessionHistory, sessionName) ?? [];
+    nextSessionHistory = mapWithEntry(
+      data.sessionHistory,
+      sessionName,
+      dedupPrepend(prev, trimmed, SESSION_HISTORY_MAX),
+    );
+    nextSessionTs = mapWithEntry(
+      data.sessionHistoryTimestamps,
+      sessionName,
+      mapWithEntry(readOwnRecordValue(data.sessionHistoryTimestamps, sessionName), trimmed, ts),
+    );
   }
-  return next;
+  return buildQuickDataWithPrunedTimestamps(
+    nextHistory,
+    nextSessionHistory,
+    nextHistoryTs,
+    nextSessionTs,
+    data.commands,
+    data.phrases,
+  );
 }
 
 export function getNavigableHistory(data: QuickData, sessionName?: string): string[] {
   if (!sessionName) return data.history;
-  const sessionHist = data.sessionHistory[sessionName] ?? [];
+  const sessionHist = readOwnRecordValue(data.sessionHistory, sessionName) ?? [];
   return sessionHist.length > 0 ? sessionHist : data.history;
+}
+
+export function getHistoryTimestamp(
+  data: QuickData,
+  text: string,
+  scope: HistoryScope,
+  sessionName?: string,
+): number | undefined {
+  if (scope === 'session') {
+    if (!sessionName) return undefined;
+    const sessionMap = readOwnRecordValue(data.sessionHistoryTimestamps, sessionName);
+    return validTimestamp(readOwnRecordValue(sessionMap, text));
+  }
+  let latest = validTimestamp(readOwnRecordValue(data.historyTimestamps, text));
+  if (data.sessionHistoryTimestamps) {
+    for (const sessionMap of Object.values(data.sessionHistoryTimestamps)) {
+      const candidate = validTimestamp(readOwnRecordValue(sessionMap, text));
+      if (candidate !== undefined && (latest === undefined || candidate > latest)) {
+        latest = candidate;
+      }
+    }
+  }
+  return latest;
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+export function formatHistoryTimestamp(
+  ts: number | undefined,
+  now = Date.now(),
+): { short: string; full: string } | null {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null;
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return null;
+  const ref = new Date(now);
+  const yyyy = date.getFullYear();
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const mi = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+  const datePart = yyyy === ref.getFullYear() ? `${mm}-${dd}` : `${yyyy}-${mm}-${dd}`;
+  return {
+    short: `${datePart} ${hh}:${mi}`,
+    full: `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`,
+  };
 }
 
 export function getAccountHistory(data: QuickData): string[] {
@@ -86,17 +233,901 @@ export function getAccountHistory(data: QuickData): string[] {
   };
   append(data.history);
   for (const items of Object.values(data.sessionHistory)) append(items);
-  return merged;
+  // Sort timestamped entries newest-first while preserving insertion order for
+  // legacy untimestamped entries, then enforce the global 200-item ceiling so
+  // the "All" view never exceeds GLOBAL_HISTORY_MAX.
+  const hasAnyTimestamp = merged.some((item) => getHistoryTimestamp(data, item, 'global') !== undefined);
+  const ordered = hasAnyTimestamp
+    ? merged
+        .map((item, idx) => ({ item, idx, ts: getHistoryTimestamp(data, item, 'global') ?? -1 }))
+        .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx))
+        .map((entry) => entry.item)
+    : merged;
+  return ordered.slice(0, GLOBAL_HISTORY_MAX);
 }
 
 // ── Hook ──────────────────────────────────────────────────────────────────
 
+interface AuthoritativeAuthScope {
+  userId: string;
+  baseUrl: string;
+  scopeKey: string;
+  epoch: number;
+}
+
+interface AuthBinding {
+  scope: AuthoritativeAuthScope | null;
+  epoch: number;
+  controller: AbortController;
+}
+
+interface PendingQuickDataSnapshot {
+  v: 3;
+  entryId: string;
+  clientId: string;
+  scopeKey: string;
+  updatedAt: number;
+  baseline: QuickData;
+  target: QuickData;
+  removedAllTexts?: string[];
+  localOnlyOps?: PreHydrationOp[];
+  syncConfirmed?: boolean;
+}
+
+interface PendingQuickDataSlot {
+  storageKey: string;
+  entryId: string;
+  snapshot: PendingQuickDataSnapshot;
+  legacyLocal?: {
+    baseline: QuickData | null;
+    target: QuickData | null;
+  };
+}
+
+type PreHydrationOp =
+  | { type: 'record_history'; text: string; sessionName?: string; ts: number }
+  | { type: 'remove_history'; text: string }
+  | { type: 'remove_session_history'; sessionName: string; text: string }
+  | { type: 'clear_history' }
+  | { type: 'clear_session_history'; sessionName: string }
+  | { type: 'add_command'; cmd: string }
+  | { type: 'remove_command'; cmd: string }
+  | { type: 'add_phrase'; phrase: string }
+  | { type: 'remove_phrase'; phrase: string };
+
+let _instanceCounter = 0;
+function generateClientInstanceId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch { /* ignore */ }
+  return `qp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${++_instanceCounter}`;
+}
+
+interface PendingSaveTuple {
+  revision: number;
+  entryId: string;
+  clientId: string;
+  binding: AuthBinding;
+  baselineSnapshot: QuickData;
+  expectedVersion: string | null;
+  target: QuickData;
+  removedAllTexts: string[];
+}
+
+let _clientInstanceId = generateClientInstanceId();
 let _debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let _pendingSaveTuple: PendingSaveTuple | null = null;
 let _hasHydratedFromServer = false;
 let _mutatedBeforeHydration = false;
 let _visibilityInstalled = false;
 let _visibilityHandler: (() => void) | null = null;
+let _focusHandler: (() => void) | null = null;
 let _pageHideHandler: (() => void) | null = null;
+let _authUnsubscribe: (() => void) | null = null;
+let _saveRevision = 0;
+let _inFlightSaves = 0;
+let _inFlightFetches = 0;
+let _fetchEpoch = 0;
+let _lastFetchFailed = false;
+let _pendingRetryOnFetchFailure = false;
+let _fetchSawLocalMutation = false;
+let _pendingBlindInvalidation = false;
+const _pendingRemoteVersions = new Set<string>();
+const _knownOwnPutVersionSet = new Set<string>();
+const _knownOwnPutVersionOrder: string[] = [];
+const MAX_PENDING_REMOTE_VERSIONS = 64;
+const MAX_KNOWN_OWN_PUT_VERSIONS = 32;
+const MAX_COALESCED_FETCH_PASSES = 16;
+let _baseline: QuickData | null = null;
+let _syncedData: QuickData = EMPTY_QUICK_DATA;
+let _inMemoryLocalOnly: QuickData = EMPTY_QUICK_DATA;
+let _unpersistedLocalOnlyScopeKey: string | null = null;
+let _unpersistedLocalOnlyOps: PreHydrationOp[] = [];
+const _unpersistedAppliedEntryIds = new Set<string>();
+let _syncConfirmedSlotScopeKey: string | null = null;
+const _syncConfirmedPendingEntryIds = new Set<string>();
+let _serverVersion: string | null = null;
+let _boundBinding: AuthBinding | null = null;
+const _inFlightControllers = new Set<AbortController>();
+const _pendingRemovedAllTexts = new Set<string>();
+let _preHydrationOps: PreHydrationOp[] = [];
+
+const QUICK_DATA_PENDING_KEY_PREFIX = 'imcodes.quick_data.pending:';
+const QUICK_DATA_LOCAL_ONLY_KEY_PREFIX = 'imcodes.quick_data.local_only:';
+const KEEPALIVE_SAFE_BODY_BYTES = 60_000;
+const PERMANENT_4XX_WARN_INTERVAL_MS = 60_000;
+let _lastPermanent4xxWarnAt = 0;
+
+function apiFetch<T = unknown>(path: string, opts?: RequestInit): Promise<T> {
+  return opts === undefined ? apiModule.apiFetch<T>(path) : apiModule.apiFetch<T>(path, opts);
+}
+
+/**
+ * Normalize an API base URL while preserving any service sub-path on the same
+ * origin (e.g. `https://host.test/tenant-a/` vs `https://host.test/tenant-b`),
+ * so distinct tenant/proxy paths never collide under one storage scope.
+ */
+function normalizeAuthBaseUrl(baseUrl: string | null | undefined): string {
+  if (typeof baseUrl !== 'string') return '';
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin.toLowerCase()}${cleanPath}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function readExpectedUserIdFromApi(): string | null {
+  try {
+    const fn = (apiModule as { getExpectedUserId?: unknown }).getExpectedUserId;
+    if (typeof fn !== 'function') return null;
+    const raw = (fn as () => string | null)();
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readApiBaseUrlFromApi(): string {
+  try {
+    const fn = (apiModule as { getApiBaseUrl?: unknown }).getApiBaseUrl;
+    if (typeof fn === 'function') {
+      const raw = (fn as () => string)();
+      if (typeof raw === 'string') return normalizeAuthBaseUrl(raw);
+    }
+  } catch { /* ignore */ }
+  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  return normalizeAuthBaseUrl(origin);
+}
+
+function readAuthIdentityEpochFromApi(): number {
+  try {
+    const fn = (apiModule as { getAuthIdentityEpoch?: unknown }).getAuthIdentityEpoch;
+    if (typeof fn === 'function') {
+      const val = (fn as () => number)();
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+    }
+  } catch { /* ignore */ }
+  return 0;
+}
+
+function getAuthoritativeAuthScope(): AuthoritativeAuthScope | null {
+  const userId = readExpectedUserIdFromApi();
+  if (!userId) return null;
+  const baseUrl = readApiBaseUrlFromApi();
+  const epoch = readAuthIdentityEpochFromApi();
+  return {
+    userId,
+    baseUrl,
+    scopeKey: `${baseUrl}|${userId}`,
+    epoch,
+  };
+}
+
+function captureCurrentBinding(): AuthBinding {
+  const scope = getAuthoritativeAuthScope();
+  return {
+    scope,
+    epoch: scope ? scope.epoch : readAuthIdentityEpochFromApi(),
+    controller: new AbortController(),
+  };
+}
+
+function isBindingCurrent(binding: AuthBinding | null): boolean {
+  if (!binding || binding.controller.signal.aborted) return false;
+  const current = captureCurrentBinding();
+  if (binding.epoch !== current.epoch) return false;
+  if (!binding.scope && !current.scope) return true;
+  if (!binding.scope || !current.scope) return false;
+  return binding.scope.scopeKey === current.scope.scopeKey;
+}
+
+function abortBindingAndInFlightRequests(binding?: AuthBinding | null): void {
+  const err = typeof DOMException !== 'undefined'
+    ? new DOMException('Auth binding changed', 'AbortError')
+    : new Error('Auth binding changed');
+  try { binding?.controller.abort(err); } catch { /* ignore */ }
+  for (const ctrl of [..._inFlightControllers]) {
+    try { ctrl.abort(err); } catch { /* ignore */ }
+  }
+  _inFlightControllers.clear();
+}
+
+function getQuickDataPendingScopePrefix(scope: AuthoritativeAuthScope): string {
+  return `${QUICK_DATA_PENDING_KEY_PREFIX}${encodeURIComponent(scope.scopeKey)}:`;
+}
+
+function getQuickDataPendingStorageKey(scope: AuthoritativeAuthScope | null, clientId = _clientInstanceId): string | null {
+  if (!scope || typeof localStorage === 'undefined') return null;
+  return `${getQuickDataPendingScopePrefix(scope)}${encodeURIComponent(clientId)}`;
+}
+
+function parsePendingLocalOnlyOps(rawOps: unknown): PreHydrationOp[] | undefined {
+  if (!Array.isArray(rawOps) || rawOps.length === 0) return undefined;
+  const ops: PreHydrationOp[] = [];
+  for (const item of rawOps) {
+    if (!item || typeof item !== 'object') continue;
+    const rawOp = item as Record<string, unknown>;
+    switch (rawOp.type) {
+      case 'record_history':
+        if (typeof rawOp.text === 'string' && typeof rawOp.ts === 'number' && Number.isFinite(rawOp.ts)) {
+          ops.push({
+            type: 'record_history',
+            text: rawOp.text,
+            ...(typeof rawOp.sessionName === 'string' ? { sessionName: rawOp.sessionName } : {}),
+            ts: Math.trunc(rawOp.ts),
+          });
+        }
+        break;
+      case 'remove_history':
+        if (typeof rawOp.text === 'string') ops.push({ type: 'remove_history', text: rawOp.text });
+        break;
+      case 'remove_session_history':
+        if (typeof rawOp.sessionName === 'string' && typeof rawOp.text === 'string') {
+          ops.push({ type: 'remove_session_history', sessionName: rawOp.sessionName, text: rawOp.text });
+        }
+        break;
+      case 'clear_history':
+        ops.push({ type: 'clear_history' });
+        break;
+      case 'clear_session_history':
+        if (typeof rawOp.sessionName === 'string') {
+          ops.push({ type: 'clear_session_history', sessionName: rawOp.sessionName });
+        }
+        break;
+      case 'add_command':
+        if (typeof rawOp.cmd === 'string') ops.push({ type: 'add_command', cmd: rawOp.cmd });
+        break;
+      case 'remove_command':
+        if (typeof rawOp.cmd === 'string') ops.push({ type: 'remove_command', cmd: rawOp.cmd });
+        break;
+      case 'add_phrase':
+        if (typeof rawOp.phrase === 'string') ops.push({ type: 'add_phrase', phrase: rawOp.phrase });
+        break;
+      case 'remove_phrase':
+        if (typeof rawOp.phrase === 'string') ops.push({ type: 'remove_phrase', phrase: rawOp.phrase });
+        break;
+    }
+  }
+  return ops.length > 0 ? ops : undefined;
+}
+
+function parsePendingSnapshotSlot(
+  raw: string | null,
+  storageKey: string,
+  expectedScopeKey: string,
+): PendingQuickDataSlot | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingQuickDataSnapshot> | null;
+    if (
+      !parsed
+      || typeof parsed !== 'object'
+      || parsed.v !== 3
+      || parsed.scopeKey !== expectedScopeKey
+      || typeof parsed.entryId !== 'string'
+      || !parsed.entryId
+      || typeof parsed.clientId !== 'string'
+      || !parsed.clientId
+    ) {
+      return null;
+    }
+    const rawBaseline = normalizeQuickData(parsed.baseline);
+    const rawTarget = normalizeQuickData(parsed.target);
+    const legacyBaselineLocal = extractLocalOnlyQuickData(rawBaseline);
+    const legacyTargetLocal = extractLocalOnlyQuickData(rawTarget);
+    const localOnlyOps = parsePendingLocalOnlyOps(parsed.localOnlyOps);
+    return {
+      storageKey,
+      entryId: parsed.entryId,
+      snapshot: {
+        v: 3,
+        entryId: parsed.entryId,
+        clientId: parsed.clientId,
+        scopeKey: expectedScopeKey,
+        updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
+        baseline: sanitizeQuickDataForSync(rawBaseline),
+        target: sanitizeQuickDataForSync(rawTarget),
+        ...(Array.isArray(parsed.removedAllTexts)
+          ? { removedAllTexts: parsed.removedAllTexts.filter((item): item is string => typeof item === 'string') }
+          : {}),
+        ...(localOnlyOps ? { localOnlyOps } : {}),
+        ...(parsed.syncConfirmed === true ? { syncConfirmed: true } : {}),
+      },
+      ...(!localOnlyOps && (legacyBaselineLocal !== null || legacyTargetLocal !== null)
+        ? { legacyLocal: { baseline: legacyBaselineLocal, target: legacyTargetLocal } }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingSnapshot(scope: AuthoritativeAuthScope | null, snapshot: PendingQuickDataSnapshot): void {
+  const key = getQuickDataPendingStorageKey(scope, snapshot.clientId);
+  if (!key || !scope || snapshot.scopeKey !== scope.scopeKey) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(snapshot));
+  } catch { /* ignore quota/private mode errors */ }
+}
+
+function readPendingSnapshots(scope: AuthoritativeAuthScope | null): PendingQuickDataSlot[] {
+  if (!scope || typeof localStorage === 'undefined') return [];
+  const prefix = getQuickDataPendingScopePrefix(scope);
+  const slots: PendingQuickDataSlot[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const slot = parsePendingSnapshotSlot(localStorage.getItem(k), k, scope.scopeKey);
+      if (slot) slots.push(slot);
+    }
+  } catch { /* ignore */ }
+  slots.sort((a, b) => (a.snapshot.updatedAt !== b.snapshot.updatedAt
+    ? a.snapshot.updatedAt - b.snapshot.updatedAt
+    : a.entryId.localeCompare(b.entryId)));
+  return slots;
+}
+
+function clearPendingSlotIfEntryId(storageKey: string, expectedScopeKey: string, expectedEntryId: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const slot = parsePendingSnapshotSlot(localStorage.getItem(storageKey), storageKey, expectedScopeKey);
+    if (slot && slot.entryId === expectedEntryId) {
+      localStorage.removeItem(storageKey);
+    }
+  } catch { /* ignore */ }
+}
+
+function recordSyncConfirmedFallback(scopeKey: string, entryId: string): void {
+  if (_syncConfirmedSlotScopeKey !== scopeKey) {
+    _syncConfirmedSlotScopeKey = scopeKey;
+    _syncConfirmedPendingEntryIds.clear();
+  }
+  _syncConfirmedPendingEntryIds.add(entryId);
+}
+
+function isSlotSyncConfirmed(scope: AuthoritativeAuthScope | null, slot: PendingQuickDataSlot): boolean {
+  if (slot.snapshot.syncConfirmed === true) return true;
+  if (!scope) return false;
+  return _syncConfirmedSlotScopeKey === scope.scopeKey && _syncConfirmedPendingEntryIds.has(slot.entryId);
+}
+
+function markPendingSlotSyncConfirmedIfEntryId(
+  storageKey: string,
+  scope: AuthoritativeAuthScope,
+  expectedEntryId: string,
+): void {
+  if (typeof localStorage === 'undefined') {
+    recordSyncConfirmedFallback(scope.scopeKey, expectedEntryId);
+    return;
+  }
+  try {
+    const slot = parsePendingSnapshotSlot(localStorage.getItem(storageKey), storageKey, scope.scopeKey);
+    if (!slot || slot.entryId !== expectedEntryId) return;
+    if (!slotHasLocalOnlyPayload(slot)) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const localRemoved = slot.snapshot.removedAllTexts?.filter((item) => !isSyncableQuickDataEntry(item)) ?? [];
+    const trimmedRecord: PendingQuickDataSnapshot = {
+      v: 3,
+      entryId: slot.snapshot.entryId,
+      clientId: slot.snapshot.clientId,
+      scopeKey: slot.snapshot.scopeKey,
+      updatedAt: slot.snapshot.updatedAt,
+      baseline: slot.legacyLocal?.baseline ?? EMPTY_QUICK_DATA,
+      target: slot.legacyLocal?.target ?? EMPTY_QUICK_DATA,
+      ...(localRemoved.length > 0 ? { removedAllTexts: localRemoved } : {}),
+      ...(slot.snapshot.localOnlyOps ? { localOnlyOps: slot.snapshot.localOnlyOps } : {}),
+      syncConfirmed: true,
+    };
+    localStorage.setItem(storageKey, JSON.stringify(trimmedRecord));
+  } catch {
+    recordSyncConfirmedFallback(scope.scopeKey, expectedEntryId);
+  }
+}
+
+function settleConsolidatedPendingSlotsAfterSync(
+  scope: AuthoritativeAuthScope,
+  slots: readonly PendingQuickDataSlot[],
+): void {
+  const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(scope).appliedPendingEntryIds);
+  for (const slot of slots) {
+    if (!slotHasLocalOnlyPayload(slot) || diskAppliedIds.has(slot.entryId)) {
+      clearPendingSlotIfEntryId(slot.storageKey, scope.scopeKey, slot.entryId);
+    } else {
+      markPendingSlotSyncConfirmedIfEntryId(slot.storageKey, scope, slot.entryId);
+    }
+  }
+}
+
+function clearAllPendingSnapshotsForTests(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(QUICK_DATA_PENDING_KEY_PREFIX) || k.startsWith(QUICK_DATA_LOCAL_ONLY_KEY_PREFIX))) keys.push(k);
+    }
+    for (const k of keys) localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
+
+function getQuickDataLocalOnlyStorageKey(scope: AuthoritativeAuthScope | null): string | null {
+  if (!scope || typeof localStorage === 'undefined') return null;
+  return `${QUICK_DATA_LOCAL_ONLY_KEY_PREFIX}${encodeURIComponent(scope.scopeKey)}`;
+}
+
+function extractLocalOnlyQuickData(data: QuickData): QuickData | null {
+  const history = data.history.filter((item) => !isSyncableQuickDataEntry(item));
+  const sessionHistoryMap = new Map<string, string[]>();
+  for (const [session, entries] of Object.entries(data.sessionHistory)) {
+    const overlong = entries.filter((item) => !isSyncableQuickDataEntry(item));
+    if (overlong.length > 0) sessionHistoryMap.set(session, overlong);
+  }
+  const commands = data.commands.filter((item) => !isSyncableQuickDataEntry(item));
+  const phrases = data.phrases.filter((item) => !isSyncableQuickDataEntry(item));
+  if (history.length === 0 && sessionHistoryMap.size === 0 && commands.length === 0 && phrases.length === 0) {
+    return null;
+  }
+  return buildQuickDataWithPrunedTimestamps(
+    history,
+    Object.fromEntries(sessionHistoryMap),
+    data.historyTimestamps,
+    data.sessionHistoryTimestamps,
+    commands,
+    phrases,
+  );
+}
+
+interface LocalOnlyStoreRecord {
+  exists: boolean;
+  data: QuickData;
+  appliedPendingEntryIds: string[];
+}
+
+function readDiskLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): LocalOnlyStoreRecord {
+  if (!scope) return { exists: false, data: _inMemoryLocalOnly, appliedPendingEntryIds: [] };
+  const key = getQuickDataLocalOnlyStorageKey(scope);
+  if (!key) return { exists: false, data: _inMemoryLocalOnly, appliedPendingEntryIds: [] };
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
+    const parsed = JSON.parse(raw) as {
+      v?: unknown;
+      scopeKey?: unknown;
+      data?: unknown;
+      appliedPendingEntryIds?: unknown;
+    } | null;
+    if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || parsed.scopeKey !== scope.scopeKey) {
+      return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
+    }
+    const appliedPendingEntryIds = Array.isArray(parsed.appliedPendingEntryIds)
+      ? Array.from(new Set(parsed.appliedPendingEntryIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+      : [];
+    return {
+      exists: true,
+      data: extractLocalOnlyQuickData(normalizeQuickData(parsed.data)) ?? EMPTY_QUICK_DATA,
+      appliedPendingEntryIds,
+    };
+  } catch {
+    return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
+  }
+}
+
+function readLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): LocalOnlyStoreRecord {
+  const disk = readDiskLocalOnlyStoreRecord(scope);
+  if (!scope || _unpersistedLocalOnlyScopeKey !== scope.scopeKey) {
+    return disk;
+  }
+  const mergedData = _unpersistedLocalOnlyOps.length > 0
+    ? applyLocalOnlyOpsList(disk.data, _unpersistedLocalOnlyOps)
+    : disk.data;
+  const appliedSet = new Set<string>(disk.appliedPendingEntryIds);
+  for (const id of _unpersistedAppliedEntryIds) appliedSet.add(id);
+  return {
+    exists: disk.exists || _unpersistedLocalOnlyOps.length > 0,
+    data: mergedData,
+    appliedPendingEntryIds: Array.from(appliedSet),
+  };
+}
+
+function readLocalOnlySnapshot(scope: AuthoritativeAuthScope | null): QuickData {
+  return readLocalOnlyStoreRecord(scope).data;
+}
+
+function clearUnpersistedLocalOnlyFallback(scopeKey?: string): void {
+  if (!scopeKey || _unpersistedLocalOnlyScopeKey === scopeKey) {
+    _unpersistedLocalOnlyScopeKey = null;
+    _unpersistedLocalOnlyOps = [];
+    _unpersistedAppliedEntryIds.clear();
+  }
+  if (!scopeKey) {
+    _syncConfirmedSlotScopeKey = null;
+    _syncConfirmedPendingEntryIds.clear();
+  }
+}
+
+function stashUnpersistedLocalOnlyFallback(
+  scopeKey: string,
+  ops: readonly PreHydrationOp[],
+  appliedIds?: readonly string[],
+): void {
+  if (_unpersistedLocalOnlyScopeKey !== scopeKey) {
+    _unpersistedLocalOnlyScopeKey = scopeKey;
+    _unpersistedLocalOnlyOps = [];
+    _unpersistedAppliedEntryIds.clear();
+  }
+  if (ops.length > 0) _unpersistedLocalOnlyOps.push(...ops);
+  if (appliedIds) {
+    for (const id of appliedIds) _unpersistedAppliedEntryIds.add(id);
+  }
+}
+
+function writeLocalOnlyStoreRecord(
+  scope: AuthoritativeAuthScope,
+  data: QuickData,
+  appliedPendingEntryIds: readonly string[] = [],
+): { persisted: boolean; data: QuickData } {
+  const key = getQuickDataLocalOnlyStorageKey(scope);
+  const cleaned = extractLocalOnlyQuickData(data) ?? EMPTY_QUICK_DATA;
+  if (!key) return { persisted: false, data: cleaned };
+  const dedupedIds = Array.from(new Set(appliedPendingEntryIds)).slice(-200);
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        v: 1,
+        scopeKey: scope.scopeKey,
+        data: cleaned,
+        ...(dedupedIds.length > 0 ? { appliedPendingEntryIds: dedupedIds } : {}),
+      }),
+    );
+    clearUnpersistedLocalOnlyFallback(scope.scopeKey);
+    return { persisted: true, data: cleaned };
+  } catch {
+    return { persisted: false, data: cleaned };
+  }
+}
+
+function deriveLocalOnlyDeltaOps(prev: QuickData, next: QuickData): PreHydrationOp[] {
+  const ops: PreHydrationOp[] = [];
+  const nextHistorySet = new Set(next.history);
+  for (const text of prev.history) {
+    if (!nextHistorySet.has(text)) ops.push({ type: 'remove_history', text });
+  }
+  for (let i = next.history.length - 1; i >= 0; i--) {
+    const text = next.history[i]!;
+    const prevTs = readOwnRecordValue(prev.historyTimestamps, text);
+    const nextTs = readOwnRecordValue(next.historyTimestamps, text);
+    if (!prev.history.includes(text) || (nextTs !== undefined && nextTs !== prevTs)) {
+      ops.push({ type: 'record_history', text, ts: nextTs ?? Math.trunc(Date.now()) });
+    }
+  }
+  const sessions = new Set([...Object.keys(prev.sessionHistory), ...Object.keys(next.sessionHistory)]);
+  for (const sessionName of sessions) {
+    const prevList = readOwnRecordValue(prev.sessionHistory, sessionName) ?? [];
+    const nextList = readOwnRecordValue(next.sessionHistory, sessionName) ?? [];
+    const nextSet = new Set(nextList);
+    for (const text of prevList) {
+      if (!nextSet.has(text)) ops.push({ type: 'remove_session_history', sessionName, text });
+    }
+    const prevSessionTsMap = readOwnRecordValue(prev.sessionHistoryTimestamps, sessionName);
+    const nextSessionTsMap = readOwnRecordValue(next.sessionHistoryTimestamps, sessionName);
+    for (let i = nextList.length - 1; i >= 0; i--) {
+      const text = nextList[i]!;
+      const prevTs = readOwnRecordValue(prevSessionTsMap, text);
+      const nextTs = readOwnRecordValue(nextSessionTsMap, text);
+      if (!prevList.includes(text) || (nextTs !== undefined && nextTs !== prevTs)) {
+        ops.push({ type: 'record_history', text, sessionName, ts: nextTs ?? Math.trunc(Date.now()) });
+      }
+    }
+  }
+  const nextCmdSet = new Set(next.commands);
+  for (const cmd of prev.commands) if (!nextCmdSet.has(cmd)) ops.push({ type: 'remove_command', cmd });
+  for (const cmd of next.commands) if (!prev.commands.includes(cmd)) ops.push({ type: 'add_command', cmd });
+  const nextPhraseSet = new Set(next.phrases);
+  for (const phrase of prev.phrases) if (!nextPhraseSet.has(phrase)) ops.push({ type: 'remove_phrase', phrase });
+  for (const phrase of next.phrases) if (!prev.phrases.includes(phrase)) ops.push({ type: 'add_phrase', phrase });
+  return ops;
+}
+
+function isLocalOnlyOp(op: PreHydrationOp): boolean {
+  switch (op.type) {
+    case 'record_history':
+    case 'remove_history':
+    case 'remove_session_history':
+      return !isSyncableQuickDataEntry(op.text);
+    case 'add_command':
+    case 'remove_command':
+      return !isSyncableQuickDataEntry(op.cmd);
+    case 'add_phrase':
+    case 'remove_phrase':
+      return !isSyncableQuickDataEntry(op.phrase);
+    case 'clear_history':
+    case 'clear_session_history':
+      return true;
+  }
+}
+
+function isSyncHistoryClearOrSyncOp(op: PreHydrationOp): boolean {
+  switch (op.type) {
+    case 'record_history':
+    case 'remove_history':
+    case 'remove_session_history':
+      return isSyncableQuickDataEntry(op.text);
+    case 'add_command':
+    case 'remove_command':
+      return isSyncableQuickDataEntry(op.cmd);
+    case 'add_phrase':
+    case 'remove_phrase':
+      return isSyncableQuickDataEntry(op.phrase);
+    case 'clear_history':
+    case 'clear_session_history':
+      return true;
+  }
+}
+
+function filterLocalOnlyOps(ops: readonly PreHydrationOp[]): PreHydrationOp[] {
+  return ops.filter(isLocalOnlyOp);
+}
+
+function applyLocalOnlyOp(base: QuickData, op: PreHydrationOp): QuickData {
+  if (!isLocalOnlyOp(op)) return base;
+  if (op.type === 'clear_history') {
+    const hasSessionItems = Object.values(base.sessionHistory).some((items) => items.length > 0);
+    if (base.history.length === 0 && !hasSessionItems && !base.historyTimestamps && !base.sessionHistoryTimestamps) {
+      return base;
+    }
+  } else if (op.type === 'clear_session_history') {
+    if ((readOwnRecordValue(base.sessionHistory, op.sessionName) ?? []).length === 0) return base;
+  }
+  const applied = applyPreHydrationOp(base, op);
+  if (applied === base) return base;
+  return extractLocalOnlyQuickData(applied) ?? EMPTY_QUICK_DATA;
+}
+
+function applyLocalOnlyOpsList(base: QuickData, ops: readonly PreHydrationOp[]): QuickData {
+  let acc = base;
+  for (const op of ops) acc = applyLocalOnlyOp(acc, op);
+  return acc;
+}
+
+function commitLocalOnlyOps(scope: AuthoritativeAuthScope | null, ops: readonly PreHydrationOp[]): QuickData {
+  if (ops.length === 0) return readLocalOnlySnapshot(scope);
+  const current = readLocalOnlyStoreRecord(scope);
+  const next = applyLocalOnlyOpsList(current.data, ops);
+  if (next === current.data) return current.data;
+  if (scope) {
+    const res = writeLocalOnlyStoreRecord(scope, next, current.appliedPendingEntryIds);
+    if (!res.persisted) {
+      stashUnpersistedLocalOnlyFallback(scope.scopeKey, ops);
+    }
+    return res.data;
+  }
+  _inMemoryLocalOnly = next;
+  return next;
+}
+
+function composeQuickDataView(synced: QuickData, localOnly: QuickData | null | undefined): QuickData {
+  const localClean = localOnly ? extractLocalOnlyQuickData(localOnly) : null;
+  if (!localClean) return synced;
+  return mergeQuickDataThreeWay(EMPTY_QUICK_DATA, localClean, synced);
+}
+
+function slotHasLocalOnlyPayload(slot: PendingQuickDataSlot): boolean {
+  if (slot.snapshot.localOnlyOps?.length) return true;
+  if (slot.legacyLocal) return true;
+  return Boolean(slot.snapshot.removedAllTexts?.some((text) => !isSyncableQuickDataEntry(text)));
+}
+
+function replayPendingLocalOnlySlots(
+  scope: AuthoritativeAuthScope | null,
+  slots: readonly PendingQuickDataSlot[],
+  localPreOps: readonly PreHydrationOp[],
+): QuickData {
+  const store = readLocalOnlyStoreRecord(scope);
+  const activeSlotIds = new Set(slots.map((s) => s.entryId));
+  const appliedIds = new Set(store.appliedPendingEntryIds.filter((id) => activeSlotIds.has(id)));
+  let next = store.data;
+  let dirty = false;
+  let metaDirty = appliedIds.size !== store.appliedPendingEntryIds.length;
+  const fallbackOps: PreHydrationOp[] = [];
+  const newlyAppliedIds: string[] = [];
+
+  for (const slot of slots) {
+    if (appliedIds.has(slot.entryId)) {
+      continue;
+    }
+    if (slot.snapshot.localOnlyOps?.length) {
+      const updated = applyLocalOnlyOpsList(next, slot.snapshot.localOnlyOps);
+      if (updated !== next) {
+        next = updated;
+        dirty = true;
+        fallbackOps.push(...slot.snapshot.localOnlyOps);
+      }
+      appliedIds.add(slot.entryId);
+      newlyAppliedIds.push(slot.entryId);
+      metaDirty = true;
+      continue;
+    }
+    if (slot.legacyLocal) {
+      const bLocal = slot.legacyLocal.baseline ?? EMPTY_QUICK_DATA;
+      const tLocal = slot.legacyLocal.target ?? EMPTY_QUICK_DATA;
+      const merged = !store.exists && !dirty
+        ? mergeQuickDataThreeWay(EMPTY_QUICK_DATA, tLocal, EMPTY_QUICK_DATA, slot.snapshot.removedAllTexts)
+        : mergeQuickDataThreeWay(bLocal, tLocal, next, slot.snapshot.removedAllTexts);
+      const cleaned = extractLocalOnlyQuickData(merged) ?? EMPTY_QUICK_DATA;
+      if (JSON.stringify(cleaned) !== JSON.stringify(next)) {
+        fallbackOps.push(...deriveLocalOnlyDeltaOps(next, cleaned));
+        next = cleaned;
+        dirty = true;
+      }
+      appliedIds.add(slot.entryId);
+      newlyAppliedIds.push(slot.entryId);
+      metaDirty = true;
+      continue;
+    }
+    if (slot.snapshot.removedAllTexts?.length) {
+      const removeOps: PreHydrationOp[] = slot.snapshot.removedAllTexts
+        .filter((text) => !isSyncableQuickDataEntry(text))
+        .map((text) => ({ type: 'remove_history', text }));
+      if (removeOps.length > 0) {
+        const updated = applyLocalOnlyOpsList(next, removeOps);
+        if (updated !== next) {
+          next = updated;
+          dirty = true;
+          fallbackOps.push(...removeOps);
+        }
+        appliedIds.add(slot.entryId);
+        newlyAppliedIds.push(slot.entryId);
+        metaDirty = true;
+      }
+    }
+  }
+
+  if (localPreOps.length > 0) {
+    const updated = applyLocalOnlyOpsList(next, localPreOps);
+    if (updated !== next) {
+      next = updated;
+      dirty = true;
+      fallbackOps.push(...localPreOps);
+    }
+  }
+
+  if (dirty || newlyAppliedIds.length > 0 || (store.exists && metaDirty)) {
+    if (scope) {
+      const res = writeLocalOnlyStoreRecord(scope, next, Array.from(appliedIds));
+      if (!res.persisted && (fallbackOps.length > 0 || newlyAppliedIds.length > 0)) {
+        stashUnpersistedLocalOnlyFallback(scope.scopeKey, fallbackOps, newlyAppliedIds);
+      }
+      return res.data;
+    }
+    _inMemoryLocalOnly = next;
+  }
+  return next;
+}
+
+function resetPendingInvalidations(): void {
+  _pendingBlindInvalidation = false;
+  _pendingRemoteVersions.clear();
+}
+
+function recordPendingRemoteVersion(version: string): void {
+  if (_pendingBlindInvalidation) return;
+  if (_pendingRemoteVersions.size >= MAX_PENDING_REMOTE_VERSIONS) {
+    _pendingBlindInvalidation = true;
+    _pendingRemoteVersions.clear();
+    return;
+  }
+  _pendingRemoteVersions.add(version);
+}
+
+function recordKnownOwnPutVersion(version: string): void {
+  _pendingRemoteVersions.delete(version);
+  if (_knownOwnPutVersionSet.has(version)) return;
+  _knownOwnPutVersionSet.add(version);
+  _knownOwnPutVersionOrder.push(version);
+  if (_knownOwnPutVersionOrder.length > MAX_KNOWN_OWN_PUT_VERSIONS) {
+    const oldest = _knownOwnPutVersionOrder.shift();
+    if (oldest !== undefined) _knownOwnPutVersionSet.delete(oldest);
+  }
+}
+
+function isKnownOwnEchoVersion(version: string | null): boolean {
+  return version !== null && (_knownOwnPutVersionSet.has(version) || version === _serverVersion);
+}
+
+function hasPendingInvalidation(): boolean {
+  return _pendingBlindInvalidation || _pendingRemoteVersions.size > 0;
+}
+
+function drainPendingQuickDataRevalidate(binding?: AuthBinding | null): void {
+  if (_inFlightSaves > 0 || _inFlightFetches > 0) return;
+  if (!hasPendingInvalidation()) return;
+  if (binding && !isBindingCurrent(binding)) {
+    resetPendingInvalidations();
+    return;
+  }
+  if (!quickDataResource.hasSubscribers()) {
+    resetPendingInvalidations();
+    return;
+  }
+  quickDataResource.invalidate();
+}
+
+function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): void {
+  if (_debounceTimer) {
+    clearTimeout(_debounceTimer);
+    _debounceTimer = null;
+  }
+  _pendingSaveTuple = null;
+  abortBindingAndInFlightRequests(_boundBinding);
+  _hasHydratedFromServer = false;
+  _mutatedBeforeHydration = false;
+  _lastPermanent4xxWarnAt = 0;
+  _saveRevision += 1;
+  _inFlightFetches = 0;
+  _fetchEpoch += 1;
+  _lastFetchFailed = false;
+  _pendingRetryOnFetchFailure = false;
+  _fetchSawLocalMutation = false;
+  resetPendingInvalidations();
+  _knownOwnPutVersionSet.clear();
+  _knownOwnPutVersionOrder.length = 0;
+  _baseline = null;
+  _syncedData = EMPTY_QUICK_DATA;
+  _inMemoryLocalOnly = EMPTY_QUICK_DATA;
+  clearUnpersistedLocalOnlyFallback();
+  _serverVersion = null;
+  _boundBinding = captureCurrentBinding();
+  _pendingRemovedAllTexts.clear();
+  _preHydrationOps = [];
+  _pendingPhraseAdds.clear();
+  _pendingCommandAdds.clear();
+  quickDataResource.mutate(EMPTY_QUICK_DATA);
+  if (revalidateSubscribers && quickDataResource.hasSubscribers()) {
+    quickDataResource.invalidate();
+  }
+}
+
+function ensureAuthChangeSubscription(): void {
+  if (_authUnsubscribe) return;
+  try {
+    const fn = (apiModule as { subscribeAuthIdentityChange?: unknown }).subscribeAuthIdentityChange;
+    if (typeof fn === 'function') {
+      _authUnsubscribe = (fn as (listener: () => void) => () => void)(() => {
+        resetInMemoryQuickDataForAuthChange(true);
+      });
+    }
+  } catch { /* ignore */ }
+}
 
 // ── Pending-add tracking ─────────────────────────────────────────────────
 // User-added custom phrases/commands are persisted via a 2-second debounced
@@ -127,30 +1158,40 @@ function normalizeStringList(value: unknown): string[] {
 
 export function normalizeQuickData(raw: unknown): QuickData {
   const data = raw && typeof raw === 'object' ? raw as Partial<QuickData> : {};
-  const sessionHistory: Record<string, string[]> = {};
-  if (data.sessionHistory && typeof data.sessionHistory === 'object') {
+  const sessionHistoryMap = new Map<string, string[]>();
+  if (data.sessionHistory && typeof data.sessionHistory === 'object' && !Array.isArray(data.sessionHistory)) {
     for (const [session, entries] of Object.entries(data.sessionHistory)) {
-      sessionHistory[session] = normalizeStringList(entries).slice(0, SESSION_HISTORY_MAX);
+      sessionHistoryMap.set(session, normalizeStringList(entries).slice(0, SESSION_HISTORY_MAX));
     }
   }
-  return {
-    history: normalizeStringList(data.history).slice(0, GLOBAL_HISTORY_MAX),
-    sessionHistory,
-    commands: normalizeStringList(data.commands),
-    phrases: normalizeStringList(data.phrases),
-  };
+  return buildQuickDataWithPrunedTimestamps(
+    normalizeStringList(data.history).slice(0, GLOBAL_HISTORY_MAX),
+    Object.fromEntries(sessionHistoryMap),
+    data.historyTimestamps,
+    data.sessionHistoryTimestamps,
+    normalizeStringList(data.commands).slice(0, CUSTOM_LIST_MAX),
+    normalizeStringList(data.phrases).slice(0, CUSTOM_LIST_MAX),
+  );
 }
 
-function mergeLocalFirst(local: string[], server: string[], max: number): string[] {
-  const merged: string[] = [];
-  const seen = new Set<string>();
-  for (const item of [...local, ...server]) {
-    if (seen.has(item)) continue;
-    seen.add(item);
-    merged.push(item);
-    if (merged.length >= max) break;
+/**
+ * Strip entries longer than 500 UTF-16 code units and enforce the server 200-item
+ * ceiling across all arrays so client PUT bodies and baselines match server rules.
+ */
+export function sanitizeQuickDataForSync(data: QuickData): QuickData {
+  const sessionHistoryMap = new Map<string, string[]>();
+  for (const [session, entries] of Object.entries(data.sessionHistory)) {
+    const syncEntries = entries.filter(isSyncableQuickDataEntry).slice(0, SESSION_HISTORY_MAX);
+    sessionHistoryMap.set(session, syncEntries);
   }
-  return merged;
+  return buildQuickDataWithPrunedTimestamps(
+    data.history.filter(isSyncableQuickDataEntry).slice(0, GLOBAL_HISTORY_MAX),
+    Object.fromEntries(sessionHistoryMap),
+    data.historyTimestamps,
+    data.sessionHistoryTimestamps,
+    data.commands.filter(isSyncableQuickDataEntry).slice(-CUSTOM_LIST_MAX),
+    data.phrases.filter(isSyncableQuickDataEntry).slice(-CUSTOM_LIST_MAX),
+  );
 }
 
 function unionServerLocal(server: string[], local: string[]): string[] {
@@ -164,17 +1205,214 @@ function unionServerLocal(server: string[], local: string[]): string[] {
   return merged;
 }
 
-function mergeQuickDataForHydration(server: QuickData, local: QuickData): QuickData {
-  const sessionHistory: Record<string, string[]> = { ...server.sessionHistory };
-  for (const session of new Set([...Object.keys(server.sessionHistory), ...Object.keys(local.sessionHistory)])) {
-    sessionHistory[session] = mergeLocalFirst(local.sessionHistory[session] ?? [], server.sessionHistory[session] ?? [], SESSION_HISTORY_MAX);
+function mergeOrderedHistoryLists(
+  baselineList: readonly string[],
+  localList: readonly string[],
+  serverList: readonly string[],
+  baselineTsMap: Record<string, number> | undefined,
+  localTsMap: Record<string, number> | undefined,
+  serverTsMap: Record<string, number> | undefined,
+  removedAllSet: ReadonlySet<string>,
+  max: number,
+): { entries: string[]; timestamps: Record<string, number> | undefined } {
+  const baselineSet = new Set(baselineList);
+  const localSet = new Set(localList);
+  const removed = new Set<string>();
+  for (const item of baselineList) {
+    if (!localSet.has(item)) removed.add(item);
   }
-  return {
-    history: mergeLocalFirst(local.history, server.history, GLOBAL_HISTORY_MAX),
-    sessionHistory,
-    commands: unionServerLocal(server.commands, local.commands),
-    phrases: unionServerLocal(server.phrases, local.phrases),
-  };
+  for (const item of removedAllSet) {
+    if (!localSet.has(item)) removed.add(item);
+  }
+
+  // Extract ONLY local additions and genuine local re-sends (newer timestamp
+  // than baseline). Unmodified baseline items follow the server's existence
+  // and timestamp so deletes performed on another device are never revived.
+  const localAddedOrUpdated: string[] = [];
+  const localAddedOrUpdatedSet = new Set<string>();
+  for (const item of localList) {
+    const inBaseline = baselineSet.has(item);
+    const baseTs = validTimestamp(readOwnRecordValue(baselineTsMap, item));
+    const localTs = validTimestamp(readOwnRecordValue(localTsMap, item));
+    const isAdded = !inBaseline;
+    const isUpdated = inBaseline && localTs !== undefined && localTs > (baseTs ?? -1);
+    if (isAdded || isUpdated) {
+      localAddedOrUpdated.push(item);
+      localAddedOrUpdatedSet.add(item);
+    }
+  }
+
+  const survivingServer = serverList.filter((item) => !removed.has(item));
+  const combined: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...localAddedOrUpdated, ...survivingServer]) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    combined.push(item);
+  }
+
+  const tsMap = new Map<string, number>();
+  for (const item of combined) {
+    const serverTs = validTimestamp(readOwnRecordValue(serverTsMap, item));
+    const localTs = localAddedOrUpdatedSet.has(item)
+      ? validTimestamp(readOwnRecordValue(localTsMap, item))
+      : undefined;
+    const best = localTs !== undefined && serverTs !== undefined
+      ? Math.max(localTs, serverTs)
+      : (localTs ?? serverTs);
+    if (best !== undefined) tsMap.set(item, best);
+  }
+  const ordered = tsMap.size > 0
+    ? combined
+        .map((item, idx) => ({ item, idx, ts: tsMap.get(item) ?? -1 }))
+        .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx))
+        .map((entry) => entry.item)
+    : combined;
+  const entries = ordered.slice(0, max);
+  const timestamps = pruneTimestampMap(entries, Object.fromEntries(tsMap));
+  return { entries, timestamps };
+}
+
+function mergeCustomListThreeWay(
+  baselineList: readonly string[],
+  localList: readonly string[],
+  serverList: readonly string[],
+): string[] {
+  const localSet = new Set(localList);
+  const removed = new Set(baselineList.filter((item) => !localSet.has(item)));
+  const added = localList.filter((item) => !baselineList.includes(item));
+  return unionServerLocal(serverList.filter((item) => !removed.has(item)), added).slice(-CUSTOM_LIST_MAX);
+}
+
+export function mergeQuickDataThreeWay(
+  baseline: QuickData,
+  local: QuickData,
+  server: QuickData,
+  removedAllTexts?: readonly string[],
+): QuickData {
+  const removedAllSet = new Set<string>(removedAllTexts ?? []);
+  const globalMerged = mergeOrderedHistoryLists(
+    baseline.history,
+    local.history,
+    server.history,
+    baseline.historyTimestamps,
+    local.historyTimestamps,
+    server.historyTimestamps,
+    removedAllSet,
+    GLOBAL_HISTORY_MAX,
+  );
+  const sessionNames = new Set([
+    ...Object.keys(baseline.sessionHistory),
+    ...Object.keys(local.sessionHistory),
+    ...Object.keys(server.sessionHistory),
+  ]);
+  const sessionHistoryMap = new Map<string, string[]>();
+  const sessionTsMap = new Map<string, Record<string, number>>();
+  for (const session of sessionNames) {
+    const mergedSession = mergeOrderedHistoryLists(
+      readOwnRecordValue(baseline.sessionHistory, session) ?? [],
+      readOwnRecordValue(local.sessionHistory, session) ?? [],
+      readOwnRecordValue(server.sessionHistory, session) ?? [],
+      readOwnRecordValue(baseline.sessionHistoryTimestamps, session),
+      readOwnRecordValue(local.sessionHistoryTimestamps, session),
+      readOwnRecordValue(server.sessionHistoryTimestamps, session),
+      removedAllSet,
+      SESSION_HISTORY_MAX,
+    );
+    sessionHistoryMap.set(session, mergedSession.entries);
+    if (mergedSession.timestamps) sessionTsMap.set(session, mergedSession.timestamps);
+  }
+  return buildQuickDataWithPrunedTimestamps(
+    globalMerged.entries,
+    Object.fromEntries(sessionHistoryMap),
+    globalMerged.timestamps,
+    Object.fromEntries(sessionTsMap),
+    mergeCustomListThreeWay(baseline.commands, local.commands, server.commands),
+    mergeCustomListThreeWay(baseline.phrases, local.phrases, server.phrases),
+  );
+}
+
+export function mergeQuickDataForHydration(server: QuickData, local: QuickData): QuickData {
+  return mergeQuickDataThreeWay(EMPTY_QUICK_DATA, local, server);
+}
+
+function removeHistoryFromData(data: QuickData, text: string): QuickData {
+  const inGlobal = data.history.includes(text);
+  let inAnySession = false;
+  const nextSessionHistoryMap = new Map<string, string[]>();
+  for (const [session, list] of Object.entries(data.sessionHistory)) {
+    if (list.includes(text)) {
+      inAnySession = true;
+      nextSessionHistoryMap.set(session, list.filter((h) => h !== text));
+    } else {
+      nextSessionHistoryMap.set(session, list);
+    }
+  }
+  if (!inGlobal && !inAnySession) return data;
+  return buildQuickDataWithPrunedTimestamps(
+    inGlobal ? data.history.filter((h) => h !== text) : data.history,
+    Object.fromEntries(nextSessionHistoryMap),
+    data.historyTimestamps,
+    data.sessionHistoryTimestamps,
+    data.commands,
+    data.phrases,
+  );
+}
+
+function applyPreHydrationOp(data: QuickData, op: PreHydrationOp): QuickData {
+  switch (op.type) {
+    case 'record_history':
+      return recordHistoryEntry(data, op.text, op.sessionName, op.ts);
+    case 'remove_history':
+      return removeHistoryFromData(data, op.text);
+    case 'remove_session_history': {
+      const sh = readOwnRecordValue(data.sessionHistory, op.sessionName) ?? [];
+      if (!sh.includes(op.text)) return data;
+      return buildQuickDataWithPrunedTimestamps(
+        data.history,
+        mapWithEntry(data.sessionHistory, op.sessionName, sh.filter((h) => h !== op.text)),
+        data.historyTimestamps,
+        data.sessionHistoryTimestamps,
+        data.commands,
+        data.phrases,
+      );
+    }
+    case 'clear_history':
+      return buildQuickDataWithPrunedTimestamps([], {}, undefined, undefined, data.commands, data.phrases);
+    case 'clear_session_history': {
+      if ((readOwnRecordValue(data.sessionHistory, op.sessionName) ?? []).length === 0) return data;
+      return buildQuickDataWithPrunedTimestamps(
+        data.history,
+        mapWithEntry(data.sessionHistory, op.sessionName, []),
+        data.historyTimestamps,
+        data.sessionHistoryTimestamps,
+        data.commands,
+        data.phrases,
+      );
+    }
+    case 'add_command':
+      return data.commands.includes(op.cmd)
+        ? data
+        : { ...data, commands: [...data.commands, op.cmd].slice(-CUSTOM_LIST_MAX) };
+    case 'remove_command':
+      return data.commands.includes(op.cmd)
+        ? { ...data, commands: data.commands.filter((c) => c !== op.cmd) }
+        : data;
+    case 'add_phrase':
+      return data.phrases.includes(op.phrase)
+        ? data
+        : { ...data, phrases: [...data.phrases, op.phrase].slice(-CUSTOM_LIST_MAX) };
+    case 'remove_phrase':
+      return data.phrases.includes(op.phrase)
+        ? { ...data, phrases: data.phrases.filter((p) => p !== op.phrase) }
+        : data;
+  }
+}
+
+function applyPreHydrationOps(base: QuickData, ops: readonly PreHydrationOp[]): QuickData {
+  let acc = base;
+  for (const op of ops) acc = applyPreHydrationOp(acc, op);
+  return acc;
 }
 
 /**
@@ -190,55 +1428,588 @@ function applyPendingAdds(server: QuickData): QuickData {
   for (const p of _pendingPhraseAdds) if (!phrases.includes(p)) phrases.push(p);
   const commands = server.commands.slice();
   for (const c of _pendingCommandAdds) if (!commands.includes(c)) commands.push(c);
-  return { ...server, phrases, commands };
+  return {
+    ...server,
+    phrases: phrases.slice(-CUSTOM_LIST_MAX),
+    commands: commands.slice(-CUSTOM_LIST_MAX),
+  };
+}
+
+function utf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).byteLength;
+  return str.length * 3;
+}
+
+function makePendingEntryId(clientId: string, rev: number): string {
+  return `${clientId}:${rev}`;
+}
+
+function buildPendingSnapshotRecord(
+  scope: AuthoritativeAuthScope,
+  rev: number,
+  target: QuickData,
+  extraRemovedAll?: readonly string[],
+  clientId = _clientInstanceId,
+  baselineOverride?: QuickData,
+): PendingQuickDataSnapshot {
+  const syncTarget = sanitizeQuickDataForSync(target);
+  const removedSet = new Set<string>(_pendingRemovedAllTexts);
+  if (extraRemovedAll) {
+    for (const item of extraRemovedAll) removedSet.add(item);
+  }
+  const targetGlobal = new Set(syncTarget.history);
+  for (const item of Array.from(removedSet)) {
+    if (targetGlobal.has(item) || !isSyncableQuickDataEntry(item)) removedSet.delete(item);
+  }
+  return {
+    v: 3,
+    entryId: makePendingEntryId(clientId, rev),
+    clientId,
+    scopeKey: scope.scopeKey,
+    updatedAt: Date.now(),
+    baseline: sanitizeQuickDataForSync(baselineOverride ?? _baseline ?? EMPTY_QUICK_DATA),
+    target: syncTarget,
+    ...(removedSet.size > 0 ? { removedAllTexts: Array.from(removedSet) } : {}),
+  };
+}
+
+function buildPutBody(data: QuickData, expectedVersion: string | null | undefined): string {
+  const syncData = sanitizeQuickDataForSync(data);
+  return expectedVersion
+    ? JSON.stringify({ data: syncData, expectedVersion })
+    : JSON.stringify({ data: syncData });
+}
+
+function extractPermanent4xxInfo(err: unknown): { status: number; error: string } | null {
+  if (!err || typeof err !== 'object') return null;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status !== 'number' || status < 400 || status >= 500 || status === 408 || status === 409 || status === 429) {
+    return null;
+  }
+  const explicitCode = (err as { code?: unknown }).code;
+  if (typeof explicitCode === 'string' && explicitCode) {
+    return { status, error: explicitCode };
+  }
+  const rawBody = (err as { body?: unknown }).body;
+  if (typeof rawBody === 'string') {
+    try {
+      const parsed = JSON.parse(rawBody) as { error?: unknown; code?: unknown } | null;
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.error === 'string' && parsed.error) return { status, error: parsed.error };
+        if (typeof parsed.code === 'string' && parsed.code) return { status, error: parsed.code };
+      }
+    } catch { /* ignore */ }
+  }
+  const msg = err instanceof Error && err.message ? err.message : `http_${status}`;
+  return { status, error: msg.slice(0, 120) };
+}
+
+const MAX_CAS_CONFLICT_RETRIES = 4;
+
+function isStructuredAuthIdentityError(rawBody: string): boolean {
+  try {
+    const fn = (apiModule as { isAuthIdentityChangedBody?: unknown }).isAuthIdentityChangedBody;
+    if (typeof fn === 'function') return Boolean((fn as (b: string) => boolean)(rawBody));
+  } catch { /* fallback */ }
+  const trimmed = rawBody.trim();
+  if (trimmed === 'auth_identity_changed' || trimmed === 'expected_user_id_mismatch') return true;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; code?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const topCode = typeof parsed.error === 'string'
+      ? parsed.error
+      : typeof parsed.code === 'string'
+        ? parsed.code
+        : '';
+    return topCode === 'auth_identity_changed' || topCode === 'expected_user_id_mismatch';
+  } catch {
+    return false;
+  }
+}
+
+async function resolveVersionConflictSnapshot(
+  err: unknown,
+  signal: AbortSignal,
+): Promise<{ data: QuickData; version: string } | null> {
+  if (!err || typeof err !== 'object') return null;
+  if ((err as { status?: unknown }).status !== 409) return null;
+  const rawBody = (err as { body?: unknown }).body;
+  if (typeof rawBody === 'string') {
+    if (isStructuredAuthIdentityError(rawBody)) return null;
+    try {
+      const parsed = JSON.parse(rawBody) as { error?: unknown; code?: unknown; data?: unknown; version?: unknown } | null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      const topCode = typeof parsed.error === 'string'
+        ? parsed.error
+        : typeof parsed.code === 'string'
+          ? parsed.code
+          : '';
+      if (topCode !== 'version_conflict') return null;
+      if (parsed.data && typeof parsed.version === 'string' && parsed.version) {
+        return { data: normalizeQuickData(parsed.data), version: parsed.version };
+      }
+      const latest = await apiFetch<{ data: QuickData; version?: string }>('/api/quick-data', { signal });
+      if (typeof latest?.version !== 'string' || !latest.version) return null;
+      return { data: normalizeQuickData(latest.data), version: latest.version };
+    } catch {
+      return null;
+    }
+  }
+  const errCode = (err as { code?: unknown }).code;
+  if (errCode !== 'version_conflict') return null;
+  const latest = await apiFetch<{ data: QuickData; version?: string }>('/api/quick-data', { signal });
+  if (typeof latest?.version !== 'string' || !latest.version) return null;
+  return { data: normalizeQuickData(latest.data), version: latest.version };
 }
 
 function scheduleSave(data: QuickData, canPersist: boolean): void {
   if (!canPersist) return;
+  const binding = _pendingSaveTuple?.binding ?? _boundBinding ?? captureCurrentBinding();
+  if (!isBindingCurrent(binding)) {
+    abortBindingAndInFlightRequests(binding);
+    return;
+  }
+  const rev = ++_saveRevision;
+  const clientId = _clientInstanceId;
+  const entryId = makePendingEntryId(clientId, rev);
+  const baselineSnapshot = _pendingSaveTuple ? _pendingSaveTuple.baselineSnapshot : (_baseline ?? EMPTY_QUICK_DATA);
+  const expectedVersion = _pendingSaveTuple ? _pendingSaveTuple.expectedVersion : _serverVersion;
+  const removedAllTexts = Array.from(_pendingRemovedAllTexts);
+  const tuple: PendingSaveTuple = {
+    revision: rev,
+    entryId,
+    clientId,
+    binding,
+    baselineSnapshot,
+    expectedVersion,
+    target: data,
+    removedAllTexts,
+  };
+  _pendingSaveTuple = tuple;
+  if (binding.scope) {
+    writePendingSnapshot(binding.scope, buildPendingSnapshotRecord(binding.scope, rev, data, removedAllTexts, clientId, baselineSnapshot));
+  }
   if (_debounceTimer) clearTimeout(_debounceTimer);
   _debounceTimer = setTimeout(() => {
     _debounceTimer = null;
-    runSave(data);
+    const activeTuple = _pendingSaveTuple;
+    _pendingSaveTuple = null;
+    if (!activeTuple) return;
+    runSave(activeTuple.target, {
+      revision: activeTuple.revision,
+      entryId: activeTuple.entryId,
+      clientId: activeTuple.clientId,
+      binding: activeTuple.binding,
+      baselineSnapshot: activeTuple.baselineSnapshot,
+      expectedVersion: activeTuple.expectedVersion,
+      removedAllTexts: activeTuple.removedAllTexts,
+    });
   }, 2000);
 }
 
 /**
- * Fire a PUT for the supplied snapshot. Snapshots the pending-add sets so
- * a successful response can drop only the items that were actually
- * persisted, while concurrent mutations during the in-flight PUT are
- * preserved for the next save cycle.
+ * Fire a PUT for the supplied snapshot. Enforces optimistic CAS (`expectedVersion`)
+ * when supported by the server: on 409 conflict, fetches/reads the latest server
+ * snapshot, rebases this operation's 3-way delta onto it, updates local backup &
+ * UI safely, and retries without overwriting newer out-of-order commits.
  */
-function runSave(data: QuickData, opts?: { keepalive?: boolean }): void {
+function runSave(
+  data: QuickData,
+  opts: {
+    keepalive?: boolean;
+    revision: number;
+    entryId: string;
+    clientId: string;
+    binding: AuthBinding;
+    baselineSnapshot: QuickData;
+    expectedVersion: string | null;
+    removedAllTexts: readonly string[];
+    consolidatedSlots?: readonly PendingQuickDataSlot[];
+  },
+): void {
+  if (!isBindingCurrent(opts.binding)) {
+    abortBindingAndInFlightRequests(opts.binding);
+    return;
+  }
   const snapPhraseAdds = new Set(_pendingPhraseAdds);
   const snapCommandAdds = new Set(_pendingCommandAdds);
-  const init: RequestInit = { method: 'PUT', body: JSON.stringify({ data }) };
-  if (opts?.keepalive) init.keepalive = true;
-  apiFetch('/api/quick-data', init)
-    .then(() => {
-      // Persisted — remove just the items that were in the in-flight
-      // snapshot. New adds that arrived during the PUT remain pending and
-      // will be flushed by the next debounced save.
-      for (const p of snapPhraseAdds) _pendingPhraseAdds.delete(p);
-      for (const c of snapCommandAdds) _pendingCommandAdds.delete(c);
-    })
-    .catch((err) => {
-      console.error('[quick-data] save failed:', err);
-      // Pending sets keep the in-flight items so the next scheduleSave
-      // (or unload flush) will retry them.
-    });
+  const snapRemovedAll = new Set(_pendingRemovedAllTexts);
+  const ctrl = opts.binding.controller;
+  _inFlightControllers.add(ctrl);
+  _inFlightSaves += 1;
+
+  void (async () => {
+    let currTarget = data;
+    let currBaseline = sanitizeQuickDataForSync(opts.baselineSnapshot);
+    let currExpectedVersion = opts.expectedVersion;
+    const currRemovedAll = opts.removedAllTexts;
+
+    try {
+      for (let attempt = 0; attempt <= MAX_CAS_CONFLICT_RETRIES; attempt += 1) {
+        if (!isBindingCurrent(opts.binding)) return;
+        const init: RequestInit = {
+          method: 'PUT',
+          body: buildPutBody(currTarget, currExpectedVersion),
+          signal: ctrl.signal,
+        };
+        if (opts.keepalive && attempt === 0) init.keepalive = true;
+
+        try {
+          const putRes = await apiFetch<{ ok?: boolean; version?: string } | undefined>('/api/quick-data', init);
+          if (!isBindingCurrent(opts.binding)) return;
+          for (const p of snapPhraseAdds) _pendingPhraseAdds.delete(p);
+          for (const c of snapCommandAdds) _pendingCommandAdds.delete(c);
+          for (const r of snapRemovedAll) _pendingRemovedAllTexts.delete(r);
+          _baseline = sanitizeQuickDataForSync(currTarget);
+          if (typeof putRes?.version === 'string' && putRes.version) {
+            _serverVersion = putRes.version;
+            recordKnownOwnPutVersion(putRes.version);
+          }
+          if (_saveRevision === opts.revision && _pendingSaveTuple === null) {
+            _syncedData = _baseline;
+          }
+          if (attempt > 0 && _saveRevision === opts.revision) {
+            const latestLocalOnly = readLocalOnlySnapshot(opts.binding.scope);
+            quickDataResource.mutate(composeQuickDataView(applyPendingAdds(_baseline), latestLocalOnly));
+          }
+          if (opts.binding.scope) {
+            const ownKey = getQuickDataPendingStorageKey(opts.binding.scope, opts.clientId);
+            if (ownKey) {
+              clearPendingSlotIfEntryId(ownKey, opts.binding.scope.scopeKey, opts.entryId);
+            }
+            if (opts.consolidatedSlots?.length) {
+              settleConsolidatedPendingSlotsAfterSync(opts.binding.scope, opts.consolidatedSlots);
+            }
+          }
+          return;
+        } catch (err) {
+          if (ctrl.signal.aborted || !isBindingCurrent(opts.binding)) return;
+          let conflict: { data: QuickData; version: string } | null = null;
+          try {
+            conflict = await resolveVersionConflictSnapshot(err, ctrl.signal);
+          } catch {
+            return;
+          }
+          if (!conflict) {
+            const permanent4xx = extractPermanent4xxInfo(err);
+            if (permanent4xx) {
+              const now = Date.now();
+              if (now - _lastPermanent4xxWarnAt >= PERMANENT_4XX_WARN_INTERVAL_MS) {
+                _lastPermanent4xxWarnAt = now;
+                console.warn('[quick-data] permanent 4xx save rejection:', permanent4xx);
+              }
+              return;
+            }
+            console.error('[quick-data] save failed:', err);
+            return;
+          }
+          if (ctrl.signal.aborted || !isBindingCurrent(opts.binding)) return;
+
+          if (_saveRevision !== opts.revision) {
+            // A newer local edit already superseded this save in this tab. If it
+            // is still in its debounce window, rebase the active tuple + UI + backup
+            // atomically onto the latest server snapshot; otherwise leave the already
+            // in-flight newer request to resolve its own CAS conflict untouched.
+            rebasePendingDebounceTupleOntoServer(conflict.data, conflict.version, opts.binding);
+            return;
+          }
+
+          const syncedConflict = sanitizeQuickDataForSync(conflict.data);
+          _baseline = syncedConflict;
+          _serverVersion = conflict.version;
+          if (conflict.version) _pendingRemoteVersions.delete(conflict.version);
+
+          if (attempt >= MAX_CAS_CONFLICT_RETRIES) {
+            console.error('[quick-data] save conflict retry budget exhausted');
+            return;
+          }
+
+          const rebasedTarget = mergeQuickDataThreeWay(currBaseline, currTarget, syncedConflict, currRemovedAll);
+          _syncedData = rebasedTarget;
+          const latestLocalOnly = readLocalOnlySnapshot(opts.binding.scope);
+          quickDataResource.mutate(composeQuickDataView(applyPendingAdds(rebasedTarget), latestLocalOnly));
+          if (opts.binding.scope) {
+            writePendingSnapshot(
+              opts.binding.scope,
+              buildPendingSnapshotRecord(
+                opts.binding.scope,
+                opts.revision,
+                rebasedTarget,
+                currRemovedAll,
+                opts.clientId,
+                syncedConflict,
+              ),
+            );
+          }
+          currBaseline = syncedConflict;
+          currTarget = rebasedTarget;
+          currExpectedVersion = conflict.version;
+        }
+      }
+    } finally {
+      _inFlightControllers.delete(ctrl);
+      _inFlightSaves = Math.max(0, _inFlightSaves - 1);
+      drainPendingQuickDataRevalidate(opts.binding);
+    }
+  })();
 }
 
 /**
- * Synchronously flush a pending debounced save during page hide / unload.
- * Uses fetch `keepalive` so the request survives the tab closing. No-op
- * when there is nothing to flush.
+ * Flush a pending debounced save during page hide / unload.
+ * Stores an account-bound, per-tab-unique pending snapshot before attempting
+ * network delivery; skips `keepalive` above Chromium's 64 KiB cap.
  */
 function flushPendingSave(): void {
   if (!_debounceTimer || !_hasHydratedFromServer) return;
   clearTimeout(_debounceTimer);
   _debounceTimer = null;
-  const data = normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
-  runSave(data, { keepalive: true });
+  const tuple = _pendingSaveTuple;
+  _pendingSaveTuple = null;
+  if (!tuple || !isBindingCurrent(tuple.binding)) {
+    abortBindingAndInFlightRequests(tuple?.binding ?? _boundBinding);
+    return;
+  }
+  const data = tuple.target;
+  if (tuple.binding.scope) {
+    writePendingSnapshot(
+      tuple.binding.scope,
+      buildPendingSnapshotRecord(
+        tuple.binding.scope,
+        tuple.revision,
+        data,
+        tuple.removedAllTexts,
+        tuple.clientId,
+        tuple.baselineSnapshot,
+      ),
+    );
+  }
+  const body = buildPutBody(data, tuple.expectedVersion);
+  if (utf8ByteLength(body) <= KEEPALIVE_SAFE_BODY_BYTES) {
+    runSave(data, {
+      keepalive: true,
+      revision: tuple.revision,
+      entryId: tuple.entryId,
+      clientId: tuple.clientId,
+      binding: tuple.binding,
+      baselineSnapshot: tuple.baselineSnapshot,
+      expectedVersion: tuple.expectedVersion,
+      removedAllTexts: tuple.removedAllTexts,
+    });
+  } else {
+    runSave(data, {
+      revision: tuple.revision,
+      entryId: tuple.entryId,
+      clientId: tuple.clientId,
+      binding: tuple.binding,
+      baselineSnapshot: tuple.baselineSnapshot,
+      expectedVersion: tuple.expectedVersion,
+      removedAllTexts: tuple.removedAllTexts,
+    });
+  }
+}
+
+function consolidatePendingSlots(
+  server: QuickData,
+  slots: readonly PendingQuickDataSlot[],
+  scope: AuthoritativeAuthScope | null = null,
+): { merged: QuickData; removedAllTexts: string[]; hasUnconfirmedSync: boolean } {
+  let merged = server;
+  let hasUnconfirmedSync = false;
+  const removedAllSet = new Set<string>();
+  for (const slot of slots) {
+    if (isSlotSyncConfirmed(scope, slot)) {
+      continue;
+    }
+    hasUnconfirmedSync = true;
+    merged = mergeQuickDataThreeWay(
+      slot.snapshot.baseline,
+      slot.snapshot.target,
+      merged,
+      slot.snapshot.removedAllTexts,
+    );
+    if (slot.snapshot.removedAllTexts) {
+      for (const item of slot.snapshot.removedAllTexts) {
+        if (isSyncableQuickDataEntry(item)) removedAllSet.add(item);
+      }
+    }
+  }
+  const mergedGlobal = new Set(merged.history);
+  for (const item of Array.from(removedAllSet)) {
+    if (mergedGlobal.has(item)) removedAllSet.delete(item);
+  }
+  return { merged, removedAllTexts: Array.from(removedAllSet), hasUnconfirmedSync };
+}
+
+function rebasePendingDebounceTupleOntoServer(
+  server: QuickData,
+  serverVersion: string | null,
+  binding: AuthBinding,
+): QuickData | null {
+  const activePendingTuple = _pendingSaveTuple;
+  if (activePendingTuple === null || _debounceTimer === null) return null;
+  const syncedServer = sanitizeQuickDataForSync(server);
+  const rebasedTarget = mergeQuickDataThreeWay(
+    sanitizeQuickDataForSync(activePendingTuple.baselineSnapshot),
+    sanitizeQuickDataForSync(activePendingTuple.target),
+    syncedServer,
+    activePendingTuple.removedAllTexts,
+  );
+  const rebasedGlobalSet = new Set(rebasedTarget.history);
+  const rebasedRemovedAll = activePendingTuple.removedAllTexts.filter((item) => !rebasedGlobalSet.has(item));
+  _baseline = syncedServer;
+  _syncedData = rebasedTarget;
+  _serverVersion = serverVersion;
+  if (serverVersion) _pendingRemoteVersions.delete(serverVersion);
+  _pendingSaveTuple = {
+    ...activePendingTuple,
+    baselineSnapshot: syncedServer,
+    expectedVersion: serverVersion,
+    target: rebasedTarget,
+    removedAllTexts: rebasedRemovedAll,
+  };
+  if (binding.scope) {
+    writePendingSnapshot(
+      binding.scope,
+      buildPendingSnapshotRecord(
+        binding.scope,
+        activePendingTuple.revision,
+        rebasedTarget,
+        rebasedRemovedAll,
+        activePendingTuple.clientId,
+        syncedServer,
+      ),
+    );
+  }
+  const latestLocalOnly = readLocalOnlySnapshot(binding.scope);
+  const rebasedView = composeQuickDataView(applyPendingAdds(rebasedTarget), latestLocalOnly);
+  quickDataResource.mutate(rebasedView);
+  return rebasedView;
+}
+
+function applyFetchedQuickDataSnapshot(
+  server: QuickData,
+  serverVersion: string | null,
+  fetchBinding: AuthBinding,
+): QuickData {
+  const hadPriorHydration = _hasHydratedFromServer;
+  _hasHydratedFromServer = true;
+  _boundBinding = fetchBinding;
+  const rebasedView = hadPriorHydration
+    ? rebasePendingDebounceTupleOntoServer(server, serverVersion, fetchBinding)
+    : null;
+  if (rebasedView !== null) {
+    _fetchSawLocalMutation = false;
+    return rebasedView;
+  }
+  if (hadPriorHydration && _inFlightSaves > 0) {
+    if (serverVersion && !isKnownOwnEchoVersion(serverVersion)) {
+      recordPendingRemoteVersion(serverVersion);
+    } else if (!serverVersion) {
+      _pendingBlindInvalidation = true;
+    }
+    const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+    return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
+  }
+  _serverVersion = serverVersion;
+  const syncedServer = sanitizeQuickDataForSync(server);
+  const shouldReplayPending = _debounceTimer === null && _inFlightSaves === 0;
+  const pendingSlots = shouldReplayPending ? readPendingSnapshots(fetchBinding.scope) : [];
+  if (_mutatedBeforeHydration || pendingSlots.length > 0) {
+    const preOps = _preHydrationOps.splice(0);
+    _mutatedBeforeHydration = false;
+    const consolidated = pendingSlots.length > 0
+      ? consolidatePendingSlots(syncedServer, pendingSlots, fetchBinding.scope)
+      : { merged: syncedServer, removedAllTexts: [] as string[], hasUnconfirmedSync: false };
+    const syncedBeforePreOps = consolidated.merged;
+    let mergedSync = syncedBeforePreOps;
+    const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
+    if (syncPreOps.length > 0) {
+      mergedSync = sanitizeQuickDataForSync(applyPreHydrationOps(mergedSync, syncPreOps));
+    }
+    const hasPreHydrationSyncDelta = syncPreOps.length > 0
+      && mergedSync !== syncedBeforePreOps
+      && JSON.stringify(mergedSync) !== JSON.stringify(syncedBeforePreOps);
+    const localOnly = replayPendingLocalOnlySlots(
+      fetchBinding.scope,
+      pendingSlots,
+      filterLocalOnlyOps(preOps),
+    );
+    _baseline = syncedServer;
+    _syncedData = mergedSync;
+    if (consolidated.removedAllTexts.length > 0) {
+      const mergedGlobal = new Set(mergedSync.history);
+      for (const item of consolidated.removedAllTexts) {
+        if (!mergedGlobal.has(item)) _pendingRemovedAllTexts.add(item);
+      }
+    }
+    const composedView = composeQuickDataView(applyPendingAdds(mergedSync), localOnly);
+    _fetchSawLocalMutation = false;
+    quickDataResource.mutate(composedView);
+    if (pendingSlots.length > 0 && fetchBinding.scope) {
+      if (consolidated.hasUnconfirmedSync) {
+        const rev = ++_saveRevision;
+        const clientId = _clientInstanceId;
+        const entryId = makePendingEntryId(clientId, rev);
+        const ownKey = getQuickDataPendingStorageKey(fetchBinding.scope, clientId);
+        const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(fetchBinding.scope).appliedPendingEntryIds);
+        const ownKeyProtected = Boolean(
+          ownKey && pendingSlots.some((s) => s.storageKey === ownKey && slotHasLocalOnlyPayload(s) && !diskAppliedIds.has(s.entryId)),
+        );
+        if (!ownKeyProtected) {
+          writePendingSnapshot(
+            fetchBinding.scope,
+            buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
+          );
+        }
+        runSave(mergedSync, {
+          revision: rev,
+          entryId,
+          clientId,
+          binding: fetchBinding,
+          baselineSnapshot: syncedServer,
+          expectedVersion: serverVersion,
+          removedAllTexts: consolidated.removedAllTexts,
+          consolidatedSlots: pendingSlots,
+        });
+      } else {
+        // All slots already had their sync delta confirmed; clean up any whose local-only
+        // payload is now confirmed persisted on disk without firing a redundant PUT.
+        settleConsolidatedPendingSlotsAfterSync(fetchBinding.scope, pendingSlots);
+        if (hasPreHydrationSyncDelta) {
+          scheduleSave(mergedSync, true);
+        }
+      }
+    } else if (hasPreHydrationSyncDelta) {
+      scheduleSave(mergedSync, true);
+    }
+    return composedView;
+  }
+  _baseline = syncedServer;
+  _syncedData = syncedServer;
+  const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+  const result = composeQuickDataView(applyPendingAdds(syncedServer), latestLocalOnly);
+  if (_fetchSawLocalMutation) {
+    _fetchSawLocalMutation = false;
+    quickDataResource.mutate(result);
+  }
+  return result;
+}
+
+function buildOfflineFallbackQuickDataView(fetchBinding: AuthBinding): QuickData {
+  const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+  if (_hasHydratedFromServer) {
+    return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
+  }
+  const slots = readPendingSnapshots(fetchBinding.scope);
+  const consolidatedSync = slots.length > 0
+    ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots, fetchBinding.scope).merged
+    : EMPTY_QUICK_DATA;
+  const syncPreOps = _preHydrationOps.filter(isSyncHistoryClearOrSyncOp);
+  const offlineSync = syncPreOps.length > 0
+    ? sanitizeQuickDataForSync(applyPreHydrationOps(consolidatedSync, syncPreOps))
+    : consolidatedSync;
+  const offlineLocal = applyLocalOnlyOpsList(latestLocalOnly, filterLocalOnlyOps(_preHydrationOps));
+  return composeQuickDataView(offlineSync, offlineLocal);
 }
 
 // Explicit annotation: the fetcher closure references `quickDataResource`
@@ -246,36 +2017,138 @@ function flushPendingSave(): void {
 // so TS needs the type up front to avoid `implicitly any` in the cycle.
 let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickData>({
   fetcher: async () => {
+    ensureAuthChangeSubscription();
+    const fetchBinding = captureCurrentBinding();
+    const ctrl = fetchBinding.controller;
+    const localFetchEpoch = _fetchEpoch;
+    _fetchSawLocalMutation = false;
+    _inFlightControllers.add(ctrl);
+    _inFlightFetches += 1;
+    let lastFetchedSnapshot: { server: QuickData; serverVersion: string | null } | null = null;
     try {
-      const res = await apiFetch<{ data: QuickData }>('/api/quick-data');
-      const server = normalizeQuickData(res.data);
-      _hasHydratedFromServer = true;
-      if (_mutatedBeforeHydration) {
-        _mutatedBeforeHydration = false;
-        const merged = mergeQuickDataForHydration(server, normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA));
-        quickDataResource.mutate(merged);
-        return applyPendingAdds(merged);
+      for (let pass = 0; pass < MAX_COALESCED_FETCH_PASSES; pass += 1) {
+        resetPendingInvalidations();
+        _pendingRetryOnFetchFailure = false;
+        let res: { data: QuickData; version?: string };
+        try {
+          res = await apiFetch<{ data: QuickData; version?: string }>('/api/quick-data', { signal: ctrl.signal });
+        } catch {
+          if (!isBindingCurrent(fetchBinding)) {
+            return EMPTY_QUICK_DATA;
+          }
+          _lastFetchFailed = true;
+          const shouldRetry = (_pendingRetryOnFetchFailure || hasPendingInvalidation())
+            && _inFlightSaves === 0
+            && quickDataResource.hasSubscribers()
+            && pass + 1 < MAX_COALESCED_FETCH_PASSES;
+          if (shouldRetry) {
+            _pendingRetryOnFetchFailure = false;
+            continue;
+          }
+          if (_pendingRetryOnFetchFailure) {
+            _pendingRetryOnFetchFailure = false;
+            _pendingBlindInvalidation = true;
+          }
+          if (lastFetchedSnapshot !== null) {
+            return applyFetchedQuickDataSnapshot(
+              lastFetchedSnapshot.server,
+              lastFetchedSnapshot.serverVersion,
+              fetchBinding,
+            );
+          }
+          return buildOfflineFallbackQuickDataView(fetchBinding);
+        }
+
+        if (!isBindingCurrent(fetchBinding)) {
+          abortBindingAndInFlightRequests(fetchBinding);
+          return normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
+        }
+        _lastFetchFailed = false;
+        _pendingRetryOnFetchFailure = false;
+        const server = normalizeQuickData(res.data);
+        const serverVersion = typeof res.version === 'string' && res.version ? res.version : null;
+        if (serverVersion) {
+          _pendingRemoteVersions.delete(serverVersion);
+        }
+        lastFetchedSnapshot = { server, serverVersion };
+
+        if (
+          _inFlightSaves === 0
+          && hasPendingInvalidation()
+          && quickDataResource.hasSubscribers()
+          && pass + 1 < MAX_COALESCED_FETCH_PASSES
+        ) {
+          continue;
+        }
+        return applyFetchedQuickDataSnapshot(server, serverVersion, fetchBinding);
       }
-      // Re-fetch path: ensure optimistic phrase/command additions that
-      // haven't yet been persisted survive the refresh. Without this, a
-      // visibility-triggered invalidate would replace the in-memory value
-      // with server data and erase the user's just-added entry from the UI.
-      return applyPendingAdds(server);
-    } catch {
-      // Don't wipe the in-memory value on transient fetch errors — keep
-      // whatever is currently in the resource (or EMPTY on first load).
-      return _hasHydratedFromServer
-        ? normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA)
-        : EMPTY_QUICK_DATA;
+      if (lastFetchedSnapshot !== null) {
+        return applyFetchedQuickDataSnapshot(
+          lastFetchedSnapshot.server,
+          lastFetchedSnapshot.serverVersion,
+          fetchBinding,
+        );
+      }
+      return buildOfflineFallbackQuickDataView(fetchBinding);
+    } finally {
+      _inFlightControllers.delete(ctrl);
+      if (_fetchEpoch === localFetchEpoch) {
+        _inFlightFetches = Math.max(0, _inFlightFetches - 1);
+      }
     }
   },
 });
 
+function invalidateQuickData(): void {
+  if (!quickDataResource.hasSubscribers()) return;
+  if (_inFlightSaves > 0 || _inFlightFetches > 0) {
+    _pendingBlindInvalidation = true;
+    return;
+  }
+  quickDataResource.invalidate();
+}
+
+function handleQuickDataUpdatedFromServer(version?: string | null): void {
+  const cleanVersion = typeof version === 'string' && version ? version : null;
+  if (isKnownOwnEchoVersion(cleanVersion)) {
+    return;
+  }
+  if (!quickDataResource.hasSubscribers()) return;
+  if (_inFlightSaves > 0 || _inFlightFetches > 0) {
+    if (cleanVersion) {
+      recordPendingRemoteVersion(cleanVersion);
+    } else {
+      _pendingBlindInvalidation = true;
+    }
+    return;
+  }
+  quickDataResource.invalidate();
+}
+
+function handleQuickDataReconnect(opts?: QuickDataReconnectOptions): void {
+  if (!quickDataResource.hasSubscribers()) return;
+  if (_lastFetchFailed || opts?.isReconnect !== false) {
+    invalidateQuickData();
+    return;
+  }
+  if (_inFlightFetches > 0 || _inFlightSaves > 0) {
+    _pendingRetryOnFetchFailure = true;
+  }
+}
+
+registerQuickDataSyncListeners({
+  onServerUpdate: handleQuickDataUpdatedFromServer,
+  onReconnect: handleQuickDataReconnect,
+});
+
+export { notifyQuickDataUpdatedFromServer, notifyQuickDataReconnect };
+
 function installQuickDataVisibilityListener(): void {
+  ensureAuthChangeSubscription();
   if (_visibilityInstalled || typeof document === 'undefined') return;
   _visibilityHandler = () => {
-    if (document.visibilityState === 'visible' && quickDataResource.hasSubscribers()) {
-      quickDataResource.invalidate();
+    if (document.visibilityState === 'visible') {
+      invalidateQuickData();
     } else if (document.visibilityState === 'hidden') {
       // Tab is going away (mobile background, window minimize, switch
       // tabs) — flush any pending debounced save synchronously so a
@@ -289,19 +2162,68 @@ function installQuickDataVisibilityListener(): void {
   // skips beforeunload on swipe-away). Pair it with the visibility
   // hook above for full coverage.
   if (typeof window !== 'undefined') {
+    _focusHandler = () => {
+      if (document.visibilityState === 'visible') {
+        invalidateQuickData();
+      }
+    };
+    window.addEventListener('focus', _focusHandler);
     _pageHideHandler = flushPendingSave;
     window.addEventListener('pagehide', _pageHideHandler);
   }
   _visibilityInstalled = true;
 }
 
-function updateQuickData(updater: (prev: QuickData) => QuickData): void {
-  const prev = normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
-  const next = updater(prev);
-  if (next === prev) return;
-  if (!_hasHydratedFromServer) _mutatedBeforeHydration = true;
-  quickDataResource.set(next);
-  scheduleSave(next, _hasHydratedFromServer);
+function updateQuickData(syncUpdater: (prevSync: QuickData) => QuickData, op?: PreHydrationOp): void {
+  const binding = _pendingSaveTuple?.binding ?? _boundBinding ?? captureCurrentBinding();
+  const hasPendingTuple = _pendingSaveTuple !== null && _debounceTimer !== null;
+  const prevSync = hasPendingTuple
+    ? sanitizeQuickDataForSync(_pendingSaveTuple!.target)
+    : _syncedData;
+  const nextSyncRaw = syncUpdater(prevSync);
+  const nextSync = nextSyncRaw === prevSync ? prevSync : sanitizeQuickDataForSync(nextSyncRaw);
+  const syncChanged = nextSync !== prevSync;
+  const localOp = op && isLocalOnlyOp(op) ? op : undefined;
+
+  let nextLocalOnly: QuickData;
+  let localChanged = false;
+  if (!_hasHydratedFromServer) {
+    const prevPreLocal = binding.scope
+      ? applyLocalOnlyOpsList(readLocalOnlySnapshot(binding.scope), filterLocalOnlyOps(_preHydrationOps))
+      : _inMemoryLocalOnly;
+    if (localOp) {
+      const candidate = applyLocalOnlyOp(prevPreLocal, localOp);
+      localChanged = candidate !== prevPreLocal;
+      nextLocalOnly = candidate;
+      if (localChanged) {
+        _inMemoryLocalOnly = applyLocalOnlyOp(_inMemoryLocalOnly, localOp);
+      }
+    } else {
+      nextLocalOnly = prevPreLocal;
+    }
+    if (!syncChanged && !localChanged) return;
+    _syncedData = nextSync;
+    _mutatedBeforeHydration = true;
+    if (op) _preHydrationOps.push(op);
+  } else {
+    const prevLocal = readLocalOnlySnapshot(binding.scope);
+    if (localOp) {
+      nextLocalOnly = isBindingCurrent(binding)
+        ? commitLocalOnlyOps(binding.scope, [localOp])
+        : prevLocal;
+      localChanged = nextLocalOnly !== prevLocal && JSON.stringify(nextLocalOnly) !== JSON.stringify(prevLocal);
+    } else {
+      nextLocalOnly = prevLocal;
+    }
+    if (!syncChanged && !localChanged) return;
+    _syncedData = nextSync;
+  }
+
+  if (_inFlightFetches > 0) _fetchSawLocalMutation = true;
+  quickDataResource.set(composeQuickDataView(applyPendingAdds(nextSync), nextLocalOnly));
+  if (_hasHydratedFromServer && syncChanged) {
+    scheduleSave(nextSync, true);
+  }
 }
 
 export interface UseQuickDataResult {
@@ -322,51 +2244,120 @@ export interface UseQuickDataResult {
 // object useQuickData() returns must keep its identity between renders, or
 // every memoized consumer (panes, windows, cards, composers) re-renders with it.
 const recordHistory = (text: string, sessionName?: string) => {
-  updateQuickData((prev) => recordHistoryEntry(prev, text, sessionName));
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const ts = Math.trunc(Date.now());
+  const syncable = isSyncableQuickDataEntry(trimmed);
+  if (syncable) _pendingRemovedAllTexts.delete(trimmed);
+  updateQuickData(
+    syncable ? (prev) => recordHistoryEntry(prev, trimmed, sessionName, ts) : (prev) => prev,
+    { type: 'record_history', text: trimmed, sessionName, ts },
+  );
 };
 
 const addCommand = (cmd: string) => {
   const trimmed = cmd.trim();
   if (!trimmed) return;
+  const syncable = isSyncableQuickDataEntry(trimmed);
   // Mark pending BEFORE the optimistic mutation so a racing fetcher
   // (a no-op `set` doesn't trigger one, but defensive ordering keeps
   // the invariant simple) sees the addition.
-  _pendingCommandAdds.add(trimmed);
-  updateQuickData((prev) => prev.commands.includes(trimmed) ? prev : { ...prev, commands: [...prev.commands, trimmed] });
+  if (syncable) _pendingCommandAdds.add(trimmed);
+  updateQuickData(
+    syncable
+      ? (prev) => (prev.commands.includes(trimmed)
+          ? prev
+          : { ...prev, commands: [...prev.commands, trimmed].slice(-CUSTOM_LIST_MAX) })
+      : (prev) => prev,
+    { type: 'add_command', cmd: trimmed },
+  );
 };
 
 const addPhrase = (phrase: string) => {
   const trimmed = phrase.trim();
   if (!trimmed) return;
-  _pendingPhraseAdds.add(trimmed);
-  updateQuickData((prev) => prev.phrases.includes(trimmed) ? prev : { ...prev, phrases: [...prev.phrases, trimmed] });
+  const syncable = isSyncableQuickDataEntry(trimmed);
+  if (syncable) _pendingPhraseAdds.add(trimmed);
+  updateQuickData(
+    syncable
+      ? (prev) => (prev.phrases.includes(trimmed)
+          ? prev
+          : { ...prev, phrases: [...prev.phrases, trimmed].slice(-CUSTOM_LIST_MAX) })
+      : (prev) => prev,
+    { type: 'add_phrase', phrase: trimmed },
+  );
 };
 
 const removeCommand = (cmd: string) => {
   // If the user adds-then-removes inside the debounce window, drop the
   // pending entry — there is nothing to preserve across a refresh.
   _pendingCommandAdds.delete(cmd);
-  updateQuickData((prev) => prev.commands.includes(cmd) ? { ...prev, commands: prev.commands.filter((c) => c !== cmd) } : prev);
+  const syncable = isSyncableQuickDataEntry(cmd);
+  updateQuickData(
+    syncable
+      ? (prev) => (prev.commands.includes(cmd) ? { ...prev, commands: prev.commands.filter((c) => c !== cmd) } : prev)
+      : (prev) => prev,
+    { type: 'remove_command', cmd },
+  );
 };
 const removePhrase = (phrase: string) => {
   _pendingPhraseAdds.delete(phrase);
-  updateQuickData((prev) => prev.phrases.includes(phrase) ? { ...prev, phrases: prev.phrases.filter((p) => p !== phrase) } : prev);
+  const syncable = isSyncableQuickDataEntry(phrase);
+  updateQuickData(
+    syncable
+      ? (prev) => (prev.phrases.includes(phrase) ? { ...prev, phrases: prev.phrases.filter((p) => p !== phrase) } : prev)
+      : (prev) => prev,
+    { type: 'remove_phrase', phrase },
+  );
 };
 const removeHistory = (text: string) => {
-  updateQuickData((prev) => prev.history.includes(text) ? { ...prev, history: prev.history.filter((h) => h !== text) } : prev);
+  const syncable = isSyncableQuickDataEntry(text);
+  if (syncable) _pendingRemovedAllTexts.add(text);
+  updateQuickData(
+    syncable ? (prev) => removeHistoryFromData(prev, text) : (prev) => prev,
+    { type: 'remove_history', text },
+  );
 };
 const removeSessionHistory = (sessionName: string, text: string) => {
-  updateQuickData((prev) => {
-    const sh = prev.sessionHistory[sessionName] ?? [];
-    if (!sh.includes(text)) return prev;
-    return { ...prev, sessionHistory: { ...prev.sessionHistory, [sessionName]: sh.filter((h) => h !== text) } };
-  });
+  const syncable = isSyncableQuickDataEntry(text);
+  updateQuickData(
+    syncable
+      ? (prev) => {
+          const sh = readOwnRecordValue(prev.sessionHistory, sessionName) ?? [];
+          if (!sh.includes(text)) return prev;
+          return buildQuickDataWithPrunedTimestamps(
+            prev.history,
+            mapWithEntry(prev.sessionHistory, sessionName, sh.filter((h) => h !== text)),
+            prev.historyTimestamps,
+            prev.sessionHistoryTimestamps,
+            prev.commands,
+            prev.phrases,
+          );
+        }
+      : (prev) => prev,
+    { type: 'remove_session_history', sessionName, text },
+  );
 };
 const clearHistory = () => {
-  updateQuickData((prev) => prev.history.length === 0 ? prev : { ...prev, history: [] });
+  updateQuickData((prev) => {
+    const hasSessionItems = Object.values(prev.sessionHistory).some((items) => items.length > 0);
+    if (prev.history.length === 0 && !hasSessionItems && !prev.historyTimestamps && !prev.sessionHistoryTimestamps) {
+      return prev;
+    }
+    return buildQuickDataWithPrunedTimestamps([], {}, undefined, undefined, prev.commands, prev.phrases);
+  }, { type: 'clear_history' });
 };
 const clearSessionHistory = (sessionName: string) => {
-  updateQuickData((prev) => (prev.sessionHistory[sessionName] ?? []).length === 0 ? prev : { ...prev, sessionHistory: { ...prev.sessionHistory, [sessionName]: [] } });
+  updateQuickData((prev) => (readOwnRecordValue(prev.sessionHistory, sessionName) ?? []).length === 0
+    ? prev
+    : buildQuickDataWithPrunedTimestamps(
+        prev.history,
+        mapWithEntry(prev.sessionHistory, sessionName, []),
+        prev.historyTimestamps,
+        prev.sessionHistoryTimestamps,
+        prev.commands,
+        prev.phrases,
+      ), { type: 'clear_session_history', sessionName });
 };
 
 
@@ -379,23 +2370,58 @@ export function useQuickData(): UseQuickDataResult {
   return useMemo(() => ({ data, loaded: snapshot.loaded, ...QUICK_DATA_ACTIONS }), [data, snapshot.loaded]);
 }
 
-export function __resetQuickDataForTests(): void {
+export function __simulateReloadForTests(opts?: { clientId?: string }): void {
   if (_debounceTimer) clearTimeout(_debounceTimer);
   _debounceTimer = null;
+  _pendingSaveTuple = null;
+  abortBindingAndInFlightRequests(_boundBinding);
+  _clientInstanceId = opts?.clientId ?? generateClientInstanceId();
   _hasHydratedFromServer = false;
   _mutatedBeforeHydration = false;
+  _lastPermanent4xxWarnAt = 0;
+  _saveRevision = 0;
+  _inFlightSaves = 0;
+  _inFlightFetches = 0;
+  _fetchEpoch += 1;
+  _lastFetchFailed = false;
+  _pendingRetryOnFetchFailure = false;
+  _fetchSawLocalMutation = false;
+  resetPendingInvalidations();
+  _knownOwnPutVersionSet.clear();
+  _knownOwnPutVersionOrder.length = 0;
+  _baseline = null;
+  _syncedData = EMPTY_QUICK_DATA;
+  _inMemoryLocalOnly = EMPTY_QUICK_DATA;
+  clearUnpersistedLocalOnlyFallback();
+  _serverVersion = null;
+  _boundBinding = null;
+  _pendingRemovedAllTexts.clear();
+  _preHydrationOps = [];
   _pendingPhraseAdds.clear();
   _pendingCommandAdds.clear();
+  if (_authUnsubscribe) {
+    try { _authUnsubscribe(); } catch { /* ignore */ }
+    _authUnsubscribe = null;
+  }
   if (_visibilityHandler && typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', _visibilityHandler);
   }
   _visibilityHandler = null;
+  if (_focusHandler && typeof window !== 'undefined') {
+    window.removeEventListener('focus', _focusHandler);
+  }
+  _focusHandler = null;
   if (_pageHideHandler && typeof window !== 'undefined') {
     window.removeEventListener('pagehide', _pageHideHandler);
   }
   _pageHideHandler = null;
   _visibilityInstalled = false;
   quickDataResource.disposeForTests();
+}
+
+export function __resetQuickDataForTests(): void {
+  clearAllPendingSnapshotsForTests();
+  __simulateReloadForTests();
 }
 
 // ── Panel component ───────────────────────────────────────────────────────
@@ -446,10 +2472,33 @@ interface Props {
 
 const HISTORY_PAGE_SIZE = 10;
 const TRUNCATE_THRESHOLD = 40;
+const BUILTIN_COMMANDS_COLLAPSED_KEY = 'imcodes:qp:builtin-commands-collapsed';
+const BUILTIN_PHRASES_COLLAPSED_KEY = 'imcodes:qp:builtin-phrases-collapsed';
 type AddTarget = 'command' | 'phrase' | null;
 type HistoryScope = 'session' | 'global';
 type QpTab = 'quick' | 'files' | 'alias' | 'machines' | 'verification';
 type VerificationSourceTab = 'alias' | 'controlled_node';
+
+function readStoredBoolean(key: string, fallback = false): boolean {
+  if (typeof localStorage === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch { /* ignore */ }
+  return fallback;
+}
+
+function writeStoredBoolean(key: string, value: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(key, value ? 'true' : 'false');
+  } catch { /* ignore */ }
+}
+
+function normalizeSingleLinePreview(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\n/g, ' ↵ ');
+}
 
 /** Truncate long text: "start of text...end of text" */
 function truncateMiddle(text: string, max = TRUNCATE_THRESHOLD): string {
@@ -459,7 +2508,16 @@ function truncateMiddle(text: string, max = TRUNCATE_THRESHOLD): string {
 }
 
 function formatPreviewText(text: string, max = TRUNCATE_THRESHOLD): string {
-  return truncateMiddle(text.replace(/\r\n?/g, '\n').replace(/\n/g, ' ↵ '), max);
+  return truncateMiddle(normalizeSingleLinePreview(text), max);
+}
+
+function CopyCardIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="5" y="5" width="9" height="9" rx="1.5" />
+      <path d="M11 3H3.5A1.5 1.5 0 0 0 2 4.5V12" />
+    </svg>
+  );
 }
 
 export function QuickInputPanel({
@@ -479,14 +2537,37 @@ export function QuickInputPanel({
   const [editingItem, setEditingItem] = useState<{ type: 'command' | 'phrase'; original: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const editInputRef = useRef<HTMLInputElement>(null);
+  const [manageCommands, setManageCommands] = useState(false);
+  const [managePhrases, setManagePhrases] = useState(false);
+  const [builtinCommandsCollapsed, setBuiltinCommandsCollapsed] = useState(() => readStoredBoolean(BUILTIN_COMMANDS_COLLAPSED_KEY, false));
+  const [builtinPhrasesCollapsed, setBuiltinPhrasesCollapsed] = useState(() => readStoredBoolean(BUILTIN_PHRASES_COLLAPSED_KEY, false));
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyRequestSeqRef = useRef(0);
   const [historyPage, setHistoryPage] = useState(0);
   const [historyScope, setHistoryScope] = useState<HistoryScope>('session');
+  const [historySearch, setHistorySearch] = useState('');
   const [activeTab, setActiveTab] = useState<QpTab>('quick');
   const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(open && activeTab === 'machines');
+  const [machineSearch, setMachineSearch] = useState('');
+  const machineSearchInputRef = useRef<HTMLInputElement>(null);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
-  const visibleMachines = machineGroups.length ? machinesInGroup(machines, machineGroup) : machines;
+  const hasMachineSearch = machineSearch.trim().length > 0;
+  const visibleMachineEntries = machineGroups.length > 0
+    ? searchMachinesAcrossGroups(
+        machines,
+        machineGroup,
+        machineSearch,
+        filterMachines,
+        t('controlled_nodes.group_direct'),
+      )
+    : filterMachines(machines, machineSearch).map((machine) => ({
+        machine,
+        isOtherGroup: false,
+        groupLabels: [] as string[],
+      }));
   const [insertedPaths, setInsertedPaths] = useState<string[]>([]);
   const [layoutTick, setLayoutTick] = useState(0);
   const [verificationMachines, setVerificationMachines] = useState<VerificationMachineProfile[]>([]);
@@ -517,10 +2598,23 @@ export function QuickInputPanel({
   const [aliasForm, setAliasForm] = useState<{ original: string | null; name: string; value: string; description: string; tags: string } | null>(null);
   const [aliasError, setAliasError] = useState<AliasReason | 'generic' | null>(null);
   const [aliasSaving, setAliasSaving] = useState(false);
+  const [aliasManaging, setAliasManaging] = useState(false);
+  const [copiedAliasLinkName, setCopiedAliasLinkName] = useState<string | null>(null);
   const aliasNameInputRef = useRef<HTMLInputElement>(null);
 
-  // Reset page when scope or session changes
-  useEffect(() => { setHistoryPage(0); }, [historyScope, sessionName]);
+  // Reset page when scope, session, or history search filter changes
+  useEffect(() => { setHistoryPage(0); }, [historyScope, sessionName, historySearch]);
+
+  // Revalidate quick-data whenever the panel opens so history/phrases sent from
+  // other devices appear without a manual page reload or visibilitychange.
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    const becameOpen = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (becameOpen) {
+      invalidateQuickData();
+    }
+  }, [open]);
 
   // Refetch server aliases whenever the alias tab becomes visible (or the panel
   // opens on it), so aliases created elsewhere — e.g. by an agent via the
@@ -650,6 +2744,37 @@ export function QuickInputPanel({
   useEffect(() => {
     if (editingItem) setTimeout(() => editInputRef.current?.focus(), 50);
   }, [editingItem]);
+  useEffect(() => {
+    if (data.commands.length === 0 && manageCommands) setManageCommands(false);
+  }, [data.commands.length, manageCommands]);
+  useEffect(() => {
+    if (data.phrases.length === 0 && managePhrases) setManagePhrases(false);
+  }, [data.phrases.length, managePhrases]);
+  useEffect(() => {
+    if (allAliases.length === 0 && aliasManaging) setAliasManaging(false);
+  }, [allAliases.length, aliasManaging]);
+  useEffect(() => {
+    if (!open) {
+      copyRequestSeqRef.current += 1;
+      setManageCommands(false);
+      setManagePhrases(false);
+      setAliasManaging(false);
+      setEditingItem(null);
+      setEditValue('');
+      setCopiedKey(null);
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    }
+  }, [open]);
+  useEffect(() => () => {
+    copyRequestSeqRef.current += 1;
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }, []);
   // Focus the name input only when a form is (re)opened — NOT on every keystroke.
   // `aliasForm` is a fresh object on each field edit, so depending on it re-ran
   // this effect and stole focus back to `name` while typing value/desc/tags.
@@ -706,10 +2831,15 @@ export function QuickInputPanel({
 
   const defaultCmds = getDefaultQuickCommands(agentType);
   const activeHistory = historyScope === 'session'
-    ? (data.sessionHistory[sessionName] ?? [])
+    ? (readOwnRecordValue(data.sessionHistory, sessionName) ?? [])
     : getAccountHistory(data);
-  const totalHistoryPages = Math.ceil(activeHistory.length / HISTORY_PAGE_SIZE);
-  const historySlice = activeHistory.slice(historyPage * HISTORY_PAGE_SIZE, (historyPage + 1) * HISTORY_PAGE_SIZE);
+  const normalizedHistoryQuery = historySearch.trim().toLowerCase();
+  const filteredHistory = normalizedHistoryQuery
+    ? activeHistory.filter((item) => item.toLowerCase().includes(normalizedHistoryQuery))
+    : activeHistory;
+  const totalHistoryPages = Math.ceil(filteredHistory.length / HISTORY_PAGE_SIZE);
+  const safeHistoryPage = totalHistoryPages > 0 ? Math.min(historyPage, totalHistoryPages - 1) : 0;
+  const historySlice = filteredHistory.slice(safeHistoryPage * HISTORY_PAGE_SIZE, (safeHistoryPage + 1) * HISTORY_PAGE_SIZE);
 
   const handleSelect = (text: string) => { onSelect(text); onClose(); };
   const handleSend = (text: string) => { onSend(text); onClose(); };
@@ -759,6 +2889,213 @@ export function QuickInputPanel({
   const handleEditKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Enter') { e.preventDefault(); commitEdit(); }
     if (e.key === 'Escape') { setEditingItem(null); setEditValue(''); }
+  };
+
+  const handleCopyItem = (kind: 'command' | 'phrase', value: string, e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const itemKey = `${kind}:${value}`;
+    const requestSeq = ++copyRequestSeqRef.current;
+    copyToClipboard(
+      value,
+      () => {
+        if (copyRequestSeqRef.current !== requestSeq) return;
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+        setCopiedKey(itemKey);
+        const timer = setTimeout(() => {
+          if (copiedTimerRef.current !== timer) return;
+          copiedTimerRef.current = null;
+          setCopiedKey((prev) => (prev === itemKey ? null : prev));
+        }, 1500);
+        copiedTimerRef.current = timer;
+      },
+    );
+  };
+
+  const toggleBuiltinCollapsed = (kind: 'command' | 'phrase') => {
+    if (kind === 'command') {
+      setBuiltinCommandsCollapsed((prev) => {
+        const next = !prev;
+        writeStoredBoolean(BUILTIN_COMMANDS_COLLAPSED_KEY, next);
+        return next;
+      });
+      return;
+    }
+    setBuiltinPhrasesCollapsed((prev) => {
+      const next = !prev;
+      writeStoredBoolean(BUILTIN_PHRASES_COLLAPSED_KEY, next);
+      return next;
+    });
+  };
+
+  const toggleManageSection = (kind: 'command' | 'phrase') => {
+    if (kind === 'command') {
+      setManageCommands((prev) => {
+        const next = !prev;
+        if (!next && editingItem?.type === 'command') {
+          setEditingItem(null);
+          setEditValue('');
+        }
+        return next;
+      });
+      return;
+    }
+    setManagePhrases((prev) => {
+      const next = !prev;
+      if (!next && editingItem?.type === 'phrase') {
+        setEditingItem(null);
+        setEditValue('');
+      }
+      return next;
+    });
+  };
+
+  const renderQuickEntriesSection = ({
+    kind,
+    title,
+    myTitle,
+    builtinTitle,
+    builtinItems,
+    customItems,
+    managing,
+    builtinCollapsed,
+    onRemoveItem,
+  }: {
+    kind: 'command' | 'phrase';
+    title: string;
+    myTitle: string;
+    builtinTitle: string;
+    builtinItems: readonly string[];
+    customItems: readonly string[];
+    managing: boolean;
+    builtinCollapsed: boolean;
+    onRemoveItem: (item: string) => void;
+  }) => {
+    const isCommand = kind === 'command';
+    return (
+      <section class={`qp-section qp-section-${kind}`} data-qp-section={kind}>
+        <div class="qp-section-header">
+          <div class="qp-section-title-wrap">
+            <h3 class="qp-section-title">{title}</h3>
+            <span class="qp-section-count">{builtinItems.length + customItems.length}</span>
+          </div>
+          {customItems.length > 0 && (
+            <div class="qp-section-actions">
+              <button
+                type="button"
+                class={`qp-manage-btn${managing ? ' is-active' : ''}`}
+                aria-pressed={managing}
+                onClick={() => toggleManageSection(kind)}
+              >
+                {managing ? t('quick_input.done') : t('quick_input.manage')}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {customItems.length > 0 && (
+          <div class="qp-subsection qp-subsection-custom">
+            <div class="qp-sub-header">
+              <span>{myTitle}</span>
+              <span class="qp-section-count">{customItems.length}</span>
+            </div>
+            <div class="qp-custom-grid">
+              {customItems.map((item) => (
+                editingItem?.type === kind && editingItem.original === item ? (
+                  <div key={item} class="qp-custom-card qp-custom-card-editing">
+                    <input
+                      ref={editInputRef}
+                      class="qp-edit-input qp-card-edit-input"
+                      value={editValue}
+                      onInput={(e) => setEditValue((e.target as HTMLInputElement).value)}
+                      onKeyDown={handleEditKeyDown}
+                      onBlur={commitEdit}
+                    />
+                  </div>
+                ) : (
+                  <div
+                    key={item}
+                    class={`qp-custom-card${isCommand ? ' is-command' : ''}${managing ? ' is-managing' : ''}`}
+                    title={item}
+                  >
+                    <button
+                      type="button"
+                      class="qp-custom-card-text"
+                      title={item}
+                      onClick={() => handleSend(item)}
+                    >
+                      {normalizeSingleLinePreview(item)}
+                    </button>
+                    <div class="qp-card-actions">
+                      <button
+                        type="button"
+                        class={`qp-card-action-btn qp-card-copy-btn${copiedKey === `${kind}:${item}` ? ' is-copied' : ''}`}
+                        title={copiedKey === `${kind}:${item}` ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                        aria-label={copiedKey === `${kind}:${item}` ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                        onClick={(e) => handleCopyItem(kind, item, e)}
+                      >
+                        {copiedKey === `${kind}:${item}` ? '✓' : <CopyCardIcon />}
+                      </button>
+                      {managing && (
+                        <>
+                          <button
+                            type="button"
+                            class="qp-card-action-btn qp-card-edit-btn"
+                            title={t('quick_input.edit_item')}
+                            aria-label={`${t('quick_input.edit_item')} ${item}`}
+                            onClick={(e) => { e.stopPropagation(); startEdit(kind, item); }}
+                          >✎</button>
+                          <button
+                            type="button"
+                            class="qp-card-action-btn qp-card-del-btn"
+                            title={t('quick_input.delete_item')}
+                            aria-label={`${t('quick_input.delete_item')} ${item}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (confirm(t('quick_input.confirm_delete'))) onRemoveItem(item);
+                            }}
+                          >✕</button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              ))}
+            </div>
+          </div>
+        )}
+
+        {builtinItems.length > 0 && (
+          <div class="qp-subsection qp-subsection-builtin">
+            <div class="qp-sub-header qp-sub-header-collapsible">
+              <button
+                type="button"
+                class="qp-sub-header-toggle"
+                aria-expanded={!builtinCollapsed}
+                onClick={() => toggleBuiltinCollapsed(kind)}
+              >
+                <span class={`qp-sub-chevron${builtinCollapsed ? ' is-collapsed' : ''}`} aria-hidden="true">⌄</span>
+                <span>{builtinTitle}</span>
+                <span class="qp-section-count">{builtinItems.length}</span>
+              </button>
+            </div>
+            {!builtinCollapsed && (
+              <div class="qp-builtin-chips">
+                {builtinItems.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    class={`qp-chip-default${isCommand ? ' is-command' : ''}`}
+                    onClick={() => handleSend(item)}
+                  >
+                    {item}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    );
   };
 
   // ── Alias tab handlers ──
@@ -884,35 +3221,95 @@ export function QuickInputPanel({
             are stable. Connectivity is informational: an offline node can still
             be referenced in a task and resolve once it reconnects. */}
         {activeTab === 'machines' && machines.length > 0 && (
-          <div class="qp-machine-items" role="listbox" aria-label={t('quick_input.tab_machines')}>
+          <div class="qp-machine-panel">
+            <div class="qp-add-row qp-machine-search-row">
+              <input
+                ref={machineSearchInputRef}
+                type="search"
+                class="qp-add-input qp-machine-search-input"
+                data-testid="qp-machine-search"
+                value={machineSearch}
+                onInput={(e) => setMachineSearch((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && machineSearch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMachineSearch('');
+                  }
+                }}
+                placeholder={t('controlled_nodes.search_placeholder')}
+                aria-label={t('controlled_nodes.search_placeholder')}
+              />
+              {machineSearch && (
+                <button
+                  type="button"
+                  class="qp-add-cancel qp-search-clear"
+                  data-testid="qp-machine-search-clear"
+                  aria-label={t('controlled_nodes.search_clear')}
+                  title={t('controlled_nodes.search_clear')}
+                  onClick={() => {
+                    setMachineSearch('');
+                    machineSearchInputRef.current?.focus();
+                  }}
+                >✕</button>
+              )}
+              <span class="qp-alias-count" data-testid="qp-machine-count">{visibleMachineEntries.length}</span>
+            </div>
             <div class="qp-alias-hint">{t('machine.usage_hint')}</div>
             {machineGroups.length > 0 && (
-              <div class="controlled-nodes-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
+              <div class="controlled-nodes-group-filter qp-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
                 <MachineGroupTabs machines={machines} group={machineGroup} onSelect={setMachineGroup} testIdPrefix="qp-machine-group" />
               </div>
             )}
-            {visibleMachines.length === 0 && <div class="qp-history-empty">{t('controlled_nodes.empty')}</div>}
-            {visibleMachines.map((machine) => (
-              <button
-                key={machine.serverId}
-                type="button"
-                class={`qp-machine-item${machine.online ? '' : ' is-offline'}`}
-                disabled={!onInsertMachine || !machine.nodeId}
-                title={machine.online ? machine.displayName : t('machine.offline_hint')}
-                onClick={() => {
-                  if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
-                  onClose();
-                }}
-              >
-                <span class="qp-machine-item-main">
-                  <strong>{machine.displayName}</strong>
-                  <code>^^({machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE})</code>
-                </span>
-                <span class={`qp-machine-status ${machine.online ? 'is-online' : 'is-offline'}`}>
-                  {machine.online ? t('machine.online') : t('machine.offline')}
-                </span>
-              </button>
-            ))}
+            <div class="qp-machine-items" role="listbox" aria-label={t('quick_input.tab_machines')}>
+              {visibleMachineEntries.length === 0 && (
+                <div class="qp-history-empty" data-testid="qp-machine-empty">
+                  {hasMachineSearch ? t('controlled_nodes.no_matching_machines') : t('controlled_nodes.empty')}
+                </div>
+              )}
+              {visibleMachineEntries.map(({ machine, isOtherGroup, groupLabels }) => {
+                const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
+                return (
+                  <button
+                    key={machine.serverId}
+                    type="button"
+                    class={`qp-machine-item${machine.online ? '' : ' is-offline'}${isOtherGroup ? ' is-other-group' : ''}`}
+                    disabled={!onInsertMachine || !machine.nodeId}
+                    title={machine.online
+                      ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
+                      : t('machine.offline_hint')}
+                    onClick={() => {
+                      if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
+                      onClose();
+                    }}
+                  >
+                    <span class="qp-machine-item-main">
+                      <span class="qp-machine-item-heading">
+                        <strong>{machine.displayName}</strong>
+                        {otherGroupLabel && (
+                          <span
+                            class="controlled-node-other-group-badge"
+                            data-testid={`qp-machine-other-group-${machine.serverId}`}
+                            title={otherGroupLabel}
+                          >
+                            {otherGroupLabel}
+                          </span>
+                        )}
+                      </span>
+                      {machine.remark && (
+                        <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
+                          {machine.remark}
+                        </span>
+                      )}
+                      <code>^^({machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE})</code>
+                    </span>
+                    <span class={`qp-machine-status ${machine.online ? 'is-online' : 'is-offline'}`}>
+                      {machine.online ? t('machine.online') : t('machine.offline')}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -924,12 +3321,16 @@ export function QuickInputPanel({
             {!verificationLoading && !verificationError && enabledVerificationMachines.length === 0 && (
               <div class="qp-history-empty">{t('quick_input.verification_empty')}</div>
             )}
-            {!verificationLoading && enabledVerificationMachines.map((machine) => (
+            {!verificationLoading && enabledVerificationMachines.map((machine) => {
+              const linkedMachine = machine.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE
+                ? machines.find((m) => m.nodeId === machine.target)
+                : undefined;
+              return (
               <button
                 key={machine.id}
                 type="button"
                 class="qp-machine-item"
-                title={machine.target}
+                title={linkedMachine?.remark ? `${machine.target} — ${linkedMachine.remark}` : machine.target}
                 disabled={!onInsertVerificationMachine}
                 onClick={() => {
                   if (!onInsertVerificationMachine) return;
@@ -939,13 +3340,19 @@ export function QuickInputPanel({
               >
                 <span class="qp-machine-item-main">
                   <strong>{machine.alias}</strong>
+                  {linkedMachine?.remark && (
+                    <span class="qp-machine-remark server-remark-subtitle" title={linkedMachine.remark}>
+                      {linkedMachine.remark}
+                    </span>
+                  )}
                   <code>{machine.target}</code>
                 </span>
                 <span class={`qp-machine-status is-${machine.lastVerificationStatus}`}>
                   {t(`controlled_nodes.verification.status_${machine.lastVerificationStatus}`)}
                 </span>
               </button>
-            ))}
+              );
+            })}
             <button
               type="button"
               class="qp-toolbar-btn"
@@ -1021,6 +3428,7 @@ export function QuickInputPanel({
                     <button
                       type="button"
                       key={`node:${machine.nodeId}`}
+                      title={machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName}
                       disabled={verificationBusyTarget !== null}
                       onClick={() => { void authorizeVerificationTarget({
                         alias: machine.displayName,
@@ -1028,8 +3436,17 @@ export function QuickInputPanel({
                         target: machine.nodeId!,
                       }); }}
                     >
-                      🖥 {t('quick_input.verification_authorize_node', { name: machine.displayName })}
-                      {verificationBusyTarget === busyKey ? '…' : ''}
+                      <span class="qp-machine-item-main">
+                        <span>
+                          🖥 {t('quick_input.verification_authorize_node', { name: machine.displayName })}
+                          {verificationBusyTarget === busyKey ? '…' : ''}
+                        </span>
+                        {machine.remark && (
+                          <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
+                            {machine.remark}
+                          </span>
+                        )}
+                      </span>
                     </button>
                   );
                 })}
@@ -1061,14 +3478,33 @@ export function QuickInputPanel({
 
         {/* Alias tab — browse + create/edit/delete user aliases. Selecting one
             inserts its `;;(name)` marker (never the value). */}
-        {activeTab === 'alias' && <>
-          <div class="qp-add-row">
+        {activeTab === 'alias' && <div class={`qp-alias-panel${aliasForm ? ' is-editing' : ''}`}>
+          <div class="qp-add-row qp-alias-search-row">
             <input
               class="qp-add-input"
               value={aliasSearch}
               onInput={(e) => setAliasSearch((e.target as HTMLInputElement).value)}
               placeholder={t('alias.search_placeholder')}
             />
+            {aliasSearch && (
+              <button
+                type="button"
+                class="qp-add-cancel qp-search-clear"
+                title={t('alias.cancel')}
+                onClick={() => setAliasSearch('')}
+              >✕</button>
+            )}
+            <span class="qp-alias-count">{filteredAliases.length}</span>
+            {allAliases.length > 0 && (
+              <button
+                type="button"
+                class={`qp-manage-btn${aliasManaging ? ' is-active' : ''}`}
+                aria-pressed={aliasManaging}
+                onClick={() => setAliasManaging((m) => !m)}
+              >
+                {aliasManaging ? t('quick_input.manage_done', t('quick_input.done')) : t('quick_input.manage')}
+              </button>
+            )}
             <button class="qp-add-confirm" title={t('alias.add')} onClick={openAliasCreate}>＋</button>
           </div>
 
@@ -1076,35 +3512,37 @@ export function QuickInputPanel({
 
           {aliasForm && (
             <div class="qp-alias-form">
-              <input
-                ref={aliasNameInputRef}
-                class="qp-add-input"
-                value={aliasForm.name}
-                onInput={(e) => setAliasForm((f) => f ? { ...f, name: (e.target as HTMLInputElement).value } : f)}
-                placeholder={t('alias.name_placeholder')}
-              />
-              <textarea
-                class="qp-add-input qp-alias-value"
-                value={aliasForm.value}
-                onInput={(e) => setAliasForm((f) => f ? { ...f, value: (e.target as HTMLTextAreaElement).value } : f)}
-                placeholder={t('alias.value_placeholder')}
-                rows={3}
-              />
-              <input
-                class="qp-add-input"
-                value={aliasForm.description}
-                onInput={(e) => setAliasForm((f) => f ? { ...f, description: (e.target as HTMLInputElement).value } : f)}
-                placeholder={t('alias.description_placeholder')}
-              />
-              <input
-                class="qp-add-input"
-                value={aliasForm.tags}
-                onInput={(e) => setAliasForm((f) => f ? { ...f, tags: (e.target as HTMLInputElement).value } : f)}
-                placeholder={t('alias.tags_placeholder')}
-              />
-              {aliasErrorText && <div class="qp-alias-error" role="alert">{aliasErrorText}</div>}
+              <div class="qp-alias-form-fields">
+                <input
+                  ref={aliasNameInputRef}
+                  class="qp-add-input"
+                  value={aliasForm.name}
+                  onInput={(e) => setAliasForm((f) => f ? { ...f, name: (e.target as HTMLInputElement).value } : f)}
+                  placeholder={t('alias.name_placeholder')}
+                />
+                <textarea
+                  class="qp-add-input qp-alias-value"
+                  value={aliasForm.value}
+                  onInput={(e) => setAliasForm((f) => f ? { ...f, value: (e.target as HTMLTextAreaElement).value } : f)}
+                  placeholder={t('alias.value_placeholder')}
+                  rows={3}
+                />
+                <input
+                  class="qp-add-input"
+                  value={aliasForm.description}
+                  onInput={(e) => setAliasForm((f) => f ? { ...f, description: (e.target as HTMLInputElement).value } : f)}
+                  placeholder={t('alias.description_placeholder')}
+                />
+                <input
+                  class="qp-add-input"
+                  value={aliasForm.tags}
+                  onInput={(e) => setAliasForm((f) => f ? { ...f, tags: (e.target as HTMLInputElement).value } : f)}
+                  placeholder={t('alias.tags_placeholder')}
+                />
+                {aliasErrorText && <div class="qp-alias-error" role="alert">{aliasErrorText}</div>}
+              </div>
               <div class="qp-alias-form-actions">
-                <button class="qp-toolbar-btn" disabled={aliasSaving} onClick={() => { void commitAlias(); }}>{t('alias.save')}</button>
+                <button class="qp-toolbar-btn qp-toolbar-btn-primary" disabled={aliasSaving} onClick={() => { void commitAlias(); }}>{t('alias.save')}</button>
                 <button class="qp-toolbar-btn" onClick={closeAliasForm}>{t('alias.cancel')}</button>
               </div>
             </div>
@@ -1116,29 +3554,48 @@ export function QuickInputPanel({
                 {aliasSearch ? t('alias.no_results') : t('alias.empty')}
               </div>
             ) : (
-              <div class="qp-alias-items">
-                {filteredAliases.map((a) => (
-                  <span key={a.name} class="qp-pill qp-pill-custom qp-alias-item" title={a.description || a.name}>
-                    <span class="qp-pill-text" onClick={() => { onInsertAlias?.(a.name); onClose(); }}>{a.name}</span>
-                    {/* Desktop list view: truncated value + description + tags.
-                        Hidden on mobile (CSS), where the row collapses to a pill. */}
-                    <span class="qp-alias-item-meta">
-                      <span class="qp-alias-item-value">{a.value}</span>
-                      {a.description ? <span class="qp-alias-item-desc">{a.description}</span> : null}
-                      {a.tags && a.tags.length > 0 ? (
-                        <span class="qp-alias-item-tags">
-                          {a.tags.map((tg) => <span key={tg} class="qp-alias-tag">{tg}</span>)}
+              <div class={`qp-alias-items${aliasManaging ? ' is-managing' : ''}`}>
+                {filteredAliases.map((a) => {
+                  const metaParts = [a.value, a.description];
+                  if (a.tags && a.tags.length > 0) metaParts.push(a.tags.map((t) => `#${t}`).join(' '));
+                  const hoverTitle = metaParts.filter(Boolean).join(' — ') || a.name;
+                  return (
+                    <span key={a.name} class="qp-pill qp-pill-custom qp-alias-item" title={hoverTitle}>
+                      <span class="qp-pill-text" onClick={() => { onInsertAlias?.(a.name); onClose(); }}>{a.name}</span>
+                      {aliasManaging && (
+                        <span class="qp-alias-item-actions">
+                          {(() => {
+                            const aliasDirectUrl = tryBuildAliasDirectLink(a.name);
+                            if (!aliasDirectUrl) return null;
+                            return (
+                              <button
+                                type="button"
+                                class={`qp-pill-copy-link${copiedAliasLinkName === a.name ? ' is-copied' : ''}`}
+                                title={copiedAliasLinkName === a.name ? t('common.copied') : t('alias.copy_link', 'Copy citation link')}
+                                aria-label={copiedAliasLinkName === a.name ? t('common.copied') : t('alias.copy_link', 'Copy citation link')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyToClipboard(aliasDirectUrl, () => {
+                                    setCopiedAliasLinkName(a.name);
+                                    setTimeout(() => {
+                                      setCopiedAliasLinkName((cur) => (cur === a.name ? null : cur));
+                                    }, 1500);
+                                  });
+                                }}
+                              >{copiedAliasLinkName === a.name ? '✓' : '🔗'}</button>
+                            );
+                          })()}
+                          <button type="button" class="qp-pill-edit" title={t('alias.edit')} onClick={() => openAliasEdit(a.name)}>✎</button>
+                          <button type="button" class="qp-pill-del" title={t('alias.delete')} onClick={() => { void deleteAliasEntry(a.name); }}>✕</button>
                         </span>
-                      ) : null}
+                      )}
                     </span>
-                    <button class="qp-pill-edit" title={t('alias.edit')} onClick={() => openAliasEdit(a.name)}>✎</button>
-                    <button class="qp-pill-del" title={t('alias.delete')} onClick={() => { void deleteAliasEntry(a.name); }}>✕</button>
-                  </span>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
-        </>}
+        </div>}
 
         {/* Quick tab content */}
         {activeTab === 'quick' && <>
@@ -1167,78 +3624,49 @@ export function QuickInputPanel({
           </div>
         )}
 
-        <div class="qp-list">
+        <div class="qp-list qp-quick-list">
           {!loaded && <div class="qp-empty">{t('quick_input.loading')}</div>}
 
-          {/* Commands — pill wrap */}
-          {loaded && (
-            <>
-              <div class="qp-section-header">{t('quick_input.commands')}</div>
-              <div class="qp-pills">
-                {defaultCmds.map((cmd) => (
-                  <button key={cmd} class="qp-pill qp-pill-default" onClick={() => handleSend(cmd)}>{cmd}</button>
-                ))}
-                {data.commands.map((cmd) => (
-                  editingItem?.type === 'command' && editingItem.original === cmd ? (
-                    <span key={cmd} class="qp-pill qp-pill-editing">
-                      <input
-                        ref={editInputRef}
-                        class="qp-edit-input"
-                        value={editValue}
-                        onInput={(e) => setEditValue((e.target as HTMLInputElement).value)}
-                        onKeyDown={handleEditKeyDown}
-                        onBlur={commitEdit}
-                      />
-                    </span>
-                  ) : (
-                    <span key={cmd} class="qp-pill qp-pill-custom" title={cmd.length > TRUNCATE_THRESHOLD ? cmd : undefined}>
-                      <button type="button" class="qp-pill-text" onClick={() => handleSend(cmd)}>{formatPreviewText(cmd)}</button>
-                      <button class="qp-pill-edit" onClick={() => startEdit('command', cmd)}>✎</button>
-                      <button class="qp-pill-del" onClick={() => { if (confirm(t('quick_input.confirm_delete'))) onRemoveCommand(cmd); }}>✕</button>
-                    </span>
-                  )
-                ))}
-              </div>
-            </>
-          )}
+          {/* Commands */}
+          {loaded && renderQuickEntriesSection({
+            kind: 'command',
+            title: t('quick_input.commands'),
+            myTitle: t('quick_input.my_commands'),
+            builtinTitle: t('quick_input.builtin_commands'),
+            builtinItems: defaultCmds,
+            customItems: data.commands,
+            managing: manageCommands,
+            builtinCollapsed: builtinCommandsCollapsed,
+            onRemoveItem: onRemoveCommand,
+          })}
 
-          {/* Phrases — pill wrap */}
-          {loaded && (
-            <>
-              <div class="qp-section-header">{t('quick_input.phrases')}</div>
-              <div class="qp-pills">
-                {DEFAULT_QUICK_PHRASES.map((phrase) => (
-                  <button key={phrase} class="qp-pill qp-pill-default" onClick={() => handleSend(phrase)}>{phrase}</button>
-                ))}
-                {data.phrases.map((phrase) => (
-                  editingItem?.type === 'phrase' && editingItem.original === phrase ? (
-                    <span key={phrase} class="qp-pill qp-pill-editing">
-                      <input
-                        ref={editInputRef}
-                        class="qp-edit-input"
-                        value={editValue}
-                        onInput={(e) => setEditValue((e.target as HTMLInputElement).value)}
-                        onKeyDown={handleEditKeyDown}
-                        onBlur={commitEdit}
-                      />
-                    </span>
-                  ) : (
-                    <span key={phrase} class="qp-pill qp-pill-custom" title={phrase.length > TRUNCATE_THRESHOLD ? phrase : undefined}>
-                      <button type="button" class="qp-pill-text" onClick={() => handleSend(phrase)}>{formatPreviewText(phrase)}</button>
-                      <button class="qp-pill-edit" onClick={() => startEdit('phrase', phrase)}>✎</button>
-                      <button class="qp-pill-del" onClick={() => { if (confirm(t('quick_input.confirm_delete'))) onRemovePhrase(phrase); }}>✕</button>
-                    </span>
-                  )
-                ))}
-              </div>
-            </>
-          )}
+          {/* Phrases */}
+          {loaded && renderQuickEntriesSection({
+            kind: 'phrase',
+            title: t('quick_input.phrases'),
+            myTitle: t('quick_input.my_phrases'),
+            builtinTitle: t('quick_input.builtin_phrases'),
+            builtinItems: DEFAULT_QUICK_PHRASES,
+            customItems: data.phrases,
+            managing: managePhrases,
+            builtinCollapsed: builtinPhrasesCollapsed,
+            onRemoveItem: onRemovePhrase,
+          })}
 
-          {/* History — scope toggle + rows */}
+          {/* History — scope toggle + search + rows with last-sent timestamp */}
           {loaded && (
-            <>
+            <section class="qp-section qp-section-history" data-qp-section="history">
               <div class="qp-section-header qp-history-header">
-                <span>{t('quick_input.history')}</span>
+                <div class="qp-section-title-wrap">
+                  <h3 class="qp-section-title">{t('quick_input.history')}</h3>
+                  <span class="qp-section-count">
+                    {normalizedHistoryQuery
+                      ? `${filteredHistory.length}/${activeHistory.length}`
+                      : historyScope === 'session'
+                        ? `${activeHistory.length}/${SESSION_HISTORY_MAX}`
+                        : `${activeHistory.length}`}
+                  </span>
+                </div>
                 <div class="qp-scope-toggle">
                   <button
                     class={`qp-scope-btn${historyScope === 'session' ? ' active' : ''}`}
@@ -1250,26 +3678,71 @@ export function QuickInputPanel({
                   >{t('quick_input.all')}</button>
                 </div>
               </div>
-              {historySlice.length > 0 ? historySlice.map((text, i) => (
-                <div key={historyPage * HISTORY_PAGE_SIZE + i} class="qp-item qp-item-history" onClick={() => handleSelect(text)} title={text.length > 60 ? text : undefined}>
-                  <span class="qp-item-text">{formatPreviewText(text, 60)}</span>
-                  <button class="qp-item-del" onClick={(e) => { e.stopPropagation(); handleRemoveItem(text); }}>✕</button>
-                </div>
-              )) : (
-                <div class="qp-history-empty">
-                  {historyScope === 'session' ? t('quick_input.no_history_session') : t('quick_input.no_history')}
+              {activeHistory.length > 0 && (
+                <div class="qp-history-search-row">
+                  <input
+                    class="qp-add-input qp-history-search-input"
+                    value={historySearch}
+                    onInput={(e) => setHistorySearch((e.target as HTMLInputElement).value)}
+                    placeholder={t('quick_input.search_history_placeholder')}
+                  />
+                  {historySearch && (
+                    <button
+                      type="button"
+                      class="qp-add-cancel qp-search-clear"
+                      onClick={() => setHistorySearch('')}
+                    >✕</button>
+                  )}
                 </div>
               )}
-            </>
+              {historySlice.length > 0 ? historySlice.map((text, i) => {
+                const rawTs = getHistoryTimestamp(data, text, historyScope, sessionName);
+                const formattedTs = formatHistoryTimestamp(rawTs);
+                return (
+                  <div
+                    key={`${safeHistoryPage * HISTORY_PAGE_SIZE + i}:${text}`}
+                    class="qp-item qp-item-history"
+                    onClick={() => handleSelect(text)}
+                    title={text.length > 80 ? text : undefined}
+                  >
+                    <span class="qp-item-text">{formatPreviewText(text, 80)}</span>
+                    <span class="qp-item-meta">
+                      {formattedTs && (
+                        <time
+                          class="qp-item-time"
+                          dateTime={new Date(rawTs!).toISOString()}
+                          title={formattedTs.full}
+                        >
+                          {formattedTs.short}
+                        </time>
+                      )}
+                      <button
+                        type="button"
+                        class="qp-item-del"
+                        onClick={(e) => { e.stopPropagation(); handleRemoveItem(text); }}
+                      >✕</button>
+                    </span>
+                  </div>
+                );
+              }) : (
+                <div class="qp-history-empty">
+                  {normalizedHistoryQuery
+                    ? t('quick_input.no_history_matches')
+                    : historyScope === 'session'
+                      ? t('quick_input.no_history_session')
+                      : t('quick_input.no_history')}
+                </div>
+              )}
+            </section>
           )}
         </div>
 
         {/* Pagination */}
         {loaded && totalHistoryPages > 1 && (
           <div class="qp-pagination">
-            <button class="qp-page-btn" disabled={historyPage === 0} onClick={() => setHistoryPage((p) => p - 1)}>{t('quick_input.newer')}</button>
-            <span class="qp-page-info">{historyPage + 1} / {totalHistoryPages}</span>
-            <button class="qp-page-btn" disabled={historyPage >= totalHistoryPages - 1} onClick={() => setHistoryPage((p) => p + 1)}>{t('quick_input.older')}</button>
+            <button class="qp-page-btn" disabled={safeHistoryPage === 0} onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}>{t('quick_input.newer')}</button>
+            <span class="qp-page-info">{safeHistoryPage + 1} / {totalHistoryPages}</span>
+            <button class="qp-page-btn" disabled={safeHistoryPage >= totalHistoryPages - 1} onClick={() => setHistoryPage((p) => Math.min(totalHistoryPages - 1, p + 1))}>{t('quick_input.older')}</button>
           </div>
         )}
         </>}

@@ -7,6 +7,8 @@
  * without a reload. Inline validation errors surface via the shared reason
  * codes (localized under `alias.error.*`).
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AliasEntry } from '@shared/alias-types.js';
@@ -80,18 +82,56 @@ function aliasTabButton(): HTMLButtonElement {
 afterEach(() => { cleanup(); vi.clearAllMocks(); __resetAliasesForTests(); store = []; });
 
 describe('QuickInputPanel — 别名 tab', () => {
-  it('renders an alias tab and lists aliases with value + desc + tags (desktop list)', async () => {
+  it('renders an alias tab and lists aliases in compact button mode (no inline meta clutter)', async () => {
     store = [{ name: 'deploy', value: 'ssh root@host', description: 'ship', tags: ['ops', 'prod'], createdAt: '', updatedAt: '', source: 'web' }];
     render(<QuickInputPanel {...baseProps()} />);
     fireEvent.click(aliasTabButton());
     await waitFor(() => expect(root().textContent).toContain('deploy'));
-    // The user's OWN management list shows the (truncated) value + description +
-    // tags. This is the user's own surface — the MCP list_aliases tool stays
-    // metadata-only for agents, but the web owner can see their own value.
-    expect(root().textContent).toContain('ssh root@host');
-    expect(root().textContent).toContain('ship');
-    expect(root().textContent).toContain('ops');
-    expect(root().textContent).toContain('prod');
+    // Compact pill button mode: only name is displayed in the pill, no inline meta/tag clutter.
+    expect(root().querySelector('.qp-alias-item-meta')).toBeNull();
+    expect(root().querySelector('.qp-alias-tag')).toBeNull();
+    expect(root().textContent).not.toContain('ssh root@host');
+    expect(root().textContent).not.toContain('ship');
+    // Detailed value/description/tags are accessible on the pill's hover title
+    const pill = root().querySelector('.qp-alias-item') as HTMLElement;
+    expect(pill.getAttribute('title')).toContain('ssh root@host');
+    expect(pill.getAttribute('title')).toContain('ship');
+    expect(pill.getAttribute('title')).toContain('#ops');
+    expect(pill.getAttribute('title')).toContain('#prod');
+  });
+
+  it('searching by name or description filters compact alias pills accurately', async () => {
+    store = [
+      { name: 'web-prod', value: '10.0.0.1', description: 'frontend cluster', tags: ['k8s', 'prod'], createdAt: '', updatedAt: '', source: 'web' },
+      { name: 'db-stage', value: '10.0.0.2', description: 'postgres staging', tags: ['db', 'staging'], createdAt: '', updatedAt: '', source: 'web' },
+    ];
+    render(<QuickInputPanel {...baseProps()} />);
+    fireEvent.click(aliasTabButton());
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('2'));
+
+    const searchInput = root().querySelector('.qp-alias-search-row input') as HTMLInputElement;
+
+    // Search by name
+    fireEvent.input(searchInput, { target: { value: 'web' } });
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('1'));
+    expect(root().textContent).toContain('web-prod');
+    expect(root().textContent).not.toContain('db-stage');
+
+    // Search by description (matches even though description is not rendered inline in the list)
+    fireEvent.input(searchInput, { target: { value: 'staging' } });
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('1'));
+    expect(root().textContent).toContain('db-stage');
+    expect(root().textContent).not.toContain('web-prod');
+
+    // Search by another description keyword
+    fireEvent.input(searchInput, { target: { value: 'frontend' } });
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('1'));
+    expect(root().textContent).toContain('web-prod');
+
+    // Non-matching search
+    fireEvent.input(searchInput, { target: { value: 'nonexistent' } });
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('0'));
+    expect(root().textContent).toContain('alias.no_results');
   });
 
   it('creates an alias with space-separated tags (whitespace collapsed)', async () => {
@@ -190,6 +230,10 @@ describe('QuickInputPanel — 别名 tab', () => {
     fireEvent.click(aliasTabButton());
     await waitFor(() => expect(root().textContent).toContain('deploy'));
 
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    fireEvent.click(manageBtn);
+
     const delBtn = Array.from(root().querySelectorAll('button')).find((b) => b.textContent === '✕' && b.getAttribute('title') === 'alias.delete');
     fireEvent.click(delBtn!);
 
@@ -204,6 +248,11 @@ describe('QuickInputPanel — 别名 tab', () => {
     render(<QuickInputPanel {...baseProps()} />);
     fireEvent.click(aliasTabButton());
     await waitFor(() => expect(root().textContent).toContain('deploy'));
+
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    fireEvent.click(manageBtn);
+
     const editBtn = Array.from(root().querySelectorAll('button')).find((b) => b.getAttribute('title') === 'alias.edit');
     fireEvent.click(editBtn!);
     // Let the initial "focus name on open" timer fire.
@@ -215,5 +264,183 @@ describe('QuickInputPanel — 别名 tab', () => {
     await new Promise((r) => setTimeout(r, 80));
     // Focus must remain on the value field — not stolen back to the name input.
     expect(document.activeElement).toBe(valueInput);
+  });
+
+  it('renders upgraded alias search counter, clear control, and compact item actions container', async () => {
+    store = [
+      { name: 'alpha', value: 'ssh 1.2.3.4', description: 'box 1', tags: ['ops'], createdAt: '', updatedAt: '', source: 'web' },
+      { name: 'beta', value: 'ssh 5.6.7.8', description: 'box 2', tags: [], createdAt: '', updatedAt: '', source: 'web' },
+    ];
+    render(<QuickInputPanel {...baseProps()} />);
+    fireEvent.click(aliasTabButton());
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('2'));
+    expect(root().querySelectorAll('.qp-alias-item')).toHaveLength(2);
+    expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(0);
+
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    fireEvent.click(manageBtn);
+    expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(2);
+
+    const search = root().querySelector('.qp-alias-search-row input') as HTMLInputElement;
+    fireEvent.input(search, { target: { value: 'alpha' } });
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('1'));
+    const clearBtn = root().querySelector('.qp-alias-search-row .qp-search-clear') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+    fireEvent.click(clearBtn);
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('2'));
+  });
+
+  it('uses dedicated scrollable fields container + pinned Save/Cancel actions when editing and keeps compact pills for 30+ items', async () => {
+    store = Array.from({ length: 32 }, (_, i) => ({
+      name: `box-${i}`,
+      value: `ssh root@host-${i}`,
+      description: `host note ${i}`,
+      tags: ['very-long-production-tag-01', 'very-long-production-tag-02', 'very-long-production-tag-03'],
+      createdAt: '',
+      updatedAt: '',
+      source: 'web' as const,
+    }));
+    render(<QuickInputPanel {...baseProps()} />);
+    fireEvent.click(aliasTabButton());
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('32'));
+    // Compact pill buttons: no inline tags or cards rendered in the list!
+    expect(root().querySelectorAll('.qp-alias-tag').length).toBe(0);
+    expect(root().querySelectorAll('.qp-alias-item').length).toBe(32);
+
+    const panel = root().querySelector('.qp-alias-panel')!;
+    expect(panel.classList.contains('is-editing')).toBe(false);
+
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    fireEvent.click(manageBtn);
+
+    const editBtn = Array.from(root().querySelectorAll('button')).find((b) => b.getAttribute('title') === 'alias.edit')!;
+    fireEvent.click(editBtn);
+
+    expect(panel.classList.contains('is-editing')).toBe(true);
+    const fields = root().querySelector('.qp-alias-form .qp-alias-form-fields');
+    const actions = root().querySelector('.qp-alias-form .qp-alias-form-actions');
+    expect(fields).not.toBeNull();
+    expect(actions).not.toBeNull();
+    expect(fields!.querySelector('input[placeholder="alias.name_placeholder"]')).not.toBeNull();
+    expect(fields!.querySelector('textarea[placeholder="alias.value_placeholder"]')).not.toBeNull();
+    expect(Array.from(actions!.querySelectorAll('button')).map((b) => b.textContent)).toEqual([
+      'alias.save',
+      'alias.cancel',
+    ]);
+  });
+
+  it('satisfies CSS contract: .qp-alias-items uses 5-column CSS grid on desktop and 3-column (2-column when managing) on mobile, strictly single-row', () => {
+    const cssPath = resolve(__dirname, '../src/styles.css');
+    const cssContent = readFileSync(cssPath, 'utf-8');
+
+    // .qp-alias-items must use equal-width CSS Grid (5 columns on desktop)
+    expect(cssContent).toMatch(/\.qp-alias-items\s*\{[^}]*display:\s*grid/);
+    expect(cssContent).toMatch(/\.qp-alias-items\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/);
+
+    // Mobile media query must use 3 equal-width columns in browse mode and 2 equal-width columns when managing
+    expect(cssContent).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.qp-alias-items\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+    expect(cssContent).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.qp-alias-items\.is-managing\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+    // Single-row mobile invariant: NO flex-direction: column and NO min-height: 56px inside mobile alias styles!
+    expect(cssContent).not.toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.qp-pill\.qp-alias-item\s*\{[^}]*flex-direction:\s*column/);
+    expect(cssContent).not.toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.qp-pill\.qp-alias-item\s*\{[^}]*min-height:\s*56px/);
+    expect(cssContent).not.toMatch(/\.qp-alias-item[^}]*min-height:\s*56px/);
+
+    // .qp-pill.qp-alias-item compound selector (0,2,0) overrides .qp-pill-custom (0,1,0)
+    // fills each grid cell with 100% width, min-width: 0, 8px radius, cyan border, and translucent background
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*width:\s*100%/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*min-width:\s*0/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*min-height:\s*32px/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*border-radius:\s*8px/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*border:\s*1px solid rgba\(255,255,255,0\.14\)/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*background:\s*rgba\(255,255,255,0\.05\)/);
+
+    // Single-line ellipsis truncation on .qp-pill-text
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s+\.qp-pill-text\s*\{[^}]*white-space:\s*nowrap/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s+\.qp-pill-text\s*\{[^}]*text-overflow:\s*ellipsis/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s+\.qp-pill-text\s*\{[^}]*overflow:\s*hidden/);
+
+    // No redundant ';;' prefix pseudo-element on buttons
+    expect(cssContent).not.toContain('.qp-pill.qp-alias-item .qp-pill-text::before');
+    expect(cssContent).not.toMatch(/\.qp-alias-item[^}]*content:\s*['"];;['"]/);
+
+    // Quick tab .qp-pill-custom preserves default 999px pill border-radius
+    expect(cssContent).toMatch(/\.qp-pill-custom\s*\{[^}]*border-radius:\s*999px/);
+
+    // Obsolete full-width card meta/tag selectors must be removed
+    expect(cssContent).not.toContain('.qp-alias-item-meta');
+    expect(cssContent).not.toContain('.qp-alias-tag');
+  });
+
+  it('renders a 20-character maximum-length alias name with compact structure and actions intact', async () => {
+    const longName = 'abcdefghijklmnopqrst'; // exactly 20 chars (max length allowed by ALIAS_NAME_PATTERN)
+    store = [{ name: longName, value: 'val', description: 'desc', tags: [], createdAt: '', updatedAt: '', source: 'web' }];
+    render(<QuickInputPanel {...baseProps()} />);
+    fireEvent.click(aliasTabButton());
+    await waitFor(() => expect(root().textContent).toContain(longName));
+
+    const pill = root().querySelector('.qp-pill.qp-alias-item') as HTMLElement;
+    expect(pill).not.toBeNull();
+    const textSpan = pill.querySelector('.qp-pill-text') as HTMLElement;
+    expect(textSpan.textContent).toBe(longName);
+
+    expect(pill.querySelector('.qp-alias-item-actions')).toBeNull();
+
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    fireEvent.click(manageBtn);
+
+    const actions = pill.querySelector('.qp-alias-item-actions') as HTMLElement;
+    expect(actions).not.toBeNull();
+    expect(actions.querySelector('.qp-pill-edit')).not.toBeNull();
+    expect(actions.querySelector('.qp-pill-del')).not.toBeNull();
+  });
+
+  it('toggles Manage mode on and off in alias tab with .qp-manage-btn and .is-managing class', async () => {
+    store = [
+      { name: 'alias-1', value: 'v1', description: 'd1', tags: [], createdAt: '', updatedAt: '', source: 'web' },
+      { name: 'alias-2', value: 'v2', description: 'd2', tags: [], createdAt: '', updatedAt: '', source: 'web' },
+    ];
+    render(<QuickInputPanel {...baseProps()} />);
+    fireEvent.click(aliasTabButton());
+    await waitFor(() => expect(root().querySelector('.qp-alias-count')?.textContent).toBe('2'));
+
+    const itemsContainer = root().querySelector('.qp-alias-items')!;
+    expect(itemsContainer.classList.contains('is-managing')).toBe(false);
+    expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(0);
+
+    const manageBtn = root().querySelector('.qp-manage-btn') as HTMLButtonElement;
+    expect(manageBtn).not.toBeNull();
+    expect(manageBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(manageBtn.classList.contains('is-active')).toBe(false);
+
+    // Click Manage
+    fireEvent.click(manageBtn);
+    expect(manageBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(manageBtn.classList.contains('is-active')).toBe(true);
+    expect(itemsContainer.classList.contains('is-managing')).toBe(true);
+    expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(2);
+
+    // Copy citation direct-link inside Manage actions copies only alias name (never secret value)
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const copyLinkBtn = root().querySelector('.qp-pill-copy-link') as HTMLButtonElement;
+    expect(copyLinkBtn).not.toBeNull();
+    fireEvent.click(copyLinkBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    const copiedUrl = String(writeText.mock.calls[0]?.[0] ?? '');
+    expect(copiedUrl).toContain('/open?action=session&quoteAlias=alias-1');
+    expect(copiedUrl).not.toContain('v1');
+
+    // Click Done
+    fireEvent.click(manageBtn);
+    expect(manageBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(manageBtn.classList.contains('is-active')).toBe(false);
+    expect(itemsContainer.classList.contains('is-managing')).toBe(false);
+    expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(0);
   });
 });

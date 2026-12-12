@@ -142,6 +142,14 @@ async function isolateFixtureNetwork(page: Page): Promise<FixtureNetworkIsolatio
     });
   });
 
+  await page.route('**/api/preferences/non_developer_mode', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ value: 'developer' }),
+    });
+  });
+
   await page.route('https://picsum.photos/**', async (route) => {
     observed.imageRequests += 1;
     const match = new URL(route.request().url()).pathname.match(/\/(\d+)\/(\d+)$/u);
@@ -238,20 +246,29 @@ async function measureStreamingArrival(page: Page, chunks: number, cadenceMs: nu
       }
     };
     let polling = true;
+    // Observe DOM commits directly so headless Chromium rAF coalescing does not add blind-time.
+    const observer = new MutationObserver(() => {
+      if (polling) poll();
+    });
+    observer.observe(scroller, { subtree: true, childList: true, characterData: true });
     const frame = () => { poll(); if (polling) requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
-    for (let i = 0; i < count; i += 1) {
-      // '.' terminates the marker (arrival-1. is not a prefix of arrival-10.); display text is trimmed, so no trailing space.
-      harness.appendStreamingChunk(` arrival-${i}.`);
-      appendedAt.push(performance.now());
-      await new Promise((resolve) => setTimeout(resolve, cadence));
+    try {
+      for (let i = 0; i < count; i += 1) {
+        // '.' terminates the marker (arrival-1. is not a prefix of arrival-10.); display text is trimmed, so no trailing space.
+        harness.appendStreamingChunk(` arrival-${i}.`);
+        appendedAt.push(performance.now());
+        await new Promise((resolve) => setTimeout(resolve, cadence));
+      }
+      // The tail: nothing more is appended, so only the refresh timer can deliver it.
+      const deadline = performance.now() + limit * 3;
+      while (seenUpTo < count - 1 && performance.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      polling = false;
+      observer.disconnect();
     }
-    // The tail: nothing more is appended, so only the refresh timer can deliver it.
-    const deadline = performance.now() + limit * 3;
-    while (seenUpTo < count - 1 && performance.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    polling = false;
     poll();
     const lags = arrivedAt.map((at, i) => (at === null ? Number.POSITIVE_INFINITY : at - appendedAt[i]!));
     const arrived = lags.filter((lag) => Number.isFinite(lag)).sort((a, b) => a - b);

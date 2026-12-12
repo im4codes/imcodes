@@ -57,6 +57,8 @@ describe('processed-context replication', () => {
     expect(result).toEqual({
       replicatedNamespaces: 1,
       replicatedProjections: 1,
+      acceptedIds: [projection.id],
+      retiredIds: [],
       failures: [],
     });
     expect(fetchMock).toHaveBeenCalledWith(
@@ -149,6 +151,8 @@ describe('processed-context replication', () => {
     expect(skipped).toEqual({
       replicatedNamespaces: 0,
       replicatedProjections: 0,
+      acceptedIds: [],
+      retiredIds: [],
       failures: [],
     });
     expect(fetchMock).not.toHaveBeenCalled();
@@ -173,6 +177,8 @@ describe('processed-context replication', () => {
     expect(replicated).toEqual({
       replicatedNamespaces: 1,
       replicatedProjections: 1,
+      acceptedIds: [projection.id],
+      retiredIds: [],
       failures: [],
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);

@@ -1,10 +1,25 @@
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile as execFileCb, execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { describe, expect, it } from 'vitest';
+const execFile = promisify(execFileCb);
+// @ts-expect-error ESM script module
+import { computeAndroidInputsHash } from '../../scripts/android-inputs-hash.mjs';
+// @ts-expect-error ESM script module
+import {
+  buildPackageTarArgs,
+  isGnuTar,
+  packageControlledNodeImageBundle,
+  restoreControlledNodeImageBundle,
+  verifyRestoredControlledNodeBundle,
+} from '../../scripts/controlled-node-image-bundle.mjs';
+// @ts-expect-error ESM script module
+import { computeControlledNodeInputsHash } from '../../scripts/controlled-node-inputs-hash.mjs';
 // @ts-expect-error ESM script module
 import { generateControlledNodeReleaseManifest } from '../../scripts/generate-controlled-node-manifest.mjs';
 // @ts-expect-error ESM script module
@@ -17,7 +32,7 @@ describe('controlled-node executable release wiring', () => {
   it('packs the versioned, already-tested npm release before publishing without duplicate lifecycle tests', () => {
     const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
     const setVersion = workflow.indexOf('npm version ${{ needs.release_version.outputs.app_version }} --no-git-tag-version');
-    const build = workflow.indexOf('- run: npm run build', setVersion);
+    const build = workflow.indexOf('run: npm run build', setVersion);
     const pack = workflow.indexOf('npm pack --pack-destination "$RUNNER_TEMP"');
     const publish = workflow.indexOf('npm publish "$PACKAGE_TARBALL" "${PUBLISH_ARGS[@]}" --provenance --ignore-scripts');
     expect([setVersion, build, pack, publish].every((position) => position >= 0)).toBe(true);
@@ -103,9 +118,13 @@ describe('controlled-node executable release wiring', () => {
     expect(workflow).toContain("IMCODES_REQUIRE_COMPUTER_USE_HELPER: '1'");
     expect(workflow).toContain('IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}');
     expect(workflow).toContain('APP_VERSION=${{ needs.release_version.outputs.app_version }}');
-    expect(workflow).toContain('"runner":"macos-26"');
+    expect(workflow).toContain('"runner":"macos-15-intel"');
+    expect(workflow).toContain('node scripts/install-chromium-llvm-host-toolchain.mjs');
+    expect(workflow).toContain('--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host"');
     const standaloneWorkflow = readFileSync('.github/workflows/build-node-exe.yml', 'utf8');
-    expect(standaloneWorkflow).toContain('- os: macos-26');
+    expect(standaloneWorkflow).toContain('- os: macos-15-intel');
+    expect(standaloneWorkflow).toContain('node scripts/install-chromium-llvm-host-toolchain.mjs');
+    expect(standaloneWorkflow).toContain('--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host"');
     expect(standaloneWorkflow).toContain('- os: windows-2022');
     expect(standaloneWorkflow).toContain('node scripts/resolve-libwebrtc-sdk-release.mjs');
     expect(standaloneWorkflow).toContain('resolve-libwebrtc-sdk-release.mjs --wait-seconds 15000');
@@ -317,8 +336,8 @@ describe('controlled-node executable release wiring', () => {
     const smoke = workflow.indexOf('/app/controlled-node-executables');
     expect(smoke).toBeGreaterThan(-1);
     const smokeStep = workflow.slice(smoke, workflow.indexOf('\n      - name:', smoke));
-    expect(smokeStep).toContain('"${{ needs.release_version.outputs.app_version }}" win32 x64');
-    expect(smokeStep).toContain('"${{ needs.release_version.outputs.app_version }}" darwin "$arch"');
+    expect(smokeStep).toContain('"${{ needs.release_version.outputs.controlled_node_version }}" win32 x64');
+    expect(smokeStep).toContain('"${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"');
 
     // The upload has to carry them, or the Docker job downloads a set that
     // never left the build runner.
@@ -677,7 +696,17 @@ describe('headless compatibility release wiring', () => {
       expect(workflow).toContain('dist-node-exe/${{ steps.compat.outputs.artifact }}.manifest.json');
     }
     const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
-    expect(workflow).toContain('release_version, controlled-node-executables, controlled-node-compat-executable]');
+    const parsedWorkflow = parseYaml(workflow) as {
+      jobs: { docker: { needs: string[] } };
+    };
+    expect(parsedWorkflow.jobs.docker.needs).toEqual(
+      expect.arrayContaining([
+        'release_version',
+        'controlled-node-executables',
+        'controlled-node-compat-executable',
+        'controlled-node-edge-executables',
+      ]),
+    );
     expect(workflow).toContain('imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217');
     expect(workflow).toContain('controlled-node-compat');
   });
@@ -787,7 +816,7 @@ describe('headless compatibility release wiring', () => {
       expect(devResult.appVersion).toMatch(/^\d+\.\d+\.\d+-dev\.42$/);
       expect(devResult.matrix).toEqual([
         { key: 'linux', runner: 'ubuntu-latest', artifact: 'imcodes-node-linux' },
-        { key: 'macos', runner: 'macos-26', artifact: 'imcodes-node-macos' },
+        { key: 'macos', runner: 'macos-15-intel', artifact: 'imcodes-node-macos' },
         { key: 'windows', runner: 'windows-2022', artifact: 'imcodes-node.exe' },
       ]);
 
@@ -796,7 +825,7 @@ describe('headless compatibility release wiring', () => {
         expect(relResult.appVersion).toMatch(/^\d+\.\d+\.\d+$/);
         expect(relResult.matrix).toEqual([
           { key: 'linux', runner: 'ubuntu-latest', artifact: 'imcodes-node-linux' },
-          { key: 'macos', runner: 'macos-26', artifact: 'imcodes-node-macos' },
+          { key: 'macos', runner: 'macos-15-intel', artifact: 'imcodes-node-macos' },
           { key: 'windows', runner: 'windows-2022', artifact: 'imcodes-node.exe' },
         ]);
       }
@@ -914,7 +943,16 @@ describe('headless compatibility release wiring', () => {
     const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
       jobs: {
         docker: {
-          steps: Array<{ name?: string; uses?: string; run?: string }>;
+          env: Record<string, string>;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            id?: string;
+            if?: string;
+            run?: string;
+            with?: Record<string, unknown>;
+            env?: Record<string, string>;
+          }>;
         };
         'android-release': {
           steps: Array<{ name?: string; uses?: string; run?: string }>;
@@ -924,9 +962,30 @@ describe('headless compatibility release wiring', () => {
     const dockerSteps = workflow.jobs.docker.steps;
     const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
     expect(ghReleaseStep?.uses).toBe('softprops/action-gh-release@v2');
+    expect(workflow.jobs.docker.env.CONTROLLED_NODE_RELEASE_TAG).toBe('controlled-node-v${{ needs.release_version.outputs.app_version }}');
+    expect(ghReleaseStep?.with).toMatchObject({
+      tag_name: '${{ env.CONTROLLED_NODE_RELEASE_TAG }}',
+      draft: true,
+      prerelease: "${{ github.ref == 'refs/heads/dev' }}",
+      make_latest: false,
+    });
+    expect(ghReleaseStep?.with).not.toHaveProperty('files');
 
     const r2Step = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    const assetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
     expect(r2Step?.run).toBeTruthy();
+    expect(assetStep?.run).toBeTruthy();
+    expect(dockerSteps.indexOf(r2Step!)).toBeLessThan(dockerSteps.indexOf(ghReleaseStep!));
+    expect(dockerSteps.indexOf(ghReleaseStep!)).toBeLessThan(dockerSteps.indexOf(assetStep!));
+    expect(r2Step?.id).toBe('controlled_node_r2');
+    expect(ghReleaseStep?.id).toBe('controlled_node_release');
+    expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+    expect(r2Step?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
+    expect(assetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
+    expect(assetStep?.env).toEqual({
+      GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
+      RELEASE_ID: '${{ steps.controlled_node_release.outputs.id }}',
+    });
     expect(r2Step?.run).toContain('exit 0');
     expect(r2Step?.run).toContain('r2_channel="dev"');
     expect(r2Step?.run).toContain('r2_channel="master"');
@@ -956,6 +1015,135 @@ describe('headless compatibility release wiring', () => {
     expect(androidR2Step?.run).toContain('aws configure set default.s3.max_concurrent_requests 4');
     expect(androidR2Step?.run).toContain('for attempt in 1 2 3');
     expect(androidR2Step?.run).toMatch(/aws s3 sync dist-android-release "\$dest"\s+\\\s+--delete\s+\\\s+--cache-control "no-cache, max-age=0, must-revalidate"\s+\\\s+--endpoint-url/);
+  });
+
+  it.each([
+    { version: '2026.12.8392-dev.7410', mode: 'recover' },
+    { version: '2026.12.8392', mode: 'recover' },
+    { version: '2026.12.8392', mode: 'exhaust' },
+    { version: '2026.12.8392', mode: 'missing' },
+  ])('handles controlled-node release uploads for $version ($mode)', ({ version, mode }) => {
+    const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8'));
+    const uploadStep = workflow.jobs.docker.steps.find(
+      (step: { name?: string }) => step.name === 'Upload and verify controlled-node GitHub Release assets',
+    );
+    expect(uploadStep?.run).toBeTruthy();
+
+    // Run #7410 staged the manifest plus these 35 assets listed in it.
+    const runtimeTargets = ['darwin-arm64', 'darwin-x64', 'linux-x64', 'win32-x64'];
+    const names = [
+      ...runtimeTargets.flatMap((target) => [
+        `daemon-runtime-${target}.manifest.json`,
+        `daemon-runtime-${target}.${target === 'win32-x64' ? 'zip' : 'tar.gz'}`,
+        `desktop-release-${target}.manifest.json`,
+      ]),
+      ...['darwin-arm64.pkg', 'darwin-x64.pkg', 'linux-amd64.deb', 'linux-x64.sh', 'win32-x64.exe']
+        .map((suffix) => `imcodes-desktop-${version}-${suffix}`),
+      'desktop-release.manifest.json',
+      'release-artifacts-manifest.json',
+      'aidesk-local-ui-win32-x64-THIRD-PARTY-NOTICES.txt',
+      'aidesk-local-ui-win32-x64.exe',
+      'aidesk-local-ui-win32-x64.manifest.json',
+      'imcodes-linux-remote-desktop-worker-linux-x64',
+      'imcodes-linux-remote-desktop-worker-linux-x64.manifest.json',
+      'imcodes-node-linux',
+      'imcodes-node-linux-glibc217',
+      'imcodes-node-macos',
+      'imcodes-node.exe',
+      'imcodes-remote-desktop-darwin-arm64.set',
+      'imcodes-remote-desktop-darwin-x64.set',
+      'imcodes-remote-desktop-worker-win32-x64.exe',
+      'imcodes-remote-desktop-worker-win32-x64.exe.manifest.json',
+      'imcodes-virtual-display-win32-x64.zip',
+      'open-computer-use-darwin-universal.app.zip',
+      'open-computer-use-linux-x64',
+      'open-computer-use-win32-x64.exe',
+    ];
+    expect(new Set(names).size).toBe(36);
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-ci-gh-release-'));
+    const retryAsset = 'daemon-runtime-darwin-arm64.tar.gz';
+    try {
+      const stageDir = join(dir, 'dist-controlled-node-release');
+      mkdirSync(stageDir);
+      for (const name of names) writeFileSync(join(stageDir, name), 'asset');
+
+      const ghStub = `
+        gh() {
+          test "$GH_TOKEN" = test-release-token || return 90
+          case "$1 $2" in
+            'release upload')
+              test "$#" -eq 7 && test "$3" = "$CONTROLLED_NODE_RELEASE_TAG" &&
+                test "$5" = --repo && test "$6" = "$GITHUB_REPOSITORY" &&
+                test "$7" = --clobber || return 90
+              name="$(basename "$4")"
+              printf '%s\\n' "$name" >> attempts
+              if [ "$name" = "$RETRY_ASSET" ]; then
+                if [ "$TEST_MODE" = exhaust ] || [ ! -e retry_seen ]; then
+                  touch retry_seen
+                  echo 'HTTP 422 already_exists' >&2
+                  return 1
+                fi
+              fi
+              if [ "$TEST_MODE" != missing ] || [ "$name" != "$RETRY_ASSET" ]; then
+                printf '%s\\n' "$name" >> confirmed
+              fi
+              ;;
+            'api --paginate')
+              test "$3" = "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" &&
+                test "$4" = --jq && test "$5" = '.[] | select(.state == "uploaded") | .name' || return 90
+              cat confirmed
+              ;;
+            'release edit')
+              test "$3" = "$CONTROLLED_NODE_RELEASE_TAG" && test "$4" = --repo &&
+                test "$5" = "$GITHUB_REPOSITORY" && test "$6" = --draft=false &&
+                test "$7" = --latest=false || return 90
+              printf '%s\\n' "$3" > published
+              ;;
+            *) return 90 ;;
+          esac
+        }
+        sleep() { printf '%s\\n' "$1" >> pauses; }
+      `;
+      const tag = `controlled-node-v${version}`;
+      const result = spawnSync('bash', ['-c', `${ghStub}\n${uploadStep.run}`], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CONTROLLED_NODE_RELEASE_TAG: tag,
+          RELEASE_ID: '42',
+          GITHUB_REPOSITORY: 'fixture/project',
+          GH_TOKEN: 'test-release-token',
+          RETRY_ASSET: retryAsset,
+          TEST_MODE: mode,
+        },
+      });
+      const attempts = readFileSync(join(dir, 'attempts'), 'utf8').trim().split('\n');
+      const pauses = readFileSync(join(dir, 'pauses'), 'utf8').trim().split('\n');
+      if (mode === 'exhaust') {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('Release asset upload failed after 3 attempts');
+        expect(attempts.filter((name) => name === retryAsset)).toHaveLength(3);
+        expect(pauses).toEqual(['5', '10']);
+        expect(() => readFileSync(join(dir, 'published'))).toThrow(/ENOENT/u);
+        return;
+      }
+      expect(attempts.filter((name) => name === retryAsset)).toHaveLength(2);
+      expect(attempts.filter((name, index) => name === retryAsset && attempts[index + 1] === retryAsset)).toHaveLength(1);
+      expect(attempts.filter((name) => name !== retryAsset).sort()).toEqual(names.filter((name) => name !== retryAsset).sort());
+      expect(pauses).toEqual(['5']);
+      if (mode === 'missing') {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(`Missing uploaded release asset: dist-controlled-node-release/${retryAsset}`);
+        expect(() => readFileSync(join(dir, 'published'))).toThrow(/ENOENT/u);
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain('Verified 36 controlled-node release assets.');
+        expect(readFileSync(join(dir, 'published'), 'utf8').trim()).toBe(tag);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('retries transient InvalidPart failures, preserves prefix siblings, protects subpaths, and verifies head-object parity on R2 publish', async () => {
@@ -1243,6 +1431,975 @@ exit 0
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('signs, notarizes, verifies, and cleans up imcodes-edge-macos in CI and build-edge-node workflows', () => {
+    const ciWorkflow = readFileSync('.github/workflows/ci.yml', 'utf8');
+    const ciEdgeStart = ciWorkflow.indexOf('  controlled-node-edge-executables:');
+    expect(ciEdgeStart).toBeGreaterThanOrEqual(0);
+    const ciEdgeSection = ciWorkflow.slice(ciEdgeStart, ciWorkflow.indexOf('\n  controlled-node-release-manifest:', ciEdgeStart));
+
+    const buildEdgeWorkflow = readFileSync('.github/workflows/build-edge-node.yml', 'utf8');
+    const buildEdgeStart = buildEdgeWorkflow.indexOf('  build-edge:');
+    expect(buildEdgeStart).toBeGreaterThanOrEqual(0);
+    const buildEdgeSection = buildEdgeWorkflow.slice(buildEdgeStart);
+
+    for (const [label, section] of [
+      ['ci.yml#controlled-node-edge-executables', ciEdgeSection],
+      ['build-edge-node.yml#build-edge', buildEdgeSection],
+    ] as const) {
+      const importIdentity = section.indexOf('node scripts/macos-release-signing.mjs import');
+      const notaryKey = section.indexOf('IMCODES_MACOS_NOTARY_KEY_BASE64');
+      const buildEdge = section.indexOf('node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe');
+      const codesignVerify = section.indexOf('codesign --verify --strict --verbose=2 dist-node-exe/imcodes-edge-macos');
+      const runsVersion = section.indexOf('./dist-node-exe/imcodes-edge-macos --version');
+      const notarize = section.indexOf('node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-edge-macos');
+      const cleanupEdge = section.indexOf('node scripts/macos-release-signing.mjs cleanup');
+
+      expect([importIdentity, notaryKey, buildEdge, codesignVerify, runsVersion, notarize, cleanupEdge].every((at) => at >= 0), label).toBe(true);
+      expect(importIdentity, label).toBeLessThan(buildEdge);
+      expect(notaryKey, label).toBeLessThan(buildEdge);
+      expect(buildEdge, label).toBeLessThan(codesignVerify);
+      expect(codesignVerify, label).toBeLessThan(runsVersion);
+      expect(runsVersion, label).toBeLessThan(notarize);
+      expect(notarize, label).toBeLessThan(cleanupEdge);
+      expect(section, label).toContain("if: always() && runner.os == 'macOS'");
+      expect(section, label).toContain("IMCODES_MACOS_NOTARY_KEY_PATH: ${{ env.IMCODES_MACOS_NOTARY_KEY_PATH || format('{0}/imcodes-macos-notary.p8', runner.temp) }}");
+      const exportNotaryPathAt = section.indexOf('echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"');
+      const decodeNotaryKeyAt = section.indexOf('base64 --decode > "$KEY_PATH"');
+      expect(exportNotaryPathAt, label).toBeGreaterThanOrEqual(0);
+      expect(decodeNotaryKeyAt, label).toBeGreaterThan(exportNotaryPathAt);
+      expect(section, label).not.toContain('dist-node-exe/imcodes-macos-notary.p8');
+    }
+
+    expect(buildEdgeWorkflow).toContain('build_flags: --target macos --smoke');
+
+    const buildEdgeScript = readFileSync('scripts/build-edge-node.mjs', 'utf8');
+    expect(buildEdgeScript).toContain("if (spec.os === 'mac' && !smoke)");
+    expect(buildEdgeScript).toContain('Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY');
+    expect(buildEdgeScript).toMatch(/'--options',\s*'runtime'/);
+    expect(buildEdgeScript).toContain("'--timestamp'");
+    expect(buildEdgeScript).toContain("'--sign', '-'");
+    expect(buildEdgeScript).toContain("'--verify', '--strict'");
+
+    const edgeIntegration = readFileSync('test/node/edge-node.integration.test.ts', 'utf8');
+    expect(edgeIntegration).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
+    const portForwardInterop = readFileSync('test/node/port-forward-edge-interop.integration.test.ts', 'utf8');
+    expect(portForwardInterop).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
+  });
+
+  it('skips unchanged controlled-node and Android APK builds safely via deterministic hash compare while guarding Docker', async () => {
+    const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
+      jobs: {
+        release_version: {
+          outputs: Record<string, string>;
+          steps: Array<{ id?: string; run?: string }>;
+        };
+        'controlled-node-executables': { if?: string };
+        'controlled-node-compat-executable': { if?: string };
+        'controlled-node-edge-executables': { if?: string };
+        docker: {
+          if?: string;
+          steps: Array<{ name?: string; id?: string; if?: string; run?: string }>;
+        };
+        'android-release': {
+          if?: string;
+          steps: Array<{ name?: string; run?: string }>;
+        };
+      };
+    };
+
+    for (const key of [
+      'app_version',
+      'controlled_node_matrix',
+      'controlled_node_changed',
+      'controlled_node_version',
+      'controlled_node_commit',
+      'controlled_node_input_hash',
+      'controlled_node_bundle_url',
+      'controlled_node_bundle_sha256',
+      'android_changed',
+      'android_input_hash',
+    ]) {
+      expect(workflow.jobs.release_version.outputs[key]).toBe(`\${{ steps.version.outputs.${key} }}`);
+    }
+
+    for (const nativeJob of [
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ] as const) {
+      expect(workflow.jobs[nativeJob].if).toContain("needs.release_version.outputs.controlled_node_changed == 'true'");
+    }
+
+    const dockerIf = workflow.jobs.docker.if ?? '';
+    expect(dockerIf).toContain('!cancelled()');
+    for (const reqJob of [
+      'lint',
+      'typecheck',
+      'secret-scan',
+      'unit-tests',
+      'macos-unit-tests',
+      'windows-unit-tests',
+      'windows-conpty-tests',
+      'web-tests-unit',
+      'web-tests-components',
+      'web-chat-perf',
+      'server-tests',
+      'server-db-tests',
+      'e2e-tests',
+      'edge-node-tests',
+      'release_version',
+    ]) {
+      expect(dockerIf).toContain(`needs.${reqJob}.result == 'success'`);
+    }
+    for (const optJob of [
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ]) {
+      expect(dockerIf).toContain(
+        `(needs.${optJob}.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.${optJob}.result == 'skipped'))`,
+      );
+    }
+
+    const androidIf = workflow.jobs['android-release'].if ?? '';
+    expect(androidIf).toContain("github.event_name == 'workflow_dispatch'");
+    expect(androidIf).toContain("needs.release_version.outputs.android_changed == 'true'");
+    expect(androidIf).not.toMatch(/github\.ref == 'refs\/heads\/master'\s*\|\|\s*github\.event_name/);
+
+    const dockerSteps = workflow.jobs.docker.steps;
+    expect(dockerSteps.find((s) => s.name === 'Package slim controlled-node image bundle')?.if)
+      .toBe("needs.release_version.outputs.controlled_node_changed == 'true'");
+    const restoreStep = dockerSteps.find((s) => s.name === 'Restore and verify cached controlled-node image bundle');
+    expect(restoreStep?.if).toBe("needs.release_version.outputs.controlled_node_changed == 'false'");
+    expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs restore');
+    expect(restoreStep?.run).toContain('GITHUB_SHA="$CONTROLLED_NODE_COMMIT"');
+    expect(restoreStep?.run).toContain('node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts');
+    expect(restoreStep?.run).toContain('node scripts/remote-desktop-worker-artifacts.mjs verify');
+    expect(restoreStep?.run).toContain('node scripts/daemon-runtime-artifacts.mjs verify');
+    expect(restoreStep?.run).toContain('--manifest-only');
+    expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs verify-restored');
+
+    const r2UploadStep = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
+    const metaUploadStep = dockerSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');
+    expect(metaUploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
+    expect(metaUploadStep?.run).toContain('controlled-node-image-bundle.tar.gz');
+    expect(metaUploadStep?.run).toContain('controlled-node-meta.json');
+
+    const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
+    const ghAssetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
+    const evaluatePublishPlan = (opts: {
+      cancelled: boolean;
+      upstreamSuccess: boolean;
+      changed: 'true' | 'false';
+      r2ExecutionOutcome?: 'success' | 'failure';
+      ghReleaseExecutionOutcome?: 'success' | 'failure';
+    }) => {
+      const r2Condition = !opts.cancelled && opts.upstreamSuccess && opts.changed === 'true';
+      expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
+      const r2Outcome = r2Condition ? (opts.r2ExecutionOutcome ?? 'success') : 'skipped';
+
+      const metaCondition = !opts.cancelled && opts.upstreamSuccess && r2Outcome !== 'failure' && opts.changed === 'true' && r2Outcome === 'success';
+      expect(metaUploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
+
+      const ghCondition = !opts.cancelled && opts.changed === 'true' && (r2Outcome === 'success' || r2Outcome === 'failure');
+      expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+      const ghOutcome = ghCondition ? (opts.ghReleaseExecutionOutcome ?? 'success') : 'skipped';
+
+      const assetCondition = !opts.cancelled && ghOutcome === 'success';
+      expect(ghAssetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
+      return { r2Runs: r2Condition, metaRuns: metaCondition, ghRuns: ghCondition, assetsRun: assetCondition };
+    };
+
+    // Upstream Docker smoke/push failure blocks R2, meta, and GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: false, changed: 'true' }))
+      .toEqual({ r2Runs: false, metaRuns: false, ghRuns: false, assetsRun: false });
+    // Normal changed build publishes R2 -> meta -> GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'true', r2ExecutionOutcome: 'success' }))
+      .toEqual({ r2Runs: true, metaRuns: true, ghRuns: true, assetsRun: true });
+    // R2 failure skips meta upload but still attempts independent GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'true', r2ExecutionOutcome: 'failure' }))
+      .toEqual({ r2Runs: true, metaRuns: false, ghRuns: true, assetsRun: true });
+    // Unchanged controlled-node skips all publishing steps
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'false' }))
+      .toEqual({ r2Runs: false, metaRuns: false, ghRuns: false, assetsRun: false });
+
+    const smokeStep = dockerSteps.find((s) => s.name === 'Container startup smoke test');
+    expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_version');
+    expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_commit');
+    expect(smokeStep?.run).toContain('-e GITHUB_SHA="${{ needs.release_version.outputs.controlled_node_commit }}"');
+
+    const versionStep = workflow.jobs.release_version.steps.find((s) => s.id === 'version');
+    expect(versionStep?.run).toBeTruthy();
+
+    const localCtrlHash = computeControlledNodeInputsHash();
+    const localAndroidHash = computeAndroidInputsHash();
+    const remoteVersion = '2026.12.9123-dev.55';
+    const remoteCommit = 'd'.repeat(40);
+    const remoteBundleSha = 'e'.repeat(64);
+
+    const server = createServer((req, res) => {
+      if (req.url === '/dev/meta/controlled-node-meta.json' || req.url === '/master/meta/controlled-node-meta.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          inputHash: localCtrlHash,
+          version: req.url.startsWith('/dev/') ? remoteVersion : '2026.12.9123',
+          sourceCommit: remoteCommit,
+          bundleFilename: 'controlled-node-image-bundle.tar.gz',
+          bundleSha256: remoteBundleSha,
+          bundleSizeBytes: 98765,
+        }));
+        return;
+      }
+      if (req.url === '/dev/android/latest.json' || req.url === '/master/android/latest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.0.0',
+          version: '1.0.0',
+          inputHash: localAndroidHash,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+    const addr = server.address();
+    const baseUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-ci-hash-step-'));
+    try {
+      const runVersion = async (extraEnv: Record<string, string>) => {
+        const outFile = join(tmpRoot, `out-${Math.random().toString(36).slice(2)}.txt`);
+        writeFileSync(outFile, '');
+        await execFile('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
+          env: {
+            ...process.env,
+            GITHUB_RUN_NUMBER: '77',
+            GITHUB_SHA: 'a'.repeat(40),
+            GITHUB_OUTPUT: outFile,
+            ...extraEnv,
+          },
+        });
+        const entries: Record<string, string> = {};
+        for (const line of readFileSync(outFile, 'utf8').trim().split('\n')) {
+          const eq = line.indexOf('=');
+          if (eq > 0) entries[line.slice(0, eq)] = line.slice(eq + 1);
+        }
+        return entries;
+      };
+
+      // Matching remote hashes on both dev and master yield changed=false + remote version/commit reuse
+      for (const [ref, ch] of [['refs/heads/dev', 'dev'], ['refs/heads/master', 'master']] as const) {
+        const res = await runVersion({
+          GITHUB_REF: ref,
+          GITHUB_EVENT_NAME: 'push',
+          CONTROLLED_NODE_COMPARE_URL_OVERRIDE: `${baseUrl}/${ch}/meta/controlled-node-meta.json`,
+          ANDROID_COMPARE_URL_OVERRIDE: `${baseUrl}/${ch}/android/latest.json`,
+        });
+        expect(res.controlled_node_changed).toBe('false');
+        expect(res.controlled_node_version).toBe(ch === 'dev' ? remoteVersion : '2026.12.9123');
+        expect(res.controlled_node_commit).toBe(remoteCommit);
+        expect(res.controlled_node_bundle_url).toBe(`${baseUrl}/${ch}/meta/controlled-node-image-bundle.tar.gz`);
+        expect(res.controlled_node_bundle_sha256).toBe(remoteBundleSha);
+        expect(res.controlled_node_input_hash).toBe(localCtrlHash);
+        expect(res.android_changed).toBe('false');
+        expect(res.android_input_hash).toBe(localAndroidHash);
+      }
+
+      // workflow_dispatch and refs/heads/main force rebuild even if remote hashes match
+      for (const [ref, eventName] of [['refs/heads/master', 'workflow_dispatch'], ['refs/heads/main', 'push']] as const) {
+        const res = await runVersion({
+          GITHUB_REF: ref,
+          GITHUB_EVENT_NAME: eventName,
+          CONTROLLED_NODE_COMPARE_URL_OVERRIDE: `${baseUrl}/master/meta/controlled-node-meta.json`,
+          ANDROID_COMPARE_URL_OVERRIDE: `${baseUrl}/master/android/latest.json`,
+        });
+        expect(res.controlled_node_changed).toBe('true');
+        expect(res.controlled_node_version).toBe(res.app_version);
+        expect(res.controlled_node_commit).toBe('a'.repeat(40));
+        expect(res.android_changed).toBe('true');
+      }
+
+      // Sync Android APKs step includes inputHash in latest.json when ANDROID_INPUT_HASH is set
+      const androidRun = workflow.jobs['android-release'].steps.find((s) => s.name === 'Sync Android APKs to R2 (optional)')?.run;
+      expect(androidRun).toContain('ANDROID_INPUT_HASH');
+      expect(androidRun).toContain('inputHash');
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+    }
+  });
+
+  it('packages, verifies SHA-256 + safe entries, restores +x bits, and blocks tampered/unsafe tarballs in controlled-node-image-bundle', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-bundle-test-'));
+    try {
+      const srcDir = join(tmpRoot, 'src-artifacts');
+      const outDir = join(tmpRoot, 'restored-artifacts');
+      mkdirSync(join(srcDir, 'daemon-runtime'), { recursive: true });
+      mkdirSync(join(srcDir, 'installers'), { recursive: true });
+      const binPath = join(srcDir, 'imcodes-node-linux');
+      writeFileSync(binPath, '#!/bin/sh\necho hi\n');
+      chmodSync(binPath, 0o644);
+      writeFileSync(join(srcDir, 'release-provenance.json'), '{"schemaVersion":1}\n');
+      writeFileSync(join(srcDir, 'daemon-runtime', 'daemon-runtime-linux-x64.manifest.json'), '{}');
+      writeFileSync(join(srcDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'), 'huge-archive');
+      writeFileSync(join(srcDir, 'installers', 'desktop.pkg'), 'huge-installer');
+
+      const bundleFile = join(tmpRoot, 'controlled-node-image-bundle.tar.gz');
+      const packaged = packageControlledNodeImageBundle({ artifactsDir: srcDir, outFile: bundleFile });
+      expect(packaged.sizeBytes).toBeGreaterThan(0);
+      expect(packaged.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+      // Valid restore succeeds, drops installers & daemon-runtime archives, and sets +x on binaries (not JSON)
+      restoreControlledNodeImageBundle({
+        bundlePath: bundleFile,
+        expectedSha256: packaged.sha256,
+        artifactsDir: outDir,
+      });
+      expect(existsSync(join(outDir, 'imcodes-node-linux'))).toBe(true);
+      expect(existsSync(join(outDir, 'daemon-runtime', 'daemon-runtime-linux-x64.manifest.json'))).toBe(true);
+      expect(existsSync(join(outDir, 'installers'))).toBe(false);
+      expect(existsSync(join(outDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'))).toBe(false);
+      expect(statSync(join(outDir, 'imcodes-node-linux')).mode & 0o111).not.toBe(0);
+      expect(statSync(join(outDir, 'release-provenance.json')).mode & 0o111).toBe(0);
+
+      // SHA-256 mismatch fails closed BEFORE extraction
+      expect(() =>
+        restoreControlledNodeImageBundle({
+          bundlePath: bundleFile,
+          expectedSha256: '0'.repeat(64),
+          artifactsDir: join(tmpRoot, 'never-created'),
+        }),
+      ).toThrow(/bundle_sha256_mismatch/);
+      expect(existsSync(join(tmpRoot, 'never-created'))).toBe(false);
+
+      // Symlink tar archive fails closed
+      const evilSrc = join(tmpRoot, 'evil-src');
+      mkdirSync(evilSrc, { recursive: true });
+      symlinkSync('/etc/passwd', join(evilSrc, 'leak'));
+      const evilTar = join(tmpRoot, 'evil-symlink.tar.gz');
+      execFileSync('tar', ['-czf', evilTar, '-C', evilSrc, '.']);
+      const evilSha = createHash('sha256').update(readFileSync(evilTar)).digest('hex');
+      expect(() =>
+        restoreControlledNodeImageBundle({
+          bundlePath: evilTar,
+          expectedSha256: evilSha,
+          artifactsDir: join(tmpRoot, 'never-evil'),
+        }),
+      ).toThrow(/unsafe_tar_entry_type/);
+      expect(existsSync(join(tmpRoot, 'never-evil'))).toBe(false);
+
+      // Tar flavor detection and GNU vs BSD (macOS bsdtar) package flag selection
+      expect(isGnuTar({ versionOutput: 'tar (GNU tar) 1.35\n' })).toBe(true);
+      expect(isGnuTar({ versionOutput: 'bsdtar 3.5.3 - libarchive 3.5.3 zlib/1.2.12\n' })).toBe(false);
+
+      const gnuArgs = buildPackageTarArgs({ artifactsDir: srcDir, outFile: bundleFile, gnuTar: true });
+      expect(gnuArgs).toEqual([
+        '--sort=name',
+        '--owner=0',
+        '--group=0',
+        '--numeric-owner',
+        '--exclude=installers',
+        '--exclude=installers/*',
+        '--exclude=daemon-runtime/*.tar.gz',
+        '--exclude=daemon-runtime/*.zip',
+        '-czf',
+        bundleFile,
+        '-C',
+        srcDir,
+        '.',
+      ]);
+
+      const bsdArgs = buildPackageTarArgs({ artifactsDir: srcDir, outFile: bundleFile, gnuTar: false });
+      expect(bsdArgs).toEqual([
+        '--uid',
+        '0',
+        '--gid',
+        '0',
+        '--numeric-owner',
+        '--no-mac-metadata',
+        '--exclude=installers',
+        '--exclude=installers/*',
+        '--exclude=daemon-runtime/*.tar.gz',
+        '--exclude=daemon-runtime/*.zip',
+        '-czf',
+        bundleFile,
+        '-C',
+        srcDir,
+        '.',
+      ]);
+      expect(bsdArgs).not.toContain('--sort=name');
+      expect(bsdArgs).not.toContain('--owner=0');
+      expect(bsdArgs).not.toContain('--group=0');
+
+      if (process.platform === 'linux' && existsSync('/usr/bin/tar')) {
+        const shimBin = join(tmpRoot, 'bsdtar-shim-bin');
+        const shimScript = join(tmpRoot, 'bsdtar-shim.cjs');
+        const shimLog = join(tmpRoot, 'bsdtar-invocations.jsonl');
+        const shimOutDir = join(tmpRoot, 'bsdtar-restored');
+        const shimBundle = join(tmpRoot, 'bsdtar-bundle.tar.gz');
+        mkdirSync(shimBin, { recursive: true });
+        writeFileSync(
+          shimScript,
+          `const { appendFileSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(shimLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === '--version') {
+  process.stdout.write('bsdtar 3.5.3 - libarchive 3.5.3 zlib/1.2.12\\n');
+  process.exit(0);
+}
+for (const arg of args) {
+  if (arg.startsWith('--sort=') || arg.startsWith('--owner=') || arg.startsWith('--group=')) {
+    process.stderr.write('bsdtar: Option ' + arg + ' is not supported\\n');
+    process.exit(1);
+  }
+}
+const mapped = [];
+for (const arg of args) {
+  if (arg === '--no-mac-metadata') continue;
+  if (arg === '--uid') { mapped.push('--owner'); continue; }
+  if (arg === '--gid') { mapped.push('--group'); continue; }
+  mapped.push(arg);
+}
+const res = execFileSync('/usr/bin/tar', mapped, { encoding: 'utf8' });
+process.stdout.write(res);
+`,
+        );
+        writeFileSync(
+          join(shimBin, 'tar'),
+          `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(shimScript)} "$@"\n`,
+          { mode: 0o755 },
+        );
+        const shimEnv = { ...process.env, PATH: `${shimBin}:${process.env.PATH ?? ''}` };
+        const pkgOut = JSON.parse(
+          execFileSync(
+            process.execPath,
+            ['scripts/controlled-node-image-bundle.mjs', 'package', '--artifacts-dir', srcDir, '--out', shimBundle],
+            { env: shimEnv, encoding: 'utf8' },
+          ),
+        ) as { sha256: string };
+        execFileSync(
+          process.execPath,
+          [
+            'scripts/controlled-node-image-bundle.mjs',
+            'restore',
+            '--bundle',
+            shimBundle,
+            '--expected-sha256',
+            pkgOut.sha256,
+            '--artifacts-dir',
+            shimOutDir,
+          ],
+          { env: shimEnv, encoding: 'utf8' },
+        );
+        expect(existsSync(join(shimOutDir, 'installers'))).toBe(false);
+        expect(existsSync(join(shimOutDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'))).toBe(false);
+        expect(existsSync(join(shimOutDir, 'imcodes-node-linux'))).toBe(true);
+        const loggedCalls = readFileSync(shimLog, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as string[]);
+        expect(loggedCalls[0]).toEqual(['--version']);
+        expect(loggedCalls[1]).toEqual(
+          expect.arrayContaining(['--uid', '0', '--gid', '0', '--numeric-owner', '--no-mac-metadata', '-czf']),
+        );
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('round-trips a realistic slim bundle through package, restore, manifest-only daemon-runtime verify, and verify-restored', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-slim-reuse-e2e-'));
+    try {
+      const srcDir = join(tmpRoot, 'src-artifacts');
+      const outDir = join(tmpRoot, 'restored-artifacts');
+      mkdirSync(join(srcDir, 'daemon-runtime'), { recursive: true });
+      mkdirSync(join(srcDir, 'installers'), { recursive: true });
+
+      const version = '2026.12.9123-dev.4';
+      const commit = 'b'.repeat(40);
+      const runnerCommit = 'c'.repeat(40);
+      const shaHex = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
+
+      const targets = [
+        { target: 'linux-x64', os: 'linux', arch: 'x64', normOs: 'linux', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'darwin-arm64', os: 'darwin', arch: 'arm64', normOs: 'mac', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'darwin-x64', os: 'darwin', arch: 'x64', normOs: 'mac', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'win32-x64', os: 'win32', arch: 'x64', normOs: 'win', ext: 'zip', nodeRel: 'node.exe' },
+      ] as const;
+
+      const desktopTargets: Record<string, unknown> = {};
+      const raArtifacts: Record<string, unknown> = {};
+      const manifestFiles: Array<{ path: string; sha256: string }> = [];
+
+      // Minimal valid controlled-node executable + manifest for verify-set with overridden GITHUB_SHA
+      const nodeBinPath = join(srcDir, 'imcodes-node-linux');
+      const nodeBytes = Buffer.from('#!/bin/sh\necho node\n');
+      writeFileSync(nodeBinPath, nodeBytes);
+      const helperPath = join(srcDir, 'computer-use-helper', 'linux-x64', 'open-computer-use');
+      mkdirSync(join(helperPath, '..'), { recursive: true });
+      writeFileSync(helperPath, 'helper-bin');
+      const nodeManifest = {
+        schemaVersion: 1,
+        artifact: { fileName: 'imcodes-node-linux', os: 'linux', arch: 'x64', size: nodeBytes.length, sha256: shaHex(nodeBytes) },
+        computerUseHelper: {
+          relativePath: 'computer-use-helper/linux-x64/open-computer-use',
+          size: Buffer.byteLength('helper-bin'),
+          sha256: shaHex('helper-bin'),
+        },
+        toolchain: {
+          nodeVersion: 'v24.16.0',
+          nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+          nodeArchiveSha256: 'd'.repeat(64),
+          postjectVersion: '1.0.0-alpha.6',
+        },
+        build: { commit, version },
+      };
+      const nodeManifestPath = join(srcDir, 'imcodes-node-linux.manifest.json');
+      writeFileSync(nodeManifestPath, `${JSON.stringify(nodeManifest, null, 2)}\n`);
+      manifestFiles.push({ path: 'imcodes-node-linux.manifest.json', sha256: shaHex(readFileSync(nodeManifestPath)) });
+
+      for (const t of targets) {
+        const drArchiveName = `daemon-runtime-${t.target}.${t.ext}`;
+        const drArchiveBytes = Buffer.from(`fake-archive-${t.target}`);
+        writeFileSync(join(srcDir, 'daemon-runtime', drArchiveName), drArchiveBytes);
+
+        const drManifest = {
+          schemaVersion: 1,
+          artifact: {
+            fileName: drArchiveName,
+            format: t.ext,
+            os: t.os,
+            arch: t.arch,
+            size: drArchiveBytes.length,
+            sha256: shaHex(drArchiveBytes),
+          },
+          entrypoint: { node: t.nodeRel, script: 'package/dist/src/index.js' },
+          toolchain: {
+            nodeVersion: 'v24.16.0',
+            nodeProvider: 'official-node',
+            nodeArchive: `node-v24.16.0-${t.target}.${t.ext}`,
+            nodeArchiveSha256: 'a'.repeat(64),
+          },
+          build: { commit, version },
+          totalUncompressedBytes: 20,
+          fileCount: 2,
+          files: [
+            { path: t.nodeRel, size: 10, sha256: '1'.repeat(64), executable: true },
+            { path: 'package/dist/src/index.js', size: 10, sha256: '2'.repeat(64), executable: false },
+          ],
+        };
+        const drManifestRel = `daemon-runtime/daemon-runtime-${t.target}.manifest.json`;
+        const drManifestPath = join(srcDir, drManifestRel);
+        writeFileSync(drManifestPath, `${JSON.stringify(drManifest, null, 2)}\n`);
+        const drManifestBytes = readFileSync(drManifestPath);
+        const drManifestSha = shaHex(drManifestBytes);
+        manifestFiles.push({ path: drManifestRel, sha256: drManifestSha });
+
+        const installerSpec = t.target === 'linux-x64'
+          ? { kind: 'deb', fileName: `imcodes-desktop-${version}-linux-amd64.deb` }
+          : t.target === 'win32-x64'
+            ? { kind: 'exe', fileName: `imcodes-desktop-${version}-win32-x64.exe` }
+            : { kind: 'pkg', fileName: `imcodes-desktop-${version}-${t.target}.pkg` };
+        const installerPath = join(srcDir, 'installers', installerSpec.fileName);
+        const installerBytes = Buffer.from(`installer-payload-${t.target}`);
+        writeFileSync(installerPath, installerBytes);
+        const installerManifestName = `${installerSpec.fileName}.manifest.json`;
+        const installerManifestRel = `installers/${installerManifestName}`;
+        const installerManifestPath = join(srcDir, installerManifestRel);
+        writeFileSync(installerManifestPath, `${JSON.stringify({
+          schemaVersion: 1,
+          artifact: {
+            kind: installerSpec.kind,
+            fileName: installerSpec.fileName,
+            os: t.os,
+            arch: t.arch,
+            size: installerBytes.length,
+            sha256: shaHex(installerBytes),
+          },
+          build: { commit, version },
+        }, null, 2)}\n`);
+        manifestFiles.push({ path: installerManifestRel, sha256: shaHex(readFileSync(installerManifestPath)) });
+
+        const targetBundle = {
+          target: t.target,
+          os: t.os,
+          arch: t.arch,
+          components: {
+            'daemon-runtime': {
+              component: 'daemon-runtime',
+              version,
+              fileName: drArchiveName,
+              relativePath: `daemon-runtime/${drArchiveName}`,
+              sha256: drManifest.artifact.sha256,
+              sizeBytes: drArchiveBytes.length,
+              manifestFileName: `daemon-runtime-${t.target}.manifest.json`,
+              manifestSha256: drManifestSha,
+              compat: { os: t.os, arch: t.arch, nodeVersion: 'v24.16.0' },
+            },
+          },
+          installers: [
+            {
+              kind: installerSpec.kind,
+              fileName: installerSpec.fileName,
+              relativePath: `installers/${installerSpec.fileName}`,
+              sha256: shaHex(installerBytes),
+              sizeBytes: installerBytes.length,
+              version,
+              manifestFileName: installerManifestName,
+            },
+          ],
+        };
+        desktopTargets[t.target] = targetBundle;
+
+        const targetReleaseFile = `desktop-release-${t.target}.manifest.json`;
+        const targetReleasePath = join(srcDir, targetReleaseFile);
+        writeFileSync(targetReleasePath, `${JSON.stringify({
+          schemaVersion: 1,
+          releaseVersion: version,
+          gitSha: commit,
+          generatedAt: '2026-12-09T00:00:00.000Z',
+          targets: { [t.target]: targetBundle },
+        }, null, 2)}\n`);
+        const targetReleaseBytes = readFileSync(targetReleasePath);
+        manifestFiles.push({ path: targetReleaseFile, sha256: shaHex(targetReleaseBytes) });
+
+        raArtifacts[`daemon-runtime:${t.normOs}:${t.arch}`] = {
+          asset: 'daemon-runtime',
+          assetFilename: drArchiveName,
+          sha256: drManifest.artifact.sha256,
+          sizeBytes: drArchiveBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+        raArtifacts[`daemon-runtime-manifest:${t.normOs}:${t.arch}`] = {
+          asset: 'daemon-runtime-manifest',
+          assetFilename: `daemon-runtime-${t.target}.manifest.json`,
+          sha256: drManifestSha,
+          sizeBytes: drManifestBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+        raArtifacts[`desktop-release-manifest:${t.normOs}:${t.arch}`] = {
+          asset: 'desktop-release-manifest',
+          assetFilename: targetReleaseFile,
+          sha256: shaHex(targetReleaseBytes),
+          sizeBytes: targetReleaseBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+      }
+
+      manifestFiles.sort((a, b) => a.path.localeCompare(b.path));
+      writeFileSync(join(srcDir, 'release-provenance.json'), `${JSON.stringify({
+        schemaVersion: 1,
+        sourceCommit: commit,
+        appVersion: version,
+        manifestFiles,
+      }, null, 2)}\n`);
+
+      const mergedReleasePath = join(srcDir, 'desktop-release.manifest.json');
+      writeFileSync(mergedReleasePath, `${JSON.stringify({
+        schemaVersion: 1,
+        releaseVersion: version,
+        gitSha: commit,
+        generatedAt: '2026-12-09T00:00:00.000Z',
+        targets: desktopTargets,
+      }, null, 2)}\n`);
+      const mergedBytes = readFileSync(mergedReleasePath);
+      raArtifacts['desktop-release-manifest'] = {
+        asset: 'desktop-release-manifest',
+        assetFilename: 'desktop-release.manifest.json',
+        sha256: shaHex(mergedBytes),
+        sizeBytes: mergedBytes.length,
+        version,
+      };
+      writeFileSync(join(srcDir, 'release-artifacts-manifest.json'), `${JSON.stringify({
+        schemaVersion: 1,
+        version,
+        generatedAt: '2026-12-09T00:00:00.000Z',
+        artifacts: raArtifacts,
+      }, null, 2)}\n`);
+
+      const bundleFile = join(tmpRoot, 'controlled-node-image-bundle.tar.gz');
+      const packaged = packageControlledNodeImageBundle({ artifactsDir: srcDir, outFile: bundleFile });
+      restoreControlledNodeImageBundle({ bundlePath: bundleFile, expectedSha256: packaged.sha256, artifactsDir: outDir });
+
+      // Archives & installers were excluded from the slim bundle
+      expect(existsSync(join(outDir, 'installers'))).toBe(false);
+      for (const t of targets) {
+        expect(existsSync(join(outDir, 'daemon-runtime', `daemon-runtime-${t.target}.${t.ext}`))).toBe(false);
+      }
+
+      // 1. node-exe verify-set succeeds when runner GITHUB_SHA is overridden to CONTROLLED_NODE_COMMIT (and fails otherwise)
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          ['scripts/node-exe-artifacts.mjs', 'verify-set', outDir, 'imcodes-node-linux'],
+          { env: { ...process.env, GITHUB_SHA: runnerCommit, IMCODES_BUILD_VERSION: version }, stdio: 'pipe' },
+        ),
+      ).toThrow();
+      execFileSync(
+        process.execPath,
+        ['scripts/node-exe-artifacts.mjs', 'verify-set', outDir, 'imcodes-node-linux'],
+        { env: { ...process.env, GITHUB_SHA: commit, IMCODES_BUILD_VERSION: version }, stdio: 'pipe' },
+      );
+
+      // 2. daemon-runtime verify --manifest-only succeeds for all 4 slim manifests without archives
+      for (const t of targets) {
+        execFileSync(
+          process.execPath,
+          [
+            'scripts/daemon-runtime-artifacts.mjs',
+            'verify',
+            join(outDir, 'daemon-runtime', `daemon-runtime-${t.target}.manifest.json`),
+            '--expected-version',
+            version,
+            '--expected-commit',
+            commit,
+            '--os',
+            t.os,
+            '--arch',
+            t.arch,
+            '--manifest-only',
+          ],
+          { stdio: 'pipe' },
+        );
+      }
+
+      // 3. verify-restored CLI + API pass on valid restored slim bundle
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).resolves.toMatchObject({ version, commit });
+      execFileSync(
+        process.execPath,
+        [
+          'scripts/controlled-node-image-bundle.mjs',
+          'verify-restored',
+          '--artifacts-dir',
+          outDir,
+          '--expected-version',
+          version,
+          '--expected-commit',
+          commit,
+        ],
+        { stdio: 'pipe' },
+      );
+
+      // Mismatched version or commit fails closed
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: '2026.12.9999',
+        expectedCommit: commit,
+      })).rejects.toThrow(/mismatch/);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: runnerCommit,
+      })).rejects.toThrow(/mismatch/);
+
+      // Tampering a daemon-runtime manifest digest in release-artifacts-manifest fails closed
+      const tamperedRaPath = join(outDir, 'release-artifacts-manifest.json');
+      const origRa = readFileSync(tamperedRaPath, 'utf8');
+      const parsedRa = JSON.parse(origRa);
+      parsedRa.artifacts['daemon-runtime:linux:x64'].sha256 = '0'.repeat(64);
+      writeFileSync(tamperedRaPath, `${JSON.stringify(parsedRa, null, 2)}\n`);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/daemon-runtime entry mismatch/);
+      writeFileSync(tamperedRaPath, origRa);
+
+      // Corrupting a non-excluded manifest fails provenance checksum verification
+      const restoredNodeManifestPath = join(outDir, 'imcodes-node-linux.manifest.json');
+      const origNodeManifest = readFileSync(restoredNodeManifestPath, 'utf8');
+      writeFileSync(restoredNodeManifestPath, `${origNodeManifest} `);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/provenance_manifest_sha256_mismatch/);
+      writeFileSync(restoredNodeManifestPath, origNodeManifest);
+
+      // Deleting a non-excluded manifest fails missing_provenance_manifest
+      rmSync(restoredNodeManifestPath);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/missing_provenance_manifest/);
+      writeFileSync(restoredNodeManifestPath, origNodeManifest);
+
+      // Adding an unexpected unrecorded manifest on disk fails unrecorded_provenance_manifest
+      const extraManifestPath = join(outDir, 'unexpected.manifest.json');
+      writeFileSync(extraManifestPath, '{}\n');
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/unrecorded_provenance_manifest/);
+      rmSync(extraManifestPath);
+
+      // Malformed excluded installer path in provenance fails closed
+      const provPath = join(outDir, 'release-provenance.json');
+      const origProv = readFileSync(provPath, 'utf8');
+      const badProv = JSON.parse(origProv);
+      badProv.manifestFiles.push({ path: 'installers/../escape.manifest.json', sha256: 'a'.repeat(64) });
+      writeFileSync(provPath, `${JSON.stringify(badProv, null, 2)}\n`);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/invalid_provenance_manifest_entry/);
+      writeFileSync(provPath, origProv);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('gates publish job safely across changed, unchanged (skipped controlled-node-edge-executables), failure, and cancelled states and bundles edge helpers via both paths', () => {
+    const workflowText = readFileSync('.github/workflows/ci.yml', 'utf8');
+    const parsed = parseYaml(workflowText) as {
+      jobs: {
+        publish: {
+          if: string;
+          needs: string[];
+          steps: Array<{ name?: string; if?: string; uses?: string; run?: string; with?: Record<string, string> }>;
+        };
+      };
+    };
+
+    const publish = parsed.jobs.publish;
+    expect(publish.needs).toContain('controlled-node-edge-executables');
+    expect(publish.needs).toContain('release_version');
+    expect(publish.if).toContain('!cancelled()');
+
+    // Evaluate the GitHub Actions expression grammar of publish.if directly across all state combinations
+    const requiredSuccessNeeds = publish.needs.filter((n) => n !== 'controlled-node-edge-executables');
+    const evalPublishIf = (ctx: {
+      cancelled: boolean;
+      ref: string;
+      controlledNodeChanged: 'true' | 'false';
+      edgeResult: 'success' | 'skipped' | 'failure' | 'cancelled';
+      needOverrides?: Record<string, 'success' | 'failure' | 'skipped' | 'cancelled'>;
+    }): boolean => {
+      if (ctx.cancelled) return false;
+      const onReleaseBranch =
+        ctx.ref === 'refs/heads/master' || ctx.ref === 'refs/heads/main' || ctx.ref === 'refs/heads/dev';
+      if (!onReleaseBranch) return false;
+      for (const need of requiredSuccessNeeds) {
+        const res = ctx.needOverrides?.[need] ?? 'success';
+        if (res !== 'success') return false;
+      }
+      if (ctx.edgeResult === 'success') return true;
+      return ctx.controlledNodeChanged === 'false' && ctx.edgeResult === 'skipped';
+    };
+
+    // Spot-check that the actual YAML condition explicitly mentions every required gate & !cancelled()
+    for (const need of requiredSuccessNeeds) {
+      expect(publish.if).toContain(`needs.${need}.result == 'success'`);
+    }
+    expect(publish.if).toContain(
+      "needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped')",
+    );
+
+    // 1. Unchanged controlled-node -> edge job skipped -> publish STILL runs!
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+    })).toBe(true);
+
+    // 2. Changed controlled-node -> edge job succeeded -> publish runs!
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/main',
+      controlledNodeChanged: 'true',
+      edgeResult: 'success',
+    })).toBe(true);
+
+    // 3. Required gate failure or cancellation blocks publish
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+      needOverrides: { 'unit-tests': 'failure' },
+    })).toBe(false);
+    expect(evalPublishIf({
+      cancelled: true,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+    })).toBe(false);
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'true',
+      edgeResult: 'skipped',
+    })).toBe(false);
+
+    // Both artifact staging steps are wired cleanly
+    const downloadStep = publish.steps.find((s) => s.name === 'Download built edge PTY helpers');
+    const restoreStep = publish.steps.find((s) => s.name === 'Restore cached edge PTY helpers');
+    expect(downloadStep?.if).toContain("controlled_node_changed == 'true'");
+    expect(downloadStep?.with?.pattern).toBe('controlled-node-edge-*');
+    expect(downloadStep?.with?.path).toBe('dist-edge-helpers');
+    expect(restoreStep?.if).toContain("controlled_node_changed == 'false'");
+    expect(restoreStep?.run).toContain('controlled-node-image-bundle.mjs restore');
+    expect(restoreStep?.run).toContain('--artifacts-dir dist-edge-helpers');
+
+    // Verify scripts/copy-edge-helper.mjs stages all 4 targets when present and fails closed if incomplete
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-copy-edge-helper-'));
+    try {
+      const stageDir = join(tmpRoot, 'dist-edge-helpers');
+      const outDir = join(tmpRoot, 'out-edge-helper');
+      mkdirSync(stageDir, { recursive: true });
+      for (const name of ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-macos', 'imcodes-edge.exe']) {
+        writeFileSync(join(stageDir, name), `#!/bin/sh\necho "--pty-host ${name}"\n`, 'utf8');
+      }
+      execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: stageDir,
+          IMCODES_EDGE_HELPER_DEST: outDir,
+          IMCODES_REQUIRE_EDGE_HELPER: '1',
+        },
+        stdio: 'pipe',
+      });
+      expect(existsSync(join(outDir, 'linux-x64', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'linux-arm64', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'darwin-universal', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'))).toBe(true);
+
+      // Missing target fails closed when IMCODES_REQUIRE_EDGE_HELPER=1
+      rmSync(join(stageDir, 'imcodes-edge-linux-arm64'));
+      expect(() => execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: stageDir,
+          IMCODES_EDGE_HELPER_DEST: outDir,
+          IMCODES_REQUIRE_EDGE_HELPER: '1',
+        },
+        stdio: 'pipe',
+      })).toThrow();
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

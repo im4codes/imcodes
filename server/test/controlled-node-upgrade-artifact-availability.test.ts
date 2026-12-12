@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILES,
@@ -15,15 +16,18 @@ import {
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
 } from '../../shared/controlled-node-artifacts.js';
-import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_SOURCE } from '../../shared/daemon-upgrade.js';
+import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_DELIVERY_STATUS, DAEMON_UPGRADE_SOURCE, controlledNodeUpgradeStaggerMs } from '../../shared/daemon-upgrade.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
 import {
+  REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+  REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR,
   REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
   REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
   REMOTE_DESKTOP_WORKER_FILENAME,
   REMOTE_DESKTOP_WORKER_IPC_VERSION,
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
+  REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
 } from '../../shared/remote-desktop-worker.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
@@ -33,11 +37,13 @@ import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import {
   ArtifactCatalog,
   checkControlledNodeUpgradeArtifactAvailability,
+  resolveControlledNodeUpgradeArtifactAvailability,
 } from '../src/services/controlled-node-artifact-catalog.js';
 import {
   markDaemonUpgradeTargetVersionPublishedForTest,
   resetDaemonUpgradePublicationGateForTest,
 } from '../src/ws/daemon-upgrade-publication-gate.js';
+import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import {
   WsBridge,
   __setLegacyUpgradePublisherSignerResolverForTests,
@@ -185,12 +191,54 @@ function writeWindowsRemoteDesktopWorker(dir: string, workerVersion: string): vo
   );
 }
 
+function writeLinuxRemoteDesktopWorker(dir: string, version: string): void {
+  const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
+  mkdirSync(workerDir, { recursive: true });
+  const workerBytes = Buffer.from(`linux-rd-worker-${version}`);
+  writeFileSync(join(workerDir, REMOTE_DESKTOP_LINUX_WORKER_FILENAME), workerBytes);
+  writeFileSync(
+    join(workerDir, `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`),
+    JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        fileName: REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+        os: 'linux',
+        arch: 'x64',
+        size: workerBytes.length,
+        sha256: sha256(workerBytes),
+      },
+      build: { source: 'test', version },
+    }),
+  );
+}
+
+// Wait for real asynchronous artifact/DB work without moving the fake clock.
+// Capture these before vi.useFakeTimers() installs the virtual clock.
+const realNow = Date.now;
+const realSetTimeout = setTimeout;
+
 async function waitForReal(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = realNow() + timeoutMs;
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error('waitForReal timeout');
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (realNow() > deadline) throw new Error('waitForReal timeout');
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
   }
+}
+
+/**
+ * Waits until WsBridge has finished both `isDaemonConnected()` and the entire
+ * async post-auth chain (`authPromise` -> `finishLocalAuth()`), which arms the
+ * post-auth upgrade stagger timer synchronously before resolving.
+ */
+async function waitForPostAuthUpgradeArmed(bridge: WsBridge): Promise<void> {
+  const internal = bridge as unknown as { authPromise: Promise<void> | null };
+  // The auth frame installs this promise synchronously. Await it directly so
+  // no polling interval can consume the post-auth upgrade stagger.
+  const authPromise = internal.authPromise;
+  expect(authPromise).not.toBeNull();
+  await authPromise;
+  expect(internal.authPromise).toBeNull();
+  expect(bridge.isDaemonConnected()).toBe(true);
 }
 
 describe('controlled-node upgrade artifact availability', () => {
@@ -282,7 +330,7 @@ describe('controlled-node upgrade artifact availability', () => {
   });
 
   it('prevents WsBridge auto-upgrade and legacy rescue for Windows nodes lacking artifacts, clears stale failed DB state, and resumes once artifacts exist', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     const dir = makeTempDir();
     writeLinuxAndMacArtifacts(dir, '2026.11.6643-dev.6687');
     process.env.IMCODES_NODE_EXE_DIR = dir;
@@ -335,9 +383,9 @@ describe('controlled-node upgrade artifact availability', () => {
       daemonVersion: '2026.11.6629-dev.6677',
       capabilities: [],
     }));
+    await waitForPostAuthUpgradeArmed(winBridge);
     await waitForReal(() =>
-      winBridge.isDaemonConnected()
-      && winRowState.controlled_upgrade_status === CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
+      winRowState.controlled_upgrade_status === CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
     );
     await vi.advanceTimersByTimeAsync(20_000);
 
@@ -390,7 +438,7 @@ describe('controlled-node upgrade artifact availability', () => {
       daemonVersion: '2026.11.6629-dev.6677',
       capabilities: [],
     }));
-    await waitForReal(() => linuxBridge.isDaemonConnected());
+    await waitForPostAuthUpgradeArmed(linuxBridge);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(linuxWs.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(true);
 
@@ -416,7 +464,7 @@ describe('controlled-node upgrade artifact availability', () => {
       token,
       daemonVersion: '2026.11.6629-dev.6677',
     }));
-    await waitForReal(() => fullBridge.isDaemonConnected());
+    await waitForPostAuthUpgradeArmed(fullBridge);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(fullWs.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(true);
 
@@ -432,8 +480,7 @@ describe('controlled-node upgrade artifact availability', () => {
       daemonVersion: '2026.11.6629-dev.6677',
       capabilities: [],
     }));
-    await waitForReal(() => winBridge.isDaemonConnected());
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitForPostAuthUpgradeArmed(winBridge);
     await vi.advanceTimersByTimeAsync(20_000);
     await waitForReal(() => winWs2.sentMessages().some((m) => m.type === 'machine.exec'));
     // Triggers legacy rescue MACHINE_EXEC because this test node has no safe self-upgrade cap.
@@ -602,5 +649,476 @@ describe('controlled-node upgrade artifact availability', () => {
     const listBody2 = await listRes2.json() as { machines: Array<Record<string, unknown>> };
     const winMachine2 = listBody2.machines.find((m) => m.serverId === winId)!;
     expect(winMachine2.updateAvailable).toBe(true);
+
+    const rebalance = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+    const bridge = WsBridge.get(winId);
+    const upgrade = vi.spyOn(bridge, 'requestDaemonUpgrade').mockReturnValue({
+      ok: true,
+      deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE,
+    });
+    try {
+      const deferred = await app.request(`/api/machines/${winId}/upgrade`, { method: 'POST', headers: authHeaders });
+      expect(deferred.status).toBe(200);
+      expect(await deferred.json()).toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+      expect(rebalance).toHaveBeenCalledExactlyOnceWith(winId, mockDb);
+    } finally {
+      upgrade.mockRestore();
+      rebalance.mockRestore();
+      WsBridge.getAll().delete(winId);
+    }
+  });
+
+  it('checks per-arch macOS release manifest for darwin-x64 vs darwin-arm64 and checks both when macOS arch is universal/unknown', async () => {
+    const dir = makeTempDir();
+    const catalog = new ArtifactCatalog();
+    const version = '2026.11.6643-dev.6687';
+    writeLinuxAndMacArtifacts(dir, version);
+    const macUniversal = Buffer.from(`mac-universal-${version}`);
+
+    const writeMacManifest = (arch: 'arm64' | 'x64', nodeSha: string) => {
+      const target = `darwin-${arch}`;
+      writeFileSync(join(dir, `desktop-release-${target}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        releaseVersion: version,
+        gitSha: '1234567abcdef',
+        generatedAt: new Date().toISOString(),
+        targets: {
+          [target]: {
+            target,
+            os: 'darwin',
+            arch,
+            components: {
+              'imcodes-node': {
+                component: 'imcodes-node',
+                version,
+                fileName: 'imcodes-node-macos',
+                sha256: nodeSha,
+                sizeBytes: macUniversal.length,
+                compat: { os: 'darwin', arch: 'universal' },
+              },
+              'remote-desktop': {
+                component: 'remote-desktop',
+                version,
+                fileName: `imcodes-macos-remote-desktop-${arch}.tar.gz`,
+                sha256: 'b'.repeat(64),
+                sizeBytes: 100,
+                compat: { os: 'darwin', arch, protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION },
+              },
+              'open-computer-use': {
+                component: 'open-computer-use',
+                version,
+                fileName: 'open-computer-use.app.zip',
+                sha256: 'c'.repeat(64),
+                sizeBytes: 100,
+                compat: { os: 'darwin', arch: 'universal' },
+              },
+              'daemon-runtime': {
+                component: 'daemon-runtime',
+                version,
+                fileName: `daemon-runtime-${target}.tar.gz`,
+                sha256: 'd'.repeat(64),
+                sizeBytes: 100,
+                compat: { os: 'darwin', arch, nodeVersion: 'v24.16.0' },
+              },
+            },
+          },
+        },
+      }));
+    };
+
+    // arm64 matches, x64 mismatches -> Intel Mac (`x64`) and `universal` catch mismatch; `arm64` stays available.
+    writeMacManifest('arm64', sha256(macUniversal));
+    writeMacManifest('x64', 'f'.repeat(64));
+
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'x64', artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'desktop_release_manifest_mismatch' });
+
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'universal', artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'desktop_release_manifest_mismatch' });
+
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+
+    // Once both match, x64, arm64, universal, and unrecognized (`unknown`) macOS arches are all available;
+    // linux `unknown` still stays refused (`executable_not_built`).
+    writeMacManifest('x64', sha256(macUniversal));
+    for (const arch of ['x64', 'arm64', 'universal', 'unknown']) {
+      expect(await checkControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_MAC, arch, artifactDir: dir, artifactCatalog: catalog,
+      })).toEqual({ configured: true, available: true });
+    }
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'unknown', artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
+
+    // Unilateral partial macOS release manifest publication (in either direction) rejects unknown/universal macOS arch.
+    rmSync(join(dir, 'desktop-release-darwin-x64.manifest.json'));
+    for (const arch of ['universal', 'unknown']) {
+      expect(await checkControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_MAC, arch, artifactDir: dir, artifactCatalog: catalog,
+      })).toEqual({ configured: true, available: false, reason: 'desktop_release_manifest_invalid' });
+    }
+
+    writeMacManifest('x64', sha256(macUniversal));
+    rmSync(join(dir, 'desktop-release-darwin-arm64.manifest.json'));
+    for (const arch of ['universal', 'unknown']) {
+      expect(await checkControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_MAC, arch, artifactDir: dir, artifactCatalog: catalog,
+      })).toEqual({ configured: true, available: false, reason: 'desktop_release_manifest_invalid' });
+    }
+  });
+
+  it('verifies edge upgrade availability and legacy worker compatibility for TS -> Rust migration (including equal-version and skewed edge versions)', async () => {
+    vi.useFakeTimers();
+    const dir = makeTempDir();
+    const catalog = new ArtifactCatalog();
+    const edgeVersion = '2026.12.1-edge.1';
+    const edgeSpecs = [
+      { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
+      { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
+      { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
+    ] as const;
+
+    for (const spec of edgeSpecs) {
+      const bytes = Buffer.from(`edge-${spec.fileName}-${edgeVersion}`);
+      writeFileSync(join(dir, spec.fileName), bytes);
+      writeFileSync(join(dir, `${spec.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: spec.os,
+          arch: spec.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: spec.fileName,
+          size: bytes.length,
+          sha256: sha256(bytes),
+          ...('signer' in spec ? { authenticodeSignerSha256: spec.signer } : {}),
+        },
+        build: { version: edgeVersion },
+      }));
+    }
+
+    // Native edge nodes need only their edge artifact across all 4 platforms.
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+
+    // Legacy macOS modern & Linux glibc217 skip remote-desktop-worker in deployed TS self-upgrade.
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true, targetVersion: edgeVersion, bridgedToEdge: true });
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true, targetVersion: edgeVersion, bridgedToEdge: true });
+
+    // Deployed TS `modern` Windows x64 & Linux x64 updaters require matching same-version worker sidecars.
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'remote_desktop_worker_not_built' });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'remote_desktop_worker_not_built' });
+
+    writeWindowsRemoteDesktopWorker(dir, '2026.12.0-stale.1');
+    writeLinuxRemoteDesktopWorker(dir, '2026.12.0-stale.1');
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'windows_release_version_mismatch' });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'linux_release_version_mismatch' });
+
+    writeWindowsRemoteDesktopWorker(dir, edgeVersion);
+    writeLinuxRemoteDesktopWorker(dir, edgeVersion);
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true, targetVersion: edgeVersion, bridgedToEdge: true });
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true, targetVersion: edgeVersion, bridgedToEdge: true });
+
+    // linux:arm64 stays rejected for modern and glibc217.
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
+
+    // WsBridge dispatches equal-version TS -> Rust migration with edge descriptor targetVersion
+    // (even when APP_VERSION differs) and stops once the node reconnects as `edge`.
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.9-skew.9';
+    markDaemonUpgradeTargetVersionPublishedForTest(edgeVersion);
+    markDaemonUpgradeTargetVersionPublishedForTest(process.env.APP_VERSION);
+
+    const token = 'bridge-upgrade-token';
+    const tokenHash = sha256Hex(token);
+    const makeNodeDb = (abiProfile: string) => ({
+      queryOne: async () => ({
+        token_hash: tokenHash,
+        owner_status: 'active',
+        user_id: 'owner-1',
+        node_role: 'controlled',
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_LINUX,
+        arch: 'x64',
+        abi_profile: abiProfile,
+      }),
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+    } as unknown as Database);
+
+    const legacyServerId = `legacy-eq-${randomBytes(4).toString('hex')}`;
+    const legacyBridge = WsBridge.get(legacyServerId);
+    const legacyWs = new MockWs();
+    legacyBridge.handleDaemonConnection(legacyWs as never, makeNodeDb(CONTROLLED_NODE_ABI_MODERN), {} as never);
+    legacyWs.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId: legacyServerId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(legacyBridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+    const legacyUpgrades = legacyWs.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(legacyUpgrades).toHaveLength(1);
+    expect(legacyUpgrades[0]?.targetVersion).toBe(edgeVersion);
+    WsBridge.getAll().delete(legacyServerId);
+
+    const edgeServerId = `edge-eq-${randomBytes(4).toString('hex')}`;
+    const edgeBridge = WsBridge.get(edgeServerId);
+    const edgeWs = new MockWs();
+    edgeBridge.handleDaemonConnection(edgeWs as never, makeNodeDb(CONTROLLED_NODE_ABI_EDGE), {} as never);
+    edgeWs.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId: edgeServerId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    }));
+    await waitForPostAuthUpgradeArmed(edgeBridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(edgeWs.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+    expect(edgeBridge.getControlledNodeUpgradeStatus()).toEqual({ status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT });
+    WsBridge.getAll().delete(edgeServerId);
+  });
+
+  it('preserves pending manual requests and failed/backoff lifecycle across same-version TS->Rust reconnects until edge promotes', async () => {
+    vi.useFakeTimers();
+    const dir = makeTempDir();
+    const edgeVersion = '2026.12.2-edge.1';
+    const edgeSpecs = [
+      { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
+      { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
+      { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
+    ] as const;
+
+    for (const spec of edgeSpecs) {
+      const bytes = Buffer.from(`edge-${spec.fileName}-${edgeVersion}`);
+      writeFileSync(join(dir, spec.fileName), bytes);
+      writeFileSync(join(dir, `${spec.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: spec.os,
+          arch: spec.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: spec.fileName,
+          size: bytes.length,
+          sha256: sha256(bytes),
+          ...('signer' in spec ? { authenticodeSignerSha256: spec.signer } : {}),
+        },
+        build: { version: edgeVersion },
+      }));
+    }
+    writeWindowsRemoteDesktopWorker(dir, edgeVersion);
+    writeLinuxRemoteDesktopWorker(dir, edgeVersion);
+
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = edgeVersion;
+    markDaemonUpgradeTargetVersionPublishedForTest(edgeVersion);
+
+    const token = 'same-version-lifecycle-token';
+    const tokenHash = sha256Hex(token);
+    // A 1ms stagger exposes the original auto-advancing-clock race rather than
+    // hiding it behind a randomly selected multi-second delay.
+    const serverId = 'same-ver-bridge-00002ef9';
+    const stagger = controlledNodeUpgradeStaggerMs(serverId);
+    expect(stagger).toBe(1);
+    let persistedAbi = CONTROLLED_NODE_ABI_MODERN;
+    const sharedDb = {
+      queryOne: async () => ({
+        token_hash: tokenHash,
+        owner_status: 'active',
+        user_id: 'owner-1',
+        node_role: 'controlled',
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_LINUX,
+        arch: 'x64',
+        abi_profile: persistedAbi,
+      }),
+      query: async () => [],
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('abi_profile = $2') && typeof params[1] === 'string') {
+          persistedAbi = params[1];
+        }
+        return { changes: 1 };
+      },
+      exec: async () => {},
+    } as unknown as Database;
+
+    const bridge = WsBridge.get(serverId);
+
+    // 1. Prime role/availability via initial legacy connection, then disconnect before stagger fires.
+    const ws0 = new MockWs();
+    bridge.handleDaemonConnection(ws0 as never, sharedDb, {} as never);
+    ws0.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    ws0.emit('close');
+
+    // 2. Queue a manual upgrade while offline; reconnecting same-version as modern must NOT clear it
+    //    and must flush the manual command at the controlled-node post-auth stagger.
+    const manualReq = bridge.requestDaemonUpgrade({
+      targetVersion: edgeVersion,
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+    });
+    expect(manualReq.ok).toBe(true);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'pending_offline',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+
+    const ws1 = new MockWs();
+    const beforeReconnect = Date.now();
+    bridge.handleDaemonConnection(ws1 as never, sharedDb, {} as never);
+    ws1.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    expect(Date.now()).toBe(beforeReconnect);
+    expect(ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'pending_offline',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+    await vi.advanceTimersByTimeAsync(stagger);
+    expect(ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(1);
+    // A later auto-trigger must not deliver a second copy of the pending request.
+    await vi.advanceTimersByTimeAsync(20_000 - stagger);
+
+    const manualUpgrades = ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(manualUpgrades).toHaveLength(1);
+    expect(manualUpgrades[0]).toMatchObject({
+      type: 'daemon.upgrade',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'sent',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+    });
+
+    // 3. Install failure on equal-version TS->Rust migration must record terminal_blocked & FAILED backoff
+    //    and remain intact across another same-version modern reconnect.
+    ws1.emit('message', JSON.stringify({
+      type: 'daemon.upgrade_blocked',
+      reason: 'install_failed',
+      targetVersion: edgeVersion,
+    }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'terminal_blocked',
+      targetVersion: edgeVersion,
+    });
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.FAILED,
+      targetVersion: edgeVersion,
+      reason: 'install_failed',
+    });
+
+    ws1.emit('close');
+    const ws2 = new MockWs();
+    bridge.handleDaemonConnection(ws2 as never, sharedDb, {} as never);
+    ws2.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'terminal_blocked',
+      targetVersion: edgeVersion,
+    });
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.FAILED,
+      targetVersion: edgeVersion,
+      reason: 'terminal_install_failure',
+    });
+    expect(ws2.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+    // 4. Authoritative reconnect as `edge` on the same bridge promotes persisted abi_profile and settles lifecycle.
+    ws2.emit('close');
+    const ws3 = new MockWs();
+    bridge.handleDaemonConnection(ws3 as never, sharedDb, {} as never);
+    ws3.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(persistedAbi).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(bridge.daemonUpgradeStatus().upgrade).toBeNull();
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
+    });
+    expect(ws3.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+    ws3.emit('close');
+    WsBridge.getAll().delete(serverId);
   });
 });

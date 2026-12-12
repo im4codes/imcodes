@@ -58,6 +58,69 @@ export function parseRemoteDesktopCitationTag(text: string): { targetId: string;
   return parseRemoteDesktopCitationBody(body);
 }
 
+export type RemoteDesktopCitationScanResult =
+  | {
+      matched: true;
+      end: number;
+      targetId: string;
+      name: string;
+      nextScanFrom: number;
+    }
+  | {
+      matched: false;
+      nextScanFrom: number;
+    };
+
+/**
+ * Scan one `[RemoteDesktop: <name> | id=<id>]` citation starting at `start`.
+ * Returns `matched: false` with the monotonic `nextScanFrom` cursor when no valid citation matches.
+ */
+export function matchRemoteDesktopCitationAt(
+  text: string,
+  start: number,
+  extraStopPrefix?: string,
+): RemoteDesktopCitationScanResult {
+  const bodyStart = start + REMOTE_DESKTOP_CITATION_PREFIX.length;
+  const windowEnd = Math.min(text.length, bodyStart + REMOTE_DESKTOP_CITATION_MAX_BODY_CHARS);
+  const window = text.slice(bodyStart, windowEnd);
+  const closeRel = window.indexOf(']');
+
+  if (closeRel === -1) {
+    const nextRdRel = window.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
+    const nextExtraRel = extraStopPrefix ? window.indexOf(extraStopPrefix) : -1;
+    const nextEarlierRel = nextRdRel !== -1 && nextExtraRel !== -1
+      ? Math.min(nextRdRel, nextExtraRel)
+      : (nextRdRel !== -1 ? nextRdRel : nextExtraRel);
+    return {
+      matched: false,
+      nextScanFrom: nextEarlierRel !== -1 ? bodyStart + nextEarlierRel : windowEnd,
+    };
+  }
+
+  const body = window.slice(0, closeRel);
+  const nextRdRel = body.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
+  if (nextRdRel !== -1) {
+    const nextExtraRel = extraStopPrefix ? body.indexOf(extraStopPrefix) : -1;
+    const nextEarlierRel = nextExtraRel !== -1 && nextExtraRel < nextRdRel ? nextExtraRel : nextRdRel;
+    return {
+      matched: false,
+      nextScanFrom: bodyStart + nextEarlierRel,
+    };
+  }
+
+  const parsed = parseRemoteDesktopCitationBody(body);
+  if (!parsed) {
+    const nextExtraRel = extraStopPrefix ? body.indexOf(extraStopPrefix) : -1;
+    return {
+      matched: false,
+      nextScanFrom: nextExtraRel !== -1 ? bodyStart + nextExtraRel : bodyStart,
+    };
+  }
+
+  const end = bodyStart + closeRel + 1;
+  return { matched: true, end, targetId: parsed.targetId, name: parsed.name, nextScanFrom: end };
+}
+
 /**
  * Split text by `[RemoteDesktop: <name> | id=<id>]` tokens in strict O(n) linear time
  * with zero regex backtracking.
@@ -76,44 +139,25 @@ export function splitTextByRemoteDesktopCitations(text: string): RemoteDesktopTe
     const start = text.indexOf(REMOTE_DESKTOP_CITATION_PREFIX, scanFrom);
     if (start === -1) break;
 
-    const bodyStart = start + REMOTE_DESKTOP_CITATION_PREFIX.length;
-    const windowEnd = Math.min(text.length, bodyStart + REMOTE_DESKTOP_CITATION_MAX_BODY_CHARS);
-    const window = text.slice(bodyStart, windowEnd);
-
-    const closeRel = window.indexOf(']');
-    if (closeRel === -1) {
-      const nextPrefixRel = window.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
-      scanFrom = nextPrefixRel !== -1 ? bodyStart + nextPrefixRel : windowEnd;
+    const match = matchRemoteDesktopCitationAt(text, start);
+    if (!match.matched) {
+      scanFrom = match.nextScanFrom;
       continue;
     }
 
-    const nextPrefixRel = window.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
-    if (nextPrefixRel !== -1 && nextPrefixRel < closeRel) {
-      scanFrom = bodyStart + nextPrefixRel;
-      continue;
-    }
-
-    const body = window.slice(0, closeRel);
-    const parsed = parseRemoteDesktopCitationBody(body);
-    if (!parsed) {
-      scanFrom = bodyStart;
-      continue;
-    }
-
-    const end = bodyStart + closeRel + 1;
     if (start > lastEmit) {
       segments.push({ type: 'text', value: text.slice(lastEmit, start), start: lastEmit, end: start });
     }
     segments.push({
       type: 'remote_desktop',
-      value: text.slice(start, end),
+      value: text.slice(start, match.end),
       start,
-      end,
-      targetId: parsed.targetId,
-      label: parsed.name,
+      end: match.end,
+      targetId: match.targetId,
+      label: match.name,
     });
-    lastEmit = end;
-    scanFrom = end;
+    lastEmit = match.end;
+    scanFrom = match.end;
   }
 
   if (lastEmit < text.length) {

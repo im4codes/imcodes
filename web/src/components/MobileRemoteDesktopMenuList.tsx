@@ -8,11 +8,20 @@ import {
   resolveMachineGroup,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
+import {
+  isControlledNodeUpgradingRestart,
+  useControlledNodeUpgradingExpiryTick,
+} from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
+import {
+  canOpenMachineTerminal,
+  resolveMachineTerminalDisabledReason,
+} from '../controlled-node-terminal.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 
 export interface MobileRemoteDesktopMenuListProps {
   onSelect: (machine: MachineListItem) => void;
+  onOpenTerminal?: (machine: MachineListItem) => void;
 }
 
 /**
@@ -20,13 +29,14 @@ export interface MobileRemoteDesktopMenuListProps {
  * right-hand "Remote" tab. Reuses the shared `useMachines()` cache and refetches
  * on entry without adding desktop/closed-menu fetch overhead.
  */
-export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMenuListProps) {
+export function MobileRemoteDesktopMenuList({ onSelect, onOpenTerminal }: MobileRemoteDesktopMenuListProps) {
   const { t } = useTranslation();
   const { machines, loaded, error, refetch } = useMachines();
   const [rememberedGroup, setGroup] = useRememberedMachineGroup();
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
   const visible = machinesInGroup(machines, group);
+  useControlledNodeUpgradingExpiryTick(visible);
 
   useEffect(() => {
     void refetch().catch(() => {});
@@ -73,24 +83,29 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
           {visible.map((machine) => {
             const selectable = canOpenRemoteDesktopMachine(machine);
             const statusSymbol = machine.online ? '●' : '○';
-            const disabledReason = !machine.online
-              ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
-              : !machine.execEnabled
-                ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
-                : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
+            const isUpgradingRestart = isControlledNodeUpgradingRestart(machine);
+            const disabledReason = isUpgradingRestart
+              ? t('controlled_nodes.status_upgrading', { defaultValue: 'Updating / Restarting…' })
+              : !machine.online
+                ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
+                : !machine.execEnabled
+                  ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
+                  : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
             const buttonTitle = selectable
-              ? t('mobile_menu.remote_connect_label', {
-                  name: machine.displayName,
-                  defaultValue: `Open remote desktop: ${machine.displayName}`,
-                })
+              ? (machine.remark
+                ? `${t('mobile_menu.remote_connect_label', { name: machine.displayName, defaultValue: `Open remote desktop: ${machine.displayName}` })} — ${machine.remark}`
+                : t('mobile_menu.remote_connect_label', {
+                    name: machine.displayName,
+                    defaultValue: `Open remote desktop: ${machine.displayName}`,
+                  }))
               : disabledReason;
             const accessibleLabel = selectable
               ? buttonTitle
               : `${machine.displayName} (${disabledReason})`;
 
-            return (
+            const primaryBtn = (
               <button
-                key={machine.serverId}
+                key={onOpenTerminal ? undefined : machine.serverId}
                 type="button"
                 data-testid={`mobile-remote-node-${machine.serverId}`}
                 class={`mobile-server-menu-remote-btn${machine.online ? ' is-online' : ' is-offline'}${selectable ? ' is-selectable' : ' is-disabled'}`}
@@ -108,11 +123,41 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
                 >
                   {statusSymbol}
                 </span>
-                <span class="mobile-server-menu-remote-name">{machine.displayName}</span>
+                <span class="mobile-server-menu-remote-text">
+                  <span class="mobile-server-menu-remote-name">{machine.displayName}</span>
+                  {machine.remark && (
+                    <span class="mobile-server-menu-remote-remark server-remark-subtitle" title={machine.remark}>
+                      {machine.remark}
+                    </span>
+                  )}
+                </span>
                 <span class="mobile-server-menu-remote-connect" aria-hidden="true">
                   →
                 </span>
               </button>
+            );
+            if (!onOpenTerminal) return primaryBtn;
+            const terminalAllowed = canOpenMachineTerminal(machine);
+            const terminalDisabledReason = resolveMachineTerminalDisabledReason(machine, t);
+            return (
+              <div key={machine.serverId} class="mobile-server-menu-remote-card">
+                {primaryBtn}
+                <button
+                  type="button"
+                  data-testid={`mobile-remote-node-terminal-${machine.serverId}`}
+                  class={`mobile-server-menu-remote-terminal-btn${terminalAllowed ? '' : ' is-disabled'}`}
+                  disabled={!terminalAllowed}
+                  title={terminalAllowed
+                    ? t('machine_terminal.open', { defaultValue: 'Terminal' })
+                    : terminalDisabledReason}
+                  aria-label={terminalAllowed
+                    ? `${machine.displayName} ${t('machine_terminal.open', { defaultValue: 'Terminal' })}`
+                    : terminalDisabledReason}
+                  onClick={() => onOpenTerminal(machine)}
+                >
+                  &gt;_
+                </button>
+              </div>
             );
           })}
         </div>

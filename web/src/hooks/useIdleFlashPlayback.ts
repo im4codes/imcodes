@@ -7,8 +7,17 @@ export function useIdleFlashPlayback(idleFlashToken?: number, enabled = true): n
   const [playbackToken, setPlaybackToken] = useState(0);
 
   useEffect(() => {
-    if (!enabled) return;
     const nextToken = idleFlashToken ?? 0;
+    if (!enabled) {
+      // Advance seenTokenRef even while hidden/unfocused so returning to an
+      // already-stopped surface never replays a delayed flash later, and clear
+      // any in-flight playback token when deactivated.
+      if (nextToken > seenTokenRef.current) {
+        seenTokenRef.current = nextToken;
+      }
+      setPlaybackToken((current) => (current === 0 ? current : 0));
+      return;
+    }
     if (nextToken > seenTokenRef.current) {
       seenTokenRef.current = nextToken;
       setPlaybackToken(nextToken);

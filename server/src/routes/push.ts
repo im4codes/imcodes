@@ -12,37 +12,223 @@
  * servers detect "I have no push credentials configured" and relay everything
  * via POST /api/push/relay back to the central server.
  */
-import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js';
+import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
+import { createHmac } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
+import { timingSafeEqual, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
-import { timingSafeEqual } from '../security/crypto.js';
+import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import {
+  APNS_CATEGORY_ASK_QUESTION,
+  APNS_CATEGORY_ASK_QUESTION_REPLY,
+  APNS_MAX_PAYLOAD_BYTES,
+  APNS_PUSH_TYPE_ALERT,
+  APNS_PUSH_TYPE_LIVE_ACTIVITY,
+  LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
-  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_RELAY_KIND_LIVE_ACTIVITY,
+  PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+  isLiveActivityTokenKind,
+  isMandatorySecurityPush,
   isPushPlatform,
   isPushNotificationType,
+  isPushTypeAllowedForPayload,
+  isPushTypeAllowedForUserAndTokens,
+  isValidLiveActivityToken,
+  LIVE_ACTIVITY_FENCE_TTL_MS,
+  normalizeAndValidateLiveActivityBundleId,
+  normalizeLiveActivityFencedOpIds,
+  normalizeLiveActivityOpId,
   sanitizePushEnabledServerIds,
   isPushEnabledForServer,
   resolvePushPayloadServerId,
   shouldBypassServerPushMute,
+  type LiveActivityApnsPayload,
   type PushPlatform,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import {
+  MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
+  MAX_LIVE_ACTIVITY_LABEL_LENGTH,
+  MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
+  normalizeLiveActivityCount,
+  sanitizeLiveActivityItem,
+  type LiveActivityContentState,
+} from '../../../shared/live-activity.js';
+import {
+  clearLiveActivityPendingStartForUser,
+  dispatchLiveActivityForPushEvent,
+  onLiveActivityUpdateTokenRegistered,
+} from '../services/live-activity-push.js';
 import { listAccessibleControlledMachines } from '../share/machine-access.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
+import { PUSH_STREAM_KEEPALIVE_MS, PUSH_STREAM_MAX_BUFFERED_CHUNKS, pushStreamHub, type PushStreamCredential } from '../services/push-stream-hub.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
-export const pushRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+export const pushRoutes = new Hono<{
+  Bindings: Env;
+  Variables: {
+    userId: string;
+    role: string;
+    keyId?: string;
+  };
+}>();
 
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
+const PUSH_TOKEN_LATEST_ORDER_SQL = 'created_at DESC NULLS LAST, token ASC';
+
+function resolveEffectiveUserPushTypes(
+  userTypes: readonly string[] | null | undefined,
+  newestTokenTypes: readonly string[] | null | undefined,
+): readonly string[] {
+  if (Array.isArray(userTypes)) return userTypes;
+  if (Array.isArray(newestTokenTypes)) return newestTokenTypes;
+  return DEFAULT_PUSH_NOTIFICATION_TYPES;
+}
+const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
+const PUSH_REPLY_BINDING_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_TRACKED_REPLY_INVALIDATIONS = 10_000;
+const pushReplyInvalidatedBeforeMs = new Map<string, number>();
+
+export function normalizeOriginUrl(rawUrl: string | null | undefined): string | undefined {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return undefined;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function invalidatePushReplyBindingsForUser(userId: string | null | undefined, nowMs = Date.now()): void {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return;
+  const prev = pushReplyInvalidatedBeforeMs.get(trimmed) ?? 0;
+  pushReplyInvalidatedBeforeMs.set(trimmed, Math.max(prev, nowMs));
+  while (pushReplyInvalidatedBeforeMs.size > MAX_TRACKED_REPLY_INVALIDATIONS) {
+    const oldest = pushReplyInvalidatedBeforeMs.keys().next().value;
+    if (oldest === undefined) break;
+    pushReplyInvalidatedBeforeMs.delete(oldest);
+  }
+}
+
+function computePushReplyMac(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin: string;
+    iatMs: number;
+  },
+): string {
+  const canonical = [
+    PUSH_REPLY_ACTION_JWT_TYPE,
+    input.userId,
+    input.serverId,
+    input.session,
+    input.toolUseId,
+    input.serverOrigin,
+    String(input.iatMs),
+  ].join('\0');
+  return createHmac('sha256', signingKey).update(canonical).digest('hex').slice(0, 32);
+}
+
+export function signPushReplyBinding(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    iatMs?: number;
+  },
+): string {
+  const iatMs = typeof input.iatMs === 'number' && Number.isFinite(input.iatMs) ? Math.floor(input.iatMs) : Date.now();
+  const serverOrigin = normalizeOriginUrl(input.serverOrigin) ?? '';
+  const mac = computePushReplyMac(signingKey, {
+    userId: input.userId,
+    serverId: input.serverId,
+    session: input.session,
+    toolUseId: input.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  return `${iatMs}.${mac}`;
+}
+
+export function verifyPushReplyBinding(
+  token: string,
+  signingKey: string,
+  expected: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    apiKeyCreatedAtMs?: number | null;
+    sessionsValidAfterMs?: number | null;
+    nowMs?: number;
+  },
+): { ok: true; iatMs: number } | { ok: false; error: string } {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return { ok: false, error: 'invalid_reply_binding' };
+  const iatRaw = token.slice(0, dotIdx);
+  const mac = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(iatRaw) || !/^[a-f0-9]{32}$/i.test(mac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const iatMs = Number(iatRaw);
+  const nowMs = expected.nowMs ?? Date.now();
+  if (!Number.isFinite(iatMs) || iatMs > nowMs + 60_000 || nowMs - iatMs > PUSH_REPLY_BINDING_TTL_MS) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  const serverOrigin = normalizeOriginUrl(expected.serverOrigin) ?? '';
+  const expectedMac = computePushReplyMac(signingKey, {
+    userId: expected.userId,
+    serverId: expected.serverId,
+    session: expected.session,
+    toolUseId: expected.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  if (!timingSafeEqual(mac.toLowerCase(), expectedMac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const invalidatedBefore = pushReplyInvalidatedBeforeMs.get(expected.userId);
+  if (invalidatedBefore !== undefined && iatMs <= invalidatedBefore) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.apiKeyCreatedAtMs === 'number' && Number.isFinite(expected.apiKeyCreatedAtMs) && expected.apiKeyCreatedAtMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.sessionsValidAfterMs === 'number' && Number.isFinite(expected.sessionsValidAfterMs) && expected.sessionsValidAfterMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  return { ok: true, iatMs };
+}
 const pushRelayRateLimiter = new MemoryRateLimiter();
 const PUSH_RELAY_RATE_LIMIT = 60;
 const PUSH_RELAY_RATE_WINDOW_MS = 60_000;
@@ -51,10 +237,175 @@ export function isValidApnsDeviceToken(token: string): boolean {
   return APNS_DEVICE_TOKEN_RE.test(token);
 }
 
-// Auth required for register/unregister/preferences; relay is protected by optional PUSH_RELAY_SECRET + rate limit
+async function checkPushStreamApiKeyState(
+  db: Database,
+  userId: string,
+  keyId: string,
+): Promise<{ ok: true; sessionEpoch: number } | { ok: false; status: 401 | 403; error: string }> {
+  const access = await loadUserAccess(db, userId);
+  if (!access) {
+    return { ok: false, status: 401, error: 'unauthorized' };
+  }
+  if (!isUserStatusActive(access.status)) {
+    return { ok: false, status: 403, error: userStatusDenialCode(access.status) };
+  }
+  const row = await db.queryOne<{ id: string; scope?: string | null }>(
+    `SELECT id, scope FROM api_keys
+      WHERE id = $1 AND user_id = $2
+        AND revoked_at IS NULL
+        AND (grace_expires_at IS NULL OR grace_expires_at > $3)`,
+    [keyId, userId, Date.now()],
+  );
+  if (!row || row.scope === 'bind_only') {
+    return { ok: false, status: 401, error: 'unauthorized' };
+  }
+  return { ok: true, sessionEpoch: access.sessionsValidAfter };
+}
+
+// Auth required for register/preferences/stream; /unregister verifies either active auth,
+// a scoped push-unregister credential issued at registration, or proof of an owned revoked/disabled key.
 pushRoutes.use('/register', requireAuth());
-pushRoutes.use('/unregister', requireAuth());
 pushRoutes.use('/preferences', requireAuth());
+pushRoutes.use('/stream', requireAuth({ refuseDaemonCredential: true }));
+pushRoutes.use('/live-activity/*', requireAuth({ refuseDaemonCredential: true }));
+
+// GET /api/push/stream — lightweight SSE push stream for native clients without FCM (e.g. Android withoutFcm)
+pushRoutes.get('/stream', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const keyId = c.get('keyId' as never) as string | undefined;
+  if (!keyId) {
+    // Restrict background SSE push stream to native API key Bearer credentials with a real keyId.
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  let state: Awaited<ReturnType<typeof checkPushStreamApiKeyState>>;
+  try {
+    state = await checkPushStreamApiKeyState(c.env.DB, userId, keyId);
+  } catch (err) {
+    logger.warn({ err, userId, keyId }, 'Push stream API key verification failed');
+    return c.json({ error: 'service_unavailable' }, 503);
+  }
+  if (!state.ok) {
+    return c.json({ error: state.error }, state.status);
+  }
+  const credential: PushStreamCredential = { kind: 'api_key', keyId };
+
+  const encoder = new TextEncoder();
+  const signal = c.req.raw.signal;
+  let cleanupFn: (() => void) | null = null;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let cleaned = false;
+      let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
+
+      const sendChunk = (chunk: string): boolean => {
+        if (cleaned) return false;
+        const desired = controller.desiredSize;
+        if (desired !== null && desired <= -PUSH_STREAM_MAX_BUFFERED_CHUNKS) {
+          logger.warn({ userId, desiredSize: desired }, 'Closing slow SSE push stream consumer');
+          cleanup();
+          return false;
+        }
+        try {
+          controller.enqueue(encoder.encode(chunk));
+          return true;
+        } catch {
+          cleanup();
+          return false;
+        }
+      };
+
+      const onAbort = (): void => {
+        cleanup();
+      };
+
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        if (keepaliveTimer !== null) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // ignore
+        }
+        if (unsubscribe) {
+          const fn = unsubscribe;
+          unsubscribe = null;
+          fn();
+        }
+        try {
+          controller.close();
+        } catch {
+          // ignore already-closed controller
+        }
+      };
+
+      cleanupFn = cleanup;
+
+      if (signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      unsubscribe = pushStreamHub.subscribe(userId, {
+        send: sendChunk,
+        close: cleanup,
+        credential,
+        sessionEpoch: state.sessionEpoch,
+      });
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (!sendChunk(': connected\n\n')) {
+        cleanup();
+        return;
+      }
+
+      keepaliveTimer = setInterval(() => {
+        if (cleaned) return;
+        void checkPushStreamApiKeyState(c.env.DB, userId, keyId)
+          .then((nextState) => {
+            if (cleaned) return;
+            if (!nextState.ok) {
+              cleanup();
+              return;
+            }
+            if (!sendChunk(': keepalive\n\n')) {
+              cleanup();
+            }
+          })
+          .catch((err) => {
+            // Transient DB hiccup must not revoke/abort an active SSE session prematurely;
+            // keepalive continues and next tick re-checks DB state.
+            logger.warn({ err, userId, keyId }, 'Push stream API key revalidation failed (transient)');
+            if (!cleaned && !sendChunk(': keepalive\n\n')) {
+              cleanup();
+            }
+          });
+      }, PUSH_STREAM_KEEPALIVE_MS);
+      if (typeof (keepaliveTimer as { unref?: () => void }).unref === 'function') {
+        (keepaliveTimer as { unref: () => void }).unref();
+      }
+    },
+    cancel() {
+      cleanupFn?.();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    },
+  });
+});
 
 // POST /api/push/register — store device token for user
 pushRoutes.post('/register', async (c) => {
@@ -71,6 +422,7 @@ pushRoutes.post('/register', async (c) => {
     ? rawTypes.filter(isPushNotificationType)
     : undefined;
 
+  let registeredOk = false;
   try {
     if (hasExplicitTypes) {
       await c.env.DB.execute(
@@ -88,49 +440,54 @@ pushRoutes.post('/register', async (c) => {
         // best-effort sync
       }
     } else {
-      let userRow: { push_notification_types?: string[] | null } | null = null;
-      try {
-        userRow = await c.env.DB.queryOne<{ push_notification_types?: string[] | null }>(
-          'SELECT push_notification_types FROM users WHERE id = $1 LIMIT 1',
-          [userId],
-        );
-      } catch {
-        userRow = null;
-      }
-      const seededTypes = Array.isArray(userRow?.push_notification_types)
-        ? userRow.push_notification_types.filter(isPushNotificationType)
-        : DEFAULT_PUSH_NOTIFICATION_TYPES;
+      const userRow = await c.env.DB.queryOne<{ push_notification_types?: string[] | null }>(
+        'SELECT push_notification_types FROM users WHERE id = $1 LIMIT 1',
+        [userId],
+      );
+      const newestTokenRow = !Array.isArray(userRow?.push_notification_types)
+        ? await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
+            `SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY ${PUSH_TOKEN_LATEST_ORDER_SQL} LIMIT 1`,
+            [userId],
+          )
+        : null;
+      const seededTypes = resolveEffectiveUserPushTypes(
+        userRow?.push_notification_types,
+        newestTokenRow?.notification_types,
+      ).filter(isPushNotificationType);
       await c.env.DB.execute(
         `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (user_id, token) DO UPDATE SET platform = excluded.platform`,
+         ON CONFLICT (user_id, token) DO UPDATE SET platform = excluded.platform, notification_types = excluded.notification_types`,
         [userId, body.token, body.platform, seededTypes, Date.now()],
       );
     }
+    registeredOk = true;
   } catch (err) {
     logger.warn({ err }, 'push_tokens insert failed');
   }
 
-  return c.json({ ok: true });
+  const unregisterToken = registeredOk && c.env.JWT_SIGNING_KEY
+    ? signJwt(
+        {
+          type: PUSH_UNREGISTER_JWT_TYPE,
+          sub: userId,
+          tok: sha256Hex(body.token),
+        },
+        c.env.JWT_SIGNING_KEY,
+        PUSH_UNREGISTER_TOKEN_TTL_SECS,
+      )
+    : undefined;
+
+  return c.json({ ok: true, ...(unregisterToken ? { unregisterToken } : {}) });
 });
 
 // GET /api/push/preferences — get notification types and allowed servers preferences
 pushRoutes.get('/preferences', async (c) => {
   const userId = c.get('userId' as never) as string;
-  const token = c.req.query('token');
-  let row: { notification_types?: string[] | null } | null = null;
-  if (token) {
-    row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
-      'SELECT notification_types FROM push_tokens WHERE user_id = $1 AND token = $2 LIMIT 1',
-      [userId, token],
-    );
-  }
-  if (!row) {
-    row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
-      'SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
-      [userId],
-    );
-  }
+  const row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
+    `SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY ${PUSH_TOKEN_LATEST_ORDER_SQL} LIMIT 1`,
+    [userId],
+  );
   const userRow = await c.env.DB.queryOne<{
     push_enabled_server_ids?: string[] | null;
     push_notification_types?: string[] | null;
@@ -138,13 +495,7 @@ pushRoutes.get('/preferences', async (c) => {
     'SELECT push_enabled_server_ids, push_notification_types FROM users WHERE id = $1 LIMIT 1',
     [userId],
   );
-  const types = (token && row && Array.isArray(row.notification_types))
-    ? row.notification_types
-    : Array.isArray(userRow?.push_notification_types)
-      ? userRow.push_notification_types
-      : (row && Array.isArray(row.notification_types))
-        ? row.notification_types
-        : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  const types = resolveEffectiveUserPushTypes(userRow?.push_notification_types, row?.notification_types);
   const enabledServerIds = Array.isArray(userRow?.push_enabled_server_ids)
     ? sanitizePushEnabledServerIds(userRow.push_enabled_server_ids)
     : null;
@@ -182,19 +533,53 @@ pushRoutes.post('/preferences', async (c) => {
       ? sanitizePushEnabledServerIds(body.enabledServerIds)
       : undefined;
 
-  try {
-    if (sanitizedTypes !== undefined && body.token) {
-      await c.env.DB.execute(
-        'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2 AND token = $3',
-        [sanitizedTypes, userId, body.token],
+  let shouldRefreshLiveActivity = sanitizedTypes !== undefined;
+  if (sanitizedTypes !== undefined) {
+    try {
+      const prevRow = await c.env.DB.queryOne<{
+        push_notification_types?: string[] | null;
+        newest_token_notification_types?: string[] | null;
+        has_la_tokens?: boolean | number | null;
+      }>(
+        `SELECT u.push_notification_types,
+                (
+                  SELECT pt.notification_types
+                    FROM push_tokens pt
+                   WHERE pt.user_id = u.id
+                   ORDER BY pt.created_at DESC NULLS LAST, pt.token ASC
+                   LIMIT 1
+                ) AS newest_token_notification_types,
+                EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens
+           FROM users u
+          WHERE u.id = $1
+          LIMIT 1`,
+        [userId],
       );
-      if (sanitizedServerIds !== undefined) {
-        await c.env.DB.execute(
-          'UPDATE users SET push_enabled_server_ids = $1 WHERE id = $2',
-          [sanitizedServerIds, userId],
-        );
+      if (prevRow && typeof prevRow === 'object') {
+        const hasLaTokens = prevRow.has_la_tokens === true || prevRow.has_la_tokens === 1;
+        if (!hasLaTokens && prevRow.has_la_tokens !== undefined) {
+          shouldRefreshLiveActivity = false;
+        } else {
+          const effectivePrevTypes = resolveEffectiveUserPushTypes(
+            prevRow.push_notification_types,
+            prevRow.newest_token_notification_types,
+          );
+          const nextLaSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const nextSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+          const prevLaSub = effectivePrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const prevSub = effectivePrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+          if (prevLaSub === nextLaSub && prevSub === nextSub) {
+            shouldRefreshLiveActivity = false;
+          }
+        }
       }
-    } else if (sanitizedTypes !== undefined && sanitizedServerIds !== undefined) {
+    } catch {
+      // Fail-open: still refresh if previous preference lookup errors.
+    }
+  }
+
+  try {
+    if (sanitizedTypes !== undefined && sanitizedServerIds !== undefined) {
       await c.env.DB.execute(
         'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2',
         [sanitizedTypes, userId],
@@ -223,6 +608,10 @@ pushRoutes.post('/preferences', async (c) => {
     return c.json({ error: 'failed to update push preferences' }, 500);
   }
 
+  if (sanitizedTypes !== undefined && shouldRefreshLiveActivity) {
+    void globalTaskHub.notifyLiveActivityPreferencesChanged(c.env.DB, userId, c.env).catch(() => {});
+  }
+
   return c.json({
     ok: true,
     ...(sanitizedTypes !== undefined ? { types: sanitizedTypes } : {}),
@@ -232,16 +621,291 @@ pushRoutes.post('/preferences', async (c) => {
 
 // DELETE /api/push/unregister — remove device token
 pushRoutes.delete('/unregister', async (c) => {
-  const userId = c.get('userId' as never) as string;
-  const body = await c.req.json<{ token: string }>().catch(() => null);
-  if (!body?.token) return c.json({ error: 'token required' }, 400);
+  const body = await c.req.json<{ token?: unknown; unregisterToken?: unknown }>().catch(() => null);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  if (!token) return c.json({ error: 'token required' }, 400);
+
+  let targetUserId: string | null = null;
+  if (typeof body?.unregisterToken === 'string' && body.unregisterToken.length > 0) {
+    const signingKey = c.env.JWT_SIGNING_KEY;
+    if (!signingKey) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const payload = verifyJwt(body.unregisterToken, signingKey);
+    if (
+      !payload
+      || payload.type !== PUSH_UNREGISTER_JWT_TYPE
+      || typeof payload.sub !== 'string'
+      || !payload.sub
+      || typeof payload.tok !== 'string'
+      || !timingSafeEqual(payload.tok, sha256Hex(token))
+    ) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    targetUserId = payload.sub;
+  } else {
+    let authed = false;
+    const authResponse = await requireAuth()(c as never, async () => {
+      authed = true;
+    });
+    if (authed) {
+      const resolvedUserId = c.get('userId' as never) as string | undefined;
+      const resolvedServerId = c.get('serverId' as never) as string | undefined;
+      if (resolvedServerId || !resolvedUserId) {
+        return c.json({ error: 'unauthorized' }, 401);
+      }
+      targetUserId = resolvedUserId;
+    } else {
+      // Recovery branch for devices whose login API key was revoked or owner disabled
+      // before an upgrade that persisted unregisterToken: cryptographic proof of the
+      // departing user's raw key authorizes deleting ONLY this device token for that owner.
+      const authHeader = c.req.header('Authorization');
+      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        let row: {
+          user_id: string;
+          revoked_at: number | null;
+          grace_expires_at: number | null;
+          user_status: string;
+        } | null = null;
+        try {
+          row = await c.env.DB.queryOne<{
+            user_id: string;
+            revoked_at: number | null;
+            grace_expires_at: number | null;
+            user_status: string;
+          }>(
+            `SELECT ak.user_id, ak.revoked_at, ak.grace_expires_at, u.status AS user_status
+               FROM api_keys ak
+               JOIN users u ON u.id = ak.user_id
+              WHERE ak.key_hash = $1
+              LIMIT 1`,
+            [sha256Hex(bearer)],
+          );
+        } catch (err) {
+          logger.error({ err }, 'Failed to verify recovery key during push unregister');
+          return c.json({ error: 'failed to unregister push token' }, 500);
+        }
+        if (row) {
+          const now = Date.now();
+          const keyRevoked = row.revoked_at !== null || (row.grace_expires_at !== null && row.grace_expires_at <= now);
+          const userInactive = !isUserStatusActive(row.user_status);
+          if (keyRevoked || userInactive) {
+            targetUserId = row.user_id;
+          }
+        }
+      }
+      if (!targetUserId) {
+        return authResponse instanceof Response ? authResponse : c.json({ error: 'unauthorized' }, 401);
+      }
+    }
+  }
 
   try {
     await c.env.DB.execute('DELETE FROM push_tokens WHERE user_id = $1 AND token = $2',
-      [userId, body.token]);
-  } catch { /* ignore */ }
+      [targetUserId, token]);
+    invalidatePushReplyBindingsForUser(targetUserId);
+  } catch (err) {
+    logger.error({ err, userId: targetUserId }, 'Failed to unregister push token');
+    return c.json({ error: 'failed to unregister push token' }, 500);
+  }
 
   return c.json({ ok: true });
+});
+
+async function runInLiveActivityTx<T extends Record<string, unknown>>(
+  db: Database,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  if (typeof db.transaction === 'function') {
+    const result = await db.transaction((tx) => fn(tx));
+    if (result !== undefined) return result;
+  }
+  return fn(db);
+}
+
+// POST /api/push/live-activity/register — store ActivityKit update or push-to-start token
+pushRoutes.post('/live-activity/register', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.get('serverId' as never) as string | undefined;
+  if (!userId || serverId) return c.json({ error: 'unauthorized' }, 401);
+
+  const body = await c.req.json<{
+    token?: unknown;
+    tokenKind?: unknown;
+    bundleId?: unknown;
+    locale?: unknown;
+    opId?: unknown;
+  }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  const rawToken = typeof body?.token === 'string' ? body.token.trim() : '';
+  if (!isValidLiveActivityToken(rawToken)) {
+    return c.json({ error: 'invalid_live_activity_token' }, 400);
+  }
+  if (!isLiveActivityTokenKind(body?.tokenKind)) {
+    return c.json({ error: 'invalid_token_kind' }, 400);
+  }
+  const hasOpId = body?.opId !== undefined && body?.opId !== null;
+  const opId = hasOpId ? normalizeLiveActivityOpId(body.opId) : null;
+  if (hasOpId && !opId) {
+    return c.json({ error: 'invalid_op_id' }, 400);
+  }
+  const bundleId = normalizeAndValidateLiveActivityBundleId(body?.bundleId, c.env.APNS_BUNDLE_ID);
+  if (!bundleId) {
+    return c.json({ error: 'invalid_bundle_id' }, 400);
+  }
+  const locale = typeof body?.locale === 'string' && body.locale.trim()
+    ? body.locale.trim().slice(0, 32)
+    : null;
+  const normalizedToken = rawToken.toLowerCase();
+  const now = Date.now();
+  const tokenKind = body.tokenKind;
+
+  let fenced = false;
+  try {
+    if (!opId) {
+      await c.env.DB.execute(
+        `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)
+         ON CONFLICT (user_id, token) DO UPDATE
+           SET token_kind = excluded.token_kind,
+               bundle_id = excluded.bundle_id,
+               locale = COALESCE(excluded.locale, live_activity_tokens.locale),
+               updated_at = excluded.updated_at`,
+        [userId, normalizedToken, tokenKind, bundleId, locale, now],
+      );
+    } else {
+      const txRes = await runInLiveActivityTx(c.env.DB, async (tx) => {
+        await tx.query(
+          `SELECT pg_advisory_xact_lock(hashtext('live_activity_token'), hashtext($1))`,
+          [`${userId}:${normalizedToken}`],
+        );
+        const fenceRow = await tx.queryOne<{ fenced?: unknown }>(
+          `SELECT 1 AS fenced FROM live_activity_token_fences WHERE user_id = $1 AND token = $2 AND op_id = $3`,
+          [userId, normalizedToken, opId],
+        );
+        if (fenceRow) {
+          return { fenced: true };
+        }
+        await tx.execute(
+          `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $6)
+           ON CONFLICT (user_id, token) DO UPDATE
+             SET token_kind = excluded.token_kind,
+                 bundle_id = excluded.bundle_id,
+                 locale = COALESCE(excluded.locale, live_activity_tokens.locale),
+                 updated_at = excluded.updated_at`,
+          [userId, normalizedToken, tokenKind, bundleId, locale, now],
+        );
+        return { fenced: false };
+      });
+      fenced = txRes.fenced;
+    }
+  } catch (err) {
+    logger.warn({ err, userId }, 'live_activity_tokens upsert failed');
+    return c.json({ error: 'failed to register live activity token' }, 500);
+  }
+
+  if (fenced) {
+    return c.json({ error: 'operation_fenced', fenced: true }, 409);
+  }
+
+  if (tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
+    onLiveActivityUpdateTokenRegistered(c.env.DB, c.env, userId);
+  }
+
+  return c.json({ ok: true });
+});
+
+// DELETE /api/push/live-activity/unregister — remove ActivityKit token(s) for user
+pushRoutes.delete('/live-activity/unregister', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.get('serverId' as never) as string | undefined;
+  if (!userId || serverId) return c.json({ error: 'unauthorized' }, 401);
+
+  const rawBody = await c.req.text().catch(() => '');
+  let body: { token?: unknown; tokenKind?: unknown; fencedOpIds?: unknown } = {};
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    body = parsed as { token?: unknown; tokenKind?: unknown; fencedOpIds?: unknown };
+  }
+
+  const hasToken = body.token !== undefined && body.token !== null;
+  const token = typeof body.token === 'string' ? body.token.trim().toLowerCase() : '';
+  if (hasToken && (!token || !isValidLiveActivityToken(token))) {
+    return c.json({ error: 'invalid_live_activity_token' }, 400);
+  }
+  const hasKind = body.tokenKind !== undefined && body.tokenKind !== null;
+  if (hasKind && !isLiveActivityTokenKind(body.tokenKind)) {
+    return c.json({ error: 'invalid_token_kind' }, 400);
+  }
+  const hasFencedOps = body.fencedOpIds !== undefined && body.fencedOpIds !== null;
+  let fencedOpIds: string[] = [];
+  if (hasFencedOps) {
+    const parsedOpIds = normalizeLiveActivityFencedOpIds(body.fencedOpIds);
+    if (!parsedOpIds || !token) {
+      return c.json({ error: !token ? 'token_required_for_fencing' : 'invalid_fenced_op_ids' }, 400);
+    }
+    fencedOpIds = parsedOpIds;
+  }
+
+  const conditions = ['user_id = $1'];
+  const params: unknown[] = [userId];
+  if (token) {
+    params.push(token);
+    conditions.push(`token = $${params.length}`);
+  }
+  if (hasKind && isLiveActivityTokenKind(body.tokenKind)) {
+    params.push(body.tokenKind);
+    conditions.push(`token_kind = $${params.length}`);
+  }
+
+  try {
+    await runInLiveActivityTx(c.env.DB, async (tx) => {
+      if (token) {
+        await tx.query(
+          `SELECT pg_advisory_xact_lock(hashtext('live_activity_token'), hashtext($1))`,
+          [`${userId}:${token}`],
+        );
+      }
+      await tx.execute(`DELETE FROM live_activity_tokens WHERE ${conditions.join(' AND ')}`, params);
+      if (fencedOpIds.length > 0 && token) {
+        const now = Date.now();
+        await tx.execute(
+          `DELETE FROM live_activity_token_fences WHERE fenced_at < $1`,
+          [now - LIVE_ACTIVITY_FENCE_TTL_MS],
+        );
+        const valueClauses = fencedOpIds
+          .map((_, idx) => `($1, $2, $${idx + 3}, $${fencedOpIds.length + 3})`)
+          .join(', ');
+        await tx.execute(
+          `INSERT INTO live_activity_token_fences (user_id, token, op_id, fenced_at)
+           VALUES ${valueClauses}
+           ON CONFLICT (user_id, token, op_id) DO UPDATE SET fenced_at = excluded.fenced_at`,
+          [userId, token, ...fencedOpIds, now],
+        );
+      }
+      return { ok: true };
+    });
+  } catch (err) {
+    logger.warn({ err, userId }, 'live_activity_tokens delete failed');
+    return c.json({ error: 'failed to unregister live activity token' }, 500);
+  }
+
+  clearLiveActivityPendingStartForUser(userId);
+
+  return c.json({ ok: true, ...(fencedOpIds.length > 0 ? { fencedOpIds } : {}) });
 });
 
 // POST /api/push/badge-reset — clear badge count when app opens
@@ -276,20 +940,18 @@ pushRoutes.post('/relay', async (c) => {
   }
 
   const body = await c.req.json<{
-    token: string;
-    platform: string;
-    title: string;
-    body: string;
+    kind?: string;
+    token?: string;
+    platform?: string;
+    title?: string;
+    body?: string;
     badge?: number;
     data?: Record<string, string>;
     type?: string;
+    mandatory?: boolean;
+    bundleId?: string;
+    liveActivityPayload?: LiveActivityApnsPayload;
   }>().catch(() => null);
-  if (!body?.token || !body?.platform || !body?.title) {
-    return c.json({ error: 'token, platform, title, body required' }, 400);
-  }
-  if (body.platform === PUSH_PLATFORM_IOS && !isValidApnsDeviceToken(body.token)) {
-    return c.json({ error: 'invalid_apns_device_token' }, 400);
-  }
 
   // This server can serve relay if it has any push credential configured.
   // (Used to require APNs only; relaxed when JPush was added so a relay
@@ -297,19 +959,79 @@ pushRoutes.post('/relay', async (c) => {
   const hasApns = !!(c.env.APNS_KEY && c.env.APNS_KEY_ID && c.env.APNS_TEAM_ID);
   const hasFcm = !!c.env.FCM_SERVICE_ACCOUNT_JSON?.trim();
   const hasJpush = !!(c.env.JPUSH_APP_KEY && c.env.JPUSH_MASTER_SECRET);
+
+  if (body?.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!isValidLiveActivityToken(rawToken)) {
+      return c.json({ error: 'invalid_live_activity_token' }, 400);
+    }
+    const validBundleId = normalizeAndValidateLiveActivityBundleId(body.bundleId, c.env.APNS_BUNDLE_ID);
+    if (!validBundleId) {
+      return c.json({ error: 'invalid_bundle_id' }, 400);
+    }
+    const aps = body.liveActivityPayload?.aps;
+    const hasStartAlert = aps?.event !== 'start'
+      || Boolean(
+        aps.alert
+        && typeof aps.alert === 'object'
+        && (
+          (typeof aps.alert.title === 'string' && aps.alert.title.trim().length > 0)
+          || (typeof aps.alert.body === 'string' && aps.alert.body.trim().length > 0)
+        ),
+      );
+    if (
+      !aps
+      || typeof aps !== 'object'
+      || (aps.event !== 'start' && aps.event !== 'update' && aps.event !== 'end')
+      || !aps['content-state']
+      || typeof aps['content-state'] !== 'object'
+      || !hasStartAlert
+    ) {
+      return c.json({ error: 'invalid_live_activity_payload' }, 400);
+    }
+    if (!hasApns && !hasFcm && !hasJpush) {
+      return c.json({ error: 'push relay not available on this server' }, 503);
+    }
+    if (!hasApns) {
+      return c.json({ error: `unsupported platform or credential missing: ${PUSH_RELAY_KIND_LIVE_ACTIVITY}` }, 400);
+    }
+    try {
+      await sendApnsLiveActivity(rawToken.toLowerCase(), validBundleId, body.liveActivityPayload!, c.env);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const unregistered = err instanceof PushError && err.unregistered;
+      logger.warn(
+        { err, kind: PUSH_RELAY_KIND_LIVE_ACTIVITY, token: rawToken.slice(0, 10) + '...', unregistered },
+        'Live Activity push relay failed',
+      );
+      return c.json({ error: msg, unregistered }, unregistered ? 410 : 502);
+    }
+  }
+
+  if (!body?.token || !body?.platform || !body?.title) {
+    return c.json({ error: 'token, platform, title, body required' }, 400);
+  }
+  if (body.platform === PUSH_PLATFORM_IOS && !isValidApnsDeviceToken(body.token)) {
+    return c.json({ error: 'invalid_apns_device_token' }, 400);
+  }
+
   if (!hasApns && !hasFcm && !hasJpush) {
     return c.json({ error: 'push relay not available on this server' }, 503);
   }
 
   try {
-    const relayType = isPushNotificationType(body.type) ? body.type : undefined;
+    const relayType = isPushNotificationType(body.type)
+      ? body.type
+      : (body.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND ? PUSH_NOTIFICATION_TYPE_DEVICE_BIND : undefined);
     const relayPayload: PushPayload = {
       userId: '',
       title: body.title,
-      body: body.body,
+      body: body.body ?? '',
       badge: body.badge,
       data: body.data,
       type: relayType,
+      mandatory: body.mandatory === true || relayType === PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
     };
     if (body.platform === PUSH_PLATFORM_IOS && hasApns) {
       await sendApns(body.token, relayPayload, c.env);
@@ -342,32 +1064,56 @@ export interface PushPayload {
   badge?: number;
   data?: Record<string, string>;
   type?: PushNotificationType;
+  /** Mandatory security alerts bypass all user notification type and server-mute preferences. */
+  mandatory?: boolean;
   serverId?: string;
   eventId?: string;
   suppressMobilePush?: boolean;
+  suppressTokenPush?: boolean;
+  suppressStreamPush?: boolean;
   suppressDesktopPush?: boolean;
+  preserveIosTokenPushOnMobileForeground?: boolean;
 }
 
-async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
+export async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
   // Only needed when user.push_enabled_server_ids is null (auto-default enables
   // push iff the user has exactly one accessible server). Fetch at most 2 distinct
   // IDs per side instead of loading full server rows and 5,000+ controlled hosts.
+  const fullServersQuery = isEffectiveTeamMembershipPluginActive()
+    ? (async () => {
+        const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+        return db.query<{ id: string }>(
+          `SELECT id FROM (
+             SELECT s.id
+               FROM servers s
+              WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+             UNION
+             SELECT s.id
+               FROM servers s
+               JOIN machine_groups mg ON mg.server_id = s.id
+              WHERE mg.team_id = ANY($3::text[]) AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+           ) AS accessible_full
+           LIMIT 2`,
+          [userId, NODE_ROLE.CONTROLLED, allTeamIds],
+        );
+      })()
+    : db.query<{ id: string }>(
+        `SELECT id FROM (
+           SELECT s.id
+             FROM servers s
+            WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+           UNION
+           SELECT s.id
+             FROM servers s
+             JOIN machine_groups mg ON mg.server_id = s.id
+             JOIN team_members tm ON tm.team_id = mg.team_id
+            WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+         ) AS accessible_full
+         LIMIT 2`,
+        [userId, NODE_ROLE.CONTROLLED],
+      );
   const [fullServerRows, controlledMachines] = await Promise.all([
-    db.query<{ id: string }>(
-      `SELECT id FROM (
-         SELECT s.id
-           FROM servers s
-          WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
-         UNION
-         SELECT s.id
-           FROM servers s
-           JOIN machine_groups mg ON mg.server_id = s.id
-           JOIN team_members tm ON tm.team_id = mg.team_id
-          WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
-       ) AS accessible_full
-       LIMIT 2`,
-      [userId, NODE_ROLE.CONTROLLED],
-    ),
+    fullServersQuery,
     listAccessibleControlledMachines(db, userId, Date.now(), 2),
   ]);
   const ids = new Set<string>();
@@ -378,10 +1124,17 @@ async function getAccessiblePushServerIds(db: Database, userId: string): Promise
 
 function resolvePushEventId(payload: PushPayload, targetServerId: string | null): string {
   const explicit = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
-  if (explicit) return explicit;
+  if (explicit) {
+    return Buffer.byteLength(explicit, 'utf8') <= 128
+      ? explicit
+      : `evt_${sha256Hex(explicit).slice(0, 32)}`;
+  }
   const scope = payload.data?.session ?? payload.data?.taskId ?? '';
   const eventType = payload.data?.type ?? payload.type ?? 'push';
-  return `${eventType}:${targetServerId ?? ''}:${scope}:${payload.title}:${payload.body}`;
+  const raw = `${eventType}:${targetServerId ?? ''}:${scope}:${payload.title}:${payload.body}`;
+  return Buffer.byteLength(raw, 'utf8') <= 128
+    ? raw
+    : `evt_${sha256Hex(raw).slice(0, 32)}`;
 }
 
 /**
@@ -390,7 +1143,14 @@ function resolvePushEventId(payload: PushPayload, targetServerId: string | null)
  */
 export async function dispatchPush(payload: PushPayload, env: Env): Promise<void>;
 export async function dispatchPush(payload: PushPayload, db: Database, env?: Env): Promise<void>;
-export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database, maybeEnv?: Env): Promise<void> {
+export async function dispatchPush(
+  payload: PushPayload,
+  envOrDb: Env | Database,
+  maybeEnv?: Env,
+  hubOverrides?: {
+    globalHub?: typeof globalTaskHub;
+  },
+): Promise<void> {
   let db: Database;
   let env: Env;
 
@@ -401,6 +1161,7 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     db = envOrDb as Database;
     env = maybeEnv!;
   }
+  const taskHub = hubOverrides?.globalHub ?? globalTaskHub;
 
   const targetServerId = resolvePushPayloadServerId(payload);
 
@@ -408,6 +1169,7 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     user_status?: string | null;
     push_enabled_server_ids?: string[] | null;
     push_notification_types?: string[] | null;
+    has_live_activity_tokens?: boolean | null;
     token: string | null;
     platform: string | null;
     notification_types?: string[] | null;
@@ -417,6 +1179,7 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
       user_status?: string | null;
       push_enabled_server_ids?: string[] | null;
       push_notification_types?: string[] | null;
+      has_live_activity_tokens?: boolean | null;
       token: string | null;
       platform: string | null;
       notification_types?: string[] | null;
@@ -425,12 +1188,14 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
       `SELECT usr.status AS user_status,
               usr.push_enabled_server_ids,
               usr.push_notification_types,
+              EXISTS (SELECT 1 FROM live_activity_tokens la WHERE la.user_id = usr.id) AS has_live_activity_tokens,
               t.token,
               t.platform,
               t.notification_types
          FROM users usr
          LEFT JOIN push_tokens t ON t.user_id = usr.id
-        WHERE usr.id = $1 AND usr.status = '${USER_STATUS.ACTIVE}'`,
+        WHERE usr.id = $1 AND usr.status = '${USER_STATUS.ACTIVE}'
+        ORDER BY t.created_at DESC NULLS LAST, t.token ASC`,
       [payload.userId],
     );
   } catch (err) {
@@ -446,6 +1211,7 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
       user_status?: string | null;
       push_enabled_server_ids?: string[] | null;
       push_notification_types?: string[] | null;
+      has_live_activity_tokens?: boolean | null;
       token: string;
       platform: string;
       notification_types?: string[] | null;
@@ -453,26 +1219,30 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
   );
 
   const rawEnabledServerIds = rows[0].push_enabled_server_ids;
-  const userNotificationTypes: readonly string[] | null = tokens.length > 0
-    ? (Array.isArray(rows[0].push_notification_types) ? rows[0].push_notification_types : null)
-    : (Array.isArray(rows[0].push_notification_types) ? rows[0].push_notification_types : DEFAULT_PUSH_NOTIFICATION_TYPES);
+  const effectiveGlobalTypes = resolveEffectiveUserPushTypes(
+    rows[0].push_notification_types,
+    tokens[0]?.notification_types,
+  );
 
-  const matchingTokens = tokens.filter((t) => {
-    if (!payload.type) return true;
-    const allowed = Array.isArray(t.notification_types)
-      ? t.notification_types
-      : (DEFAULT_PUSH_NOTIFICATION_TYPES as readonly string[]);
-    return allowed.includes(payload.type);
-  });
+  const mandatory = isMandatorySecurityPush(payload);
+  const globalAllowed = mandatory || isPushTypeAllowedForPayload(effectiveGlobalTypes, payload);
+  const matchingTokens = globalAllowed ? tokens : [];
+  const desktopAllowed = globalAllowed;
+  const streamAllowed = globalAllowed;
 
-  const desktopAllowed = userNotificationTypes !== null
-    ? (!payload.type || userNotificationTypes.includes(payload.type))
-    : (matchingTokens.length > 0 || !payload.type);
+  const hasLiveActivityTokens = Boolean(rows[0].has_live_activity_tokens);
+  const wantsDesktop = desktopAllowed && !payload.suppressDesktopPush;
+  const wantsTokenMobile = matchingTokens.length > 0 && !payload.suppressMobilePush && !payload.suppressTokenPush;
+  const wantsStreamMobile = streamAllowed && (
+    payload.suppressStreamPush === false
+      ? true
+      : (!payload.suppressMobilePush && !payload.suppressStreamPush)
+  );
+  const wantsLiveActivity = hasLiveActivityTokens && !payload.suppressMobilePush && !payload.suppressTokenPush;
 
-  if (matchingTokens.length === 0 && !desktopAllowed) return;
-  if ((matchingTokens.length === 0 || payload.suppressMobilePush) && (!desktopAllowed || payload.suppressDesktopPush)) return;
+  if (!wantsDesktop && !wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  if (targetServerId && !shouldBypassServerPushMute(payload.type)) {
+  if (!mandatory && targetServerId && !shouldBypassServerPushMute(payload.type, payload.mandatory)) {
     if (Array.isArray(rawEnabledServerIds)) {
       if (!isPushEnabledForServer(rawEnabledServerIds, targetServerId, [])) return;
     } else {
@@ -481,10 +1251,12 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     }
   }
 
-  if (desktopAllowed && !payload.suppressDesktopPush) {
-    await globalTaskHub.notifyPushNotification(db, {
+  const eventId = resolvePushEventId(payload, targetServerId);
+
+  if (wantsDesktop) {
+    await taskHub.notifyPushNotification(db, {
       userId: payload.userId,
-      eventId: resolvePushEventId(payload, targetServerId),
+      eventId,
       title: payload.title,
       body: payload.body,
       ...(payload.type ? { notificationType: payload.type } : {}),
@@ -498,20 +1270,113 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     });
   }
 
-  if (matchingTokens.length === 0 || payload.suppressMobilePush) return;
+  if (!wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  // Atomically increment badge count and read the new value
-  let badgeCount = 1;
-  try {
-    const rows = await db.query<{ badge_count: number }>(
-      'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
-      [payload.userId],
-    );
-    if (rows.length > 0) badgeCount = rows[0].badge_count;
-  } catch (err) {
-    logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
+  let effectivePayload = payload;
+  if (payload.data?.type === 'ask.question') {
+    const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
+    const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
+    if (serverOrigin) {
+      nextData.serverOrigin = serverOrigin;
+    }
+    const signingKey = typeof env.JWT_SIGNING_KEY === 'string' ? env.JWT_SIGNING_KEY.trim() : '';
+    const sid = targetServerId ?? nextData.serverId ?? '';
+    const ses = nextData.session ?? '';
+    const tid = nextData.toolUseId ?? '';
+    if (signingKey && sid && ses && tid && serverOrigin && !nextData.replyAuth) {
+      nextData.replyAuth = signPushReplyBinding(signingKey, {
+        userId: payload.userId,
+        serverId: sid,
+        session: ses,
+        toolUseId: tid,
+        serverOrigin,
+      });
+    }
+    if (!nextData.userId || !nextData.serverOrigin || !nextData.toolUseId || !nextData.replyAuth) {
+      delete nextData.interactive;
+      delete nextData.recommendedAnswer;
+      delete nextData.recommendedLabel;
+    }
+    effectivePayload = { ...payload, data: nextData };
   }
-  payload.badge = badgeCount;
+
+  let suppressIosTokenPush = false;
+  if (wantsLiveActivity) {
+    const tokenNotificationTypeLists = [effectiveGlobalTypes];
+    const alertAllowed = mandatory || isPushTypeAllowedForUserAndTokens(
+      rows[0].push_notification_types,
+      tokenNotificationTypeLists,
+      effectivePayload,
+    );
+    const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim());
+    const laResult = await dispatchLiveActivityForPushEvent(
+      db,
+      env,
+      {
+        userId: effectivePayload.userId,
+        serverId: targetServerId ?? undefined,
+        type: effectivePayload.type,
+        title: effectivePayload.title,
+        body: effectivePayload.body,
+        data: effectivePayload.data,
+        tokenNotificationTypeLists,
+        attachAlert: laAttachAlert,
+      },
+      { sendApnsLiveActivity, relayLiveActivityPush },
+    ).catch((err) => {
+      logger.warn({ err, userId: effectivePayload.userId }, 'Live Activity push dispatch failed');
+      return { dispatched: 0, alertDelivered: false };
+    });
+    // Synthetic ActivityKit `start` alerts sent when attachAlert=false do not deliver the
+    // original event alert, so regular iOS APNs fallback must only be suppressed when an
+    // attention alert was actually requested and delivered (unless foreground mobile needs
+    // the full APNs payload + categoryIdentifier for the Dynamic Island HUD).
+    suppressIosTokenPush =
+      !mandatory
+      && laAttachAlert
+      && laResult?.alertDelivered === true
+      && !payload.preserveIosTokenPushOnMobileForeground;
+  }
+
+  const tokensToDispatch = suppressIosTokenPush
+    ? matchingTokens.filter((t) => t.platform !== PUSH_PLATFORM_IOS)
+    : matchingTokens;
+
+  // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush)
+  // that will actually be dispatched. SSE-only clients and suppressed iOS banners (when Live Activity
+  // already delivered aps.alert) must not inflate badge_count or trigger spurious DB writes.
+  let badgeCount: number | undefined;
+  if (wantsTokenMobile && tokensToDispatch.length > 0) {
+    badgeCount = 1;
+    try {
+      const badgeRows = await db.query<{ badge_count: number }>(
+        'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
+        [payload.userId],
+      );
+      if (badgeRows.length > 0) badgeCount = badgeRows[0].badge_count;
+    } catch (err) {
+      logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
+    }
+    payload.badge = badgeCount;
+    effectivePayload = { ...effectivePayload, badge: badgeCount };
+  }
+
+  if (wantsStreamMobile) {
+    await taskHub.notifyPushStream(db, {
+      userId: effectivePayload.userId,
+      eventId,
+      title: effectivePayload.title,
+      body: effectivePayload.body,
+      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
+      ...(badgeCount != null ? { badge: badgeCount } : {}),
+      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
+      ts: Date.now(),
+    }).catch((err) => {
+      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
+    });
+  }
+
+  if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
@@ -524,17 +1389,17 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
   const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
 
-  for (const { token, platform } of matchingTokens) {
+  for (const { token, platform } of tokensToDispatch) {
     try {
       if (relayUrl) {
         // Self-hosted: relay through central server
-        await relayPush(relayUrl, token, platform, payload, relayClientSecret);
+        await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
       } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
-        await sendApns(token, payload, env);
+        await sendApns(token, effectivePayload, env);
       } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
-        await sendFcm(token, payload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+        await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
       } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
-        await sendJpush(token, payload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+        await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
       }
     } catch (err) {
       logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
@@ -542,6 +1407,32 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
         await db.execute('DELETE FROM push_tokens WHERE token = $1', [token]).catch(() => {});
       }
     }
+  }
+}
+
+async function postToPushRelay(
+  relayBaseUrl: string,
+  body: Record<string, unknown>,
+  relaySecret?: string,
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const normalizedBase = relayBaseUrl.replace(/\/+$/, '');
+  const init: RequestInit = {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  };
+  if (relaySecret) {
+    headers.Authorization = `Bearer ${relaySecret}`;
+    init.redirect = 'error';
+  }
+  const res = await fetch(`${normalizedBase}/api/push/relay`, init);
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    const unregistered = res.status === 410;
+    throw new PushError(`Relay ${res.status}: ${text}`, unregistered);
   }
 }
 
@@ -553,12 +1444,9 @@ async function relayPush(
   payload: PushPayload,
   relaySecret?: string,
 ): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const normalizedBase = relayBaseUrl.replace(/\/+$/, '');
-  const init: RequestInit = {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+  await postToPushRelay(
+    relayBaseUrl,
+    {
       token,
       platform,
       title: payload.title,
@@ -566,20 +1454,30 @@ async function relayPush(
       badge: payload.badge,
       data: payload.data,
       type: payload.type,
-    }),
-    signal: AbortSignal.timeout(10_000),
-  };
-  if (relaySecret) {
-    headers.Authorization = `Bearer ${relaySecret}`;
-    init.redirect = 'error';
-  }
-  const res = await fetch(`${normalizedBase}/api/push/relay`, init);
+      ...(payload.mandatory ? { mandatory: true } : {}),
+    },
+    relaySecret,
+  );
+}
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    const unregistered = res.status === 410;
-    throw new PushError(`Relay ${res.status}: ${body}`, unregistered);
-  }
+/** Relay ActivityKit Live Activity APNs payload through a central server. */
+export async function relayLiveActivityPush(
+  relayBaseUrl: string,
+  token: string,
+  bundleId: string,
+  liveActivityPayload: LiveActivityApnsPayload,
+  relaySecret?: string,
+): Promise<void> {
+  await postToPushRelay(
+    relayBaseUrl,
+    {
+      kind: PUSH_RELAY_KIND_LIVE_ACTIVITY,
+      token,
+      bundleId,
+      liveActivityPayload,
+    },
+    relaySecret,
+  );
 }
 
 export class PushError extends Error {
@@ -616,6 +1514,525 @@ async function getApnsJwt(env: Env): Promise<string> {
   return jwt;
 }
 
+function apnsPayloadSize(obj: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(obj), 'utf8');
+}
+
+function truncateUtf8ByPrefix(value: string, maxChars: number, suffix = '…'): string {
+  const chars = Array.from(value);
+  if (chars.length <= maxChars) return value;
+  if (maxChars <= 0) return '';
+  if (maxChars <= suffix.length) return chars.slice(0, maxChars).join('');
+  return chars.slice(0, maxChars - suffix.length).join('') + suffix;
+}
+
+function fitStringFieldToApnsBudget(
+  buildCandidate: (str: string) => Record<string, unknown>,
+  raw: string,
+  maxBytes: number,
+  suffix = '…',
+): string {
+  const chars = Array.from(raw);
+  let lo = 0;
+  let hi = chars.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidateStr = mid === chars.length ? raw : truncateUtf8ByPrefix(raw, mid, suffix);
+    if (apnsPayloadSize(buildCandidate(candidateStr)) <= maxBytes) {
+      best = candidateStr;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/** Build APNs JSON payload guaranteed <= 4096 UTF-8 bytes; exported for unit tests. */
+export function buildApnsPayload(payload: PushPayload): Record<string, unknown> {
+  const isAskQuestion =
+    payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    || payload.data?.type === 'ask.question';
+  const isTimeSensitive = isAskQuestion || isMandatorySecurityPush(payload);
+  const rawData: Record<string, string> = { ...(payload.data ?? {}) };
+  const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
+
+  const assemble = (
+    title: string,
+    body: string,
+    data: Record<string, string>,
+    category?: string,
+  ): Record<string, unknown> => ({
+    aps: {
+      alert: { title, body },
+      sound: 'default',
+      badge: payload.badge ?? 1,
+      'mutable-content': 1,
+      ...(category ? { category } : {}),
+      ...(isTimeSensitive ? { 'interruption-level': 'time-sensitive' } : {}),
+    },
+    ...data,
+  });
+
+  const currentCategory = (data: Record<string, string>): string | undefined => {
+    if (!isAskQuestion || !hasToolUseId || data.interactive !== '1') return undefined;
+    const hasRec = typeof data.recommendedAnswer === 'string' && data.recommendedAnswer.trim().length > 0;
+    return hasRec ? APNS_CATEGORY_ASK_QUESTION : APNS_CATEGORY_ASK_QUESTION_REPLY;
+  };
+
+  let title = payload.title;
+  let body = payload.body;
+  let candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 1: Drop recommendedLabel and its "\n推荐: ..." body suffix before shrinking recommendedAnswer or identity fields.
+  const recLabel = rawData.recommendedLabel;
+  if (recLabel) {
+    delete rawData.recommendedLabel;
+    const suffix = `\n推荐: ${recLabel}`;
+    if (body.endsWith(suffix)) {
+      body = body.slice(0, body.length - suffix.length);
+    }
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 2: Shrink alert body while preserving full interactive identity & recommendedAnswer (if at least 40 chars of body still fit).
+  const bodyMinChars = Math.min(Array.from(body).length, 40);
+  const fittedBodyWithRec = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  if (Array.from(fittedBodyWithRec).length >= bodyMinChars && apnsPayloadSize(assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData))) <= APNS_MAX_PAYLOAD_BYTES) {
+    return assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData));
+  }
+
+  // Step 3: Drop recommendedAnswer & downgrade category to reply-only.
+  if (rawData.recommendedAnswer) {
+    delete rawData.recommendedAnswer;
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 4: Shrink alert body, then title, preserving full identity fields (toolUseId, userId, serverId, session, replyAuth).
+  body = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  title = fitStringFieldToApnsBudget(
+    (t) => assemble(t, body, rawData, currentCategory(rawData)),
+    title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 5: Identity or extra metadata alone exceeded 4096 bytes — rebuild a fresh minimal
+  // tap-to-open notification preserving only intact routing fields that still fit whole.
+  const fallbackData: Record<string, string> = {};
+  for (const key of ['type', 'serverId', 'session', 'serverName'] as const) {
+    const val = rawData[key];
+    if (typeof val === 'string' && val.length > 0) {
+      const next = { ...fallbackData, [key]: val };
+      if (apnsPayloadSize(assemble('', '', next)) <= APNS_MAX_PAYLOAD_BYTES) {
+        fallbackData[key] = val;
+      }
+    }
+  }
+  const fallbackTitle = fitStringFieldToApnsBudget(
+    (t) => assemble(t, '', fallbackData),
+    payload.title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const fallbackBody = fitStringFieldToApnsBudget(
+    (b) => assemble(fallbackTitle, b, fallbackData),
+    payload.body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const finalPayload = assemble(fallbackTitle, fallbackBody, fallbackData);
+  if (apnsPayloadSize(finalPayload) <= APNS_MAX_PAYLOAD_BYTES) {
+    return finalPayload;
+  }
+  const minimal = assemble('', '', {});
+  if (apnsPayloadSize(minimal) <= APNS_MAX_PAYLOAD_BYTES) {
+    return minimal;
+  }
+  return { aps: { alert: { title: '', body: '' }, sound: 'default' } };
+}
+
+function sanitizeLiveActivityContentState(state: LiveActivityContentState): LiveActivityContentState {
+  const runningCount = Math.max(0, Math.floor(Number(state.runningCount) || 0));
+  const waitingCount = Math.max(0, Math.floor(Number(state.waitingCount) || 0));
+  const rawTotal = state.totalCount !== undefined ? Math.max(0, Math.floor(Number(state.totalCount) || 0)) : undefined;
+  const completedCount = normalizeLiveActivityCount(state.completedCount);
+  const activeLabel = typeof state.activeLabel === 'string' && state.activeLabel.trim()
+    ? state.activeLabel.trim().slice(0, MAX_LIVE_ACTIVITY_LABEL_LENGTH)
+    : undefined;
+  const urgentPrompt = typeof state.urgentPrompt === 'string' && state.urgentPrompt.trim()
+    ? state.urgentPrompt.replace(/\s+/g, ' ').trim().slice(0, MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH)
+    : undefined;
+  const locale = typeof state.locale === 'string' && state.locale.trim()
+    ? state.locale.trim().slice(0, 32)
+    : undefined;
+  const activeItems = Array.isArray(state.activeItems)
+    ? state.activeItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS).map(sanitizeLiveActivityItem)
+    : undefined;
+  const rawFeaturedIndex =
+    typeof state.featuredIndex === 'number'
+    && Number.isFinite(state.featuredIndex)
+    && state.featuredIndex >= 0
+      ? Math.floor(state.featuredIndex)
+      : undefined;
+  const featuredIndex = rawFeaturedIndex !== undefined
+    ? (activeItems && activeItems.length > 0 ? rawFeaturedIndex % activeItems.length : rawFeaturedIndex)
+    : undefined;
+  const updatedAt = typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt) && state.updatedAt > 0
+    ? Math.floor(state.updatedAt)
+    : Date.now();
+  return {
+    runningCount,
+    ...(rawTotal !== undefined ? { totalCount: Math.max(rawTotal, runningCount) } : {}),
+    waitingCount,
+    ...(completedCount !== undefined ? { completedCount } : {}),
+    ...(activeLabel ? { activeLabel } : {}),
+    ...(urgentPrompt ? { urgentPrompt } : {}),
+    ...(locale ? { locale } : {}),
+    ...(featuredIndex !== undefined ? { featuredIndex } : {}),
+    ...(activeItems ? { activeItems } : {}),
+    updatedAt,
+  };
+}
+
+/** Build ActivityKit APNs JSON payload guaranteed <= 4096 UTF-8 bytes; exported for unit tests. */
+export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): LiveActivityApnsPayload {
+  const rawAps = payload.aps;
+  const state = sanitizeLiveActivityContentState(rawAps['content-state']);
+  const timestamp = typeof rawAps.timestamp === 'number' && Number.isFinite(rawAps.timestamp)
+    ? Math.floor(rawAps.timestamp)
+    : Math.floor(Date.now() / 1000);
+  const staleDate = typeof rawAps['stale-date'] === 'number' && Number.isFinite(rawAps['stale-date'])
+    ? Math.floor(rawAps['stale-date'])
+    : undefined;
+  const dismissalDate = typeof rawAps['dismissal-date'] === 'number' && Number.isFinite(rawAps['dismissal-date'])
+    ? Math.floor(rawAps['dismissal-date'])
+    : undefined;
+  const rawAlert = rawAps.alert && typeof rawAps.alert === 'object' && typeof rawAps.alert.title === 'string'
+    ? {
+        title: rawAps.alert.title,
+        body: typeof rawAps.alert.body === 'string' ? rawAps.alert.body : '',
+        ...(typeof rawAps.alert.sound === 'string' && rawAps.alert.sound ? { sound: rawAps.alert.sound } : {}),
+      }
+    : undefined;
+  const alert = rawAps.event === 'start'
+    ? (rawAlert && (rawAlert.title.trim() || rawAlert.body.trim())
+        ? rawAlert
+        : {
+            title: state.activeLabel || 'IM.codes',
+            body: state.urgentPrompt || 'Session active',
+          })
+    : rawAlert;
+
+  const assemble = (
+    nextState: LiveActivityContentState,
+    nextAlert?: LiveActivityApnsPayload['aps']['alert'],
+    includeAttributes = true,
+  ): LiveActivityApnsPayload => ({
+    aps: {
+      timestamp,
+      event: rawAps.event,
+      'content-state': nextState,
+      ...(staleDate !== undefined ? { 'stale-date': staleDate } : {}),
+      ...(dismissalDate !== undefined ? { 'dismissal-date': dismissalDate } : {}),
+      ...(includeAttributes && rawAps.event === 'start'
+        ? {
+            'attributes-type': rawAps['attributes-type'] || LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+            attributes: rawAps.attributes ?? { startedAt: state.updatedAt },
+          }
+        : {}),
+      ...(nextAlert ? { alert: nextAlert } : {}),
+    },
+  });
+
+  const fits = (cand: LiveActivityApnsPayload) => apnsPayloadSize(cand as unknown as Record<string, unknown>) <= APNS_MAX_PAYLOAD_BYTES;
+
+  let workingState: LiveActivityContentState = {
+    ...state,
+    ...(state.activeItems ? { activeItems: state.activeItems.map((item) => ({ ...item })) } : {}),
+  };
+  let workingAlert = alert ? { ...alert } : undefined;
+  let candidate = assemble(workingState, workingAlert);
+  if (fits(candidate)) return candidate;
+
+  // Step 1: Drop or shrink detail strings across activeItems (tail first).
+  if (workingState.activeItems) {
+    for (let i = workingState.activeItems.length - 1; i >= 0; i -= 1) {
+      const item = workingState.activeItems[i]!;
+      if (item.detail) {
+        const fittedDetail = fitStringFieldToApnsBudget(
+          (d) => {
+            const copyItems = workingState.activeItems!.map((entry, idx) => (idx === i ? { ...entry, ...(d ? { detail: d } : {}) } : entry));
+            if (!d) delete copyItems[i]!.detail;
+            return assemble({ ...workingState, activeItems: copyItems }, workingAlert) as unknown as Record<string, unknown>;
+          },
+          item.detail,
+          APNS_MAX_PAYLOAD_BYTES,
+        );
+        if (fittedDetail) {
+          item.detail = fittedDetail;
+        } else {
+          delete item.detail;
+        }
+        candidate = assemble(workingState, workingAlert);
+        if (fits(candidate)) return candidate;
+      }
+    }
+  }
+
+  // Step 2: Shrink or drop urgentPrompt.
+  if (workingState.urgentPrompt) {
+    const fittedPrompt = fitStringFieldToApnsBudget(
+      (p) => {
+        const next = { ...workingState, ...(p ? { urgentPrompt: p } : {}) };
+        if (!p) delete next.urgentPrompt;
+        return assemble(next, workingAlert) as unknown as Record<string, unknown>;
+      },
+      workingState.urgentPrompt,
+      APNS_MAX_PAYLOAD_BYTES,
+    );
+    if (fittedPrompt) {
+      workingState.urgentPrompt = fittedPrompt;
+    } else {
+      delete workingState.urgentPrompt;
+    }
+    candidate = assemble(workingState, workingAlert);
+    if (fits(candidate)) return candidate;
+  }
+
+  // Step 3: Truncate serverName strings across activeItems (tail first) without ever deleting them;
+  // if shrinking to the minimum floor still overflows 4096 bytes, Step 4 pops tail items so every
+  // retained item preserves a non-empty (truncated) serverName.
+  const MIN_SERVER_NAME_CHARS = 6;
+  if (workingState.activeItems) {
+    for (let i = workingState.activeItems.length - 1; i >= 0; i -= 1) {
+      const item = workingState.activeItems[i]!;
+      if (item.serverName) {
+        const chars = Array.from(item.serverName);
+        const minChars = Math.min(chars.length, MIN_SERVER_NAME_CHARS);
+        const minServerName = chars.length <= minChars
+          ? item.serverName
+          : truncateUtf8ByPrefix(item.serverName, minChars);
+        const fittedServerName = fitStringFieldToApnsBudget(
+          (s) => {
+            const copyItems = workingState.activeItems!.map((entry, idx) => (idx === i ? { ...entry, serverName: s } : entry));
+            return assemble({ ...workingState, activeItems: copyItems }, workingAlert) as unknown as Record<string, unknown>;
+          },
+          item.serverName,
+          APNS_MAX_PAYLOAD_BYTES,
+        );
+        if (fittedServerName && Array.from(fittedServerName).length >= minChars) {
+          item.serverName = fittedServerName;
+          candidate = assemble(workingState, workingAlert);
+          if (fits(candidate)) return candidate;
+        } else {
+          item.serverName = minServerName;
+          candidate = assemble(workingState, workingAlert);
+          if (fits(candidate)) return candidate;
+        }
+      }
+    }
+  }
+
+  // Step 4: Trim tail activeItems (keeping highest-priority items at the front).
+  if (workingState.activeItems) {
+    while (workingState.activeItems.length > 0 && !fits(assemble(workingState, workingAlert))) {
+      workingState.activeItems.pop();
+    }
+    if (workingState.activeItems.length === 0) {
+      delete workingState.activeItems;
+      delete workingState.featuredIndex;
+    } else if (workingState.featuredIndex !== undefined) {
+      workingState.featuredIndex = workingState.featuredIndex % workingState.activeItems.length;
+    }
+    candidate = assemble(workingState, workingAlert);
+    if (fits(candidate)) return candidate;
+  }
+
+  // Step 5: Shrink activeLabel, then alert.body, then alert.title.
+  if (workingState.activeLabel) {
+    const fittedLabel = fitStringFieldToApnsBudget(
+      (l) => {
+        const next = { ...workingState, ...(l ? { activeLabel: l } : {}) };
+        if (!l) delete next.activeLabel;
+        return assemble(next, workingAlert) as unknown as Record<string, unknown>;
+      },
+      workingState.activeLabel,
+      APNS_MAX_PAYLOAD_BYTES,
+    );
+    if (fittedLabel) {
+      workingState.activeLabel = fittedLabel;
+    } else {
+      delete workingState.activeLabel;
+    }
+    candidate = assemble(workingState, workingAlert);
+    if (fits(candidate)) return candidate;
+  }
+
+  if (workingAlert) {
+    if (workingAlert.body) {
+      workingAlert.body = fitStringFieldToApnsBudget(
+        (b) => assemble(workingState, { ...workingAlert!, body: b }) as unknown as Record<string, unknown>,
+        workingAlert.body,
+        APNS_MAX_PAYLOAD_BYTES,
+      );
+      candidate = assemble(workingState, workingAlert);
+      if (fits(candidate)) return candidate;
+    }
+    if (workingAlert.title) {
+      workingAlert.title = fitStringFieldToApnsBudget(
+        (t) => assemble(workingState, { ...workingAlert!, title: t }) as unknown as Record<string, unknown>,
+        workingAlert.title,
+        APNS_MAX_PAYLOAD_BYTES,
+      );
+      candidate = assemble(workingState, workingAlert);
+      if (fits(candidate)) return candidate;
+    }
+  }
+
+  // Step 6: Minimal guaranteed-budget fallback.
+  // Push-to-Start requires attributes-type, attributes, AND alert; keep all three intact.
+  const minimalState: LiveActivityContentState = {
+    runningCount: workingState.runningCount,
+    waitingCount: workingState.waitingCount,
+    ...(workingState.totalCount !== undefined ? { totalCount: workingState.totalCount } : {}),
+    ...(workingState.completedCount !== undefined ? { completedCount: workingState.completedCount } : {}),
+    updatedAt: workingState.updatedAt,
+  };
+  const minimalWithAlert = assemble(minimalState, workingAlert, true);
+  if (fits(minimalWithAlert)) return minimalWithAlert;
+  if (rawAps.event === 'start') {
+    const fallbackAlert = {
+      title: fitStringFieldToApnsBudget(
+        (t) => assemble(minimalState, { title: t || 'IM.codes', body: '' }, true) as unknown as Record<string, unknown>,
+        workingAlert?.title || 'IM.codes',
+        APNS_MAX_PAYLOAD_BYTES,
+      ) || 'IM.codes',
+      body: '',
+    };
+    const fittedStart = assemble(minimalState, fallbackAlert, true);
+    if (fits(fittedStart)) return fittedStart;
+  }
+  return assemble(minimalState, undefined, rawAps.event === 'start');
+}
+
+const DEFAULT_APNS_HTTP2_TIMEOUT_MS = 10_000;
+let apnsHttp2TimeoutMs = DEFAULT_APNS_HTTP2_TIMEOUT_MS;
+
+export function setApnsHttp2TimeoutMsForTesting(ms: number): void {
+  apnsHttp2TimeoutMs = Math.max(5, ms);
+}
+
+/** Send APNs HTTP/2 request to a single host with caller-supplied headers and JSON body. */
+async function sendApnsRawToHost(
+  host: string,
+  deviceToken: string,
+  jwt: string,
+  headers: {
+    topic: string;
+    pushType: string;
+    priority: '5' | '10';
+  },
+  jsonBody: string,
+): Promise<{ status: number; body: string }> {
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('APNs payload exceeds 4096-byte budget', false);
+  }
+  const { connect } = await import('node:http2');
+
+  return new Promise((resolve, reject) => {
+    const client = connect(`https://${host}`);
+    let req: ReturnType<typeof client.request> | null = null;
+    let settled = false;
+    let status = 0;
+    let data = '';
+
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req?.close?.(); } catch { /* ignore */ }
+      try { client.close(); } catch { /* ignore */ }
+      try { (client as { destroy?: () => void }).destroy?.(); } catch { /* ignore */ }
+      cb();
+    };
+
+    const timer = setTimeout(() => {
+      finish(() => reject(new PushError(`APNs request timed out after ${apnsHttp2TimeoutMs}ms`, false)));
+    }, apnsHttp2TimeoutMs);
+
+    client.on('error', (err) => {
+      finish(() => reject(err));
+    });
+
+    req = client.request({
+      ':method': 'POST',
+      ':path': `/3/device/${deviceToken}`,
+      'authorization': `bearer ${jwt}`,
+      'apns-topic': headers.topic,
+      'apns-push-type': headers.pushType,
+      'apns-priority': headers.priority,
+      'content-type': 'application/json',
+    });
+
+    req.setEncoding('utf8');
+    req.on('response', (resHeaders) => { status = (resHeaders[':status'] as number) ?? 0; });
+    req.on('data', (chunk: string) => { data += chunk; });
+    req.on('end', () => { finish(() => resolve({ status, body: data })); });
+    req.on('close', () => { finish(() => resolve({ status, body: data })); });
+    req.on('error', (err) => { finish(() => reject(err)); });
+
+    req.end(jsonBody);
+  });
+}
+
+async function sendApnsWithSandboxFallback(
+  token: string,
+  sendToHost: (host: string) => Promise<{ status: number; body: string }>,
+): Promise<void> {
+  // Try production first, fallback to sandbox for development tokens (Xcode builds).
+  // APNs returns 400 BadDeviceToken when environment doesn't match.
+  const hosts = ['api.push.apple.com', 'api.sandbox.push.apple.com'];
+
+  for (let i = 0; i < hosts.length; i++) {
+    const res = await sendToHost(hosts[i]!);
+    if (res.status === 200) return;
+
+    const unregistered = res.status === 410 || res.body.includes('Unregistered');
+
+    if (i === 0 && res.status === 400 && res.body.includes('BadDeviceToken')) {
+      logger.info({ token: token.slice(0, 10) }, 'APNs production rejected token, trying sandbox');
+      continue;
+    }
+
+    throw new PushError(`APNs ${res.status}: ${res.body}`, unregistered);
+  }
+}
+
 /** Send APNs push via HTTP/2 (required by Apple). Returns { status, body }. */
 async function sendApnsToHost(
   host: string, deviceToken: string, payload: PushPayload, jwt: string, bundleId: string,
@@ -623,41 +2040,14 @@ async function sendApnsToHost(
   if (!isValidApnsDeviceToken(deviceToken)) {
     throw new PushError('Invalid APNs device token', false);
   }
-  const { connect } = await import('node:http2');
-  const jsonBody = JSON.stringify({
-    aps: {
-      alert: { title: payload.title, body: payload.body },
-      sound: 'default',
-      badge: payload.badge ?? 1,
-      'mutable-content': 1,
-    },
-    ...payload.data,
-  });
-
-  return new Promise((resolve, reject) => {
-    const client = connect(`https://${host}`);
-    client.on('error', (err) => { client.close(); reject(err); });
-
-    const req = client.request({
-      ':method': 'POST',
-      ':path': `/3/device/${deviceToken}`,
-      'authorization': `bearer ${jwt}`,
-      'apns-topic': bundleId,
-      'apns-push-type': 'alert',
-      'apns-priority': '10',
-      'content-type': 'application/json',
-    });
-
-    let status = 0;
-    let data = '';
-    req.setEncoding('utf8');
-    req.on('response', (headers) => { status = (headers[':status'] as number) ?? 0; });
-    req.on('data', (chunk: string) => { data += chunk; });
-    req.on('end', () => { client.close(); resolve({ status, body: data }); });
-    req.on('error', (err) => { client.close(); reject(err); });
-
-    req.end(jsonBody);
-  });
+  const jsonBody = JSON.stringify(buildApnsPayload(payload));
+  return sendApnsRawToHost(
+    host,
+    deviceToken,
+    jwt,
+    { topic: bundleId, pushType: APNS_PUSH_TYPE_ALERT, priority: '10' },
+    jsonBody,
+  );
 }
 
 async function sendApns(deviceToken: string, payload: PushPayload, env: Env): Promise<void> {
@@ -666,25 +2056,52 @@ async function sendApns(deviceToken: string, payload: PushPayload, env: Env): Pr
   }
   const jwt = await getApnsJwt(env);
   const bundleId = env.APNS_BUNDLE_ID ?? 'app.imcodes';
+  await sendApnsWithSandboxFallback(deviceToken, (host) => sendApnsToHost(host, deviceToken, payload, jwt, bundleId));
+}
 
-  // Try production first, fallback to sandbox for development tokens (Xcode builds).
-  // APNs returns 400 BadDeviceToken when environment doesn't match.
-  const hosts = ['api.push.apple.com', 'api.sandbox.push.apple.com'];
-
-  for (let i = 0; i < hosts.length; i++) {
-    const res = await sendApnsToHost(hosts[i], deviceToken, payload, jwt, bundleId);
-    if (res.status === 200) return;
-
-    const unregistered = res.status === 410 || res.body.includes('Unregistered');
-
-    // BadDeviceToken on production → likely a sandbox token, try sandbox
-    if (i === 0 && res.status === 400 && res.body.includes('BadDeviceToken')) {
-      logger.info({ token: deviceToken.slice(0, 10) }, 'APNs production rejected token, trying sandbox');
-      continue;
-    }
-
-    throw new PushError(`APNs ${res.status}: ${res.body}`, unregistered);
+export async function sendApnsLiveActivityToHost(
+  host: string,
+  token: string,
+  bundleId: string,
+  livePayload: LiveActivityApnsPayload,
+  jwt: string,
+): Promise<{ status: number; body: string }> {
+  if (!isValidLiveActivityToken(token)) {
+    throw new PushError('Invalid APNs Live Activity token', false);
   }
+  const bounded = buildLiveActivityApnsPayload(livePayload);
+  const jsonBody = JSON.stringify(bounded);
+  return sendApnsRawToHost(
+    host,
+    token,
+    jwt,
+    {
+      topic: `${bundleId}${LIVE_ACTIVITY_APNS_TOPIC_SUFFIX}`,
+      pushType: APNS_PUSH_TYPE_LIVE_ACTIVITY,
+      priority: bounded.aps.alert ? '10' : '5',
+    },
+    jsonBody,
+  );
+}
+
+export async function sendApnsLiveActivity(
+  token: string,
+  bundleId: string,
+  livePayload: LiveActivityApnsPayload,
+  env: Env,
+): Promise<void> {
+  if (!isValidLiveActivityToken(token)) {
+    throw new PushError('Invalid APNs Live Activity token', false);
+  }
+  const validBundleId = normalizeAndValidateLiveActivityBundleId(bundleId, env.APNS_BUNDLE_ID);
+  if (!validBundleId) {
+    throw new PushError('Invalid APNs bundleId for Live Activity', false);
+  }
+  const jwt = await getApnsJwt(env);
+  const normalizedToken = token.trim().toLowerCase();
+  await sendApnsWithSandboxFallback(normalizedToken, (host) =>
+    sendApnsLiveActivityToHost(host, normalizedToken, validBundleId, livePayload, jwt),
+  );
 }
 
 // ── FCM HTTP v1 (Android) ────────────────────────────────────────────────────
@@ -754,6 +2171,8 @@ function parseFcmServiceAccount(raw: string): FcmServiceAccount {
   return { project_id: projectId, client_email: clientEmail, private_key: privateKey, token_uri: parsedUri.toString() };
 }
 
+const DEFAULT_FCM_HTTP_TIMEOUT_MS = 10_000;
+
 async function fetchFcmAccessToken(account: FcmServiceAccount): Promise<FcmTokenCacheEntry> {
   const tokenUri = account.token_uri ?? DEFAULT_FCM_TOKEN_URI;
   const key = await importPKCS8(account.private_key, 'RS256');
@@ -774,6 +2193,7 @@ async function fetchFcmAccessToken(account: FcmServiceAccount): Promise<FcmToken
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion,
     }),
+    signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
   });
   const text = await response.text().catch(() => '');
   let body: { access_token?: unknown; expires_in?: unknown; error?: unknown } = {};
@@ -857,6 +2277,7 @@ export async function sendFcm(
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ message }),
+        signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
       },
     );
     const text = await response.text().catch(() => '');
@@ -907,7 +2328,7 @@ export async function sendJpush(
         // promptly but are not life-critical. Value 2 (max) is reserved by
         // most vendors for IM-class and triggers stricter quota checks.
         // Highest-level security warning (remote desktop auto unlock) uses max priority 2.
-        priority: payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP ? 2 : 1,
+        priority: (payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP || isMandatorySecurityPush(payload)) ? 2 : 1,
         // Maps to Android Notification.CATEGORY_SERVICE — matches what this
         // app actually emits ("AI agent finished a task", "session needs
         // your attention"). NOT 'msg' / CATEGORY_MESSAGE: that's the IM

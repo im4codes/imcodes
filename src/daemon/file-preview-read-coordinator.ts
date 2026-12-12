@@ -1,3 +1,4 @@
+import type { RegisteredUploadPreview } from './file-transfer-handler.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve as resolvePath } from 'node:path';
 import { FS_READ_ERROR_CODES, FS_READ_PREVIEW_REASONS, type FsReadErrorCode } from '../../shared/fs-read-error-codes.js';
@@ -65,6 +66,7 @@ export interface ExternalRequestRecord {
   deadlineAt: number;
   terminal: boolean;
   attachmentState: PreviewReadAttachmentState | null;
+  registeredUploadPreview?: RegisteredUploadPreview;
 }
 
 export interface PreviewReadPreflightJobRecord {
@@ -161,7 +163,7 @@ export class PreviewReadCoordinator<TResponse extends object> {
     });
   }
 
-  submit(input: { requestId?: unknown; path?: unknown }): PreviewReadSubmitResult {
+  submit(input: { requestId?: unknown; path?: unknown; registeredUploadPreview?: RegisteredUploadPreview }): PreviewReadSubmitResult {
     if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
       return { accepted: false, suppressed: true };
     }
@@ -193,6 +195,7 @@ export class PreviewReadCoordinator<TResponse extends object> {
       deadlineAt,
       terminal: false,
       attachmentState: null,
+      registeredUploadPreview: input.registeredUploadPreview,
     };
     this.externalRequests.set(record.requestId, record);
     this.fanout.register({
@@ -518,17 +521,18 @@ export class DefaultPreviewReadCoordinator {
         requestId: request.requestId,
         rawPath: request.rawPath,
         snapshot,
+        registeredUploadPreview: request.registeredUploadPreview,
       })),
       assembleError: assembleDefaultError,
       ...(pool ? { pool } : {}),
     });
   }
 
-  handle(path: unknown, requestId: unknown, send: FsReadSend): void {
+  handle(path: unknown, requestId: unknown, send: FsReadSend, registeredUploadPreview?: RegisteredUploadPreview): void {
     if (typeof requestId === 'string' && requestId.length > 0) {
       this.sendByRequestId.set(requestId, send);
     }
-    this.coordinator.submit({ path, requestId });
+    this.coordinator.submit({ path, requestId, registeredUploadPreview });
   }
 
   invalidatePath(realPath: string): void {

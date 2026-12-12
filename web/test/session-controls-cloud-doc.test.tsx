@@ -519,4 +519,162 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     typeInto(editor, '@@');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
   });
+
+  it('keeps open & picker intact and refuses double-@ P2P takeover while composing ＠＠ (both ref=true and isComposing=true)', async () => {
+    const { container, editor } = renderControls();
+
+    // Case A: open `&`, then compositionstart + preedit `&＠＠` -> picker stays open, text kept, no P2P modal
+    typeInto(editor, '&');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+
+    editor.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    typeInto(editor, '&＠＠', { isComposing: true });
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    expect(editor.textContent).toBe('&＠＠');
+    expect(container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
+
+    // Case B: even if imeComposingRef is false (no compositionstart), InputEvent.isComposing=true keeps `&` open and blocks double-@ takeover
+    editor.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    // After compositionend commits `&＠＠`, normal doubleAt applies cleanly
+    await waitFor(() => expect(container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeTruthy());
+    expect(editor.textContent).toBe('&');
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+
+    // Re-open `&` in a clean instance and simulate isComposing=true without compositionstart
+    const { container: containerB, editor: editorB } = renderControls();
+    typeInto(editorB, '&');
+    await waitFor(() => expect(containerB.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+    typeInto(editorB, '&＠＠', { isComposing: true });
+    expect(containerB.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    expect(editorB.textContent).toBe('&＠＠');
+    expect(containerB.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
+  });
+
+  it('opens on fullwidth ＆, inserts canonical citation, rejects ＆＆, and keeps paste suppressed', async () => {
+    const { ws, container, editor } = renderControls();
+
+    typeInto(editor, '帮我看下＆方案');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+    await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="doc-plan"]')).toBeTruthy());
+
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe('帮我看下[CloudDoc: 技术方案.md | id=doc-plan] ');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
+
+    typeInto(editor, '＆＆');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: { files: File[]; getData: (type: string) => string };
+    };
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: { files: [], getData: (t: string) => (t === 'text/plain' ? '＆方案' : '') },
+    });
+    editor.dispatchEvent(pasteEvent);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+  });
+
+  it('recovers & / ＆ and Enter when IME composition is interrupted by blur, session switch, or pending prefill DOM reset', async () => {
+    const onPendingPrefillApplied = vi.fn();
+    const { ws, container, editor, rerender } = renderControls({ onPendingPrefillApplied });
+
+    // 1. Interrupt via blur (no compositionend fired) -> `&` must recover immediately
+    editor.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    typeInto(editor, '&', { isComposing: true });
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+
+    fireEvent.blur(editor);
+    typeInto(editor, '&');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+
+    // Clear picker, start composition again, then switch session without compositionend
+    typeInto(editor, '');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
+    editor.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    typeInto(editor, '&', { isComposing: true });
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+
+    rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={{ name: 'deck_app_sub1', project: 'app', role: 'executor', agentType: 'claude-code', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv2"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+        onPendingPrefillApplied={onPendingPrefillApplied}
+      />,
+    );
+    typeInto(editor, '＆');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+
+    // 3. Interrupt via pendingPrefillText DOM reset (writeComposerManualText) without compositionend
+    typeInto(editor, '');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
+    editor.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={{ name: 'deck_app_sub1', project: 'app', role: 'executor', agentType: 'claude-code', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv2"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+        pendingPrefillText="&"
+        onPendingPrefillApplied={onPendingPrefillApplied}
+      />,
+    );
+    await waitFor(() => expect(onPendingPrefillApplied).toHaveBeenCalled());
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+
+    // Normal Enter works after picking or closing without remaining stuck in composing state
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
+    typeInto(editor, 'hello');
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith(
+      'send',
+      expect.objectContaining({ sessionName: 'deck_app_sub1', text: 'hello' }),
+    );
+  });
+
+  it('supports fullwidth ＠ (AtPicker + strip) and fullwidth ＄ (skill trigger + strip while rejecting ＄100 / ＄＄)', async () => {
+    listAgentSkillsMock.mockResolvedValue([
+      { name: 'deploy-check', description: 'Check deploy', source: 'user', path: '/skills/deploy-check' },
+    ]);
+    const { container, editor } = renderControls({
+      subSessions: [
+        { sessionName: 'deck_app_sub1', type: 'claude-code', state: 'idle', label: 'Sub1', parentSession: 'deck_app_brain' },
+      ],
+    });
+
+    // 1. Fullwidth `＠` opens AtPicker chooser and strips `＠` on selection
+    typeInto(editor, 'ask ＠');
+    await waitFor(() => expect(container.textContent).toContain('p2p.picker.search_project_files'));
+    typeInto(editor, '＠');
+    await waitFor(() => expect(container.textContent).toContain('p2p.picker.search_project_files'));
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    await waitFor(() => expect(container.textContent).not.toContain('p2p.picker.search_project_files'));
+
+    // 2. Fullwidth `＄` opens skill picker and strips `＄dep`, while `＄100` and `＄＄dep` stay ignored
+    typeInto(editor, 'price ＄100');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.controls-slash-picker')).toBeNull();
+
+    typeInto(editor, '＄＄dep');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(container.querySelector('.controls-slash-picker')).toBeNull();
+
+    typeInto(editor, 'run ＄dep');
+    await waitFor(() => expect(container.querySelector('.controls-slash-picker')).toBeTruthy());
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    expect(editor.textContent).toMatch(/^run \$\$?/);
+    expect(editor.textContent).toContain('deploy-check');
+    expect(editor.textContent).not.toContain('＄dep');
+  });
 });

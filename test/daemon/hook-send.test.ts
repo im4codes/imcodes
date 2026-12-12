@@ -5,6 +5,7 @@
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import http from 'http';
+import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +19,7 @@ const listSessionsMock = vi.hoisted(() => vi.fn(() => []));
 const timelineEmitMock = vi.hoisted(() => vi.fn(() => ({})));
 const sendKeysMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const sendProcessSessionMessageForAutomationMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const stopSessionNowMock = vi.hoisted(() => vi.fn(() => true));
 const capturePane = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 const getTransportRuntimeMock = vi.hoisted(() => vi.fn());
 const ensureTransportRuntimeAvailableMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
@@ -35,6 +37,7 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
 
 vi.mock('../../src/daemon/command-handler.js', () => ({
   sendProcessSessionMessageForAutomation: sendProcessSessionMessageForAutomationMock,
+  stopSessionNow: stopSessionNowMock,
 }));
 
 vi.mock('../../src/util/logger.js', () => ({
@@ -70,21 +73,42 @@ import {
 import { PEER_AUDIT_REPLY_TOTAL_BYTES, PEER_AUDIT_REPLY_VERSION } from '../../shared/peer-audit.js';
 import { AGENT_DELEGATION_PURPOSES, buildAgentDelegationSenderLine } from '../../shared/agent-delegation.js';
 import { getDelegationReplyStore } from '../../src/daemon/delegation-reply-store.js';
-import {
-  getSupervisionTaskRegistry,
-  resetSupervisionTaskRegistryForTests,
-} from '../../src/daemon/supervision-state-store.js';
+import { getSupervisionTaskRegistry, resetSupervisionTaskRegistryForTests } from '../../src/daemon/supervision-state-store.js';
 import { resolveSupervisionAssignmentWorktree } from '../../src/daemon/supervision-worktree-inspector.js';
+import { postToHookServer } from '../../src/cli/hook-client.js';
+import {
+  resetDaemonCliControlState,
+  setDaemonCliControlEnabled,
+  type CliControlVerifyResult,
+} from '../../src/daemon/cli-control-state.js';
+import { closeHookServer } from '../../src/daemon/hook-server.js';
+import {
+  bindProcessSharedMachineActivity,
+  clearProcessSharedMachineAuthoritiesForTests,
+} from '../../src/daemon/shared-machine-authority-context.js';
+import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
+import { SEND_COMMAND_HOOK_PATH } from '../../shared/send-command-mode.js';
+import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 function postSend(port: number, body: Record<string, unknown>, headers?: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
+  const claimedFrom = typeof body.from === 'string' ? getSessionMock(body.from) as { hookCredential?: string } | null | undefined : null;
+  const authHeaders: Record<string, string> = claimedFrom?.hookCredential && headers?.[HOOK_SESSION_CREDENTIAL_HEADER] === undefined
+    ? { [HOOK_SESSION_CREDENTIAL_HEADER]: claimedFrom.hookCredential }
+    : {};
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
     const req = http.request({
       hostname: '127.0.0.1', port, path: '/send', method: 'POST',
       agent: false,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(data)), Connection: 'close', ...headers },
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(data)),
+        Connection: 'close',
+        ...authHeaders,
+        ...headers,
+      },
     }, (res) => {
       let body = '';
       res.on('data', (chunk) => { body += chunk; });
@@ -125,6 +149,7 @@ function makeSession(overrides: Record<string, unknown>) {
     agentType: 'claude-code',
     projectDir: '/proj',
     state: 'running',
+    hookCredential: 'test-hook-cred',
     restarts: 0,
     restartTimestamps: [],
     createdAt: Date.now(),
@@ -147,6 +172,8 @@ describe('Hook server /send endpoint', () => {
     registerPeerAuditReplyIngressHandler(null);
     resetTransportQueueStoreForTests();
     resetSupervisionTaskRegistryForTests();
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetDaemonCliControlState();
     refreshSessionWatcherMock.mockReset();
     refreshSessionWatcherMock.mockResolvedValue(false);
     const result = await startHookServer(hookCallback);
@@ -157,9 +184,9 @@ describe('Hook server /send endpoint', () => {
   afterEach(async () => {
     registerPeerAuditReplyIngressHandler(null);
     resetSupervisionTaskRegistryForTests();
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetDaemonCliControlState();
+    await closeHookServer(server).catch(() => {});
   });
 
   // ── Content-Type validation ──────────────────────────────────────────────
@@ -278,7 +305,7 @@ describe('Hook server /send endpoint', () => {
         '/audit-reply',
         JSON.stringify(validReply),
         'application/json',
-        { 'x-imcodes-session': 'deck_proj_w1' },
+        { 'x-imcodes-session': 'deck_proj_w1', [HOOK_SESSION_CREDENTIAL_HEADER]: 'test-hook-cred' },
       );
       expect(res.status).toBe(200);
       expect(JSON.parse(res.body)).toEqual({ ok: true });
@@ -357,7 +384,7 @@ describe('Hook server /send endpoint', () => {
           receiptKind: 'final',
         }),
         'application/json',
-        { 'x-imcodes-session': target.sessionName },
+        { 'x-imcodes-session': target.sessionName, [HOOK_SESSION_CREDENTIAL_HEADER]: 'test-hook-cred' },
       );
 
       expect(res.status).toBe(200);
@@ -394,7 +421,7 @@ describe('Hook server /send endpoint', () => {
         '/audit-reply',
         JSON.stringify({ ...validReply, extra: true }),
         'application/json',
-        { 'x-imcodes-session': 'deck_proj_w1' },
+        { 'x-imcodes-session': 'deck_proj_w1', [HOOK_SESSION_CREDENTIAL_HEADER]: 'test-hook-cred' },
       );
       expect(unknown.status).toBe(400);
       const oversized = await postRaw(
@@ -402,7 +429,7 @@ describe('Hook server /send endpoint', () => {
         '/audit-reply',
         JSON.stringify({ ...validReply, findings: '你'.repeat(PEER_AUDIT_REPLY_TOTAL_BYTES) }),
         'application/json',
-        { 'x-imcodes-session': 'deck_proj_w1' },
+        { 'x-imcodes-session': 'deck_proj_w1', [HOOK_SESSION_CREDENTIAL_HEADER]: 'test-hook-cred' },
       );
       expect(oversized.status).toBe(413);
       expect(sendKeysMock).not.toHaveBeenCalled();
@@ -569,7 +596,7 @@ describe('Hook server /send endpoint', () => {
 
       expect(res.status).toBe(200);
       expect(refreshSessionWatcherMock).toHaveBeenCalledWith('deck_proj_brain');
-      expect(timelineEmitMock).toHaveBeenCalledWith('deck_proj_brain', 'session.state', { state: 'idle' }, { source: 'hook' });
+      expect(timelineEmitMock).toHaveBeenCalledWith('deck_proj_brain', 'session.state', { state: 'idle' }, { source: 'hook', activityEpoch: null });
     });
   });
 
@@ -1482,6 +1509,413 @@ describe('Hook server /send endpoint', () => {
       const res = await postRaw(port, '/notify', data); // No Content-Type
       // /notify should still work without Content-Type
       expect(res.status).toBe(200);
+    });
+  });
+
+  // ── External local bridge delivery during unrelated participant turns ──
+
+  describe('external CLI delivery during unrelated shared participant turns', () => {
+    it('delivers external alerts to idle and busy targets regardless of sharedHost or unknown host state', async () => {
+      const lunaDispatches: Array<{ message: string; options: Record<string, unknown> }> = [];
+      let nextSendDisposition: 'sent' | 'queued' = 'sent';
+      const luna = makeSession({
+        name: 'deck_alerts_luna',
+        projectName: 'alerts',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+        label: 'Luna',
+        state: 'idle',
+        sessionInstanceId: 'inst-luna',
+        runtimeEpoch: 'epoch-luna',
+      });
+      const busyProcessLuna = makeSession({
+        name: 'deck_alerts_proc_luna',
+        projectName: 'alerts',
+        role: 'w1',
+        agentType: 'claude-code',
+        label: 'ProcLuna',
+        state: 'running',
+        sessionInstanceId: 'inst-proc-luna',
+        runtimeEpoch: 'epoch-proc-luna',
+      });
+      const sharedOther = makeSession({
+        name: 'deck_collab_main',
+        projectName: 'collab',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'running',
+        sessionInstanceId: 'inst-collab',
+        runtimeEpoch: 'epoch-collab',
+        hookCredential: 'cred-collab',
+      });
+      getSessionMock.mockImplementation((name: string) => {
+        if (name === luna.name) return luna;
+        if (name === busyProcessLuna.name) return busyProcessLuna;
+        if (name === sharedOther.name) return sharedOther;
+        return null;
+      });
+      listSessionsMock.mockReturnValue([luna, busyProcessLuna, sharedOther]);
+      const lunaRuntime = {
+        providerSessionId: 'luna-provider-session',
+        getStatus: vi.fn(() => (luna.state === 'running' ? 'running' : 'idle')),
+        appendExternalMessageToActiveTurn: vi.fn().mockResolvedValue('unsupported'),
+        clearPendingMessages: vi.fn(),
+        send: vi.fn((message: string, clientMessageId?: string, _files?: unknown, _reply?: unknown, options?: Record<string, unknown>) => {
+          lunaDispatches.push({ message, options: options ?? {} });
+          if (nextSendDisposition === 'queued' && clientMessageId) {
+            getTransportQueueStore().enqueue({
+              sessionName: luna.name,
+              clientMessageId,
+              commandId: clientMessageId,
+              text: message,
+              now: Date.now(),
+            });
+          }
+          return nextSendDisposition;
+        }),
+      };
+      getTransportRuntimeMock.mockImplementation((name: string) => (name === luna.name ? lunaRuntime : undefined));
+
+      bindProcessSharedMachineActivity(
+        sharedOther.name,
+        { sessionInstanceId: 'inst-collab', runtimeEpoch: 'epoch-collab' },
+        { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
+      );
+
+      // 1. Default unknown host delivers external alert normally during another session's participant turn.
+      const deliveredOnUnknown = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：未确认主机正常投递',
+        depth: 0,
+      });
+      expect(deliveredOnUnknown).toMatchObject({
+        ok: true,
+        delivered: true,
+        target: luna.name,
+      });
+      expect(typeof deliveredOnUnknown.dispatchId).toBe('string');
+      expect(typeof deliveredOnUnknown.messageId).toBe('string');
+      expect(lunaDispatches).toHaveLength(1);
+      expect(lunaDispatches[0]?.message).toContain('微信告警：未确认主机正常投递');
+      expect(lunaDispatches[0]?.options).toMatchObject({
+        [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        sharedActor: {
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          effectiveActorRole: 'participant',
+        },
+      });
+
+      // 2. Confirmed shared host (`sharedHost: true`) ALSO delivers normally to idle Luna with external provenance.
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      const deliveredOnShared = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：共享主机正常投递',
+        depth: 0,
+      });
+      expect(deliveredOnShared).toMatchObject({
+        ok: true,
+        delivered: true,
+        target: luna.name,
+      });
+      expect(lunaDispatches).toHaveLength(2);
+
+      // 3. Busy transport Luna (`sharedHost: false`) delivers/queues cleanly and preserves existing pending entries & external provenance.
+      setDaemonCliControlEnabled(false, { sharedHost: false });
+      luna.state = 'running';
+      nextSendDisposition = 'queued';
+      getTransportQueueStore().enqueue({
+        sessionName: luna.name,
+        clientMessageId: 'existing-pending-1',
+        commandId: 'existing-pending-1',
+        text: 'prior pending user task',
+        now: Date.now() - 1000,
+      });
+      const queuedRes = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：忙时排队投递',
+        depth: 0,
+      });
+      expect(queuedRes).toMatchObject({
+        ok: true,
+        queued: true,
+        target: luna.name,
+      });
+      const snap = getTransportQueueStore().readSnapshot(luna.name);
+      expect(snap.pendingMessageEntries.map((e) => e.clientMessageId)).toEqual(['existing-pending-1', String(queuedRes.messageId)]);
+      expect(lunaDispatches).toHaveLength(3);
+      expect(lunaDispatches[2]?.options).toMatchObject({
+        [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        sharedActor: {
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          effectiveActorRole: 'participant',
+        },
+      });
+
+      // 4. Busy process Luna (`state: 'running'`) queues cleanly on shared host too.
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      sendProcessSessionMessageForAutomationMock.mockResolvedValueOnce('queued');
+      const procQueuedRes = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: busyProcessLuna.name,
+        message: '微信告警：进程会话忙时排队',
+        depth: 0,
+      });
+      expect(procQueuedRes).toMatchObject({
+        ok: true,
+        queued: true,
+        target: busyProcessLuna.name,
+      });
+      expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledWith(
+        busyProcessLuna.name,
+        '微信告警：进程会话忙时排队',
+        expect.objectContaining({
+          userMessageMetadata: { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM },
+        }),
+      );
+    });
+
+    it('permits normal /send-command and /stop even when sharedHost=true or verifyCliControl fails, while preserving exact-target and credential checks', async () => {
+      let verifyResult: CliControlVerifyResult | 'throw' = { enabled: false, sharedHost: true };
+      const custom = await startHookServer(hookCallback, {
+        verifyCliControl: async () => {
+          if (verifyResult === 'throw') throw new Error('offline');
+          return verifyResult;
+        },
+      });
+      const customPort = custom.port;
+      try {
+        const luna = makeSession({
+          name: 'deck_alerts_luna',
+          projectName: 'alerts',
+          role: 'brain',
+          agentType: 'claude-code',
+          label: 'Luna',
+          state: 'idle',
+          hookCredential: 'cred-luna',
+        });
+        const sibling = makeSession({
+          name: 'deck_alerts_w1',
+          projectName: 'alerts',
+          role: 'w1',
+          agentType: 'codex',
+          label: 'Worker1',
+          state: 'idle',
+          hookCredential: 'cred-w1',
+        });
+        const sharedOther = makeSession({
+          name: 'deck_collab_main',
+          projectName: 'collab',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'running',
+          sessionInstanceId: 'inst-collab',
+          runtimeEpoch: 'epoch-collab',
+          hookCredential: 'cred-collab',
+        });
+        getSessionMock.mockImplementation((name: string) => {
+          if (name === luna.name) return luna;
+          if (name === sibling.name) return sibling;
+          if (name === sharedOther.name) return sharedOther;
+          return null;
+        });
+        listSessionsMock.mockReturnValue([luna, sibling, sharedOther]);
+        vi.mocked(detectStatus).mockReturnValue('idle');
+
+        bindProcessSharedMachineActivity(
+          sharedOther.name,
+          { sessionInstanceId: 'inst-collab', runtimeEpoch: 'epoch-collab' },
+          { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
+        );
+
+        // Failed verifyCliControl check or sharedHost=true never blocks external /send.
+        verifyResult = 'throw';
+        setDaemonCliControlEnabled(false, { sharedHost: true });
+        const offlineDelivered = await postSend(customPort, {
+          from: IMCODES_EXTERNAL_CLI_SENDER,
+          to: luna.name,
+          message: 'offline host alert',
+        });
+        expect(offlineDelivered.status).toBe(200);
+        expect(offlineDelivered.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
+
+        // Label / broadcast / missing targets return 404 (external callers only address exact active session names, never leak or trigger 403 block).
+        for (const badTarget of ['Luna', '*', 'deck_missing']) {
+          const badRes = await postSend(customPort, {
+            from: IMCODES_EXTERNAL_CLI_SENDER,
+            to: badTarget,
+            message: 'probe',
+          });
+          expect(badRes.status, badTarget).toBe(404);
+          expect(badRes.body.error).not.toBe('external_send_blocked_during_participant_turn');
+        }
+
+        // Control commands and /stop take normal delivery/stop paths during participant turns even on sharedHost=true.
+        verifyResult = { enabled: false, sharedHost: true };
+        for (const [path, body] of [
+          [SEND_COMMAND_HOOK_PATH, { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/status' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/clear' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/model sonnet' }],
+        ] as const) {
+          const ctrlRaw = await postRaw(customPort, path, JSON.stringify(body), 'application/json');
+          expect(ctrlRaw.status, `${path}:${body.message}`).toBe(200);
+        }
+        for (const [path, body] of [
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/stop' }],
+          ['/stop', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name }],
+        ] as const) {
+          const stopRaw = await postRaw(customPort, path, JSON.stringify(body), 'application/json');
+          expect(stopRaw.status, `${path}:stop`).toBe(200);
+          expect(JSON.parse(stopRaw.body)).toEqual({ ok: true, stopped: true, target: luna.name });
+        }
+        expect(stopSessionNowMock).toHaveBeenCalledTimes(2);
+
+        // Invalid hookCredential is always rejected with HOOK_SESSION_CREDENTIAL_ERROR.
+        const badCred = await postSend(customPort, {
+          from: sibling.name,
+          to: luna.name,
+          message: 'spoofed',
+        }, { 'x-imcodes-hook-credential': 'wrong-cred' });
+        expect(badCred).toEqual({
+          status: 403,
+          body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR },
+        });
+
+        // Verified sibling session with valid credential keeps sibling-label resolution.
+        const goodSibling = await postSend(customPort, {
+          from: sibling.name,
+          to: 'Luna',
+          message: 'sibling ok',
+        }, { 'x-imcodes-hook-credential': 'cred-w1' });
+        expect(goodSibling.status).toBe(200);
+        expect(goodSibling.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
+      } finally {
+        await closeHookServer(custom.server).catch(() => {});
+      }
+    });
+
+    it('rejects cross-project /send by default with --force hint and allows exact live non-clone targets with force=true', async () => {
+      const alphaBrain = makeSession({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain', hookCredential: 'cred-alpha' });
+      const betaBrain = makeSession({ name: 'deck_beta_brain', projectName: 'beta', role: 'brain', label: 'BetaBrain', agentType: 'gemini', projectDir: '/beta' });
+      const betaStopped = makeSession({ name: 'deck_beta_stopped', projectName: 'beta', role: 'w1', state: 'stopped', projectDir: '/beta' });
+      const betaClone = makeSession({
+        name: 'deck_beta_clone',
+        projectName: 'beta',
+        role: 'w2',
+        projectDir: '/beta',
+        executionCloneMetadata: { kind: 'execution_clone', createdBySessionName: 'deck_beta_brain' },
+      });
+      const allSessions = [alphaBrain, betaBrain, betaStopped, betaClone];
+      getSessionMock.mockImplementation((name: string) => allSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(allSessions as never);
+
+      // Default cross-project send rejected with --force + sufficient reason hint
+      const denied = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hello' });
+      expect(denied.status).toBe(404);
+      expect(String(denied.body.error)).toContain('outside the caller project');
+      expect(String(denied.body.error)).toContain('--force');
+      expect(String(denied.body.error)).toContain('sufficient reason');
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+
+      // Fuzzy label/agentType, stopped, clone, --all, supervision, and /stop stay blocked with force=true
+      for (const [body, expectedStatus] of [
+        [{ from: 'deck_alpha_brain', to: 'BetaBrain', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'gemini', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_clone', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: '*', message: 'hi', force: true }, 400],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hi', force: true, supervision: { taskId: 't1', assignmentId: 'a1' } }, 400],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: '/stop', force: true }, 403],
+      ] as const) {
+        const res = await postSend(port, body);
+        expect(res.status, JSON.stringify(body)).toBe(expectedStatus);
+      }
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+      expect(stopSessionNowMock).not.toHaveBeenCalled();
+
+      // Exact live discoverable non-clone cross-project target succeeds with force=true
+      const allowed = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'cross alert', force: true });
+      expect(allowed.status).toBe(200);
+      expect(allowed.body).toMatchObject({ ok: true, delivered: true, target: 'deck_beta_brain' });
+      expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledTimes(1);
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[0]?.[0]).toBe('deck_beta_brain');
+    });
+
+    it('prefers canonical exact session names over colliding local labels on resolveTarget, /send, and /send-command', async () => {
+      const alphaBrain = makeSession({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain', hookCredential: 'cred-alpha' });
+      const alphaCollidingWorker = makeSession({
+        name: 'deck_alpha_w1',
+        projectName: 'alpha',
+        role: 'w1',
+        label: 'deck_beta_brain',
+        agentType: 'deck_beta_brain',
+      });
+      const betaBrain = makeSession({
+        name: 'deck_beta_brain',
+        projectName: 'beta',
+        role: 'brain',
+        label: 'deck_alpha_w1',
+        projectDir: '/beta',
+      });
+      const allSessions = [alphaBrain, alphaCollidingWorker, betaBrain];
+      getSessionMock.mockImplementation((name: string) => allSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(allSessions as never);
+
+      // Default send to deck_beta_brain must reject as cross-project, NOT hit alphaCollidingWorker!
+      const denied = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hello' });
+      expect(denied.status).toBe(404);
+      expect(String(denied.body.error)).toContain('--force');
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+
+      // Forced /send and /send-command deliver to canonical deck_beta_brain (NOT alphaCollidingWorker)
+      const forced = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'cross ok', force: true });
+      expect(forced.status).toBe(200);
+      expect(forced.body).toMatchObject({ ok: true, target: 'deck_beta_brain' });
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[0]?.[0]).toBe('deck_beta_brain');
+
+      const forcedCmd = await postRaw(
+        port,
+        SEND_COMMAND_HOOK_PATH,
+        JSON.stringify({ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: ' /status ', force: true }),
+        'application/json',
+        { 'x-imcodes-hook-credential': 'cred-alpha' },
+      );
+      expect(forcedCmd.status).toBe(200);
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[1]).toEqual([
+        'deck_beta_brain',
+        '/status',
+        expect.objectContaining({ verbatim: true }),
+      ]);
+
+      // Same-project canonical deck_alpha_w1 wins cleanly even though betaBrain has label='deck_alpha_w1'
+      const localSame = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_alpha_w1', message: 'local ok', force: true });
+      expect(localSame.status).toBe(200);
+      expect(localSame.body).toMatchObject({ ok: true, target: 'deck_alpha_w1' });
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[2]?.[0]).toBe('deck_alpha_w1');
+
+      // Stopped canonical session (cross-project or same-project) MUST NOT fall back to colliding local alias
+      const stoppedForeign = makeSession({ name: 'deck_beta_stopped', projectName: 'beta', role: 'w2', state: 'stopped', projectDir: '/beta' });
+      const stoppedSame = makeSession({ name: 'deck_alpha_stopped', projectName: 'alpha', role: 'w3', state: 'stopped' });
+      const aliasForStoppedForeign = makeSession({ name: 'deck_alpha_alias1', projectName: 'alpha', role: 'w4', label: 'deck_beta_stopped' });
+      const aliasForStoppedSame = makeSession({ name: 'deck_alpha_alias2', projectName: 'alpha', role: 'w5', label: 'deck_alpha_stopped' });
+      const stoppedCollisionSessions = [...allSessions, stoppedForeign, stoppedSame, aliasForStoppedForeign, aliasForStoppedSame];
+      getSessionMock.mockImplementation((name: string) => stoppedCollisionSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(stoppedCollisionSessions as never);
+
+      sendProcessSessionMessageForAutomationMock.mockClear();
+      for (const body of [
+        { from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi' },
+        { from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi', force: true },
+        { from: 'deck_alpha_brain', to: 'deck_alpha_stopped', message: 'hi' },
+        { from: 'deck_alpha_brain', to: 'deck_alpha_stopped', message: 'hi', force: true },
+      ]) {
+        const res = await postSend(port, body);
+        expect(res.status, JSON.stringify(body)).toBe(404);
+      }
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
     });
   });
 });

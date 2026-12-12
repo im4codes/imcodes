@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { CONTROLLED_NODE_ID_MAX, CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
+import { shouldHealImeOnInputEvent, shouldHealImeOnKeyDownEvent } from '../../src/ime-keyboard.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -12,6 +13,9 @@ vi.mock('react-i18next', () => ({
       if (key === 'quick_input.title') return 'Quick input';
       if (key === 'session.send_placeholder') return `Send to ${String(opts?.name ?? 'session')}…`;
       if (key === 'session.send_placeholder_desktop_upload') return String(opts?.placeholder ?? '');
+      if (key === 'openspec.changes_title') return 'OpenSpec changes';
+      if (key === 'session.composer_resize_top_edge_aria') return 'Resize message input from top edge';
+      if (key === 'session.message_input_aria') return 'Message input';
       if (key === 'session.send_placeholder_desktop_shortcuts') return `${String(opts?.placeholder ?? '')}\n/ ! @ ; ^ % shortcuts`;
       const parts = key.split('.');
       return parts[parts.length - 1];
@@ -59,6 +63,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
     })),
     { serverId: 'srv-offline', nodeId: CONTROLLED_NODE_ID_MAX, refName: '', displayName: 'Offline Node', os: 'windows', online: false, execEnabled: true },
   ];
+  const refetch = vi.fn(async () => machines);
   return {
     ...orig,
     useMachines: (query = '') => ({
@@ -68,7 +73,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: vi.fn(),
+      refetch,
     }),
   };
 });
@@ -84,7 +89,7 @@ vi.mock('../../src/api.js', () => ({
   apiFetch: vi.fn().mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } }),
 }));
 
-import { SessionControls } from '../../src/components/SessionControls.js';
+import { SessionControls, matchInlineAliasTrigger, matchInlineSkillTrigger } from '../../src/components/SessionControls.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const makeSession = (overrides: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -502,17 +507,24 @@ describe('SessionControls quick input integration', () => {
     input.textContent = '^';
     fireEvent.input(input);
 
+    const pinnedAgent = container.querySelector('[data-testid="controls-machine-pinned-agent_node"]');
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
+
     const target = container.querySelector<HTMLElement>('[data-machine-node-id="1000000107"]')!;
     const scrollIntoView = vi.fn();
     target.scrollIntoView = scrollIntoView;
-    for (let index = 0; index < 8; index += 1) fireEvent.keyDown(input, { key: 'ArrowDown' });
+    // Index 0 is the pinned agent_node row, so 9 ArrowDown steps reach index 9 (1000000107).
+    for (let index = 0; index < 9; index += 1) fireEvent.keyDown(input, { key: 'ArrowDown' });
 
     await waitFor(() => expect(target.getAttribute('aria-selected')).toBe('true'));
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
 
     fireEvent.keyDown(input, { key: 'Home' });
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(input, { key: 'ArrowUp' });
     expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)?.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(input, { key: 'ArrowDown' });
     expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MIN}"]`)?.getAttribute('aria-selected')).toBe('true');
   });
@@ -842,4 +854,508 @@ it('puts each percent picker status before its title without changing reference 
     expect(input.textContent).toBe('%Long task title with punctuation! ');
     expect(view.container.querySelector('.controls-task-pair-picker')).toBeNull();
   } finally { cleanup(); delete (window as any).__imcodesTaskPairSnapshot; }
+});
+
+describe('inline ^ controlled-node paste filtering', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const makePasteEvent = (plainText: string, files: File[] = []) => ({
+    clipboardData: {
+      files,
+      getData: (type: string) => (type === 'text/plain' ? plainText : ''),
+    },
+  });
+
+  it('filters .controls-machine-picker when pasting search text or nodeId with outer whitespace while ^ picker is open (both execCommand and fallback)', () => {
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    // 1. Fallback insertion path (execCommand returns false) with trailing newline & spaces
+    const origExecCommand = (document as any).execCommand;
+    try {
+      (document as any).execCommand = vi.fn(() => false);
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input1, makePasteEvent(` ${CONTROLLED_NODE_ID_MAX}\n`));
+      expect(input1.textContent).toBe(`^${CONTROLLED_NODE_ID_MAX}`);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const filteredRows1 = Array.from(view1.container.querySelectorAll('[data-machine-node-id]'))
+        .map((el) => el.getAttribute('data-machine-node-id'));
+      expect(filteredRows1).toEqual([CONTROLLED_NODE_ID_MAX]);
+      cleanup();
+
+      // 2. Native execCommand('insertText') + input event path
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        input2.textContent = `${input2.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(input2);
+        return true;
+      });
+      input2.textContent = 'run ^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input2, makePasteEvent(' offline\r\n'));
+      expect(input2.textContent).toBe('run ^offline');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const filteredRows2 = Array.from(view2.container.querySelectorAll('[data-machine-node-id]'))
+        .map((el) => el.getAttribute('data-machine-node-id'));
+      expect(filteredRows2).toEqual([CONTROLLED_NODE_ID_MAX]);
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('does not open .controls-machine-picker when pasting text containing ^ while picker is closed', () => {
+    const origExecCommand = (document as any).execCommand;
+    const view = render(
+      <SessionControls
+        ws={{ connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const input = screen.getByRole('textbox');
+    (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+      if (commandId !== 'insertText') return false;
+      input.textContent = `${input.textContent ?? ''}${value ?? ''}`;
+      fireEvent.input(input);
+      return true;
+    });
+    try {
+      input.textContent = 'run ';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+      fireEvent.paste(input, makePasteEvent('^offline'));
+      expect(input.textContent).toBe('run ^offline');
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('dismisses open .controls-machine-picker when pasting RemoteDesktop citations, multi-word prose, or files', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      (document as any).execCommand = vi.fn(() => false);
+
+      // 1. Pasting [RemoteDesktop: ...] citation converts to ^^(id)-(name) and dismisses picker
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      fireEvent.paste(input1, makePasteEvent('[RemoteDesktop: Foo | id=1234567890]'));
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Pasting multi-word prose dismisses picker
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      fireEvent.paste(input2, makePasteEvent('hello world'));
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 3. Pasting a file dismisses picker without leaving a stale popup open
+      const view3 = render(<SessionControls {...props} />);
+      const input3 = screen.getByRole('textbox');
+      input3.textContent = '^';
+      fireEvent.input(input3);
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const imgFile = new File(['png'], 'shot.png', { type: 'image/png' });
+      fireEvent.paste(input3, makePasteEvent('', [imgFile]));
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('dismisses open .controls-machine-picker and preserves raw bytes when pasting prose ending with ^query across both paths', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      // 1. execCommand('insertText') + input: multi-word & multi-line ending in ^offline must dismiss
+      const insertedPayloads: string[] = [];
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        insertedPayloads.push(value ?? '');
+        const active = document.querySelector('[role="textbox"]')!;
+        active.textContent = `${active.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(active);
+        return true;
+      });
+
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input1, makePasteEvent(' hello ^offline '));
+      expect(insertedPayloads.at(-1)).toBe(' hello ^offline ');
+      expect(input1.textContent).toBe('^ hello ^offline ');
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input2, makePasteEvent('hello\n^offline'));
+      expect(insertedPayloads.at(-1)).toBe('hello\n^offline');
+      expect(input2.textContent).toBe('^hello\n^offline');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Fallback (!inserted) path: multi-word & multi-line ending in ^offline must dismiss
+      (document as any).execCommand = vi.fn(() => false);
+      const view3 = render(<SessionControls {...props} />);
+      const input3 = screen.getByRole('textbox');
+      input3.textContent = '^';
+      fireEvent.input(input3);
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input3, makePasteEvent(' hello ^offline '));
+      expect(input3.textContent).toBe('^ hello ^offline ');
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      const view4 = render(<SessionControls {...props} />);
+      const input4 = screen.getByRole('textbox');
+      input4.textContent = '^';
+      fireEvent.input(input4);
+      expect(view4.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input4, makePasteEvent('hello\n^offline'));
+      expect(view4.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('preserves raw paste bytes and suppresses machine trigger during active IME composition even when ^ picker is open', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      // 1. execCommand('insertText') + input while IME composing
+      const insertedPayloads: string[] = [];
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        insertedPayloads.push(value ?? '');
+        input1.textContent = `${input1.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(input1);
+        return true;
+      });
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent(input1, new CompositionEvent('compositionstart', { bubbles: true }));
+      fireEvent.paste(input1, makePasteEvent(' offline '));
+      expect(insertedPayloads.at(-1)).toBe(' offline ');
+      expect(input1.textContent).toBe('^ offline ');
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Fallback (!inserted) path while IME composing
+      (document as any).execCommand = vi.fn(() => false);
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent(input2, new CompositionEvent('compositionstart', { bubbles: true }));
+      fireEvent.paste(input2, makePasteEvent(' offline '));
+      expect(input2.textContent).toBe('^ offline ');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('opens .controls-machine-picker for fullwidth ＾, CJK-adjacent ^/＾, and ……, inserts ^^ marker, and suppresses closed-picker paste', () => {
+    const origExecCommand = (document as any).execCommand;
+    try {
+      const view = render(
+        <SessionControls
+          ws={{ connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const input = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        input.textContent = `${input.textContent ?? ''}${value ?? ''}`;
+        return true;
+      });
+
+      // Fullwidth `＾` after CJK text opens picker and inserts `^^(...)` preserving prefix
+      input.textContent = '看看＾off';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(input.textContent).toBe(`看看^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node)`);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+      // CJK-adjacent ASCII `^` opens picker
+      input.textContent = '看看^';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      // Prose ellipsis `等等……` and mid-word `foo^bar` close/do not trigger picker
+      input.textContent = '等等……';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+      input.textContent = 'foo^bar';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+      // Explicit `……` after whitespace opens picker
+      input.textContent = '查看 ……';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      // Pasting `＾offline` or `……offline` while closed keeps picker closed
+      input.textContent = 'run ';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+      fireEvent.paste(input, makePasteEvent('＾offline'));
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+      fireEvent.paste(input, makePasteEvent('……offline'));
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('recovers ^, ＾, ;, and Enter after interrupted IME composition via blur or session switch, while preserving trusted IME heal rules', async () => {
+    // 1. Verify trusted vs synthetic IME self-heal predicates
+    expect(shouldHealImeOnInputEvent({ isTrusted: true, isComposing: false, inputType: 'insertText' })).toBe(true);
+    expect(shouldHealImeOnInputEvent({ isTrusted: true, isComposing: false, inputType: 'deleteContentBackward' })).toBe(true);
+    expect(shouldHealImeOnInputEvent({ isTrusted: true, isComposing: false, inputType: 'insertCompositionText' })).toBe(false);
+    expect(shouldHealImeOnInputEvent({ isTrusted: true, isComposing: true, inputType: 'insertCompositionText' })).toBe(false);
+    expect(shouldHealImeOnInputEvent({ isTrusted: false, isComposing: false, inputType: 'insertText' })).toBe(false);
+
+    expect(shouldHealImeOnKeyDownEvent({ isTrusted: true, isComposing: false, key: 'Enter', keyCode: 13 })).toBe(true);
+    expect(shouldHealImeOnKeyDownEvent({ isTrusted: true, isComposing: true, key: 'Enter', keyCode: 13 })).toBe(false);
+    expect(shouldHealImeOnKeyDownEvent({ isTrusted: true, isComposing: false, key: 'Process', keyCode: 229 })).toBe(false);
+    expect(shouldHealImeOnKeyDownEvent({ isTrusted: false, isComposing: false, key: 'Enter', keyCode: 13 })).toBe(false);
+
+    // 2. Component recovery after blur and session switch without compositionend
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const quickData = makeQuickData();
+    const view = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'sess-1' })}
+        quickData={quickData}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const input = screen.getByRole('textbox');
+
+    // Interrupt composition with blur
+    fireEvent(input, new CompositionEvent('compositionstart', { bubbles: true }));
+    input.textContent = '^';
+    fireEvent.input(input, { isComposing: true });
+    expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+    fireEvent.blur(input);
+    input.textContent = '^';
+    fireEvent.input(input);
+    expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+    // `;` alias trigger also recovers
+    input.textContent = ';';
+    fireEvent.input(input);
+    expect(view.container.querySelector('.controls-alias-picker')).toBeTruthy();
+
+    // Interrupt composition with session switch
+    fireEvent(input, new CompositionEvent('compositionstart', { bubbles: true }));
+    input.textContent = '＾';
+    fireEvent.input(input, { isComposing: true });
+    expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+    view.rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'sess-2' })}
+        quickData={quickData}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-2"
+      />,
+    );
+    await waitFor(() => {
+      input.textContent = '＾';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
+    });
+
+    // 3. InputEvent.isComposing === true MUST suppress ^ / ＾ / ; / ； / ＠＠ even when imeComposingRef is false (no compositionstart)
+    input.textContent = '';
+    fireEvent.input(input);
+    expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+    expect(view.container.querySelector('.controls-alias-picker')).toBeNull();
+
+    for (const draft of ['^', '＾', ';', '；']) {
+      input.textContent = draft;
+      fireEvent.input(input, { isComposing: true });
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+      expect(view.container.querySelector('.controls-alias-picker')).toBeNull();
+    }
+
+    input.textContent = 'topic ＠＠';
+    fireEvent.input(input, { isComposing: true });
+    expect(input.textContent).toBe('topic ＠＠');
+    expect(view.container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
+  });
+
+  it('supports fullwidth triggers (；, ％, ＄, ／, ＃, ＠, ＠＠) and strips/replaces them cleanly without false positives', async () => {
+    // 1. Helper guards for ; / ； and $ / ＄
+    expect(matchInlineAliasTrigger('；')).toBe('');
+    expect(matchInlineAliasTrigger('run ；dep')).toBe('dep');
+    expect(matchInlineAliasTrigger('你好；')).toBeNull();
+    expect(matchInlineAliasTrigger('；；')).toBeNull();
+    expect(matchInlineAliasTrigger(';；')).toBeNull();
+    expect(matchInlineAliasTrigger('；;')).toBeNull();
+
+    expect(matchInlineSkillTrigger('＄skill')).toBe('skill');
+    expect(matchInlineSkillTrigger('run ＄my-skill')).toBe('my-skill');
+    expect(matchInlineSkillTrigger('＄')).toBeNull();
+    expect(matchInlineSkillTrigger('＄100')).toBeNull();
+    expect(matchInlineSkillTrigger('＄＄skill')).toBeNull();
+    expect(matchInlineSkillTrigger('$＄skill')).toBeNull();
+    expect(matchInlineSkillTrigger('＄$skill')).toBeNull();
+
+    // 2. Component verification for ；, ％, ／, ／model, ＃, ＠, ＠＠
+    (window as any).__imcodesTaskPairSnapshot = {
+      authoritative: true,
+      tasks: [{ taskId: 't_fw', title: 'Fullwidth task', pair: { status: 'working' } }],
+    };
+    const origExecCommand = (document as any).execCommand;
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const view = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const input = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        input.textContent = `${input.textContent ?? ''}${value ?? ''}`;
+        return true;
+      });
+
+      // Fullwidth `／` opens slash command picker & `/model` drill-down
+      input.textContent = '／mo';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-slash-picker')).toBeTruthy();
+      fireEvent.click(view.container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model ');
+      expect(view.container.querySelector('[data-model-command="sonnet"]')).toBeTruthy();
+
+      // Fullwidth `／model ` also triggers model picker directly
+      input.textContent = '／model so';
+      fireEvent.input(input);
+      expect(view.container.querySelector('[data-model-command="sonnet"]')).toBeTruthy();
+
+      // Fullwidth `＃` opens quick phrases, while `＃1:` stays ignored
+      input.textContent = '＃err';
+      fireEvent.input(input);
+      expect(view.container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+      input.textContent = '＃1:';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-slash-picker')).toBeNull();
+
+      // Fullwidth `；` opens alias picker (while `你好；` and `；；` stay closed)
+      input.textContent = '你好；';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-alias-picker')).toBeNull();
+
+      input.textContent = 'run ；dep';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-alias-picker')).toBeTruthy();
+
+      // Fullwidth `％` opens task-pair picker and inserts `%Fullwidth task `
+      input.textContent = 'check ％Full';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-task-pair-picker')).toBeTruthy();
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(input.textContent).toBe('check %Fullwidth task ');
+
+      // Fullwidth `＠＠` strips `＠＠` and opens Team P2P modal
+      input.textContent = 'discuss ＠＠';
+      fireEvent.input(input);
+      expect(input.textContent).toBe('discuss ');
+      expect(view.container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeTruthy();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+      delete (window as any).__imcodesTaskPairSnapshot;
+    }
+  });
 });

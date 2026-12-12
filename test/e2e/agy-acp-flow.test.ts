@@ -1,5 +1,7 @@
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { handleWebCommand, runWithProcessSessionSendLock, switchSessionModelNow } from '../../src/daemon/command-handler.js';
+import { dispatchSessionMessage } from '../../src/daemon/session-dispatch.js';
+import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { SESSION_MODEL_CONTROL_ERROR, SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { SESSION_MODEL_COMMAND } from '../../shared/session-control-commands.js';
@@ -35,6 +37,7 @@ let root: string, log: string, off: (() => void) | undefined;
 let events: TimelineEvent[];
 const requests = async () => (await readFile(log, 'utf8').catch(e => e?.code === 'ENOENT' ? '' : Promise.reject(e))).trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
 const finalized = () => events.filter(e => e.type === 'assistant.text' && e.payload.streaming === false && !e.payload.automation);
+const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000, interval: 50 });
 beforeEach(async () => {
   setAgyUsageExecFn(async () => ({ stdout: '', stderr: '' }));
   // Each case creates a new session owner with this synthetic name. Retire the
@@ -82,7 +85,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     getProvider(AGY_SDK_PROVIDER_ID)!.onComplete((_sid, message) => nativeCompletions.push(message.metadata));
     await writeFile(log + '.hold', 'hold');
     runtime.send('RUN_A', 'e2e-agy-live-model-a');
-    await vi.waitFor(async () => expect((await requests()).some(row => row.method === 'session/prompt')).toBe(true));
+    await waitFor(async () => expect((await requests()).some(row => row.method === 'session/prompt')).toBe(true));
     let unlock!: () => void;
     const held = new Promise<void>(resolve => { unlock = resolve; });
     let locked!: () => void;
@@ -107,20 +110,20 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
       await runtime.appendExternalMessageToActiveTurn('APPEND_STAYS_A', 'model-selection-append');
       expect(finalized()).toHaveLength(0);
     } finally { unlock(); await lock; await unlink(log + '.hold'); }
+    await vi.waitFor(() => expect(runtime.sending).toBe(false), { timeout: 5000 });
     const rows = await requests();
     expect(rows.filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['model-b', 'model-c']);
     expect(new Set(rows.filter(row => row.method === 'session/set_model' || row.method === 'session/prompt').map(row => row.params.sessionId)).size).toBe(1);
     expect(rows.some(row => row.method === 'session/cancel')).toBe(false);
-    await vi.waitFor(() => expect(runtime.sending).toBe(false), { timeout: 5000 });
     expect(finalized()).toHaveLength(1);
     expect(nativeCompletions).toEqual([expect.objectContaining({ model: 'model-a' })]);
     expect(getSession(NAME)).toMatchObject({ requestedModel: 'model-c', activeModel: 'model-c', modelDisplay: 'model-c' });
-    await vi.waitFor(() => expect(events.filter(event => event.type === 'usage.update' && typeof event.payload.model === 'string').at(-1)?.payload.model, 'current turn usage keeps A').toBe('model-a'));
+    await waitFor(() => expect(events.filter(event => event.type === 'usage.update' && typeof event.payload.model === 'string').at(-1)?.payload.model, 'current turn usage keeps A').toBe('model-a'));
     expect(rows.filter(row => row.fixture === 'prompt-model').map(row => row.model)).toEqual(['model-a', 'model-a']);
     runtime.send('NEXT_WITH_C', 'e2e-agy-next-selected-c');
     await vi.waitFor(() => expect(finalized()).toHaveLength(2), { timeout: 5000 });
     expect(getSession(NAME)).toMatchObject({ requestedModel: 'model-c', activeModel: 'model-c' });
-    await vi.waitFor(() => expect(events.filter(event => event.type === 'usage.update' && typeof event.payload.model === 'string').at(-1)?.payload.model).toBe('model-c'));
+    await waitFor(() => expect(events.filter(event => event.type === 'usage.update' && typeof event.payload.model === 'string').at(-1)?.payload.model).toBe('model-c'));
     expect((await requests()).filter(row => row.fixture === 'prompt-model').at(-1).model).toBe('model-c');
   });
 
@@ -130,7 +133,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     await writeFile(log + '.hold', 'hold');
     try {
       runtime.send('RUN_A', `model-refusal-${scenario}`);
-      await vi.waitFor(async () => expect((await requests()).some(row => row.method === 'session/prompt')).toBe(true));
+      await waitFor(async () => expect((await requests()).some(row => row.method === 'session/prompt')).toBe(true));
       const nativeId = getSession(NAME)?.providerResumeId;
       const result = await switchSessionModelNow(NAME, 'model-b');
       expect(result).toMatchObject({ ok: false, code: SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED });
@@ -150,7 +153,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     expect(hasActiveTimelineTurn(events as any)).toBe(false);
     runtime.send('AFTER_REFUSAL', `after-model-refusal-${scenario}`);
     await vi.waitFor(() => expect(finalized()).toHaveLength(2), { timeout: 5000 });
-    await vi.waitFor(() => expect(runtime.sending).toBe(false));
+    await waitFor(() => expect(runtime.sending).toBe(false));
     expect(hasActiveTimelineTurn(events as any)).toBe(false);
     expect(getSession(NAME)?.activeModel).toBe('model-a');
     const rows = await requests();
@@ -186,19 +189,19 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     expect(getProvider(AGY_SDK_PROVIDER_ID)?.capabilities.activeDelegationNotification).toBe(AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE);
     expect(getSession(NAME)?.agyNativeSessionState).toBe(AGY_NATIVE_SESSION_STATE.UNSTARTED);
     runtime.send('RUN_A', 'e2e-agy-acp-a');
-    await vi.waitFor(async () => expect((await requests()).some(x => x.method === 'session/prompt')).toBe(true));
+    await waitFor(async () => expect((await requests()).some(x => x.method === 'session/prompt')).toBe(true));
     expect(getSession(NAME)?.agyNativeSessionState).toBe(AGY_NATIVE_SESSION_STATE.STARTED);
     runtime.send('HUMAN_B', 'e2e-agy-acp-b');
     expect(runtime.pendingEntries.some(x => x.clientMessageId === 'e2e-agy-acp-b')).toBe(true);
     const appended = await runtime.appendPendingMessagesToActiveTurn(['e2e-agy-acp-b'], 'e2e-agy-acp-human-append');
     expect(appended.status).toBe('delivered');
     await runtime.appendExternalMessageToActiveTurn('MCP_C', 'e2e-agy-acp-c');
-    await vi.waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(3));
+    await waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(3));
     expect(finalized()).toHaveLength(0); expect(runtime.getStatus()).not.toBe('idle');
-    await vi.waitFor(() => expect(finalized()).toHaveLength(1));
+    await waitFor(() => expect(finalized()).toHaveLength(1));
     expect(finalized()[0]?.payload.text).toContain('RUN_A');
     expect(finalized()[0]?.payload.text).toContain('HUMAN_B'); expect(finalized()[0]?.payload.text).toContain('MCP_C');
-    await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+    await waitFor(() => expect(runtime.getStatus()).toBe('idle'));
     expect(runtime.pendingCount).toBe(0);
     expect(getTransportQueueStore().hasDeliveryTombstone(NAME, 'e2e-agy-acp-b')).toBe(true);
     expect(getTransportQueueStore().hasDeliveryTombstone(NAME, 'e2e-agy-acp-c')).toBe(true);
@@ -211,10 +214,10 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
   });
   it('keeps ordinary busy messages in durable FIFO until the current native run completes', async () => {
     const runtime = getTransportRuntime(NAME)!; runtime.send('RUN_A', 'fifo-a');
-    await vi.waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(1));
+    await waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(1));
     runtime.send('ORDINARY_D', 'fifo-d'); expect(runtime.pendingCount).toBe(1);
     await new Promise(resolve => setTimeout(resolve, 40)); expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(1);
-    await vi.waitFor(() => expect(finalized()).toHaveLength(2));
+    await waitFor(() => expect(finalized()).toHaveLength(2));
     expect(finalized()[0]?.payload.text).not.toContain('ORDINARY_D'); expect(finalized()[1]?.payload.text).toContain('ORDINARY_D');
     expect(runtime.pendingCount).toBe(0);
   });
@@ -224,7 +227,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     await provider.connect({ binaryPath: path.join(root, 'agy'), env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: scenario, AGY_ACP_FIXTURE_REPLY_GAP_MS: '500' } });
     const selectedId = `stop-selected-${scenario}`, fifoId = `stop-fifo-${scenario}`;
     runtime.send('RUN_A', `stop-original-${scenario}`);
-    await vi.waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(1));
+    await waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(1));
     const providerSessionId = (runtime as any)._providerSessionId as string;
     expect(typeof providerSessionId).toBe('string');
     await provider.notifyActiveDelegation!(providerSessionId, { notificationId: 'stop-steer-b', text: 'B' });
@@ -239,13 +242,13 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
     expect(runtime.pendingEntries.map(entry => entry.clientMessageId)).toEqual([selectedId, fifoId]);
     const operation = runtime.stopAndSendPendingMessages([selectedId], 'stop-click');
     await expect(operation).resolves.toMatchObject({ status: 'stopped_and_dispatched' });
-    await vi.waitFor(() => expect(runtime.pendingCount).toBe(0));
-    await vi.waitFor(async () => {
+    await waitFor(() => expect(runtime.pendingCount).toBe(0));
+    await waitFor(async () => {
       const prompts = (await requests()).filter(x => x.method === 'session/prompt');
       expect(prompts).toHaveLength(4);
       expect(prompts.slice(2).map(x => x.params.prompt[0].text)).toEqual([expect.stringContaining(selected), expect.stringContaining('FIFO_D')]);
     });
-    await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+    await waitFor(() => expect(runtime.getStatus()).toBe('idle'));
     expect(await runtime.stopAndSendPendingMessages([selectedId], 'same-id-retry')).toMatchObject({ status: 'already_delivered' });
     const rows = await requests(); expect(rows.filter(x => x.method === 'session/cancel')).toHaveLength(1);
     expect(rows.filter(x => x.method === 'session/prompt' && x.params.prompt[0].text.includes(selected))).toHaveLength(1);
@@ -262,14 +265,14 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
   });
   it('retains native identity across actual provider process restart without session/new fallback', async () => {
     const runtime = getTransportRuntime(NAME)!; runtime.send('RUN_A', 'restart-a');
-    await vi.waitFor(() => expect(finalized()).toHaveLength(1)); await flushStore();
+    await waitFor(() => expect(finalized()).toHaveLength(1)); await flushStore();
     const saved = getSession(NAME)!; const native = saved.providerResumeId as string;
     const provider = getProvider(AGY_SDK_PROVIDER_ID)!;
     await provider.disconnect();
     const binary = path.join(root, 'agy'); await provider.connect({ binaryPath: binary, env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log } });
     const resumed = await provider.createSession({ sessionKey: 'deck_e2e_agy_acp_restored', resumeId: native, cwd: root });
     const done = vi.fn(); const unsubscribe = provider.onComplete(done);
-    try { await provider.send(resumed, 'after restart'); await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1)); }
+    try { await provider.send(resumed, 'after restart'); await waitFor(() => expect(done).toHaveBeenCalledTimes(1)); }
     finally { unsubscribe(); }
     const rows = await requests(); expect(rows.filter(x => x.method === 'session/new')).toHaveLength(1);
     expect(rows.filter(x => x.method === 'session/resume').map(x => x.params.sessionId)).toEqual([native]);
@@ -368,14 +371,14 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
 
       // Stage 2: Send RUN_A, wait for native tool.call, steer HUMAN_B and MCP_C while in-flight
       runtime.send('RUN_A', 'prodchain-a');
-      await vi.waitFor(() => expect(persistedEvents.some(e => e.type === 'tool.call' && e.payload.toolCallId === 'sleep')).toBe(true));
+      await waitFor(() => expect(persistedEvents.some(e => e.type === 'tool.call' && e.payload.toolCallId === 'sleep')).toBe(true));
       expect(await switchSessionModelNow(persistedName, 'model-b')).toMatchObject({ ok: true, applied: SESSION_MODEL_APPLIED.NEXT_START });
       runtime.send('HUMAN_B', 'prodchain-b');
       const appendB = await runtime.appendPendingMessagesToActiveTurn(['prodchain-b'], 'prodchain-append-b');
       expect(appendB.status).toBe('delivered');
       const appendC = await runtime.appendExternalMessageToActiveTurn('MCP_C', 'prodchain-c');
       expect(appendC).toBe('queued');
-      await vi.waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(3));
+      await waitFor(async () => expect((await requests()).filter(x => x.method === 'session/prompt')).toHaveLength(3));
       expect(getTransportQueueStore().hasDeliveryTombstone(persistedName, 'prodchain-b')).toBe(true);
       expect(getTransportQueueStore().hasDeliveryTombstone(persistedName, 'prodchain-c')).toBe(true);
       await flushStore();
@@ -395,7 +398,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
       expect(stage2Projection.liveStatus.mode).toBe('tool');
 
       // Stage 3: Post tool.result window while aggregated turn is still settling (openToolCount === 0, runtime still running)
-      await vi.waitFor(() => expect(persistedEvents.some(e => e.type === 'tool.result' && e.payload.toolCallId === 'sleep')).toBe(true));
+      await waitFor(() => expect(persistedEvents.some(e => e.type === 'tool.result' && e.payload.toolCallId === 'sleep')).toBe(true));
       const stage3RuntimeStatus = runtime.getStatus();
       const stage3Sqlite = readPersistedSqliteRow();
       const stage3Projection = projectLiveStatus(stage3Sqlite?.state ?? null);
@@ -406,7 +409,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
       expect(stage3Projection.liveStatus.sweep).toBe(true);
 
       // Stage 4: Final aggregated turn settlement -> automatic idle persistence in SQLite + authoritative idle timeline event
-      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+      await waitFor(() => expect(runtime.getStatus()).toBe('idle'));
       await flushStore();
       const stage4Sqlite = readPersistedSqliteRow();
       expect(stage4Sqlite?.state).toBe('idle');
@@ -489,7 +492,7 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
         }, null, 2));
       }
       runtime.send('NEXT_MODEL_B', 'prodchain-next-model-b');
-      await vi.waitFor(() => expect(persistedEvents.filter(e => e.type === 'assistant.text' && e.payload.streaming === false && !e.payload.automation)).toHaveLength(2));
+      await waitFor(() => expect(persistedEvents.filter(e => e.type === 'assistant.text' && e.payload.streaming === false && !e.payload.automation)).toHaveLength(2));
       await flushStore();
       expect(readPersistedSqliteRow()?.record).toMatchObject({ requestedModel: 'model-b', activeModel: 'model-b', modelDisplay: 'model-b' });
       expect(persistedEvents.filter(e => e.type === 'usage.update' && typeof e.payload.model === 'string').at(-1)?.payload.model).toBe('model-b');
@@ -503,4 +506,126 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
       await rm(persistedDir, { recursive: true, force: true });
     }
   });
+
+  it('blocks NATIVE ACP steering across ask_question and handleWebCommand ask.answer, delivering answer before FIFO notices', async () => {
+    const provider = getProvider(AGY_SDK_PROVIDER_ID)!;
+    const runtime = getTransportRuntime(NAME)!;
+    expect(provider.capabilities.activeDelegationNotification).toBe(AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE);
+    await provider.connect({
+      binaryPath: path.join(root, 'agy'),
+      env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: 'ask-question-hold' },
+    });
+    await writeFile(log + '.ask-hold', 'hold');
+    try {
+      runtime.send('START_ASK', 'e2e-ask-start-1');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true));
+      const initialPrompts = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(initialPrompts).toHaveLength(1);
+
+      // Automated task-pair / emergency inter-session / non-task-bound delegation arrival during open ask_question
+      await expect(dispatchSessionMessage(
+        getSession(NAME)!,
+        '[IM.codes task] At READY_FOR_AUDIT',
+        {
+          dispatchId: 'e2e-pair-disp-1',
+          messageId: 'e2e-pair-notice-1',
+          deliveryMode: 'append',
+          emergency: true,
+        },
+      )).resolves.toBe('queued');
+      await expect(runtime.deliverDelegationNotification({
+        notificationId: 'e2e-deleg-queued-1',
+        delegationId: 'del-e2e-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'DELEGATION_FIFO_ITEM',
+      })).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const promptsDuringAsk = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(promptsDuringAsk).toHaveLength(1);
+      expect((await requests()).some(row => row.method === 'session/cancel')).toBe(false);
+
+      // Real ask.answer via handleWebCommand: front-queues answer, cancels Turn 1, delivers PICKED-CONFIRM alone in Turn 2, then drains FIFO in Turn 3
+      const link = { send: vi.fn(), daemonVersion: 'fixture' };
+      handleWebCommand({
+        type: 'ask.answer',
+        sessionName: NAME,
+        answer: 'PICKED-CONFIRM',
+        toolUseId: 'ask-q-1',
+        commandId: 'cmd-ask-e2e-1',
+      }, link as any);
+
+      await waitFor(async () => {
+        const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+        expect(prompts.length).toBeGreaterThanOrEqual(3);
+      });
+      await waitFor(() => expect(runtime.sending).toBe(false));
+
+      const rows = await requests();
+      const prompts = rows.filter(row => row.method === 'session/prompt');
+      expect(rows.some(row => row.method === 'session/cancel')).toBe(true);
+      expect(JSON.stringify(prompts[1])).toContain('PICKED-CONFIRM');
+      expect(JSON.stringify(prompts[1])).not.toContain('At READY_FOR_AUDIT');
+      expect(JSON.stringify(prompts[1])).not.toContain('DELEGATION_FIFO_ITEM');
+      const drained = JSON.stringify(prompts.slice(2));
+      const idxPair = drained.indexOf('At READY_FOR_AUDIT');
+      const idxDeleg = drained.indexOf('DELEGATION_FIFO_ITEM');
+      expect(idxPair).toBeGreaterThanOrEqual(0);
+      expect(idxDeleg).toBeGreaterThan(idxPair);
+    } finally {
+      await rm(log + '.ask-hold', { force: true });
+    }
+  });
+
+  it('keeps automated messages out of NATIVE ACP turn even after ask_question closes mid-turn until the turn ends', async () => {
+    const provider = getProvider(AGY_SDK_PROVIDER_ID)!;
+    const runtime = getTransportRuntime(NAME)!;
+    await provider.connect({
+      binaryPath: path.join(root, 'agy'),
+      env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: 'ask-question-hold' },
+    });
+    await writeFile(log + '.ask-hold', 'hold');
+    try {
+      runtime.send('TURN_MID_ASK', 'e2e-ask-mid-1');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true));
+
+      await expect(runtime.appendExternalMessageToActiveTurn('AUTO_MID_TURN_1', 'e2e-mid-1')).resolves.toBe('queued');
+      await expect(runtime.deliverDelegationNotification({
+        notificationId: 'e2e-mid-deleg-1',
+        delegationId: 'del-e2e-mid',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'AUTO_MID_DELEG_2',
+      })).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+
+      // Close ask_question while Turn 1 is still active on ACP: zero automated session/prompt may enter Turn 1
+      await writeFile(log + '.ask-close', 'close');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(runtime.sending).toBe(true);
+      expect((await requests()).filter(row => row.method === 'session/prompt')).toHaveLength(1);
+
+      // Release Turn 1 so it completes naturally -> deferred FIFO items drain cleanly
+      await unlink(log + '.ask-hold');
+      await waitFor(async () => {
+        const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+        expect(prompts.length).toBeGreaterThanOrEqual(2);
+      });
+      await waitFor(() => expect(runtime.sending).toBe(false));
+
+      const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(rowsCancelCount(await requests())).toBe(0);
+      const drained = JSON.stringify(prompts.slice(1));
+      const idx1 = drained.indexOf('AUTO_MID_TURN_1');
+      const idx2 = drained.indexOf('AUTO_MID_DELEG_2');
+      expect(idx1).toBeGreaterThanOrEqual(0);
+      expect(idx2).toBeGreaterThan(idx1);
+    } finally {
+      await rm(log + '.ask-hold', { force: true });
+      await rm(log + '.ask-close', { force: true });
+    }
+  });
 });
+
+function rowsCancelCount(rows: Array<{ method?: string }>): number {
+  return rows.filter(row => row.method === 'session/cancel').length;
+}

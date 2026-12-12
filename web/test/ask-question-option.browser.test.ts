@@ -44,12 +44,27 @@ describe('ask.question option clickability & real computed styles in Chromium', 
             const root = document.getElementById('root');
             const App = () => {
               const [modalOpen, setModalOpen] = useState(true);
+              const historyEvents = Array.from({ length: 16 }, (_, idx) => ({
+                eventId: 'h-msg-' + idx,
+                sessionId: 'deck_proj_brain',
+                ts: 1699999900000 + idx * 1000,
+                seq: idx + 1,
+                epoch: 1,
+                source: 'daemon',
+                confidence: 'high',
+                type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+                payload: {
+                  text: 'History entry ' + idx + ' for scroll verification when an ask question card is pending at the bottom of the chat timeline.',
+                  streaming: false,
+                },
+              }));
               const events = [
+                ...historyEvents,
                 {
                   eventId: 'ask-answered',
                   sessionId: 'deck_proj_brain',
                   ts: 1700000000000,
-                  seq: 1,
+                  seq: 101,
                   epoch: 1,
                   source: 'daemon',
                   confidence: 'high',
@@ -63,7 +78,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                   eventId: 'u-answered',
                   sessionId: 'deck_proj_brain',
                   ts: 1700000001000,
-                  seq: 2,
+                  seq: 102,
                   epoch: 1,
                   source: 'user',
                   confidence: 'high',
@@ -74,7 +89,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                   eventId: 'a-normal-msg',
                   sessionId: 'deck_proj_brain',
                   ts: 1700000001500,
-                  seq: 3,
+                  seq: 103,
                   epoch: 1,
                   source: 'daemon',
                   confidence: 'high',
@@ -85,7 +100,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                   eventId: 'ask-pending',
                   sessionId: 'deck_proj_brain',
                   ts: 1700000002000,
-                  seq: 3,
+                  seq: 104,
                   epoch: 1,
                   source: 'daemon',
                   confidence: 'high',
@@ -108,6 +123,8 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                         options: [
                           { label: 'Unit', description: 'Fast component checks' },
                           { label: 'Browser', description: 'Real Chromium geometry check' },
+                          { label: 'Lint', description: 'Style and localization parity checks' },
+                          { label: 'Security', description: 'Boundary and sanitization audit checks' },
                         ],
                       },
                     ],
@@ -156,7 +173,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       platform: 'browser',
       jsx: 'automatic',
       jsxImportSource: 'preact',
-      alias: { '@shared': sharedDir },
+      alias: { '@shared': sharedDir, '@enterprise': resolve(webDir, 'src/enterprise/noop.ts') },
       plugins: [{
         name: 'stub-i18next',
         setup(b) {
@@ -268,15 +285,16 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       });
       expect(roHover).toEqual({ bg: roInfo.bg, border: roInfo.border });
 
-      // 2b. Verify pending dock height is NOT artificially capped at min(46vh, 360px) on desktop:
-      //     a >360px multi-question card fits at full natural height with Answer button unclipped and no inner scroll.
-      const desktopDockMetrics = await page.locator('.chat-pending-ask-dock').evaluate((dock) => {
+      // 2b. Verify pending card lives in-flow inside .chat-view without artificial height cap or inner scrollbar:
+      //     a >360px multi-question card fits at full natural height with Answer button unclipped and no nested scroll.
+      const desktopDockMetrics = await page.locator('.chat-view .chat-pending-ask-dock').evaluate((dock) => {
         const card = dock.querySelector('[data-event-id="ask-pending"]')!;
         const submit = dock.querySelector('button.ask-btn-submit')!;
         const dockRect = dock.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();
         const submitRect = submit.getBoundingClientRect();
         return {
+          inChatView: Boolean(dock.closest('.chat-view')),
           dockHeight: dockRect.height,
           cardHeight: cardRect.height,
           scrollHeight: dock.scrollHeight,
@@ -284,10 +302,24 @@ describe('ask.question option clickability & real computed styles in Chromium', 
           submitVisibleInDock: submitRect.bottom <= dockRect.bottom + 2,
         };
       });
+      expect(desktopDockMetrics.inChatView).toBe(true);
       expect(desktopDockMetrics.cardHeight).toBeGreaterThan(360);
       expect(desktopDockMetrics.dockHeight).toBeGreaterThan(360);
       expect(desktopDockMetrics.scrollHeight).toBeLessThanOrEqual(desktopDockMetrics.clientHeight + 2);
       expect(desktopDockMetrics.submitVisibleInDock).toBe(true);
+
+      // Scroll up via real mouse wheel to inspect compact answered card earlier in timeline, then jump back down via .chat-scroll-btn
+      const cvBoxDesktop = await page.locator('.chat-view').boundingBox();
+      expect(cvBoxDesktop).not.toBeNull();
+      await page.mouse.move(cvBoxDesktop!.x + cvBoxDesktop!.width / 2, cvBoxDesktop!.y + cvBoxDesktop!.height / 2);
+      for (let step = 0; step < 5; step += 1) {
+        await page.mouse.wheel(0, -300);
+      }
+      await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(1);
+
+      // Return to bottom before checking interactive card options
+      await page.locator('.chat-scroll-btn').click();
+      await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(0);
 
       // 3. Verify interactive inline card: unselected vs hover vs selected computed styles + vertical stacking
       const inlineCard = page.locator('[data-event-id="ask-pending"]');
@@ -391,7 +423,8 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       await page.waitForTimeout(20);
       expect(await inlineOptions.nth(2).evaluate((el) => (el.querySelector('input') as HTMLInputElement).checked)).toBe(false);
 
-      // 5. Mobile 390x844 across 75%, 85%, 100% zoom: no horizontal overflow and dock stays unconstrained above 300px
+      // 5. Mobile 390x844 across 75%, 85%, 100% zoom: no horizontal overflow, card stays at full natural height,
+      //    AND scrolling up moves the pending card out of view so 100% of history is readable unobstructed.
       for (const zoom of [0.75, 0.85, 1]) {
         await page.setViewportSize({ width: 390, height: 844 });
         await page.evaluate((z) => {
@@ -405,42 +438,159 @@ describe('ask.question option clickability & real computed styles in Chromium', 
         }));
         expect(overflow.scrollW).toBeLessThanOrEqual(overflow.clientW + 1);
         if (zoom === 1) {
+          // Ensure scrolled to bottom first
+          await page.locator('.chat-view').evaluate((cv) => {
+            cv.scrollTop = cv.scrollHeight;
+          });
+          await page.waitForTimeout(30);
           const mobileDock = await page.locator('.chat-pending-ask-dock').evaluate((dock) => {
+            const chatView = dock.closest('.chat-view')!;
             const submitRect = dock.querySelector('button.ask-btn-submit')!.getBoundingClientRect();
             const dockRect = dock.getBoundingClientRect();
+            const chatViewRect = chatView.getBoundingClientRect();
             return {
               dockHeight: dockRect.height,
               scrollHeight: dock.scrollHeight,
               clientHeight: dock.clientHeight,
-              submitVisible: submitRect.bottom <= dockRect.bottom + 2,
+              submitVisible: submitRect.bottom <= chatViewRect.bottom + 2,
+              chatScrollable: chatView.scrollHeight > chatView.clientHeight,
             };
           });
           expect(mobileDock.dockHeight).toBeGreaterThan(300);
           expect(mobileDock.scrollHeight).toBeLessThanOrEqual(mobileDock.clientHeight + 2);
           expect(mobileDock.submitVisible).toBe(true);
+          expect(mobileDock.chatScrollable).toBe(true);
+
+          // Simulate upward wheel gesture starting directly on the ask card: .chat-view must scroll up and push dock off-screen
+          const dockBox = await page.locator('.chat-pending-ask-dock').boundingBox();
+          expect(dockBox).not.toBeNull();
+          await page.mouse.move(dockBox!.x + dockBox!.width / 2, dockBox!.y + dockBox!.height / 2);
+          for (let step = 0; step < 8; step += 1) {
+            await page.mouse.wheel(0, -300);
+          }
+          await expect.poll(async () => {
+            return await page.evaluate(() => {
+              const cv = document.querySelector('.chat-view')!;
+              const dockRect = document.querySelector('.chat-pending-ask-dock')!.getBoundingClientRect();
+              const cvRect = cv.getBoundingClientRect();
+              const topHistory = document.querySelector('[data-event-id="h-msg-0"]')!.getBoundingClientRect();
+              return {
+                scrollTop: cv.scrollTop,
+                dockOffscreenBelow: dockRect.top >= cvRect.bottom - 1,
+                topHistoryVisible: topHistory.top >= cvRect.top - 1 && topHistory.bottom <= cvRect.bottom + 1,
+                scrollBtnVisible: Boolean(document.querySelector('.chat-scroll-btn')),
+              };
+            });
+          }).toEqual({
+            scrollTop: 0,
+            dockOffscreenBelow: true,
+            topHistoryVisible: true,
+            scrollBtnVisible: true,
+          });
+
+          // Clicking .chat-scroll-btn jumps cleanly back to bottom with interactive card ready
+          await page.locator('.chat-scroll-btn').click();
+          await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(0);
+          await expect.poll(async () => {
+            return await page.evaluate(() => {
+              const cvRect = document.querySelector('.chat-view')!.getBoundingClientRect();
+              const submitRect = document.querySelector('.chat-pending-ask-dock button.ask-btn-submit')!.getBoundingClientRect();
+              return submitRect.bottom <= cvRect.bottom + 2 && submitRect.top >= cvRect.top - 1;
+            });
+          }).toBe(true);
+
+          // While .ask-custom-input is visible and focused (even slightly scrolled up from bottom),
+          // Home/End/Arrow/Space must work inside the input without .chat-view onKeyDown jumping to bottom
+          await page.mouse.wheel(0, -120);
+          await page.waitForTimeout(30);
+          const customInput = page.locator('[data-event-id="ask-pending"] input.ask-custom-input').first();
+          const beforeTop = await customInput.evaluate((el: HTMLInputElement) => {
+            el.focus();
+            el.value = 'abc';
+            return el.closest('.chat-view')!.scrollTop;
+          });
+          await page.keyboard.press('Home');
+          expect(await customInput.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(0);
+          await page.keyboard.press('End');
+          await page.waitForTimeout(30);
+          expect(await customInput.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(3);
+          expect(await page.locator('.chat-view').evaluate((cv) => cv.scrollTop)).toBe(beforeTop);
+          await page.locator('.chat-view').evaluate((cv) => {
+            cv.scrollTop = cv.scrollHeight;
+          });
+          await page.waitForTimeout(30);
         }
       }
 
-      // Extreme short viewport safety: dock shrinks inside .chat-main (never clipped past bottom) and scrolls cleanly
+      // Extreme short viewport safety: .chat-pending-ask-dock stays in-flow (no nested dock scrollbar) while .chat-view scrolls cleanly inside .chat-main
       await page.setViewportSize({ width: 1280, height: 260 });
       await page.waitForTimeout(30);
-      const shortDock = await page.evaluate(() => {
+      await page.locator('.chat-view').evaluate((cv) => {
+        cv.scrollTop = cv.scrollHeight;
+      });
+      await page.waitForTimeout(30);
+      const shortViewport = await page.evaluate(() => {
         const main = document.querySelector('.chat-main')!.getBoundingClientRect();
+        const cv = document.querySelector('.chat-view')!;
+        const cvRect = cv.getBoundingClientRect();
         const dock = document.querySelector('.chat-pending-ask-dock')!;
-        const dockRect = dock.getBoundingClientRect();
+        const submitRect = dock.querySelector('button.ask-btn-submit')!.getBoundingClientRect();
         return {
-          dockH: dockRect.height,
-          mainH: main.height,
-          dockBottom: dockRect.bottom,
+          cvHeight: cvRect.height,
+          mainHeight: main.height,
+          cvBottom: cvRect.bottom,
           mainBottom: main.bottom,
-          scrollable: dock.scrollHeight > dock.clientHeight,
+          cvScrollable: cv.scrollHeight > cv.clientHeight,
+          dockNestedScroll: dock.scrollHeight > dock.clientHeight + 2,
+          submitReachableAtBottom: submitRect.bottom <= cvRect.bottom + 2,
         };
       });
-      expect(shortDock.dockH).toBeLessThanOrEqual(shortDock.mainH + 2);
-      expect(shortDock.dockBottom).toBeLessThanOrEqual(shortDock.mainBottom + 2);
-      expect(shortDock.scrollable).toBe(true);
+      expect(shortViewport.cvHeight).toBeLessThanOrEqual(shortViewport.mainHeight + 2);
+      expect(shortViewport.cvBottom).toBeLessThanOrEqual(shortViewport.mainBottom + 2);
+      expect(shortViewport.cvScrollable).toBe(true);
+      expect(shortViewport.dockNestedScroll).toBe(false);
+      expect(shortViewport.submitReachableAtBottom).toBe(true);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(30);
+
+      // 5b. Desktop right-click on .ask-custom-input (inside .chat-view) must preserve native contextmenu
+      //     (defaultPrevented === false, no .chat-sel-menu, no .chat-highlight), while normal history keeps custom contextmenu.
+      await page.evaluate(() => {
+        (window as unknown as { __ctxLogs?: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs = [];
+        document.addEventListener('contextmenu', (ev) => {
+          const el = ev.target as HTMLElement | null;
+          const id = el?.classList.contains('ask-custom-input')
+            ? 'custom-input'
+            : (el?.closest('[data-event-id]')?.getAttribute('data-event-id') ?? 'other');
+          (window as unknown as { __ctxLogs: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs.push({
+            id,
+            defaultPrevented: ev.defaultPrevented,
+          });
+        });
+      });
+
+      const desktopCustomInput = page.locator('.chat-pending-ask-dock input.ask-custom-input').first();
+      await desktopCustomInput.scrollIntoViewIfNeeded();
+      await desktopCustomInput.click({ button: 'right' });
+      await page.waitForTimeout(30);
+      expect(await page.locator('.chat-sel-menu').count()).toBe(0);
+      expect(await page.locator('.chat-highlight').count()).toBe(0);
+
+      const normalMsg = page.locator('[data-event-id="a-normal-msg"]');
+      await normalMsg.scrollIntoViewIfNeeded();
+      await normalMsg.click({ button: 'right' });
+      await expect.poll(() => page.locator('.chat-sel-menu').count()).toBe(1);
+      expect(await page.locator('.chat-highlight').count()).toBe(1);
+
+      const ctxLogs = await page.evaluate(() => (window as unknown as { __ctxLogs: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs);
+      expect(ctxLogs).toEqual([
+        { id: 'custom-input', defaultPrevented: false },
+        { id: 'a-normal-msg', defaultPrevented: true },
+      ]);
+
+      await page.waitForTimeout(420);
+      await page.locator('.chat-view').click({ position: { x: 8, y: 8 } });
+      await expect.poll(() => page.locator('.chat-sel-menu').count()).toBe(0);
 
       // Submit inline answer and verify payload + instant transition into compact non-interactive answered card
       await inlineCard.locator('button.ask-btn-submit').click();

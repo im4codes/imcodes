@@ -516,6 +516,33 @@ export function windowsExecutableFileAclCommands(path: string): WindowsAclComman
   ];
 }
 
+/**
+ * User-readable, SYSTEM/Admin-writable DACL for non-sensitive public identity
+ * files (e.g. `public-identity.json`, zero secrets) read by unprivileged
+ * interactive apps such as IM.codes PC App.
+ */
+export function windowsPublicReadableFileAclCommands(path: string): WindowsAclCommand[] {
+  return [
+    [path, '/reset'],
+    [path, '/grant:r', `${WINDOWS_SYSTEM_SID}:F`],
+    [path, '/grant:r', `${WINDOWS_ADMINISTRATORS_SID}:F`],
+    [path, '/grant:r', `${WINDOWS_AUTHENTICATED_USERS_SID}:R`],
+    [path, '/inheritance:r'],
+    [path, '/setowner', WINDOWS_SYSTEM_SID],
+  ];
+}
+
+export function windowsPublicReadableDirAclCommands(dir: string): WindowsAclCommand[] {
+  return [
+    [dir, '/reset'],
+    [dir, '/grant:r', `${WINDOWS_SYSTEM_SID}:(OI)(CI)F`],
+    [dir, '/grant:r', `${WINDOWS_ADMINISTRATORS_SID}:(OI)(CI)F`],
+    [dir, '/grant:r', `${WINDOWS_AUTHENTICATED_USERS_SID}:(OI)(CI)RX`],
+    [dir, '/inheritance:r'],
+    [dir, '/setowner', WINDOWS_SYSTEM_SID],
+  ];
+}
+
 export function windowsComputerUseHelperAclCommands(path: string): WindowsAclCommand[] {
   return [
     // Protect only the helper root. Its children must keep inheriting these

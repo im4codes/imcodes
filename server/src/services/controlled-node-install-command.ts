@@ -1,5 +1,11 @@
 import { linuxControlledNodeAbiDetectionScript } from './controlled-node-abi-detection.js';
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD, type ControlledNodeAbiProfile } from '../../../shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+  normalizeControlledNodeAbiProfile,
+  type ControlledNodeAbiProfile,
+} from '../../../shared/controlled-node-abi.js';
 /**
  * One-line install commands for controlled nodes.
  *
@@ -22,7 +28,9 @@ import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD, type C
 import { isCanonicalServerOrigin } from '../security/server-url.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_INSTALL_COMMAND_PATH,
+  CONTROLLED_NODE_OS_LINUX,
   isControlledNodeInstallCode,
   type ControlledNodeArtifactArch,
   type ControlledNodeOs,
@@ -30,12 +38,16 @@ import {
 import { buildWindowsReleasePublisherTrustScriptForVariable } from '../../../shared/windows-release-publisher-trust.js';
 import {
   CONTROLLED_NODE_ENROLL_STDIN_FLAG,
+  CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE,
   CONTROLLED_NODE_INSTALL_PAYLOAD_PATH,
+  CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV,
   CONTROLLED_NODE_INSTALL_SUBCOMMAND,
   CONTROLLED_NODE_INSTALL_TICKET_FIELD,
+  CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG,
 } from '../../../shared/controlled-node-install.js';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SCRIPT_CURL_TIMEOUT_FLAGS = '--connect-timeout 15 --max-time 60';
 
 export { CONTROLLED_NODE_INSTALL_COMMAND_PATH };
 
@@ -95,11 +107,16 @@ function renderShellScript(
   serverUrl: string,
   installCode: string,
   os: ControlledNodeOs,
+  arch: ControlledNodeArtifactArch,
   abiProfile?: ControlledNodeAbiProfile,
+  withRemoteDesktop = false,
 ): string {
   const expectOs = os === 'mac' ? 'mac' : 'linux';
-  const curlProtocolFlags = `${curlTransportFlags(serverUrl)} `;
-  const httpsCurlProtocolFlags = `${curlTransportFlags('https://')} `;
+  const curlProtocolFlags = curlTransportFlags(serverUrl);
+  const httpsCurlProtocolFlags = curlTransportFlags('https://');
+  const installExecutionLine = (os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64 && withRemoteDesktop)
+    ? `  ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}=1 "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ ${CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG} < "$imcodes_enroll"`
+    : `  "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"`;
   // wget is the fallback when curl is absent, and follows redirects just as
   // readily.
   //
@@ -114,7 +131,6 @@ function renderShellScript(
   // bounded hop-by-hop loop with `--max-redirect=0` and validates every
   // `Location` target (HTTPS-only, no embedded credentials) before following it.
   // This mirrors the PowerShell `-MaximumRedirection 0` policy.
-  const wgetProtocolFlags = '--max-redirect=0 ';
   return String.raw`#!/bin/sh
 # IM.codes controlled-node installer.
 imcodes_check_https_url() {
@@ -133,20 +149,47 @@ imcodes_check_https_url() {
   return 0
 }
 
+imcodes_wget() {
+  if LC_ALL=C wget -S --max-redirect=0 --timeout=45 --tries=1 "$@" 2>"$imcodes_wget_log"; then
+    return 0
+  else
+    imcodes_status=$?
+  fi
+  # wget uses exit 4 for several network failures. Translate only its
+  # connection/read timeout diagnostics to the curl timeout status.
+  if [ "$imcodes_status" -eq 4 ] && grep -Eq 'failed: (Connection|Operation) timed out[.]?$|Read error.*[(](Connection|Operation) timed out[)]' "$imcodes_wget_log"; then
+    return 28
+  fi
+  return "$imcodes_status"
+}
+
+imcodes_download_failed() {
+  case "$1:$2" in
+    payload:28) echo '__PAYLOAD_DOWNLOAD_TIMEOUT__' >&2 ;;
+    binary:28) echo '__BINARY_DOWNLOAD_TIMEOUT__' >&2 ;;
+    payload:*) echo "IM.codes: download failed. The install command may have been revoked or used up." >&2 ;;
+    binary:*) echo "IM.codes: binary download failed." >&2 ;;
+  esac
+  exit 1
+}
+
 imcodes_download_https_wget() {
   imcodes_url=$1
   imcodes_out=$2
-  imcodes_hdr="$imcodes_dir/wget-headers"
   imcodes_hop=0
   while :; do
     imcodes_check_https_url "$imcodes_url" || {
       echo "IM.codes: refused non-HTTPS or credential-bearing artifact URL." >&2
       return 1
     }
-    rm -f "$imcodes_out" "$imcodes_hdr"
-    if wget -S --max-redirect=0 "$imcodes_url" -O "$imcodes_out" 2>"$imcodes_hdr"; then
-      rm -f "$imcodes_hdr"
+    rm -f "$imcodes_out"
+    if imcodes_wget "$imcodes_url" -O "$imcodes_out"; then
       return 0
+    else
+      imcodes_status=$?
+      if [ "$imcodes_status" -eq 28 ]; then
+        return 28
+      fi
     fi
     imcodes_loc=$(awk '
       {
@@ -167,11 +210,9 @@ imcodes_download_https_wget() {
         if (code ~ /^(301|302|303|307|308)$/ && loc != "") print loc
         else exit 1
       }
-    ' "$imcodes_hdr") || {
-      rm -f "$imcodes_hdr"
+    ' "$imcodes_wget_log") || {
       return 1
     }
-    rm -f "$imcodes_hdr"
     if [ "$imcodes_hop" -ge 5 ]; then
       echo "IM.codes: too many artifact redirects." >&2
       return 1
@@ -251,7 +292,7 @@ imcodes_install() {
 
   if [ "$(id -u)" -ne 0 ]; then
     echo "IM.codes: this installer needs root." >&2
-    echo "  curl -fsSL __CURL_PROTOCOL_FLAGS__$imcodes_server/i/$imcodes_code | sudo sh" >&2
+    echo "  curl -fsSL __CURL_PROTOCOL_FLAGS__ __SCRIPT_CURL_TIMEOUT_FLAGS__ $imcodes_server/i/$imcodes_code | sudo sh" >&2
     exit 1
   fi
 
@@ -275,19 +316,17 @@ imcodes_install() {
   imcodes_payload="$imcodes_dir/payload.json"
   imcodes_meta="$imcodes_dir/meta"
   imcodes_enroll="$imcodes_dir/enroll.json"
+  imcodes_wget_log="$imcodes_dir/wget-headers"
 
   echo "IM.codes: downloading..."
   if command -v curl >/dev/null 2>&1; then
     set -- --data-urlencode "__TICKET_FIELD__=$imcodes_code"
-    if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
+    if [ "$imcodes_abi" != '__MODERN_ABI__' ]; then
       set -- "$@" --data-urlencode "__ABI_FIELD__=$imcodes_abi"
     fi
-    curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__\
+    curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__ __SCRIPT_CURL_TIMEOUT_FLAGS__ \
       "$@" \
-      "$imcodes_server__PAYLOAD_PATH__" -o "$imcodes_payload" || {
-      echo "IM.codes: download failed. The install command may have been revoked or used up." >&2
-      exit 1
-    }
+      "$imcodes_server__PAYLOAD_PATH__" -o "$imcodes_payload" || imcodes_download_failed payload "$?"
   elif command -v wget >/dev/null 2>&1; then
     # Any wget that does not advertise --max-redirect cannot pin redirects;
     # BusyBox's applet is the common case but the branch is not specific to it,
@@ -300,14 +339,11 @@ imcodes_install() {
       exit 1
     fi
     imcodes_post_data="__TICKET_FIELD__=$imcodes_code"
-    if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
+    if [ "$imcodes_abi" != '__MODERN_ABI__' ]; then
       imcodes_post_data="$imcodes_post_data&__ABI_FIELD__=$imcodes_abi"
     fi
-    wget -q __WGET_PROTOCOL_FLAGS__--post-data="$imcodes_post_data" \
-      "$imcodes_server__PAYLOAD_PATH__" -O "$imcodes_payload" || {
-      echo "IM.codes: download failed. The install command may have been revoked or used up." >&2
-      exit 1
-    }
+    imcodes_wget --post-data="$imcodes_post_data" \
+      "$imcodes_server__PAYLOAD_PATH__" -O "$imcodes_payload" || imcodes_download_failed payload "$?"
   else
     echo "IM.codes: neither curl nor wget is available." >&2
     exit 1
@@ -398,7 +434,7 @@ imcodes_install() {
     *) exit 1 ;;
   esac
 
-  if [ "$imcodes_abi" = '__COMPAT_ABI__' ] && [ "$imcodes_response_abi" != "$imcodes_abi" ]; then
+  if [ "$imcodes_abi" != '__MODERN_ABI__' ] && [ "$imcodes_response_abi" != "$imcodes_abi" ]; then
     echo "IM.codes: server did not acknowledge the requested ABI; refusing to execute." >&2
     exit 1
   fi
@@ -406,31 +442,21 @@ imcodes_install() {
   if command -v curl >/dev/null 2>&1; then
     case "$imcodes_artifact_url" in
       https://*)
-        curl -fsSL --max-redirs 5 __HTTPS_ARTIFACT_CURL_FLAGS__"$imcodes_artifact_url" -o "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        curl -fsSL --max-redirs 5 __HTTPS_ARTIFACT_CURL_FLAGS__ __ARTIFACT_CURL_TIMEOUT_FLAGS__ \
+          "$imcodes_artifact_url" -o "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
       http://*)
-        curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__"$imcodes_artifact_url" -o "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__ __ARTIFACT_CURL_TIMEOUT_FLAGS__ \
+          "$imcodes_artifact_url" -o "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$imcodes_artifact_url" in
       https://*)
-        imcodes_download_https_wget "$imcodes_artifact_url" "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        imcodes_download_https_wget "$imcodes_artifact_url" "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
       http://*)
-        wget -q __WGET_PROTOCOL_FLAGS__"$imcodes_artifact_url" -O "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        imcodes_wget "$imcodes_artifact_url" -O "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
     esac
   fi
@@ -458,20 +484,30 @@ imcodes_install() {
 
   chmod 700 "$imcodes_binary"
   echo "IM.codes: installing..."
-  "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+  imcodes_rc=0
+__INSTALL_EXECUTION_LINE__ || imcodes_rc=$?
+  if [ "$imcodes_rc" -ne 0 ]; then
+    echo "IM.codes: installer exited with code $imcodes_rc." >&2
+    return "$imcodes_rc"
+  fi
 }
 
 imcodes_install
 `
-    .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile))
+    .replace('__INSTALL_EXECUTION_LINE__', installExecutionLine)
+    .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile, arch))
     .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
+    .replace(/__MODERN_ABI__/g, CONTROLLED_NODE_ABI_MODERN)
     .replace(/__COMPAT_ABI__/g, CONTROLLED_NODE_ABI_GLIBC217)
     .replace(/__SERVER_URL__/g, serverUrl)
     .replace(/__INSTALL_CODE__/g, installCode)
     .replace(/__EXPECT_OS__/g, expectOs)
     .replace(/__CURL_PROTOCOL_FLAGS__/g, curlProtocolFlags)
     .replace(/__HTTPS_ARTIFACT_CURL_FLAGS__/g, httpsCurlProtocolFlags)
-    .replace(/__WGET_PROTOCOL_FLAGS__/g, wgetProtocolFlags)
+    .replace(/__SCRIPT_CURL_TIMEOUT_FLAGS__/g, SCRIPT_CURL_TIMEOUT_FLAGS)
+    .replace(/__ARTIFACT_CURL_TIMEOUT_FLAGS__/g, '--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600')
+    .replace('__PAYLOAD_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD)
+    .replace('__BINARY_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY)
     .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
     .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
     .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
@@ -492,10 +528,19 @@ function renderPowerShellScript(
   installCode: string,
   arch: ControlledNodeArtifactArch,
   expectedSignerSha256: string,
+  abiProfile?: ControlledNodeAbiProfile,
 ): string {
   if (!SHA256_RE.test(expectedSignerSha256)) {
     throw new Error('invalid_windows_release_signer_sha256');
   }
+  const normalizedAbi = normalizeControlledNodeAbiProfile(abiProfile) ?? CONTROLLED_NODE_ABI_MODERN;
+  const nonModernAbi = normalizedAbi !== CONTROLLED_NODE_ABI_MODERN ? normalizedAbi : null;
+  const payloadPostBody = nonModernAbi
+    ? `@{ __TICKET_FIELD__ = $code; __ABI_FIELD__ = '${nonModernAbi}' }`
+    : `@{ __TICKET_FIELD__ = $code }`;
+  const responseAbiCheck = nonModernAbi
+    ? `\n    if ([string]$payload.__ABI_FIELD__ -cne '${nonModernAbi}') {\n      Write-Host 'IM.codes: server did not acknowledge the requested ABI; refusing to execute.' -ForegroundColor Red\n      Exit-ImcodesFailure\n      return\n    }`
+    : '';
   const expectArch = arch === CONTROLLED_NODE_ARCH_ARM64 ? 'ARM64' : 'AMD64';
   const publisherTrustScript = buildWindowsReleasePublisherTrustScriptForVariable(
     'binary',
@@ -508,6 +553,13 @@ foreach ($requiredStoreName in @('TrustedPeople', 'TrustedPublisher')) {
 }
 `;
   return String.raw`# IM.codes controlled-node installer.
+$script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')
+function Exit-ImcodesFailure {
+  param([int]$Code = 1)
+  if ($script:ImcodesNonInteractive) {
+    exit $Code
+  }
+}
 function Invoke-ImcodesInstall {
   $ErrorActionPreference = 'Stop'
   $server = '__SERVER_URL__'
@@ -517,6 +569,10 @@ function Invoke-ImcodesInstall {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($identity)
   if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($script:ImcodesNonInteractive) {
+      Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red
+      exit 1
+    }
     Write-Host 'IM.codes: administrator rights are required; a prompt will appear.'
     $relaunch = "irm -MaximumRedirection 0 '$server/i/$code' | iex"
     try {
@@ -534,6 +590,7 @@ function Invoke-ImcodesInstall {
   if ($hostArch -ne $expectArch) {
     Write-Host "IM.codes: this command installs the $expectArch build, but this machine is $hostArch." -ForegroundColor Red
     Write-Host 'IM.codes: generate the matching command from the IM.codes web page.' -ForegroundColor Red
+    Exit-ImcodesFailure
     return
   }
 
@@ -546,38 +603,45 @@ function Invoke-ImcodesInstall {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Write-Host 'IM.codes: downloading...'
     try {
-      $payloadResponse = Invoke-WebRequest -Uri ($server + '__PAYLOAD_PATH__') -Method Post -Body @{ __TICKET_FIELD__ = $code } -UseBasicParsing -MaximumRedirection 0
+      $payloadResponse = Invoke-WebRequest -Uri ($server + '__PAYLOAD_PATH__') -Method Post -Body __PAYLOAD_POST_BODY__ -UseBasicParsing -MaximumRedirection 0
       $payload = $payloadResponse.Content | ConvertFrom-Json
     } catch {
       Write-Host 'IM.codes: download failed. The install command may have been revoked or used up.' -ForegroundColor Red
       Write-Host ("IM.codes: " + $_.Exception.Message) -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if (-not $payload -or -not $payload.artifactUrl -or -not $payload.sha256 -or -not $payload.enrollment) {
       Write-Host 'IM.codes: invalid enrollment payload from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
-    }
+    }__RESPONSE_ABI_CHECK__
     $artifactUri = $null
     if (-not [Uri]::TryCreate([string]$payload.artifactUrl, [System.UriKind]::Absolute, [ref]$artifactUri)) {
       Write-Host 'IM.codes: invalid artifact URL from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     $expectedSha = ([string]$payload.sha256).ToLowerInvariant()
     if ($expectedSha -notmatch '^[0-9a-f]{64}$') {
       Write-Host 'IM.codes: invalid binary checksum from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if ($server.StartsWith('https://')) {
       if ($artifactUri.Scheme -cne 'https') {
         Write-Host 'IM.codes: refused non-HTTPS artifact URL.' -ForegroundColor Red
+        Exit-ImcodesFailure
         return
       }
     } elseif ($artifactUri.Scheme -cne 'https' -and $artifactUri.GetLeftPart([System.UriPartial]::Authority) -cne $server) {
       Write-Host 'IM.codes: refused mismatched artifact URL.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if ($artifactUri.Scheme -ceq 'https' -and $artifactUri.UserInfo) {
       Write-Host 'IM.codes: refused credential-bearing artifact URL.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     try {
@@ -609,15 +673,18 @@ function Invoke-ImcodesInstall {
     } catch {
       Write-Host 'IM.codes: binary download failed.' -ForegroundColor Red
       Write-Host ("IM.codes: " + $_.Exception.Message) -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if (-not (Test-Path -LiteralPath $binary) -or (Get-Item -LiteralPath $binary).Length -eq 0) {
       Write-Host 'IM.codes: the downloaded file is empty.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     $actualSha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha -cne $expectedSha) {
       Write-Host 'IM.codes: downloaded binary checksum mismatch; refusing to execute.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     # Strip the Mark of the Web, or Windows treats the freshly downloaded
@@ -629,7 +696,32 @@ __PUBLISHER_TRUST_SCRIPT__
     $OutputEncoding = $utf8NoBom
     [Console]::OutputEncoding = $utf8NoBom
     $enrollJson = $payload.enrollment | ConvertTo-Json -Compress -Depth 4
-    $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
+    $useJsonFlag = $false
+    if ($script:ImcodesNonInteractive) {
+      # Older published edge binaries do not accept --json on install and exit 2;
+      # probe --help before passing --json so PC App stays compatible during rollouts.
+      try {
+        $installHelp = (& $binary --help 2>&1 | Out-String)
+        if ($installHelp -match 'imcodes-edge install[^\r\n]*--json') {
+          $useJsonFlag = $true
+        }
+      } catch {
+        $useJsonFlag = $false
+      }
+    }
+    if ($useJsonFlag) {
+      $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ --json
+    } else {
+      $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
+    }
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host ("IM.codes: installer exited with code $LASTEXITCODE (0x{0:X8})." -f ([int64]$LASTEXITCODE -band 0xFFFFFFFFL)) -ForegroundColor Red
+      if ($LASTEXITCODE -eq -1073741515 -or ([int64]$LASTEXITCODE -band 0xFFFFFFFFL) -eq 0xC0000135L) {
+        Write-Host 'IM.codes: a required system DLL (such as Microsoft Visual C++ Runtime) was not found.' -ForegroundColor Red
+      }
+      Exit-ImcodesFailure -Code $LASTEXITCODE
+      return
+    }
   } finally {
     $OutputEncoding = $prevOutputEncoding
     [Console]::OutputEncoding = $prevConsoleOutputEncoding
@@ -643,6 +735,9 @@ Invoke-ImcodesInstall
     .replace(/__INSTALL_CODE__/g, installCode)
     .replace(/__EXPECT_ARCH__/g, expectArch)
     .replace('__PUBLISHER_TRUST_SCRIPT__', publisherTrustScript)
+    .replace('__PAYLOAD_POST_BODY__', payloadPostBody)
+    .replace('__RESPONSE_ABI_CHECK__', responseAbiCheck)
+    .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
     .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
     .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
     .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
@@ -664,8 +759,13 @@ export function renderControlledNodeInstallScript(input: {
   abiProfile?: ControlledNodeAbiProfile;
   /** Required only for Windows; obtained from the ticket-pinned release manifest. */
   windowsAuthenticodeSignerSha256?: string;
+  /** Linux x64 only: bundle remote desktop worker and setup during one-line install. */
+  withRemoteDesktop?: boolean;
 }): InstallCommandScript {
   assertRenderable(input.serverUrl, input.installCode);
+  const withRemoteDesktop = input.os === CONTROLLED_NODE_OS_LINUX
+    && input.arch === CONTROLLED_NODE_ARCH_X64
+    && input.withRemoteDesktop === true;
   return input.os === 'win'
     ? {
       body: renderPowerShellScript(
@@ -673,11 +773,19 @@ export function renderControlledNodeInstallScript(input: {
         input.installCode,
         input.arch,
         input.windowsAuthenticodeSignerSha256 ?? '',
+        input.abiProfile,
       ),
       contentType: 'text/plain; charset=utf-8',
     }
     : {
-      body: renderShellScript(input.serverUrl, input.installCode, input.os, input.abiProfile),
+      body: renderShellScript(
+        input.serverUrl,
+        input.installCode,
+        input.os,
+        input.arch,
+        input.abiProfile,
+        withRemoteDesktop,
+      ),
       contentType: 'text/plain; charset=utf-8',
     };
 }
@@ -699,5 +807,5 @@ export function controlledNodeInstallCommand(
   // reaching the operator is illegitimate by construction.
   return os === 'win'
     ? `irm -MaximumRedirection 0 ${url} | iex`
-    : `curl -fsSL ${curlTransportFlags(serverUrl)} ${url} | sudo sh`;
+    : `curl -fsSL ${curlTransportFlags(serverUrl)} ${SCRIPT_CURL_TIMEOUT_FLAGS} ${url} | sudo sh`;
 }

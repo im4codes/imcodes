@@ -13,6 +13,8 @@ export interface QueuedUserMessageAttribution {
   sharedActor?: SharedActorEnvelope;
   aliasAudit?: AliasSendAudit;
   messageOrigin?: ChatMessageOrigin;
+  askToolUseId?: string;
+  askAnswerCommandId?: string;
 }
 
 export function queuedUserMessageAttribution(entry: QueuedUserMessageAttribution): Record<string, unknown> {
@@ -20,5 +22,9 @@ export function queuedUserMessageAttribution(entry: QueuedUserMessageAttribution
     ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
     ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
     ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
+    ...(typeof entry.askToolUseId === 'string' && entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId
+      ? { askAnswerCommandId: entry.askAnswerCommandId }
+      : {}),
   };
 }

@@ -105,6 +105,19 @@ describe('buildWindowsUpgradeRunnerVbs', () => {
     expect(vbs).not.toContain('@echo');
     expect(vbs).not.toContain('setlocal');
   });
+
+  it('writes terminal failed outcome to resultFile and exits non-zero when WshShell.Run fails in VBS', () => {
+    const vbs = buildWindowsUpgradeRunnerVbs({
+      ...INPUT,
+      resultFile: 'C:\\Temp\\imcodes-upgrade-123\\upgrade-result.json',
+    });
+    expect(vbs).toContain('If Err.Number <> 0 Then');
+    expect(vbs).toContain('Err.Clear');
+    expect(vbs).toContain('CreateObject("Scripting.FileSystemObject")');
+    expect(vbs).toContain('C:\\Temp\\imcodes-upgrade-123\\upgrade-result.json');
+    expect(vbs).toContain('vbs_launch_failed');
+    expect(vbs).toContain('WScript.Quit 1');
+  });
 });
 
 // ── Bundled JS runner ──────────────────────────────────────────────────────

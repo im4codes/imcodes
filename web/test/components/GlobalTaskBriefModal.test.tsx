@@ -950,4 +950,493 @@ describe('GlobalTaskModeView Brief & Checklist HUD', () => {
     expect(screen.getByTestId('global-task-brief-item-1').textContent).toContain('Ahead v2500');
     expect(briefCalls).toBe(2);
   });
+
+  it('renders structured audit feedback strip on card, suppresses duplicated raw liveSummary, and opens numbered 1..4 audit list on click without truncation', async () => {
+    const longItemTail = 'UNTRUNCATED_END_TAIL_TOKEN_987';
+    const longProposal = 'Apply full validation guard and retry loop cleanly without cutting off ' + 'X'.repeat(500) + ' PROPOSAL_END_OK';
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_rework_4/brief')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          taskId: 'tsk_rework_4',
+          brief: '- [x][ ] 1. Ship feature',
+          briefRevision: 'rev-audit-4',
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          lastAudit: {
+            verb: 'REWORK',
+            round: 4,
+            counts: { p0: 3, p1: 1, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 3,
+            findingsCount: 4,
+            summary: 'Three blocking P0 items and one P1 note found.',
+            noticeText: 'RAW_AUDIT_REPLY_FULL_TEXT_FOR_TOGGLE',
+            findings: [
+              { index: 1, severity: 'P0', blocking: true, summary: 'First P0 defect', location: 'src/a.ts:10', proposal: 'Fix A' },
+              { index: 2, severity: 'P0', blocking: true, summary: 'Second P0 defect', location: 'src/b.ts:20', proposal: 'Fix B' },
+              { index: 3, severity: 'P1', blocking: false, summary: 'Third non-blocking item', location: 'src/c.ts:30' },
+              { index: 4, severity: 'P0', blocking: true, summary: `Fourth P0 item full details ${longItemTail}`, location: 'src/d.ts:40', proposal: longProposal },
+            ],
+          },
+          updatedAt: 5000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_offline_cached/brief')) {
+        return new Response(JSON.stringify({ ok: false, error: TASK_PAIR_BRIEF_ERROR.DAEMON_OFFLINE }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ticket: 't1' }), { status: 200 });
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_rework_4',
+          title: 'Fix audit strip',
+          status: 'rework',
+          flags: [],
+          round: 4,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          liveSummary: 'RAW_TRUNCATED_NOTICE_SHOULD_NOT_DUPLICATE',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 4,
+            counts: { p0: 3, p1: 1, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 3,
+            findingsCount: 4,
+            summary: 'Three blocking P0 items and one P1 note found.',
+          },
+          createdAt: 1000,
+          updatedAt: 5000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: false,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_offline_cached',
+          title: 'Offline cached audit card',
+          status: 'rework',
+          flags: ['blocked'],
+          round: 2,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          liveSummary: 'Blocked on external SSH node',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 2,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'One P0 pending.',
+          },
+          createdAt: 1000,
+          updatedAt: 4000,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      ],
+    });
+
+    const strip = await screen.findByTestId('task-mode-audit-strip-tsk_rework_4');
+    expect(strip.textContent).toContain('Rework · R4');
+    expect(screen.getByTestId('task-mode-audit-blocking-tsk_rework_4').textContent).toContain('P0 ×3 pending');
+    expect(strip.textContent).toContain('P1 ×1');
+    expect(strip.textContent).toContain('View 1..4');
+    // Duplicated truncated liveSummary is hidden when structured audit strip is shown without independent block
+    expect(document.body.textContent).not.toContain('RAW_TRUNCATED_NOTICE_SHOULD_NOT_DUPLICATE');
+    // Independent blockedNote IS still shown on blocked card
+    expect(document.body.textContent).toContain('Blocked on external SSH node');
+
+    // Click strip -> opens modal directly onto Audit Feedback tab with full 1..4 list
+    fireEvent.click(strip);
+    const auditTab = await screen.findByTestId('global-task-brief-tab-audit');
+    expect(auditTab.getAttribute('aria-selected')).toBe('true');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-audit-finding-4')).toBeTruthy();
+    });
+    expect(screen.getByTestId('global-task-audit-finding-1').textContent).toContain('src/a.ts:10');
+    expect(screen.getByTestId('global-task-audit-finding-1').textContent).toContain('Fix A');
+    expect(screen.getByTestId('global-task-audit-finding-3').textContent).toContain('Third non-blocking item');
+    expect(screen.getByTestId('global-task-audit-finding-4').textContent).toContain(longItemTail);
+    expect(screen.getByTestId('global-task-audit-finding-4').textContent).toContain('PROPOSAL_END_OK');
+
+    // Collapsible raw reply toggle is also available alongside parsed findings
+    const rawToggle = screen.getByTestId('global-task-audit-raw-toggle') as HTMLDetailsElement;
+    expect(rawToggle).toBeTruthy();
+    expect(rawToggle.open).toBe(false);
+    expect(screen.getByTestId('global-task-audit-raw-notice').textContent).toContain('RAW_AUDIT_REPLY_FULL_TEXT_FOR_TOGGLE');
+
+    // Close and test daemon-offline fallback still displays cached audit summary gracefully
+    fireEvent.click(screen.getByTestId('global-task-brief-hud-close'));
+    fireEvent.click(screen.getByTestId('task-mode-audit-strip-tsk_offline_cached'));
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-audit-cached-only')).toBeTruthy();
+    });
+    expect(screen.getByTestId('global-task-audit-modal-blocking').textContent).toContain('P0 ×1 pending');
+  });
+
+  it('shows current R5 card summary and hides stale R4 findings while refreshing or when daemon goes offline, and clears when new round resets audit', async () => {
+    let callCount = 0;
+    const pending: Array<{ resolve: (res: Response) => void }> = [];
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_r4_to_r5/brief')) {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify({
+            ok: true,
+            taskId: 'tsk_r4_to_r5',
+            brief: '- [x][ ] 1. Task',
+            briefRevision: 'rev-r4',
+            checklist: { total: 1, implemented: 1, audited: 0 },
+            lastAudit: {
+              verb: 'REWORK',
+              round: 4,
+              counts: { p0: 2, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 2,
+              findingsCount: 2,
+              summary: 'OLD_R4_SUMMARY_TEXT',
+              findings: [
+                { index: 1, severity: 'P0', blocking: true, summary: 'OLD_R4_FINDING_TEXT' },
+              ],
+            },
+            updatedAt: 5000,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        }
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    globalTaskModeStore.setState({
+      loaded: true,
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_r4_to_r5',
+          title: 'R4 to R5 transition',
+          status: 'rework',
+          flags: [],
+          round: 4,
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          lastAudit: {
+            verb: 'REWORK',
+            round: 4,
+            counts: { p0: 2, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 2,
+            findingsCount: 2,
+            summary: 'OLD_R4_SUMMARY_TEXT',
+          },
+          createdAt: 1000,
+          updatedAt: 5000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    fireEvent.click(await screen.findByTestId('task-mode-audit-strip-tsk_r4_to_r5'));
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-audit-finding-1').textContent).toContain('OLD_R4_FINDING_TEXT');
+    });
+    expect(callCount).toBe(1);
+
+    // Push live R5 card update while modal is open -> must drop stale R4 findings and show R5 summary while loading
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            round: 5,
+            updatedAt: 6000,
+            lastAudit: {
+              verb: 'REWORK',
+              round: 5,
+              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 1,
+              findingsCount: 1,
+              summary: 'NEW_R5_SUMMARY_TEXT',
+            },
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(callCount).toBe(2);
+    });
+    expect(screen.getByTestId('global-task-audit-detail').textContent).toContain('Rework · R5');
+    expect(screen.getByTestId('global-task-audit-detail').textContent).toContain('NEW_R5_SUMMARY_TEXT');
+    expect(screen.queryByTestId('global-task-audit-finding-1')).toBeNull();
+    expect(screen.getByTestId('global-task-audit-detail').textContent).not.toContain('OLD_R4_FINDING_TEXT');
+
+    // Resolve R5 refresh with 503 DAEMON_OFFLINE -> R5 summary + error + cached-only shown, old R4 findings stay gone
+    await act(async () => {
+      pending[0]!.resolve(new Response(JSON.stringify({ ok: false, error: TASK_PAIR_BRIEF_ERROR.DAEMON_OFFLINE }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-error').textContent).toContain('offline');
+    });
+    expect(screen.getByTestId('global-task-audit-cached-only')).toBeTruthy();
+    expect(screen.getByTestId('global-task-audit-modal-blocking').textContent).toContain('P0 ×1 pending');
+    expect(screen.getByTestId('global-task-audit-detail').textContent).toContain('NEW_R5_SUMMARY_TEXT');
+    expect(screen.queryByTestId('global-task-audit-finding-1')).toBeNull();
+    expect(screen.getByTestId('global-task-audit-detail').textContent).not.toContain('OLD_R4_FINDING_TEXT');
+
+    // Push NEXT_ROUND clearing lastAudit -> old verdict & findings must not reappear
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            status: 'working',
+            updatedAt: 7000,
+            lastAudit: undefined,
+          },
+        ],
+      });
+    });
+    await waitFor(() => {
+      expect(callCount).toBe(3);
+    });
+    expect(screen.queryByTestId('global-task-audit-detail')).toBeNull();
+    expect(document.body.textContent).not.toContain('OLD_R4_FINDING_TEXT');
+  });
+
+  it('refreshes open modal immediately when checklist counts change from 2/4 to 4/4 at the exact same updatedAt timestamp', async () => {
+    const sameTs = 5000;
+    let callCount = 0;
+    const pending: Array<{ resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_with_check/brief')) {
+        callCount += 1;
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ticket: 't1' }), { status: 200 }));
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    globalTaskModeStore.setState({
+      loaded: true,
+      connectionState: 'connected',
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'codedeck',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Brain',
+          taskId: 'tsk_with_check',
+          title: 'Same-ms checklist refresh',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 4, implemented: 2, audited: 1 },
+          executor: 'deck_sub_w1',
+          auditor: 'deck_sub_w2',
+          createdAt: 1000,
+          updatedAt: sameTs,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    fireEvent.click(await screen.findByTestId('task-mode-progress-btn-tsk_with_check'));
+    await waitFor(() => expect(callCount).toBe(1));
+
+    // Resolve initial brief (2/4 impl, 1/4 audit) at updatedAt=sameTs
+    await act(async () => {
+      pending[0]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][ ] Item 2\n- [ ][ ] Item 3\n- [ ][ ] Item 4',
+        briefRevision: 'rev-1',
+        checklist: { total: 4, implemented: 2, audited: 1 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-checklist-items')).toBeTruthy();
+    });
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('50% / 25%');
+
+    // Card updates in the EXACT SAME millisecond (updatedAt === sameTs) to PASS 4/4!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            status: 'passed',
+            checklist: { total: 4, implemented: 4, audited: 4 },
+            updatedAt: sameTs,
+          },
+        ],
+      });
+    });
+
+    // Immediately drops stale cached 2/4 header to 100% / 100% and triggers refetch #2 despite same updatedAt
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100% / 100%');
+    await waitFor(() => expect(callCount).toBe(2));
+
+    // Resolve refetch #2 with 4/4 checkboxes checked
+    await act(async () => {
+      pending[1]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][x] Item 2\n- [x][x] Item 3\n- [x][x] Item 4',
+        briefRevision: 'rev-2',
+        checklist: { total: 4, implemented: 4, audited: 4 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-item-4').className).toContain('is-complete');
+    });
+    expect(screen.getByTestId('global-task-brief-item-2-audit').textContent).toContain('✓');
+    expect(screen.getByTestId('global-task-brief-item-3-impl').textContent).toContain('✓');
+    expect(screen.getByTestId('global-task-brief-item-4-audit').textContent).toContain('✓');
+  });
+
+  it('refetches when checklist mutates in-flight at the exact same updatedAt timestamp before initial brief resolves', async () => {
+    const sameTs = 6000;
+    let callCount = 0;
+    const pending: Array<{ resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_with_check/brief')) {
+        callCount += 1;
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ticket: 't1' }), { status: 200 }));
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    globalTaskModeStore.setState({
+      loaded: true,
+      connectionState: 'connected',
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'codedeck',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Brain',
+          taskId: 'tsk_with_check',
+          title: 'In-flight same-ms mutation',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 2, implemented: 1, audited: 0 },
+          createdAt: 1000,
+          updatedAt: sameTs,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    fireEvent.click(await screen.findByTestId('task-mode-progress-btn-tsk_with_check'));
+    await waitFor(() => expect(callCount).toBe(1));
+
+    // While request #1 is still in-flight, task jumps from 1/2 -> 2/2 at the exact same updatedAt
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            status: 'passed',
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            updatedAt: sameTs,
+          },
+        ],
+      });
+    });
+    expect(callCount).toBe(1);
+
+    // Request #1 resolves with stale {2, 1, 0} -> modal keeps showing 100% / 100% and fires follow-up #2
+    await act(async () => {
+      pending[0]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][ ] Item 1\n- [ ][ ] Item 2',
+        briefRevision: 'rev-old',
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => expect(callCount).toBe(2));
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100% / 100%');
+
+    await act(async () => {
+      pending[1]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][x] Item 2',
+        briefRevision: 'rev-new',
+        checklist: { total: 2, implemented: 2, audited: 2 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-item-2').className).toContain('is-complete');
+    });
+    expect(callCount).toBe(2);
+  });
 });

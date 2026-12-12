@@ -9,7 +9,10 @@ import {
   type RemoteDesktopAdapterCapability,
 } from './remote-desktop-access.js';
 import { REMOTE_DESKTOP_CAPABILITY } from './remote-desktop.js';
-import { REMOTE_DESKTOP_INSTALLABLE_CAPABILITY } from './remote-desktop-install.js';
+import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+  REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+} from './remote-desktop-install.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from './controlled-node-auto-unlock.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from './controlled-node-worker-refresh.js';
 import {
@@ -126,6 +129,7 @@ const PROFILE_RELEVANT_CAPABILITIES = new Set<string>([
 ]);
 const KNOWN_REMOTE_DESKTOP_NON_PROFILE_CAPABILITIES = new Set<string>([
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_DEFAULT_SHIELDED_ROUTE_CAPABILITY,
   CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY,
   CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,

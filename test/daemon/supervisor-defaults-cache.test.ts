@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSupervisionExecutionCapabilityId, DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
 import { normalizeSessionSupervisionSnapshot, normalizeSupervisorDefaultConfig, SUPERVISION_MODE } from '../../shared/supervision-config.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 
 const loadCredentialsMock = vi.fn();
 
@@ -12,10 +13,12 @@ const {
   __reloadSupervisorDefaultsCacheFromDiskForTests,
   __resetSupervisorDefaultsCacheForTests,
   __setCachedSupervisorDefaultsForTests,
+  applyPushedSupervisorDefaults,
   getCachedSupervisorDefaults,
   getSupervisorDefaultsCacheAgeMs,
   overlayCachedExecutionPools,
   refreshSupervisorDefaultsCache,
+  SupervisorDefaultsAuthorityError,
   updateSupervisorDefaultsCache,
 } = await import('../../src/daemon/supervisor-defaults-cache.js');
 
@@ -58,7 +61,7 @@ describe('supervisor defaults cache', () => {
       'https://worker.example/api/server/server-1/supervision/user-defaults/daemon',
       expect.objectContaining({
         method: 'GET',
-        headers: { Authorization: 'Bearer server-token' },
+        headers: { Authorization: 'Bearer server-token', 'X-Server-Id': 'server-1' },
       }),
     );
     expect(getCachedSupervisorDefaults()).toMatchObject({
@@ -88,6 +91,84 @@ describe('supervisor defaults cache', () => {
     __setCachedSupervisorDefaultsForTests(null);
     __reloadSupervisorDefaultsCacheFromDiskForTests();
     expect(getCachedSupervisorDefaults()?.model).toBe('new');
+  });
+
+  it.each(['owner-authority', null])('uses the live authority on refresh and on mutation GET and PUT (%s)', async (authority) => {
+    const fetchMock = vi.fn(async (_url: unknown, _init: RequestInit) => Response.json({ defaults: { model: 'saved' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const options = { loadSharedMachineAuthority: vi.fn(async () => authority) };
+    await refreshSupervisorDefaultsCache(options);
+    await updateSupervisorDefaultsCache((current) => current, options);
+
+    const headers = {
+      Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
+      ...(authority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: authority } : {}),
+    };
+    expect(fetchMock.mock.calls.map(([, init]) => init)).toEqual([
+      { method: 'GET', headers },
+      expect.objectContaining({ method: 'GET', headers }),
+      expect.objectContaining({ method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' } }),
+    ]);
+  });
+
+  it('keeps background polls best-effort while a stale foreground refusal still fails closed', async () => {
+    const writeResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockReturnValueOnce(writeResponse.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    vi.stubGlobal('fetch', fetchMock);
+    __setCachedSupervisorDefaultsForTests({ model: 'cached' });
+    await refreshSupervisorDefaultsCache();
+    expect(getCachedSupervisorDefaults()?.model).toBe('cached');
+
+    const write = updateSupervisorDefaultsCache(normalizeSupervisorDefaultConfig({ model: 'saved' }));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await expect(refreshSupervisorDefaultsCache({ loadSharedMachineAuthority: async () => null }))
+      .rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    writeResponse.resolve(Response.json({ defaults: { model: 'saved' } }));
+    await write;
+    expect(getCachedSupervisorDefaults()?.model).toBe('saved');
+  });
+
+  it('does not send PUT after authority changes and releases the queue for the next mutation', async () => {
+    const oldPollResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(oldPollResponse.promise)
+      .mockResolvedValueOnce(Response.json({ defaults: { model: 'before' } }))
+      .mockResolvedValueOnce(Response.json({ defaults: { model: 'next' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const latePoll = refreshSupervisorDefaultsCache();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const loadSharedMachineAuthority = vi.fn()
+      .mockResolvedValueOnce('owner-authority')
+      .mockRejectedValueOnce(new Error('shared_machine_authority_unavailable'));
+    const refused = updateSupervisorDefaultsCache((current) => current, { loadSharedMachineAuthority });
+    const next = updateSupervisorDefaultsCache(normalizeSupervisorDefaultConfig({ model: 'next' }));
+    await expect(refused).rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    await expect(next).resolves.toMatchObject({ model: 'next' });
+    oldPollResponse.resolve(Response.json({ defaults: { model: 'old' } }));
+    await latePoll;
+    expect(getCachedSupervisorDefaults()?.model).toBe('next');
+    expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'PUT']);
+    expect(fetchMock.mock.calls[2]?.[1].headers).toEqual({
+      Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  it.each(['GET', 'PUT'])('propagates HTTP refusal during mutation %s without changing the cache', async (method) => {
+    const fetchMock = vi.fn(async (_path: unknown, init: RequestInit) => init.method === method
+      ? new Response(null, { status: 403 })
+      : Response.json({ defaults: { model: 'before' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    __setCachedSupervisorDefaultsForTests({ model: 'cached' });
+    await expect(updateSupervisorDefaultsCache((current) => ({ ...current, model: 'unconfirmed' })))
+      .rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    expect(fetchMock).toHaveBeenCalledTimes(method === 'GET' ? 1 : 2);
+    expect(getCachedSupervisorDefaults()?.model).toBe('cached');
   });
 
   it('does not poll a pre-commit snapshot during an outstanding write', async () => {
@@ -305,6 +386,202 @@ describe('supervisor defaults cache', () => {
       expect(getCachedSupervisorDefaults()?.executionPools.state).toBe('legacy_unconfigured');
       expect(getCachedSupervisorDefaults()?.executionPools.primaryDevelopmentPool.configs).toEqual([]);
       expect(overlayCachedExecutionPools(sessionSnapshot).executionPools.state).toBe('legacy_unconfigured');
+    });
+
+    it('recovers stale owner trg_ on 403 turn_authority_invalidated in refresh and update', async () => {
+      let currentAuthority: string | null = 'trg_stale_defaults';
+      const refreshCalls: Array<string | null> = [];
+      let callCount = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+            status: 403,
+            headers: {
+              'content-type': 'application/json',
+              'x-imcodes-authority-denial': 'turn_authority_invalidated',
+            },
+          });
+        }
+        return new Response(JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }));
+      await refreshSupervisorDefaultsCache({
+        loadSharedMachineAuthority: async () => currentAuthority,
+        refreshSharedMachineAuthority: async (used) => {
+          refreshCalls.push(used);
+          currentAuthority = null;
+          return { retry: true, authority: null };
+        },
+      });
+      expect(refreshCalls).toEqual(['trg_stale_defaults']);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    });
+
+    it('applies pushed server defaults immediately to memory and disk cache and invalidates stale in-flight polls', async () => {
+      let resolveOldPoll!: (value: unknown) => void;
+      const oldPollPromise = new Promise((r) => { resolveOldPoll = r; });
+      const fetchMock = vi.fn().mockReturnValueOnce(oldPollPromise);
+      vi.stubGlobal('fetch', fetchMock);
+
+      const poll = refreshSupervisorDefaultsCache();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+
+      const pushed = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'gpt-6-luna',
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: {
+            configs: [{
+              capabilityId: buildSupervisionExecutionCapabilityId({
+                agentType: 'codex-sdk',
+                providerFamily: 'openai',
+                runtimeType: 'transport',
+                model: 'gpt-6-luna',
+              }),
+              agentType: 'codex-sdk',
+              providerFamily: 'openai',
+              runtimeType: 'transport',
+              model: 'gpt-6-luna',
+              role: 'executor',
+            }],
+          },
+          economyTaskPool: { configs: [] },
+        },
+      });
+      expect(applyPushedSupervisorDefaults(pushed)).toBe(true);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Stale in-flight HTTP GET finishes later and must NOT roll back the pushed defaults.
+      resolveOldPoll({ ok: true, json: async () => ({ defaults: { backend: 'claude-code-sdk', model: 'sonnet' } }) });
+      await poll;
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Disk cache persisted the pushed defaults as well.
+      __setCachedSupervisorDefaultsForTests(null);
+      __reloadSupervisorDefaultsCacheFromDiskForTests();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Pushing null clears configured execution pools back to legacy_unconfigured.
+      expect(applyPushedSupervisorDefaults(null)).toBe(true);
+      expect(getCachedSupervisorDefaults()?.executionPools.state).toBe('legacy_unconfigured');
+      expect(applyPushedSupervisorDefaults('invalid')).toBe(false);
+    });
+
+    it('buffers newer WS pushes arriving during pending HTTP PUT and rejects older revision polls or pushes', async () => {
+      let releasePut!: (res: unknown) => void;
+      const putPromise = new Promise((resolve) => { releasePut = resolve; });
+      const fetchMock = vi.fn().mockReturnValueOnce(putPromise);
+      vi.stubGlobal('fetch', fetchMock);
+
+      const updatePromise = updateSupervisorDefaultsCache(
+        normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'sonnet' }),
+      );
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+
+      // Newer WS push (revision 200) arrives while HTTP PUT (revision 150) is still in flight.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+          200,
+        ),
+      ).toBe(true);
+
+      // Even an older push (revision 180) must NOT overwrite the higher buffered revision 200.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'haiku' }),
+          180,
+        ),
+      ).toBe(true);
+
+      // HTTP PUT resolves with older revision 150 -> buffered revision 200 MUST win.
+      releasePut({
+        ok: true,
+        json: async () => ({
+          defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+          revision: 150,
+        }),
+      });
+      const updated = await updatePromise;
+      expect(updated).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Stale push (revision 190 < 200) and stale HTTP GET (revision 195 < 200) must not roll back revision 200.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'opus' }),
+          190,
+        ),
+      ).toBe(true);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          defaults: { backend: 'claude-code-sdk', model: 'opus' },
+          revision: 195,
+        }),
+      });
+      await refreshSupervisorDefaultsCache();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // If an HTTP PUT fails after a newer WS push arrived mid-flight, finally commits the deferred push.
+      let releaseFailedPut!: (err: Error) => void;
+      fetchMock.mockReturnValueOnce(new Promise((_, reject) => { releaseFailedPut = reject; }));
+      const failedUpdate = updateSupervisorDefaultsCache(
+        normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'sonnet' }),
+      );
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'opus' }),
+          250,
+        ),
+      ).toBe(true);
+      releaseFailedPut(new Error('network timeout'));
+      await expect(failedUpdate).resolves.toBeNull();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'claude-code-sdk', model: 'opus' });
+    });
+
+    it('sends expectedRevision/expectedScope on mutation PUT and fails closed after repeated 409 conflicts', async () => {
+      let attempt = 0;
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          attempt += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+              scope: 'account',
+              revision: attempt * 10,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            error: 'supervision_conflict',
+            defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+            scope: 'device',
+            revision: 99,
+          }),
+        };
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCache((current) => ({ ...current, model: 'opus' }));
+      expect(res).toBeNull();
+      // 4 attempts x (GET + PUT) = 8 calls.
+      expect(fetchMock).toHaveBeenCalledTimes(8);
+      const firstPutBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+      expect(firstPutBody).toMatchObject({ expectedRevision: 10, expectedScope: 'account' });
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
     });
   });
 });

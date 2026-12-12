@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -12,6 +13,12 @@ import {
   resolveExecutableForSpawn,
   resolveNodePackageRoot,
 } from '../../src/agent/transport-paths.js';
+import {
+  resolveOpenCodeCliBinary,
+  resolveOpenCodeTransport,
+} from '../../src/agent/providers/opencode-cli.js';
+import { assertEmbeddedOpenCodeSdkNodeSupport } from '../../src/agent/providers/opencode-sdk.js';
+import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
@@ -20,6 +27,9 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 function createFakeDeps(options: {
   platform?: NodeJS.Platform;
   arch?: string;
+  nodeVersion?: string;
+  isMusl?: boolean;
+  isElevated?: boolean;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   imcodesHomeDir?: string;
@@ -35,6 +45,9 @@ function createFakeDeps(options: {
   return {
     platform: options.platform ?? 'linux',
     arch: options.arch ?? 'x64',
+    ...(options.nodeVersion !== undefined ? { nodeVersion: options.nodeVersion } : {}),
+    ...(options.isMusl !== undefined ? { isMusl: options.isMusl } : {}),
+    ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
     env: options.env ?? { PATH: '/usr/local/bin:/usr/bin' },
     homeDir: options.homeDir ?? '/home/alice',
     imcodesHomeDir: options.imcodesHomeDir ?? '/home/alice/.imcodes',
@@ -100,6 +113,7 @@ describe('detectInstalledAgents()', () => {
 
     const withOpenCode = await detectInstalledAgents({
       deps: {
+        nodeVersion: '24.16.0',
         env: { PATH: binDir, QODERCLI_PATH: qoderBin },
         homeDir,
         imcodesHomeDir: path.join(homeDir, '.imcodes'),
@@ -114,16 +128,17 @@ describe('detectInstalledAgents()', () => {
       expect(withOpenCode['claude-code-sdk']?.installed).toBe(true);
     }
 
-    // Without opencode on PATH, real opencode-sdk ESM import resolution stays valid while missing binary yields false:
+    // Without opencode CLI on PATH, @opencode/sdk v2 still resolves in-process while the PTY CLI yields false:
     const withoutOpenCode = await detectInstalledAgents({
       deps: {
+        nodeVersion: '24.16.0',
         env: { PATH: path.join(tempRoot, 'empty-bin') },
         homeDir,
         imcodesHomeDir: path.join(homeDir, '.imcodes'),
         isProviderConnected: () => false,
       },
     });
-    expect(withoutOpenCode['opencode-sdk']?.installed).toBe(false);
+    expect(withoutOpenCode['opencode-sdk']?.installed).toBe(true);
     expect(withoutOpenCode['opencode']?.installed).toBe(false);
   });
 
@@ -152,15 +167,15 @@ describe('detectInstalledAgents()', () => {
     expect(result['codex-sdk']?.installed).toBe(false);
     expect(result['codex']?.installed).toBe(false);
     expect(result['claude-code']?.installed).toBe(false);
-    expect(result['cursor-headless']?.installed).toBe(false);
     expect(result['opencode']?.installed).toBe(false);
-    expect(result['opencode-sdk']?.installed).toBe(false);
     expect(result['deepseek-harness']?.installed).toBe(false);
     expect(result['pi']?.installed).toBe(false);
     expect(result['qwen']?.installed).toBe(false);
 
     // Providers whose real launch path checks ~/.local/bin / candidate dirs must report true:
+    expect(result['opencode-sdk']?.installed).toBe(true);
     expect(result['claude-code-sdk']?.installed).toBe(true);
+    expect(result['cursor-headless']?.installed).toBe(true);
     expect(result[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
     expect(result['kimi-sdk']?.installed).toBe(true);
     expect(result['muse-code-sdk']?.installed).toBe(true);
@@ -168,8 +183,146 @@ describe('detectInstalledAgents()', () => {
     expect(result[HERMES_AGENT_PROVIDER_ID]?.installed).toBe(true);
   });
 
+  it('detects cursor-headless via standalone agent binary on Unix ~/.local/bin and Windows agent.exe', async () => {
+    const unixDeps = createFakeDeps({
+      env: { PATH: '/usr/bin' },
+      executables: ['/home/alice/.local/bin/agent'],
+    });
+    const unixResult = await detectInstalledAgents({ deps: unixDeps });
+    expect(unixResult['cursor-headless']?.installed).toBe(true);
+
+    const winDeps = createFakeDeps({
+      platform: 'win32',
+      env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+      homeDir: 'C:\\Users\\alice',
+      executables: ['C:\\Users\\alice\\AppData\\Local\\cursor-agent\\agent.exe'],
+    });
+    const winResult = await detectInstalledAgents({ deps: winDeps });
+    expect(winResult['cursor-headless']?.installed).toBe(true);
+  });
+
+  it('skips PATH-shadowed non-executable cursor-agent files consistently with runtime launch', async () => {
+    const blockedOnlyDeps = createFakeDeps({
+      env: { PATH: '/bad-bin:/usr/bin' },
+      files: ['/bad-bin/cursor-agent'],
+      executables: [],
+    });
+    const blockedOnly = await detectInstalledAgents({ deps: blockedOnlyDeps });
+    expect(blockedOnly['cursor-headless']?.installed).toBe(false);
+
+    const shadowedWithFallbackDeps = createFakeDeps({
+      env: { PATH: '/bad-bin:/good-bin' },
+      files: ['/bad-bin/cursor-agent'],
+      executables: ['/good-bin/cursor-agent'],
+    });
+    const recovered = await detectInstalledAgents({ deps: shadowedWithFallbackDeps });
+    expect(recovered['cursor-headless']?.installed).toBe(true);
+  });
+
+  it('skips Windows POSIX/unlaunchable cursor-agent shims in PATH and resolves valid downstream agent.cmd', async () => {
+    const tmpRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-cursor-avail-'));
+    try {
+      const badDir = path.join(tmpRoot, 'bad');
+      const goodDir = path.join(tmpRoot, 'good');
+      const verDir = path.join(goodDir, 'versions', '2026.11.22-e9042b2');
+      await mkdir(badDir, { recursive: true });
+      await mkdir(verDir, { recursive: true });
+
+      // Bad dir: extensionless POSIX cursor-agent + unparseable cursor-agent.cmd
+      await writeFile(path.join(badDir, 'cursor-agent'), '#!/bin/sh\n');
+      await writeFile(path.join(badDir, 'cursor-agent.cmd'), '@echo off\r\necho broken\r\n');
+
+      const execCheck = async (filePath: string) => {
+        const diskPath = process.platform !== 'win32' && (filePath.startsWith('/') || /^\\[^\\]/.test(filePath))
+          ? filePath.replace(/\\/g, '/')
+          : filePath;
+        try {
+          const { statSync } = await import('node:fs');
+          return statSync(diskPath).isFile();
+        } catch {
+          return false;
+        }
+      };
+
+      // Only bad dir present -> must report NOT installed
+      const badOnly = await detectInstalledAgents({
+        forceRefresh: true,
+        deps: {
+          platform: 'win32',
+          env: { PATH: badDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          homeDir: tmpRoot,
+          imcodesHomeDir: path.join(tmpRoot, '.imcodes'),
+          isExecutableFile: execCheck,
+          isProviderConnected: () => false,
+        },
+      });
+      expect(badOnly['cursor-headless']?.installed).toBe(false);
+
+      // Good dir downstream has real Windows node.exe + index.js + valid agent.cmd wrapper
+      await writeFile(path.join(verDir, 'node.exe'), 'node');
+      await writeFile(path.join(verDir, 'index.js'), 'console.log("ok");\n');
+      await writeFile(
+        path.join(goodDir, 'agent.cmd'),
+        '"%~dp0versions\\2026.11.22-e9042b2\\node.exe" --use-system-ca "%~dp0versions\\2026.11.22-e9042b2\\index.js" %*\r\n',
+      );
+      const withGood = await detectInstalledAgents({
+        forceRefresh: true,
+        deps: {
+          platform: 'win32',
+          env: { PATH: `${badDir};${goodDir}`, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          homeDir: tmpRoot,
+          imcodesHomeDir: path.join(tmpRoot, '.imcodes'),
+          isExecutableFile: execCheck,
+          isProviderConnected: () => false,
+        },
+      });
+      expect(withGood['cursor-headless']?.installed).toBe(true);
+
+      // Standalone .ps1 under PATHEXT=.PS1;.EXE;.CMD + broken .cmd naming missing node.exe must BOTH be rejected
+      const ps1Dir = path.join(tmpRoot, 'ps1-only');
+      const missingNodeDir = path.join(tmpRoot, 'missing-node');
+      const exeDir = path.join(tmpRoot, 'exe-good');
+      await mkdir(ps1Dir, { recursive: true });
+      await mkdir(missingNodeDir, { recursive: true });
+      await mkdir(exeDir, { recursive: true });
+      await writeFile(path.join(ps1Dir, 'cursor-agent.ps1'), 'Write-Output "ps1"\n');
+      await writeFile(path.join(missingNodeDir, 'index.js'), 'console.log("x");\n');
+      await writeFile(path.join(missingNodeDir, 'cursor-agent.cmd'), '"%~dp0missing\\node.exe" "%~dp0index.js" %*\r\n');
+
+      const rejectedBadWrappers = await detectInstalledAgents({
+        forceRefresh: true,
+        deps: {
+          platform: 'win32',
+          env: { PATH: `${ps1Dir};${missingNodeDir}`, PATHEXT: '.PS1;.EXE;.CMD' },
+          homeDir: path.join(tmpRoot, 'empty-home'),
+          imcodesHomeDir: path.join(tmpRoot, '.imcodes'),
+          isExecutableFile: execCheck,
+          isProviderConnected: () => false,
+        },
+      });
+      expect(rejectedBadWrappers['cursor-headless']?.installed).toBe(false);
+
+      await writeFile(path.join(exeDir, 'agent.exe'), 'exe');
+      const recoveredWithExe = await detectInstalledAgents({
+        forceRefresh: true,
+        deps: {
+          platform: 'win32',
+          env: { PATH: `${ps1Dir};${missingNodeDir};${exeDir}`, PATHEXT: '.PS1;.EXE;.CMD' },
+          homeDir: path.join(tmpRoot, 'empty-home'),
+          imcodesHomeDir: path.join(tmpRoot, '.imcodes'),
+          isExecutableFile: execCheck,
+          isProviderConnected: () => false,
+        },
+      });
+      expect(recoveredWithExe['cursor-headless']?.installed).toBe(true);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('finds bundled SDK runtimes without global CLIs on sparse daemon PATHs', async () => {
     const deps = createFakeDeps({
+      nodeVersion: '24.16.0',
       env: { PATH: '/usr/bin' },
       executables: [
         '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude',
@@ -179,17 +332,16 @@ describe('detectInstalledAgents()', () => {
       ],
       files: [
         '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs',
-        '/opt/imcodes/node_modules/@github/copilot-sdk-linux-x64/prebuilds/linux-x64/copilot-runtime',
-        '/opt/imcodes/node_modules/@github/copilot-sdk-linux-x64/prebuilds/linux-x64/runtime.node',
+        '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64/copilot-runtime',
+        '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64/runtime.node',
       ],
       packages: {
         '@anthropic-ai/claude-agent-sdk': '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk',
         '@anthropic-ai/claude-agent-sdk-linux-x64': '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64',
         '@qoder-ai/qoder-agent-sdk': '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk',
-        '@github/copilot-sdk': '/opt/imcodes/node_modules/@github/copilot-sdk',
-        '@github/copilot-sdk-linux-x64': '/opt/imcodes/node_modules/@github/copilot-sdk-linux-x64',
-        '@opencode-ai/sdk': '/opt/imcodes/node_modules/@opencode-ai/sdk',
-        '@opencode-ai/sdk/v2/client': '/opt/imcodes/node_modules/@opencode-ai/sdk',
+        '@microsoft/copilot-sdk': '/opt/imcodes/node_modules/@microsoft/copilot-sdk',
+        '@microsoft/copilot-sdk-linux-x64': '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64',
+        '@opencode/sdk': '/opt/imcodes/node_modules/@opencode/sdk',
       },
     });
 
@@ -199,6 +351,7 @@ describe('detectInstalledAgents()', () => {
     expect(result[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
     expect(result['qoder-sdk']?.installed).toBe(true);
     expect(result['copilot-sdk']?.installed).toBe(true);
+    expect(result['opencode-sdk']?.installed).toBe(true);
     expect(result['grok-sdk']?.installed).toBe(true);
     expect(result[HERMES_AGENT_PROVIDER_ID]?.installed).toBe(true);
   });
@@ -233,6 +386,29 @@ describe('detectInstalledAgents()', () => {
     expect(result[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(false);
     expect(result['deepseek-harness']?.installed).toBe(true);
     expect(result['pi']?.installed).toBe(true);
+  });
+
+  it('detects kimi-sdk in Kimi Code CLI v2 (~/.kimi-code/bin) and KIMI_CODE_HOME/KIMI_CLI_PATH', async () => {
+    const v2Deps = createFakeDeps({
+      env: { PATH: '/usr/bin' },
+      homeDir: '/home/alice',
+      executables: ['/home/alice/.kimi-code/bin/kimi'],
+    });
+    expect((await detectInstalledAgents({ deps: v2Deps }))['kimi-sdk']?.installed).toBe(true);
+
+    const customHomeDeps = createFakeDeps({
+      env: { PATH: '/usr/bin', KIMI_CODE_HOME: '/opt/kimi-code-home' },
+      homeDir: '/home/alice',
+      executables: ['/opt/kimi-code-home/bin/kimi'],
+    });
+    expect((await detectInstalledAgents({ deps: customHomeDeps }))['kimi-sdk']?.installed).toBe(true);
+
+    const overrideDeps = createFakeDeps({
+      env: { PATH: '/usr/bin', KIMI_CLI_PATH: '/custom/bin/kimi-v2' },
+      homeDir: '/home/alice',
+      executables: ['/custom/bin/kimi-v2'],
+    });
+    expect((await detectInstalledAgents({ deps: overrideDeps }))['kimi-sdk']?.installed).toBe(true);
   });
 
   it('detects openclaw availability from connected provider or local gateway config', async () => {
@@ -378,5 +554,452 @@ describe('detectInstalledAgents()', () => {
     } finally {
       if (origNodePath === undefined) delete process.env.NODE_PATH; else process.env.NODE_PATH = origNodePath;
     }
+  });
+
+  it('aligns copilot-sdk availability strictly with v2 runtimeArtifacts rules and explicit COPILOT_CLI_PATH', async () => {
+    const sdkOnly = { '@microsoft/copilot-sdk': '/opt/imcodes/node_modules/@microsoft/copilot-sdk' };
+
+    // 1. Missing wrapper (`runtime.node` alone) is NOT usable by v2 ensureRuntimeBundle -> false.
+    const missingWrapper = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        packages: {
+          ...sdkOnly,
+          '@microsoft/copilot-sdk-linux-x64': '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64',
+        },
+        files: [
+          '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64/runtime.node',
+        ],
+      }),
+    });
+    expect(missingWrapper['copilot-sdk']?.installed).toBe(false);
+
+    // 2. Legacy `@github/copilot-*` npm package alone (COPILOT_CLI_USE_NPM_PACKAGE = false) -> false.
+    const legacyNpmOnly = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        packages: {
+          ...sdkOnly,
+          '@github/copilot-linux-x64': '/opt/imcodes/node_modules/@github/copilot-linux-x64',
+        },
+        files: [
+          '/opt/imcodes/node_modules/@github/copilot-linux-x64/prebuilds/linux-x64/copilot-runtime',
+          '/opt/imcodes/node_modules/@github/copilot-linux-x64/prebuilds/linux-x64/runtime.node',
+        ],
+      }),
+    });
+    expect(legacyNpmOnly['copilot-sdk']?.installed).toBe(false);
+
+    // 3. Wrong Linux libc package (`linuxmusl-x64` when glibc, or `linux-x64` when musl) -> false.
+    const wrongLibcGlibc = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        packages: {
+          ...sdkOnly,
+          '@microsoft/copilot-sdk-linuxmusl-x64': '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64',
+        },
+        files: [
+          '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64/prebuilds/linuxmusl-x64/copilot-runtime',
+          '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64/prebuilds/linuxmusl-x64/runtime.node',
+        ],
+      }),
+    });
+    expect(wrongLibcGlibc['copilot-sdk']?.installed).toBe(false);
+
+    const matchingMusl = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: true,
+        packages: {
+          ...sdkOnly,
+          '@microsoft/copilot-sdk-linuxmusl-x64': '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64',
+        },
+        files: [
+          '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64/prebuilds/linuxmusl-x64/copilot-runtime',
+          '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linuxmusl-x64/prebuilds/linuxmusl-x64/runtime.node',
+        ],
+      }),
+    });
+    expect(matchingMusl['copilot-sdk']?.installed).toBe(true);
+
+    // 4. Windows with legacy `copilot.cmd` on PATH (no `@microsoft/copilot-sdk-win32-x64`) -> false.
+    const winLegacyPath = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'win32',
+        arch: 'x64',
+        env: { PATH: 'C:\\legacy-cli', PATHEXT: '.EXE;.CMD' },
+        packages: sdkOnly,
+        executables: ['C:\\legacy-cli\\copilot.cmd'],
+      }),
+    });
+    expect(winLegacyPath['copilot-sdk']?.installed).toBe(false);
+
+    // 5. Explicit absolute executable COPILOT_CLI_PATH (with @microsoft/copilot-sdk) -> true; relative -> false.
+    const explicitV4Cli = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'win32',
+        arch: 'x64',
+        env: { PATH: '', COPILOT_CLI_PATH: 'C:\\v4\\copilot.exe' },
+        packages: sdkOnly,
+        executables: ['C:\\v4\\copilot.exe'],
+      }),
+    });
+    expect(explicitV4Cli['copilot-sdk']?.installed).toBe(true);
+
+    const relativeCli = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        env: { PATH: '', COPILOT_CLI_PATH: 'copilot' },
+        packages: sdkOnly,
+        executables: ['copilot'],
+      }),
+    });
+    expect(relativeCli['copilot-sdk']?.installed).toBe(false);
+  });
+
+  it('discovers ~/.opencode/bin/opencode under sparse PATH when non-elevated and honors PATH priority', async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes opencode home '));
+    const homeOcDir = path.join(tempRoot, '.opencode', 'bin');
+    await mkdir(homeOcDir, { recursive: true });
+    const homeOcBin = path.join(homeOcDir, 'opencode');
+    await writeFile(homeOcBin, '#!/bin/sh\necho ok\n', 'utf8');
+    await chmod(homeOcBin, 0o755);
+
+    const detected = await detectInstalledAgents({
+      deps: {
+        platform: 'linux',
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        env: { PATH: '/usr/bin' },
+        isProviderConnected: () => false,
+      },
+    });
+    expect(detected.opencode?.installed).toBe(true);
+
+    // Windows home fallback denies elevated callers (isElevated: true) and allows confirmed non-elevated callers (isElevated: false)
+    const winHome = 'C:\\Users\\alice';
+    const winHomeBin = 'C:\\Users\\alice\\.opencode\\bin\\opencode.exe';
+    const winElevated = await detectInstalledAgents({
+      deps: {
+        platform: 'win32',
+        homeDir: winHome,
+        imcodesHomeDir: 'C:\\Users\\alice\\.imcodes',
+        env: { PATH: 'C:\\Windows\\System32' },
+        isElevated: true,
+        isExecutableFile: async (p) => p.toLowerCase() === winHomeBin.toLowerCase(),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(winElevated.opencode?.installed).toBe(false);
+
+    const winNonElevated = await detectInstalledAgents({
+      deps: {
+        platform: 'win32',
+        homeDir: winHome,
+        imcodesHomeDir: 'C:\\Users\\alice\\.imcodes',
+        env: { PATH: 'C:\\Windows\\System32' },
+        isElevated: false,
+        isExecutableFile: async (p) => p.toLowerCase() === winHomeBin.toLowerCase(),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(winNonElevated.opencode?.installed).toBe(true);
+  });
+
+  it('discovers ~/.codex/bin/codex on Unix/Windows and ~/.local/bin/claude + %LOCALAPPDATA%\\agy\\bin\\agy.exe on Windows under sparse PATH', async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-codex-avail-'));
+    const codexBinDir = path.join(tempRoot, '.codex', 'bin');
+    await mkdir(codexBinDir, { recursive: true });
+    const codexBin = path.join(codexBinDir, 'codex');
+    await writeFile(codexBin, '#!/bin/sh\necho 0.172.0\n', 'utf8');
+    await chmod(codexBin, 0o755);
+
+    const unixDetected = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'linux',
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        env: { PATH: '/nonexistent-sparse-dir' },
+        isElevated: false,
+        isProviderConnected: () => false,
+      },
+    });
+    expect(unixDetected['codex-sdk']?.installed).toBe(true);
+    expect(unixDetected.codex?.installed).toBe(true);
+
+    const winHome = 'C:\\Users\\alice';
+    const winLocal = 'C:\\Users\\alice\\AppData\\Local';
+    const winExes = new Set([
+      'c:\\users\\alice\\.codex\\bin\\codex.exe',
+      'c:\\users\\alice\\.local\\bin\\claude.exe',
+      'c:\\users\\alice\\appdata\\local\\agy\\bin\\agy.exe',
+    ]);
+    const winDetected = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'win32',
+        homeDir: winHome,
+        imcodesHomeDir: 'C:\\Users\\alice\\.imcodes',
+        env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: winLocal },
+        isElevated: false,
+        isExecutableFile: async (p) => winExes.has(p.toLowerCase()),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(winDetected['codex-sdk']?.installed).toBe(true);
+    expect(winDetected.codex?.installed).toBe(true);
+    expect(winDetected['claude-code-sdk']?.installed).toBe(true);
+    expect(winDetected[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
+
+    // Elevation boundary: elevated callers must NOT fall back to user home ~/.codex/bin/codex[.exe]
+    const winElevated = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'win32',
+        homeDir: winHome,
+        imcodesHomeDir: 'C:\\Users\\alice\\.imcodes',
+        env: { PATH: 'C:\\Windows\\System32' },
+        isElevated: true,
+        isExecutableFile: async (p) => p.toLowerCase() === 'c:\\users\\alice\\.codex\\bin\\codex.exe',
+        isProviderConnected: () => false,
+      },
+    });
+    expect(winElevated['codex-sdk']?.installed).toBe(false);
+    expect(winElevated.codex?.installed).toBe(false);
+
+    const unixElevated = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'linux',
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        env: { PATH: '/nonexistent-sparse-dir' },
+        isElevated: true,
+        isProviderConnected: () => false,
+      },
+    });
+    expect(unixElevated['codex-sdk']?.installed).toBe(false);
+    expect(unixElevated.codex?.installed).toBe(false);
+  });
+
+  it('probes opencode-sdk accurately across Node >= 24 embedded SDK, Node < 24 mismatch, and external opencode CLI fallback', async () => {
+    // 1) Node 22 with @opencode/sdk package present but NO external opencode CLI -> installed: false with actionable reason
+    const node22NoCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        packages: { '@opencode/sdk': '/opt/imcodes/node_modules/@opencode/sdk' },
+      }),
+    });
+    expect(node22NoCli['opencode-sdk']?.installed).toBe(false);
+    expect(node22NoCli['opencode-sdk']?.reason).toContain('Node.js >= 24');
+
+    // 2) Node 22 with external opencode CLI in ~/.opencode/bin/opencode -> opencode-sdk falls back cleanly to installed: true
+    const node22WithCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        isElevated: false,
+        executables: ['/home/alice/.opencode/bin/opencode'],
+      }),
+    });
+    expect(node22WithCli['opencode-sdk']?.installed).toBe(true);
+    expect(node22WithCli['opencode']?.installed).toBe(true);
+
+    // 3) Bundled Node 24 binary without @opencode/sdk package, but with external opencode CLI on PATH -> installed: true
+    const bundledNoPkgWithCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '24.16.0',
+        env: { PATH: '/opt/bin' },
+        packages: {},
+        executables: ['/opt/bin/opencode'],
+      }),
+    });
+    expect(bundledNoPkgWithCli['opencode-sdk']?.installed).toBe(true);
+    expect(bundledNoPkgWithCli['opencode']?.installed).toBe(true);
+
+    // 4) Node 24 without @opencode/sdk package AND without opencode CLI -> installed: false
+    const missingBoth = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '24.16.0',
+        env: { PATH: '/usr/bin' },
+        packages: {},
+      }),
+    });
+    expect(missingBoth['opencode-sdk']?.installed).toBe(false);
+
+    // 5) Real FS parity on sparse service PATH omitting ~/.local/bin (Node 22): availability & runtime agree cleanly
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-opencode-parity-'));
+    const tempRootResolved = path.resolve(tempRoot);
+    const isExecutableInTempRoot = async (filePath: string): Promise<boolean> => {
+      const resolved = path.resolve(filePath);
+      if (resolved !== tempRootResolved && !resolved.startsWith(`${tempRootResolved}${path.sep}`)) {
+        return false;
+      }
+      try {
+        await access(resolved, fsConstants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const localBinDir = path.join(tempRoot, '.local', 'bin');
+    const pathDir = path.join(tempRoot, 'path-bin');
+    await mkdir(localBinDir, { recursive: true });
+    await mkdir(pathDir, { recursive: true });
+    const localOpencode = path.join(localBinDir, 'opencode');
+    await writeFile(localOpencode, '#!/bin/sh\necho "opencode v2.4.2"\n', 'utf8');
+    await chmod(localOpencode, 0o755);
+
+    const sparseAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
+        resolvePackageRoot: () => null,
+        isProviderConnected: () => false,
+      },
+    });
+    const runtimeLocal = resolveOpenCodeCliBinary({
+      env: { PATH: '/usr/bin' },
+      homeDir: tempRoot,
+      isElevated: false,
+      includeSystemFallback: false,
+    });
+    expect(runtimeLocal).toBe(localOpencode);
+    expect(sparseAvail['opencode-sdk']?.installed).toBe(true);
+    expect(sparseAvail['opencode']?.installed).toBe(false);
+
+    // Elevation restriction parity: elevated non-root ignores ~/.local/bin on both availability and runtime
+    const elevatedAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: true,
+        isExecutableFile: isExecutableInTempRoot,
+        resolvePackageRoot: () => null,
+        isProviderConnected: () => false,
+      },
+    });
+    const elevatedRuntime = resolveOpenCodeCliBinary({
+      env: { PATH: '/usr/bin' },
+      homeDir: tempRoot,
+      isElevated: true,
+      includeSystemFallback: false,
+    });
+    expect(elevatedRuntime).toBeNull();
+    expect(elevatedAvail['opencode-sdk']?.installed).toBe(false);
+
+    // 6) Invalid OPENCODE_BIN overrides valid PATH opencode and Node 24 embedded SDK: both availability & runtime reject it
+    const pathOpencode = path.join(pathDir, 'opencode');
+    await writeFile(pathOpencode, '#!/bin/sh\necho "opencode v2.4.2"\n', 'utf8');
+    await chmod(pathOpencode, 0o755);
+    const invalidExplicit = path.join(tempRoot, 'missing-opencode');
+    const brokenBinAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '24.16.0',
+        env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
+        isProviderConnected: () => false,
+      },
+    });
+    expect(brokenBinAvail['opencode-sdk']?.installed).toBe(false);
+    expect(brokenBinAvail['opencode-sdk']?.reason).toContain('OPENCODE_BIN');
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+      homeDir: tempRoot,
+      isElevated: false,
+    })).toBeNull();
+    await expect(resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+      homeDir: tempRoot,
+    })).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR });
+
+    // 7) Precedence combinations:
+    // a) Node 22 + IMCODES_OPENCODE_TRANSPORT=embedded + valid executable OPENCODE_BIN:
+    //    runtime chooses embedded (explicit-embedded) and rejects Node 22 -> availability MUST report false.
+    const explicitEmbeddedEnv = {
+      PATH: pathDir,
+      IMCODES_OPENCODE_TRANSPORT: 'embedded',
+      OPENCODE_BIN: pathOpencode,
+    };
+    const explicitEmbeddedAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: explicitEmbeddedEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
+        resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
+        isProviderConnected: () => false,
+      },
+    });
+    const explicitEmbeddedRuntime = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: explicitEmbeddedEnv,
+      homeDir: tempRoot,
+      nodeVersion: '22.12.0',
+      resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
+    });
+    expect(explicitEmbeddedRuntime).toEqual({ mode: 'embedded', reason: 'explicit-embedded' });
+    expect(() => assertEmbeddedOpenCodeSdkNodeSupport('22.12.0')).toThrow();
+    expect(explicitEmbeddedAvail['opencode-sdk']?.installed).toBe(false);
+    expect(explicitEmbeddedAvail['opencode-sdk']?.reason).toContain('Node.js >= 24');
+
+    // b) Node 24 with @opencode/sdk + IMCODES_OPENCODE_DB_PATH + invalid OPENCODE_BIN:
+    //    runtime chooses embedded (database-path) without using OPENCODE_BIN -> availability MUST report true.
+    const dbPathEmbeddedEnv = {
+      PATH: '/usr/bin',
+      IMCODES_OPENCODE_DB_PATH: path.join(tempRoot, 'opencode.db'),
+      OPENCODE_BIN: invalidExplicit,
+    };
+    const dbPathAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '24.16.0',
+        env: dbPathEmbeddedEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
+        isProviderConnected: () => false,
+      },
+    });
+    const dbPathRuntime = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: dbPathEmbeddedEnv,
+      homeDir: tempRoot,
+      nodeVersion: '24.16.0',
+    });
+    expect(dbPathRuntime).toEqual({ mode: 'embedded', reason: 'database-path' });
+    expect(dbPathAvail['opencode-sdk']?.installed).toBe(true);
   });
 });

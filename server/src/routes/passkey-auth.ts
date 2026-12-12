@@ -1,6 +1,7 @@
-import { resolveAuthOutcome } from '../security/authorization.js';
+import { createHash } from 'node:crypto';
+import { authFailureResponse, COMPANION_CREDENTIAL_REFUSAL, hasChangedClientIdentity, resolveAuthOutcome, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { Hono } from 'hono';
-import { setCookie } from 'hono/cookie';
+import { getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 import {
   generateRegistrationOptions,
@@ -10,13 +11,34 @@ import {
 } from '@simplewebauthn/server';
 import type { Env } from '../env.js';
 import { createUser, getUserById, getUserByUsername, withTransaction } from '../db/queries.js';
-import { randomHex, sha256Hex, signJwt, hashPassword } from '../security/crypto.js';
+import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
-import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
-import { DOC_RELAY_TICKET_ID_PREFIX, issueAuthNonce, logAuthAudit, scheduleAuthNonceCleanup } from './auth.js';
+import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { EXPECTED_USER_ID_HEADER } from '../../../shared/http-header-names.js';
+import { isAccountSessionJwt } from '../security/account-session-jwt.js';
+import { isRequestAccountWebSessionRevoked } from '../services/remote-desktop-account-auth.js';
+import {
+  buildDesktopPasskeyCallbackRedirectUrl,
+  decodeDesktopPasskeyExchangeToken,
+  isValidDesktopPasskeyCodeChallenge,
+  parseDesktopPasskeyCallbackUrl,
+  type ParsedDesktopPasskeyCallback,
+} from '../../../shared/passkey-desktop.js';
+import {
+  DESKTOP_PASSKEY_NONCE_KEY_ID,
+  DOC_RELAY_TICKET_ID_PREFIX,
+  issueAuthNonce,
+  issueDesktopPasskeyNonce,
+  logAuthAudit,
+  scheduleAuthNonceCleanup,
+} from './auth.js';
+import { isSecureCookieRequest, upsertAccountSlotCookie } from './account-slots.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 
 type HonoEnv = { Bindings: Env };
 
@@ -38,33 +60,50 @@ passkeyRoutes.use('/*', async (c, next) => {
  * irrelevant here (it's for webhooks/callbacks, not for WebAuthn).
  */
 function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? '';
-  const isSecure = c.env.NODE_ENV === 'production';
-  const scheme = isSecure ? 'https' : 'http';
-  const host = resolvedHost || 'localhost';
-  // WEBAUTHN_RP_ID lets multiple subdomains share passkeys (e.g. im.codes for
-  // both app.im.codes and hk.im.codes). Must be a suffix of the visiting origin.
-  const rpId = c.env.WEBAUTHN_RP_ID ?? host.split(':')[0];
-  return { rpId, origin: `${scheme}://${host}` };
+  return resolveWebAuthnRpInfo(c);
 }
 
-async function resolveAuthedUserId(c: Context<HonoEnv>): Promise<string | null> {
+async function resolveAuthedUser(
+  c: Context<HonoEnv>,
+  options?: { fresh?: boolean },
+): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; revoked?: boolean; denied?: AuthErrorCode; response: Response }> {
   // The ONE credential resolver (security/authorization.ts). It used to accept a login of a DISABLED user here (no status check at all).
-  const resolution = await resolveAuthOutcome(c);
-  return resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
+  const resolution = options?.fresh
+    ? await resolveAuthOutcomeFresh(c)
+    : await resolveAuthOutcome(c);
+  if (resolution.identityChanged) {
+    return { ok: false, identityChanged: true, response: authFailureResponse(c, resolution) };
+  }
+  if (resolution.denied) {
+    return { ok: false, identityChanged: false, denied: resolution.denied, response: authFailureResponse(c, resolution) };
+  }
+  if (resolution.auth?.credentialKind === 'companion' || resolution.auth?.companionParentUserId) {
+    return { ok: false, identityChanged: false, response: c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403) };
+  }
+  const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
+  if (!userId) {
+    return { ok: false, identityChanged: false, response: c.json({ error: 'unauthorized' }, 401) };
+  }
+  if (await isRequestAccountWebSessionRevoked(c, userId, undefined, resolution.auth ?? undefined)) {
+    return { ok: false, identityChanged: false, revoked: true, response: c.json({ error: 'unauthorized' }, 401) };
+  }
+  return { ok: true, userId };
 }
 
-function setSessionCookies(c: Context<HonoEnv>, accessToken: string, refreshToken: string): void {
-  const isSecure = c.env.NODE_ENV === 'production';
+function setSessionCookies(c: Context<HonoEnv>, userId: string, accessToken: string, refreshToken: string): void {
+  const isSecure = isSecureCookieRequest(c);
   setCookie(c, COOKIE_SESSION, accessToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600 });
   setCookie(c, 'rcc_refresh', refreshToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400 });
   setCookie(c, 'rcc_csrf', randomHex(32), { httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400 });
+  upsertAccountSlotCookie(c, userId, refreshToken, isSecure);
 }
 
 /**
- * Validate and canonicalize native callback URLs to a hierarchical `imcodes://<host>...` URL.
+ * Validate and canonicalize mobile native callback URLs strictly to `imcodes://<host>...`.
+ * Desktop loopback callbacks are explicitly NOT accepted here so endpoints like
+ * `/password/setup` remain mobile-only.
  */
-function validateNativeCallbackUrl(raw: string | undefined): string | null {
+export function validateNativeCallbackUrl(raw: string | undefined): string | null {
   if (!raw || !raw.startsWith('imcodes://')) return null;
   let parsed: URL;
   try {
@@ -76,6 +115,75 @@ function validateNativeCallbackUrl(raw: string | undefined): string | null {
     return null;
   }
   return parsed.toString();
+}
+
+type ValidatedPasskeyCallback =
+  | { kind: 'mobile'; href: string }
+  | { kind: 'desktop'; href: string; desktop: ParsedDesktopPasskeyCallback };
+
+/**
+ * Validate login/register passkey callback URLs supporting BOTH mobile `imcodes://`
+ * and strict desktop loopback `http://127.0.0.1:<1025..65535>/auth/callback`.
+ */
+export function validatePasskeyCallbackUrl(raw: string | undefined): ValidatedPasskeyCallback | null {
+  const mobile = validateNativeCallbackUrl(raw);
+  if (mobile) return { kind: 'mobile', href: mobile };
+  const desktop = parseDesktopPasskeyCallbackUrl(raw);
+  if (desktop) return { kind: 'desktop', href: desktop.href, desktop };
+  return null;
+}
+
+function parseDesktopCodeChallenge(c: Context<HonoEnv>): string | null {
+  const method = c.req.query('code_challenge_method');
+  const challenge = c.req.query('code_challenge');
+  if (method !== 'S256' || !isValidDesktopPasskeyCodeChallenge(challenge)) return null;
+  return challenge;
+}
+
+function computePkceS256Challenge(verifier: string): string {
+  return createHash('sha256').update(verifier, 'utf8').digest('base64url');
+}
+
+async function issueBrowserSessionForUser(
+  c: Context<HonoEnv>,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; status: 403; error: string }> {
+  const refreshToken = randomHex(32);
+  const refreshHash = sha256Hex(refreshToken);
+  const sessionTx = await withTransaction(c.env.DB, async (tx) => {
+    const lockedUser = await tx.queryOne<{ status: string; sessions_valid_after: string | number }>(
+      'SELECT status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
+      [userId],
+    );
+    const decision = evaluateUserAccess(
+      lockedUser ? { status: lockedUser.status, sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0 } : null,
+    );
+    if (!decision.ok) return { ok: false as const, code: decision.code };
+    const txNow = Date.now();
+    await tx.execute(
+      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [randomHex(16), userId, refreshHash, randomHex(16), txNow + 30 * 24 * 3600 * 1000, txNow],
+    );
+    const token = signJwt(
+      { sub: userId, iat: alignedSessionIssuedAt(Number(lockedUser!.sessions_valid_after ?? 0) || 0, txNow) },
+      c.env.JWT_SIGNING_KEY,
+      4 * 3600,
+    );
+    return { ok: true as const, token };
+  });
+  if (!sessionTx.ok) return { ok: false, status: 403, error: sessionTx.code };
+  setSessionCookies(c, userId, sessionTx.token, refreshToken);
+  return { ok: true };
+}
+
+async function issueDesktopPasskeyRedirect(
+  c: Context<HonoEnv>,
+  userId: string,
+  callback: ParsedDesktopPasskeyCallback,
+  codeChallenge: string,
+): Promise<Response> {
+  const nonce = await issueDesktopPasskeyNonce(c.env.DB, userId, codeChallenge);
+  return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(callback, { nonce, userId }), 302);
 }
 
 function safeInlineJson(value: unknown): string {
@@ -95,10 +203,11 @@ function escapeRefreshAttrUrl(value: string): string {
     .replace(/>/g, '%3E');
 }
 
-function setNativePageSecurityHeaders(c: Context<HonoEnv>, nonce: string): void {
+function setNativePageSecurityHeaders(c: Context<HonoEnv>, nonce: string, allowedFormOrigin?: string): void {
+  const formAction = allowedFormOrigin ? `'self' ${allowedFormOrigin}` : `'self'`;
   c.header(
     'Content-Security-Policy',
-    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
   );
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
@@ -257,10 +366,29 @@ async function issueNativeAuthRedirect(
 // ── POST /api/auth/passkey/register/begin ─────────────────────────────────
 const registerBeginSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
+  newAccount: z.boolean().optional(),
 });
 
 passkeyRoutes.post('/register/begin', async (c) => {
-  const existingUserId = await resolveAuthedUserId(c);
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const parsed = registerBeginSchema.safeParse(body);
+  // Desktop loopback sign-up runs in the user's system browser, which may already hold
+  // an unrelated signed-in web session. `newAccount: true` ensures we create a fresh user
+  // instead of silently adding a credential to whatever account happens to be signed in there.
+  const forceNewAccount = parsed.data?.newAccount === true;
+  const expectedUserId = c.req.header(EXPECTED_USER_ID_HEADER)?.trim();
+  const hasExplicitBearer = Boolean(c.req.header('Authorization')?.trim());
+  let existingUserId: string | null = null;
+  if (!forceNewAccount) {
+    const authed = await resolveAuthedUser(c, { fresh: true });
+    if (!authed.ok) {
+      if (authed.identityChanged || authed.denied || authed.revoked || expectedUserId || hasExplicitBearer) {
+        return authed.response;
+      }
+    } else {
+      existingUserId = authed.userId;
+    }
+  }
 
   // Check if registration is enabled (skip for existing users adding a new passkey)
   if (!existingUserId) {
@@ -270,8 +398,6 @@ passkeyRoutes.post('/register/begin', async (c) => {
       return c.json({ error: AUTH_ERROR_CODES.REGISTRATION_DISABLED }, 403);
     }
   }
-  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-  const parsed = registerBeginSchema.safeParse(body);
   let displayName = parsed.data?.displayName;
   let existingUser = null as Awaited<ReturnType<typeof getUserById>> | null;
 
@@ -322,8 +448,9 @@ passkeyRoutes.post('/register/begin', async (c) => {
 
 // ── POST /api/auth/passkey/verify/begin ───────────────────────────────────
 passkeyRoutes.post('/verify/begin', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {
@@ -354,18 +481,29 @@ const registerCompleteSchema = z.object({
 
 passkeyRoutes.post('/register/complete', async (c) => {
   const rawNativeCallback = c.req.query('native_callback');
-  const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
-  if (rawNativeCallback !== undefined && !nativeCallback) {
+  const validatedCallback = validatePasskeyCallbackUrl(rawNativeCallback);
+  if (rawNativeCallback !== undefined && !validatedCallback) {
     return c.json({ error: 'invalid_callback' }, 400);
   }
+  const desktopCallback = validatedCallback?.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.json({ error: 'invalid_code_challenge' }, 400);
+  }
+  const failRegister = (status: 400 | 401 | 403 | 404 | 409, error: string): Response => {
+    if (desktopCallback) {
+      return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error }), 302);
+    }
+    return c.json({ error }, status);
+  };
 
   const body = await parseBody(c);
   const parsed = registerCompleteSchema.safeParse(body);
-  if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+  if (!parsed.success) return failRegister(400, 'invalid_body');
 
   const { challengeId, response, deviceName } = parsed.data;
   const pending = await consumeChallenge(c.env.DB, challengeId);
-  if (!pending) return c.json({ error: 'challenge_expired' }, 400);
+  if (!pending) return failRegister(400, 'challenge_expired');
 
   const { rpId, origin } = getRpInfo(c);
   logger.info({ rpId, origin }, '[passkey] register/complete verification');
@@ -380,11 +518,11 @@ passkeyRoutes.post('/register/complete', async (c) => {
     });
   } catch (err) {
     logger.warn({ err, rpId, origin }, '[passkey] registration verification failed');
-    return c.json({ error: 'verification_failed' }, 400);
+    return failRegister(400, 'verification_failed');
   }
 
   if (!verification.verified || !verification.registrationInfo) {
-    return c.json({ error: 'verification_failed' }, 400);
+    return failRegister(400, 'verification_failed');
   }
 
   const { id: credentialID, publicKey: credentialPublicKey, counter } = verification.registrationInfo.credential;
@@ -392,7 +530,7 @@ passkeyRoutes.post('/register/complete', async (c) => {
   const existing = await c.env.DB.queryOne<{ id: string }>(
     'SELECT id FROM passkey_credentials WHERE id = $1', [credentialID],
   );
-  if (existing) return c.json({ error: 'credential_already_registered' }, 409);
+  if (existing) return failRegister(409, 'credential_already_registered');
 
   let userId = pending.userId;
   let isPending = false;
@@ -412,9 +550,39 @@ passkeyRoutes.post('/register/complete', async (c) => {
     }
   } else {
     const user = await getUserById(c.env.DB, userId);
-    if (!user) return c.json({ error: 'user_not_found' }, 404);
+    if (!user) return failRegister(404, 'user_not_found');
     if (user.status !== 'active') {
-      return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
+      return failRegister(403, user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
+    }
+    if (hasChangedClientIdentity(c, userId)) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    const sessionCookie = getCookie(c, COOKIE_SESSION);
+    if (sessionCookie && c.env.JWT_SIGNING_KEY) {
+      const cookiePayload = verifyJwt(sessionCookie, c.env.JWT_SIGNING_KEY);
+      if (isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' && cookiePayload.sub !== userId) {
+        return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+      }
+    }
+    const currentOutcome = await resolveAuthOutcomeFresh(c);
+    if (currentOutcome.identityChanged) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    if (currentOutcome.denied) {
+      return failRegister(403, currentOutcome.denied);
+    }
+    if (currentOutcome.auth?.credentialKind === 'companion' || currentOutcome.auth?.companionParentUserId) {
+      return failRegister(403, COMPANION_CREDENTIAL_REFUSAL);
+    }
+    const currentUserId = currentOutcome.auth && !currentOutcome.auth.serverId ? currentOutcome.auth.userId : null;
+    if (!currentUserId) {
+      return failRegister(401, 'unauthorized');
+    }
+    if (currentUserId !== userId) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    if (await isRequestAccountWebSessionRevoked(c, currentUserId, undefined, currentOutcome.auth ?? undefined)) {
+      return failRegister(401, 'unauthorized');
     }
   }
 
@@ -434,39 +602,28 @@ passkeyRoutes.post('/register/complete', async (c) => {
 
   // Do not mint API keys or session cookies for pending accounts awaiting admin approval
   if (isPending) {
+    if (desktopCallback) {
+      return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error: AUTH_ERROR_CODES.ACCOUNT_PENDING }), 302);
+    }
     return c.json({ ok: true, pending: true });
   }
 
-  // Native callback: issue API key + redirect (skip the second login round-trip)
-  if (nativeCallback) {
-    return issueNativeAuthRedirect(c, userId, nativeCallback, { keyLabel: 'mobile-app' });
+  // Native callback: issue nonce + redirect (desktop loopback uses PKCE-bound cookie-exchange nonce without minting an API key)
+  if (desktopCallback && codeChallenge) {
+    return issueDesktopPasskeyRedirect(c, userId, desktopCallback, codeChallenge);
+  }
+  if (validatedCallback?.kind === 'mobile') {
+    return issueNativeAuthRedirect(c, userId, validatedCallback.href, { keyLabel: 'mobile-app' });
   }
 
-  const refreshToken = randomHex(32);
-  const refreshHash = sha256Hex(refreshToken);
-  const sessionTx = await withTransaction(c.env.DB, async (tx) => {
-    const lockedUser = await tx.queryOne<{ status: string; sessions_valid_after: string | number }>(
-      'SELECT status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-      [userId],
-    );
-    const decision = evaluateUserAccess(
-      lockedUser ? { status: lockedUser.status, sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0 } : null,
-    );
-    if (!decision.ok) return { ok: false as const, code: decision.code };
-    const txNow = Date.now();
-    await tx.execute(
-      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-      [randomHex(16), userId, refreshHash, randomHex(16), txNow + 30 * 24 * 3600 * 1000, txNow],
-    );
-    const token = signJwt(
-      { sub: userId, iat: alignedSessionIssuedAt(Number(lockedUser!.sessions_valid_after ?? 0) || 0, txNow) },
-      c.env.JWT_SIGNING_KEY,
-      4 * 3600,
-    );
-    return { ok: true as const, token };
-  });
-  if (!sessionTx.ok) return c.json({ error: sessionTx.code }, 403);
-  setSessionCookies(c, sessionTx.token, refreshToken);
+  // Adding a passkey to an existing authenticated account must not overwrite
+  // browser cookies (or clobber another tab's active account).
+  if (pending.userId) {
+    return c.json({ ok: true, userId });
+  }
+
+  const sessionRes = await issueBrowserSessionForUser(c, userId);
+  if (!sessionRes.ok) return c.json({ error: sessionRes.error }, sessionRes.status);
 
   return c.json({ ok: true, userId });
 });
@@ -498,18 +655,29 @@ const loginCompleteSchema = z.object({
 
 passkeyRoutes.post('/login/complete', async (c) => {
   const rawNativeCallback = c.req.query('native_callback');
-  const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
-  if (rawNativeCallback !== undefined && !nativeCallback) {
+  const validatedCallback = validatePasskeyCallbackUrl(rawNativeCallback);
+  if (rawNativeCallback !== undefined && !validatedCallback) {
     return c.json({ error: 'invalid_callback' }, 400);
   }
+  const desktopCallback = validatedCallback?.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.json({ error: 'invalid_code_challenge' }, 400);
+  }
+  const failLogin = (status: 400 | 403 | 409, error: string): Response => {
+    if (desktopCallback) {
+      return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error }), 302);
+    }
+    return c.json({ error }, status);
+  };
 
   const body = await parseBody(c);
   const parsed = loginCompleteSchema.safeParse(body);
-  if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+  if (!parsed.success) return failLogin(400, 'invalid_body');
 
   const { challengeId, response } = parsed.data;
   const pending = await consumeChallenge(c.env.DB, challengeId);
-  if (!pending) return c.json({ error: 'challenge_expired' }, 400);
+  if (!pending) return failLogin(400, 'challenge_expired');
 
   const { rpId, origin } = getRpInfo(c);
   logger.info({ rpId, origin }, '[passkey] login/complete verification');
@@ -517,7 +685,7 @@ passkeyRoutes.post('/login/complete', async (c) => {
   const credentialId = response.id as string;
   const storedCred = await getStoredPasskeyCredential(c.env.DB, credentialId);
 
-  if (!storedCred) return c.json({ error: 'wrong_passkey' }, 403);
+  if (!storedCred) return failLogin(403, 'wrong_passkey');
 
   let verification;
   try {
@@ -530,19 +698,23 @@ passkeyRoutes.post('/login/complete', async (c) => {
     });
   } catch (err) {
     logger.warn({ err, rpId, origin }, '[passkey] authentication verification failed');
-    return c.json({ error: 'verification_failed' }, 400);
+    return failLogin(400, 'verification_failed');
   }
 
   if (!verification.verified) {
-    return c.json({ error: 'verification_failed' }, 400);
+    return failLogin(400, 'verification_failed');
   }
 
   const user = await getUserById(c.env.DB, storedCred.user_id);
-  if (!user) return c.json({ error: 'user_not_found' }, 400);
+  if (!user) return failLogin(400, 'user_not_found');
 
   // Reject disabled/pending users
   if (user.status !== 'active') {
-    return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
+    return failLogin(403, user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
+  }
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(c.env.DB, user.id))) {
+    return failLogin(403, AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH);
   }
 
   const now = Date.now();
@@ -551,7 +723,7 @@ passkeyRoutes.post('/login/complete', async (c) => {
     [verification.authenticationInfo.newCounter, now, storedCred.id, storedCred.counter],
   );
   if (counterUpdate.changes === 0) {
-    return c.json({ error: 'verification_failed' }, 409);
+    return failLogin(409, 'verification_failed');
   }
 
   const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
@@ -564,13 +736,16 @@ passkeyRoutes.post('/login/complete', async (c) => {
 
   const isNativeReq = c.req.query('native') === '1';
 
-  if (isNativeReq || nativeCallback) {
+  if (isNativeReq || validatedCallback) {
+    if (desktopCallback && codeChallenge) {
+      return issueDesktopPasskeyRedirect(c, user.id, desktopCallback, codeChallenge);
+    }
     // Native app: return a persistent API key instead of setting session cookies.
     // The client stores this key in biometric-protected storage.
-    if (nativeCallback) {
+    if (validatedCallback?.kind === 'mobile') {
       // If native_callback is provided, redirect via HTTP 302 so ASWebAuthenticationSession
       // detects the custom-scheme navigation (JS window.location.href is unreliable).
-      return issueNativeAuthRedirect(c, user.id, nativeCallback, { keyLabel: 'mobile-app' });
+      return issueNativeAuthRedirect(c, user.id, validatedCallback.href, { keyLabel: 'mobile-app' });
     }
 
     const rawKey = `deck_${randomHex(32)}`;
@@ -588,33 +763,86 @@ passkeyRoutes.post('/login/complete', async (c) => {
     return c.json({ ok: true, userId: user.id, nonce, apiKey: rawKey, keyId });
   }
 
-  const refreshToken = randomHex(32);
-  const refreshHash = sha256Hex(refreshToken);
-  const sessionTx = await withTransaction(c.env.DB, async (tx) => {
-    const lockedUser = await tx.queryOne<{ status: string; sessions_valid_after: string | number }>(
-      'SELECT status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-      [user.id],
-    );
-    const decision = evaluateUserAccess(
-      lockedUser ? { status: lockedUser.status, sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0 } : null,
-    );
-    if (!decision.ok) return { ok: false as const, code: decision.code };
-    const txNow = Date.now();
-    await tx.execute(
-      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-      [randomHex(16), user.id, refreshHash, randomHex(16), txNow + 30 * 24 * 3600 * 1000, txNow],
-    );
-    const token = signJwt(
-      { sub: user.id, iat: alignedSessionIssuedAt(Number(lockedUser!.sessions_valid_after ?? 0) || 0, txNow) },
-      c.env.JWT_SIGNING_KEY,
-      4 * 3600,
-    );
-    return { ok: true as const, token };
-  });
-  if (!sessionTx.ok) return c.json({ error: sessionTx.code }, 403);
-  setSessionCookies(c, sessionTx.token, refreshToken);
+  const sessionRes = await issueBrowserSessionForUser(c, user.id);
+  if (!sessionRes.ok) return c.json({ error: sessionRes.error }, sessionRes.status);
 
   return c.json({ ok: true });
+});
+
+// ── POST /api/auth/passkey/desktop/exchange ────────────────────────────────
+const desktopExchangeSchema = z.object({
+  nonce: z.string().min(1).max(512),
+});
+
+passkeyRoutes.post('/desktop/exchange', async (c) => {
+  const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
+  const body = await c.req.json().catch(() => null);
+  const parsed = desktopExchangeSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+
+  const decoded = decodeDesktopPasskeyExchangeToken(parsed.data.nonce);
+  if (!decoded) {
+    await logAuthAudit(c, {
+      action: 'auth.passkey.desktop_exchange',
+      ip,
+      outcomeCode: 'desktop_exchange_failed',
+      details: { reason: 'missing_or_invalid_verifier' },
+    }, c.env.DB);
+    return c.json({ error: 'invalid_or_expired_nonce' }, 401);
+  }
+
+  const expectedChallenge = computePkceS256Challenge(decoded.verifier);
+  const now = Date.now();
+  // Match BOTH nonce AND expectedChallenge atomically so a caller with a stolen nonce
+  // and wrong verifier cannot consume the legitimate PC App instance's exchange opportunity.
+  const nonceRow = await c.env.DB.queryOne<{ user_id: string }>(
+    'DELETE FROM auth_nonces WHERE nonce = $1 AND expires_at > $2 AND key_id = $3 AND api_key = $4 RETURNING user_id',
+    [decoded.nonce, now, DESKTOP_PASSKEY_NONCE_KEY_ID, expectedChallenge],
+  );
+  if (!nonceRow) {
+    await logAuthAudit(c, {
+      action: 'auth.passkey.desktop_exchange',
+      ip,
+      outcomeCode: 'desktop_exchange_failed',
+      details: { reason: 'invalid_or_expired_nonce' },
+    }, c.env.DB);
+    return c.json({ error: 'invalid_or_expired_nonce' }, 401);
+  }
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(c.env.DB, nonceRow.user_id))) {
+    await logAuthAudit(c, {
+      userId: nonceRow.user_id,
+      action: 'auth.passkey.desktop_exchange',
+      ip,
+      outcomeCode: 'desktop_exchange_failed',
+      details: { reason: 'enterprise_managed_auth' },
+    }, c.env.DB);
+    return c.json({ error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH }, 403);
+  }
+
+  const sessionRes = await issueBrowserSessionForUser(c, nonceRow.user_id);
+  if (!sessionRes.ok) {
+    await logAuthAudit(c, {
+      userId: nonceRow.user_id,
+      action: 'auth.passkey.desktop_exchange',
+      ip,
+      outcomeCode: 'desktop_exchange_failed',
+      details: { reason: sessionRes.error },
+    }, c.env.DB);
+    return c.json({ error: sessionRes.error }, sessionRes.status);
+  }
+
+  await logAuthAudit(c, {
+    userId: nonceRow.user_id,
+    action: 'auth.passkey.desktop_exchange',
+    ip,
+    outcomeCode: 'success',
+  }, c.env.DB);
+
+  return c.json({ ok: true, userId: nonceRow.user_id });
 });
 
 // ── POST /api/auth/password/setup ─────────────────────────────────────────
@@ -626,8 +854,9 @@ const passwordSetupSchema = z.object({
 });
 
 passkeyRoutes.post('/password/setup', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const rawNativeCallback = c.req.query('native_callback');
   const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
@@ -760,8 +989,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
 
 // ── GET /api/auth/passkey/credentials ─────────────────────────────────────
 passkeyRoutes.get('/credentials', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {
@@ -787,12 +1017,25 @@ passkeyRoutes.get('/credentials', async (c) => {
 // Lightweight self-contained HTML page for native iOS passkey auth.
 // Replaces loading the full SPA bundle in ASWebAuthenticationSession.
 passkeyRoutes.get('/native', async (c) => {
-  const validatedCallback = validateNativeCallbackUrl(c.req.query('callback'));
+  const validatedCallback = validatePasskeyCallbackUrl(c.req.query('callback'));
   const action = c.req.query('action') === 'register' ? 'register' : 'login';
 
   if (!validatedCallback) {
     return c.text('Invalid callback URL', 400);
   }
+
+  const desktopCallback = validatedCallback.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.text('Invalid code challenge', 400);
+  }
+  const isDesktop = desktopCallback !== null;
+  const rawDisplayName = c.req.query('displayName')?.trim();
+  const displayName = rawDisplayName
+    ? rawDisplayName.slice(0, 100)
+    : (isDesktop ? 'Desktop User' : 'Mobile User');
+  const rawDeviceName = c.req.query('deviceName')?.trim();
+  const deviceName = rawDeviceName ? rawDeviceName.slice(0, 100) : '';
 
   let initialOptions: (Record<string, unknown> & { challengeId: string }) | null = null;
   if (action === 'login') {
@@ -804,7 +1047,26 @@ passkeyRoutes.get('/native', async (c) => {
   }
 
   const nonce = randomHex(16);
-  setNativePageSecurityHeaders(c, nonce);
+  setNativePageSecurityHeaders(c, nonce, desktopCallback?.origin);
+
+  const tapHintZh = isDesktop
+    ? '请点击下方按钮以调起系统通行密钥弹窗'
+    : '请轻触下方按钮以调起系统通行密钥弹窗';
+  const tapBlockedGuideZh = isDesktop
+    ? '若未弹出系统通行密钥窗口，请检查系统浏览器及系统的通行密钥 / Touch ID / Windows Hello 设置，或返回桌面应用使用密码或其他方式登录。'
+    : '若未弹出 Face ID / 通行密钥窗口，请检查 iPhone「设置 → Apple ID → iCloud → 密码与钥匙串」及「设置 → 通用 → 自动填充与密码」是否已开启，或返回使用密码 / 其他方式登录。';
+  const slowPromptZh = isDesktop
+    ? '正在等待系统通行密钥响应…若长时间无弹窗，请检查系统浏览器或安全钥匙串权限，或返回桌面应用改用密码登录。'
+    : '正在等待系统或 iCloud 钥匙串响应…若长时间无弹窗，请确认 iCloud「密码与钥匙串」和「自动填充与密码」已开启，或返回改用密码登录。';
+  const tapHintEn = isDesktop
+    ? 'Click below to open the system Passkey prompt'
+    : 'Tap below to open the system Passkey prompt';
+  const tapBlockedGuideEn = isDesktop
+    ? 'If the system Passkey prompt did not appear, check your OS Passkey / Touch ID / Windows Hello or browser settings, or return to the desktop app and sign in with password/OAuth.'
+    : 'If the Passkey prompt did not appear, check iPhone Settings → Apple ID → iCloud → Passwords & Keychain and Settings → General → AutoFill & Passwords, or go back and sign in with password/OAuth.';
+  const slowPromptEn = isDesktop
+    ? 'Still waiting for the system Passkey prompt… If nothing appears, check your browser/authenticator window or return and sign in with password.'
+    : 'Still waiting for iOS / iCloud Keychain… If no prompt appears, check iCloud Passwords & Keychain and AutoFill settings, or return and sign in with password.';
 
   const html = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -829,8 +1091,12 @@ body{background:#111;color:#e0e0e0;font-family:-apple-system,system-ui,sans-seri
 <button class="r" id="rt" type="button">Continue with Passkey</button>
 </div>
 <script nonce="${nonce}">
-var CB=${safeInlineJson(validatedCallback)};
+var CB=${safeInlineJson(validatedCallback.href)};
 var ACTION=${safeInlineJson(action)};
+var IS_DESKTOP=${safeInlineJson(isDesktop)};
+var CODE_CHALLENGE=${safeInlineJson(codeChallenge ?? '')};
+var DISPLAY_NAME=${safeInlineJson(displayName)};
+var DEVICE_NAME=${safeInlineJson(deviceName)};
 var INITIAL_OPTS=${safeInlineJson(initialOptions)};
 var IS_ZH=/^zh/i.test(navigator.language||'');
 var TXT=IS_ZH?{
@@ -839,9 +1105,15 @@ verify:'正在验证\\u2026',
 failed:'认证失败',
 ctaLogin:'使用通行密钥登录',
 ctaRegister:'创建通行密钥',
-tapHint:'请轻触下方按钮以调起系统通行密钥弹窗',
+tapHint:${safeInlineJson(tapHintZh)},
 tapBlockedTitle:'未能打开通行密钥弹窗',
-tapBlockedGuide:'若未弹出 Face ID / 通行密钥窗口，请检查 iPhone「设置 → Apple ID → iCloud → 密码与钥匙串」及「设置 → 通用 → 自动填充与密码」是否已开启，或返回使用密码 / 其他方式登录。',
+tapBlockedGuide:${safeInlineJson(tapBlockedGuideZh)},
+slowPrompt:${safeInlineJson(slowPromptZh)},
+httpsRequired:'通行密钥需要受信任的 HTTPS 连接。请检查服务器地址是否使用有效 HTTPS 证书，或改用密码登录。',
+unsupported:'当前浏览器或系统环境不支持通行密钥，请改用系统浏览器或密码登录。',
+securityError:'通行密钥安全校验失败（域名与 RP ID 不匹配或 TLS 证书不受信任）。请确认通过正确的 HTTPS 域名访问，或改用密码登录。',
+notSupportedError:'当前设备或浏览器无法完成此通行密钥操作（可能缺少安全锁屏/生物识别或浏览器受限），请改用密码登录。',
+invalidStateError:'当前设备已存在该账号的通行密钥，或密钥状态无效。请尝试直接登录或改用密码登录。',
 retry:'重试通行密钥'
 }:{
 auth:'Opening passkey\\u2026',
@@ -849,9 +1121,15 @@ verify:'Verifying\\u2026',
 failed:'Authentication failed',
 ctaLogin:'Continue with Passkey',
 ctaRegister:'Create Passkey',
-tapHint:'Tap below to open the system Passkey prompt',
+tapHint:${safeInlineJson(tapHintEn)},
 tapBlockedTitle:'Unable to open Passkey prompt',
-tapBlockedGuide:'If the Passkey prompt did not appear, check iPhone Settings → Apple ID → iCloud → Passwords & Keychain and Settings → General → AutoFill & Passwords, or go back and sign in with password/OAuth.',
+tapBlockedGuide:${safeInlineJson(tapBlockedGuideEn)},
+slowPrompt:${safeInlineJson(slowPromptEn)},
+httpsRequired:'Passkeys require a trusted HTTPS connection. Please verify your server URL uses valid HTTPS or sign in with password.',
+unsupported:'Passkeys are not supported in this browser or OS environment. Try the system browser or sign in with password.',
+securityError:'Passkey security check failed (domain/RP ID mismatch or untrusted HTTPS origin). Please access via a valid HTTPS domain or sign in with password.',
+notSupportedError:'This device or browser cannot complete the Passkey request (check screen lock/biometrics or use system browser), or sign in with password.',
+invalidStateError:'A Passkey for this account already exists on this device or is invalid. Try signing in directly or with password.',
 retry:'Retry Passkey'
 };
 function gc(n){var m=document.cookie.match(new RegExp('(?:^|;\\\\s*)'+n+'=([^;]+)'));return m?decodeURIComponent(m[1]):'';}
@@ -874,12 +1152,27 @@ return {challengeId:cid,publicKey:pk,createdAt:Date.now()};
 var prepared=prepareOptions(INITIAL_OPTS);
 var prefetchInFlight=null;
 var inFlight=false;
+var slowPromptTimer=null;
+function clearSlowPromptTimer(){
+if(slowPromptTimer!==null&&typeof clearTimeout==='function'){clearTimeout(slowPromptTimer);slowPromptTimer=null;}
+}
+function checkWebAuthnEnvironment(){
+if(typeof window!=='undefined'&&'isSecureContext' in window&&window.isSecureContext===false){
+return TXT.httpsRequired;
+}
+var hasCredentials=typeof navigator!=='undefined'&&navigator.credentials&&typeof navigator.credentials.create==='function'&&typeof navigator.credentials.get==='function';
+var hasPk=typeof window==='undefined'?hasCredentials:(typeof PublicKeyCredential!=='undefined'&&hasCredentials);
+if(!hasPk){
+return TXT.unsupported;
+}
+return null;
+}
 async function fetchBeginOptions(){
 var csrf=gc('rcc_csrf');
 var h={'Content-Type':'application/json'};
-if(csrf)h['X-CSRF-Token']=csrf;
+if(csrf&&!(IS_DESKTOP&&ACTION==='register'))h['X-CSRF-Token']=csrf;
 var beginUrl=ACTION==='register'?'/api/auth/passkey/register/begin':'/api/auth/passkey/login/begin';
-var r=await fetch(beginUrl,{method:'POST',headers:h,credentials:'include',body:ACTION==='register'?'{"displayName":"Mobile User"}':'{}'});
+var r=await fetch(beginUrl,{method:'POST',headers:h,credentials:(IS_DESKTOP&&ACTION==='register')?'omit':'include',body:ACTION==='register'?JSON.stringify(IS_DESKTOP?{displayName:DISPLAY_NAME,newAccount:true}:{displayName:DISPLAY_NAME}):'{}'});
 if(!r.ok){
 var b=await r.json().catch(function(){return null;});
 throw new Error((b&&b.error)?String(b.error):('Server error: '+r.status));
@@ -917,8 +1210,10 @@ if(inFlight)return;
 inFlight=true;
 var webAuthnStartedAt=0;
 var current=null;
-$('sp').style.display='block';$('er').textContent='';$('gd').style.display='none';$('rt').style.display='none';$('st').textContent=TXT.auth;
+$('sp').style.display='block';$('er').textContent='';$('gd').textContent='';$('gd').style.display='none';$('rt').style.display='none';$('st').textContent=TXT.auth;
 try{
+var envErr=checkWebAuthnEnvironment();
+if(envErr){err(envErr);return;}
 if(prepared&&(Date.now()-prepared.createdAt)<240000){
 current=prepared;
 prepared=null;
@@ -928,36 +1223,61 @@ current=prefetchInFlight?(await prefetchInFlight):(await fetchBeginOptions());
 }
 if(!current)throw new Error('Failed to load passkey options');
 webAuthnStartedAt=Date.now();
+if(typeof setTimeout==='function'){
+slowPromptTimer=setTimeout(function(){
+if(inFlight&&$('gd')&&!$('gd').textContent){
+$('gd').textContent=TXT.slowPrompt;
+$('gd').style.display='block';
+}
+},7000);
+}
 var cred=ACTION==='register'
 ?await navigator.credentials.create({publicKey:current.publicKey})
 :await navigator.credentials.get({publicKey:current.publicKey});
+clearSlowPromptTimer();
 if(!cred)throw new Error('NotAllowedError');
 var cbEnc=encodeURIComponent(CB);
-var completeUrl=(ACTION==='register'?'/api/auth/passkey/register/complete':'/api/auth/passkey/login/complete')+'?native=1&native_callback='+cbEnc;
-var payload=JSON.stringify({challengeId:current.challengeId,response:credToJSON(cred)});
+var completeUrl=(ACTION==='register'?'/api/auth/passkey/register/complete':'/api/auth/passkey/login/complete')+'?native=1&native_callback='+cbEnc+(CODE_CHALLENGE?('&code_challenge='+encodeURIComponent(CODE_CHALLENGE)+'&code_challenge_method=S256'):'');
+var bodyObj={challengeId:current.challengeId,response:credToJSON(cred)};
+if(ACTION==='register'&&DEVICE_NAME)bodyObj.deviceName=DEVICE_NAME;
+var payload=JSON.stringify(bodyObj);
 $('st').textContent=TXT.verify;
 var f=document.createElement('form');f.method='POST';f.action=completeUrl;
 var inp=document.createElement('input');inp.type='hidden';inp.name='json';inp.value=payload;
 f.appendChild(inp);document.body.appendChild(f);f.submit();
 }catch(e){
+clearSlowPromptTimer();
 var name=(e&&e.name)?String(e.name):'';
 var m=(e&&e.message)?String(e.message):String(e);
 var isNotAllowed=name==='NotAllowedError'||m.indexOf('NotAllowedError')!==-1||m.toLowerCase().indexOf('cancel')!==-1;
+var isSecurity=name==='SecurityError'||m.indexOf('SecurityError')!==-1;
+var isNotSupported=name==='NotSupportedError'||m.indexOf('NotSupportedError')!==-1;
+var isInvalidState=name==='InvalidStateError'||m.indexOf('InvalidStateError')!==-1;
 if(source==='auto'&&isNotAllowed){
 if(current&&webAuthnStartedAt>0&&(Date.now()-webAuthnStartedAt)<500){
 prepared=current;
 }else if(current){
 prefetchNext();
 }
-showButton(ACTION==='register'?TXT.ctaRegister:TXT.ctaLogin,TXT.tapHint,'');
+showButton(ACTION==='register'?TXT.ctaRegister:TXT.ctaLogin,TXT.tapHint,TXT.tapBlockedGuide);
 }else if(isNotAllowed){
 if(current)prefetchNext();
 showButton(TXT.retry,TXT.tapBlockedTitle,TXT.tapBlockedGuide);
+}else if(isSecurity){
+if(current)prefetchNext();
+err(TXT.securityError);
+}else if(isNotSupported){
+if(current)prefetchNext();
+err(TXT.notSupportedError);
+}else if(isInvalidState){
+if(current)prefetchNext();
+err(TXT.invalidStateError);
 }else{
 if(current)prefetchNext();
 err(m);
 }
 }finally{
+clearSlowPromptTimer();
 inFlight=false;
 }}
 function base64ToBuffer(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
@@ -974,8 +1294,9 @@ run('auto');
 
 // ── DELETE /api/auth/passkey/credentials/:credId ──────────────────────────
 passkeyRoutes.delete('/credentials/:credId', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {

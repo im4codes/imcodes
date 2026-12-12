@@ -2081,4 +2081,43 @@ describe('send_message identity ingress limit', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('publishes force (without reason) on send_message / send_im_message and allows exact cross-project sends when force=true', async () => {
+    const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE];
+    const props = (contract.inputSchema as { properties?: Record<string, { type?: string; description?: string }> }).properties ?? {};
+    expect(props.force?.type).toBe('boolean');
+    expect(props.force?.description).toContain('sufficient reason');
+    expect(props.reason).toBeUndefined();
+
+    const dispatchMessage = vi.fn().mockResolvedValue(undefined);
+    const self = sessionRecord({ name: 'deck_proj_brain', projectName: 'proj', projectDir: '/proj', role: 'brain' });
+    const foreign = sessionRecord({ name: 'deck_other_brain', projectName: 'other', projectDir: '/other', role: 'brain', agentType: 'codex' });
+    const handlers = createMemoryMcpToolHandlers(caller({ projectName: 'proj', projectRoot: '/proj', sessionName: 'deck_proj_brain' }), {
+      sendDeps: {
+        listSessions: () => [self, foreign],
+        dispatchMessage,
+      },
+    });
+
+    const denied = await handlers[MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]({
+      target: 'deck_other_brain',
+      message: 'cross check',
+    }) as { status?: string; reason?: string; error?: string };
+    expect(denied.status).toBe('error');
+    expect(denied.reason).toBe('identity_rejected');
+    expect(denied.error).toContain('force=true');
+    expect(dispatchMessage).not.toHaveBeenCalled();
+
+    const allowed = await handlers[MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]({
+      target: 'deck_other_brain',
+      message: 'cross check',
+      force: true,
+    }) as { status?: string; deliveries?: Array<{ target?: string }> };
+    expect(allowed).toMatchObject({
+      status: 'accepted',
+      deliveries: [{ target: 'deck_other_brain', status: 'delivered' }],
+    });
+    expect(dispatchMessage).toHaveBeenCalledTimes(1);
+    expect(dispatchMessage.mock.calls[0]?.[2]).toMatchObject({ force: true });
+  });
 });

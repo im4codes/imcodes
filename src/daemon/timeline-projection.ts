@@ -1,11 +1,12 @@
 import { HISTORY_RETENTION, historyRetentionPath } from '../store/history-retention.js';
-import { Worker } from 'node:worker_threads';
+import type { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { extname, join } from 'node:path';
 import type { TimelineEvent } from './timeline-event.js';
 import logger from '../util/logger.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { assertNotRealImcodesPathInTests, isUnderTestRunner } from '../util/test-home-guard.js';
+import { spawnWorkerWithSafeExecArgv } from '../util/worker-exec-argv.js';
 import type {
   ProjectionSessionMeta,
   ProjectionWorkerEnvelope,
@@ -109,16 +110,17 @@ class TimelineProjectionClient {
     // we don't hot-loop spawning workers against a persistent fault.
     if (this.cooldownUntil > Date.now()) return null;
     try {
-      const worker = new Worker(getWorkerModuleUrl(), {
-        workerData: buildProjectionWorkerData(),
-        // Suppress the node:sqlite ExperimentalWarning at the worker boundary
-        // (it fires on first node:sqlite load in every worker thread and floods
-        // the log). Done via execArgv rather than a module-level emitWarning
-        // shim because adding an import to the worker entry destabilises its
-        // loading. ExperimentalWarning is the only experimental warning these
-        // SQLite workers can emit, so disabling the type here is safe.
-        execArgv: [...process.execArgv, '--disable-warning=ExperimentalWarning'],
-      });
+      // Suppress the node:sqlite ExperimentalWarning at the worker boundary
+      // (it fires on first node:sqlite load in every worker thread and floods
+      // the log). Done via execArgv rather than a module-level emitWarning
+      // shim because adding an import to the worker entry destabilises its
+      // loading. ExperimentalWarning is the only experimental warning these
+      // SQLite workers can emit, so disabling the type here is safe.
+      const worker = spawnWorkerWithSafeExecArgv(
+        getWorkerModuleUrl(),
+        { workerData: buildProjectionWorkerData() },
+        ['--disable-warning=ExperimentalWarning'],
+      );
       worker.unref();
       worker.on('message', (message: ProjectionWorkerResponse) => this.handleWorkerMessage(message));
       worker.on('error', (err) => {

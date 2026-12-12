@@ -34,9 +34,35 @@ import {
   normalizeActivityGeneration,
   type ActivityGenerationLike,
 } from '../../shared/session-activity-types.js';
+import {
+  cleanStrictLiveActivityDetail,
+  type LiveActivityDetailKind,
+} from '@shared/live-activity.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
+import {
+  cleanGlobalTaskCardSummary,
+  type GlobalTaskBrainTextEvent,
+  type GlobalTaskSummaryRow,
+} from '@shared/global-task-mode.js';
+import { brainKey } from './global-task-mode-store.js';
+import {
+  buildTaskSummaryFingerprint,
+  getCachedNativeProTaskSummary,
+  isNativeProTaskSummarySupported,
+  summarizeTaskSummaryViaNativePro,
+  type NativeProTaskSummaryArgs,
+  type NativeProTaskSummaryResult,
+} from './pro-extension.js';
 
 export type WatchSnapshotStatus = 'fresh' | 'stale' | 'switching';
 export type WatchSessionState = 'working' | 'idle' | 'error' | 'stopped';
+
+export interface LiveActivityMainSessionHint {
+  detail?: string;
+  detailKind?: LiveActivityDetailKind;
+  startedAt?: number;
+  updatedAt?: number;
+}
 
 export interface WatchServerRow {
   id: string;
@@ -72,6 +98,8 @@ export interface WatchSessionRow {
   isPinned?: boolean;
   previewText?: string;
   previewUpdatedAt?: number;
+  isAiSummary?: boolean;
+  aiSummarySourceUpdatedAt?: number;
   queueEpoch?: string;
   queueAuthorityId?: string;
   transportPendingMessageVersion?: number;
@@ -81,6 +109,39 @@ export interface WatchSessionRow {
   commandReceipts?: WatchQueueReceipt[];
 }
 
+export interface WatchGlobalTaskChecklist {
+  total: number;
+  implemented: number;
+  audited: number;
+}
+
+export interface WatchGlobalTaskRow {
+  taskId: string;
+  serverId: string;
+  serverName?: string;
+  serverOnline?: boolean;
+  title: string;
+  status: string;
+  round?: number;
+  projectName?: string;
+  brainSession?: string;
+  brainLabel?: string;
+  flags?: string[];
+  checklist?: WatchGlobalTaskChecklist;
+  liveSummary?: string;
+  isAiSummary?: boolean;
+  aiSummarySourceUpdatedAt?: number;
+  updatedAt?: number;
+  isTerminal?: boolean;
+  needsAttention?: boolean;
+}
+
+export interface WatchSessionSummaryEntry {
+  text: string;
+  isAi?: boolean;
+  updatedAt?: number;
+}
+
 export interface WatchApplicationContext {
   v: 1;
   snapshotStatus: WatchSnapshotStatus;
@@ -88,6 +149,8 @@ export interface WatchApplicationContext {
   currentServerId: string | null;
   servers: WatchServerRow[];
   sessions: WatchSessionRow[];
+  tasks?: WatchGlobalTaskRow[];
+  aiSummaryEnabled?: boolean;
   apiKey: string | null;
 }
 
@@ -102,6 +165,9 @@ export interface WatchProjectionStoreDeps {
   now?: () => number;
   syncSnapshot?: (context: WatchApplicationContext) => Promise<void> | void;
   pushDurableEvent?: (event: WatchDurableEvent) => Promise<void> | void;
+  isTaskSummarySupported?: () => boolean;
+  getCachedTaskSummary?: (args: NativeProTaskSummaryArgs) => string | null;
+  summarizeTaskSummary?: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
 }
 
 export interface WatchSessionInput {
@@ -111,6 +177,7 @@ export interface WatchSessionInput {
   agentType?: string;
   sessionType?: string;
   state: string;
+  incognito?: boolean;
   label?: string | null;
   parentSession?: string | null;
   activeModel?: string | null;
@@ -156,6 +223,13 @@ const WATCH_SNAPSHOT_AUTO_INCLUDE_MAIN_LIMIT = 5;
 const PREVIEW_MIN_LENGTH = 10;
 const PREVIEW_MAX_LENGTH = 120;
 const PREVIEW_SCAN_CHAR_LIMIT = 4_096;
+const WATCH_TASK_LIMIT = 20;
+const WATCH_AI_ENRICH_MAX_ITEMS = 10;
+const WATCH_AI_SOURCE_MAX_CHARS = 2_000;
+const WATCH_SUMMARY_COOLDOWN_MS = 30_000;
+const WATCH_AI_COOLDOWN_MAX_ENTRIES = 128;
+const WATCH_TASK_SUMMARY_MAX_CHARS = 280;
+const SESSION_SUMMARY_FALLBACK_MAX_CHARS = 160;
 const NOISE_PREFIXES = [
   'let me',
   'let’s',
@@ -404,8 +478,36 @@ function buildComparableSnapshot(snapshot: WatchApplicationContext): string {
     currentServerId: snapshot.currentServerId,
     servers: snapshot.servers,
     sessions: snapshot.sessions,
+    ...(snapshot.tasks ? { tasks: snapshot.tasks } : {}),
+    aiSummaryEnabled: snapshot.aiSummaryEnabled,
     apiKey: snapshot.apiKey,
   });
+}
+
+function clampSingleLineSummary(rawText: string, maxChars: number): string {
+  const cleaned = cleanGlobalTaskCardSummary(rawText);
+  const base = (cleaned || rawText).replace(/\s+/g, ' ').trim();
+  if (!base) return '';
+  if (base.length <= maxChars) return base;
+  return `${base.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function taskWatchSortRank(task: GlobalTaskSummaryRow): number {
+  if (task.needsAttention) return 0;
+  switch (task.status) {
+    case 'working':
+    case 'in_audit':
+    case 'awaiting_audit':
+    case 'rework':
+      return 1;
+    case 'passed':
+      return 2;
+    case 'queued':
+    case 'paused':
+      return 3;
+    default:
+      return 4;
+  }
 }
 
 export class WatchProjectionStore {
@@ -413,23 +515,49 @@ export class WatchProjectionStore {
   private readonly now: () => number;
   private readonly syncSnapshotFn: (context: WatchApplicationContext) => Promise<void> | void;
   private readonly pushDurableEventFn: (event: WatchDurableEvent) => Promise<void> | void;
+  private readonly isTaskSummarySupportedFn: () => boolean;
+  private readonly getCachedTaskSummaryFn: (args: NativeProTaskSummaryArgs) => string | null;
+  private readonly summarizeTaskSummaryFn: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
 
   private snapshotStatus: WatchSnapshotStatus = 'stale';
   private generatedAt = 0;
   private currentServerId: string | null = null;
+  private proUnlocked = false;
+  private proUnlockEpoch = 0;
+  private locale = 'en';
   private servers: WatchServerRow[] = [];
+  private globalTasks: GlobalTaskSummaryRow[] = [];
+  private latestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
   private sessionsByName = new Map<string, WatchSessionRow>();
   private parentSessionByName = new Map<string, string | null>();
-  private assistantTextBySession = new Map<string, string>();
+  private assistantTextBySession = new Map<string, { text: string; ts: number }>();
   private openToolCountBySession = new Map<string, number>();
   private openToolKeysBySession = new Map<string, Set<string>>();
   private pendingUserCancelStopBySession = new Set<string>();
   private activityGenerationBySession = new Map<string, string>();
-  private previewBySession = new Map<string, { previewText: string; previewUpdatedAt: number }>();
+  private previewBySession = new Map<string, {
+    previewText: string;
+    rawSourceText: string;
+    previewUpdatedAt: number;
+    sourceUpdatedAt: number;
+    fromFinalTimelineEvent?: boolean;
+  }>();
   private baseStateBySession = new Map<string, WatchSessionState>();
   private queueStateBySession = new Map<string, TransportQueueReducerState>();
   private queueWorkingBySession = new Set<string>();
   private commandReceiptsBySession = new Map<string, Map<string, WatchQueueReceipt>>();
+  private incognitoSessions = new Set<string>();
+  private liveActivityStartedAtBySession = new Map<string, number>();
+  private liveActivityDetailBySession = new Map<string, { detail: string; detailKind: 'user_prompt' | 'reply'; updatedAt: number }>();
+  private liveActivityStreamingDetailBySession = new Map<string, { detail: string; updatedAt: number }>();
+  private liveActivityLastStreamingNotifyAtBySession = new Map<string, number>();
+  private liveActivityLastTerminalTsBySession = new Map<string, number>();
+  private liveActivityHintListeners = new Set<() => void>();
+  private sessionPreviewListeners = new Set<() => void>();
+  private cachedSessionSummaryMap: ReadonlyMap<string, WatchSessionSummaryEntry> = new Map();
+  private lastSessionSummaryFingerprint = '';
+  private aiSummaryInFlight = new Set<string>();
+  private aiSummaryCooldownAt = new Map<string, number>();
   private apiKeyOverride: string | null | undefined = undefined;
 
   private lastComparableSnapshot = '';
@@ -444,9 +572,143 @@ export class WatchProjectionStore {
     this.now = deps.now ?? Date.now;
     this.syncSnapshotFn = deps.syncSnapshot ?? syncSnapshotToWatch;
     this.pushDurableEventFn = deps.pushDurableEvent ?? pushDurableEventToWatch;
+    this.isTaskSummarySupportedFn = deps.isTaskSummarySupported ?? isNativeProTaskSummarySupported;
+    this.getCachedTaskSummaryFn = deps.getCachedTaskSummary ?? getCachedNativeProTaskSummary;
+    this.summarizeTaskSummaryFn = deps.summarizeTaskSummary ?? summarizeTaskSummaryViaNativePro;
+  }
+
+  subscribeLiveActivityHints(listener: () => void): () => void {
+    this.liveActivityHintListeners.add(listener);
+    return () => {
+      this.liveActivityHintListeners.delete(listener);
+    };
+  }
+
+  subscribeSessionSummaries(listener: () => void): () => void {
+    this.sessionPreviewListeners.add(listener);
+    return () => {
+      this.sessionPreviewListeners.delete(listener);
+    };
+  }
+
+  getSessionSummaries(): ReadonlyMap<string, WatchSessionSummaryEntry> {
+    return this.cachedSessionSummaryMap;
+  }
+
+  setProUnlocked(unlocked: boolean, locale?: string): void {
+    const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : this.locale;
+    const changed = this.proUnlocked !== unlocked || this.locale !== cleanLocale;
+    this.proUnlocked = unlocked;
+    this.locale = cleanLocale;
+    if (!changed) return;
+    this.proUnlockEpoch += 1;
+    if (!unlocked) {
+      this.aiSummaryCooldownAt.clear();
+    }
+    this.refreshSessionSummariesAndNotify();
+    this.enqueueAiSummaryEnrichment();
+    this.maybePush();
+  }
+
+  setLocale(locale: string): void {
+    const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : this.locale;
+    if (cleanLocale === this.locale) return;
+    this.proUnlockEpoch += 1;
+    this.locale = cleanLocale;
+    this.refreshSessionSummariesAndNotify();
+    this.enqueueAiSummaryEnrichment();
+    this.maybePush();
+  }
+
+  setGlobalTasks(
+    tasks: ReadonlyArray<GlobalTaskSummaryRow>,
+    latestBrainTexts?: Readonly<Record<string, GlobalTaskBrainTextEvent>>,
+  ): void {
+    this.globalTasks = [...tasks];
+    if (latestBrainTexts) {
+      this.latestBrainTexts = { ...latestBrainTexts };
+    }
+    this.enqueueAiSummaryEnrichment();
+    this.maybePush();
+  }
+
+  private resolveLiveActivityMainDetailEntry(
+    sessionName: string,
+  ): { detail: string; detailKind: LiveActivityDetailKind; updatedAt: number } | undefined {
+    const completed = this.liveActivityDetailBySession.get(sessionName);
+    const stream = this.liveActivityStreamingDetailBySession.get(sessionName);
+    if (stream && (!completed || stream.updatedAt >= completed.updatedAt)) {
+      return { detail: stream.detail, detailKind: 'reply', updatedAt: stream.updatedAt };
+    }
+    if (completed) {
+      return { detail: completed.detail, detailKind: completed.detailKind, updatedAt: completed.updatedAt };
+    }
+    return undefined;
+  }
+
+  getLiveActivityMainSessionHint(
+    sessionName: string,
+    expectedServerId?: string,
+  ): LiveActivityMainSessionHint | undefined {
+    if (!sessionName || this.incognitoSessions.has(sessionName)) return undefined;
+    if (expectedServerId && this.currentServerId && this.currentServerId !== expectedServerId) {
+      return undefined;
+    }
+    const entry = this.resolveLiveActivityMainDetailEntry(sessionName);
+    const startedAt = this.liveActivityStartedAtBySession.get(sessionName);
+    if (!entry && startedAt === undefined) return undefined;
+    return {
+      ...(entry ? { detail: entry.detail, detailKind: entry.detailKind, updatedAt: entry.updatedAt } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    };
+  }
+
+  private notifyLiveActivityHints(): void {
+    for (const listener of [...this.liveActivityHintListeners]) {
+      listener();
+    }
+  }
+
+  private isLiveActivityActiveState(state: string): boolean {
+    const lower = state.trim().toLowerCase();
+    return isWorkingSessionState(lower) || lower === 'working' || lower === 'permission' || lower === 'busy' || lower === 'queued';
+  }
+
+  private isLiveActivityTerminalState(state: string): boolean {
+    const lower = state.trim().toLowerCase();
+    return lower === 'idle' || lower === 'stopped' || lower === 'error' || lower === 'failed';
+  }
+
+  private syncLiveActivityStartedAt(sessionName: string, rawState: string, nowTs = this.now()): boolean {
+    if (this.incognitoSessions.has(sessionName)) {
+      return this.clearLiveActivityHintsForSession(sessionName);
+    }
+    if (this.isLiveActivityActiveState(rawState)) {
+      if (!this.liveActivityStartedAtBySession.has(sessionName)) {
+        this.liveActivityStartedAtBySession.set(sessionName, nowTs);
+        return true;
+      }
+      return false;
+    }
+    if (this.isLiveActivityTerminalState(rawState)) {
+      const deletedStart = this.liveActivityStartedAtBySession.delete(sessionName);
+      const deletedStream = this.liveActivityStreamingDetailBySession.delete(sessionName);
+      this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
+      return deletedStart || deletedStream;
+    }
+    return false;
+  }
+
+  private clearLiveActivityHintsForSession(sessionName: string): boolean {
+    const a = this.liveActivityStartedAtBySession.delete(sessionName);
+    const b = this.liveActivityDetailBySession.delete(sessionName);
+    const d = this.liveActivityStreamingDetailBySession.delete(sessionName);
+    this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
+    return a || b || d;
   }
 
   getSnapshot(): WatchApplicationContext {
+    const tasks = this.buildWatchTasks();
     return {
       v: 1,
       snapshotStatus: this.snapshotStatus,
@@ -454,12 +716,17 @@ export class WatchProjectionStore {
       currentServerId: this.currentServerId,
       servers: cloneServerRows(this.servers),
       sessions: this.filterSnapshotSessions(this.buildSessions()),
+      ...(tasks.length > 0 ? { tasks } : {}),
+      aiSummaryEnabled: this.proUnlocked,
       apiKey: this.resolveApiKey(),
     };
   }
 
   setApiKey(apiKey: string | null): void {
     this.apiKeyOverride = apiKey;
+    if (apiKey === null) {
+      this.aiSummaryCooldownAt.clear();
+    }
     this.maybePush();
   }
 
@@ -482,23 +749,56 @@ export class WatchProjectionStore {
     if (this.snapshotStatus === status && status !== 'switching') return;
     this.snapshotStatus = status;
     if (status === 'switching') {
-      this.sessionsByName.clear();
-      this.parentSessionByName.clear();
-      this.assistantTextBySession.clear();
-      this.openToolCountBySession.clear();
-      this.openToolKeysBySession.clear();
-      this.pendingUserCancelStopBySession.clear();
-      this.activityGenerationBySession.clear();
-      this.previewBySession.clear();
-      this.baseStateBySession.clear();
-      this.queueStateBySession.clear();
-      this.queueWorkingBySession.clear();
-      this.commandReceiptsBySession.clear();
+      this.clearSessionProjectionMaps();
       this.generatedAt = 0;
+      this.notifyLiveActivityHints();
+      this.refreshSessionSummariesAndNotify();
       this.maybePush(true);
       return;
     }
     this.maybePush();
+  }
+
+  /**
+   * Atomically clears all user/account-scoped Watch projection state (sessions,
+   * servers, globalTasks, brain texts, and pending AI extraction epoch) and pushes
+   * a clean reset snapshot immediately without leaking prior account tasks.
+   */
+  resetAccountState(): void {
+    this.apiKeyOverride = null;
+    this.servers = [];
+    this.currentServerId = null;
+    this.globalTasks = [];
+    this.latestBrainTexts = {};
+    this.proUnlockEpoch += 1;
+    this.aiSummaryCooldownAt.clear();
+    this.clearSessionProjectionMaps();
+    this.snapshotStatus = 'stale';
+    this.generatedAt = 0;
+    this.notifyLiveActivityHints();
+    this.refreshSessionSummariesAndNotify();
+    this.maybePush(true);
+  }
+
+  private clearSessionProjectionMaps(): void {
+    this.sessionsByName.clear();
+    this.parentSessionByName.clear();
+    this.assistantTextBySession.clear();
+    this.openToolCountBySession.clear();
+    this.openToolKeysBySession.clear();
+    this.pendingUserCancelStopBySession.clear();
+    this.activityGenerationBySession.clear();
+    this.previewBySession.clear();
+    this.baseStateBySession.clear();
+    this.queueStateBySession.clear();
+    this.queueWorkingBySession.clear();
+    this.commandReceiptsBySession.clear();
+    this.incognitoSessions.clear();
+    this.liveActivityStartedAtBySession.clear();
+    this.liveActivityDetailBySession.clear();
+    this.liveActivityStreamingDetailBySession.clear();
+    this.liveActivityLastStreamingNotifyAtBySession.clear();
+    this.liveActivityLastTerminalTsBySession.clear();
   }
 
   beginServerSwitch(serverId: string): void {
@@ -516,9 +816,18 @@ export class WatchProjectionStore {
 
     const nextSessions = new Map<string, WatchSessionRow>();
     const nextParents = new Map<string, string | null>();
+    let hintsChanged = false;
 
     // Main sessions from session_list
     for (const raw of sessions) {
+      if (isIncognitoSession(raw)) {
+        this.incognitoSessions.add(raw.name);
+        if (this.clearLiveActivityHintsForSession(raw.name)) hintsChanged = true;
+        this.assistantTextBySession.delete(raw.name);
+        this.previewBySession.delete(raw.name);
+      } else {
+        this.incognitoSessions.delete(raw.name);
+      }
       this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list');
       const row = this.buildSessionRow(server.id, raw);
       nextParents.set(row.sessionName, raw.parentSession ?? null);
@@ -528,6 +837,7 @@ export class WatchProjectionStore {
         row.previewUpdatedAt = preview.previewUpdatedAt;
       }
       nextSessions.set(row.sessionName, row);
+      if (this.syncLiveActivityStartedAt(raw.name, raw.state)) hintsChanged = true;
     }
 
     // Sub-sessions from app state (daemon filters them from session_list)
@@ -546,12 +856,23 @@ export class WatchProjectionStore {
     this.sessionsByName = nextSessions;
     this.parentSessionByName = nextParents;
     this.resolveParentTitles();
-    this.pruneCaches(nextSessions);
+    if (this.pruneCaches(nextSessions)) hintsChanged = true;
     this.snapshotStatus = 'fresh';
+    if (hintsChanged) this.notifyLiveActivityHints();
+    this.refreshSessionSummariesAndNotify();
+    this.enqueueAiSummaryEnrichment();
     this.maybePush(this.generatedAt === 0);
   }
 
-  updateSessionState(sessionName: string, state: string): boolean {
+  updateSessionState(
+    sessionName: string,
+    state: string,
+    trackLiveActivity = true,
+    timestamp = this.now(),
+  ): boolean {
+    if (trackLiveActivity && this.syncLiveActivityStartedAt(sessionName, state, timestamp)) {
+      this.notifyLiveActivityHints();
+    }
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
     const baseState = normalizeState(state);
@@ -584,32 +905,60 @@ export class WatchProjectionStore {
     this.pendingUserCancelStopBySession.delete(sessionName);
     this.activityGenerationBySession.delete(sessionName);
     this.previewBySession.delete(sessionName);
+    this.refreshSessionSummariesAndNotify();
     this.maybePush();
     return true;
   }
 
-  trackAssistantText(sessionName: string, text: string): boolean {
+  trackAssistantText(sessionName: string, text: string, eventTimestamp?: number): boolean {
     const preview = extractPreviewText(text);
     if (!preview) {
       this.assistantTextBySession.delete(sessionName);
       return false;
     }
-    this.assistantTextBySession.set(sessionName, text);
+    const hasExplicitTs = eventTimestamp !== undefined;
+    const effectiveTs = eventTimestamp ?? this.now();
+    this.assistantTextBySession.set(sessionName, { text, ts: effectiveTs });
 
     const row = this.sessionsByName.get(sessionName);
-    if (row && preview !== row.previewText) {
-      const ts = this.now();
-      this.previewBySession.set(sessionName, { previewText: preview, previewUpdatedAt: ts });
-      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: ts });
+    const existingPreview = this.previewBySession.get(sessionName);
+    if (
+      row
+      && (
+        preview !== existingPreview?.previewText
+        || text !== existingPreview?.rawSourceText
+        || effectiveTs > (existingPreview?.sourceUpdatedAt ?? -Infinity)
+      )
+    ) {
+      this.previewBySession.set(sessionName, {
+        previewText: preview,
+        rawSourceText: text,
+        previewUpdatedAt: effectiveTs,
+        sourceUpdatedAt: effectiveTs,
+        ...(hasExplicitTs ? { fromFinalTimelineEvent: true } : {}),
+      });
+      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: effectiveTs });
+      this.refreshSessionSummariesAndNotify();
+      this.enqueueAiSummaryEnrichment();
       this.maybePush();
     }
     return true;
   }
 
   onSessionIdle(sessionName: string, timestamp = this.now()): boolean {
+    const prevTerminal = this.liveActivityLastTerminalTsBySession.get(sessionName);
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp) && (prevTerminal === undefined || timestamp > prevTerminal)) {
+      this.liveActivityLastTerminalTsBySession.set(sessionName, timestamp);
+    }
+    this.openToolCountBySession.delete(sessionName);
+    const hasOpenToolKey = (this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0;
+    const clearedTransient = !hasOpenToolKey && this.syncLiveActivityStartedAt(sessionName, 'idle', timestamp);
+    const cached = this.assistantTextBySession.get(sessionName);
+    const derivedPreview = cached ? extractPreviewText(cached.text) : null;
+    if (clearedTransient) this.notifyLiveActivityHints();
+
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
-    this.openToolCountBySession.delete(sessionName);
     if ((this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0) {
       if (row.state !== 'working') {
         this.sessionsByName.set(sessionName, { ...row, state: 'working' });
@@ -619,24 +968,54 @@ export class WatchProjectionStore {
       return false;
     }
 
-    const cachedText = this.assistantTextBySession.get(sessionName);
-    const derivedPreview = cachedText ? extractPreviewText(cachedText) : null;
     const nextRow: WatchSessionRow = { ...row, state: 'idle' };
 
-    if (derivedPreview) {
-      const preview = { previewText: derivedPreview, previewUpdatedAt: timestamp };
-      this.previewBySession.set(sessionName, preview);
-      nextRow.previewText = derivedPreview;
-      nextRow.previewUpdatedAt = timestamp;
+    if (derivedPreview && cached) {
+      const existingPreview = this.previewBySession.get(sessionName);
+      const sameSourceAlreadyCaptured =
+        existingPreview !== undefined
+        && existingPreview.previewText === derivedPreview
+        && existingPreview.rawSourceText === cached.text;
+      if (!(sameSourceAlreadyCaptured && existingPreview.fromFinalTimelineEvent)) {
+        const sourceTs = sameSourceAlreadyCaptured ? existingPreview.sourceUpdatedAt : cached.ts;
+        const preview = {
+          previewText: derivedPreview,
+          rawSourceText: cached.text,
+          previewUpdatedAt: timestamp,
+          sourceUpdatedAt: sourceTs,
+          ...(existingPreview?.fromFinalTimelineEvent ? { fromFinalTimelineEvent: true } : {}),
+        };
+        this.previewBySession.set(sessionName, preview);
+        nextRow.previewText = derivedPreview;
+        nextRow.previewUpdatedAt = timestamp;
+      }
     }
 
     this.sessionsByName.set(sessionName, nextRow);
+    this.refreshSessionSummariesAndNotify();
+    this.enqueueAiSummaryEnrichment();
     this.maybePush();
     return true;
   }
 
   handleTimelineEvent(event: TimelineEvent): boolean {
     let changed = false;
+    let liveHintChanged = false;
+    const isPrivateEvent = isIncognitoSession(event.payload);
+    if (isPrivateEvent) {
+      this.incognitoSessions.add(event.sessionId);
+      if (this.clearLiveActivityHintsForSession(event.sessionId)) liveHintChanged = true;
+      this.assistantTextBySession.delete(event.sessionId);
+      this.previewBySession.delete(event.sessionId);
+      this.refreshSessionSummariesAndNotify();
+    }
+    const isPrivate = isPrivateEvent || this.incognitoSessions.has(event.sessionId);
+    const isAutomation = isRecord(event.payload) && event.payload.automation === true;
+    const isStreaming = isRecord(event.payload) && event.payload.streaming === true;
+    const allowLiveActivityStart = !isPrivate && !isAutomation;
+    const eventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : this.now();
+    const lastTerminalTs = this.liveActivityLastTerminalTsBySession.get(event.sessionId);
+    const beforeTerminalFence = lastTerminalTs !== undefined && eventTs < lastTerminalTs;
     const queueEvent = queueEventFromTimelineEvent(event);
     if (queueEvent) {
       changed = this.applyQueueEvent(queueEvent) || changed;
@@ -648,9 +1027,44 @@ export class WatchProjectionStore {
     }
     if (event.type === 'user.message') {
       this.pendingUserCancelStopBySession.delete(event.sessionId);
+      if (!isPrivate && !isAutomation && !isStreaming && !beforeTerminalFence) {
+        const detail = cleanStrictLiveActivityDetail(event.payload?.text);
+        if (detail) {
+          const prev = this.liveActivityDetailBySession.get(event.sessionId);
+          const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
+          const isStale =
+            (prev && eventTs < prev.updatedAt)
+            || (prevStream && eventTs < prevStream.updatedAt);
+          if (!isStale) {
+            if (
+              !prev
+              || prev.detail !== detail
+              || prev.detailKind !== 'user_prompt'
+              || eventTs > prev.updatedAt
+              || prevStream !== undefined
+            ) {
+              liveHintChanged = true;
+            }
+            this.liveActivityDetailBySession.set(event.sessionId, {
+              detail,
+              detailKind: 'user_prompt',
+              updatedAt: eventTs,
+            });
+            this.liveActivityStreamingDetailBySession.delete(event.sessionId);
+            this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
+            if (!this.previewBySession.has(event.sessionId)) {
+              this.refreshSessionSummariesAndNotify();
+              this.enqueueAiSummaryEnrichment();
+            }
+          }
+        }
+      }
     }
     if (event.type === 'tool.call') {
-      if (isSdkSubagentTimelineEvent(event)) return changed;
+      if (isSdkSubagentTimelineEvent(event)) {
+        if (liveHintChanged) this.notifyLiveActivityHints();
+        return changed;
+      }
       const key = readToolActivityKey(event.payload);
       if (key) {
         const keys = this.openToolKeysBySession.get(event.sessionId) ?? new Set<string>();
@@ -660,7 +1074,10 @@ export class WatchProjectionStore {
         this.openToolCountBySession.set(event.sessionId, (this.openToolCountBySession.get(event.sessionId) ?? 0) + 1);
       }
     } else if (event.type === 'tool.result') {
-      if (isSdkSubagentTimelineEvent(event)) return changed;
+      if (isSdkSubagentTimelineEvent(event)) {
+        if (liveHintChanged) this.notifyLiveActivityHints();
+        return changed;
+      }
       const key = readToolActivityKey(event.payload);
       if (key) {
         const keys = this.openToolKeysBySession.get(event.sessionId);
@@ -693,19 +1110,90 @@ export class WatchProjectionStore {
         this.pendingUserCancelStopBySession.delete(event.sessionId);
       }
       if (state) {
-        changed = this.updateSessionState(event.sessionId, state) || changed;
+        if (this.isLiveActivityTerminalState(state) && (lastTerminalTs === undefined || eventTs > lastTerminalTs)) {
+          this.liveActivityLastTerminalTsBySession.set(event.sessionId, eventTs);
+        }
+        const shouldTrackLiveState =
+          !isPrivate
+          && !(isAutomation && this.isLiveActivityActiveState(state))
+          && !(this.isLiveActivityActiveState(state) && beforeTerminalFence);
+        if (shouldTrackLiveState && this.syncLiveActivityStartedAt(event.sessionId, state, eventTs)) {
+          liveHintChanged = true;
+        }
+        changed = this.updateSessionState(event.sessionId, state, false, eventTs) || changed;
       }
     }
     if (isRunningTimelineEvent(event)) {
-      changed = this.updateSessionState(event.sessionId, 'working') || changed;
+      if (allowLiveActivityStart && !beforeTerminalFence && this.syncLiveActivityStartedAt(event.sessionId, 'working', eventTs)) {
+        liveHintChanged = true;
+      }
+      changed = this.updateSessionState(event.sessionId, 'working', false, eventTs) || changed;
     }
-    if (event.type !== 'assistant.text') return changed;
-    const text = typeof event.payload.text === 'string' ? event.payload.text : '';
-    if (event.payload.streaming === true) {
-      if (text) this.assistantTextBySession.set(event.sessionId, text);
+    if (event.type !== 'assistant.text') {
+      if (liveHintChanged) this.notifyLiveActivityHints();
       return changed;
     }
-    return this.trackAssistantText(event.sessionId, text) || changed;
+    const text = typeof event.payload.text === 'string' ? event.payload.text : '';
+    if (isStreaming) {
+      if (!isPrivate && text) this.assistantTextBySession.set(event.sessionId, { text, ts: eventTs });
+      if (!isPrivate && !isAutomation && !beforeTerminalFence) {
+        const row = this.sessionsByName.get(event.sessionId);
+        const isActive = this.liveActivityStartedAtBySession.has(event.sessionId)
+          || (row ? this.isLiveActivityActiveState(row.state) : false);
+        const cleaned = cleanStrictLiveActivityDetail(text);
+        if (isActive && cleaned && cleaned.length >= 12) {
+          const prevCompleted = this.liveActivityDetailBySession.get(event.sessionId);
+          const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
+          const isStale =
+            (prevCompleted && (eventTs < prevCompleted.updatedAt || (prevCompleted.detailKind === 'reply' && eventTs <= prevCompleted.updatedAt)))
+            || (prevStream && eventTs < prevStream.updatedAt);
+          const duplicateStream = Boolean(prevStream && prevStream.detail === cleaned && eventTs <= prevStream.updatedAt);
+          if (!isStale && !duplicateStream) {
+            const prevEntry = this.resolveLiveActivityMainDetailEntry(event.sessionId);
+            const isTransition = !prevEntry || prevEntry.detailKind !== 'reply';
+            this.liveActivityStreamingDetailBySession.set(event.sessionId, { detail: cleaned, updatedAt: eventTs });
+            const nowMs = this.now();
+            const lastNotifyAt = this.liveActivityLastStreamingNotifyAtBySession.get(event.sessionId) ?? 0;
+            if (isTransition || nowMs - lastNotifyAt >= 800) {
+              this.liveActivityLastStreamingNotifyAtBySession.set(event.sessionId, nowMs);
+              liveHintChanged = true;
+            }
+          }
+        }
+      }
+      if (liveHintChanged) this.notifyLiveActivityHints();
+      return changed;
+    }
+    if (!isPrivate && !isAutomation && !beforeTerminalFence) {
+      const cleaned = cleanStrictLiveActivityDetail(text);
+      if (cleaned) {
+        const prev = this.liveActivityDetailBySession.get(event.sessionId);
+        const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
+        const isStale =
+          (prev && eventTs < prev.updatedAt)
+          || (prevStream && eventTs < prevStream.updatedAt);
+        if (!isStale) {
+          if (
+            !prev
+            || prev.detail !== cleaned
+            || prev.detailKind !== 'reply'
+            || eventTs > prev.updatedAt
+            || prevStream !== undefined
+          ) {
+            liveHintChanged = true;
+          }
+          this.liveActivityDetailBySession.set(event.sessionId, {
+            detail: cleaned,
+            detailKind: 'reply',
+            updatedAt: eventTs,
+          });
+          this.liveActivityStreamingDetailBySession.delete(event.sessionId);
+          this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
+        }
+      }
+    }
+    if (liveHintChanged) this.notifyLiveActivityHints();
+    return isPrivate ? changed : (this.trackAssistantText(event.sessionId, text, eventTs) || changed);
   }
 
   async pushDurableEvent(event: WatchDurableEvent): Promise<void> {
@@ -886,7 +1374,271 @@ export class WatchProjectionStore {
         const titleDiff = a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
         if (titleDiff !== 0) return titleDiff;
         return a.sessionName.localeCompare(b.sessionName, undefined, { sensitivity: 'base' });
+      })
+      .map((row) => this.withSessionAiSummary(row));
+  }
+
+  private resolveSessionSummaryArgs(row: WatchSessionRow, rawSource: string): NativeProTaskSummaryArgs {
+    return {
+      taskId: `watch-session:${row.serverId}:${row.sessionName}`,
+      title: row.title,
+      rawText: rawSource.slice(0, WATCH_AI_SOURCE_MAX_CHARS),
+      status: row.state,
+      locale: this.locale,
+    };
+  }
+
+  private resolveTaskSummaryArgs(task: GlobalTaskSummaryRow, rawSummary: string): NativeProTaskSummaryArgs {
+    return {
+      taskId: task.taskId,
+      title: task.title,
+      rawText: rawSummary.slice(0, WATCH_AI_SOURCE_MAX_CHARS),
+      status: task.status,
+      round: task.round,
+      locale: this.locale,
+    };
+  }
+
+  private resolveRawTaskSummarySource(task: GlobalTaskSummaryRow): string {
+    const brainText = task.brainSession
+      ? this.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
+      : undefined;
+    return task.liveSummary?.trim()
+      || task.lastAudit?.summary?.trim()
+      || brainText?.trim()
+      || '';
+  }
+
+  private resolveSessionSummarySource(sessionName: string): {
+    rawSource: string;
+    fallbackSource: string;
+    updatedAt: number;
+  } | null {
+    if (this.incognitoSessions.has(sessionName)) return null;
+    const preview = this.previewBySession.get(sessionName);
+    const detail = this.liveActivityDetailBySession.get(sessionName);
+    if (preview && (!detail || preview.previewUpdatedAt >= detail.updatedAt)) {
+      return {
+        rawSource: preview.rawSourceText,
+        fallbackSource: preview.previewText,
+        updatedAt: preview.previewUpdatedAt,
+      };
+    }
+    if (detail) {
+      return {
+        rawSource: detail.detail,
+        fallbackSource: detail.detail,
+        updatedAt: detail.updatedAt,
+      };
+    }
+    return null;
+  }
+
+  private withSessionAiSummary(row: WatchSessionRow): WatchSessionRow {
+    if (!row.previewText || this.incognitoSessions.has(row.sessionName)) return row;
+    if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return row;
+    const preview = this.previewBySession.get(row.sessionName);
+    const rawSource = preview?.rawSourceText ?? row.previewText;
+    const sourceUpdatedAt = preview?.sourceUpdatedAt ?? row.previewUpdatedAt;
+    const cached = this.getCachedTaskSummaryFn(this.resolveSessionSummaryArgs(row, rawSource));
+    if (!cached) return row;
+    return {
+      ...row,
+      previewText: cached,
+      isAiSummary: true,
+      ...(sourceUpdatedAt !== undefined ? { aiSummarySourceUpdatedAt: sourceUpdatedAt } : {}),
+    };
+  }
+
+  private buildWatchTasks(): WatchGlobalTaskRow[] {
+    if (this.globalTasks.length === 0) return [];
+    const sorted = [...this.globalTasks].sort((a, b) => {
+      if (a.isTerminal !== b.isTerminal) return a.isTerminal ? 1 : -1;
+      const rankDiff = taskWatchSortRank(a) - taskWatchSortRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      const tsDiff = (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      if (tsDiff !== 0) return tsDiff;
+      return a.taskId.localeCompare(b.taskId);
+    });
+    const canAi = this.proUnlocked && this.isTaskSummarySupportedFn();
+    return sorted.slice(0, WATCH_TASK_LIMIT).map((task) => {
+      const rawSummary = this.resolveRawTaskSummarySource(task);
+      let liveSummary: string | undefined;
+      let isAiSummary: boolean | undefined;
+      if (rawSummary) {
+        if (canAi) {
+          const cached = this.getCachedTaskSummaryFn(this.resolveTaskSummaryArgs(task, rawSummary));
+          if (cached) {
+            liveSummary = cached;
+            isAiSummary = true;
+          }
+        }
+        if (!liveSummary) {
+          const clamped = clampSingleLineSummary(rawSummary, WATCH_TASK_SUMMARY_MAX_CHARS);
+          if (clamped) liveSummary = clamped;
+        }
+      }
+      return {
+        taskId: task.taskId,
+        serverId: task.serverId,
+        ...(task.serverName ? { serverName: task.serverName } : {}),
+        ...(task.serverOnline !== undefined ? { serverOnline: task.serverOnline } : {}),
+        title: task.title,
+        status: task.status,
+        ...(task.round !== undefined ? { round: task.round } : {}),
+        ...(task.projectName ? { projectName: task.projectName } : {}),
+        ...(task.brainSession ? { brainSession: task.brainSession } : {}),
+        ...(task.brainLabel ? { brainLabel: task.brainLabel } : {}),
+        ...(task.flags.length > 0 ? { flags: [...task.flags] } : {}),
+        ...(task.checklist ? { checklist: { ...task.checklist } } : {}),
+        ...(liveSummary ? { liveSummary } : {}),
+        ...(isAiSummary ? { isAiSummary: true } : {}),
+        ...(isAiSummary && task.updatedAt !== undefined ? { aiSummarySourceUpdatedAt: task.updatedAt } : {}),
+        ...(task.updatedAt !== undefined ? { updatedAt: task.updatedAt } : {}),
+        ...(task.isTerminal !== undefined ? { isTerminal: task.isTerminal } : {}),
+        ...(task.needsAttention !== undefined ? { needsAttention: task.needsAttention } : {}),
+      };
+    });
+  }
+
+  private refreshSessionSummariesAndNotify(): void {
+    const canAi = this.proUnlocked && this.isTaskSummarySupportedFn();
+    const next = new Map<string, WatchSessionSummaryEntry>();
+    const fingerprintParts: string[] = [];
+
+    for (const [sessionName, row] of this.sessionsByName.entries()) {
+      const source = this.resolveSessionSummarySource(sessionName);
+      if (!source) continue;
+      let text = '';
+      let isAi = false;
+      if (canAi) {
+        const cached = this.getCachedTaskSummaryFn(this.resolveSessionSummaryArgs(row, source.rawSource));
+        if (cached) {
+          text = cached;
+          isAi = true;
+        }
+      }
+      if (!text) {
+        text = clampSingleLineSummary(source.fallbackSource, SESSION_SUMMARY_FALLBACK_MAX_CHARS);
+      }
+      if (!text) continue;
+      next.set(sessionName, {
+        text,
+        ...(isAi ? { isAi: true } : {}),
+        updatedAt: source.updatedAt,
       });
+      fingerprintParts.push(`${sessionName}\u0000${isAi ? '1' : '0'}\u0000${text}`);
+    }
+
+    fingerprintParts.sort();
+    const nextFingerprint = fingerprintParts.join('\u0001');
+    if (nextFingerprint === this.lastSessionSummaryFingerprint) return;
+    this.lastSessionSummaryFingerprint = nextFingerprint;
+    this.cachedSessionSummaryMap = next;
+    for (const listener of [...this.sessionPreviewListeners]) {
+      listener();
+    }
+  }
+
+  private pruneCooldowns(nowTs: number): void {
+    for (const [key, until] of this.aiSummaryCooldownAt.entries()) {
+      if (until <= nowTs) {
+        this.aiSummaryCooldownAt.delete(key);
+      }
+    }
+    while (this.aiSummaryCooldownAt.size > WATCH_AI_COOLDOWN_MAX_ENTRIES) {
+      const oldest = this.aiSummaryCooldownAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.aiSummaryCooldownAt.delete(oldest);
+    }
+  }
+
+  private recordCooldown(fingerprint: string, nowTs: number): void {
+    this.aiSummaryCooldownAt.delete(fingerprint);
+    this.aiSummaryCooldownAt.set(fingerprint, nowTs + WATCH_SUMMARY_COOLDOWN_MS);
+    this.pruneCooldowns(nowTs);
+  }
+
+  private enqueueAiSummaryEnrichment(): void {
+    if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return;
+    const remainingBudget = WATCH_AI_ENRICH_MAX_ITEMS - this.aiSummaryInFlight.size;
+    if (remainingBudget <= 0) return;
+
+    const nowTs = this.now();
+    this.pruneCooldowns(nowTs);
+
+    const candidates: Array<{ fingerprint: string; args: NativeProTaskSummaryArgs; affectsSessions: boolean }> = [];
+    const seen = new Set<string>();
+    const pushCandidate = (args: NativeProTaskSummaryArgs, affectsSessions: boolean): void => {
+      if (candidates.length >= remainingBudget) return;
+      const fingerprint = buildTaskSummaryFingerprint(args);
+      if (seen.has(fingerprint)) return;
+      seen.add(fingerprint);
+      if (this.getCachedTaskSummaryFn(args) !== null) return;
+      if (this.aiSummaryInFlight.has(fingerprint)) return;
+      const cooldownUntil = this.aiSummaryCooldownAt.get(fingerprint);
+      if (cooldownUntil !== undefined && nowTs < cooldownUntil) return;
+      candidates.push({ fingerprint, args, affectsSessions });
+    };
+
+    const sortedTasks = [...this.globalTasks]
+      .filter((t) => !t.isTerminal)
+      .sort((a, b) => {
+        const rankDiff = taskWatchSortRank(a) - taskWatchSortRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      });
+    for (const task of sortedTasks) {
+      if (candidates.length >= remainingBudget) break;
+      const rawSummary = this.resolveRawTaskSummarySource(task);
+      if (!rawSummary) continue;
+      pushCandidate(this.resolveTaskSummaryArgs(task, rawSummary), false);
+    }
+
+    const sortedSessions = [...this.sessionsByName.values()].sort((a, b) => {
+      const rankDiff = STATE_PRIORITY[a.state] - STATE_PRIORITY[b.state];
+      if (rankDiff !== 0) return rankDiff;
+      return (b.previewUpdatedAt ?? 0) - (a.previewUpdatedAt ?? 0);
+    });
+    for (const row of sortedSessions) {
+      if (candidates.length >= remainingBudget) break;
+      const source = this.resolveSessionSummarySource(row.sessionName);
+      if (!source) continue;
+      pushCandidate(this.resolveSessionSummaryArgs(row, source.rawSource), true);
+    }
+
+    const epoch = this.proUnlockEpoch;
+    for (const { fingerprint, args, affectsSessions } of candidates) {
+      this.aiSummaryInFlight.add(fingerprint);
+      void this.summarizeTaskSummaryFn(args)
+        .then((res) => {
+          if (!this.proUnlocked || epoch !== this.proUnlockEpoch) return;
+          if (res.summarized && res.summary) {
+            this.aiSummaryCooldownAt.delete(fingerprint);
+            if (affectsSessions) {
+              this.refreshSessionSummariesAndNotify();
+            }
+            this.maybePush();
+          } else {
+            this.recordCooldown(fingerprint, this.now());
+          }
+        })
+        .catch(() => {
+          if (this.proUnlocked && epoch === this.proUnlockEpoch) {
+            this.recordCooldown(fingerprint, this.now());
+          }
+        })
+        .finally(() => {
+          this.aiSummaryInFlight.delete(fingerprint);
+          if (this.proUnlocked) {
+            if (epoch !== this.proUnlockEpoch) {
+              this.refreshSessionSummariesAndNotify();
+              this.maybePush();
+            }
+            this.enqueueAiSummaryEnrichment();
+          }
+        });
+    }
   }
 
   private filterSnapshotSessions(sessions: WatchSessionRow[]): WatchSessionRow[] {
@@ -915,7 +1667,35 @@ export class WatchProjectionStore {
     });
   }
 
-  private pruneCaches(nextSessions: Map<string, WatchSessionRow>): void {
+  private pruneCaches(nextSessions: Map<string, WatchSessionRow>): boolean {
+    let hintsPruned = false;
+    for (const key of [...this.incognitoSessions]) {
+      if (!nextSessions.has(key)) this.incognitoSessions.delete(key);
+    }
+    for (const key of [...this.liveActivityStartedAtBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityStartedAtBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityDetailBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityDetailBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityStreamingDetailBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityStreamingDetailBySession.delete(key);
+        this.liveActivityLastStreamingNotifyAtBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityLastTerminalTsBySession.keys()]) {
+      if (!nextSessions.has(key)) {
+        this.liveActivityLastTerminalTsBySession.delete(key);
+      }
+    }
     for (const key of [...this.assistantTextBySession.keys()]) {
       if (!nextSessions.has(key)) this.assistantTextBySession.delete(key);
     }
@@ -940,6 +1720,7 @@ export class WatchProjectionStore {
     for (const key of [...this.commandReceiptsBySession.keys()]) {
       if (!nextSessions.has(key)) this.commandReceiptsBySession.delete(key);
     }
+    return hintsPruned;
   }
 
   private trackCommandReceipt(event: TimelineEvent): boolean {

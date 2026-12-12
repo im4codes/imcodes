@@ -12,7 +12,7 @@
 #
 # Usage: sudo ./install-linux-desktop-environment.sh [--user NAME]
 #          [--display :NN] [--resolution WxHxD] [--with-vnc] [--vnc-port N]
-#          [--no-firefox]
+#          [--no-firefox] [--no-chrome] [--no-browser]
 set -euo pipefail
 
 TARGET_USER="${SUDO_USER:-$(id -un)}"
@@ -22,12 +22,13 @@ RESOLUTION="1920x1080x24"
 WITH_VNC=0
 VNC_PORT="5900"
 WITH_FIREFOX=1
+WITH_CHROME=1
 
 usage() {
   cat >&2 <<'USAGE'
 usage: install-linux-desktop-environment.sh [--user NAME] [--ensure-user]
          [--display :NN] [--resolution WxHxD] [--with-vnc] [--vnc-port N]
-         [--no-firefox]
+         [--no-firefox] [--no-chrome] [--no-browser]
 
   --user        Unix account the desktop session and its apps run as.
                 Defaults to $SUDO_USER (the account that invoked sudo).
@@ -40,6 +41,8 @@ usage: install-linux-desktop-environment.sh [--user NAME] [--ensure-user]
   --vnc-port    RFB port for x11vnc. Default: 5900
   --no-firefox  Skip installing Firefox (useful on a box that already has it,
                 or where you only want the desktop environment itself).
+  --no-chrome   Skip installing non-Snap Google Chrome / Chromium.
+  --no-browser  Skip installing both Chrome/Chromium and Firefox.
 USAGE
   exit 2
 }
@@ -53,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --with-vnc) WITH_VNC=1; shift ;;
     --vnc-port) VNC_PORT="${2:?}"; shift 2 ;;
     --no-firefox) WITH_FIREFOX=0; shift ;;
+    --no-chrome) WITH_CHROME=0; shift ;;
+    --no-browser) WITH_FIREFOX=0; WITH_CHROME=0; shift ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -390,6 +395,7 @@ if [[ "$PKG_MGR" == "apt" ]]; then
     xfce4-whiskermenu-plugin
     fonts-noto-core
     fonts-noto-color-emoji
+    librsvg2-common
   )
   if ! apt-get install -y -qq "${OPTIONAL_PACKAGES[@]}" -o DPkg::Lock::Timeout=180; then
     for opt_pkg in "${OPTIONAL_PACKAGES[@]}"; do
@@ -431,6 +437,7 @@ elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
     zip
     curl
     wget
+    librsvg2
   )
   if ! "$PKG_MGR" install -y -q "${OPTIONAL_PACKAGES[@]}"; then
     for opt_pkg in "${OPTIONAL_PACKAGES[@]}"; do
@@ -449,6 +456,186 @@ fi
 if ! grep -q Dummy /proc/asound/cards 2>/dev/null; then
   modprobe snd-dummy 2>/dev/null || true
   echo snd-dummy > /etc/modules-load.d/imcodes-snd-dummy.conf
+fi
+
+command_is_snap_wrapper() {
+  local cmd="$1"
+  local bin_path=""
+  bin_path="$(command -v "$cmd" 2>/dev/null || true)"
+  [[ -n "$bin_path" ]] || return 1
+  if [[ "$bin_path" == /snap/* || "$bin_path" == /var/lib/snapd/snap/* ]]; then
+    return 0
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    local real_path=""
+    real_path="$(readlink -f "$bin_path" 2>/dev/null || true)"
+    if [[ "$real_path" == /snap/* || "$real_path" == /var/lib/snapd/snap/* || "$real_path" == "/usr/bin/snap" ]]; then
+      return 0
+    fi
+  fi
+  if [[ -f "$bin_path" && -r "$bin_path" ]]; then
+    local magic=""
+    IFS= read -r -n 2 magic < "$bin_path" 2>/dev/null || magic=""
+    if [[ "$magic" == "#!" ]]; then
+      local line="" n=0
+      while [[ "$n" -lt 30 ]] && IFS= read -r line; do
+        n=$((n + 1))
+        case "$line" in
+          */snap/bin/*|*"snap run"*|*/usr/bin/snap*|*"snap install"*|*"chromium snap"*|*"firefox snap"*) return 0 ;;
+        esac
+      done < "$bin_path"
+    fi
+  fi
+  if [[ "$PKG_MGR" == "apt" ]] && command -v dpkg-query >/dev/null 2>&1; then
+    local pkg_ver=""
+    pkg_ver="$(dpkg-query -W -f='${Version}\n' "$cmd" 2>/dev/null || true)"
+    case "$pkg_ver" in
+      *snap*|*SNAP*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+has_non_snap_command() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 && ! command_is_snap_wrapper "$cmd"
+}
+
+has_non_snap_chrome() {
+  has_non_snap_command google-chrome \
+    || has_non_snap_command google-chrome-stable \
+    || has_non_snap_command chromium-browser \
+    || has_non_snap_command chromium
+}
+
+detect_host_arch() {
+  local a=""
+  if [[ "$PKG_MGR" == "apt" ]] && command -v dpkg >/dev/null 2>&1; then
+    a="$(dpkg --print-architecture 2>/dev/null || true)"
+  fi
+  if [[ -z "$a" ]] && command -v uname >/dev/null 2>&1; then
+    a="$(uname -m 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$a"
+}
+
+download_file_bounded() {
+  local url="$1"
+  local dest="$2"
+  local attempt=1
+  local max_attempts=2
+  while [[ "$attempt" -le "$max_attempts" ]]; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --connect-timeout 15 --max-time 180 "$url" -o "$dest"; then
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q --timeout=30 --tries=2 -O "$dest" "$url"; then
+        return 0
+      fi
+    else
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    [[ "$attempt" -le "$max_attempts" ]] && sleep 2
+  done
+  return 1
+}
+
+apt_pkg_is_non_snap_chromium() {
+  local pkg="$1"
+  command -v apt-cache >/dev/null 2>&1 || return 1
+  local info=""
+  info="$(apt-cache show "$pkg" 2>/dev/null || true)"
+  [[ -n "$info" ]] || return 1
+  local line=""
+  while IFS= read -r line; do
+    case "$line" in
+      Version:*[Ss][Nn][Aa][Pp]*) return 1 ;;
+      Pre-Depends:*snapd*|Depends:*snapd*) return 1 ;;
+      *[Tt][Rr][Aa][Nn][Ss][Ii][Tt][Ii][Oo][Nn][Aa][Ll]*) return 1 ;;
+    esac
+  done <<< "$info"
+  return 0
+}
+
+install_chrome_apt() {
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    apt-get install -y -qq curl ca-certificates -o DPkg::Lock::Timeout=180 || true
+  fi
+  local arch=""
+  arch="$(detect_host_arch)"
+  if [[ "$arch" == "amd64" || "$arch" == "x86_64" ]]; then
+    local tmp_chrome=""
+    tmp_chrome="$(mktemp -d)"
+    chmod 0711 "$tmp_chrome"
+    local deb_path="$tmp_chrome/google-chrome-stable_current_amd64.deb"
+    if download_file_bounded "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" "$deb_path"; then
+      chmod 0644 "$deb_path"
+      if apt_run install -y -qq "$deb_path"; then
+        rm -rf "$tmp_chrome"
+        return 0
+      fi
+    fi
+    rm -rf "$tmp_chrome"
+    echo "WARN: Google Chrome .deb download/install failed; checking non-Snap Chromium fallback" >&2
+  fi
+
+  local pkg="" saw_snap_pkg=0
+  for pkg in chromium chromium-browser; do
+    if apt_pkg_is_non_snap_chromium "$pkg"; then
+      if apt_run install -y -qq "$pkg"; then
+        if has_non_snap_command "$pkg"; then
+          return 0
+        fi
+      fi
+    elif command -v apt-cache >/dev/null 2>&1 && [[ -n "$(apt-cache show "$pkg" 2>/dev/null || true)" ]]; then
+      saw_snap_pkg=1
+    fi
+  done
+
+  if [[ "$saw_snap_pkg" -eq 1 ]]; then
+    echo "WARN: refusing Ubuntu Snap-transitional Chromium package; continuing desktop setup without Chrome/Chromium" >&2
+  else
+    echo "WARN: non-Snap Chrome/Chromium unavailable; continuing desktop setup without Chrome/Chromium" >&2
+  fi
+  return 0
+}
+
+install_chrome_rpm() {
+  if "$PKG_MGR" install -y -q chromium; then
+    if has_non_snap_command chromium || has_non_snap_command chromium-browser; then
+      return 0
+    fi
+  fi
+  local arch=""
+  arch="$(detect_host_arch)"
+  if [[ "$arch" == "x86_64" || "$arch" == "amd64" ]]; then
+    local tmp_chrome=""
+    tmp_chrome="$(mktemp -d)"
+    chmod 0711 "$tmp_chrome"
+    local rpm_path="$tmp_chrome/google-chrome-stable_current_x86_64.rpm"
+    if download_file_bounded "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm" "$rpm_path"; then
+      chmod 0644 "$rpm_path"
+      if "$PKG_MGR" install -y -q "$rpm_path"; then
+        rm -rf "$tmp_chrome"
+        return 0
+      fi
+    fi
+    rm -rf "$tmp_chrome"
+  fi
+  echo "WARN: non-Snap Chromium/Chrome RPM unavailable; continuing desktop setup without Chrome/Chromium" >&2
+  return 0
+}
+
+if [[ "$WITH_CHROME" -eq 1 ]] && ! has_non_snap_chrome; then
+  if [[ "$PKG_MGR" == "apt" ]]; then
+    install_chrome_apt
+  elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
+    install_chrome_rpm
+  fi
+elif [[ "$WITH_CHROME" -eq 1 ]]; then
+  echo "chrome/chromium already installed, skipping browser install"
 fi
 
 # --- Firefox: a REAL .deb, not Ubuntu's transitional snap wrapper ----------
@@ -566,7 +753,7 @@ PIN
     echo "WARN: firefox-esr fallback unavailable; continuing desktop setup without Firefox" >&2
 }
 
-if [[ "$WITH_FIREFOX" -eq 1 ]] && ! command -v firefox >/dev/null 2>&1 && ! command -v firefox-esr >/dev/null 2>&1; then
+if [[ "$WITH_FIREFOX" -eq 1 ]] && ! has_non_snap_command firefox && ! has_non_snap_command firefox-esr; then
   if [[ "$PKG_MGR" == "apt" ]]; then
     install_firefox_apt
   elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
@@ -579,7 +766,7 @@ fi
 # Wire XFCE default WebBrowser helper inside the target user's privilege
 # boundary (via runuser/su) so root never opens or chowns paths inside
 # $TARGET_HOME, and register a user-level .desktop helper when only an
-# unregistered binary (e.g. firefox-esr without a firefox alias) exists.
+# unregistered binary (e.g. google-chrome, chromium, firefox-esr) exists.
 run_as_target_user() {
   if command -v runuser >/dev/null 2>&1; then
     runuser -u "$TARGET_USER" -g "$TARGET_GROUP" -- "$@"
@@ -593,15 +780,68 @@ run_as_target_user() {
   fi
 }
 
-if command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1; then
+if has_non_snap_chrome || command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1; then
   run_as_target_user env HOME="$TARGET_HOME" PATH="$PATH" \
     XDG_DATA_HOME="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}" \
     XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
     bash -s -- "$TARGET_HOME" <<'XFCE_HELPER_SETUP' || true
 set -euo pipefail
-TARGET_HOME="$1"
-XDG_DATA_HOME="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
+normalize_posix_path() {
+  local p="$1"
+  while [[ "$p" == *"//"* ]]; do
+    p="${p//\/\///}"
+  done
+  while [[ "$p" == */ && "$p" != "/" ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+TARGET_HOME="$(normalize_posix_path "$1")"
+XDG_DATA_HOME="$(normalize_posix_path "${XDG_DATA_HOME:-$TARGET_HOME/.local/share}")"
 XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+bin_is_snap_wrapper() {
+  local cmd="$1"
+  local bin_path=""
+  bin_path="$(command -v "$cmd" 2>/dev/null || true)"
+  [[ -n "$bin_path" ]] || return 1
+  if [[ "$bin_path" == /snap/* || "$bin_path" == /var/lib/snapd/snap/* ]]; then
+    return 0
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    local real_path=""
+    real_path="$(readlink -f "$bin_path" 2>/dev/null || true)"
+    if [[ "$real_path" == /snap/* || "$real_path" == /var/lib/snapd/snap/* || "$real_path" == "/usr/bin/snap" ]]; then
+      return 0
+    fi
+  fi
+  if [[ -f "$bin_path" && -r "$bin_path" ]]; then
+    local magic=""
+    IFS= read -r -n 2 magic < "$bin_path" 2>/dev/null || magic=""
+    if [[ "$magic" == "#!" ]]; then
+      local line="" n=0
+      while [[ "$n" -lt 30 ]] && IFS= read -r line; do
+        n=$((n + 1))
+        case "$line" in
+          */snap/bin/*|*"snap run"*|*/usr/bin/snap*|*"snap install"*|*"chromium snap"*|*"firefox snap"*) return 0 ;;
+        esac
+      done < "$bin_path"
+    fi
+  fi
+  if command -v dpkg-query >/dev/null 2>&1; then
+    local pkg_ver=""
+    pkg_ver="$(dpkg-query -W -f='${Version}\n' "$cmd" 2>/dev/null || true)"
+    case "$pkg_ver" in
+      *snap*|*SNAP*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+has_non_snap_bin() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 && ! bin_is_snap_wrapper "$cmd"
+}
 
 safe_ensure_dir_under() {
   local root="$1"
@@ -653,22 +893,22 @@ find_helper_desktop() {
     printf '%s\n' "$candidate"
     return 0
   fi
-  local old_ifs="$IFS" dir=""
-  IFS=':'
-  for dir in $XDG_DATA_DIRS; do
+  local dir=""
+  local -a data_dirs=()
+  IFS=':' read -r -a data_dirs <<< "$XDG_DATA_DIRS"
+  for dir in "${data_dirs[@]+"${data_dirs[@]}"}"; do
     [[ -n "$dir" ]] || continue
+    dir="$(normalize_posix_path "$dir")"
     candidate="$dir/xfce4/helpers/$id.desktop"
     if [[ -e "$candidate" ]]; then
-      IFS="$old_ifs"
       printf '%s\n' "$candidate"
       return 0
     fi
   done
-  IFS="$old_ifs"
   return 1
 }
 
-helper_valid_for_web() {
+helper_first_bin() {
   local desktop_file="$1"
   [[ -f "$desktop_file" ]] || return 1
   local line="" is_helper=0 is_web=0 binaries=""
@@ -686,10 +926,22 @@ helper_valid_for_web() {
   for bin in $binaries; do
     if [[ -n "$bin" ]] && command -v "$bin" >/dev/null 2>&1; then
       IFS="$old_ifs"
+      printf '%s\n' "$bin"
       return 0
     fi
   done
   IFS="$old_ifs"
+  return 1
+}
+
+helper_valid_for_web() {
+  local desktop_file="$1"
+  local allow_snap="${2:-0}"
+  local first_bin=""
+  first_bin="$(helper_first_bin "$desktop_file")" || return 1
+  if [[ "$allow_snap" -eq 1 ]] || ! bin_is_snap_wrapper "$first_bin"; then
+    return 0
+  fi
   return 1
 }
 
@@ -704,38 +956,122 @@ if [[ -e "$HELPERS_FILE" && ! -f "$HELPERS_FILE" ]]; then
   exit 0
 fi
 
-HAS_WEB_BROWSER=0
+EXISTING_WEBBROWSER=""
 if [[ -f "$HELPERS_FILE" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*= ]]; then
-      HAS_WEB_BROWSER=1
-      break
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*=(.*)$ ]]; then
+      EXISTING_WEBBROWSER="${BASH_REMATCH[1]}"
+      EXISTING_WEBBROWSER="${EXISTING_WEBBROWSER#"${EXISTING_WEBBROWSER%%[![:space:]]*}"}"
+      EXISTING_WEBBROWSER="${EXISTING_WEBBROWSER%"${EXISTING_WEBBROWSER##*[![:space:]]}"}"
     fi
   done < "$HELPERS_FILE"
 fi
-[[ "$HAS_WEB_BROWSER" -eq 0 ]] || exit 0
+
+ALLOW_SNAP_FALLBACK=1
+if [[ -n "$EXISTING_WEBBROWSER" ]]; then
+  EXISTING_HELPER=""
+  EXISTING_BIN=""
+  if EXISTING_HELPER="$(find_helper_desktop "$EXISTING_WEBBROWSER" 2>/dev/null || true)" && [[ -n "$EXISTING_HELPER" ]]; then
+    EXISTING_BIN="$(helper_first_bin "$EXISTING_HELPER" 2>/dev/null || true)"
+  elif command -v "$EXISTING_WEBBROWSER" >/dev/null 2>&1; then
+    EXISTING_BIN="$EXISTING_WEBBROWSER"
+  fi
+  # Keep healthy, non-Snap, or custom/unrecognized WebBrowser preferences untouched.
+  if [[ -z "$EXISTING_BIN" ]] || ! bin_is_snap_wrapper "$EXISTING_BIN"; then
+    exit 0
+  fi
+  # Existing preference resolves to a Snap wrapper; replace only if a non-Snap alternative is available.
+  ALLOW_SNAP_FALLBACK=0
+fi
+
+filter_non_snap_binaries() {
+  local out="" candidate=""
+  for candidate in "$@"; do
+    if has_non_snap_bin "$candidate"; then
+      out+="${candidate};"
+    fi
+  done
+  printf '%s\n' "$out"
+}
+
+USER_HELPERS_DIR=""
+USER_HELPERS_SAFE=0
+declare -a USER_HELPER_PARTS=()
+if [[ -n "$TARGET_HOME" && -n "$XDG_DATA_HOME" ]]; then
+  if [[ "$XDG_DATA_HOME" == "$TARGET_HOME" ]]; then
+    USER_HELPER_PARTS=(xfce4 helpers)
+    USER_HELPERS_DIR="$TARGET_HOME/xfce4/helpers"
+    USER_HELPERS_SAFE=1
+  elif [[ "$XDG_DATA_HOME" == "$TARGET_HOME/"* ]]; then
+    rel_data="${XDG_DATA_HOME#"$TARGET_HOME/"}"
+    parts_ok=1
+    if [[ -n "$rel_data" ]]; then
+      IFS='/' read -r -a raw_parts <<< "$rel_data"
+      for seg in "${raw_parts[@]+"${raw_parts[@]}"}"; do
+        [[ -n "$seg" ]] || continue
+        if [[ "$seg" == "." || "$seg" == ".." ]]; then
+          parts_ok=0
+          break
+        fi
+        USER_HELPER_PARTS+=("$seg")
+      done
+    fi
+    if [[ "$parts_ok" -eq 1 ]]; then
+      USER_HELPER_PARTS+=(xfce4 helpers)
+      USER_HELPERS_DIR="$XDG_DATA_HOME/xfce4/helpers"
+      USER_HELPERS_SAFE=1
+    fi
+  fi
+fi
+
+ensure_user_helper_desktop() {
+  local id="$1"
+  local icon="$2"
+  local name="$3"
+  local binaries="$4"
+  local allow_snap="${5:-0}"
+  [[ -n "$binaries" && "$USER_HELPERS_SAFE" -eq 1 && -n "$USER_HELPERS_DIR" ]] || return 1
+  safe_ensure_dir_under "$TARGET_HOME" "${USER_HELPER_PARTS[@]}" || return 1
+  local content=""
+  content=$'[Desktop Entry]\nVersion=1.0\nEncoding=UTF-8\nType=X-XFCE-Helper\nIcon='"${icon}"$'\nName='"${name}"$'\nStartupNotify=true\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries='"${binaries}"$'\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n'
+  if safe_write_regular_file "$USER_HELPERS_DIR/$id.desktop" "$content"; then
+    local resolved_helper=""
+    resolved_helper="$(find_helper_desktop "$id" 2>/dev/null || true)"
+    if [[ "$resolved_helper" == "$USER_HELPERS_DIR/$id.desktop" ]] && helper_valid_for_web "$resolved_helper" "$allow_snap"; then
+      return 0
+    fi
+  fi
+  return 1
+}
 
 SELECTED_ID=""
-if FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER"; then
+if FOUND_HELPER="$(find_helper_desktop google-chrome)" && helper_valid_for_web "$FOUND_HELPER"; then
+  SELECTED_ID="google-chrome"
+elif CHROME_BINS="$(filter_non_snap_binaries google-chrome-stable google-chrome)" && [[ -n "$CHROME_BINS" ]]; then
+  if ensure_user_helper_desktop "google-chrome" "google-chrome" "Google Chrome" "$CHROME_BINS"; then
+    SELECTED_ID="google-chrome"
+  fi
+elif FOUND_HELPER="$(find_helper_desktop chromium)" && helper_valid_for_web "$FOUND_HELPER"; then
+  SELECTED_ID="chromium"
+elif CHROMIUM_BINS="$(filter_non_snap_binaries chromium chromium-browser)" && [[ -n "$CHROMIUM_BINS" ]]; then
+  if ensure_user_helper_desktop "chromium" "chromium" "Chromium" "$CHROMIUM_BINS"; then
+    SELECTED_ID="chromium"
+  fi
+elif FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="firefox"
-elif command -v firefox >/dev/null 2>&1; then
-  USER_HELPERS_DIR="$TARGET_HOME/.local/share/xfce4/helpers"
-  if safe_ensure_dir_under "$TARGET_HOME" .local share xfce4 helpers; then
-    FIREFOX_DESKTOP=$'[Desktop Entry]\nVersion=1.0\nEncoding=UTF-8\nType=X-XFCE-Helper\nIcon=firefox\nName=Mozilla Firefox\nStartupNotify=true\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries=firefox;\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n'
-    if safe_write_regular_file "$USER_HELPERS_DIR/firefox.desktop" "$FIREFOX_DESKTOP" && helper_valid_for_web "$USER_HELPERS_DIR/firefox.desktop"; then
-      SELECTED_ID="firefox"
-    fi
+elif FIREFOX_BINS="$(filter_non_snap_binaries firefox)" && [[ -n "$FIREFOX_BINS" ]]; then
+  if ensure_user_helper_desktop "firefox" "firefox" "Mozilla Firefox" "$FIREFOX_BINS"; then
+    SELECTED_ID="firefox"
   fi
 elif FOUND_HELPER="$(find_helper_desktop firefox-esr)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="firefox-esr"
-elif command -v firefox-esr >/dev/null 2>&1; then
-  USER_HELPERS_DIR="$TARGET_HOME/.local/share/xfce4/helpers"
-  if safe_ensure_dir_under "$TARGET_HOME" .local share xfce4 helpers; then
-    ESR_DESKTOP=$'[Desktop Entry]\nVersion=1.0\nEncoding=UTF-8\nType=X-XFCE-Helper\nIcon=firefox-esr\nName=Mozilla Firefox ESR\nStartupNotify=true\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries=firefox-esr;\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n'
-    if safe_write_regular_file "$USER_HELPERS_DIR/firefox-esr.desktop" "$ESR_DESKTOP" && helper_valid_for_web "$USER_HELPERS_DIR/firefox-esr.desktop"; then
-      SELECTED_ID="firefox-esr"
-    fi
+elif FIREFOX_ESR_BINS="$(filter_non_snap_binaries firefox-esr)" && [[ -n "$FIREFOX_ESR_BINS" ]]; then
+  if ensure_user_helper_desktop "firefox-esr" "firefox-esr" "Mozilla Firefox ESR" "$FIREFOX_ESR_BINS"; then
+    SELECTED_ID="firefox-esr"
   fi
+elif [[ "$ALLOW_SNAP_FALLBACK" -eq 1 ]] && FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER" 1; then
+  SELECTED_ID="firefox"
 fi
 
 [[ -n "$SELECTED_ID" ]] || exit 0
@@ -743,11 +1079,26 @@ safe_ensure_dir_under "$TARGET_HOME" .config xfce4 || exit 0
 
 NEW_HELPERS=""
 if [[ -f "$HELPERS_FILE" && -s "$HELPERS_FILE" ]]; then
-  EXISTING_HELPERS="$(< "$HELPERS_FILE")"
-  if [[ -n "$EXISTING_HELPERS" ]]; then
-    NEW_HELPERS="${EXISTING_HELPERS}"$'\n'"WebBrowser=${SELECTED_ID}"$'\n'
+  if [[ -n "$EXISTING_WEBBROWSER" ]]; then
+    replaced_wb=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*= ]]; then
+        if [[ "$replaced_wb" -eq 0 ]]; then
+          NEW_HELPERS+="WebBrowser=${SELECTED_ID}"$'\n'
+          replaced_wb=1
+        fi
+      else
+        NEW_HELPERS+="${line}"$'\n'
+      fi
+    done < "$HELPERS_FILE"
   else
-    NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'
+    EXISTING_HELPERS="$(< "$HELPERS_FILE")"
+    if [[ -n "$EXISTING_HELPERS" ]]; then
+      NEW_HELPERS="${EXISTING_HELPERS}"$'\n'"WebBrowser=${SELECTED_ID}"$'\n'
+    else
+      NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'
+    fi
   fi
 else
   NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'
@@ -755,6 +1106,220 @@ fi
 safe_write_regular_file "$HELPERS_FILE" "$NEW_HELPERS" || true
 XFCE_HELPER_SETUP
 fi
+
+# --- IM.codes branded wallpaper for unconfigured / auto-provisioned desktops ---
+IMCODES_WALLPAPER_DIR="/usr/local/share/imcodes"
+IMCODES_WALLPAPER_SVG="${IMCODES_WALLPAPER_DIR}/imcodes-wallpaper.svg"
+IMCODES_WALLPAPER_PNG="${IMCODES_WALLPAPER_DIR}/imcodes-wallpaper.png"
+install -d -m 0755 "$IMCODES_WALLPAPER_DIR"
+cat > "$IMCODES_WALLPAPER_SVG" <<'WALLPAPER'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+  <defs>
+    <radialGradient id="bg-glow" cx="50%" cy="46%" r="62%" fx="50%" fy="46%">
+      <stop offset="0%" stop-color="#111d33"/>
+      <stop offset="48%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#070b12"/>
+    </radialGradient>
+    <radialGradient id="grid-fade" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.75"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect width="1920" height="1080" fill="url(#grid-fade)"/>
+    </mask>
+    <linearGradient id="im-beam" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="52%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="im-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#162235" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#0b1322" stop-opacity="0.96"/>
+    </linearGradient>
+    <pattern id="center-grid" width="60" height="60" patternUnits="userSpaceOnUse">
+      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#94a3b8" stroke-width="1" stroke-opacity="0.14"/>
+    </pattern>
+  </defs>
+  <rect width="1920" height="1080" fill="#070b12"/>
+  <rect width="1920" height="1080" fill="url(#bg-glow)"/>
+  <rect width="1920" height="1080" fill="url(#center-grid)" mask="url(#grid-mask)"/>
+  <g opacity="0.36">
+    <rect x="898" y="382" width="124" height="124" rx="28" fill="url(#im-card)" stroke="url(#im-beam)" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="922" y="395" width="76" height="2.5" rx="1.25" fill="url(#im-beam)" opacity="0.85"/>
+    <path d="M 914 416 L 914 402 L 928 402" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 992 402 L 1006 402 L 1006 416" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 914 472 L 914 486 L 928 486" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 992 486 L 1006 486 L 1006 472" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <text x="960" y="452" text-anchor="middle" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="38" font-weight="700" letter-spacing="2">IM</text>
+    <text x="960" y="476" text-anchor="middle" fill="url(#im-beam)" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="17" font-weight="600" letter-spacing="1">.codes</text>
+    <text x="960" y="548" text-anchor="middle" fill="#cbd5e1" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="16" font-weight="600" letter-spacing="4.5">POWERED BY IM.codes</text>
+  </g>
+</svg>
+WALLPAPER
+chmod 0644 "$IMCODES_WALLPAPER_SVG"
+
+IMCODES_WALLPAPER_PATH="$IMCODES_WALLPAPER_SVG"
+rm -f "$IMCODES_WALLPAPER_PNG"
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w 1920 -h 1080 "$IMCODES_WALLPAPER_SVG" -o "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import sys
+try:
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 1920, 1080, False)
+    pb.savev(sys.argv[2], "png", [], [])
+except Exception:
+    sys.exit(1)
+' "$IMCODES_WALLPAPER_SVG" "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v magick >/dev/null 2>&1; then
+  magick -background none "$IMCODES_WALLPAPER_SVG" -resize 1920x1080 "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v convert >/dev/null 2>&1; then
+  convert -background none "$IMCODES_WALLPAPER_SVG" -resize 1920x1080 "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+fi
+if [[ -s "$IMCODES_WALLPAPER_PNG" ]]; then
+  chmod 0644 "$IMCODES_WALLPAPER_PNG"
+  IMCODES_WALLPAPER_PATH="$IMCODES_WALLPAPER_PNG"
+fi
+
+run_as_target_user env HOME="$TARGET_HOME" \
+  bash -s -- "$TARGET_HOME" "$IMCODES_WALLPAPER_PATH" <<'XFCE_WALLPAPER_SETUP' || true
+set -euo pipefail
+normalize_posix_path() {
+  local p="$1"
+  while [[ "$p" == *"//"* ]]; do
+    p="${p//\/\///}"
+  done
+  while [[ "$p" == */ && "$p" != "/" ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+safe_ensure_dir_under() {
+  local root="$1"
+  shift
+  local cur="$root" comp=""
+  [[ -d "$cur" ]] || return 1
+  for comp in "$@"; do
+    cur="$cur/$comp"
+    if [[ -L "$cur" ]]; then
+      echo "WARN: refusing to traverse symlink $cur" >&2
+      return 1
+    elif [[ -e "$cur" ]]; then
+      if [[ ! -d "$cur" ]]; then
+        echo "WARN: unexpected non-directory at $cur" >&2
+        return 1
+      fi
+    else
+      mkdir -m 0700 "$cur" || return 1
+    fi
+  done
+  return 0
+}
+safe_write_regular_file() {
+  local target_file="$1"
+  local content="$2"
+  local parent_dir="${target_file%/*}"
+  if [[ -L "$target_file" ]]; then
+    echo "WARN: refusing to modify symlink $target_file" >&2
+    return 1
+  fi
+  if [[ -e "$target_file" && ! -f "$target_file" ]]; then
+    echo "WARN: refusing to overwrite non-regular file $target_file" >&2
+    return 1
+  fi
+  local tmp_file=""
+  tmp_file="$(mktemp "$parent_dir/.imcodes-tmp.XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp_file" || ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$target_file"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
+  return 0
+}
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  printf '%s' "$s"
+}
+
+TARGET_HOME="$(normalize_posix_path "$1")"
+WALLPAPER_PATH="$2"
+[[ -n "$TARGET_HOME" && -d "$TARGET_HOME" && -n "$WALLPAPER_PATH" ]] || exit 0
+
+DESKTOP_XML="$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+MANAGED_MARKER="$TARGET_HOME/.config/imcodes/managed-wallpaper"
+# Never overwrite an existing user wallpaper configuration.
+if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
+  exit 0
+fi
+
+safe_ensure_dir_under "$TARGET_HOME" .config xfce4 xfconf xfce-perchannel-xml || exit 0
+if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
+  exit 0
+fi
+safe_ensure_dir_under "$TARGET_HOME" .config imcodes || exit 0
+if [[ -L "$MANAGED_MARKER" ]]; then
+  exit 0
+fi
+
+ESCAPED_WALLPAPER="$(xml_escape "$WALLPAPER_PATH")"
+DESKTOP_XML_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<channel name=\"xfce4-desktop\" version=\"1.0\">
+  <property name=\"backdrop\" type=\"empty\">
+    <property name=\"screen0\" type=\"empty\">
+      <property name=\"monitorscreen\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+      <property name=\"monitor0\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+      <property name=\"monitorVNC-0\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
+</channel>
+"
+if safe_write_regular_file "$DESKTOP_XML" "$DESKTOP_XML_CONTENT"; then
+  safe_write_regular_file "$MANAGED_MARKER" "wallpaper=${WALLPAPER_PATH}"$'\n' || true
+fi
+XFCE_WALLPAPER_SETUP
 
 # --- persistent virtual display + session ----------------------------------
 RUNTIME_DIR_NAME="imcodes-desktop"
@@ -776,8 +1341,121 @@ export HOME="$TARGET_HOME"
 export XDG_SESSION_TYPE="x11"
 export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/$RUNTIME_DIR_NAME}"
 
+# Ensure snap binaries are in PATH if missing
+if [[ ":\${PATH:-}:" != *":/snap/bin:"* ]]; then
+  export PATH="\${PATH:+\${PATH}:}/snap/bin"
+fi
+
+# Ensure snap and flatpak applications appear in XFCE menus and XDG discovery
+export XDG_DATA_DIRS="\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if [[ ":\$XDG_DATA_DIRS:" != *":/var/lib/snapd/desktop:"* ]]; then
+  export XDG_DATA_DIRS="\${XDG_DATA_DIRS}:/var/lib/snapd/desktop"
+fi
+if [[ ":\$XDG_DATA_DIRS:" != *":/var/lib/flatpak/exports/share:"* ]]; then
+  export XDG_DATA_DIRS="\${XDG_DATA_DIRS}:/var/lib/flatpak/exports/share"
+fi
+
 exec dbus-launch --exit-with-session bash -c '
   pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+  IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.svg"
+  if [[ -s "/usr/local/share/imcodes/imcodes-wallpaper.png" ]]; then
+    IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.png"
+  fi
+  normalize_posix_path() {
+    local p="\$1"
+    while [[ "\$p" == *"//"* ]]; do
+      p="\${p//\\/\\///}"
+    done
+    while [[ "\$p" == */ && "\$p" != "/" ]]; do
+      p="\${p%/}"
+    done
+    printf "%s\n" "\$p"
+  }
+  path_components_safe_under() {
+    local root="\$1"
+    local target="\$2"
+    [[ -n "\$root" && -d "\$root" && ! -L "\$root" ]] || return 1
+    if [[ "\$target" == "\$root" ]]; then
+      return 0
+    fi
+    [[ "\$target" == "\$root/"* ]] || return 1
+    local rel="\${target#"\$root/"}"
+    local cur="\$root" seg=""
+    local IFS=/
+    for seg in \$rel; do
+      [[ -n "\$seg" && "\$seg" != "." && "\$seg" != ".." ]] || return 1
+      cur="\$cur/\$seg"
+      if [[ -L "\$cur" ]]; then
+        return 1
+      fi
+    done
+    return 0
+  }
+  HOME_NORM="\$(normalize_posix_path "\${HOME:-}")"
+  CFG_ROOT="\$(normalize_posix_path "\${XDG_CONFIG_HOME:-\$HOME_NORM/.config}")"
+  DESKTOP_XML="\${CFG_ROOT}/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  MANAGED_MARKER="\${HOME_NORM}/.config/imcodes/managed-wallpaper"
+  MANAGED_OK=0
+  if path_components_safe_under "\$HOME_NORM" "\$CFG_ROOT" \
+    && path_components_safe_under "\$HOME_NORM" "\$DESKTOP_XML" \
+    && path_components_safe_under "\$HOME_NORM" "\$MANAGED_MARKER" \
+    && [[ -f "\$MANAGED_MARKER" && ! -L "\$MANAGED_MARKER" ]] \
+    && [[ -f "\$DESKTOP_XML" && ! -L "\$DESKTOP_XML" ]] \
+    && grep -qE "^wallpaper=/usr/local/share/imcodes/imcodes-wallpaper\\.(svg|png)\$" "\$MANAGED_MARKER" 2>/dev/null \
+    && grep -qE "/usr/local/share/imcodes/imcodes-wallpaper\\.(svg|png)" "\$DESKTOP_XML" 2>/dev/null; then
+    MANAGED_OK=1
+  fi
+  if [[ "\$MANAGED_OK" -eq 1 && -s "\$IMCODES_WP" ]]; then
+    (
+      set +e
+      sleep 2
+      LIST_OUTPUT=""
+      if command -v xfconf-query >/dev/null 2>&1 && LIST_OUTPUT="\$(xfconf-query -c xfce4-desktop -l 2>/dev/null)"; then
+        apply_ws() {
+          local ws_base="\$1"
+          local last_prop="\${ws_base}/last-image"
+          local style_prop="\${ws_base}/image-style"
+          local cur=""
+          local cur_style=""
+          if grep -Fqx "\$style_prop" <<< "\$LIST_OUTPUT"; then
+            if ! cur_style="\$(xfconf-query -c xfce4-desktop -p "\$style_prop" 2>/dev/null)"; then
+              return 0
+            fi
+            if [[ "\$cur_style" == "0" ]]; then
+              return 0
+            fi
+          fi
+          if grep -Fqx "\$last_prop" <<< "\$LIST_OUTPUT"; then
+            if ! cur="\$(xfconf-query -c xfce4-desktop -p "\$last_prop" 2>/dev/null)"; then
+              return 0
+            fi
+            case "\$cur" in
+              ""|/usr/share/backgrounds/*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/wallpapers/*|/usr/local/share/imcodes/imcodes-wallpaper.*) ;;
+              *) return 0 ;;
+            esac
+          fi
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -n -t int -s 0 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -s 0 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -n -t int -s 5 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -s 5 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/rgba1" -n -t double -s 0.027451 -t double -s 0.043137 -t double -s 0.070588 -t double -s 1.000000 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\$last_prop" -n -t string -s "\$IMCODES_WP" 2>/dev/null || xfconf-query -c xfce4-desktop -p "\$last_prop" -s "\$IMCODES_WP" 2>/dev/null || true
+        }
+        while IFS= read -r prop; do
+          [[ -n "\$prop" ]] || continue
+          apply_ws "\${prop%/last-image}"
+        done < <(grep -E "/last-image\$" <<< "\$LIST_OUTPUT" || true)
+        if command -v xrandr >/dev/null 2>&1; then
+          while IFS= read -r mon; do
+            [[ -n "\$mon" ]] || continue
+            apply_ws "/backdrop/screen0/monitor\${mon}/workspace0"
+          done < <(xrandr --listmonitors 2>/dev/null | awk "NR>1 {print \\\$NF}" || true)
+        fi
+        for mon in screen default Xvfb VNC-0 0; do
+          apply_ws "/backdrop/screen0/monitor\${mon}/workspace0"
+        done
+        xfdesktop --reload 2>/dev/null || true
+      fi
+    ) >/dev/null 2>&1 &
+  fi
   exec startxfce4
 '
 SESSION

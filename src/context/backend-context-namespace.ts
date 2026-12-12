@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import type { SharedContextNamespaceResolution } from '../../shared/context-types.js';
 import type { BackendAuthoredContextCredentials } from './backend-authored-context.js';
 import { backendContextFetchSignal } from './backend-fetch-timeout.js';
@@ -11,10 +12,7 @@ export async function fetchBackendSharedContextNamespace(
 ): Promise<SharedContextNamespaceResolution | null> {
   const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/resolve-namespace`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${credentials.token}`,
-    },
+    headers: daemonServerAuthHeaders(credentials, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ canonicalRepoId }),
     signal: backendContextFetchSignal(options.timeoutMs),
   });

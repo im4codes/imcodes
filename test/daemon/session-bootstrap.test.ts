@@ -197,4 +197,59 @@ describe('session bootstrap supervision persistence', () => {
     expect((merged.transportConfig as any).customFlag).toBe('server');
     expect((merged.transportConfig as any).supervision).toEqual(existing.transportConfig.supervision);
   });
+
+  it('keeps versioned local transportConfig across unversioned or older worker snapshots and updates on newer updated_at', () => {
+    const existing = {
+      name: 'deck_proj_brain',
+      projectName: 'demo',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: '/tmp/demo',
+      state: 'running',
+      transportConfig: { customFlag: 'applied-v2' },
+      transportConfigVersion: 2002,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 2,
+    } as const;
+
+    const fromLegacySnapshot = mergeWorkerSessionSnapshot(existing as any, {
+      name: 'deck_proj_brain',
+      project_name: 'demo',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      project_dir: '/tmp/demo',
+      state: 'running',
+      transport_config: { customFlag: 'stale-legacy' },
+    });
+    expect(fromLegacySnapshot.transportConfig).toEqual({ customFlag: 'applied-v2' });
+    expect(fromLegacySnapshot.transportConfigVersion).toBe(2002);
+
+    const fromStaleSnapshot = mergeWorkerSessionSnapshot(existing as any, {
+      name: 'deck_proj_brain',
+      project_name: 'demo',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      project_dir: '/tmp/demo',
+      state: 'running',
+      transport_config: { customFlag: 'stale-v1' },
+      updated_at: 2001,
+    });
+    expect(fromStaleSnapshot.transportConfig).toEqual({ customFlag: 'applied-v2' });
+    expect(fromStaleSnapshot.transportConfigVersion).toBe(2002);
+
+    const fromNewerSnapshot = mergeWorkerSessionSnapshot(existing as any, {
+      name: 'deck_proj_brain',
+      project_name: 'demo',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      project_dir: '/tmp/demo',
+      state: 'running',
+      transport_config: { customFlag: 'applied-v3' },
+      updated_at: 2003,
+    });
+    expect(fromNewerSnapshot.transportConfig).toEqual({ customFlag: 'applied-v3' });
+    expect(fromNewerSnapshot.transportConfigVersion).toBe(2003);
+  });
 });

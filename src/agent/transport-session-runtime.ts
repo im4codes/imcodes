@@ -1,21 +1,39 @@
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../shared/agy-agent.js';
+import { AGY_ACP_SESSION_RPC_TIMEOUT_MS } from './providers/agy-acp.js';
+import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
 import { queuedPairWakeAllowed } from '../daemon/task-pairs/wake-authority.js';
+import * as identityResolver from '../daemon/session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot } from '../daemon/session-identity-resolver.js';
+import { identityPromptHash } from '../util/identity-prompt-hash.js';
+import {
+  allocateTurnAuthorityIssueSeq,
+  captureTurnAuthorityFence,
+  summarizeSdkTurnOrigins,
+  type SdkTurnOriginSummary,
+  type TurnAuthorityFence,
+} from '../daemon/shared-machine-authority-context.js';
 import { withMemoryMcpSessionEnv } from './providers/getDefaultMcpServers.js';
 import { onConfirmedProviderStop } from './provider-stop-confirmation.js';
 import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wire.js';
 import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '../../shared/transport-queue-types.js';
 import { TRANSPORT_APPEND_FALLBACK_REASONS, readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { isChatMessageOrigin, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
+import {
+  buildTargetMachinePreamble,
+  extractTargetMachineNodeIdFromPreamble,
+  extractTargetMachinePreamble,
+  stripTargetMachinePreambles,
+} from '../../shared/machine-reference.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRecord } from '../store/session-store.js';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
 import type { SessionRuntime } from './session-runtime.js';
 import { RUNTIME_TYPES } from './session-runtime.js';
 import type { AgentStatus } from './detect.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
-import type { TransportProvider, ProviderActiveTurnDeliveryKind, ProviderCancelOrigin, ProviderDelegationNotification, ProviderError, ProviderRolloutCompletionReconcileOptions, SessionConfig, SessionInfoUpdate, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, SdkTurnLostRecoveryPhase, SdkTurnLostReplayDecision } from './transport-provider.js';
+import type { TransportProvider, ProviderCapabilities, ProviderActiveWorkSnapshotOptions, ProviderActiveTurnDeliveryKind, ProviderCancelOrigin, ProviderDelegationNotification, ProviderError, ProviderRolloutCompletionReconcileOptions, SessionConfig, SessionInfoUpdate, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, SdkTurnLostRecoveryPhase, SdkTurnLostReplayDecision } from './transport-provider.js';
 import { BACKGROUND_SUBAGENT_WAKE_MODES, PROVIDER_ACTIVE_TURN_DELIVERY_KINDS, PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES, SDK_TURN_LOST_RECOVERY_PHASES, SDK_TURN_LOST_RECOVERY_STATUS } from './transport-provider.js';
 import { shouldRetryProviderErrorWithBackoff } from '../../shared/provider-error-classifier.js';
 import { CAPACITY_RETRY_LOG_EVERY_ATTEMPTS, CAPACITY_RETRY_SUCCESS_AFTER_MS, capacityRetryDelayMs } from '../../shared/capacity-retry.js';
@@ -34,6 +52,7 @@ import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   SESSION_COMPACT_COMMAND,
   isSessionCompactCommandText,
+  isSlashControlCommandText,
   shouldResetTransportPreferenceContextForSessionControl,
 } from '../../shared/session-control-commands.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -58,6 +77,7 @@ import {
   SharedContextDispatchError,
   dispatchSharedContextSend,
   resolveTransportDispatchAuthority,
+  stripUnauthorizedCloudSkillDocs,
 } from './transport-runtime-assembly.js';
 import type {
   ContextFreshness,
@@ -102,8 +122,13 @@ import {
   recentSummaryFingerprintsFromItems,
   resolveSummarySyncSourceKind,
 } from '../context/summary-sync.js';
-import { buildRelatedPastWorkText, buildStartupProjectMemoryText } from '../../shared/memory-recall-format.js';
+import {
+  buildRelatedPastWorkText,
+  buildStartupCloudSkillDocsText,
+  buildStartupProjectMemoryText,
+} from '../../shared/memory-recall-format.js';
 import { isMemoryInjectionEnabled } from '../context/memory-injection-toggle.js';
+import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import { getContextModelConfig } from '../context/context-model-config.js';
 import { CROSS_VENDOR_HANDOFF_DEFAULTS, type CrossVendorHandoffPack } from '../../shared/cross-vendor-handoff.js';
@@ -116,8 +141,25 @@ import {
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
-import { resolveRuntimeAuthoredContext } from '../context/shared-context-runtime.js';
-import { buildTransportStartupMemory, type TransportContextBootstrap } from './runtime-context-bootstrap.js';
+import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
+import {
+  BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
+  buildExpectedCloudSkillDocsBinding,
+  buildTransportStartupMemory,
+  fetchTurnScopedCloudSkillDocs,
+  type TransportContextBootstrap,
+} from './runtime-context-bootstrap.js';
+import {
+  CLOUD_SKILL_DOCS_CACHE_TTL_MS,
+  readCloudSkillDocsCacheEpoch,
+} from '../daemon/cloud-docs-mcp-client.js';
+import {
+  collectCloudSkillDocScopeItemIds,
+  type CloudSkillDocIndexResponse,
+  type CloudSkillDocsActorDeliveryState,
+  type CloudSkillDocsBinding,
+  type CloudSkillDocsThreadScope,
+} from '../../shared/cloud-docs.js';
 import logger from '../util/logger.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
@@ -131,6 +173,13 @@ import type { PeerAuditCompletedTurnEvidence } from '../../shared/peer-audit.js'
 import { getTransportContextBudgetMs, readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import { RESEND_EXPIRY_MS } from '../daemon/transport-resend-queue.js';
+import {
+  clearPreEvaluatedParticipantToolDecisions,
+  evaluateParticipantToolAccess,
+  getParticipantToolTurnEpoch,
+} from '../daemon/participant-privacy-guard.js';
+import { getSession } from '../store/session-store.js';
+import { isAskQuestionToolName } from '../../shared/ask-question-normalize.js';
 
 export { getTransportContextBudgetMs };
 import {
@@ -170,6 +219,8 @@ export interface PendingTransportMessage {
   messageOrigin?: ChatMessageOrigin;
   /** Provider-visible per-turn context rendered through the shared context preamble path. */
   messagePreamble?: string;
+  /** Canonical 10-digit controlled nodeId targeted by this queued message (prevents cross-target merging). */
+  targetMachineNodeId?: string;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -177,6 +228,8 @@ export interface PendingTransportMessage {
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority; never exposed in public projections/prompts. */
   ownerMachineAuthority?: string;
+  /** @internal: daemon-local monotonic turn-authority admission sequence for out-of-order append resolution. */
+  authorityIssueSeq?: number;
   /** @internal: this logical user event has already been written to the timeline. */
   timelineCommitted?: boolean;
   /** @internal: this logical user event has already been written to runtime history. */
@@ -206,6 +259,14 @@ export interface PendingTransportMessage {
    * queue, never merged with neighbouring queued messages.
    */
   emergency?: true;
+  /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
+  askAnswer?: true;
+  /** @internal: explicit ask.question toolUseId answered by this queued/drained entry; excluded from public snapshots. */
+  askToolUseId?: string;
+  /** @internal: explicit ask.answer commandId correlated with this queued/drained entry; excluded from public snapshots. */
+  askAnswerCommandId?: string;
+  /** @internal: deferred because an interactive question was pending; must stay in FIFO until the turn ends. */
+  askQuestionBlocked?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: exact resend lease already transferred into this runtime. */
@@ -287,18 +348,35 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   // full material for internal resend preservation only.
   delete publicEntry.providerText;
   delete publicEntry.messagePreamble;
+  delete publicEntry.targetMachineNodeId;
   delete publicEntry.sharedMachineAuthority;
   delete publicEntry.ownerMachineAuthority;
+  delete publicEntry.authorityIssueSeq;
   // `aliasAudit` deliberately survives: it holds only referenced names and a
   // hash, and the onDrain consumer needs it to anchor the final user.message.
   delete publicEntry.peerAudit;
   delete publicEntry.delegationReply;
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
+  delete publicEntry.askAnswer;
+  delete publicEntry.askToolUseId;
+  delete publicEntry.askAnswerCommandId;
+  delete publicEntry.askQuestionBlocked;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
   delete publicEntry.registeredSystemContract;
   return publicEntry;
+}
+
+function drainPendingEntry(entry: PendingTransportMessage): PendingTransportMessage {
+  const drained = publicPendingEntry(entry);
+  if (typeof entry.askToolUseId === 'string' && entry.askToolUseId) {
+    drained.askToolUseId = entry.askToolUseId;
+  }
+  if (typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId) {
+    drained.askAnswerCommandId = entry.askAnswerCommandId;
+  }
+  return drained;
 }
 
 export interface TransportSendMetadata {
@@ -307,6 +385,8 @@ export interface TransportSendMetadata {
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
   ownerMachineAuthority?: string;
+  /** @internal: daemon-local monotonic turn-authority admission sequence captured when the command entered daemon. */
+  authorityIssueSeq?: number;
   /**
    * Agent-bound text after alias expansion (A′). When present the provider (and
    * runtime history) receive this text while the timeline keeps the ORIGINAL
@@ -331,6 +411,8 @@ export interface TransportSendMetadata {
   historyCommitted?: boolean;
   /** @internal: provider-native delivery requested before the live query exists. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
+  /** @internal: preserved append fallback reason across resend handoff. */
+  appendFallbackReason?: TransportAppendFallbackReason;
   /** @internal: exact provider notification kind for a native active-turn append. */
   activeTurnDeliveryKind?: ProviderActiveTurnDeliveryKind;
   /** @internal: marks a persisted queued row as an ephemeral peer-audit brief. */
@@ -346,6 +428,14 @@ export interface TransportSendMetadata {
   commandMode?: true;
   /** @internal: emergency steering send, delivered alone without merging into other queued messages. */
   emergency?: true;
+  /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
+  askAnswer?: true;
+  /** @internal: explicit ask.question toolUseId answered by this queued/drained entry. */
+  askToolUseId?: string;
+  /** @internal: explicit ask.answer commandId correlated with this queued/drained entry. */
+  askAnswerCommandId?: string;
+  /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
+  askQuestionBlocked?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: existing durable lease transferred by drainResend. */
@@ -356,6 +446,8 @@ export interface TransportSendMetadata {
     signature: string;
     body: string;
   };
+  /** @internal: canonical 10-digit controlled nodeId for batch-boundary splitting. */
+  targetMachineNodeId?: string;
 }
 
 export interface TransportQueueHandoffOwnership {
@@ -391,6 +483,7 @@ export interface TransportRuntimeDiagnosticSnapshot {
   blockingWorkCount: number;
   backgroundWorkCount: number;
   backgroundKeepsSessionRunning?: boolean;
+  lastBackgroundProgressAt?: number | null;
   activeToolCount: number;
   busyReasons: SessionActivityBusyReason[];
   /** Present for the whole episode (from the first capacity failure until the turn goes through, STOP, or a permanent error). */
@@ -399,6 +492,7 @@ export interface TransportRuntimeDiagnosticSnapshot {
 
 const DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS = 60_000;
 const DEFAULT_MUSE_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS = 180_000;
+const DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS = 30_000;
 const DEFAULT_ACTIVE_DELEGATION_NOTIFICATION_TIMEOUT_MS = 10_000;
 const DEFAULT_TRANSPORT_STALE_PENDING_RECOVERY_MS = 300_000;
 const DEFAULT_TRANSPORT_STALE_PENDING_CANCEL_FALLBACK_MS = 5_000;
@@ -462,7 +556,10 @@ function isRecoverableProviderBusyError(error: ProviderError): boolean {
     && /already busy|session is busy|provider is busy/i.test(error.message);
 }
 
-export function getTransportProviderSendTimeoutMs(providerId?: string): number {
+export function getTransportProviderSendTimeoutMs(
+  providerId?: string,
+  providerSessionRpcTimeoutMs?: number,
+): number {
   if (providerId === 'muse-code-sdk') {
     const museSpecific = process.env.IMCODES_TRANSPORT_MUSE_PROVIDER_SEND_TIMEOUT_MS;
     if (museSpecific) {
@@ -486,9 +583,37 @@ export function getTransportProviderSendTimeoutMs(providerId?: string): number {
     }
     return DEFAULT_MUSE_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS;
   }
+  const hasExplicitProviderRpcTimeout = typeof providerSessionRpcTimeoutMs === 'number'
+    && Number.isFinite(providerSessionRpcTimeoutMs)
+    && providerSessionRpcTimeoutMs > 0;
+  if (providerId === AGY_SDK_PROVIDER_ID) {
+    const agyRpcBudgetMs = hasExplicitProviderRpcTimeout
+      ? Math.round(providerSessionRpcTimeoutMs)
+      : resolveAcpSessionRpcTimeoutMs(undefined, AGY_ACP_SESSION_RPC_TIMEOUT_MS);
+    const agyDefaultSendTimeoutMs = Math.min(
+      MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      agyRpcBudgetMs + DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS,
+    );
+    return readBoundedTimeoutMs(
+      'IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS',
+      agyDefaultSendTimeoutMs,
+      MIN_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      { allowZero: true },
+    );
+  }
+  const defaultTimeoutMs = hasExplicitProviderRpcTimeout
+    ? Math.max(
+        DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+        Math.min(
+          MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+          Math.round(providerSessionRpcTimeoutMs) + DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS,
+        ),
+      )
+    : DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS;
   return readBoundedTimeoutMs(
     'IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS',
-    DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+    defaultTimeoutMs,
     MIN_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
     MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
     { allowZero: true },
@@ -534,24 +659,44 @@ function sameDelegationNotification(
 }
 
 function isTransportSlashControl(message: string | undefined): boolean {
-  return message?.trim().startsWith('/') === true;
+  return isSlashControlCommandText(message);
+}
+
+function pendingTargetMachineKey(
+  entry: Pick<PendingTransportMessage, 'targetMachineNodeId' | 'messagePreamble'> | undefined,
+): string | null {
+  if (!entry) return null;
+  return entry.targetMachineNodeId?.trim()
+    || extractTargetMachineNodeIdFromPreamble(entry.messagePreamble)
+    || null;
 }
 
 /**
  * The entries one drained turn takes from the pending FIFO. Ordinary messages
  * are merged into a single turn; a command-mode entry must reach the provider as
- * exactly its own text, so it is never merged with a neighbour: the turn is the
- * run of ordinary entries before the first command entry, or that command entry
- * alone when it is at the head. Order is preserved; the rest drain next turn.
+ * exactly its own text, and entries targeting different controlled nodes (or
+ * default vs locked node) are never merged into one turn.
  */
 function takeDrainBatch(
   entries: PendingTransportMessage[],
-  isolate: (entry: PendingTransportMessage) => boolean = (entry) => entry.commandMode === true || entry.emergency === true,
+  isolate: (entry: PendingTransportMessage) => boolean = (entry) => (
+    entry.commandMode === true
+    || entry.emergency === true
+    || entry.askAnswer === true
+    || isSlashControlCommandText(entry.text.trim())
+  ),
 ): PendingTransportMessage[] {
-  const firstCommand = entries.findIndex(isolate);
-  if (firstCommand < 0) return entries;
-  if (firstCommand === 0) return [entries[0]!];
-  return entries.slice(0, firstCommand);
+  if (entries.length === 0) return [];
+  if (isolate(entries[0]!)) return [entries[0]!];
+  const headTarget = pendingTargetMachineKey(entries[0]);
+  const splitIndex = entries.findIndex((entry, index) => (
+    index > 0 && (
+      isolate(entry)
+      || pendingTargetMachineKey(entry) !== headTarget
+    )
+  ));
+  if (splitIndex < 0) return entries;
+  return entries.slice(0, splitIndex);
 }
 
 function makeCancelledProviderError(): ProviderError {
@@ -598,6 +743,38 @@ function brainContractVariantKey(automaticSupervision: boolean, taskPairEngine: 
   return `${automaticSupervision ? 'automatic' : 'manual'}:${taskPairEngine}`;
 }
 
+function hasManagedSkillsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
+  if (!artifact) return false;
+  return (artifact.managedSkills?.length ?? 0) > 0
+    || artifact.items.some((item) => item.id.startsWith('skill:'));
+}
+
+const CLOUD_SKILL_DOCS_EMPTY_FINGERPRINT_SENTINEL = '__empty__';
+
+function hasCloudSkillDocsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
+  if (!artifact?.cloudSkillDocsIndex) return false;
+  return Boolean(buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex, {
+    replacePrevious: artifact.cloudSkillDocsReplacePrevious,
+  }));
+}
+
+function computeCloudSkillDocsFingerprint(
+  actorScopeKey: string,
+  renderedText: string,
+  isEmpty = false,
+): string {
+  return createHash('sha256')
+    .update(`${actorScopeKey}\0${isEmpty ? CLOUD_SKILL_DOCS_EMPTY_FINGERPRINT_SENTINEL : renderedText}`, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function isSkillsOnlyStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
+  if (!artifact) return false;
+  if (artifact.managedSkillsOnly === true) return true;
+  return artifact.items.length > 0 && artifact.items.every((item) => item.id.startsWith('skill:'));
+}
+
 export class TransportSessionRuntime implements SessionRuntime {
   private incognito = false;
   readonly type = RUNTIME_TYPES.TRANSPORT;
@@ -632,6 +809,15 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _description: string | undefined;
   private _systemPrompt: string | undefined;
   private _identityPrompt: string | undefined;
+  private _identityPlainPrompt: string | undefined;
+  private _identityHasPlainContract = false;
+  private _identityAuthSnapshot: IdentityAuthorizationSnapshot | null = null;
+  private _identitySessionName: string | undefined;
+  private _identityInstanceId: string | undefined;
+  private _identityRuntimeEpoch: string | undefined;
+  private _identityLaunchToken: string | undefined;
+  private _modelIntentRevision = 0;
+  private _pendingModelConfirmPromise: Promise<void> | null = null;
   /**
    * Session-stable IM.codes identity (exact session name + display label).
    * Injected at assembly-time into `sessionSystemText`, peer-level with
@@ -672,9 +858,28 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _contextAuthoredContextLanguage: string | undefined;
   private _contextAuthoredContextFilePath: string | undefined;
   private _projectDir: string | undefined;
+  private _serverId: string | undefined;
+  private _trustedOwnerId: string | undefined;
+  private _skillSessionId: string | undefined;
   private _startupMemory: TransportMemoryRecallArtifact | null = null;
   private _startupMemoryTimelineEmitted = false;
   private _startupMemoryInjected = false;
+  private _managedSkillsStartupDelivered = false;
+  private _cloudSkillDocsStartupDelivered = false;
+  private _deliveredCloudSkillDocsFingerprint: string | null = null;
+  private _deliveredCloudSkillDocsEpoch: string | null = null;
+  private _deliveredCloudSkillDocsLastVerifiedAt: number | null = null;
+  private _deliveredCloudSkillDocsActorKey: string | null = null;
+  private _deliveredCloudSkillDocsHadNonEmpty = false;
+  private _deliveredCloudSkillDocsByActor = new Map<string, CloudSkillDocsActorDeliveryState>();
+  private _deliveredCloudSkillDocsLegacyFallback: CloudSkillDocsActorDeliveryState | null = null;
+  private _hasNonOwnerTurnInThread = false;
+  private _deliveredPrivateCloudSkillDocsInThread = false;
+  private _threadCloudSkillDocsScope: CloudSkillDocsThreadScope | null = null;
+  private _pendingThreadRotation = false;
+  private _pendingCloseOldSessionId: string | null = null;
+  private _skipIdleSilenceWaitOnRetry = false;
+  private _lastInitConfig: SessionConfig | null = null;
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
   private _pendingHandoffWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs;
@@ -687,7 +892,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   /** Last full standing-contract preamble accepted by this provider conversation. */
   private _lastInjectedSupervisionContractSignature: string | null = null;
   private _supervisionContractInjectionAttempt: { previous: string | null } | null = null;
-  private _contextBootstrapResolver: (() => Promise<TransportContextBootstrap>) | undefined;
+  private _contextBootstrapResolver: ((options?: {
+    cloudSkillDocsAlreadyDelivered?: boolean;
+    startupMemoryAlreadyInjected?: boolean;
+  }) => Promise<TransportContextBootstrap>) | undefined;
   /** Bumped by every applied bootstrap; lets a late result recognise that something newer already landed. */
   private _contextBootstrapGeneration = 0;
   /**
@@ -700,6 +908,11 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _deferredContextBootstrapBase = 0;
   private _unsubscribes: Array<() => void> = [];
   private _onStatusChange?: (status: AgentStatus) => void;
+  private _onTurnAdmitted?: (
+    origins: ReadonlyArray<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
+    dispatchId: number | null,
+  ) => number | null;
+  private _activeTreeGeneration: number | null = null;
 
   /** Current turn completion signal — resolved by onComplete, rejected by onError. */
   private _activeTurn: {
@@ -710,6 +923,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   /** Messages queued while a turn is in flight. Drained and merged on turn completion. */
   private _pendingMessages: PendingTransportMessage[] = [];
+  private readonly _queuedViaRuntimeIds = new Set<string>();
   /**
    * Monotonic version of the pending-queue, bumped on EVERY mutation
    * (enqueue / drain / edit / remove / kill). The runtime owns the queue,
@@ -733,7 +947,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _appendedTurnOrigins: {
     dispatchId: number | null;
     turn: unknown;
-    entries: Array<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>;
+    entries: Array<
+      Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>
+      & { _inPlaceToken?: symbol }
+    >;
   } | null = null;
   /** Last single-message turn that reached provider completion. Consumed by
    * the authoritative idle projection; never inferred from timeline order. */
@@ -760,6 +977,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     string,
     ActiveDelegationNotificationAdmission
   >();
+  private _turnAuthorityScrubGeneration = 0;
+  private readonly _inFlightActiveAppends = new Map<number, PendingTransportMessage[]>();
+  private _nextInFlightActiveAppendId = 0;
   private _activeDispatchId: number | null = null;
   /** Summary delivery ownership for the active provider turn. A provider
    * accepting send() is not proof that the model consumed the context: the
@@ -778,8 +998,12 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _recoverableDispatchRetries = 0;
   /** When this runtime last compacted on its own (see maybeAutoCompact). */
   private _lastAutoCompactAt = 0;
-  /** The provider reported compacting during the current turn. */
-  private _compactionObservedInTurn = false;
+  /** The provider reported compacting or a compaction outcome during the active foreground dispatch/generation. */
+  private _compactionObservedDispatch: {
+    dispatchId: number | null;
+    generation: number;
+    outcome: 'inferred' | 'committed';
+  } | null = null;
   // Pending backoff timer for the next auto-retry drain. While set, the session
   // counts as having active turn work (so new sends queue in order behind the
   // message being retried) and presents an in-progress status, not idle.
@@ -802,6 +1026,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private readonly _pendingAuthorityRetryAttempts = new Map<string, number>();
   private _nextDispatchId = 0;
   private _activityGeneration = 0;
+  private _askQuestionOpenedSeq = 0;
   private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running' }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
@@ -845,6 +1070,24 @@ export class TransportSessionRuntime implements SessionRuntime {
    *  by the provider on the first dispatch. Session-manager persists the flag
    *  to SessionRecord so future restores skip injection. */
   private _onStartupMemoryInjected?: () => void;
+  private _onCloudSkillDocsStartupDelivered?: (meta?: {
+    epoch?: string | null;
+    fingerprint?: string | null;
+    lastVerifiedAt?: number | null;
+    actorKey?: string | null;
+    hadNonEmpty?: boolean;
+    actorStates?: Record<string, CloudSkillDocsActorDeliveryState>;
+    sharedHistory?: boolean;
+    privateInThread?: boolean;
+    threadScope?: CloudSkillDocsThreadScope;
+  }) => void;
+  private _onCloudSkillDocsStartupCleared?: (options?: {
+    preserveSharedHistory?: boolean;
+    sharedHistory?: boolean;
+    clearPrivateInThread?: boolean;
+    clearThreadScope?: boolean;
+    clearResumeIds?: boolean;
+  }) => void;
 
   constructor(
     private readonly provider: TransportProvider,
@@ -928,6 +1171,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // The captured strong source publishes its physical proof separately.
         if (this._unconfirmedProviderStop) return;
         if (this._activeDispatchCancelled) {
+          this.clearInferredCompactionObservation();
           this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
           this.clearStalePendingCancelFallbackTimer();
           this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
@@ -945,6 +1189,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           if (this._activeDispatchId !== null) {
             this.clearDispatchCancellationState(this._activeDispatchId);
           }
+          // Settles any committed compaction before clearing dispatch ownership and draining queued turns.
           this.clearActiveDispatchOwner();
           this._activeDispatchStaleRecoveryStarted = false;
           if (!this._drainPending()) {
@@ -958,11 +1203,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         // Compaction is recognized three ways: the provider tagged the
         // completion; the turn answered a `/compact` the runtime dispatched
         // (Claude's slash command completes untagged); or the provider
-        // reported compacting during the turn (its own auto-compaction).
+        // reported compacting during the current active dispatch/generation.
+        const compactionObserved = this.consumeCompactionObservedForActiveDispatch();
         const compacted = isTransportCompactionCompletion(message)
           || this.activeDispatchIsCompactCommand()
-          || this._compactionObservedInTurn;
-        this._compactionObservedInTurn = false;
+          || compactionObserved;
         if (compacted) this.reinjectAfterCompaction();
         this.clearStalePendingCancelFallbackTimer();
         // Some providers emit onComplete synchronously while sendProviderTurn is
@@ -1107,6 +1352,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             'transport runtime got provider error without active turn',
           );
           if (this._pendingMessages.length === 0) {
+            this.clearInferredCompactionObservation();
             this.clearStalePendingCancelFallbackTimer();
             this._activeDispatchCancelled = false;
             this._activeDispatchProviderStarted = false;
@@ -1144,6 +1390,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // the next drain; never fail over or switch provider here.
         if (capacityRetryEligible && this.requeueAndScheduleCapacityRetry(error)) {
           this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
+          this.clearInferredCompactionObservation();
           this._sending = false;
           this._activeTurn?.reject(error);
           this._activeTurn = null;
@@ -1160,17 +1407,23 @@ export class TransportSessionRuntime implements SessionRuntime {
         // Not retryable (permanent, or unclassified): a capacity episode that was in progress ends here.
         if (this._activeDispatchEntries.length > 0) this.cancelCapacityRetry(false);
         this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
+        this.clearInferredCompactionObservation();
         this._sending = false;
         this._activeTurn?.reject(error);
         this._activeTurn = null;
         this.clearStalePendingCancelFallbackTimer();
         const activeEntries = this._activeDispatchEntries;
-        this.settleActiveDispatchHandoffs(activeEntries, {
-          providerStarted: this._activeDispatchProviderStarted,
-          providerAccepted: this._activeDispatchProviderAccepted,
-          sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
-          reason: `provider_error:${error.code}`,
-        });
+        const hasProviderBoundaryEvidence = this._activeDispatchProviderStarted
+          || this._activeDispatchProviderAccepted
+          || this._activeDispatchHasSideEffectEvidence;
+        if (hasProviderBoundaryEvidence) {
+          this.settleActiveDispatchHandoffs(activeEntries, {
+            providerStarted: this._activeDispatchProviderStarted,
+            providerAccepted: this._activeDispatchProviderAccepted,
+            sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+            reason: `provider_error:${error.code}`,
+          });
+        }
         this._activeDispatchProviderStarted = false;
         this.closeOpenTools(error.code === 'CANCELLED' ? 'cancelled' : 'errored', error.code === 'CANCELLED' ? 'user_cancelled' : 'provider_error');
         if (this._activeDispatchId !== null) {
@@ -1184,6 +1437,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeDispatchCancelled = false;
         if (canDrain) {
           this._activeDispatchEntries = [];
+          if (!hasProviderBoundaryEvidence) {
+            this.settleAbandonedActiveDispatchEntries(activeEntries, `provider_error:${error.code}`, {
+              preserveForRecovery: this.isPreservablePreAcceptanceError(error),
+              dropReason: error.code === 'CANCELLED' ? 'user_cleared' : 'expired',
+            });
+          }
           if (this._drainPending()) return;
         }
         // A provider onError means the turn was ACCEPTED and then failed/produced
@@ -1195,10 +1454,15 @@ export class TransportSessionRuntime implements SessionRuntime {
         this.setStatus(canDrain ? 'idle' : 'error');
         if (!canDrain) {
           // Let synchronous status listeners preserve the active payload first
-          // (CONNECTION_LOST recovery needs it), then clear local active state
-          // so non-relaunch errors cannot wedge future sends behind a phantom
-          // dispatch.
+          // (CONNECTION_LOST / already-busy recovery needs it), then settle any
+          // unowned pre-acceptance entries and clear local active state so
+          // non-relaunch errors cannot wedge future sends or strand cron waits.
           this._activeDispatchEntries = [];
+          if (!hasProviderBoundaryEvidence) {
+            this.settleAbandonedActiveDispatchEntries(activeEntries, `provider_error:${error.code}`, {
+              preserveForRecovery: this.isPreservablePreAcceptanceError(error),
+            });
+          }
           // The session-level queue is not tied to this one turn: a genuinely
           // unrecoverable provider error (crash, auth failure, restart) must
           // not leave anything queued behind it waiting forever for a turn
@@ -1216,11 +1480,53 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(this.provider.onStatus ? [this.provider.onStatus((sid: string, status: ProviderStatusUpdate) => {
         if (sid !== this._providerSessionId) return;
         this._lastActivityAt = Date.now();
-        // Providers also compact on their own mid-turn (Claude's
-        // compact_boundary, Codex's inline auto-compaction). Remember it so the
-        // turn's completion re-injects what compaction may have summarized.
-        if (status?.status === 'compacting') this._compactionObservedInTurn = true;
         const activity = this.getActivitySnapshot();
+        // Providers either report an explicit compactionOutcome (`committed` vs
+        // `failed`) or only emit `status: 'compacting'` (legacy inference,
+        // including provider-initiated foreground turns such as retained task
+        // wakes). Bind the state to the active dispatch/generation while live
+        // foreground work exists so cancel, error, idle late frames, or a
+        // failed summary cannot misclassify an unrelated turn.
+        const hasProviderForegroundWork = activity.blockingWorkCount > 0
+          && !!activity.providerSnapshot
+          && !this.hasLocallyCancelledActivityGeneration(activity.providerSnapshot);
+        const hasLiveForegroundTurn = (this.hasLocalTurnInFlight() || hasProviderForegroundWork)
+          && !this._activeDispatchCancelled
+          && !this._currentActivityGenerationLocallyCancelled
+          && !this._unconfirmedProviderStop
+          && !this._stopQueueBarrier
+          && this._recoverableRetryTimer === null
+          && this._capacityRetryTimer === null;
+        const hasVerifiedCommittedCompaction =
+          status?.compactionOutcome === 'committed' && status?.compactionSessionVerified === true;
+        if (hasLiveForegroundTurn) {
+          const sameActive = this._compactionObservedDispatch?.dispatchId === this._activeDispatchId
+            && this._compactionObservedDispatch?.generation === this._activityGeneration;
+          if (status?.compactionOutcome === 'committed') {
+            this._compactionObservedDispatch = {
+              dispatchId: this._activeDispatchId,
+              generation: this._activityGeneration,
+              outcome: 'committed',
+            };
+          } else if (status?.compactionOutcome === 'failed') {
+            if (!sameActive || this._compactionObservedDispatch?.outcome !== 'committed') {
+              this._compactionObservedDispatch = null;
+            }
+          } else if (status?.status === 'compacting') {
+            if (!sameActive || this._compactionObservedDispatch?.outcome !== 'committed') {
+              this._compactionObservedDispatch = {
+                dispatchId: this._activeDispatchId,
+                generation: this._activityGeneration,
+                outcome: 'inferred',
+              };
+            }
+          }
+        } else if (hasVerifiedCommittedCompaction) {
+          // Even when locally cancelled or behind a Stop confirmation barrier, a verified
+          // committed compaction must invalidate runtime injection caches without touching
+          // session working status, Stop barriers, or next-turn cancellation state.
+          this.reinjectAfterCompaction();
+        }
         const canKeepActive = this.hasActiveTurnWork() || activity.backgroundKeepsSessionRunning;
         if (!this._activeDispatchCancelled && status?.status && canKeepActive) {
           const nextStatus: AgentStatus = status.status === 'waiting' ? 'tool_running' : 'thinking';
@@ -1269,6 +1575,56 @@ export class TransportSessionRuntime implements SessionRuntime {
       this.provider.onApprovalRequest((sid: string, req: ApprovalRequest) => {
         if (sid !== this._providerSessionId) return;
         this._lastActivityAt = Date.now();
+        if (this.requiresSharedMachineAuthority()) {
+          const cwd = getSession(this.sessionKey)?.projectDir;
+          const capturedDispatchId = this._activeDispatchId;
+          const capturedTurnEpoch = getParticipantToolTurnEpoch(this.sessionKey);
+          void evaluateParticipantToolAccess({
+            toolName: req.tool ?? '',
+            description: req.description,
+            inputPreview: req.inputPreview,
+            cwd,
+            ...(req.providerToolUseId ? { toolUseId: req.providerToolUseId } : {}),
+          }, {
+            cwd,
+            sessionName: this.sessionKey,
+            providerSessionId: sid,
+            dispatchId: capturedDispatchId,
+          }).then((decision) => {
+            if (
+              sid !== this._providerSessionId
+              || this._activeDispatchId !== capturedDispatchId
+              || getParticipantToolTurnEpoch(this.sessionKey) !== capturedTurnEpoch
+              || !this.requiresSharedMachineAuthority()
+            ) {
+              return;
+            }
+            if (!decision.allow) {
+              logger.warn(
+                { sessionName: this.sessionKey, providerSessionId: sid, requestId: req.id, tool: req.tool },
+                'Auto-denying sensitive-path approval request during shared-participant turn',
+              );
+              void this.provider.respondApproval?.(sid, req.id, false)?.catch((err: unknown) => {
+                logger.warn({ sessionName: this.sessionKey, requestId: req.id, err }, 'Failed to auto-deny sensitive-path approval');
+              });
+              return;
+            }
+            this._activeDispatchHasSideEffectEvidence = true;
+            this._onApprovalRequest?.(req);
+          }).catch((err: unknown) => {
+            if (
+              sid !== this._providerSessionId
+              || this._activeDispatchId !== capturedDispatchId
+              || getParticipantToolTurnEpoch(this.sessionKey) !== capturedTurnEpoch
+              || !this.requiresSharedMachineAuthority()
+            ) {
+              return;
+            }
+            logger.warn({ sessionName: this.sessionKey, providerSessionId: sid, requestId: req.id, err }, 'Participant privacy evaluation threw on approval; auto-denying');
+            void this.provider.respondApproval?.(sid, req.id, false)?.catch(() => {});
+          });
+          return;
+        }
         this._activeDispatchHasSideEffectEvidence = true;
         this._onApprovalRequest?.(req);
       });
@@ -1280,12 +1636,46 @@ export class TransportSessionRuntime implements SessionRuntime {
   /** Register a callback for status changes (idle/streaming/thinking/error). */
   set onStatusChange(cb: (status: AgentStatus) => void) { this._onStatusChange = cb; }
 
+  /** Register a callback fired only when a new turn or appended turn origin is admitted. */
+  set onTurnAdmitted(
+    cb: (
+      origins: ReadonlyArray<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
+      dispatchId: number | null,
+    ) => number | null,
+  ) {
+    this._onTurnAdmitted = cb;
+  }
+
   /** Register a callback for when pending messages are drained into a new turn. */
   set onDrain(cb: (messages: PendingTransportMessage[], mergedMessage: string, count: number, metadata: ActivityDrainMetadata) => void) { this._onDrain = cb; }
   set pendingDrainAdmission(cb: (message: PendingTransportMessage) => boolean | TransportQueueAdmissionDecision) { this._pendingDrainAdmission = cb; }
   set onActiveAppend(cb: (messages: PendingTransportMessage[], snapshot: QueueSnapshot) => void) { this._onActiveAppend = cb; }
   /** Register a callback fired exactly once when startup memory reaches the provider. */
   set onStartupMemoryInjected(cb: () => void) { this._onStartupMemoryInjected = cb; }
+  /** Register a callback fired when Cloud Skill Docs startup/refreshed index is actually delivered. */
+  set onCloudSkillDocsStartupDelivered(cb: (meta?: {
+    epoch?: string | null;
+    fingerprint?: string | null;
+    lastVerifiedAt?: number | null;
+    actorKey?: string | null;
+    hadNonEmpty?: boolean;
+    actorStates?: Record<string, CloudSkillDocsActorDeliveryState>;
+    sharedHistory?: boolean;
+    privateInThread?: boolean;
+    threadScope?: CloudSkillDocsThreadScope;
+  }) => void) {
+    this._onCloudSkillDocsStartupDelivered = cb;
+  }
+  /** Register a callback fired when compaction clears delivered Cloud Skill Docs state. */
+  set onCloudSkillDocsStartupCleared(cb: (options?: {
+    preserveSharedHistory?: boolean;
+    sharedHistory?: boolean;
+    clearPrivateInThread?: boolean;
+    clearThreadScope?: boolean;
+    clearResumeIds?: boolean;
+  }) => void) {
+    this._onCloudSkillDocsStartupCleared = cb;
+  }
   /** Register a callback for provider session metadata updates. */
   set onSessionInfoChange(cb: (info: SessionInfoUpdate) => void) { this._onSessionInfoChange = cb; }
   /** Register a callback fired when the provider session binds (becomes ready
@@ -1296,6 +1686,9 @@ export class TransportSessionRuntime implements SessionRuntime {
   /** Set providerSessionId directly (restore from store without initialize). */
   setProviderSessionId(id: string): void {
     const wasUnset = !this._providerSessionId;
+    if (this._providerSessionId !== id) {
+      clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
+    }
     this._providerSessionId = id;
     if (wasUnset && id) this._notifyProviderSessionReady();
   }
@@ -1315,11 +1708,74 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   setDescription(desc: string): void { this._description = clampUserSessionText(desc); }
   setSystemPrompt(prompt: string): void { this._systemPrompt = clampUserSessionText(prompt); }
-  setIdentityPrompt(prompt: string | undefined): void {
-    this._identityPrompt = prompt?.trim() || undefined;
+  private currentIdentityLiveTarget() {
+    const sessionName = this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey;
+    return {
+      sessionName,
+      ...(this._identityInstanceId ? { sessionInstanceId: this._identityInstanceId } : {}),
+      ...(this._identityRuntimeEpoch ? { runtimeEpoch: this._identityRuntimeEpoch } : {}),
+      runtime: this,
+      ...(this._identityLaunchToken ? { launchToken: this._identityLaunchToken } : {}),
+    };
+  }
+  getIdentityAuthState(): { effectiveHash: string | undefined; authorized: boolean } {
+    return {
+      effectiveHash: identityPromptHash(this._identityPrompt),
+      authorized: Boolean(this._identityAuthSnapshot && this.isSnapshotCurrent(this._identityAuthSnapshot)),
+    };
+  }
+  private isSnapshotCurrent(snapshot: IdentityAuthorizationSnapshot | null): boolean {
+    if (!snapshot) return false;
+    if (Object.keys(identityResolver).includes('isIdentityAuthorizationSnapshotCurrent')
+      && typeof identityResolver.isIdentityAuthorizationSnapshotCurrent === 'function') {
+      return identityResolver.isIdentityAuthorizationSnapshotCurrent(snapshot, this.currentIdentityLiveTarget());
+    }
+    return true;
+  }
+  private resolveCurrentTurnIdentityPrompt(): string | undefined {
+    if (!this._identityPrompt) return undefined;
+    if (this._identityAuthSnapshot && !this.isSnapshotCurrent(this._identityAuthSnapshot)) {
+      const prev = this._identityPrompt;
+      this._identityPrompt = this._identityPlainPrompt;
+      this._identityAuthSnapshot = null;
+      if (Object.keys(identityResolver).includes('clearAppliedSessionIdentityProof')
+        && typeof identityResolver.clearAppliedSessionIdentityProof === 'function') {
+        identityResolver.clearAppliedSessionIdentityProof(this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey);
+      }
+      if (this._identityPrompt !== prev) {
+        this.reinjectAfterCompaction('session_text');
+      }
+      return this._identityPlainPrompt;
+    }
+    return this._identityPrompt;
+  }
+  setIdentityPrompt(
+    promptOrContract:
+      | string
+      | { prompt: string | undefined; plainPrompt?: string; snapshot?: IdentityAuthorizationSnapshot | null }
+      | undefined,
+  ): void {
+    if (promptOrContract && typeof promptOrContract === 'object') {
+      const nextPlain = promptOrContract.plainPrompt?.trim() || undefined;
+      const nextSnapshot = promptOrContract.snapshot ?? null;
+      this._identityPlainPrompt = nextPlain;
+      this._identityHasPlainContract = true;
+      if (nextSnapshot && !this.isSnapshotCurrent(nextSnapshot)) {
+        this._identityPrompt = nextPlain;
+        this._identityAuthSnapshot = null;
+      } else {
+        this._identityPrompt = promptOrContract.prompt?.trim() || undefined;
+        this._identityAuthSnapshot = nextSnapshot;
+      }
+      return;
+    }
+    this._identityPrompt = promptOrContract?.trim() || undefined;
+    this._identityPlainPrompt = this._identityPrompt;
+    this._identityHasPlainContract = false;
+    this._identityAuthSnapshot = null;
   }
   refreshIdentityPrompt(): void {
-    this.reinjectAfterCompaction();
+    this.reinjectAfterCompaction('session_text');
   }
   /**
    * Update the session-stable IM.codes identity injected into every
@@ -1402,10 +1858,28 @@ export class TransportSessionRuntime implements SessionRuntime {
       return undefined;
     }
   }
+  get modelIntentRevision(): number { return this._modelIntentRevision; }
+
+  setPendingModelConfirmPromise(promise: Promise<void>): void {
+    const tracked = promise.catch(() => {}).finally(() => {
+      if (this._pendingModelConfirmPromise === tracked) {
+        this._pendingModelConfirmPromise = null;
+      }
+    });
+    this._pendingModelConfirmPromise = tracked;
+  }
+
+  async awaitPendingModelConfirmation(): Promise<string | undefined> {
+    const pending = this._pendingModelConfirmPromise;
+    if (pending) await pending;
+    return this._systemPrompt;
+  }
+
   setAgentId(agentId: string): void {
+    this._modelIntentRevision += 1;
     const changed = this._agentId !== agentId;
     this._agentId = agentId;
-    if (changed) this.reinjectAfterCompaction();
+    if (changed) this.reinjectAfterCompaction('session_text');
     if (this._providerSessionId) {
       this.provider.setSessionAgentId?.(this._providerSessionId, agentId);
     }
@@ -1413,6 +1887,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   get supportsConfirmedModelSelection(): boolean { return typeof this.provider.applySessionModel === 'function'; }
 
   async applyAgentId(agentId: string): Promise<import('../../shared/session-model-control.js').SessionModelApplied> {
+    this._modelIntentRevision += 1;
     const sid = this._providerSessionId;
     if (!sid || !this.provider.applySessionModel) {
       this.setAgentId(agentId);
@@ -1423,7 +1898,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._providerSessionId !== sid) throw new Error('Model selection owner changed');
     const changed = this._agentId !== agentId;
     this._agentId = agentId;
-    if (changed) this.reinjectAfterCompaction();
+    if (changed) this.reinjectAfterCompaction('session_text');
     return applied;
   }
 
@@ -1499,7 +1974,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    * Every message that fed the CURRENT turn: the dispatched entries and whatever was appended into the running turn since. The turn's
    * origin class is the weakest of them (a participant anywhere makes it participant-origin).
    */
-  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>> {
+  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>> {
     const appended = this._appendedTurnOrigins;
     const stillSameTurn = appended !== null && (
       appended.dispatchId !== null
@@ -1509,24 +1984,133 @@ export class TransportSessionRuntime implements SessionRuntime {
     return stillSameTurn ? [...this._activeDispatchEntries, ...appended.entries] : this._activeDispatchEntries;
   }
 
+  getTurnOriginSummary(): SdkTurnOriginSummary {
+    return summarizeSdkTurnOrigins(this.turnOriginEntries());
+  }
+
+  /**
+   * Pre-bind an out-of-band in-place `ask.answer` into the currently active turn's
+   * origin/authority state (weakest-sender rule) BEFORE issuing the provider call.
+   * Returns a turn-pinned settlement handle, or `null` when no active turn exists.
+   * Neither `commit()` nor `rollback()` can mutate a later replacement turn.
+   */
+  beginInPlaceAnswerOrigin(
+    entry: Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
+  ): { commit: () => void; rollback: () => void } | null {
+    if (this._activeDispatchId === null && this._activeTurn === null) {
+      return null;
+    }
+    const boundDispatchId = this._activeDispatchId;
+    const boundTurn = this._activeTurn;
+    const token = Symbol('in-place-origin');
+    const isSameBoundTurn = (): boolean => (
+      boundDispatchId !== null
+        ? this._activeDispatchId === boundDispatchId
+        : this._activeDispatchId === null && this._activeTurn === boundTurn
+    );
+    const appended = this._appendedTurnOrigins;
+    const sameTurn = appended !== null && (
+      appended.dispatchId !== null
+        ? appended.dispatchId === boundDispatchId
+        : appended.turn !== null && appended.turn === boundTurn
+    );
+    const kept = sameTurn ? appended.entries : [];
+    this._appendedTurnOrigins = {
+      dispatchId: boundDispatchId,
+      turn: boundTurn,
+      entries: [
+        ...kept,
+        {
+          ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
+          ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
+          ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+          ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
+          _inPlaceToken: token,
+        },
+      ],
+    };
+    this.notifyTurnAdmitted();
+
+    let settled = false;
+    return {
+      commit: () => {
+        settled = true;
+      },
+      rollback: () => {
+        if (settled) return;
+        settled = true;
+        if (!isSameBoundTurn()) return;
+        const current = this._appendedTurnOrigins;
+        if (!current) return;
+        const matchesCurrent = current.dispatchId !== null
+          ? current.dispatchId === boundDispatchId
+          : current.turn === boundTurn;
+        if (!matchesCurrent) return;
+        this._appendedTurnOrigins = {
+          dispatchId: current.dispatchId,
+          turn: current.turn,
+          entries: current.entries.filter((e) => e._inPlaceToken !== token),
+        };
+        this.notifyTurnAdmitted();
+      },
+    };
+  }
+
+  /**
+   * Bind an out-of-band in-place `ask.answer` into the currently active turn's
+   * origin/authority state (weakest-sender rule), so a shared participant's
+   * answer immediately downgrades an owner-started paused turn and enforces
+   * participant constraints for the rest of that turn.
+   */
+  recordInPlaceAnswerOrigin(
+    entry: Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
+  ): void {
+    if (this.beginInPlaceAnswerOrigin(entry)) return;
+    const appended = this._appendedTurnOrigins;
+    const sameTurn = appended !== null && (
+      appended.dispatchId !== null
+        ? appended.dispatchId === this._activeDispatchId
+        : appended.turn !== null && appended.turn === this._activeTurn
+    );
+    const kept = sameTurn ? appended.entries : [];
+    this._appendedTurnOrigins = {
+      dispatchId: this._activeDispatchId,
+      turn: this._activeTurn,
+      entries: [
+        ...kept,
+        {
+          ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
+          ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
+          ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+          ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
+        },
+      ],
+    };
+    this.notifyTurnAdmitted();
+  }
+
   /** Opaque authority for the active turn only; ambiguity fails closed. */
   getActiveSharedMachineAuthority(): string | null {
-    const origins = this.turnOriginEntries();
-    if (origins.length === 0 || origins.some((entry) => !entry.sharedMachineAuthority)) return null;
-    const tokens = new Set(origins.map((entry) => entry.sharedMachineAuthority!));
-    return tokens.size === 1 ? [...tokens][0]! : null;
+    const summary = this.getTurnOriginSummary();
+    return summary.state === 'participant' ? summary.authority : null;
   }
 
   /** Opaque owner-turn authority for non-participant turns only; any participant or unstamped origin fails closed. */
   getActiveOwnerMachineAuthority(): string | null {
-    if (this.requiresSharedMachineAuthority()) return null;
-    const origins = this.turnOriginEntries();
-    if (origins.length === 0 || origins.some((entry) => !entry.ownerMachineAuthority)) return null;
-    return origins[origins.length - 1]!.ownerMachineAuthority!;
+    const summary = this.getTurnOriginSummary();
+    return summary.state === 'owner' ? summary.authority : null;
   }
 
   requiresSharedMachineAuthority(): boolean {
-    return this.turnOriginEntries().some((entry) => entry.sharedActor?.effectiveActorRole === 'participant');
+    const summary = this.getTurnOriginSummary();
+    return summary.state === 'participant' || summary.state === 'mixed';
+  }
+
+  getParticipantToolBinding(): { providerSessionId: string | null; dispatchId: number | null } {
+    return {
+      providerSessionId: this._providerSessionId,
+      dispatchId: this._activeDispatchId,
+    };
   }
 
   /** The participant users that fed the current turn (for stamping what this turn sends onward). */
@@ -1535,6 +2119,49 @@ export class TransportSessionRuntime implements SessionRuntime {
       .filter((entry) => entry.sharedActor?.effectiveActorRole === 'participant')
       .map((entry) => entry.sharedActor!.actorUserId)
       .filter((id) => typeof id === 'string' && id))];
+  }
+
+  getActiveTreeGeneration(): number | null {
+    return this._activeDispatchEntries.length > 0 ? this._activeTreeGeneration : null;
+  }
+
+  private didTurnAuthorityScrubAcross(
+    preAppendScrubGen: number,
+    preAppendFence: TurnAuthorityFence,
+  ): boolean {
+    return this._turnAuthorityScrubGeneration !== preAppendScrubGen || !preAppendFence.isCurrent();
+  }
+
+  private scrubEntryTurnAuthorities(
+    entry: Pick<PendingTransportMessage, 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
+  ): void {
+    delete entry.sharedMachineAuthority;
+    delete entry.ownerMachineAuthority;
+    delete entry.authorityIssueSeq;
+  }
+
+  scrubTurnAuthorities(): void {
+    this._turnAuthorityScrubGeneration += 1;
+    for (const entry of this._activeDispatchEntries) this.scrubEntryTurnAuthorities(entry);
+    for (const entry of this._pendingMessages) this.scrubEntryTurnAuthorities(entry);
+    for (const item of this._unacknowledgedActiveAppends) this.scrubEntryTurnAuthorities(item.entry);
+    for (const batch of this._inFlightActiveAppends.values()) {
+      for (const entry of batch) this.scrubEntryTurnAuthorities(entry);
+    }
+    if (this._appendedTurnOrigins) {
+      for (const entry of this._appendedTurnOrigins.entries) this.scrubEntryTurnAuthorities(entry);
+    }
+    this._activeTreeGeneration = null;
+  }
+
+  private notifyTurnAdmitted(): void {
+    if (!this._onTurnAdmitted) return;
+    try {
+      const generation = this._onTurnAdmitted(this.turnOriginEntries(), this._activeDispatchId);
+      this._activeTreeGeneration = typeof generation === 'number' ? generation : null;
+    } catch {
+      this._activeTreeGeneration = null;
+    }
   }
 
   getProviderOutputSilenceMs(nowMs: number = Date.now()): number | null {
@@ -1583,7 +2210,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     return replayed;
   }
 
-  getDiagnosticSnapshot(nowMs: number = Date.now()): TransportRuntimeDiagnosticSnapshot {
+  getDiagnosticSnapshot(
+    nowMs: number = Date.now(),
+    options?: ProviderActiveWorkSnapshotOptions,
+  ): TransportRuntimeDiagnosticSnapshot {
     let providerDiagnostics: Record<string, unknown> | null | undefined;
     if (this._providerSessionId) {
       try {
@@ -1596,7 +2226,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         }, 'Transport provider diagnostics read failed');
       }
     }
-    const activitySnapshot = this.getActivitySnapshot();
+    const activitySnapshot = this.getActivitySnapshot(options);
     const oldestUnacked = this._unacknowledgedActiveAppends[0]?.appendedAt ?? null;
     return {
       status: this._status,
@@ -1621,6 +2251,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       blockingWorkCount: activitySnapshot.blockingWorkCount,
       backgroundWorkCount: activitySnapshot.backgroundWorkCount,
       ...(activitySnapshot.backgroundKeepsSessionRunning ? { backgroundKeepsSessionRunning: true } : {}),
+      ...(activitySnapshot.lastBackgroundProgressAt !== null ? { lastBackgroundProgressAt: activitySnapshot.lastBackgroundProgressAt } : {}),
       activeToolCount: activitySnapshot.activeToolCount,
       busyReasons: activitySnapshot.busyReasons,
       ...(this._capacityRetryStartedAt > 0
@@ -1921,10 +2552,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             aliasAudit?: unknown;
             messageOrigin?: unknown;
             messagePreamble?: unknown;
+            targetMachineNodeId?: unknown;
             attachmentRefs?: unknown;
             sharedActorEnvelope?: unknown;
             sharedMachineAuthority?: unknown;
             ownerMachineAuthority?: unknown;
+            authorityIssueSeq?: unknown;
             timelineCommitted?: unknown;
             historyCommitted?: unknown;
             deliveryMode?: unknown;
@@ -1932,10 +2565,18 @@ export class TransportSessionRuntime implements SessionRuntime {
             peerAudit?: unknown;
             delegationReply?: unknown;
             commandMode?: unknown;
+            askAnswer?: unknown;
+            askToolUseId?: unknown;
+            askAnswerCommandId?: unknown;
+            askQuestionBlocked?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
           };
           if (typeof material.text === 'string') {
+            const rehydratedIssueSeq = typeof material.authorityIssueSeq === 'number'
+              && Number.isFinite(material.authorityIssueSeq)
+              ? material.authorityIssueSeq
+              : undefined;
             entry = {
               clientMessageId,
               text: material.text,
@@ -1945,14 +2586,23 @@ export class TransportSessionRuntime implements SessionRuntime {
                 : {}),
               ...(isChatMessageOrigin(material.messageOrigin) ? { messageOrigin: material.messageOrigin } : {}),
               ...(typeof material.messagePreamble === 'string' && material.messagePreamble ? { messagePreamble: material.messagePreamble } : {}),
+              ...(() => {
+                const resolvedNodeId = typeof material.targetMachineNodeId === 'string' && material.targetMachineNodeId.trim()
+                  ? material.targetMachineNodeId.trim()
+                  : extractTargetMachineNodeIdFromPreamble(
+                      typeof material.messagePreamble === 'string' ? material.messagePreamble : undefined,
+                    );
+                return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
+              })(),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
-              ...(typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
+              ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
                 ? { sharedMachineAuthority: material.sharedMachineAuthority }
                 : {}),
-              ...(typeof material.ownerMachineAuthority === 'string' && material.ownerMachineAuthority
+              ...(rehydratedIssueSeq !== undefined && typeof material.ownerMachineAuthority === 'string' && material.ownerMachineAuthority
                 ? { ownerMachineAuthority: material.ownerMachineAuthority }
                 : {}),
+              ...(rehydratedIssueSeq !== undefined ? { authorityIssueSeq: rehydratedIssueSeq } : {}),
               ...(material.timelineCommitted === true ? { timelineCommitted: true } : {}),
               ...(material.historyCommitted === true ? { historyCommitted: true } : {}),
               ...readQueueDeliveryPolicy(material),
@@ -1971,6 +2621,14 @@ export class TransportSessionRuntime implements SessionRuntime {
                 ? { delegationReply: material.delegationReply as PendingTransportMessage['delegationReply'] }
                 : {}),
               ...(material.commandMode === true ? { commandMode: true as const } : {}),
+              ...(material.askAnswer === true ? { askAnswer: true as const } : {}),
+              ...(typeof material.askToolUseId === 'string' && material.askToolUseId.trim()
+                ? { askToolUseId: material.askToolUseId.trim() }
+                : {}),
+              ...(typeof material.askAnswerCommandId === 'string' && material.askAnswerCommandId.trim()
+                ? { askAnswerCommandId: material.askAnswerCommandId.trim() }
+                : {}),
+              ...(material.askQuestionBlocked === true ? { askQuestionBlocked: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
                 ? material.supervisionReference
                 : projection.supervisionReference)
@@ -1996,6 +2654,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           continue;
         }
       }
+      this._queuedViaRuntimeIds.add(clientMessageId);
       recovered.push(entry);
       liveIds.add(clientMessageId);
     }
@@ -2160,6 +2819,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
 
     this._sending = false;
+    this.clearInferredCompactionObservation();
     this.commitActiveSummarySyncReservation(dispatchId ?? undefined);
     this._activeTurn?.resolve();
     this._activeTurn = null;
@@ -2169,6 +2829,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerStarted,
       providerAccepted: this._activeDispatchProviderAccepted,
       sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+      abandonIfUnaccepted: true,
       reason,
     });
     this._activeDispatchEntries = [];
@@ -2245,6 +2906,36 @@ export class TransportSessionRuntime implements SessionRuntime {
    * therefore leave the lease quarantined instead of manufacturing a delivery
    * tombstone for text the provider never saw.
    */
+  private emitQueueFailureEvent(
+    clientMessageId: string,
+    dropReason: QueueDropReason,
+    failureReason?: string,
+    snapshot?: QueueSnapshot,
+  ): void {
+    this._queuedViaRuntimeIds.delete(clientMessageId);
+    try {
+      const resolvedSnapshot = snapshot ?? getTransportQueueStore().readSnapshotSafely(this.sessionKey, failureReason ?? dropReason);
+      timelineEmitter.emit(this.sessionKey, 'transport.queue.failure', {
+        type: 'transport.queue.failure',
+        sessionName: this.sessionKey,
+        clientMessageId,
+        queueEpoch: resolvedSnapshot.queueEpoch || 'ephemeral',
+        queueAuthorityId: resolvedSnapshot.queueAuthorityId || 'ephemeral',
+        pendingMessageVersion: resolvedSnapshot.pendingMessageVersion ?? this._pendingVersion,
+        dropReason,
+        ...(failureReason ? { failureReason } : {}),
+      }, { source: 'daemon', confidence: 'high' });
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey, clientMessageId, dropReason }, 'runtime: queue failure event emit failed');
+    }
+  }
+
+  /**
+   * Provider acceptance is irreversible: a reply or queued command can no
+   * longer be lost across restarts or treated as unsent. Emit delivery facts
+   * for finalized queue handoffs AND for queued entries that fell back to
+   * direct delivery (e.g. transient SQLite enqueue outage).
+   */
   private recordAcceptedDispatchDelivery(dispatchId: number): void {
     if (this._activeDispatchId !== dispatchId) return;
     const store = getTransportQueueStore();
@@ -2279,29 +2970,55 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       }
     }
-    if (queueClientMessageIds.length === 0) return;
-    try {
-      const finalized = store.finalizeSentBatch(
-        this.sessionKey,
-        queueClientMessageIds,
-        deliveryFrameId,
-        undefined,
-        this.queueRecipient ?? null,
-      );
-      for (const fact of finalized.deliveryFacts) {
-        timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', { ...fact }, {
-          source: 'daemon',
-          confidence: 'high',
-        });
+    const finalizedIds = new Set<string>();
+    if (queueClientMessageIds.length > 0) {
+      try {
+        const finalized = store.finalizeSentBatch(
+          this.sessionKey,
+          queueClientMessageIds,
+          deliveryFrameId,
+          undefined,
+          this.queueRecipient ?? null,
+        );
+        for (const fact of finalized.deliveryFacts) {
+          finalizedIds.add(fact.clientMessageId);
+          timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', { ...fact }, {
+            source: 'daemon',
+            confidence: 'high',
+          });
+        }
+        this._pendingVersion = Math.max(this._pendingVersion, finalized.snapshot.pendingMessageVersion);
+      } catch (err) {
+        // The tombstones above make the rows non-replayable; a later reconcile
+        // removes any handoff rows left by a crash or transient SQLite failure.
+        logger.warn(
+          { err, sessionKey: this.sessionKey, clientMessageIds, deliveryFrameId },
+          'runtime: queue finalization failed after provider acceptance; tombstone will reconcile later',
+        );
       }
-      this._pendingVersion = Math.max(this._pendingVersion, finalized.snapshot.pendingMessageVersion);
-    } catch (err) {
-      // The tombstones above make the rows non-replayable; a later reconcile
-      // removes any handoff rows left by a crash or transient SQLite failure.
-      logger.warn(
-        { err, sessionKey: this.sessionKey, clientMessageIds, deliveryFrameId },
-        'runtime: queue finalization failed after provider acceptance; tombstone will reconcile later',
-      );
+    }
+    const directQueuedEntries = this._activeDispatchEntries.filter(
+      (entry) => this._queuedViaRuntimeIds.has(entry.clientMessageId) && !finalizedIds.has(entry.clientMessageId),
+    );
+    for (const entry of this._activeDispatchEntries) {
+      if (finalizedIds.has(entry.clientMessageId) || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+        this._queuedViaRuntimeIds.delete(entry.clientMessageId);
+      }
+    }
+    if (directQueuedEntries.length > 0) {
+      const snapshot = store.readSnapshotSafely(this.sessionKey, 'direct_queued_delivery');
+      for (const entry of directQueuedEntries) {
+        timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', {
+          type: 'transport.queue.delivery',
+          sessionName: this.sessionKey,
+          clientMessageId: entry.clientMessageId,
+          queueEpoch: snapshot.queueEpoch || 'ephemeral',
+          queueAuthorityId: snapshot.queueAuthorityId || 'ephemeral',
+          pendingMessageVersion: snapshot.pendingMessageVersion ?? this._pendingVersion,
+          deliveryFrameId,
+          deliveryFrameVersion: snapshot.pendingMessageVersion ?? this._pendingVersion,
+        }, { source: 'daemon', confidence: 'high' });
+      }
     }
   }
 
@@ -2368,6 +3085,65 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  private isPreservablePreAcceptanceError(providerError: ProviderError): boolean {
+    if (providerError.code === PROVIDER_ERROR_CODES.CONNECTION_LOST) return true;
+    if (
+      providerError.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+      && /already busy|session is busy|provider is busy/i.test(providerError.message)
+    ) {
+      return true;
+    }
+    return Boolean(
+      providerError.details
+      && typeof providerError.details === 'object'
+      && (providerError.details as Record<string, unknown>)[AGY_NATIVE_START_NOT_ATTEMPTED] === true,
+    );
+  }
+
+  /**
+   * Settle pre-acceptance active entries when the runtime permanently abandons
+   * them without a retry timer, FIFO requeue, or CONNECTION_LOST/busy relaunch.
+   * Transitions SQLite handoffs to `'failed'` (never back to `'queued'`, so a
+   * restart cannot replay dead pre-send work) and emits `transport.queue.failure`
+   * for any entry that came through the queue so cron/waiters settle immediately.
+   */
+  private settleAbandonedActiveDispatchEntries(
+    entries: PendingTransportMessage[],
+    reason: string,
+    options: { preserveForRecovery?: boolean; dropReason?: QueueDropReason } = {},
+  ): void {
+    if (entries.length === 0) return;
+    if (options.preserveForRecovery === true) {
+      this.releaseDispatchHandoffs(entries);
+      return;
+    }
+    const store = getTransportQueueStore();
+    for (const entry of entries) {
+      if (this._pendingMessages.some((pending) => pending.clientMessageId === entry.clientMessageId)) {
+        continue;
+      }
+      let failedSnapshot: QueueSnapshot | undefined;
+      if (entry.queueHandoff) {
+        try {
+          failedSnapshot = store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
+        } catch (err) {
+          logger.warn(
+            { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId, reason },
+            'runtime: failed to mark abandoned pre-acceptance handoff failed',
+          );
+        }
+      }
+      if (entry.queueHandoff || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+        this.emitQueueFailureEvent(
+          entry.clientMessageId,
+          options.dropReason ?? 'expired',
+          reason,
+          failedSnapshot,
+        );
+      }
+    }
+  }
+
   /**
    * Settle the durable handoffs owned by an active dispatch before its local
    * state is discarded.  A handoff may be returned to the queue only when we
@@ -2385,6 +3161,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerAccepted?: boolean;
       sideEffectEvidence?: boolean;
       forceTerminal?: boolean;
+      abandonIfUnaccepted?: boolean;
+      dropReason?: QueueDropReason;
       reason?: string;
     } = {},
   ): void {
@@ -2394,7 +3172,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       || options.providerAccepted === true
       || options.sideEffectEvidence === true;
     if (!terminal) {
-      this.releaseDispatchHandoffs(entries);
+      if (options.abandonIfUnaccepted === true) {
+        this.settleAbandonedActiveDispatchEntries(entries, options.reason ?? 'dispatch_failed', {
+          dropReason: options.dropReason,
+        });
+      } else {
+        this.releaseDispatchHandoffs(entries);
+      }
       return;
     }
     const store = getTransportQueueStore();
@@ -2413,8 +3197,16 @@ export class TransportSessionRuntime implements SessionRuntime {
           undefined,
           this.queueRecipient ?? null,
         );
-        if (entry.queueHandoff) {
-          store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
+        const failedSnapshot = entry.queueHandoff
+          ? store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed')
+          : undefined;
+        if (entry.queueHandoff || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+          this.emitQueueFailureEvent(
+            entry.clientMessageId,
+            'expired',
+            options.reason ?? 'dispatch_failed',
+            failedSnapshot,
+          );
         }
       } catch (err) {
         logger.warn(
@@ -2447,6 +3239,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: `stale_dispatch:${reason}`,
       });
       this._activeDispatchEntries = [];
@@ -2471,7 +3264,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this._status === 'idle') this.setStatus('tool_running');
       return false;
     }
-    if (this._pendingMessages.length === 0 || !this._providerSessionId) return false;
+    if (this._pendingMessages.length === 0 || (!this._providerSessionId && !this._pendingThreadRotation)) return false;
     logger.warn(
       {
         sessionKey: this.sessionKey,
@@ -2533,10 +3326,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       || this._openTools.size > 0;
   }
 
-  private getProviderActiveWorkSnapshot(): ProviderActiveWorkSnapshot | null {
+  private getProviderActiveWorkSnapshot(options?: ProviderActiveWorkSnapshotOptions): ProviderActiveWorkSnapshot | null {
     if (!this._providerSessionId || !this.provider.getActiveWorkSnapshot) return null;
     try {
-      return this.provider.getActiveWorkSnapshot(this._providerSessionId);
+      return this.provider.getActiveWorkSnapshot(this._providerSessionId, options);
     } catch (err) {
       logger.warn(
         { err, sessionKey: this.sessionKey, providerSessionId: this._providerSessionId, provider: this.provider.id },
@@ -2672,10 +3465,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     return closed;
   }
 
-  private getActivitySnapshot(): {
+  private getActivitySnapshot(options?: ProviderActiveWorkSnapshotOptions): {
     blockingWorkCount: number;
     backgroundWorkCount: number;
     backgroundKeepsSessionRunning: boolean;
+    lastBackgroundProgressAt: number | null;
     activeToolCount: number;
     busyReasons: SessionActivityBusyReason[];
     providerSnapshot: ProviderActiveWorkSnapshot | null;
@@ -2684,6 +3478,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     let blockingWorkCount = 0;
     let backgroundWorkCount = 0;
     let backgroundKeepsSessionRunning = false;
+    let lastBackgroundProgressAt: number | null = null;
     const add = (reason: SessionActivityBusyReason, count = 1) => {
       if (count <= 0) return;
       blockingWorkCount += count;
@@ -2697,7 +3492,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const openToolCount = this._openTools.size;
     add('open_tool_call', openToolCount);
 
-    const providerSnapshot = this.getProviderActiveWorkSnapshot();
+    const providerSnapshot = this.getProviderActiveWorkSnapshot(options);
     if (providerSnapshot) {
       const expectedGeneration = this._activityGeneration > 0
         ? this.currentActivityGeneration()
@@ -2714,6 +3509,13 @@ export class TransportSessionRuntime implements SessionRuntime {
           const providerWork = this.providerWorkBreakdown(providerSnapshot);
           backgroundWorkCount = providerWork.backgroundWorkCount;
           backgroundKeepsSessionRunning = backgroundWorkCount > 0 && providerSnapshot.backgroundSessionStatus === 'running';
+          if (
+            backgroundWorkCount > 0
+            && typeof providerSnapshot.lastBackgroundProgressAt === 'number'
+            && Number.isFinite(providerSnapshot.lastBackgroundProgressAt)
+          ) {
+            lastBackgroundProgressAt = providerSnapshot.lastBackgroundProgressAt;
+          }
           const turnWork = providerWork.turnWorkCount;
           if (turnWork > 0 || providerWork.reportedBackgroundWorkCount === 0) {
             add(evaluation.reason, Math.max(1, turnWork || providerSnapshot.activeToolCount || 0));
@@ -2731,6 +3533,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       blockingWorkCount,
       backgroundWorkCount,
       backgroundKeepsSessionRunning,
+      lastBackgroundProgressAt,
       activeToolCount: Math.max(openToolCount, Math.max(0, providerSnapshot?.activeToolCount ?? 0)),
       busyReasons,
       providerSnapshot,
@@ -2782,12 +3585,19 @@ export class TransportSessionRuntime implements SessionRuntime {
         return;
       }
       this._openTools.set(tool.id, { generation, name: tool.name, status: 'running' });
+      if (isAskQuestionToolName(tool.name)) {
+        this._askQuestionOpenedSeq += 1;
+      }
       return;
     }
+    const wasAskTool = isAskQuestionToolName(this._openTools.get(tool.id)?.name ?? tool.name);
     this._openTools.delete(tool.id);
     if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
       this.drainPendingIfNoActiveTurn(`tool-${tool.status}`);
       return;
+    }
+    if (wasAskTool && !this.hasActiveTurnWork() && this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
+      this.drainPendingIfNoActiveTurn('ask-question-resolved');
     }
     if (!this._sending && !this._activeTurn && this._status !== 'idle') {
       const activity = this.getActivitySnapshot();
@@ -2861,7 +3671,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   setContextBootstrapResolver(
-    resolver: (() => Promise<TransportContextBootstrap>) | undefined,
+    resolver: ((options?: {
+      cloudSkillDocsAlreadyDelivered?: boolean;
+      startupMemoryAlreadyInjected?: boolean;
+    }) => Promise<TransportContextBootstrap>) | undefined,
   ): void {
     this._contextBootstrapResolver = resolver;
   }
@@ -2892,9 +3705,18 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   async initialize(config: SessionConfig): Promise<void> {
     this.incognito = config.incognito === true;
+    this._identitySessionName = config.sessionName ?? this.sessionKey;
+    this._identityInstanceId = config.sessionInstanceId;
+    this._identityRuntimeEpoch = config.runtimeEpoch;
+    this._identityLaunchToken = config.identityLaunchToken;
+    const initPlainIdentity = config.identityPlainPrompt?.trim() || undefined;
+    const initSnapshot = config.identityAuthSnapshot ?? null;
+    const preCreateIdentity = initSnapshot && !this.isSnapshotCurrent(initSnapshot)
+      ? initPlainIdentity
+      : (initSnapshot ? (config.identityPrompt?.trim() || undefined) : (initPlainIdentity ?? (config.identityPrompt?.trim() || undefined)));
     config = this.incognito
-      ? { ...config, providerId: this.provider.id }
-      : withMemoryMcpSessionEnv({ ...config, providerId: this.provider.id });
+      ? { ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id }
+      : withMemoryMcpSessionEnv({ ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id });
     this._pendingHandoff = config.pendingHandoff ?? null;
     // When resuming/restoring an existing conversation, mark startup memory
     // injected BEFORE applyContextBootstrap runs so the bootstrap's
@@ -2902,15 +3724,18 @@ export class TransportSessionRuntime implements SessionRuntime {
     // leaves `_startupMemory` as null. This is the mechanism that prevents
     // re-injecting "related past work" into a session that already has it.
     const alreadyInjected = config.startupMemoryAlreadyInjected === true;
+    this._cloudSkillDocsStartupDelivered = config.cloudSkillDocsAlreadyDelivered === true;
     if (alreadyInjected) {
       this._startupMemoryInjected = true;
       this._startupMemoryTimelineEmitted = true;
+      this._managedSkillsStartupDelivered = true;
       this._startupMemory = null;
     }
 
     this._initializingProviderSessionId = config.bindExistingKey ?? config.sessionKey;
     try {
       this._providerSessionId = await this.provider.createSession(config);
+      clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
       // The bodies belong to the logical owner, not the native conversation.
       // clear/reset/restart replace the latter and invalidate only injection.
       const ns = config.contextNamespace;
@@ -2939,10 +3764,91 @@ export class TransportSessionRuntime implements SessionRuntime {
     // every model call. See `shared/user-session-text-caps.ts`.
     this._description = clampUserSessionText(config.description);
     this._systemPrompt = clampUserSessionText(config.systemPrompt);
-    this._identityPrompt = config.identityPrompt?.trim() || undefined;
+    this.setIdentityPrompt(
+      initSnapshot !== null || config.identityPlainPrompt !== undefined
+        ? { prompt: config.identityPrompt, plainPrompt: initPlainIdentity, snapshot: initSnapshot }
+        : config.identityPrompt,
+    );
     // Capture identity for assembly-time injection. Daemon-injected and
     // NOT subject to the user-authored cap — see p2p audit 37bfbb85-430 N-A.
     this._projectDir = config.cwd;
+    this._lastInitConfig = { ...config };
+    this._serverId = config.serverId;
+    this._trustedOwnerId = config.trustedOwnerId;
+    this._skillSessionId = config.sessionName ?? this.sessionKey;
+    this._pendingThreadRotation = false;
+    this._pendingCloseOldSessionId = null;
+    this._skipIdleSilenceWaitOnRetry = false;
+    this._deliveredCloudSkillDocsByActor.clear();
+    this._deliveredCloudSkillDocsLegacyFallback = null;
+    this._hasNonOwnerTurnInThread = !config.fresh && config.cloudSkillDocsSharedHistory === true;
+    this._deliveredPrivateCloudSkillDocsInThread = !config.fresh && (
+      config.cloudSkillDocsPrivateInThread === true
+      || (
+        config.cloudSkillDocsPrivateInThread === undefined
+        && this._cloudSkillDocsStartupDelivered
+        && !this._hasNonOwnerTurnInThread
+        && !this.providerIsolatesCloudDocsHistory()
+      )
+    );
+    this._threadCloudSkillDocsScope = !config.fresh && config.cloudSkillDocsThreadScope
+      ? {
+          ...(config.cloudSkillDocsThreadScope.visibility ? { visibility: config.cloudSkillDocsThreadScope.visibility } : {}),
+          ...(config.cloudSkillDocsThreadScope.audienceDigest ? { audienceDigest: config.cloudSkillDocsThreadScope.audienceDigest } : {}),
+          itemIds: [...config.cloudSkillDocsThreadScope.itemIds],
+        }
+      : null;
+    if (this._cloudSkillDocsStartupDelivered) {
+      const initServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+      const fallbackEpoch = config.cloudSkillDocsDeliveredEpoch
+        ?? (initServerId ? readCloudSkillDocsCacheEpoch(initServerId) : null);
+      this._deliveredCloudSkillDocsFingerprint = config.cloudSkillDocsDeliveredFingerprint ?? null;
+      this._deliveredCloudSkillDocsEpoch = fallbackEpoch;
+      this._deliveredCloudSkillDocsLastVerifiedAt = config.cloudSkillDocsLastVerifiedAt ?? null;
+      this._deliveredCloudSkillDocsActorKey = config.cloudSkillDocsDeliveredActorKey ?? null;
+      const isLegacyDeliveredRecord = config.cloudSkillDocsDeliveredHadNonEmpty === undefined
+        && config.cloudSkillDocsDeliveredFingerprint === undefined
+        && !config.cloudSkillDocsActorStates
+        && !config.cloudSkillDocsDeliveredActorKey;
+      this._deliveredCloudSkillDocsHadNonEmpty = config.cloudSkillDocsDeliveredHadNonEmpty
+        ?? (isLegacyDeliveredRecord ? true : Boolean(config.cloudSkillDocsDeliveredFingerprint));
+      if (config.cloudSkillDocsActorStates) {
+        for (const [key, state] of Object.entries(config.cloudSkillDocsActorStates)) {
+          if (!key || !state || typeof state !== 'object') continue;
+          this._deliveredCloudSkillDocsByActor.set(key, {
+            fingerprint: state.fingerprint ?? null,
+            epoch: state.epoch ?? null,
+            lastVerifiedAt: typeof state.lastVerifiedAt === 'number' ? state.lastVerifiedAt : null,
+            hadNonEmpty: state.hadNonEmpty ?? Boolean(state.fingerprint),
+            ...(state.needsReplacement ? { needsReplacement: true } : {}),
+          });
+        }
+      }
+      if (
+        this._deliveredCloudSkillDocsActorKey
+        && !this._deliveredCloudSkillDocsByActor.has(this._deliveredCloudSkillDocsActorKey)
+      ) {
+        this._deliveredCloudSkillDocsByActor.set(this._deliveredCloudSkillDocsActorKey, {
+          fingerprint: this._deliveredCloudSkillDocsFingerprint,
+          epoch: this._deliveredCloudSkillDocsEpoch,
+          lastVerifiedAt: this._deliveredCloudSkillDocsLastVerifiedAt,
+          hadNonEmpty: this._deliveredCloudSkillDocsHadNonEmpty,
+        });
+      } else if (this._deliveredCloudSkillDocsByActor.size === 0) {
+        this._deliveredCloudSkillDocsLegacyFallback = {
+          fingerprint: this._deliveredCloudSkillDocsFingerprint,
+          epoch: this._deliveredCloudSkillDocsEpoch,
+          lastVerifiedAt: this._deliveredCloudSkillDocsLastVerifiedAt,
+          hadNonEmpty: this._deliveredCloudSkillDocsHadNonEmpty,
+        };
+      }
+    } else {
+      this._deliveredCloudSkillDocsFingerprint = null;
+      this._deliveredCloudSkillDocsEpoch = null;
+      this._deliveredCloudSkillDocsLastVerifiedAt = null;
+      this._deliveredCloudSkillDocsActorKey = null;
+      this._deliveredCloudSkillDocsHadNonEmpty = false;
+    }
     this._agentId = config.agentId;
     this._effort = config.effort;
     this.applyContextBootstrap({
@@ -2971,6 +3877,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the timeline replay.
       this._startupMemoryTimelineEmitted = false;
       this._startupMemoryInjected = false;
+      this._managedSkillsStartupDelivered = false;
     }
     // Provider session is now bound and the runtime is fully configured
     // (systemPrompt/description/identity/context all set above), so it can
@@ -3017,13 +3924,14 @@ export class TransportSessionRuntime implements SessionRuntime {
     messagePreamble?: string,
     metadata?: TransportSendMetadata,
   ): 'sent' | 'queued' {
-    if (!this._providerSessionId) {
+    if (!this._providerSessionId && !this._pendingThreadRotation) {
       throw new Error('TransportSessionRuntime not initialized — call initialize() first');
     }
     // A message sent while a capacity retry is pending is ordinary queued work: it lands behind the retried turn (the activity
     // snapshot reports `capacity_retry`), so the failed turn is never dropped and never sent twice.
-    if (isSessionCompactCommandText(message) && this.provider.capabilities.compact?.execution === 'unsupported') {
-      const reason = this.provider.capabilities.compact.reason?.trim();
+    const compactCap = this.effectiveCompactCapability();
+    if (isSessionCompactCommandText(message) && compactCap?.execution === 'unsupported') {
+      const reason = compactCap.reason?.trim();
       throw new Error(reason || `${this.provider.id} does not support /compact`);
     }
 
@@ -3035,7 +3943,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     )) {
       throw new Error('Transport queue handoff does not match clientMessageId');
     }
-    const nativeAppendRequested = metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+    const isAskAnswer = metadata?.askAnswer === true;
+    const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true) && !isAskAnswer;
+    const nativeAppendRequested = !deferForPendingAskQuestion
+      && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
       && this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
       && !!this.provider.notifyActiveDelegation
       && !this.hasUnsupportedAppendAttachments(attachments)
@@ -3051,26 +3962,61 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.aliasAudit ? { aliasAudit: metadata.aliasAudit } : {}),
       ...(metadata?.messageOrigin ? { messageOrigin: metadata.messageOrigin } : {}),
       ...(messagePreamble?.trim() ? { messagePreamble: messagePreamble.trim() } : {}),
+      ...(() => {
+        const resolvedNodeId = metadata?.targetMachineNodeId?.trim()
+          || extractTargetMachineNodeIdFromPreamble(messagePreamble);
+        return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
+      })(),
       ...(attachments?.length ? { attachments } : {}),
       ...(metadata?.sharedActor ? { sharedActor: metadata.sharedActor } : {}),
-      ...(metadata?.sharedMachineAuthority ? { sharedMachineAuthority: metadata.sharedMachineAuthority } : {}),
-      ...(metadata?.ownerMachineAuthority ? { ownerMachineAuthority: metadata.ownerMachineAuthority } : {}),
+      ...(() => {
+        const hasExplicitIssueSeq = typeof metadata?.authorityIssueSeq === 'number'
+          && Number.isFinite(metadata.authorityIssueSeq);
+        const isHandoffReplay = Boolean(queueHandoff);
+        // Queued/resend replays must carry their original ingress authorityIssueSeq.
+        // Never synthesize a brand-new seq (or accept an unprovenaged token) during handoff replay.
+        const acceptMetadataAuthorities = !isHandoffReplay || hasExplicitIssueSeq;
+        return {
+          ...(acceptMetadataAuthorities && metadata?.sharedMachineAuthority
+            ? { sharedMachineAuthority: metadata.sharedMachineAuthority }
+            : {}),
+          ...(acceptMetadataAuthorities && metadata?.ownerMachineAuthority
+            ? { ownerMachineAuthority: metadata.ownerMachineAuthority }
+            : {}),
+          ...(hasExplicitIssueSeq
+            ? { authorityIssueSeq: metadata!.authorityIssueSeq }
+            : (!isHandoffReplay && (metadata?.sharedMachineAuthority || metadata?.ownerMachineAuthority))
+              ? { authorityIssueSeq: allocateTurnAuthorityIssueSeq() }
+              : {}),
+        };
+      })(),
       ...(metadata?.timelineCommitted ? { timelineCommitted: true } : {}),
       ...(metadata?.historyCommitted ? { historyCommitted: true } : {}),
       ...(nativeAppendRequested ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND } : {}),
-      ...(metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND && !nativeAppendRequested
-        ? { appendFallbackReason: this.hasUnsupportedAppendAttachments(attachments)
-          ? TRANSPORT_APPEND_FALLBACK_REASONS.ATTACHMENTS_UNSUPPORTED
-          : isDelegationUnsupportedControlText(message)
-            ? TRANSPORT_APPEND_FALLBACK_REASONS.CONTROL_UNSUPPORTED
-            : TRANSPORT_APPEND_FALLBACK_REASONS.UNSUPPORTED }
-        : {}),
+      ...(!deferForPendingAskQuestion && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND && !nativeAppendRequested
+        ? { appendFallbackReason: metadata.appendFallbackReason
+          ?? (this.hasUnsupportedAppendAttachments(attachments)
+            ? TRANSPORT_APPEND_FALLBACK_REASONS.ATTACHMENTS_UNSUPPORTED
+            : isDelegationUnsupportedControlText(message)
+              ? TRANSPORT_APPEND_FALLBACK_REASONS.CONTROL_UNSUPPORTED
+              : TRANSPORT_APPEND_FALLBACK_REASONS.UNSUPPORTED) }
+        : metadata?.appendFallbackReason && !deferForPendingAskQuestion
+          ? { appendFallbackReason: metadata.appendFallbackReason }
+          : {}),
       ...(nativeAppendRequested && metadata?.activeTurnDeliveryKind
         ? { activeTurnDeliveryKind: metadata.activeTurnDeliveryKind }
         : {}),
       ...(metadata?.peerAudit ? { peerAudit: { ...metadata.peerAudit } } : {}),
       ...(metadata?.delegationReply ? { delegationReply: { ...metadata.delegationReply } } : {}),
       ...(metadata?.commandMode ? { commandMode: true as const } : {}),
+      ...(isAskAnswer ? { askAnswer: true as const } : {}),
+      ...(typeof metadata?.askToolUseId === 'string' && metadata.askToolUseId.trim()
+        ? { askToolUseId: metadata.askToolUseId.trim() }
+        : {}),
+      ...(typeof metadata?.askAnswerCommandId === 'string' && metadata.askAnswerCommandId.trim()
+        ? { askAnswerCommandId: metadata.askAnswerCommandId.trim() }
+        : {}),
+      ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
         ? { supervisionReference: { ...metadata.supervisionReference } }
@@ -3096,7 +4042,29 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const activity = this.getActivitySnapshot();
-    if (activity.blockingWorkCount > 0) {
+    if (activity.blockingWorkCount > 0 || deferForPendingAskQuestion || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
+      const existing = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
+      if (existing) {
+        this._queuedViaRuntimeIds.add(entry.clientMessageId);
+        if (queueHandoff && !existing.queueHandoff) {
+          existing.queueHandoff = { ...queueHandoff };
+        }
+        if (deferForPendingAskQuestion && !existing.askAnswer) {
+          this.demoteAskQuestionBlockedEntriesToFifo([existing]);
+        }
+        if (
+          !this.hasPendingAskQuestion()
+          && activity.blockingWorkCount === 0
+          && this._recoverableRetryTimer === null
+          && !this._sending
+          && !this._activeTurn
+          && !this._pendingThreadRotation
+        ) {
+          this._drainPending();
+        }
+        return 'queued';
+      }
+      this._queuedViaRuntimeIds.add(entry.clientMessageId);
       if (metadata?.queuePlacement === 'front') {
         this._pendingMessages.unshift(entry);
       } else {
@@ -3115,13 +4083,14 @@ export class TransportSessionRuntime implements SessionRuntime {
             this._pendingMessages = this._pendingMessages.filter(
               (candidate) => candidate.clientMessageId !== entry.clientMessageId,
             );
+            this.emitQueueFailureEvent(entry.clientMessageId, 'user_cleared', 'cancelled_tombstone', persisted.queueSnapshot);
           }
         }
       } catch (err) {
         logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite enqueue failed; preserving runtime-local queue');
       }
       if (!entry.queueHandoff) this._pendingVersion++;
-      if (entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
+      if (!deferForPendingAskQuestion && !this._pendingThreadRotation && entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
         if (this._activeDispatchId !== null) {
           if (this._activeDispatchProviderAccepted) {
             this.scheduleActiveAppendFlush(this._activeDispatchId);
@@ -3135,6 +4104,14 @@ export class TransportSessionRuntime implements SessionRuntime {
           // dispatch id that will never reappear.
           this.scheduleActiveAppendFlush(null);
         }
+      } else if (
+        (this._pendingThreadRotation || (deferForPendingAskQuestion && !this.hasPendingAskQuestion()))
+        && activity.blockingWorkCount === 0
+        && this._recoverableRetryTimer === null
+        && !this._sending
+        && !this._activeTurn
+      ) {
+        this._drainPending();
       }
       return 'queued';
     }
@@ -3178,6 +4155,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: 'sync_dispatch_prologue_failure',
       });
       this._activeDispatchEntries = [];
@@ -3207,7 +4185,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     privateMetadata?: TransportSendMetadata,
   ): Promise<ExternalAppendResult> {
     if (!this._providerSessionId) return 'stale';
-    if (!this.hasActiveTurnWork()) {
+    if (!this.hasActiveTurnWork() && !(this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true)) {
       try {
         return this.send(message, clientMessageId, undefined, undefined, {
           ...(supervisionReference ? { supervisionReference } : {}),
@@ -3218,6 +4196,18 @@ export class TransportSessionRuntime implements SessionRuntime {
       } catch (error) {
         return error instanceof Error && error.message.includes('temporarily unavailable') ? 'retry' : 'stale';
       }
+    }
+    if (this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true) {
+      // Never inject external/daemon/inter-session/cron traffic into a turn awaiting an interactive question,
+      // and never return 'unsupported' (which callers treat as a cancel-and-preempt trigger).
+      // Enqueue durably in plain FIFO (never APPEND) so it stays queued until the turn ends.
+      return this.send(message, clientMessageId, undefined, undefined, {
+        ...privateMetadata,
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+        timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+        ...(supervisionReference ? { supervisionReference } : {}),
+        ...(queueHandoff ? { queueHandoff } : {}),
+      });
     }
     if (this.provider.capabilities.activeDelegationNotification
         !== AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
@@ -3243,6 +4233,75 @@ export class TransportSessionRuntime implements SessionRuntime {
     return staged;
   }
 
+  private demoteAskQuestionBlockedEntriesToFifo(entries: readonly PendingTransportMessage[]): void {
+    const store = getTransportQueueStore();
+    let mutated = false;
+    for (const entry of entries) {
+      if (entry.askAnswer === true) continue;
+      const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || entry.activeTurnDeliveryKind !== undefined
+        || entry.askQuestionBlocked !== true;
+      delete entry.deliveryMode;
+      delete entry.activeTurnDeliveryKind;
+      entry.askQuestionBlocked = true;
+      const live = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
+      if (live && live !== entry) {
+        delete live.deliveryMode;
+        delete live.activeTurnDeliveryKind;
+        live.askQuestionBlocked = true;
+      }
+      if (needsUpdate) {
+        mutated = true;
+        try {
+          store.markAskQuestionDeferred(this.sessionKey, entry.clientMessageId, this.queueRecipient ?? null);
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion');
+        }
+      }
+    }
+    if (mutated) {
+      this._pendingVersion++;
+    }
+    if (
+      !this.hasPendingAskQuestion()
+      && !this.hasActiveTurnWork()
+      && this._recoverableRetryTimer === null
+      && !this._sending
+      && !this._activeTurn
+      && this._pendingMessages.length > 0
+    ) {
+      this.drainPendingIfNoActiveTurn('ask-question-demoted-idle');
+    }
+  }
+
+  private enqueueDelegationNotificationForPendingAskQuestion(
+    notification: ProviderDelegationNotification,
+  ): AgentDelegationNotificationResult {
+    try {
+      const disposition = this.send(
+        notification.text,
+        notification.notificationId,
+        undefined,
+        undefined,
+        {
+          timelineCommitted: true,
+          historyCommitted: true,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          askQuestionBlocked: true,
+          delegationReply: { delegationId: notification.delegationId },
+        },
+      );
+      if (disposition === 'sent') return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      if (disposition === 'queued') return AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED;
+    } catch (error) {
+      logger.warn(
+        { error, sessionKey: this.sessionKey, delegationId: notification.delegationId, notificationId: notification.notificationId },
+        'delegation notification durable FIFO admission failed during pending ask_question',
+      );
+    }
+    return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
+  }
+
   /**
    * Deliver a completed delegation without cancelling or joining the ordinary
    * FIFO. Busy sessions use the provider's active-turn notification primitive;
@@ -3252,7 +4311,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   async deliverDelegationNotification(
     notification: ProviderDelegationNotification,
   ): Promise<AgentDelegationNotificationResult> {
-    if (!this._providerSessionId) return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
+    if (!this._providerSessionId || this._pendingThreadRotation) return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
 
     const existingAdmission = this._activeDelegationNotificationAdmissions.get(notification.notificationId);
     if (existingAdmission) {
@@ -3268,8 +4327,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         DEFAULT_ACTIVE_DELEGATION_NOTIFICATION_TIMEOUT_MS,
       );
       if (existingOutcome.timedOut) return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
-      if (existingOutcome.value === AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED) {
-        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      if (existingOutcome.value === AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED
+        || existingOutcome.value === AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED) {
+        return existingOutcome.value;
       }
       if (this._activeDelegationNotificationAdmissions.get(notification.notificationId) === existingAdmission) {
         this._activeDelegationNotificationAdmissions.delete(notification.notificationId);
@@ -3277,6 +4337,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       // The previous admission reached a terminal non-delivery result. It is
       // now safe for this same invocation to retry against current runtime
       // state, including the ordinary idle continuation path below.
+    }
+
+    if (this.hasPendingAskQuestion()) {
+      return this.enqueueDelegationNotificationForPendingAskQuestion(notification);
     }
 
     if (this.hasActiveTurnWork()) {
@@ -3308,10 +4372,21 @@ export class TransportSessionRuntime implements SessionRuntime {
           ...notification,
           deliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.DELEGATION_REPLY,
       };
-      const admission = Promise.resolve().then(() => this.provider.notifyActiveDelegation!(
-        this._providerSessionId!,
-        providerNotification,
-      ));
+      const preAdmissionAskSeq = this._askQuestionOpenedSeq;
+      const admission = Promise.resolve().then(() => {
+        if (this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq) {
+          return this.enqueueDelegationNotificationForPendingAskQuestion(notification);
+        }
+        if (!this._providerSessionId
+          || this._pendingThreadRotation
+          || !this.hasActiveTurnWork()) {
+          return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
+        }
+        return this.provider.notifyActiveDelegation!(
+          this._providerSessionId,
+          providerNotification,
+        );
+      });
       const trackedAdmission: ActiveDelegationNotificationAdmission = {
         notification: { ...notification },
         promise: admission,
@@ -3348,6 +4423,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
       }
       const result = outcome.value;
+      if (result === AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE
+        && (this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq)) {
+        return this.enqueueDelegationNotificationForPendingAskQuestion(notification);
+      }
       if (result !== AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE || this.hasActiveTurnWork()) {
         return result;
       }
@@ -3365,6 +4444,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       },
     );
     if (disposition === 'sent') return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+    if (disposition === 'queued' && (
+      this.hasPendingAskQuestion()
+      || this._pendingMessages.some((entry) => entry.clientMessageId === notification.notificationId && entry.askQuestionBlocked === true)
+    )) {
+      return AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED;
+    }
 
     // A provider callback may have made the runtime busy between the awaited
     // native attempt and the idle fallback. Never leave this private reply in
@@ -3402,7 +4487,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   ): Promise<AppendQueuedMessagesResult> {
     const ids = [...new Set(clientMessageIds.map((id) => id.trim()).filter(Boolean))];
     if (ids.length === 0) return { status: 'not_found' };
-    if (!this._providerSessionId) return { status: 'stale' };
+    if (!this._providerSessionId && !this._pendingThreadRotation) return { status: 'stale' };
     if (!this.hasActiveTurnWork()) {
       // No turn is actually running — it already settled (completion, error,
       // send-start timeout, stop, provider crash/restart) by the time this
@@ -3422,7 +4507,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         return { status: 'deferred' };
       }
-      return { status: 'stale' };
+      return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+    }
+    if (this._pendingThreadRotation) {
+      return { status: 'deferred' };
     }
     if (this.provider.capabilities.activeDelegationNotification
         !== AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
@@ -3431,27 +4519,49 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const idSet = new Set(ids);
-    const originalQueue = [...this._pendingMessages];
-    const selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
+    const capturedTurnSnapshot = {
+      providerSessionId: this._providerSessionId,
+      activeDispatchId: this._activeDispatchId,
+      activeTurn: this._activeTurn,
+      activityGeneration: this._activityGeneration,
+    };
+    let originalQueue = [...this._pendingMessages];
+    let selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
     if (selected.length !== ids.length) return { status: 'not_found' };
+
+    const revalActors = this.collectCloudDocsActorsNeedingAppendRevalidation(selected);
+    if (revalActors.size > 0) {
+      const revalOutcome = await this.revalidateCloudDocsActorsForAppend(revalActors, capturedTurnSnapshot);
+      if (revalOutcome) return revalOutcome;
+      if (this._pendingThreadRotation) return { status: 'deferred' };
+      if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+        return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+      }
+
+      // Re-read the pending queue after async re-verification so withdrawals, edits,
+      // or queue resets that arrived during network I/O are never overwritten.
+      originalQueue = [...this._pendingMessages];
+      selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
+      if (selected.length !== ids.length) return { status: 'not_found' };
+    }
     // Preserve verbatim command boundaries without turning one command into
     // head-of-line blocking for every selected row. Each sub-batch uses this
     // same reservation/admission primitive and re-reads current authority and
     // content. Publish a confirmed side effect immediately: later rejection,
     // withdrawal, timeout or Stop must never replay already-admitted ids.
     const needsOwnAdmission = (entry: PendingTransportMessage): boolean => entry.commandMode === true
-      || isDelegationUnsupportedControlText(entry.text) || this.hasUnsupportedAppendAttachments(entry.attachments);
+      || isDelegationUnsupportedControlText(entry.text)
+      || this.hasUnsupportedAppendAttachments(entry.attachments)
+      || !this.canAppendEntriesToCurrentThread([entry]);
     if (selected.length > 1 && selected.some(needsOwnAdmission)) {
       let remaining = selected;
-      const capturedProviderSession = this._providerSessionId;
-      const capturedDispatch = this._activeDispatchId;
-      const capturedGeneration = this._activityGeneration;
       const delivered: PendingTransportMessage[] = [];
       const deliveryFacts: QueueDeliveryFact[] = [];
       let failure: Exclude<AppendQueuedMessagesResult, { status: 'delivered' }> | undefined;
       while (remaining.length > 0) {
-        if (this._providerSessionId !== capturedProviderSession || this._activeDispatchId !== capturedDispatch
-          || this._activityGeneration !== capturedGeneration) return { status: 'stale' };
+        if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+          return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+        }
         const batch = takeDrainBatch(remaining, needsOwnAdmission);
         remaining = remaining.slice(batch.length);
         const result = await this.appendPendingMessagesToActiveTurn(
@@ -3506,6 +4616,19 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (selected.some((entry) => isDelegationUnsupportedControlText(entry.text))) {
       return { status: 'control_unsupported' };
+    }
+    if (!this.canAppendEntriesToCurrentThread(selected)) {
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+      }
+      return { status: 'deferred' };
+    }
+    if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+      return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+    }
+    const providerSessionId = this._providerSessionId;
+    if (!providerSessionId) {
+      return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
     }
 
     const store = getTransportQueueStore();
@@ -3587,23 +4710,56 @@ export class TransportSessionRuntime implements SessionRuntime {
     const preAdmissionOutputSeq = this._providerOutputSeq;
     const preAdmissionProviderSessionId = this._providerSessionId;
     const preAdmissionDispatchId = this._activeDispatchId;
+    const preAppendScrubGen = this._turnAuthorityScrubGeneration;
+    const preAppendFence = captureTurnAuthorityFence();
+    if (!this.canAppendEntriesToCurrentThread(selected)) {
+      restoreReservation();
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+      }
+      return { status: 'deferred' };
+    }
+    const preAdmissionAskSeq = this._askQuestionOpenedSeq;
+    const inFlightAppendId = ++this._nextInFlightActiveAppendId;
+    this._inFlightActiveAppends.set(inFlightAppendId, selected);
+    const appendTargetPreamble = selected
+      .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
+        ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
+      .find(Boolean);
+    const appendBodyText = selected.map((entry) => entry.providerText ?? entry.text).join('\n\n');
+    const appendText = appendTargetPreamble
+      ? `${appendTargetPreamble}\n\n${appendBodyText}`
+      : appendBodyText;
     let admission: AgentDelegationNotificationResult;
     try {
-      admission = await this.provider.notifyActiveDelegation(this._providerSessionId, {
+      admission = await this.provider.notifyActiveDelegation(providerSessionId, {
         notificationId,
         delegationId: deliveryKind === PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE
           ? `mcp-append:${notificationId}`
           : `queue-append:${notificationId}`,
         sourceSessionName: this.sessionKey,
-        text: selected.map((entry) => entry.providerText ?? entry.text).join('\n\n'),
+        text: appendText,
         deliveryKind,
       });
     } catch (error) {
+      this._inFlightActiveAppends.delete(inFlightAppendId);
+      if (this.didTurnAuthorityScrubAcross(preAppendScrubGen, preAppendFence)) {
+        for (const entry of selected) this.scrubEntryTurnAuthorities(entry);
+      }
       restoreReservation();
       throw error;
     }
+    this._inFlightActiveAppends.delete(inFlightAppendId);
+    if (this.didTurnAuthorityScrubAcross(preAppendScrubGen, preAppendFence)) {
+      for (const entry of selected) this.scrubEntryTurnAuthorities(entry);
+    }
     if (admission !== AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED) {
       restoreReservation();
+      if ((this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq)
+        && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+        return { status: 'deferred' };
+      }
       if (admission === AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED) return { status: 'unsupported' };
       // The provider says there is no turn to append to. The session-level
       // queue is not tied to any one turn: for the external (user-initiated)
@@ -3640,9 +4796,11 @@ export class TransportSessionRuntime implements SessionRuntime {
             ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
             ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
             ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+            ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
           })),
         ],
       };
+      this.notifyTurnAdmitted();
     }
 
     if (
@@ -3694,12 +4852,17 @@ export class TransportSessionRuntime implements SessionRuntime {
 
     const historyEntries = selected.filter((entry) => !entry.historyCommitted);
     if (historyEntries.length > 0) {
+      const historyBody = historyEntries.map((entry) => entry.providerText ?? entry.text).join('\n\n');
+      const historyTargetPreamble = historyEntries
+        .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
+          ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
+        .find(Boolean);
       this._history.push({
         id: randomUUID(),
-        sessionId: this._providerSessionId,
+        sessionId: providerSessionId,
         kind: 'text',
         role: 'user',
-        content: historyEntries.map((entry) => entry.providerText ?? entry.text).join('\n\n'),
+        content: historyTargetPreamble ? `${historyTargetPreamble}\n\n${historyBody}` : historyBody,
         timestamp: Date.now(),
         status: 'complete',
       });
@@ -3803,18 +4966,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (!clientMessageId || nextText.length === 0) return false;
     const entry = this._pendingMessages.find((item) => item.clientMessageId === clientMessageId);
     if (!entry) return false;
+    const preservedTargetMachineNodeId = entry.targetMachineNodeId
+      ?? extractTargetMachineNodeIdFromPreamble(entry.messagePreamble);
+    const preservedTargetPreamble = extractTargetMachinePreamble(entry.messagePreamble)
+      ?? (preservedTargetMachineNodeId ? buildTargetMachinePreamble({ nodeId: preservedTargetMachineNodeId }) : undefined);
     entry.text = nextText;
     // Any expansion from the PREVIOUS text is stale; only a freshly computed one
-    // may survive this edit.
+    // may survive this edit. Keep ONLY the row's initial target-machine binding
+    // across text edits (and drop any old alias/memory preamble).
     entry.providerText = expansion?.providerText != null && expansion.providerText !== nextText
       ? expansion.providerText
       : undefined;
     entry.aliasAudit = expansion?.aliasAudit;
-    entry.messagePreamble = undefined;
+    entry.messagePreamble = preservedTargetPreamble;
+    entry.targetMachineNodeId = preservedTargetMachineNodeId;
     try {
       getTransportQueueStore().edit(this.sessionKey, clientMessageId, nextText, undefined, {
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
+        ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
+        ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
       });
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite edit failed; preserving runtime-local edit');
@@ -3835,6 +5006,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite drop failed; preserving runtime-local removal');
     }
     this._pendingVersion++;
+    this.emitQueueFailureEvent(clientMessageId, 'user_cleared', 'removed');
     return removed ?? null;
   }
 
@@ -3857,6 +5029,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     return removed;
   }
 
+  /** True when the active session/turn is awaiting an unanswered interactive question. */
+  hasPendingAskQuestion(): boolean {
+    if (this._providerSessionId && this.provider.hasPendingQuestion?.(this._providerSessionId)) {
+      return true;
+    }
+    for (const tool of this._openTools.values()) {
+      if (isAskQuestionToolName(tool.name)) return true;
+    }
+    return false;
+  }
+
+  /** Drain queued messages only if an in-place ask.answer cleared a pending question and the turn is already idle. */
+  resumeDeferredAppendsAfterAskAnswer(): void {
+    if (this.hasPendingAskQuestion()) return;
+    if (this.hasActiveTurnWork()) return;
+    if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
+      this.drainPendingIfNoActiveTurn('ask-question-resolved');
+    }
+  }
+
   /**
    * Clear all queued pending messages locally and from the SQLite queue store.
    * Used when force-stopping / emergency-steering a session to prevent old queued work
@@ -3873,6 +5065,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, reason }, 'transport queue sqlite dropAll failed; preserving runtime-local clear');
     }
     this._pendingVersion++;
+    for (const entry of removed) {
+      this.emitQueueFailureEvent(entry.clientMessageId, reason, reason);
+    }
     return removed;
   }
 
@@ -3942,8 +5137,14 @@ export class TransportSessionRuntime implements SessionRuntime {
           resumeAppends = true;
           return result;
         }
+        // 'deferred' means active-turn append was blocked (e.g. pending thread
+        // rotation or current-thread history isolation). Stop & Send explicitly
+        // chose to interrupt and start a fresh turn, so fall through to cancel
+        // + drain; terminal/retry statuses ('not_found', 'rejected', 'retry')
+        // must still return early without cancelling the active turn.
         if (result.status !== 'unsupported' && result.status !== 'attachments_unsupported'
-          && result.status !== 'control_unsupported' && result.status !== 'stale') return result;
+          && result.status !== 'control_unsupported' && result.status !== 'stale'
+          && result.status !== 'deferred') return result;
       }
       // No ordinary-send mutex. Preserve pending rows and leases until the
       // provider confirms cancellation; callbacks cannot drain through barrier.
@@ -3964,7 +5165,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // Ordinary priority Stop still sends an interrupt immediately, but its
     // receipt cannot supersede an earlier unconfirmed physical cancellation.
     // Keep captured proof observers across retries until proof or teardown.
-    if (!this._providerSessionId) {
+    if (!this._providerSessionId && !this._pendingThreadRotation) {
       throw new Error('TransportSessionRuntime not initialized — call initialize() first');
     }
     if (options?.waitForProvider && !this._activeTurn && !this._sending) {
@@ -4022,6 +5223,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (dispatchId !== null) {
       this._locallyCancelledDispatchIds.add(dispatchId);
       this._activeDispatchCancelled = true;
+      this.clearInferredCompactionObservation();
     }
     if (
       !this._activeTurn
@@ -4052,7 +5254,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     // completions; a silent provider cancel must not swallow the next turn's
     // legitimate completion.
     const providerSessionId = this._providerSessionId;
-    if (providerSessionId) this._cancelledProviderErrorsToIgnore += 1;
+    if (!providerSessionId) {
+      this.cancelActiveDispatchLocally(dispatchId);
+      return;
+    }
+    this._cancelledProviderErrorsToIgnore += 1;
     if (options?.waitForProvider) this._unconfirmedProviderStop = true;
     try {
       if (options?.waitForProvider && !this.provider.cancelAndWait) {
@@ -4154,77 +5360,96 @@ export class TransportSessionRuntime implements SessionRuntime {
     for (const unsub of this._unsubscribes) unsub();
     this._unsubscribes = [];
 
-    if (this._providerSessionId) {
-      if (options.detachProviderSession && this.provider.detachSession) {
-        await this.provider.detachSession(this._providerSessionId);
-      } else {
-        await this.provider.endSession(this._providerSessionId);
-      }
-      this._providerSessionId = null;
-    }
-    if (this._activeTurn) {
-      this._activeTurn.reject({ code: 'CANCELLED', message: 'Session killed', recoverable: false });
-    }
-    this.rollbackActiveSummarySyncReservation();
-    this._sending = false;
-    this._activeTurn = null;
-    this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
-      providerStarted: this._activeDispatchProviderStarted,
-      providerAccepted: this._activeDispatchProviderAccepted,
-      sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
-      reason: 'session_killed',
-    });
-    this._activeDispatchEntries = [];
-    this.closeOpenTools('cancelled', 'user_cancelled');
-    this.clearStalePendingCancelFallbackTimer();
-    this._activeDispatchCancelled = false;
-    this._activeDispatchProviderStarted = false;
-    this._activeDispatchProviderAccepted = false;
-    this._activeDispatchId = null;
-    this._activeDispatchStartedAt = 0;
-    this._unacknowledgedActiveAppends = [];
-    this._activeDispatchStaleRecoveryStarted = false;
-    this._locallyCancelledDispatchIds.clear();
-    this._externalCancelIssuedDispatchIds.clear();
-    this._confirmingStopDispatchIds.clear();
-    this.clearLateStopConfirmations();
-    this._unconfirmedProviderStop = false;
-    this._locallyCancelledActivityGenerations.clear();
-    this._currentActivityGenerationLocallyCancelled = false;
-    this._externalCompletionSettlementsToIgnore = 0;
-    this._externalCompletionGraceCancelsToIgnore = 0;
-    this._externalCompletionGraceCancelDispatchId = null;
-    this._cancelledProviderErrorsToIgnore = 0;
-    this.clearRecoverableRetryTimer();
-    this.cancelCapacityRetry(false);
-    this.clearPendingAuthorityRetryTimer();
-    this._pendingAuthorityRetryAttempts.clear();
-    this._recoverableDispatchRetries = 0;
-    this._recoverableRetryEntryIds = [];
-    if (this._pendingMessages.length > 0) {
-      if (options.preserveTransportQueue) {
-        logger.info(
-          { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
-          'transport runtime kill cleared local pending messages after preserving queue authority',
-        );
-      } else {
-        logger.warn(
-          { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
-          'transport runtime kill cleared pending messages',
-        );
-        try {
-          getTransportQueueStore().reset(this.sessionKey, 'user_clear');
-        } catch (err) {
-          logger.warn({ err, sessionKey: this.sessionKey }, 'transport queue sqlite reset failed during runtime kill');
+    this._pendingThreadRotation = false;
+    this._skipIdleSilenceWaitOnRetry = false;
+    const pendingCloseSid = this._pendingCloseOldSessionId;
+    this._pendingCloseOldSessionId = null;
+    try {
+      if (this._providerSessionId || pendingCloseSid) {
+        const sidToClose = this._providerSessionId ?? pendingCloseSid!;
+        if (options.detachProviderSession && this.provider.detachSession) {
+          await this.provider.detachSession(sidToClose);
+        } else {
+          await this.provider.endSession(sidToClose);
         }
       }
-      this._pendingVersion++;
+    } finally {
+      this._providerSessionId = null;
+      if (this._activeTurn) {
+        this._activeTurn.reject({ code: 'CANCELLED', message: 'Session killed', recoverable: false });
+      }
+      this.rollbackActiveSummarySyncReservation();
+      this._sending = false;
+      this._activeTurn = null;
+      this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
+        providerStarted: this._activeDispatchProviderStarted,
+        providerAccepted: this._activeDispatchProviderAccepted,
+        sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        reason: 'session_killed',
+      });
+      this._activeDispatchEntries = [];
+      this.closeOpenTools('cancelled', 'user_cancelled');
+      this.clearStalePendingCancelFallbackTimer();
+      this._activeDispatchCancelled = false;
+      this._activeDispatchProviderStarted = false;
+      this._activeDispatchProviderAccepted = false;
+      this._compactionObservedDispatch = null;
+      this._activeDispatchId = null;
+      this._activeDispatchStartedAt = 0;
+      this._unacknowledgedActiveAppends = [];
+      clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
+      this._activeDispatchStaleRecoveryStarted = false;
+      this._locallyCancelledDispatchIds.clear();
+      this._externalCancelIssuedDispatchIds.clear();
+      this._confirmingStopDispatchIds.clear();
+      this.clearLateStopConfirmations();
+      this._unconfirmedProviderStop = false;
+      this._locallyCancelledActivityGenerations.clear();
+      this._currentActivityGenerationLocallyCancelled = false;
+      this.clearInferredCompactionObservation();
+      this._externalCompletionSettlementsToIgnore = 0;
+      this._externalCompletionGraceCancelsToIgnore = 0;
+      this._externalCompletionGraceCancelDispatchId = null;
+      this._cancelledProviderErrorsToIgnore = 0;
+      this.clearRecoverableRetryTimer();
+      this.cancelCapacityRetry(false);
+      this.clearPendingAuthorityRetryTimer();
+      this._pendingAuthorityRetryAttempts.clear();
+      this._recoverableDispatchRetries = 0;
+      this._recoverableRetryEntryIds = [];
+      if (this._pendingMessages.length > 0) {
+        if (options.preserveTransportQueue) {
+          logger.info(
+            { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
+            'transport runtime kill cleared local pending messages after preserving queue authority',
+          );
+        } else {
+          logger.warn(
+            { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
+            'transport runtime kill cleared pending messages',
+          );
+          try {
+            const resetSnapshot = getTransportQueueStore().reset(this.sessionKey, 'user_clear');
+            timelineEmitter.emit(this.sessionKey, 'transport.queue.reset', {
+              type: 'transport.queue.reset',
+              sessionName: this.sessionKey,
+              queueEpoch: resetSnapshot.queueEpoch || 'ephemeral',
+              queueAuthorityId: resetSnapshot.queueAuthorityId || 'ephemeral',
+              pendingMessageVersion: resetSnapshot.pendingMessageVersion ?? this._pendingVersion,
+              resetReason: 'user_clear',
+            }, { source: 'daemon', confidence: 'high' });
+          } catch (err) {
+            logger.warn({ err, sessionKey: this.sessionKey }, 'transport queue sqlite reset failed during runtime kill');
+          }
+        }
+        this._pendingVersion++;
+      }
+      this._pendingMessages = [];
+      this.setStatus('idle');
+      // Per-session memory injection history is daemon-scoped to this session;
+      // a kill ends that scope. clear() is called on session.clear separately.
+      clearRecentInjectionHistory(this.sessionKey);
     }
-    this._pendingMessages = [];
-    this.setStatus('idle');
-    // Per-session memory injection history is daemon-scoped to this session;
-    // a kill ends that scope. clear() is called on session.clear separately.
-    clearRecentInjectionHistory(this.sessionKey);
   }
 
   getHistory(): AgentMessage[] { return [...this._history]; }
@@ -4440,6 +5665,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       'transport runtime sdk turn lost recovery failed',
     );
     this._sending = false;
+    this.clearInferredCompactionObservation();
     this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
     this._activeTurn?.reject(failure);
     this._activeTurn = null;
@@ -4479,6 +5705,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
     this.closeOpenTools('errored', 'provider_error');
     this._sending = false;
+    this.clearInferredCompactionObservation();
     this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
     this._activeTurn?.resolve();
     this._activeTurn = null;
@@ -4574,6 +5801,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       'transport runtime accepted sdk turn lost recovery; re-queueing original dispatch for safe replay',
     );
     this._sending = false;
+    this.clearInferredCompactionObservation();
     this.settleActiveDispatchHandoffs(this._activeDispatchEntries, { reason: 'safe_replay' });
     this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
     this._activeTurn.resolve();
@@ -4627,6 +5855,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
         ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
         ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
+        ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
         ...(entry.attachments?.length ? { attachmentRefs: entry.attachments } : {}),
         ...(entry.sharedActor ? { sharedActorEnvelope: entry.sharedActor } : {}),
         ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
@@ -4641,9 +5870,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
         ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
         ...(entry.commandMode ? { commandMode: true } : {}),
+        ...(entry.askAnswer ? { askAnswer: true } : {}),
+        ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+        ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
+        ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
       }),
+      ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }
         : {}),
@@ -4835,7 +6069,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
     this._pendingAuthorityRetryTimer = setTimeout(() => {
       this._pendingAuthorityRetryTimer = null;
-      if (!this._providerSessionId || this._pendingMessages.length === 0) return;
+      if ((!this._providerSessionId && !this._pendingThreadRotation) || this._pendingMessages.length === 0) return;
       if (this.hasActiveTurnWork()) {
         const hasAppendRetry = this._pendingMessages.some((entry) => (
           entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
@@ -4909,7 +6143,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   private runRecoverableRetryTick(): void {
     this._recoverableRetryTimer = null;
-    if (!this._providerSessionId || this._pendingMessages.length === 0) {
+    if ((!this._providerSessionId && !this._pendingThreadRotation) || this._pendingMessages.length === 0) {
       this._recoverableRetryEntryIds = [];
       return;
     }
@@ -4921,7 +6155,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     // just hit the same "busy" rejection. Keep waiting (rearm without counting a
     // failure) so the turn's completion drains the queue naturally; only force a
     // re-attempt once the provider has gone quiet (genuinely wedged).
-    if (Date.now() - this._lastProviderOutputAt < RECOVERABLE_DISPATCH_RETRY_MAX_MS) {
+    const skipSilenceWait = this._pendingThreadRotation || this._skipIdleSilenceWaitOnRetry;
+    this._skipIdleSilenceWaitOnRetry = false;
+    if (!skipSilenceWait && Date.now() - this._lastProviderOutputAt < RECOVERABLE_DISPATCH_RETRY_MAX_MS) {
       this.armRecoverableRetryTimer(RECOVERABLE_DISPATCH_RETRY_MAX_MS);
       return;
     }
@@ -4961,6 +6197,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   ): void {
     const dispatchId = ++this._nextDispatchId;
     this._activityGeneration++;
+    this.clearInferredCompactionObservation();
     this._lastCompletedTurn = null;
     this._currentActivityGenerationLocallyCancelled = false;
     this.closeOpenTools('abandoned', 'generation_rollover', { olderThanGeneration: this._activityGeneration });
@@ -4974,8 +6211,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._activeDispatchProviderStarted = false;
     this._activeDispatchProviderAccepted = false;
     this._activeDispatchHasSideEffectEvidence = false;
+    this._compactionObservedDispatch = null;
     this.retireExternalCompletionGrace();
     this._activeDispatchId = dispatchId;
+    clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
     this._activeDispatchStaleRecoveryStarted = false;
     this._activeDispatchEntries = (dispatchedEntries ?? [{
       clientMessageId: clientMessageId ?? randomUUID(),
@@ -4990,6 +6229,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const isCommandDispatch = this._activeDispatchEntries.length > 0
       && this._activeDispatchEntries.every((entry) => entry.commandMode === true);
     this.bindSdkTurnLostReplacementDispatch(dispatchId, this._activeDispatchEntries);
+    this.notifyTurnAdmitted();
 
     // Alias expansion (A′): the provider (and runtime history) receive the
     // agent-bound `providerText` while `message` — the ORIGINAL marker text —
@@ -5014,7 +6254,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (historyEntries.length > 0) {
       this._history.push({
         id: randomUUID(),
-        sessionId: this._providerSessionId!,
+        sessionId: this._providerSessionId ?? this._lastInitConfig?.sessionName ?? this.sessionKey,
         kind: 'text',
         role: 'user',
         content: historyEntries.map((entry) => entry.providerText ?? entry.text).join('\n\n'),
@@ -5031,7 +6271,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._lastInjectedSupervisionContractSignature = null;
     }
 
-    if (isSessionCompactCommandText(message)) {
+    if (isSessionCompactCommandText(message) && this.effectiveCompactCapability()?.execution !== 'unsupported') {
       timelineEmitter.emit(this.sessionKey, 'session.state', {
         state: SESSION_CONTROL_TIMELINE_STATE_COMPACTING,
         reason: SESSION_CONTROL_TIMELINE_REASON_USER_COMPACT,
@@ -5082,23 +6322,123 @@ export class TransportSessionRuntime implements SessionRuntime {
       // recall: both can contain recent summaries and both emit public
       // memory.context evidence after provider acceptance.
       const suppressMemoryContext = this.incognito || suppressTurnContext || isPrivateControlDispatch;
+      const daemonMemoryEnabled = isMemoryDaemonEnabled();
       // The toggle is re-read here, not only at bootstrap: a session whose
       // first-turn memory was assembled before injection was turned off must
       // still honor the switch without a restart. Managed Skills stay.
       const startupInjectionDisabled = !suppressMemoryContext
         && !this._startupMemoryInjected
         && !!this._contextNamespace
-        && !(await isMemoryInjectionEnabled(this._contextNamespace).catch(() => true));
-      const startupMemory = suppressMemoryContext ? null : startupInjectionDisabled
-        ? (await buildTransportStartupMemory(this._contextNamespace!, {
-          projectDir: this._projectDir,
-          managedSkillsOnly: true,
-        })) ?? null
-        : (this._startupMemory ?? (
-          !this._startupMemoryInjected && authority.authoritySource === 'processed_local' && this._contextNamespace
-            ? await buildTransportStartupMemory(this._contextNamespace, { projectDir: this._projectDir })
-            : null
-        ));
+        && (!daemonMemoryEnabled || !(await isMemoryInjectionEnabled(this._contextNamespace).catch(() => true)));
+      const canUseExistingSkillsOnlyStartup = isSkillsOnlyStartupArtifact(this._startupMemory)
+        && !this._managedSkillsStartupDelivered;
+      const rawStartupMemory = suppressMemoryContext ? null : startupInjectionDisabled
+        ? (canUseExistingSkillsOnlyStartup
+            ? this._startupMemory
+            : !this._managedSkillsStartupDelivered && this._contextNamespace
+              ? (await this.buildExactStartupMemory(this._contextNamespace, { managedSkillsOnly: true })) ?? null
+              : null)
+        : (this._startupMemory && !isSkillsOnlyStartupArtifact(this._startupMemory)
+            ? this._startupMemory
+            : (
+              !this._startupMemoryInjected && authority.authoritySource === 'processed_local' && this._contextNamespace
+                ? (await this.buildExactStartupMemory(this._contextNamespace)) ?? (
+                    canUseExistingSkillsOnlyStartup ? this._startupMemory : null
+                  )
+                : (canUseExistingSkillsOnlyStartup ? this._startupMemory : null)
+            ));
+      let {
+        startupMemory,
+        expectedCloudSkillDocsBinding,
+        pendingCloudSkillDocsCommit,
+        cloudDocsServerId,
+        requiresThreadRotation,
+        rotateAsShared,
+      } = await this.reconcileStartupCloudSkillDocsForTurn(rawStartupMemory, { suppressMemoryContext });
+      if (requiresThreadRotation) {
+        await this.rotateProviderThreadForAudienceIsolation({ markSharedHistory: rotateAsShared === true });
+        const rotatedRawStartup = suppressMemoryContext
+          ? null
+          : this._startupMemory
+            ?? (!this._startupMemoryInjected && authority.authoritySource === 'processed_local' && this._contextNamespace
+              ? (await this.buildExactStartupMemory(this._contextNamespace)) ?? null
+              : null);
+        const postRotate = await this.reconcileStartupCloudSkillDocsForTurn(rotatedRawStartup, { suppressMemoryContext });
+        startupMemory = postRotate.startupMemory;
+        expectedCloudSkillDocsBinding = postRotate.expectedCloudSkillDocsBinding;
+        pendingCloudSkillDocsCommit = postRotate.pendingCloudSkillDocsCommit;
+        cloudDocsServerId = postRotate.cloudDocsServerId;
+      }
+      let cloudDocsInvalidatedBeforeSend = false;
+      const capturedCloudDocsActorKey = pendingCloudSkillDocsCommit?.actorKey ?? null;
+      const capturedCloudDocsEpoch = pendingCloudSkillDocsCommit?.epoch
+        ?? expectedCloudSkillDocsBinding?.epoch
+        ?? startupMemory?.cloudSkillDocsBinding?.epoch;
+      const capturedCloudDocsVerifiedAt = pendingCloudSkillDocsCommit?.verifiedAt ?? null;
+      const checkCloudDocsBeforeSend = (): {
+        valid: boolean;
+        expectedBinding?: CloudSkillDocsBinding | null;
+        participantRestricted?: boolean;
+        historyInvalidated?: boolean;
+      } => {
+        const restricted = this.requiresSharedMachineAuthority();
+        if (suppressTurnContext || isPrivateControlDispatch || this.incognito) {
+          return {
+            valid: true,
+            ...(expectedCloudSkillDocsBinding !== undefined ? { expectedBinding: expectedCloudSkillDocsBinding } : {}),
+            participantRestricted: restricted,
+          };
+        }
+        const liveOrigin = this.getTurnOriginSummary();
+        const liveEpoch = cloudDocsServerId ? readCloudSkillDocsCacheEpoch(cloudDocsServerId) : undefined;
+        const threadHasHistory = !this.providerIsolatesCloudDocsHistory()
+          && (this._deliveredPrivateCloudSkillDocsInThread
+            || this._deliveredCloudSkillDocsHadNonEmpty
+            || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0));
+        if (!startupMemory?.cloudSkillDocsIndex) {
+          const historyState = this.evaluateActiveThreadCloudDocsHistoryValidity();
+          if (!historyState.valid) {
+            cloudDocsInvalidatedBeforeSend = true;
+            this._skipIdleSilenceWaitOnRetry = true;
+            return {
+              valid: false,
+              expectedBinding: null,
+              participantRestricted: restricted,
+              historyInvalidated: true,
+            };
+          }
+          return { valid: true, participantRestricted: restricted };
+        }
+        const liveBinding = buildExpectedCloudSkillDocsBinding(liveOrigin);
+        const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, cloudDocsServerId);
+        const actorMatches = Boolean(
+          expectedCloudSkillDocsBinding
+          && liveBinding
+          && liveBinding.actorKind === expectedCloudSkillDocsBinding.actorKind
+          && liveBinding.authorityDigest === expectedCloudSkillDocsBinding.authorityDigest
+          && (!capturedCloudDocsActorKey || liveActorKey === capturedCloudDocsActorKey),
+        );
+        const epochMatches = capturedCloudDocsEpoch == null || liveEpoch === undefined || liveEpoch === capturedCloudDocsEpoch;
+        const ttlMatches = capturedCloudDocsVerifiedAt == null
+          || (Date.now() - capturedCloudDocsVerifiedAt) < CLOUD_SKILL_DOCS_CACHE_TTL_MS;
+        if (!actorMatches || !epochMatches || !ttlMatches) {
+          cloudDocsInvalidatedBeforeSend = true;
+          if (threadHasHistory) {
+            this._skipIdleSilenceWaitOnRetry = true;
+          }
+          return {
+            valid: false,
+            expectedBinding: null,
+            participantRestricted: restricted,
+            historyInvalidated: threadHasHistory,
+          };
+        }
+        return {
+          valid: true,
+          expectedBinding: expectedCloudSkillDocsBinding,
+          participantRestricted: restricted,
+        };
+      };
       const memoryRecallResult = this.incognito || isPrivateControlDispatch
         ? { artifact: null }
         : suppressTurnContext
@@ -5183,13 +6523,18 @@ export class TransportSessionRuntime implements SessionRuntime {
           ? [`cwd: ${pairTurnCwd} (authoritative pair workspace — your shell tool still starts in the main checkout on each call; prefix every command with cd "${pairTurnCwd}" && ... or git -C "${pairTurnCwd}", and pass absolute paths under "${pairTurnCwd}" to file tools; never write in the main checkout)`, messagePreamble].filter(Boolean).join('\n')
           : messagePreamble,
         ...(pairTurnCwd && providerTakesTurnCwd ? { turnCwd: pairTurnCwd } : {}),
+        ...(this.requiresSharedMachineAuthority() ? { participantRestricted: true } : {}),
+        ...(expectedCloudSkillDocsBinding !== undefined ? { expectedCloudSkillDocsBinding } : {}),
         // Session-level system prompt, identity, and IM.codes contracts are invariant
         // across slash controls (/compact, /clear, /usage) and command-mode dispatches.
         // Message-side providers keep slash-control prompts byte-clean by skipping
         // prepending `sessionSystemText` when `userMessage` is a slash control.
         description: this._description,
         systemPrompt: this._systemPrompt,
-        identityPrompt: this._identityPrompt,
+        identityPrompt: this.resolveCurrentTurnIdentityPrompt(),
+        ...(this._identityHasPlainContract || this._identityPlainPrompt !== undefined
+          ? { plainIdentityPrompt: this._identityPlainPrompt ?? null }
+          : {}),
         suppressMcpMemorySearchGuidance: false,
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,
@@ -5219,8 +6564,19 @@ export class TransportSessionRuntime implements SessionRuntime {
             filePath: input.authoredContextFilePath,
           });
         },
-        sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id),
+        sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id, this.provider.getSessionRpcTimeoutMs?.()),
+        resolveIdentityBeforeSend: () => this.resolveCurrentTurnIdentityPrompt(),
+        resolveCloudSkillDocsBeforeSend: checkCloudDocsBeforeSend,
         onBeforeProviderSend: () => {
+          const cloudDocsGate = checkCloudDocsBeforeSend();
+          if (!cloudDocsGate.valid && cloudDocsGate.historyInvalidated) {
+            this._skipIdleSilenceWaitOnRetry = true;
+            throw {
+              code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+              message: 'Cloud Skill Docs persistent thread history invalidated before provider dispatch',
+              recoverable: true,
+            } satisfies ProviderError;
+          }
           // Context assembly/recall can await after FIFO admission. Invalidate
           // pre-pause automation at the actual provider boundary, preserving
           // ordinary entries of a mixed batch under their original ids.
@@ -5239,6 +6595,17 @@ export class TransportSessionRuntime implements SessionRuntime {
           }
           if (this.isDispatchLocallyCancelled(dispatchId)) {
             throw makeCancelledProviderError();
+          }
+          if (isSessionCompactCommandText(message)) {
+            const liveCompact = this.effectiveCompactCapability();
+            if (liveCompact?.execution === 'unsupported') {
+              const reason = liveCompact.reason?.trim();
+              throw {
+                code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+                message: reason || `${this.provider.id} does not support /compact`,
+                recoverable: false,
+              } satisfies ProviderError;
+            }
           }
           if (this._activeDispatchId === dispatchId) {
             this._activeDispatchProviderStarted = true;
@@ -5324,27 +6691,86 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
       this._preferenceContextInjectionAttempt = null;
       this._supervisionContractInjectionAttempt = null;
-      if (!this._startupMemoryInjected && dispatchResult.payload?.startupMemory) {
-        this._startupMemoryInjected = true;
-        recordSyncedSummaryFingerprints(
-          this.sessionKey,
-          recentSummaryFingerprintsFromItems(dispatchResult.payload.startupMemory.items),
-        );
-        // Emit the "Historical context · injected" timeline card at the
-        // same commit boundary as the persisted flag. Doing this here
-        // (instead of eagerly in `initialize`) guarantees restart-before-
-        // first-message never leaks an unbacked card — the card appears
-        // exactly once, for the turn that actually carried the preamble.
-        this.emitStartupMemoryContext(
-          dispatchResult.payload.startupMemory,
-          extractPreferenceContextTimelineItems(dispatchResult.payload.messagePreamble),
-        );
-        this._startupMemory = null;
-        // Notify session-manager so the flag is persisted to SessionRecord.
-        // Invoked synchronously — the callback just schedules an upsert and
-        // returns, so there's no ordering risk with the rest of this turn.
-        try { this._onStartupMemoryInjected?.(); } catch (err) {
-          logger.warn({ err, sessionKey: this.sessionKey }, 'onStartupMemoryInjected callback failed');
+      if (dispatchResult.disposition === 'sent' && dispatchResult.payload?.startupMemory) {
+        const acceptedStartup = dispatchResult.payload.startupMemory;
+        if (hasManagedSkillsInStartupArtifact(acceptedStartup)) {
+          this._managedSkillsStartupDelivered = true;
+        }
+        if (
+          !cloudDocsInvalidatedBeforeSend
+          && hasCloudSkillDocsInStartupArtifact(acceptedStartup)
+        ) {
+          if (pendingCloudSkillDocsCommit?.privateInThread) {
+            this._deliveredPrivateCloudSkillDocsInThread = true;
+          }
+          if (pendingCloudSkillDocsCommit?.threadScope) {
+            this._threadCloudSkillDocsScope = pendingCloudSkillDocsCommit.threadScope;
+          }
+          this._cloudSkillDocsStartupDelivered = true;
+          const acceptedServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+          const acceptedTurnOrigin = this.getTurnOriginSummary();
+          const acceptedActorKey = pendingCloudSkillDocsCommit?.actorKey
+            ?? this.resolveCanonicalCloudSkillActorKey(acceptedTurnOrigin, acceptedServerId);
+          const acceptedIsEmpty = acceptedStartup.cloudSkillDocsIndex!.docs.length === 0
+            && acceptedStartup.cloudSkillDocsIndex!.foldedFolders.length === 0;
+          const acceptedText = acceptedIsEmpty
+            ? ''
+            : buildStartupCloudSkillDocsText(acceptedStartup.cloudSkillDocsIndex!);
+          const acceptedEpoch = pendingCloudSkillDocsCommit?.epoch
+            ?? acceptedStartup.cloudSkillDocsBinding?.epoch
+            ?? (acceptedServerId ? readCloudSkillDocsCacheEpoch(acceptedServerId) : null);
+          const acceptedVerifiedAt = pendingCloudSkillDocsCommit?.verifiedAt ?? Date.now();
+          const acceptedFingerprint = pendingCloudSkillDocsCommit?.fingerprint
+            ?? (acceptedActorKey ? computeCloudSkillDocsFingerprint(acceptedActorKey, acceptedText, acceptedIsEmpty) : null);
+          const acceptedHadNonEmpty = pendingCloudSkillDocsCommit?.hadNonEmpty ?? !acceptedIsEmpty;
+          this._deliveredCloudSkillDocsEpoch = acceptedEpoch;
+          this._deliveredCloudSkillDocsFingerprint = acceptedFingerprint;
+          this._deliveredCloudSkillDocsLastVerifiedAt = acceptedVerifiedAt;
+          this._deliveredCloudSkillDocsActorKey = acceptedActorKey;
+          this._deliveredCloudSkillDocsHadNonEmpty = acceptedHadNonEmpty;
+          this._deliveredCloudSkillDocsLegacyFallback = null;
+          if (acceptedActorKey) {
+            if (this._deliveredCloudSkillDocsByActor.size >= 16 && !this._deliveredCloudSkillDocsByActor.has(acceptedActorKey)) {
+              const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
+              if (oldest !== undefined) this._deliveredCloudSkillDocsByActor.delete(oldest);
+            }
+            this._deliveredCloudSkillDocsByActor.set(acceptedActorKey, {
+              fingerprint: acceptedFingerprint,
+              epoch: acceptedEpoch,
+              lastVerifiedAt: acceptedVerifiedAt,
+              hadNonEmpty: acceptedHadNonEmpty,
+            });
+          }
+          this.persistCloudSkillDocsState();
+        }
+        if (isSkillsOnlyStartupArtifact(acceptedStartup)) {
+          // Delivering Managed Skills / Cloud Skill Docs while memory
+          // injection/daemon is disabled must not consume the one-shot
+          // regular startup-memory flag so enabling memory later still injects
+          // regular startup memory once.
+          this._startupMemory = null;
+        } else if (!this._startupMemoryInjected) {
+          this._startupMemoryInjected = true;
+          recordSyncedSummaryFingerprints(
+            this.sessionKey,
+            recentSummaryFingerprintsFromItems(acceptedStartup.items),
+          );
+          // Emit the "Historical context · injected" timeline card at the
+          // same commit boundary as the persisted flag. Doing this here
+          // (instead of eagerly in `initialize`) guarantees restart-before-
+          // first-message never leaks an unbacked card — the card appears
+          // exactly once, for the turn that actually carried the preamble.
+          this.emitStartupMemoryContext(
+            acceptedStartup,
+            extractPreferenceContextTimelineItems(dispatchResult.payload.messagePreamble),
+          );
+          this._startupMemory = null;
+          // Notify session-manager so the flag is persisted to SessionRecord.
+          // Invoked synchronously — the callback just schedules an upsert and
+          // returns, so there's no ordering risk with the rest of this turn.
+          try { this._onStartupMemoryInjected?.(); } catch (err) {
+            logger.warn({ err, sessionKey: this.sessionKey }, 'onStartupMemoryInjected callback failed');
+          }
         }
       }
     })()
@@ -5543,8 +6969,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             this.setStatus('error');
             return;
           }
-          this.releaseDispatchHandoffs(this._activeDispatchEntries);
+          const abandonedEntries = this._activeDispatchEntries;
           this._activeDispatchEntries = [];
+          this.settleAbandonedActiveDispatchEntries(abandonedEntries, `provider_error:${providerError.code}`, {
+            preserveForRecovery: this.isPreservablePreAcceptanceError(providerError),
+            dropReason: providerError.code === PROVIDER_ERROR_CODES.CANCELLED ? 'user_cleared' : 'expired',
+          });
           if (this._drainPending()) return;
           // Cancellation → idle (the user stopped). Recoverable budget exhausted
           // → error (we tried and could not deliver).
@@ -5553,11 +6983,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         this.setStatus('error');
         // Preserve the in-flight payload through the synchronous status
-        // listener above so a genuine CONNECTION_LOST can be copied to the
-        // resend queue, then clear runtime-local active state. Ordinary
-        // dispatch failures must not leave `hasActiveTurnWork()` true forever.
-        this.releaseDispatchHandoffs(this._activeDispatchEntries);
+        // listener above so a genuine CONNECTION_LOST / stuck-busy can be
+        // copied to the resend queue, then fail any remaining unowned entries
+        // and clear runtime-local active state so callers/cron cannot hang.
+        const abandonedEntries = this._activeDispatchEntries;
         this._activeDispatchEntries = [];
+        this.settleAbandonedActiveDispatchEntries(abandonedEntries, `provider_error:${providerError.code}`, {
+          preserveForRecovery: this.isPreservablePreAcceptanceError(providerError),
+        });
         // The failed message itself is not retried here — the provider is
         // likely broken for this specific turn — but the queue is
         // SESSION-level, not bound to this one turn: anything queued behind
@@ -5758,14 +7191,43 @@ export class TransportSessionRuntime implements SessionRuntime {
    * session identity, runtime instructions), preference context, and the
    * bodies of registered system contracts that later messages reference by id.
    */
-  private reinjectAfterCompaction(): void {
+  private clearCloudSkillDocsDeliveryState(): void {
+    this._cloudSkillDocsStartupDelivered = false;
+    this._deliveredCloudSkillDocsFingerprint = null;
+    this._deliveredCloudSkillDocsEpoch = null;
+    this._deliveredCloudSkillDocsLastVerifiedAt = null;
+    this._deliveredCloudSkillDocsActorKey = null;
+    this._deliveredCloudSkillDocsHadNonEmpty = false;
+    this._deliveredCloudSkillDocsByActor.clear();
+    this._deliveredCloudSkillDocsLegacyFallback = null;
+    if (this._startupMemory && (this._startupMemory.cloudSkillDocsIndex || this._startupMemory.cloudSkillDocsBinding)) {
+      this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
+    }
+    try { this._onCloudSkillDocsStartupCleared?.({ preserveSharedHistory: true }); } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupCleared callback failed');
+    }
+  }
+
+  private reinjectAfterCompaction(reason: 'compaction' | 'session_text' = 'compaction'): void {
     this._lastInjectedPreferenceContextSignature = null;
     this._lastInjectedSupervisionContractSignature = null;
+    this._preferenceContextInjectionAttempt = null;
+    this._supervisionContractInjectionAttempt = null;
+    if (reason === 'compaction') {
+      this.clearCloudSkillDocsDeliveryState();
+    }
     // Codex resumes the SAME thread with fresh baseInstructions; message-side
     // adapters clear their "already injected" marker.
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
     this._brainContractRegisteredVariant = null;
     this._registeredSystemContractSignatures.clear();
+  }
+
+  private effectiveCompactCapability(): ProviderCapabilities['compact'] {
+    const sessionCaps = this._providerSessionId
+      ? this.provider.getSessionCapabilities?.(this._providerSessionId)
+      : undefined;
+    return sessionCaps?.compact ?? this.provider.capabilities.compact;
   }
 
   /**
@@ -5783,7 +7245,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    */
   private maybeAutoCompact(completed: AgentMessage): void {
     if (!IMCODES_AUTOMATIC_COMPACTION_ENABLED) return;
-    const compact = this.provider.capabilities.compact;
+    const compact = this.effectiveCompactCapability();
     if (compact?.execution === 'unsupported' || !compact?.verified || !compact.reassertsSessionSystemText) return;
     if (this._status !== 'idle' || this._pendingMessages.length > 0) return;
     const usage = completed.metadata?.usage as {
@@ -5817,7 +7279,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   private _drainPending(selectedIds?: ReadonlySet<string>): boolean {
     if (this._stopQueueBarrier || this._unconfirmedProviderStop) return false;
-    if (this._pendingMessages.length === 0 || !this._providerSessionId) return false;
+    if (this._pendingMessages.length === 0 || (!this._providerSessionId && !this._pendingThreadRotation)) return false;
     // Durable rows can outlive the scheduler decision that created them. Re-run
     // the daemon authority predicate at the final delivery edge; rejected rows
     // are removed before any provider turn can observe them.
@@ -5840,6 +7302,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (selectedIds) {
       authorizedIds = new Set(this._pendingMessages.filter((entry) => selectedIds.has(entry.clientMessageId)
         && (!authorizedIds || authorizedIds.has(entry.clientMessageId))).map((entry) => entry.clientMessageId));
+      if (authorizedIds.size === 0) return false;
     }
     const activity = this.getActivitySnapshot();
     if (activity.blockingWorkCount > 0) {
@@ -5883,11 +7346,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       } else {
         // The user removed the whole retried turn during backoff. Its timer no
-        // longer owns the queue; drain every currently authorized ordinary
-        // entry while leaving transient supervision rows durable in place.
-        messages = authorizedIds
+        // longer owns the queue; drain the next target-consistent batch while
+        // preserving target-machine boundaries across queued entries.
+        messages = takeDrainBatch(authorizedIds
           ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-          : [...this._pendingMessages];
+          : [...this._pendingMessages]);
         const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
         this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
       }
@@ -5898,6 +7361,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
       this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
     }
+    if (messages.length === 0) return false;
     for (const entry of messages) this._pendingAuthorityRetryAttempts.delete(entry.clientMessageId);
     // A pending row is leased before it leaves the runtime FIFO.  Finalizing it
     // here used to create a delivery tombstone before provider.send() had even
@@ -5945,7 +7409,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // `_pendingMessages` already spliced empty — runtime stuck forever,
     // user-visible as bug 2 "bot stays asleep".
     try {
-      this._onDrain?.(timelineMessages.map(publicPendingEntry), merged, messages.length, drainMetadata);
+      this._onDrain?.(timelineMessages.map(drainPendingEntry), merged, messages.length, drainMetadata);
     } catch (err) {
       logger.warn(
         { err, providerSessionId: this._providerSessionId, count: messages.length },
@@ -5975,6 +7439,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: 'sync_dispatch_prologue_failure',
       });
       this._sending = false;
@@ -6045,13 +7510,38 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._externalCompletionGraceCancelDispatchId = null;
   }
 
+  private clearInferredCompactionObservation(): void {
+    if (this._compactionObservedDispatch?.outcome !== 'committed') {
+      this._compactionObservedDispatch = null;
+    }
+  }
+
+  private consumeCompactionObservedForActiveDispatch(): boolean {
+    const observed = this._compactionObservedDispatch;
+    if (!observed) return false;
+    const matches = observed.dispatchId === this._activeDispatchId
+      && observed.generation === this._activityGeneration;
+    this._compactionObservedDispatch = null;
+    return matches;
+  }
+
   /** Clear active dispatch ownership and retire any external-completion grace bound to it. */
   private clearActiveDispatchOwner(dispatchId: number | null = this._activeDispatchId): void {
     this.retireExternalCompletionGrace(dispatchId);
+    const targetDispatchId = dispatchId ?? this._activeDispatchId;
+    if (this._compactionObservedDispatch?.dispatchId === targetDispatchId) {
+      const committedBeforeSettle = this._compactionObservedDispatch.outcome === 'committed'
+        && this._compactionObservedDispatch.generation === this._activityGeneration;
+      this._compactionObservedDispatch = null;
+      if (committedBeforeSettle) {
+        this.reinjectAfterCompaction();
+      }
+    }
     if (dispatchId === null || this._activeDispatchId === dispatchId) {
       this._activeDispatchId = null;
       this._activeDispatchStartedAt = 0;
       this._unacknowledgedActiveAppends = [];
+      clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
     }
   }
 
@@ -6064,6 +7554,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       return;
     }
     this.markCurrentActivityGenerationLocallyCancelled();
+    this.clearInferredCompactionObservation();
     if (!this._activeTurn && !this._sending) {
       this.rollbackActiveSummarySyncReservation(dispatchId ?? undefined);
       this.closeOpenTools('cancelled', 'user_cancelled');
@@ -6072,6 +7563,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
+        dropReason: 'user_cleared',
         reason: 'user_cancelled_stale',
       });
       this._activeDispatchEntries = [];
@@ -6090,6 +7583,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerStarted: this._activeDispatchProviderStarted,
       providerAccepted: this._activeDispatchProviderAccepted,
       sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+      abandonIfUnaccepted: true,
+      dropReason: 'user_cleared',
       reason: 'user_cancelled',
     });
     this._sending = false;
@@ -6113,7 +7608,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const seen = new Set<string>();
     const parts: string[] = [];
     let lastSupervisionContractBlock: string | undefined;
-    const isControlMessage = userMessage?.trim().startsWith('/') === true;
+    const isControlMessage = isSlashControlCommandText(userMessage);
     if (userMessage && shouldResetTransportPreferenceContextForSessionControl(userMessage)) {
       // The compact control command must stay raw, and the next real turn
       // should re-seed stable preferences because the provider may have
@@ -6134,7 +7629,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (extracted.blocks.length > 0) {
         lastSupervisionContractBlock = extracted.blocks.at(-1);
       }
-      const retained = extracted.withoutBlocks;
+      const retained = isControlMessage
+        ? stripTargetMachinePreambles(extracted.withoutBlocks)
+        : extracted.withoutBlocks;
       if (!retained || seen.has(retained)) continue;
       seen.add(retained);
       parts.push(retained);
@@ -6188,7 +7685,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     const timeoutMs = options?.timeoutMs ?? getTransportContextBudgetMs();
     let bootstrapPromise: Promise<TransportContextBootstrap>;
     try {
-      bootstrapPromise = this._deferredContextBootstrap ?? Promise.resolve(this._contextBootstrapResolver());
+      bootstrapPromise = this._deferredContextBootstrap ?? Promise.resolve(this._contextBootstrapResolver({
+        cloudSkillDocsAlreadyDelivered: this._cloudSkillDocsStartupDelivered,
+        startupMemoryAlreadyInjected: this._startupMemoryInjected,
+      }));
     } catch (err) {
       incrementCounter('transport.context.bootstrap_failed', { phase });
       logger.warn({ err, sessionKey: this.sessionKey, phase }, 'transport context bootstrap failed before dispatch; continuing with existing context');
@@ -6216,6 +7716,949 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  private providerIsolatesCloudDocsHistory(): boolean {
+    return this.provider.capabilities?.actorHistoryIsolation === true
+      || this.provider.capabilities?.multiTurn === false;
+  }
+
+  private resolveCanonicalCloudSkillActorKey(
+    turnOrigin: SdkTurnOriginSummary,
+    currentServerId: string,
+  ): string | null {
+    const sessionScope = this._skillSessionId ?? this.sessionKey;
+    if (turnOrigin.state === 'mixed') return null;
+    if (turnOrigin.state === 'participant') {
+      const actorId = turnOrigin.actorUserId?.trim();
+      if (!actorId) return null;
+      return `participant:${actorId}:${currentServerId}:${sessionScope}`;
+    }
+    return `owner:${this._trustedOwnerId?.trim() || 'owner'}:${currentServerId}:${sessionScope}`;
+  }
+
+  private persistCloudSkillDocsState(): void {
+    const actorStates: Record<string, CloudSkillDocsActorDeliveryState> = {};
+    for (const [k, v] of this._deliveredCloudSkillDocsByActor.entries()) {
+      actorStates[k] = {
+        fingerprint: v.fingerprint,
+        epoch: v.epoch,
+        lastVerifiedAt: v.lastVerifiedAt,
+        ...(v.hadNonEmpty !== undefined ? { hadNonEmpty: v.hadNonEmpty } : {}),
+        ...(v.needsReplacement ? { needsReplacement: true } : {}),
+      };
+    }
+    try {
+      this._onCloudSkillDocsStartupDelivered?.({
+        epoch: this._deliveredCloudSkillDocsEpoch,
+        fingerprint: this._deliveredCloudSkillDocsFingerprint,
+        lastVerifiedAt: this._deliveredCloudSkillDocsLastVerifiedAt,
+        actorKey: this._deliveredCloudSkillDocsActorKey,
+        hadNonEmpty: this._deliveredCloudSkillDocsHadNonEmpty,
+        actorStates: Object.keys(actorStates).length > 0 ? actorStates : undefined,
+        ...(this._hasNonOwnerTurnInThread ? { sharedHistory: true } : {}),
+        ...(this._deliveredPrivateCloudSkillDocsInThread ? { privateInThread: true } : {}),
+        ...(this._threadCloudSkillDocsScope ? { threadScope: this._threadCloudSkillDocsScope } : {}),
+      });
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
+    }
+  }
+
+  private resolveEntryCloudSkillActorKey(entry: PendingTransportMessage, serverId: string): string | null {
+    const sessionScope = this._skillSessionId ?? this.sessionKey;
+    if (entry.sharedActor?.effectiveActorRole === 'participant') {
+      const actorId = entry.sharedActor.actorUserId?.trim();
+      if (!actorId) return null;
+      return `participant:${actorId}:${serverId}:${sessionScope}`;
+    }
+    return `owner:${this._trustedOwnerId?.trim() || 'owner'}:${serverId}:${sessionScope}`;
+  }
+
+  private evaluateActiveThreadCloudDocsHistoryValidity(
+    entries?: readonly PendingTransportMessage[],
+  ): { valid: boolean; reason?: string } {
+    if (this._pendingThreadRotation) {
+      return { valid: false, reason: 'pending_thread_rotation' };
+    }
+    if (this.providerIsolatesCloudDocsHistory()) {
+      return { valid: true };
+    }
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const liveEpoch = serverId ? readCloudSkillDocsCacheEpoch(serverId) : undefined;
+    const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'actor_private';
+    const hasAnyDocsInThread = hasPrivateInThread
+      || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+      || this._deliveredCloudSkillDocsHadNonEmpty;
+    if (hasAnyDocsInThread && this._threadCloudSkillDocsScope?.audienceDigest === 'fail_closed') {
+      return { valid: false, reason: 'fail_closed_scope' };
+    }
+    const hasNonControlEntries = !entries
+      || entries.some((entry) => !entry.peerAudit && !entry.delegationReply && !entry.commandMode);
+    if (hasAnyDocsInThread && hasNonControlEntries && this.getTurnOriginSummary().state === 'mixed') {
+      return { valid: false, reason: 'mixed_turn_origin' };
+    }
+    if (
+      hasAnyDocsInThread
+      && this._deliveredCloudSkillDocsEpoch !== null
+      && liveEpoch !== undefined
+      && liveEpoch !== this._deliveredCloudSkillDocsEpoch
+    ) {
+      return { valid: false, reason: 'epoch_invalidated' };
+    }
+
+    const now = Date.now();
+    const isSharedThread = this._hasNonOwnerTurnInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'shared_common';
+    const checkActorState = (actorKey: string | null, isParticipant: boolean): { valid: boolean; reason?: string } => {
+      if (!hasAnyDocsInThread) return { valid: true };
+      if (isParticipant && (hasPrivateInThread || !this._hasNonOwnerTurnInThread)) {
+        return { valid: false, reason: 'participant_requires_shared_rotation' };
+      }
+      const actorState = (actorKey ? this._deliveredCloudSkillDocsByActor.get(actorKey) : undefined)
+        ?? (!isParticipant && this._deliveredCloudSkillDocsByActor.size === 0
+          ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
+          : undefined);
+      if (isSharedThread || isParticipant) {
+        if (!actorState) {
+          return { valid: false, reason: 'missing_actor_verification' };
+        }
+        if (liveEpoch !== undefined && actorState.epoch !== liveEpoch) {
+          return { valid: false, reason: 'actor_epoch_mismatch' };
+        }
+        if (
+          actorState.lastVerifiedAt === null
+          || (now - actorState.lastVerifiedAt) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS
+        ) {
+          return { valid: false, reason: 'actor_ttl_expired' };
+        }
+      } else if (actorState) {
+        if (liveEpoch !== undefined && actorState.epoch !== liveEpoch) {
+          return { valid: false, reason: 'owner_epoch_mismatch' };
+        }
+        if (
+          actorState.lastVerifiedAt === null
+          || (now - actorState.lastVerifiedAt) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS
+        ) {
+          return { valid: false, reason: 'owner_ttl_expired' };
+        }
+      }
+      return { valid: true };
+    };
+
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.peerAudit || entry.delegationReply || entry.commandMode) continue;
+        const isParticipant = entry.sharedActor?.effectiveActorRole === 'participant';
+        const res = checkActorState(this.resolveEntryCloudSkillActorKey(entry, serverId), isParticipant);
+        if (!res.valid) return res;
+      }
+      return { valid: true };
+    }
+
+    const liveOrigin = this.getTurnOriginSummary();
+    const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, serverId);
+    return checkActorState(liveActorKey, liveOrigin.state === 'participant');
+  }
+
+  private activeTurnTargetMachineKey(): string | null {
+    if (this._activeDispatchEntries.length === 0) return null;
+    return pendingTargetMachineKey(this._activeDispatchEntries[0]);
+  }
+
+  private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
+    if (this.hasPendingAskQuestion() && !entries.every((entry) => entry.askAnswer === true)) {
+      return false;
+    }
+    if (entries.some((entry) => entry.askQuestionBlocked === true)) {
+      return false;
+    }
+    const activeTarget = this.activeTurnTargetMachineKey();
+    if (entries.some((entry) => entry.askAnswer !== true && pendingTargetMachineKey(entry) !== activeTarget)) {
+      return false;
+    }
+    return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;
+  }
+
+  private readonly _cloudDocsAppendRevalInflight = new Map<string, Promise<void>>();
+
+  private matchesActiveTurnSnapshot(snapshot: {
+    providerSessionId: string | null;
+    activeDispatchId: number | null;
+    activeTurn: unknown;
+    activityGeneration: number;
+  }): boolean {
+    return this.hasActiveTurnWork()
+      && this._providerSessionId === snapshot.providerSessionId
+      && this._activeDispatchId === snapshot.activeDispatchId
+      && this._activeTurn === snapshot.activeTurn
+      && this._activityGeneration === snapshot.activityGeneration;
+  }
+
+  private hasRevokedCloudSkillDocItemsForActiveAppend(
+    nextIndex: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders'>,
+  ): boolean {
+    const prevScope = this._threadCloudSkillDocsScope;
+    const nextItemSet = new Set(collectCloudSkillDocScopeItemIds(nextIndex));
+    if (prevScope && prevScope.itemIds.length > 0) {
+      for (const prevId of prevScope.itemIds) {
+        if (!nextItemSet.has(prevId)) return true;
+      }
+      return false;
+    }
+    return !prevScope && this._deliveredCloudSkillDocsHadNonEmpty && nextItemSet.size === 0;
+  }
+
+  /**
+   * Synchronously collects only non-control actors whose Cloud Skill Docs validity
+   * failed for refreshable cache reasons (TTL expiry or epoch bump), avoiding any
+   * async microtask yield on healthy/cached active-turn appends.
+   */
+  private collectCloudDocsActorsNeedingAppendRevalidation(
+    selected: readonly PendingTransportMessage[],
+  ): Map<
+    string,
+    {
+      entry: PendingTransportMessage;
+      isParticipant: boolean;
+      actorState: CloudSkillDocsActorDeliveryState;
+      turnOrigin: SdkTurnOriginSummary;
+    }
+  > {
+    const actorsToRefresh = new Map<
+      string,
+      {
+        entry: PendingTransportMessage;
+        isParticipant: boolean;
+        actorState: CloudSkillDocsActorDeliveryState;
+        turnOrigin: SdkTurnOriginSummary;
+      }
+    >();
+    if (this._pendingThreadRotation || this.providerIsolatesCloudDocsHistory()) {
+      return actorsToRefresh;
+    }
+
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'actor_private';
+    const hasAnyDocsInThread = hasPrivateInThread
+      || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+      || this._deliveredCloudSkillDocsHadNonEmpty;
+    if (!hasAnyDocsInThread || this._threadCloudSkillDocsScope?.audienceDigest === 'fail_closed') {
+      return actorsToRefresh;
+    }
+
+    const refreshableReasons = new Set([
+      'owner_ttl_expired',
+      'actor_ttl_expired',
+      'epoch_invalidated',
+      'owner_epoch_mismatch',
+      'actor_epoch_mismatch',
+    ]);
+
+    for (const entry of selected) {
+      if (
+        entry.peerAudit
+        || entry.delegationReply
+        || entry.commandMode
+        || isDelegationUnsupportedControlText(entry.text)
+        || this.hasUnsupportedAppendAttachments(entry.attachments)
+      ) {
+        continue;
+      }
+      const validity = this.evaluateActiveThreadCloudDocsHistoryValidity([entry]);
+      if (validity.valid || !validity.reason || !refreshableReasons.has(validity.reason)) {
+        continue;
+      }
+      const isParticipant = entry.sharedActor?.effectiveActorRole === 'participant';
+      if (isParticipant && (hasPrivateInThread || !this._hasNonOwnerTurnInThread)) {
+        continue;
+      }
+      const actorKey = this.resolveEntryCloudSkillActorKey(entry, serverId);
+      if (!actorKey || actorsToRefresh.has(actorKey)) {
+        continue;
+      }
+      const actorState = this._deliveredCloudSkillDocsByActor.get(actorKey)
+        ?? (!isParticipant && this._deliveredCloudSkillDocsByActor.size === 0
+          ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
+          : undefined);
+      if (!actorState) {
+        continue;
+      }
+      const turnOrigin = summarizeSdkTurnOrigins([entry]);
+      if (turnOrigin.state === 'mixed') {
+        continue;
+      }
+      actorsToRefresh.set(actorKey, { entry, isParticipant, actorState, turnOrigin });
+    }
+    return actorsToRefresh;
+  }
+
+  /**
+   * Live-reverify stale Cloud Skill Docs (TTL expiry or epoch bump) before
+   * deferring active-turn appends, coalescing concurrent callers per actor/turn
+   * and preserving fail-closed invariants for isolation, revocation, and settle races.
+   */
+  private async revalidateCloudDocsActorsForAppend(
+    actorsToRefresh: Map<
+      string,
+      {
+        entry: PendingTransportMessage;
+        isParticipant: boolean;
+        actorState: CloudSkillDocsActorDeliveryState;
+        turnOrigin: SdkTurnOriginSummary;
+      }
+    >,
+    capturedTurnSnapshot: {
+      providerSessionId: string | null;
+      activeDispatchId: number | null;
+      activeTurn: unknown;
+      activityGeneration: number;
+    },
+  ): Promise<AppendQueuedMessagesResult | null> {
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'actor_private';
+    const hasAnyDocsInThread = hasPrivateInThread
+      || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+      || this._deliveredCloudSkillDocsHadNonEmpty;
+
+    for (const [actorKey, { isParticipant, actorState, turnOrigin }] of actorsToRefresh.entries()) {
+      const inflightKey = `${actorKey}::${capturedTurnSnapshot.providerSessionId ?? ''}::${capturedTurnSnapshot.activeDispatchId ?? ''}::${capturedTurnSnapshot.activityGeneration}`;
+      let inflight = this._cloudDocsAppendRevalInflight.get(inflightKey);
+      if (!inflight) {
+        const isSharedPersistentThread = this._hasNonOwnerTurnInThread
+          || isParticipant
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common';
+        inflight = (async () => {
+          const fresh = await fetchTurnScopedCloudSkillDocs({
+            sessionId: this._skillSessionId ?? this.sessionKey,
+            turnOrigin,
+            actorHistoryIsolated: false,
+            forceRefresh: actorState.needsReplacement === true,
+            timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
+          });
+
+          if (
+            this._pendingThreadRotation
+            || !this.matchesActiveTurnSnapshot(capturedTurnSnapshot)
+            || (hasAnyDocsInThread && this.getTurnOriginSummary().state === 'mixed')
+            || !fresh.index
+          ) {
+            return;
+          }
+          const currentEpochAfter = serverId ? readCloudSkillDocsCacheEpoch(serverId) : undefined;
+          if (
+            fresh.binding?.epoch !== undefined
+            && currentEpochAfter !== undefined
+            && fresh.binding.epoch !== currentEpochAfter
+          ) {
+            return;
+          }
+
+          const effectiveIndex = isSharedPersistentThread && fresh.index.visibility !== 'shared_common'
+            ? {
+                docs: [],
+                foldedFolders: [],
+                totalMatched: 0,
+                truncated: false,
+                visibility: 'shared_common' as const,
+                audienceDigest: 'fail_closed',
+              }
+            : fresh.index;
+
+          if (this.shouldRotateThreadForCloudSkillDocs({
+            providerIsolatesHistory: false,
+            isSharedPersistentThread,
+            nextIndex: effectiveIndex,
+            unverifiedAfterChange: false,
+          })) {
+            return;
+          }
+          if (this.hasRevokedCloudSkillDocItemsForActiveAppend(effectiveIndex)) {
+            return;
+          }
+
+          const verifiedAt = Date.now();
+          const nextEpoch = fresh.binding?.epoch ?? currentEpochAfter ?? actorState.epoch ?? null;
+          const isRawEmpty = effectiveIndex.docs.length === 0 && effectiveIndex.foldedFolders.length === 0;
+          const baseCatalogText = isRawEmpty ? '' : buildStartupCloudSkillDocsText(effectiveIndex);
+          const freshFingerprint = computeCloudSkillDocsFingerprint(actorKey, baseCatalogText, isRawEmpty);
+          const needsReplacement = freshFingerprint !== actorState.fingerprint;
+
+          if (this._deliveredCloudSkillDocsByActor.size >= 16 && !this._deliveredCloudSkillDocsByActor.has(actorKey)) {
+            const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
+            if (oldest !== undefined) this._deliveredCloudSkillDocsByActor.delete(oldest);
+          }
+          this._deliveredCloudSkillDocsByActor.set(actorKey, {
+            fingerprint: actorState.fingerprint,
+            epoch: nextEpoch,
+            lastVerifiedAt: verifiedAt,
+            ...(actorState.hadNonEmpty !== undefined ? { hadNonEmpty: actorState.hadNonEmpty } : {}),
+            ...(needsReplacement ? { needsReplacement: true } : {}),
+          });
+          this._deliveredCloudSkillDocsLegacyFallback = null;
+          if (this._deliveredCloudSkillDocsActorKey === null || this._deliveredCloudSkillDocsActorKey === actorKey) {
+            this._deliveredCloudSkillDocsActorKey = actorKey;
+            this._deliveredCloudSkillDocsFingerprint = actorState.fingerprint;
+          }
+          this._deliveredCloudSkillDocsEpoch = nextEpoch;
+          this._deliveredCloudSkillDocsLastVerifiedAt = verifiedAt;
+          if (this._threadCloudSkillDocsScope) {
+            this._threadCloudSkillDocsScope = {
+              ...(effectiveIndex.visibility
+                ? { visibility: effectiveIndex.visibility }
+                : this._threadCloudSkillDocsScope.visibility
+                  ? { visibility: this._threadCloudSkillDocsScope.visibility }
+                  : {}),
+              ...(effectiveIndex.audienceDigest
+                ? { audienceDigest: effectiveIndex.audienceDigest }
+                : this._threadCloudSkillDocsScope.audienceDigest
+                  ? { audienceDigest: this._threadCloudSkillDocsScope.audienceDigest }
+                  : {}),
+              itemIds: [...this._threadCloudSkillDocsScope.itemIds],
+            };
+          }
+          this.persistCloudSkillDocsState();
+        })().finally(() => {
+          if (this._cloudDocsAppendRevalInflight.get(inflightKey) === inflight) {
+            this._cloudDocsAppendRevalInflight.delete(inflightKey);
+          }
+        });
+        this._cloudDocsAppendRevalInflight.set(inflightKey, inflight);
+      }
+
+      await inflight;
+
+      if (this._pendingThreadRotation) {
+        return { status: 'deferred' };
+      }
+      if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+        return { status: 'stale' };
+      }
+    }
+
+    return null;
+  }
+
+  private shouldRotateThreadForCloudSkillDocs(params: {
+    providerIsolatesHistory: boolean;
+    isSharedPersistentThread: boolean;
+    nextIndex?: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders' | 'visibility' | 'audienceDigest'> | null;
+    unverifiedAfterChange?: boolean;
+  }): boolean {
+    if (params.providerIsolatesHistory) return false;
+    const prevScope = this._threadCloudSkillDocsScope;
+    const hasThreadDocs = this._deliveredPrivateCloudSkillDocsInThread
+      || this._deliveredCloudSkillDocsHadNonEmpty
+      || (prevScope !== null && prevScope.itemIds.length > 0);
+    if (!hasThreadDocs) return false;
+
+    if (this._deliveredPrivateCloudSkillDocsInThread && params.isSharedPersistentThread) {
+      return true;
+    }
+
+    // Regardless of single-owner vs shared thread, if this thread already holds
+    // prior Cloud Docs and re-verification fails (`!params.nextIndex`) after an
+    // epoch/TTL/audience invalidation (`unverifiedAfterChange`), rotate once to
+    // a clean thread instead of stalling ordinary turns in a retry loop.
+    if (!params.nextIndex) {
+      return params.unverifiedAfterChange === true;
+    }
+
+    const sharedContextActive = params.isSharedPersistentThread
+      || prevScope?.visibility === 'shared_common'
+      || params.nextIndex.visibility === 'shared_common';
+    if (!sharedContextActive) {
+      if (params.nextIndex.audienceDigest === 'fail_closed') return true;
+      if (
+        prevScope?.audienceDigest
+        && params.nextIndex.audienceDigest
+        && prevScope.audienceDigest !== params.nextIndex.audienceDigest
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (this._deliveredPrivateCloudSkillDocsInThread && params.nextIndex.visibility === 'shared_common') {
+      return true;
+    }
+    if (params.nextIndex.audienceDigest === 'fail_closed') {
+      return true;
+    }
+    if (
+      prevScope?.audienceDigest
+      && params.nextIndex.audienceDigest
+      && prevScope.audienceDigest !== params.nextIndex.audienceDigest
+    ) {
+      return true;
+    }
+    if (prevScope && prevScope.itemIds.length > 0) {
+      const nextItemSet = new Set(collectCloudSkillDocScopeItemIds(params.nextIndex));
+      for (const prevId of prevScope.itemIds) {
+        if (!nextItemSet.has(prevId)) return true;
+      }
+    } else if (!prevScope && this._deliveredCloudSkillDocsHadNonEmpty) {
+      return true;
+    }
+    return false;
+  }
+
+  private buildExactStartupMemory(
+    namespace: ContextNamespace,
+    options?: { managedSkillsOnly?: boolean },
+  ): Promise<TransportMemoryRecallArtifact | undefined> {
+    return buildTransportStartupMemory(namespace, {
+      projectDir: this._projectDir,
+      sessionId: this._skillSessionId ?? this.sessionKey,
+      providerId: this.provider.id,
+      serverId: this._serverId,
+      trustedOwnerId: this._trustedOwnerId,
+      turnOrigin: this.getTurnOriginSummary(),
+      includeManagedSkills: !this._managedSkillsStartupDelivered,
+      includeCloudSkillDocs: !this._cloudSkillDocsStartupDelivered,
+      actorHistoryIsolated: this.providerIsolatesCloudDocsHistory(),
+      ...(options?.managedSkillsOnly ? { managedSkillsOnly: true } : {}),
+    });
+  }
+
+  private async rotateProviderThreadForAudienceIsolation(options?: { markSharedHistory?: boolean }): Promise<void> {
+    const markShared = options?.markSharedHistory === true;
+    const baseConfig = this._lastInitConfig;
+    if (
+      !baseConfig
+      || !this.provider.createSession
+      || (!this.provider.endSession && (this._providerSessionId || this._pendingCloseOldSessionId))
+    ) {
+      throw {
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: 'Cannot isolate persistent thread history across shared audience transition',
+        recoverable: false,
+      } satisfies ProviderError;
+    }
+    this._pendingThreadRotation = true;
+    const oldSid = this._providerSessionId ?? this._pendingCloseOldSessionId;
+    if (this._providerSessionId) {
+      this._pendingCloseOldSessionId = this._providerSessionId;
+      this._providerSessionId = null;
+    }
+    const nextConfig: SessionConfig = {
+      ...baseConfig,
+      fresh: true,
+      resumeId: undefined,
+      cloudSkillDocsAlreadyDelivered: false,
+      cloudSkillDocsDeliveredActorKey: undefined,
+      cloudSkillDocsDeliveredFingerprint: undefined,
+      cloudSkillDocsDeliveredEpoch: undefined,
+      cloudSkillDocsLastVerifiedAt: undefined,
+      cloudSkillDocsDeliveredHadNonEmpty: undefined,
+      cloudSkillDocsActorStates: undefined,
+      cloudSkillDocsPrivateInThread: false,
+      cloudSkillDocsSharedHistory: markShared,
+      cloudSkillDocsThreadScope: undefined,
+    };
+    if (oldSid && this.provider.endSession) {
+      try {
+        await this.provider.endSession(oldSid);
+        this._pendingCloseOldSessionId = null;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this._skipIdleSilenceWaitOnRetry = true;
+        logger.warn({ err, sessionKey: this.sessionKey, oldSid }, 'Transient endSession failure during thread isolation rotation; keeping old thread retired for retry');
+        throw {
+          code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+          message: `Cannot close previous provider thread for isolation: ${detail}`,
+          recoverable: true,
+        } satisfies ProviderError;
+      }
+    }
+    this._initializingProviderSessionId = nextConfig.sessionName ?? this.sessionKey;
+    try {
+      const newSid = await this.provider.createSession(nextConfig);
+      this._providerSessionId = newSid;
+      this._pendingThreadRotation = false;
+      this._lastInitConfig = { ...nextConfig, fresh: false };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this._skipIdleSilenceWaitOnRetry = true;
+      logger.warn({ err, sessionKey: this.sessionKey }, 'Transient createSession failure during thread isolation rotation; scheduling recoverable retry');
+      throw {
+        code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+        message: `Cannot create fresh provider thread for isolation: ${detail}`,
+        recoverable: true,
+      } satisfies ProviderError;
+    } finally {
+      this._initializingProviderSessionId = null;
+    }
+    this._startupMemoryInjected = false;
+    this._hasNonOwnerTurnInThread = markShared;
+    this._deliveredPrivateCloudSkillDocsInThread = false;
+    this._threadCloudSkillDocsScope = null;
+    this._cloudSkillDocsStartupDelivered = false;
+    this._deliveredCloudSkillDocsFingerprint = null;
+    this._deliveredCloudSkillDocsEpoch = null;
+    this._deliveredCloudSkillDocsLastVerifiedAt = null;
+    this._deliveredCloudSkillDocsActorKey = null;
+    this._deliveredCloudSkillDocsHadNonEmpty = false;
+    this._deliveredCloudSkillDocsByActor.clear();
+    this._deliveredCloudSkillDocsLegacyFallback = null;
+    this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
+    this._lastInjectedPreferenceContextSignature = null;
+    this._lastInjectedSupervisionContractSignature = null;
+    this._preferenceContextInjectionAttempt = null;
+    this._supervisionContractInjectionAttempt = null;
+    this._registeredSystemContractSignatures.clear();
+    try {
+      this._onCloudSkillDocsStartupCleared?.({
+        preserveSharedHistory: false,
+        sharedHistory: markShared,
+        clearPrivateInThread: true,
+        clearThreadScope: true,
+        clearResumeIds: true,
+      });
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupCleared callback failed during thread rotation');
+    }
+  }
+
+  private async reconcileStartupCloudSkillDocsForTurn(
+    startupMemory: TransportMemoryRecallArtifact | null,
+    options: { suppressMemoryContext: boolean },
+  ): Promise<{
+    startupMemory: TransportMemoryRecallArtifact | null;
+    expectedCloudSkillDocsBinding: CloudSkillDocsBinding | null | undefined;
+    pendingCloudSkillDocsCommit: {
+      actorKey: string;
+      fingerprint: string | null;
+      epoch: string | null;
+      verifiedAt: number;
+      hadNonEmpty: boolean;
+      privateInThread?: boolean;
+      threadScope?: CloudSkillDocsThreadScope;
+    } | null;
+    cloudDocsServerId: string;
+    requiresThreadRotation?: boolean;
+    rotateAsShared?: boolean;
+  }> {
+    const turnOrigin = this.getTurnOriginSummary();
+    const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const providerIsolatesHistory = this.providerIsolatesCloudDocsHistory();
+    if (this._pendingThreadRotation) {
+      return {
+        startupMemory: startupMemory ? (stripUnauthorizedCloudSkillDocs(startupMemory) ?? null) : null,
+        expectedCloudSkillDocsBinding: buildExpectedCloudSkillDocsBinding(turnOrigin),
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
+        rotateAsShared: this._hasNonOwnerTurnInThread
+          || turnOrigin.state === 'participant'
+          || turnOrigin.state === 'mixed'
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common',
+      };
+    }
+    if (turnOrigin.state === 'participant' || turnOrigin.state === 'mixed') {
+      if (!this._hasNonOwnerTurnInThread) {
+        this._hasNonOwnerTurnInThread = true;
+        this.persistCloudSkillDocsState();
+      }
+      if (!providerIsolatesHistory && this._deliveredPrivateCloudSkillDocsInThread) {
+        return {
+          startupMemory: startupMemory ? (stripUnauthorizedCloudSkillDocs(startupMemory) ?? null) : null,
+          expectedCloudSkillDocsBinding: buildExpectedCloudSkillDocsBinding(turnOrigin),
+          pendingCloudSkillDocsCommit: null,
+          cloudDocsServerId: currentServerId,
+          requiresThreadRotation: true,
+        };
+      }
+    }
+    const expectedBinding = buildExpectedCloudSkillDocsBinding(turnOrigin);
+    if (options.suppressMemoryContext) {
+      return {
+        startupMemory: null,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    const currentEpoch = currentServerId ? readCloudSkillDocsCacheEpoch(currentServerId) : undefined;
+    const isSharedPersistentThread = !providerIsolatesHistory
+      && (this._hasNonOwnerTurnInThread || turnOrigin.state === 'participant' || turnOrigin.state === 'mixed');
+    const canonicalActorKey = this.resolveCanonicalCloudSkillActorKey(turnOrigin, currentServerId);
+    const actorEntry = canonicalActorKey
+      ? (this._deliveredCloudSkillDocsByActor.get(canonicalActorKey)
+          ?? ((turnOrigin.state === 'owner' || turnOrigin.state === 'none')
+              && this._deliveredCloudSkillDocsByActor.size === 0
+              ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
+              : undefined))
+      : undefined;
+    const actorDelivered = Boolean(actorEntry);
+    const deliveredEpochForActor = actorEntry?.epoch ?? null;
+    const deliveredFpForActor = actorEntry?.fingerprint ?? null;
+    const deliveredVerifiedAtForActor = actorEntry?.lastVerifiedAt ?? null;
+    const deliveredHadNonEmptyForActor = actorEntry?.hadNonEmpty === true;
+    const epochChanged = Boolean(
+      actorDelivered
+      && currentEpoch !== undefined
+      && currentEpoch !== deliveredEpochForActor,
+    );
+    const ttlExpired = Boolean(
+      actorDelivered
+      && (deliveredVerifiedAtForActor === null || (Date.now() - deliveredVerifiedAtForActor) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS),
+    );
+    const needsCloudSkillDocs = !actorDelivered || epochChanged || ttlExpired || actorEntry?.needsReplacement === true;
+    const existingBinding = startupMemory?.cloudSkillDocsBinding;
+    const bootstrapSharedSafe = !isSharedPersistentThread
+      || startupMemory?.cloudSkillDocsIndex?.visibility === 'shared_common';
+    if (
+      startupMemory?.cloudSkillDocsIndex
+      && this.shouldRotateThreadForCloudSkillDocs({
+        providerIsolatesHistory,
+        isSharedPersistentThread,
+        nextIndex: startupMemory.cloudSkillDocsIndex,
+        unverifiedAfterChange: false,
+      })
+    ) {
+      return {
+        startupMemory: startupMemory ? (stripUnauthorizedCloudSkillDocs(startupMemory) ?? null) : null,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
+        rotateAsShared: isSharedPersistentThread
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common'
+          || startupMemory.cloudSkillDocsIndex.visibility === 'shared_common',
+      };
+    }
+    const bindingMatches = !actorDelivered && bootstrapSharedSafe && Boolean(
+      startupMemory?.cloudSkillDocsIndex
+      && expectedBinding
+      && existingBinding
+      && existingBinding.actorKind === expectedBinding.actorKind
+      && existingBinding.authorityDigest === expectedBinding.authorityDigest
+      && (currentEpoch === undefined || existingBinding.epoch === undefined || existingBinding.epoch === currentEpoch),
+    );
+
+    if (bindingMatches && canonicalActorKey) {
+      const bootIndex = startupMemory!.cloudSkillDocsIndex!;
+      const bootIsEmpty = bootIndex.docs.length === 0 && bootIndex.foldedFolders.length === 0;
+      const bootText = bootIsEmpty ? '' : buildStartupCloudSkillDocsText(bootIndex);
+      const bootScopeIds = collectCloudSkillDocScopeItemIds(bootIndex);
+      const bootThreadScope: CloudSkillDocsThreadScope = {
+        ...(bootIndex.visibility ? { visibility: bootIndex.visibility } : {}),
+        ...(bootIndex.audienceDigest ? { audienceDigest: bootIndex.audienceDigest } : {}),
+        itemIds: bootScopeIds.length === 0
+          ? [...(this._threadCloudSkillDocsScope?.itemIds ?? [])]
+          : [...new Set([...(this._threadCloudSkillDocsScope?.itemIds ?? []), ...bootScopeIds])].sort(),
+      };
+      return {
+        startupMemory,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: {
+          actorKey: canonicalActorKey,
+          fingerprint: computeCloudSkillDocsFingerprint(canonicalActorKey, bootText, bootIsEmpty),
+          epoch: existingBinding?.epoch ?? currentEpoch ?? null,
+          verifiedAt: Date.now(),
+          hadNonEmpty: !bootIsEmpty,
+          privateInThread: !bootIsEmpty && bootIndex.visibility === 'actor_private',
+          threadScope: bootThreadScope,
+        },
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    let baseArtifact: TransportMemoryRecallArtifact | null = startupMemory;
+    if (startupMemory && (startupMemory.cloudSkillDocsIndex || startupMemory.cloudSkillDocsBinding || startupMemory.cloudSkillDocsReplacePrevious)) {
+      baseArtifact = stripUnauthorizedCloudSkillDocs(startupMemory) ?? null;
+      // If cached _startupMemory carried a stale epoch or already-delivered cloud docs, retire it so later turns do not reuse it.
+      if (this._startupMemory === startupMemory) {
+        this._startupMemory = baseArtifact;
+      }
+    }
+
+    if (
+      turnOrigin.state === 'mixed'
+      && this.shouldRotateThreadForCloudSkillDocs({
+        providerIsolatesHistory,
+        isSharedPersistentThread: true,
+        nextIndex: null,
+        unverifiedAfterChange: true,
+      })
+    ) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
+        rotateAsShared: true,
+      };
+    }
+
+    if (expectedBinding === null || !canonicalActorKey || !needsCloudSkillDocs) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: !needsCloudSkillDocs ? null : expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    const fresh = await fetchTurnScopedCloudSkillDocs({
+      sessionId: this._skillSessionId ?? this.sessionKey,
+      turnOrigin,
+      actorHistoryIsolated: providerIsolatesHistory,
+      forceRefresh: actorEntry?.needsReplacement === true || (isSharedPersistentThread && !actorDelivered),
+      timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
+    });
+    if (!fresh.index) {
+      if (this.shouldRotateThreadForCloudSkillDocs({
+        providerIsolatesHistory,
+        isSharedPersistentThread,
+        nextIndex: null,
+        unverifiedAfterChange: needsCloudSkillDocs,
+      })) {
+        return {
+          startupMemory: baseArtifact,
+          expectedCloudSkillDocsBinding: expectedBinding,
+          pendingCloudSkillDocsCommit: null,
+          cloudDocsServerId: currentServerId,
+          requiresThreadRotation: true,
+          rotateAsShared: isSharedPersistentThread
+            || this._threadCloudSkillDocsScope?.visibility === 'shared_common',
+        };
+      }
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: actorDelivered ? null : expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    const effectiveIndex = isSharedPersistentThread && fresh.index.visibility !== 'shared_common'
+      ? {
+          docs: [],
+          foldedFolders: [],
+          totalMatched: 0,
+          truncated: false,
+          visibility: 'shared_common' as const,
+          audienceDigest: 'fail_closed',
+        }
+      : fresh.index;
+    if (this.shouldRotateThreadForCloudSkillDocs({
+      providerIsolatesHistory,
+      isSharedPersistentThread,
+      nextIndex: effectiveIndex,
+      unverifiedAfterChange: false,
+    })) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
+        rotateAsShared: isSharedPersistentThread
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common'
+          || effectiveIndex.visibility === 'shared_common',
+      };
+    }
+
+    const verifiedAt = Date.now();
+    const isRawEmpty = effectiveIndex.docs.length === 0 && effectiveIndex.foldedFolders.length === 0;
+    const baseCatalogText = isRawEmpty ? '' : buildStartupCloudSkillDocsText(effectiveIndex);
+    const freshFingerprint = computeCloudSkillDocsFingerprint(canonicalActorKey, baseCatalogText, isRawEmpty);
+    const nextEpoch = fresh.binding?.epoch ?? currentEpoch ?? null;
+    const freshScopeIds = collectCloudSkillDocScopeItemIds(effectiveIndex);
+    const nextThreadScope: CloudSkillDocsThreadScope = {
+      ...(effectiveIndex.visibility ? { visibility: effectiveIndex.visibility } : {}),
+      ...(effectiveIndex.audienceDigest ? { audienceDigest: effectiveIndex.audienceDigest } : {}),
+      itemIds: freshScopeIds.length === 0
+        ? [...(this._threadCloudSkillDocsScope?.itemIds ?? [])]
+        : [...new Set([...(this._threadCloudSkillDocsScope?.itemIds ?? []), ...freshScopeIds])].sort(),
+    };
+
+    if (
+      (actorDelivered && freshFingerprint === deliveredFpForActor)
+      || (!actorDelivered && isRawEmpty)
+    ) {
+      const keptHadNonEmpty = isRawEmpty ? false : deliveredHadNonEmptyForActor;
+      this._cloudSkillDocsStartupDelivered = true;
+      this._deliveredCloudSkillDocsEpoch = nextEpoch;
+      this._deliveredCloudSkillDocsFingerprint = freshFingerprint;
+      this._deliveredCloudSkillDocsLastVerifiedAt = verifiedAt;
+      this._deliveredCloudSkillDocsActorKey = canonicalActorKey;
+      this._deliveredCloudSkillDocsHadNonEmpty = keptHadNonEmpty;
+      this._deliveredCloudSkillDocsLegacyFallback = null;
+      this._threadCloudSkillDocsScope = nextThreadScope;
+      if (this._deliveredCloudSkillDocsByActor.size >= 16 && !this._deliveredCloudSkillDocsByActor.has(canonicalActorKey)) {
+        const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
+        if (oldest !== undefined) this._deliveredCloudSkillDocsByActor.delete(oldest);
+      }
+      this._deliveredCloudSkillDocsByActor.set(canonicalActorKey, {
+        fingerprint: freshFingerprint,
+        epoch: nextEpoch,
+        lastVerifiedAt: verifiedAt,
+        hadNonEmpty: keptHadNonEmpty,
+      });
+      this.persistCloudSkillDocsState();
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: null,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    const replacePrevious = actorDelivered && deliveredHadNonEmptyForActor;
+    const freshText = buildStartupCloudSkillDocsText(effectiveIndex, { replacePrevious });
+    const pendingCommit = {
+      actorKey: canonicalActorKey,
+      fingerprint: freshFingerprint,
+      epoch: nextEpoch,
+      verifiedAt,
+      hadNonEmpty: !isRawEmpty,
+      privateInThread: !isRawEmpty && effectiveIndex.visibility === 'actor_private',
+      threadScope: nextThreadScope,
+    };
+
+    if (!baseArtifact) {
+      return {
+        startupMemory: {
+          reason: 'startup',
+          runtimeFamily: 'transport',
+          authoritySource: 'processed_local',
+          sourceKind: 'local_processed',
+          injectionSurface: 'message-preamble',
+          items: [],
+          startupBaseText: '',
+          injectedText: freshText,
+          managedSkillsOnly: true,
+          cloudSkillDocsIndex: effectiveIndex,
+          ...(replacePrevious ? { cloudSkillDocsReplacePrevious: true } : {}),
+          ...(fresh.binding ? { cloudSkillDocsBinding: fresh.binding } : {}),
+        },
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: pendingCommit,
+        cloudDocsServerId: currentServerId,
+      };
+    }
+
+    const baseText = baseArtifact.startupBaseText ?? baseArtifact.injectedText;
+    return {
+      startupMemory: {
+        ...baseArtifact,
+        startupBaseText: baseText,
+        cloudSkillDocsIndex: effectiveIndex,
+        ...(replacePrevious ? { cloudSkillDocsReplacePrevious: true } : {}),
+        ...(fresh.binding ? { cloudSkillDocsBinding: fresh.binding } : {}),
+        injectedText: [baseText, freshText].filter(Boolean).join('\n\n'),
+      },
+      expectedCloudSkillDocsBinding: expectedBinding,
+      pendingCloudSkillDocsCommit: pendingCommit,
+      cloudDocsServerId: currentServerId,
+    };
+  }
+
   private applyContextBootstrap(
     bootstrap: Partial<TransportContextBootstrap> & {
       namespace?: ContextNamespace;
@@ -6233,7 +8676,17 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._contextSharedPolicyOverride = bootstrap.sharedPolicyOverride;
     this._contextAuthoredContextLanguage = bootstrap.authoredContextLanguage;
     this._contextAuthoredContextFilePath = bootstrap.authoredContextFilePath;
-    if (!this._startupMemoryInjected) this._startupMemory = bootstrap.startupMemory ?? null;
+    if (!this._startupMemoryInjected) {
+      let nextStartup = bootstrap.startupMemory ?? null;
+      if (nextStartup && this._cloudSkillDocsStartupDelivered) {
+        nextStartup = stripUnauthorizedCloudSkillDocs(nextStartup) ?? null;
+      }
+      if (nextStartup && this._managedSkillsStartupDelivered && isSkillsOnlyStartupArtifact(nextStartup)) {
+        const hasUndeliveredCloudDocs = !this._cloudSkillDocsStartupDelivered && hasCloudSkillDocsInStartupArtifact(nextStartup);
+        nextStartup = hasUndeliveredCloudDocs ? nextStartup : null;
+      }
+      this._startupMemory = nextStartup;
+    }
     this._onSessionInfoChange?.({
       contextNamespace: this._contextNamespace,
       contextNamespaceDiagnostics: [...this._contextNamespaceDiagnostics],
@@ -6312,7 +8765,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.debug({ sessionKey: this.sessionKey }, 'transport message recall skipped: empty message');
       return { artifact: null };
     }
-    if (trimmed.startsWith('/')) {
+    if (isSlashControlCommandText(trimmed)) {
       logger.debug({ sessionKey: this.sessionKey }, 'transport message recall skipped: control message');
       return {
         artifact: null,
@@ -6322,6 +8775,10 @@ export class TransportSessionRuntime implements SessionRuntime {
           sourceKind: 'local_processed',
         }),
       };
+    }
+    if (!isMemoryDaemonEnabled()) {
+      logger.debug({ sessionKey: this.sessionKey }, 'transport message recall skipped: daemon memory disabled');
+      return { artifact: null };
     }
     if (this._contextNamespace && !(await isMemoryInjectionEnabled(this._contextNamespace).catch(() => true))) {
       return { artifact: null };

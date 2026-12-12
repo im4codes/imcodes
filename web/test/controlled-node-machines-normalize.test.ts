@@ -10,8 +10,24 @@ vi.mock('../src/api.js', async (importOriginal) => {
   };
 });
 
-import { daemonRemoteDesktopMachine, listAvailableExecutables, listControllableMachines, mintControlledNodeExecutableTicket } from '../src/api/machines.js';
-import { configureExpectedUserId } from '../src/api.js';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+} from '../../shared/controlled-node-abi.js';
+import {
+  daemonRemoteDesktopMachine,
+  listAvailableExecutables,
+  listControllableMachines,
+  listControlledNodeRemoteInstallLinks,
+  mintControlledNodeExecutableTicket,
+  mintControlledNodeInstallCommand,
+  mintControlledNodeRemoteInstallLink,
+  revokeControlledNodeRemoteInstallLink,
+  selectPreferredControlledNodeDownloadTargets,
+} from '../src/api/machines.js';
+import { configureExpectedUserId, downloadControlledNodeExecutable } from '../src/api.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_ID_MIN } from '../../shared/controlled-node-identity.js';
 import { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '../../shared/remote-desktop-access.js';
@@ -53,6 +69,13 @@ describe('controlled-node availability normalization', () => {
     expect(res.artifacts).toEqual([
       { os: 'win', arch: 'x64', filename: 'good.exe', sizeBytes: 1, sha256: VALID_SHA256 },
     ]);
+    expect('targetGroupReady' in res).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: false });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: true });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(true);
   });
 });
 
@@ -94,6 +117,24 @@ describe('controlled-node access-role normalization', () => {
     expect(await listControllableMachines()).toEqual([
       expect.objectContaining({ serverId: 'valid', nodeId: CONTROLLED_NODE_ID_MIN, refName: 'legacy-valid' }),
     ]);
+  });
+
+  it('preserves browser presence timestamps and safely omits malformed/legacy values', async () => {
+    apiFetch.mockResolvedValueOnce({ machines: withNodeIds([
+      { serverId: 'fresh', online: true, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 },
+      { serverId: 'offline', online: false, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 30 },
+      { serverId: 'invalid', online: true, boundAtMs: '10', onlineSinceMs: NaN, lastOfflineAtMs: Infinity },
+      { serverId: 'legacy', online: false },
+    ]) });
+    const [fresh, offline, invalid, legacy] = await listControllableMachines();
+    expect(fresh).toMatchObject({ boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 });
+    expect(offline).toMatchObject({ boundAtMs: 10, lastOfflineAtMs: 30 });
+    expect(offline).not.toHaveProperty('onlineSinceMs');
+    for (const item of [invalid, legacy]) {
+      expect(item).not.toHaveProperty('boundAtMs');
+      expect(item).not.toHaveProperty('onlineSinceMs');
+      expect(item).not.toHaveProperty('lastOfflineAtMs');
+    }
   });
 
   it('preserves valid shared roles, defaults an old-server omission to owner, and fails malformed roles closed', async () => {
@@ -168,6 +209,7 @@ describe('controlled-node access-role normalization', () => {
     apiFetch.mockResolvedValueOnce({
       machines: withNodeIds([{
         serverId: 'worker-refresh', refName: 'worker-refresh', online: true, execEnabled: true,
+        lastSeenMs: 999_000,
         workerRefresh: {
           attemptId: 'attempt-1234', phase: 'failed', installedVersion: '2026.9.1-dev.1',
           targetVersion: '2026.10.1-dev.2', artifactSha256: VALID_SHA256,
@@ -175,7 +217,9 @@ describe('controlled-node access-role normalization', () => {
         },
       }]),
     });
-    expect((await listControllableMachines())[0]?.workerRefresh).toEqual(expect.objectContaining({
+    const [machine] = await listControllableMachines();
+    expect(machine?.lastSeenMs).toBe(999_000);
+    expect(machine?.workerRefresh).toEqual(expect.objectContaining({
       attemptId: 'attempt-1234',
       phase: 'failed',
       installedVersion: '2026.9.1-dev.1',
@@ -286,7 +330,8 @@ describe('controlled-node ticket normalization', () => {
       ticketId: 'id',
       os: 'win',
       arch: 'x64',
-      filename: 'a.exe',
+      abiProfile: 'edge',
+      filename: 'imcodes-edge.exe',
       sizeBytes: 1,
       sha256: VALID_SHA256,
       expiresAt: Date.now() + 60_000,
@@ -296,6 +341,42 @@ describe('controlled-node ticket normalization', () => {
     expect(ticket.version).toBe(2);
     expect(ticket.ticketId).toBe('id');
     expect(ticket.ownerUserId).toBe('user-rock');
+    expect(ticket.abiProfile).toBe('edge');
+  });
+
+  it('defaults omitted selection abiProfile to edge including linux arm64 and supports explicit modern', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-arm',
+      ticketId: 'id-arm',
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: 'edge',
+      filename: 'imcodes-edge-linux-arm64',
+      sizeBytes: 1,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    const armTicket = await mintControlledNodeExecutableTicket({ os: 'linux', arch: 'arm64' }, TEST_DESK_ID);
+    expect(armTicket.abiProfile).toBe('edge');
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-mod',
+      ticketId: 'id-mod',
+      os: 'win',
+      arch: 'x64',
+      filename: 'imcodes-node.exe',
+      sizeBytes: 1,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    const modernTicket = await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64', abiProfile: 'modern' }, TEST_DESK_ID);
+    expect(modernTicket.abiProfile).toBeUndefined();
+    const lastCallBody = JSON.parse(String((apiFetch.mock.calls.at(-1)?.[1] as { body: string }).body));
+    expect(lastCallBody.abiProfile).toBe('modern');
   });
 
   it('rejects a ticket bound to a different owner than the rendered account', async () => {
@@ -398,4 +479,295 @@ it('preserves only a boolean true live Participant rename hint; legacy, viewer a
   const machines = await listControllableMachines();
   expect(machines[0]?.canRename).toBe(true);
   expect(machines.slice(1).every(machine => machine.canRename === undefined)).toBe(true);
+});
+
+describe('controlled-node real catalog-to-mint ABI selection flow', () => {
+  it('drops legacy modern and glibc217 targets from download selection while keeping explicit and default edge minting intact', async () => {
+    apiFetch.mockResolvedValueOnce({
+      available: ['win', 'linux'],
+      artifacts: [
+        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node.exe', sizeBytes: 12, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node-linux', sizeBytes: 10, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 11, sha256: VALID_SHA256 },
+      ],
+    });
+    const availability = await listAvailableExecutables();
+    const targets = selectPreferredControlledNodeDownloadTargets(availability);
+    expect(targets).toEqual([]);
+
+    // Explicit legacy profile requests (e.g. revoking existing legacy remote links) still preserve explicit abiProfile.
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-win-modern',
+      ticketId: 'tid-win',
+      os: 'win',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      filename: 'imcodes-node.exe',
+      sizeBytes: 12,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, TEST_DESK_ID);
+    const winBody = JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect(winBody[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_MODERN);
+
+    // Direct omitted-profile generic mint calls still default to Rust edge.
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-win-edge-default',
+      ticketId: 'tid-edge',
+      os: 'win',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge.exe',
+      sizeBytes: 5,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' }, TEST_DESK_ID);
+    const defaultEdgeBody = JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect(defaultEdgeBody[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+  });
+
+  it('selects strictly Rust edge targets across mixed catalogs without falling back to modern or glibc217', async () => {
+    apiFetch.mockResolvedValueOnce({
+      available: ['win', 'mac', 'linux'],
+      artifacts: [
+        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node.exe', sizeBytes: 12, sha256: VALID_SHA256 },
+        { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 4, sha256: VALID_SHA256 },
+        { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node-macos', sizeBytes: 11, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 11, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4, sha256: VALID_SHA256 },
+      ],
+    });
+    const availability = await listAvailableExecutables();
+    const targets = selectPreferredControlledNodeDownloadTargets(availability);
+    expect(targets).toEqual([
+      { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+    ]);
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-mac-edge',
+      ticketId: 'tid-m',
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-macos',
+      sizeBytes: 4,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-linux-edge',
+      ticketId: 'tid-l',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux',
+      sizeBytes: 4,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    await mintControlledNodeExecutableTicket(targets[0]!, TEST_DESK_ID);
+    await mintControlledNodeExecutableTicket(targets[1]!, TEST_DESK_ID);
+    expect(JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body)[CONTROLLED_NODE_ABI_PROFILE_FIELD])
+      .toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body)[CONTROLLED_NODE_ABI_PROFILE_FIELD])
+      .toBe(CONTROLLED_NODE_ABI_EDGE);
+  });
+
+  it('forwards withRemoteDesktop only for linux x64 when requested and omits it by default', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-headless',
+      ticketId: 'tid-h',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux',
+      sizeBytes: 3_700_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/HEADLESS | sudo sh',
+      installCode: 'HEADLESS',
+    });
+    await mintControlledNodeInstallCommand({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+    const headlessReq = JSON.parse((apiFetch.mock.calls[0]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect('withRemoteDesktop' in headlessReq).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-rd',
+      ticketId: 'tid-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux',
+      sizeBytes: 3_700_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/WITHRD01 | sudo sh',
+      installCode: 'WITHRD01',
+      withRemoteDesktop: true,
+    });
+    const rdTicket = await mintControlledNodeExecutableTicket(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'install_command',
+      undefined,
+      { withRemoteDesktop: true },
+    );
+    const rdReq = JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect(rdReq.withRemoteDesktop).toBe(true);
+    expect(rdTicket.withRemoteDesktop).toBe(true);
+
+    // Non-x64 linux or win never sends withRemoteDesktop even if passed.
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-arm',
+      ticketId: 'tid-a',
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-arm64',
+      sizeBytes: 3_500_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/ARM64001 | sudo sh',
+      installCode: 'ARM64001',
+    });
+    await mintControlledNodeInstallCommand(
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      undefined,
+      { withRemoteDesktop: true },
+    );
+    const armReq = JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect('withRemoteDesktop' in armReq).toBe(false);
+  });
+
+  it('forwards withRemoteDesktop for Linux x64 download, remote link, list, and revoke without leaking to headless', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-link-rd',
+      ticketId: 'tid-link-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-desktop',
+      sizeBytes: 24_000_000,
+      sha256: VALID_SHA256,
+      expiresAt: null,
+      ownerUserId: 'user-rock',
+      delivery: 'remote_link',
+      withRemoteDesktop: true,
+    });
+    const link = await mintControlledNodeRemoteInstallLink(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'team-rd',
+      { withRemoteDesktop: true },
+    );
+    expect(link.ticketId).toBe('tid-link-rd');
+    expect(JSON.parse((apiFetch.mock.calls[0]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      delivery: 'remote_link',
+      teamId: 'team-rd',
+      withRemoteDesktop: true,
+    });
+
+    apiFetch.mockResolvedValueOnce({
+      links: [
+        {
+          ticketId: 'tid-link-headless',
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          withRemoteDesktop: false,
+          hostServerId: null,
+          targetTeamId: null,
+          teamName: null,
+          teamStatus: 'ungrouped',
+          createdAt: 1,
+        },
+        {
+          ticketId: 'tid-link-rd',
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          withRemoteDesktop: true,
+          hostServerId: null,
+          targetTeamId: 'team-rd',
+          teamName: 'RD Team',
+          teamStatus: 'active',
+          createdAt: 2,
+        },
+      ],
+    });
+    const listed = await listControlledNodeRemoteInstallLinks();
+    expect(listed.map((item) => [item.ticketId, item.withRemoteDesktop])).toEqual([
+      ['tid-link-headless', false],
+      ['tid-link-rd', true],
+    ]);
+
+    apiFetch.mockResolvedValueOnce({ revoked: true });
+    expect(await revokeControlledNodeRemoteInstallLink(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'team-rd',
+      undefined,
+      { withRemoteDesktop: true },
+    )).toBe(true);
+    expect(JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      delivery: 'remote_link',
+      teamId: 'team-rd',
+      withRemoteDesktop: true,
+    });
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-browser-rd',
+      ticketId: 'tid-browser-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-desktop',
+      sizeBytes: 24_000_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      withRemoteDesktop: true,
+    });
+    const fakeWin = { closed: false, location: { href: '' }, close: vi.fn() } as unknown as Window;
+    const dlTicket = await downloadControlledNodeExecutable(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      '',
+      { desktopWindow: fakeWin, withRemoteDesktop: true },
+    );
+    expect(dlTicket.filename).toBe('imcodes-edge-linux-desktop');
+    expect(JSON.parse((apiFetch.mock.calls[3]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      withRemoteDesktop: true,
+    });
+  });
 });

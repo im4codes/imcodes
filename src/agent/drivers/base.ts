@@ -1,9 +1,12 @@
 import type { AgentStatus, AgentType } from '../detect.js';
+import type { WinLaunchSpec } from '../win-launch.js';
 
 export type DeleteBufferFn = () => Promise<void>;
 
 export interface LaunchOptions {
   cwd?: string;
+  /** Custom shell/script binary path for `shell` and `script` drivers. */
+  shellBin?: string;
   /** When true, start a fresh session without resuming the last conversation. */
   fresh?: boolean;
   /** CC session UUID for --session-id / --resume (CC sub-sessions only) */
@@ -12,8 +15,15 @@ export interface LaunchOptions {
   codexSessionId?: string;
   /** Codex model override — passed as `-m MODEL` flag on launch. */
   codexModel?: string;
+  /** Requested model override for Claude CLI `--model <MODEL>`. */
+  requestedModel?: string;
   /** OpenCode session ID for `opencode -s <ID>`. */
   opencodeSessionId?: string;
+  /** Optional OpenCode CLI resolution overrides (used cleanly in tests). */
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  isElevated?: boolean;
   /**
    * Launch this agent process with native agent tools withheld (an IM.codes
    * managed session). Genuinely unmanaged launches omit it and keep defaults.
@@ -43,6 +53,12 @@ export interface AgentDriver {
    * Returns null if this agent does not support resume.
    */
   buildResumeCommand(sessionName: string, opts?: LaunchOptions): string | null;
+
+  /** Build direct argv launch spec for ConPTY on Windows (avoids `cmd.exe /c` model parsing). */
+  buildWinLaunchSpec?(sessionName: string, opts?: LaunchOptions): WinLaunchSpec;
+
+  /** Build direct argv resume spec for ConPTY on Windows (avoids `cmd.exe /c` model parsing). */
+  buildWinResumeSpec?(sessionName: string, opts?: LaunchOptions): WinLaunchSpec;
 
   /**
    * Detect the current status from captured pane lines.

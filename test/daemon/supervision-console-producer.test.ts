@@ -523,7 +523,8 @@ describe('assignment, pool and validation projections', () => {
     const empty = producer().readPools(SCOPE.projectName);
     expect(empty.map((p) => p.poolId)).toEqual(['primary', 'economy']);
     expect(empty.every((p) => p.activeCount === 0)).toBe(true);
-    expect(empty[0]!.capacity).toBeGreaterThan(0);
+    expect(empty[0]!.capacity).toBe(10);
+    expect(empty[1]!.capacity).toBe(10);
     db.prepare("UPDATE supervision_task_assignments SET pool_kind='economy'").run();
     const occupied = producer().readPools(SCOPE.projectName);
     expect(occupied.find((p) => p.poolId === 'economy')!.activeCount).toBe(1);

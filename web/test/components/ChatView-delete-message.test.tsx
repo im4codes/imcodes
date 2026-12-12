@@ -67,14 +67,16 @@ async function openDelete(container: HTMLElement, eventId: string): Promise<void
   expect(bubble).not.toBeNull();
   fireEvent.contextMenu(bubble!, { clientX: 40, clientY: 40 });
   await waitFor(() => expect(screen.getByText('chat.delete_message')).toBeTruthy());
+  // Click 1 arms ConfirmButton in place; Click 2 confirms deletion
   fireEvent.click(screen.getByText('chat.delete_message'));
+  await waitFor(() => expect(screen.getByText('chat.delete_message_confirm')).toBeTruthy());
+  fireEvent.click(screen.getByText('chat.delete_message_confirm'));
 }
 
 describe('ChatView delete message', () => {
   beforeEach(() => {
     unpinMessageMock.mockReset();
     messagePinsState.pins = [];
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     Reflect.deleteProperty(window, 'ontouchstart');
   });
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -143,6 +145,7 @@ describe('ChatView delete message', () => {
     fireEvent.contextMenu(bubble, { clientX: 40, clientY: 40 });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     fireEvent.click(screen.getByText('chat.delete_message'));
+    fireEvent.click(screen.getByText('chat.delete_message_confirm'));
     expect(container.querySelector('[data-event-id="u1"]')).toBeNull();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(10_500); });
@@ -182,10 +185,21 @@ describe('ChatView delete message', () => {
   });
 
   it('a cancelled confirmation deletes nothing', async () => {
-    (window.confirm as ReturnType<typeof vi.fn>).mockReturnValue(false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const { ws } = fakeWs();
     const { container } = render(<ChatView events={MERGED_BLOCK} loading={false} sessionId={SESSION} ws={ws as never} />);
-    await openDelete(container, 'a1');
+    const bubble = container.querySelector<HTMLElement>('[data-event-id="a1"]');
+    expect(bubble).not.toBeNull();
+    fireEvent.contextMenu(bubble!, { clientX: 40, clientY: 40 });
+    await waitFor(() => expect(screen.getByText('chat.delete_message')).toBeTruthy());
+    // First click arms only without sending delete or invoking window.confirm
+    fireEvent.click(screen.getByText('chat.delete_message'));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('chat.delete_message_confirm')).toBeTruthy();
+    expect(ws.deleteTimelineMessage).not.toHaveBeenCalled();
+    // Escape disarms cleanly
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByText('chat.delete_message')).toBeTruthy();
     expect(ws.deleteTimelineMessage).not.toHaveBeenCalled();
     expect(container.querySelector('.chat-assistant')).not.toBeNull();
   });

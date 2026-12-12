@@ -972,4 +972,170 @@ describe('PC App download destination bridge', () => {
       totalBytes: 1024,
     });
   });
+
+  it('degrades downloadAttachmentToCenter to HTTP on R2 prep/GET 503 or mid-stream failure while keeping QuotaExceeded, 403, and byte-length mismatch terminal', async () => {
+    const api = await import('../src/api.js');
+    api.configure('https://hub.example');
+    const { FILE_RELAY_MODE, R2_RELAY_PHASE } = await import('@shared/r2-relay.js');
+    const { saveFileRelayMode, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+
+    const r2ReadyBody = () => new TextEncoder().encode(
+      JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/center-file.bin' }) + '\n',
+    );
+
+    try {
+      setServerR2RelayEnabled(true);
+      api.configureExpectedUserId('user-dl-center');
+      saveFileRelayMode('user-dl-center', FILE_RELAY_MODE.R2);
+
+      // 1. prepareR2AttachmentDownload returns 503 -> falls back cleanly to HTTP streaming on destination
+      const dest1Write = vi.fn(async () => undefined);
+      const dest1Close = vi.fn(async () => undefined);
+      const dest1Abort = vi.fn(async () => undefined);
+      const dest1 = {
+        handle: {
+          createWritable: vi.fn(async () => ({ write: dest1Write, close: dest1Close, abort: dest1Abort })),
+          getFile: vi.fn(async () => new File([], 'fallback-prep.bin')),
+        },
+      };
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('r2 unavailable', { status: 503 }))
+        .mockResolvedValueOnce(new Response(new TextEncoder().encode('http-ok'), { status: 200, headers: { 'content-length': '7' } }));
+
+      await api.downloadAttachmentToCenter('srv-1', 'att-503', 'fallback-prep.bin', undefined, dest1);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(dest1.handle.createWritable).toHaveBeenCalledTimes(1);
+      expect(dest1Write).toHaveBeenCalledTimes(1);
+      expect(dest1Close).toHaveBeenCalledTimes(1);
+      expect(dest1Abort).not.toHaveBeenCalled();
+
+      // 2. R2 GET fails mid-stream after writing 1 uncommitted chunk -> temporary R2 writer aborts cleanly, HTTP fallback succeeds
+      __resetDownloadTransfersForTests();
+      const writer2R2 = { write: vi.fn(async () => undefined), close: vi.fn(async () => undefined), abort: vi.fn(async () => undefined) };
+      const writer2Http = { write: vi.fn(async () => undefined), close: vi.fn(async () => undefined), abort: vi.fn(async () => undefined) };
+      const createWritable2 = vi.fn()
+        .mockResolvedValueOnce(writer2R2)
+        .mockResolvedValueOnce(writer2Http);
+      const dest2 = {
+        handle: {
+          createWritable: createWritable2,
+          getFile: vi.fn(async () => new File([], 'midstream-fallback.bin')),
+        },
+      };
+      let pulled2 = 0;
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled2 += 1;
+            if (pulled2 === 1) {
+              controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            } else {
+              controller.error(new TypeError('network reset'));
+            }
+          },
+        }), { status: 200, headers: { 'content-length': '8' } }))
+        .mockResolvedValueOnce(new Response(new TextEncoder().encode('12345678'), { status: 200, headers: { 'content-length': '8' } }));
+
+      await api.downloadAttachmentToCenter('srv-1', 'att-mid-drop', 'midstream-fallback.bin', undefined, dest2);
+      expect(writer2R2.write).toHaveBeenCalledTimes(1);
+      expect(writer2R2.abort).toHaveBeenCalledTimes(1);
+      expect(writer2R2.close).not.toHaveBeenCalled();
+      expect(writer2Http.close).toHaveBeenCalledTimes(1);
+
+      // 3. QuotaExceededError on first R2 chunk does NOT fall back to HTTP or open a second writer
+      __resetDownloadTransfersForTests();
+      const quotaWriter = {
+        write: vi.fn(async () => { throw new DOMException('disk full', 'QuotaExceededError'); }),
+        close: vi.fn(async () => undefined),
+        abort: vi.fn(async () => undefined),
+      };
+      const quotaDest = {
+        handle: {
+          createWritable: vi.fn(async () => quotaWriter),
+          getFile: vi.fn(async () => new File([], 'quota.bin')),
+        },
+      };
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-length': '3' } }));
+      await expect(api.downloadAttachmentToCenter('srv-1', 'att-quota', 'quota.bin', undefined, quotaDest))
+        .rejects.toMatchObject({ name: 'QuotaExceededError' });
+      expect(quotaDest.handle.createWritable).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(quotaWriter.abort).toHaveBeenCalledTimes(1);
+
+      // 4. R2 GET 403 and content-length integrity mismatch never fall back to HTTP
+      __resetDownloadTransfersForTests();
+      const dest403 = {
+        handle: {
+          createWritable: vi.fn(async () => ({ write: vi.fn(), close: vi.fn(), abort: vi.fn(async () => undefined) })),
+          getFile: vi.fn(async () => new File([], 'denied.bin')),
+        },
+      };
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response('forbidden', { status: 403 }));
+      await expect(api.downloadAttachmentToCenter('srv-1', 'att-403', 'denied.bin', undefined, dest403))
+        .rejects.toMatchObject({ status: 403 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      __resetDownloadTransfersForTests();
+      const mismatchWriter = { write: vi.fn(async () => undefined), close: vi.fn(async () => undefined), abort: vi.fn(async () => undefined) };
+      const destMismatch = {
+        handle: {
+          createWritable: vi.fn(async () => mismatchWriter),
+          getFile: vi.fn(async () => new File([], 'short.bin')),
+        },
+      };
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { status: 200, headers: { 'content-length': '10' } }));
+      await expect(api.downloadAttachmentToCenter('srv-1', 'att-short', 'short.bin', undefined, destMismatch))
+        .rejects.toMatchObject({ code: 'checksum_mismatch', retryable: false });
+      expect(mismatchWriter.abort).toHaveBeenCalledTimes(1);
+      expect(mismatchWriter.close).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // 5. PC App abortWriter rejecting on R2 mid-stream drop must NOT open a second HTTP writer
+      __resetDownloadTransfersForTests();
+      const abortRejectDownloads = {
+        pickSaveFile: vi.fn(async () => ({ canceled: false as const, handleId: 'h-abort-rej', name: 'abort-rej.bin' })),
+        openWriter: vi.fn(async () => ({ writerId: 'w-abort-rej' })),
+        writeChunk: vi.fn(async ({ chunk }: { chunk: Uint8Array | ArrayBuffer }) => ({
+          bytesWritten: chunk.byteLength,
+          position: chunk.byteLength,
+        })),
+        closeWriter: vi.fn(async () => undefined),
+        abortWriter: vi.fn(async () => { throw new Error('abort_ipc_failed'); }),
+        getFileSize: vi.fn(async () => ({ size: 0, name: 'abort-rej.bin' })),
+      };
+      vi.stubGlobal('__IMCODES_PC_APP__', { isElectron: true, downloads: abortRejectDownloads });
+      const pcAbortRejDest = await selectPreviewDownloadDestination('abort-rej.bin');
+      let pulledRej = 0;
+      fetchSpy.mockReset()
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulledRej += 1;
+            if (pulledRej === 1) controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            else controller.error(new TypeError('r2 stream broke'));
+          },
+        }), { status: 200, headers: { 'content-length': '8' } }));
+      await expect(api.downloadAttachmentToCenter('srv-1', 'att-abort-rej', 'abort-rej.bin', undefined, pcAbortRejDest))
+        .rejects.toThrow('r2 stream broke');
+      expect(abortRejectDownloads.openWriter).toHaveBeenCalledTimes(1);
+      expect(abortRejectDownloads.abortWriter).toHaveBeenCalledTimes(1);
+      expect(abortRejectDownloads.closeWriter).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      localStorage.clear();
+      setServerR2RelayEnabled(false);
+      api.configureExpectedUserId(null);
+    }
+  });
 });

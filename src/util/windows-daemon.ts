@@ -13,6 +13,8 @@ import {
   parseWatchdogProcessListing,
   watchdogCommandLineMatchesHome as sharedWatchdogCommandLineMatchesHome,
   windowsTaskName,
+  inspectWindowsDaemonTask,
+  hasManagedWindowsStartup,
 } from './windows-daemon-watchdog.mjs';
 import {
   isRecordedProcessIdentityCurrent,
@@ -255,7 +257,14 @@ function clearUpgradeLock(): boolean {
  *     the new watchdog in :wait_lock indefinitely.
  *  3. Launch a fresh hidden watchdog via VBS (preferred) / schtask / shortcut.
  *  4. Wait for a new daemon PID. */
-export function restartWindowsDaemon(currentPid?: number): boolean {
+export function restartWindowsDaemon(currentPid?: number, launchMode?: 'scheduled' | 'startup'): boolean {
+  if (launchMode === 'scheduled') {
+    const { status } = inspectWindowsDaemonTask(daemonTaskName(), resolve(resolveImcodesHome(), 'daemon-launcher.vbs'));
+    if (status !== 'healthy' && status !== 'legacy' && status !== 'custom') return false;
+  } else if (launchMode === 'startup') {
+    if (!hasManagedWindowsStartup(resolveImcodesHome(), defaultStateHome(), daemonTaskName())) return false;
+    if (inspectWindowsDaemonTask(daemonTaskName(), resolve(resolveImcodesHome(), 'daemon-launcher.vbs')).status !== 'missing') return false;
+  }
   const previousPid = readDaemonPid(currentPid);
   if (previousPid && isPidAlive(previousPid)) {
     // Kill the daemon process. The watchdog loop will detect the exit and
@@ -288,7 +297,11 @@ export function restartWindowsDaemon(currentPid?: number): boolean {
   // but launching a second VBS is harmless (the daemon lock prevents duplicates,
   // and the extra watchdog exits when it sees "already running").
   let triggered = false;
-  if (tryStartScheduledTask()) {
+  if (launchMode === 'scheduled') {
+    triggered = tryStartScheduledTask();
+  } else if (launchMode === 'startup') {
+    triggered = tryStartVbsLauncher();
+  } else if (tryStartScheduledTask()) {
     triggered = true;
   } else if (tryStartVbsLauncher()) {
     triggered = true;
@@ -417,10 +430,10 @@ export function killOrphanDaemonProcesses(): boolean {
  *  5. Multiple watchdogs racing (de-duped: kill all → spawn one)
  *
  *  Returns true if a daemon is alive at the end.  */
-export function ensureDaemonRunning(currentPid?: number): boolean {
+export function ensureDaemonRunning(currentPid?: number, launchMode?: 'scheduled' | 'startup'): boolean {
   if (process.platform !== 'win32') return false;
   // restartWindowsDaemon owns the complete ordered cleanup. Do not pre-run
   // the same expensive CIM/taskkill probes here: the previous duplication
   // made repair-watchdog take minutes and amplified any Windows command hang.
-  return restartWindowsDaemon(currentPid);
+  return restartWindowsDaemon(currentPid, launchMode);
 }

@@ -1837,4 +1837,262 @@ describe('dropTaskPairEntries', () => {
       wakeAggId,
     ]);
   });
+
+  it('configures WAL mode with PRAGMA synchronous = NORMAL (1) to avoid per-commit WAL fsync stalls', () => {
+    const dbPath = join(dir, 'sync-mode.sqlite');
+    const syncStore = new TransportQueueStore({ dbPath });
+    try {
+      const storeDb = (syncStore as unknown as { db: InstanceType<typeof DatabaseSync> }).db;
+      const journal = storeDb.prepare('PRAGMA journal_mode').get() as { journal_mode?: string };
+      const sync = storeDb.prepare('PRAGMA synchronous').get() as { synchronous?: number };
+      expect(journal.journal_mode?.toLowerCase()).toBe('wal');
+      expect(sync.synchronous).toBe(1);
+    } finally {
+      syncStore.close();
+    }
+  });
+
+  it('keeps ownerMachineAuthority and sharedMachineAuthority strictly in RAM, preserves participant actor provenance, migrates RAM tokens across fresh-launch and epoch rebinds, and scrubs legacy SQLite + WAL bytes on open', async () => {
+    const { readFileSync } = await import('node:fs');
+    const dbPath = join(dir, 'authorities-ram-and-migration.sqlite');
+    const recipient1 = { sessionInstanceId: 'inst-1', runtimeEpoch: 'epoch-1' };
+    const recipient2 = { sessionInstanceId: 'inst-1', runtimeEpoch: 'epoch-2' };
+    const foreignInst = { sessionInstanceId: 'inst-other', runtimeEpoch: 'epoch-1' };
+    const ownerSentinel = 'SENTINEL_QUEUE_OWNER_JWT_DO_NOT_WRITE';
+    const sharedSentinel = 'SENTINEL_QUEUE_SHARED_JWT_DO_NOT_WRITE';
+
+    const ramStore = new TransportQueueStore({ dbPath });
+    // 1. Enqueue during fresh-launch gap (recipient = null) for owner AND participant.
+    ramStore.enqueue({
+      sessionName: 'launch-owner',
+      clientMessageId: 'msg-launch-owner',
+      text: 'owner before launch bind',
+      recipient: null,
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'msg-launch-owner',
+        text: 'owner before launch bind',
+        ownerMachineAuthority: ownerSentinel,
+        deliveryMode: 'append',
+      }),
+    });
+    ramStore.enqueue({
+      sessionName: 'launch-part',
+      clientMessageId: 'msg-launch-part',
+      text: 'participant before launch bind',
+      recipient: null,
+      sharedActor: { actorUserId: 'part-user-1', effectiveActorRole: 'participant' } as never,
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'msg-launch-part',
+        text: 'participant before launch bind',
+        sharedActorEnvelope: { actorUserId: 'part-user-1', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: sharedSentinel,
+      }),
+    });
+
+    // Neither token may appear anywhere on SQLite disk or WAL.
+    const rawDb = (ramStore as unknown as { db: InstanceType<typeof DatabaseSync> }).db;
+    const rawRows = rawDb.prepare('SELECT session_name, material_json FROM queue_private_material').all() as Array<{ session_name: string; material_json: string }>;
+    expect(rawRows).toHaveLength(2);
+    expect(JSON.stringify(rawRows)).not.toContain(ownerSentinel);
+    expect(JSON.stringify(rawRows)).not.toContain(sharedSentinel);
+    expect(JSON.stringify(rawRows)).not.toContain('ownerMachineAuthority');
+    expect(JSON.stringify(rawRows)).not.toContain('sharedMachineAuthority');
+    expect(JSON.stringify(rawRows)).toContain('part-user-1');
+
+    // Failed bindFreshLaunchRecipient (wrong expected id) must NOT move RAM token away from null.
+    expect(ramStore.bindFreshLaunchRecipient('launch-owner', recipient1, ['wrong-id'])).toBe(false);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', null)!).ownerMachineAuthority).toBe(ownerSentinel);
+    expect(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient1)).toBeUndefined();
+
+    // Successful bindFreshLaunchRecipient moves RAM token atomically to recipient1; legacy null no longer matches.
+    expect(ramStore.bindFreshLaunchRecipient('launch-owner', recipient1, ['msg-launch-owner'])).toBe(true);
+    expect(ramStore.bindFreshLaunchRecipient('launch-part', recipient1, ['msg-launch-part'])).toBe(true);
+    expect(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', null)).toBeUndefined();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient1)!).ownerMachineAuthority).toBe(ownerSentinel);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient1)!).sharedMachineAuthority).toBe(sharedSentinel);
+
+    // Failed rebind (different instance) leaves RAM token on recipient1.
+    expect(ramStore.rebindRecipientRuntimeEpoch('launch-owner', recipient1, foreignInst)).toBe(false);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient1)!).ownerMachineAuthority).toBe(ownerSentinel);
+
+    // Same-instance epoch rotation (recipient1 -> recipient2) transfers both RAM tokens cleanly; old epoch & foreign instance stay denied.
+    expect(ramStore.rebindRecipientRuntimeEpoch('launch-owner', recipient1, recipient2)).toBe(true);
+    expect(ramStore.rebindRecipientRuntimeEpoch('launch-part', recipient1, recipient2)).toBe(true);
+    expect(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient1)).toBeUndefined();
+    expect(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', foreignInst)).toBeUndefined();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBe(ownerSentinel);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBe(sharedSentinel);
+
+    // markAppendFallback and markAskQuestionDeferred keep SQLite scrubbed while keeping live RAM authorities readable.
+    ramStore.markAppendFallback('launch-owner', 'msg-launch-owner', 'unsupported', recipient2);
+    ramStore.markAskQuestionDeferred('launch-owner', 'msg-launch-owner', recipient2);
+    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2);
+    const afterDeferredOwner = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
+    const afterDeferredPart = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-part') as { material_json: string };
+    expect(afterDeferredOwner.material_json).not.toContain('ownerMachineAuthority');
+    expect(afterDeferredOwner.material_json).not.toContain(ownerSentinel);
+    expect(afterDeferredPart.material_json).not.toContain('sharedMachineAuthority');
+    expect(afterDeferredPart.material_json).not.toContain(sharedSentinel);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!)).toMatchObject({
+      ownerMachineAuthority: ownerSentinel,
+      askQuestionBlocked: true,
+    });
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!)).toMatchObject({
+      sharedMachineAuthority: sharedSentinel,
+      askQuestionBlocked: true,
+    });
+    ramStore.scrubAllMemoryAuthorities();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBeUndefined();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBeUndefined();
+    ramStore.close();
+
+    // Seed legacy SQLite + WAL rows containing plaintext tokens (with secure_delete=OFF) and deleted freelist pages.
+    const legacyWriter = new DatabaseSync(dbPath);
+    legacyWriter.exec('PRAGMA journal_mode = WAL; PRAGMA secure_delete = OFF;');
+    legacyWriter.prepare('DELETE FROM queue_security_migrations WHERE name = ?').run('authority_ram_only_scrub_v1');
+    legacyWriter.prepare(
+      'INSERT OR REPLACE INTO queue_private_material (session_name, client_message_id, material_json, updated_at, recipient_session_instance_id, recipient_runtime_epoch) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('launch-owner', 'msg-legacy-owner', JSON.stringify({ text: 'old-o', ownerMachineAuthority: 'SENTINEL_LEGACY_DISK_OWNER' }), 1, 'inst-1', 'epoch-2');
+    legacyWriter.prepare(
+      'INSERT OR REPLACE INTO queue_private_material (session_name, client_message_id, material_json, updated_at, recipient_session_instance_id, recipient_runtime_epoch) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('launch-part', 'msg-legacy-part', JSON.stringify({
+      text: 'old-p',
+      sharedActorEnvelope: { actorUserId: 'part-user-legacy', effectiveActorRole: 'participant' },
+      sharedMachineAuthority: 'SENTINEL_LEGACY_DISK_SHARED',
+    }), 1, 'inst-1', 'epoch-2');
+    legacyWriter.close();
+
+    // After simulated daemon restart: both tokens are gone from RAM & scrubbed from SQLite + WAL, while sharedActor provenance survives.
+    const reopened = new TransportQueueStore({ dbPath });
+    try {
+      expect(reopened.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)).not.toContain('ownerMachineAuthority');
+      const partAfterRestart = JSON.parse(reopened.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!) as Record<string, unknown>;
+      expect(partAfterRestart.sharedMachineAuthority).toBeUndefined();
+      expect(partAfterRestart.sharedActorEnvelope).toEqual({ actorUserId: 'part-user-1', effectiveActorRole: 'participant' });
+
+      const legacyPartAfter = JSON.parse(reopened.readPrivateDispatchMaterial('launch-part', 'msg-legacy-part', recipient2)!) as Record<string, unknown>;
+      expect(legacyPartAfter.sharedMachineAuthority).toBeUndefined();
+      expect(legacyPartAfter.sharedActorEnvelope).toEqual({ actorUserId: 'part-user-legacy', effectiveActorRole: 'participant' });
+      expect(reopened.readPrivateDispatchMaterial('launch-owner', 'msg-legacy-owner', recipient2)).not.toContain('SENTINEL_LEGACY_DISK_OWNER');
+
+      // Inspect raw main DB file & -wal file for zero residual sentinel bytes.
+      const mainBytes = readFileSync(dbPath, 'utf8');
+      for (const s of [ownerSentinel, sharedSentinel, 'SENTINEL_LEGACY_DISK_OWNER', 'SENTINEL_LEGACY_DISK_SHARED']) {
+        expect(mainBytes).not.toContain(s);
+        try {
+          expect(readFileSync(`${dbPath}-wal`, 'utf8')).not.toContain(s);
+        } catch {
+          // WAL truncated/absent is clean.
+        }
+      }
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('adoptLegacyRecipientIdentity preserves and migrates RAM authorities for early same-instance rows while clearing only purged legacy rows in mixed-identity batches', () => {
+    const name = 'adopt-mixed-ram';
+    const instOld = { sessionInstanceId: 'inst-mix', runtimeEpoch: 'epoch-old' };
+    const instNew = { sessionInstanceId: 'inst-mix', runtimeEpoch: 'epoch-new' };
+    const sessionCreatedAt = 1_000;
+
+    // 1. Stale legacy (null/null, before sessionCreatedAt) -> purged from SQLite + RAM cleared.
+    store.enqueue({
+      sessionName: name,
+      clientMessageId: 'msg-stale-legacy',
+      text: 'stale legacy',
+      recipient: null,
+      now: 100,
+      privateMaterialJson: JSON.stringify({
+        text: 'stale legacy',
+        ownerMachineAuthority: 'jwt-stale-legacy-owner',
+      }),
+    });
+
+    // 2. Same-instance old-epoch owner message whose updated_at/created_at < sessionCreatedAt -> MUST rotate & keep RAM owner token!
+    store.enqueue({
+      sessionName: name,
+      clientMessageId: 'msg-early-inst-owner',
+      text: 'early verified instance owner',
+      recipient: instOld,
+      now: 200,
+      privateMaterialJson: JSON.stringify({
+        text: 'early verified instance owner',
+        ownerMachineAuthority: 'jwt-early-inst-owner',
+      }),
+    });
+
+    // 3. Same-instance old-epoch participant message whose updated_at/created_at < sessionCreatedAt -> MUST rotate & keep RAM shared token!
+    store.enqueue({
+      sessionName: name,
+      clientMessageId: 'msg-early-inst-shared',
+      text: 'early verified instance shared',
+      recipient: instOld,
+      now: 250,
+      sharedActor: { actorUserId: 'part-early', effectiveActorRole: 'participant' } as never,
+      privateMaterialJson: JSON.stringify({
+        text: 'early verified instance shared',
+        sharedActorEnvelope: { actorUserId: 'part-early', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: 'jwt-early-inst-shared',
+      }),
+    });
+
+    // 4. Mixed-identity rows for a single clientMessageId: early same-instance queue_private_material + early null/null delivery tombstone.
+    store.enqueue({
+      sessionName: name,
+      clientMessageId: 'msg-mixed-tombstone-early',
+      text: 'mixed tombstone + private',
+      recipient: instOld,
+      now: 300,
+      privateMaterialJson: JSON.stringify({
+        text: 'mixed tombstone + private',
+        ownerMachineAuthority: 'jwt-mixed-survives',
+      }),
+    });
+    const rawDb = (store as unknown as { db: InstanceType<typeof DatabaseSync> }).db;
+    rawDb.prepare(`
+      INSERT INTO queue_delivery_tombstones (session_name, queue_epoch, client_message_id, delivery_frame_id, created_at, recipient_session_instance_id, recipient_runtime_epoch)
+      VALUES (?, 'legacy-q-epoch', ?, 'frame-1', ?, NULL, NULL)
+    `).run(name, 'msg-mixed-tombstone-early', 80);
+
+    // 5. Fresh legacy (null/null, after sessionCreatedAt) -> bound to instNew + RAM migrated.
+    store.enqueue({
+      sessionName: name,
+      clientMessageId: 'msg-fresh-legacy',
+      text: 'fresh legacy',
+      recipient: null,
+      now: 1_500,
+      sharedActor: { actorUserId: 'part-fresh', effectiveActorRole: 'participant' } as never,
+      privateMaterialJson: JSON.stringify({
+        text: 'fresh legacy',
+        sharedActorEnvelope: { actorUserId: 'part-fresh', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: 'jwt-fresh-legacy-shared',
+      }),
+    });
+
+    const adopted = store.adoptLegacyRecipientIdentity(name, instNew, { sessionCreatedAt });
+    expect(adopted.status).toBe('adopted');
+
+    // Purged stale legacy entry is completely gone from SQLite + RAM.
+    expect(store.readPrivateDispatchMaterial(name, 'msg-stale-legacy', null)).toBeUndefined();
+    expect(store.readPrivateDispatchMaterial(name, 'msg-stale-legacy', instNew)).toBeUndefined();
+
+    // Early verified same-instance entries (both owner AND shared, plus mixed-tombstone case) MUST retain RAM tokens on instNew and deny instOld.
+    expect(store.readPrivateDispatchMaterial(name, 'msg-early-inst-owner', instOld)).toBeUndefined();
+    expect(JSON.parse(store.readPrivateDispatchMaterial(name, 'msg-early-inst-owner', instNew)!).ownerMachineAuthority)
+      .toBe('jwt-early-inst-owner');
+
+    expect(store.readPrivateDispatchMaterial(name, 'msg-early-inst-shared', instOld)).toBeUndefined();
+    expect(JSON.parse(store.readPrivateDispatchMaterial(name, 'msg-early-inst-shared', instNew)!).sharedMachineAuthority)
+      .toBe('jwt-early-inst-shared');
+
+    expect(store.readPrivateDispatchMaterial(name, 'msg-mixed-tombstone-early', instOld)).toBeUndefined();
+    expect(JSON.parse(store.readPrivateDispatchMaterial(name, 'msg-mixed-tombstone-early', instNew)!).ownerMachineAuthority)
+      .toBe('jwt-mixed-survives');
+
+    // Fresh legacy bound to instNew retains RAM token.
+    expect(store.readPrivateDispatchMaterial(name, 'msg-fresh-legacy', null)).toBeUndefined();
+    expect(JSON.parse(store.readPrivateDispatchMaterial(name, 'msg-fresh-legacy', instNew)!).sharedMachineAuthority)
+      .toBe('jwt-fresh-legacy-shared');
+  });
 });

@@ -445,4 +445,143 @@ describe('mobile server menu shared-entry reachability', () => {
       } finally { await browser.close(); }
     }, 45_000);
   }
+
+  it('renders rounded translucent Liquid Glass menu & cards with zero horizontal overflow in .layout.layout-mobile across viewports', { timeout: 30000 }, async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!require('node:fs').existsSync(browserType.executablePath())) {
+      return;
+    }
+    const servers = Array.from({ length: 12 }, (_, index) => ({
+      id: `owned-${index}`,
+      name: index === 0 ? 'main-server-very-long-name-01' : `Server ${index}`,
+      online: index % 3 !== 1,
+      isSharedIn: false,
+    }));
+    const view = render(
+      <div class="layout layout-mobile">
+        <main class="main">
+          <div class="mobile-server-bar">
+            <div class="mobile-server-switcher-wrap">
+              <button class="mobile-server-btn">Servers</button>
+              <MobileServerMenu
+                footer={
+                  <>
+                    <select class="lang-switcher" aria-label="Language"><option value="en">English</option></select>
+                    <button>Language</button>
+                  </>
+                }
+              >
+                <MobileServerMenuToolbar
+                  onHome={vi.fn()}
+                  onChangeServer={vi.fn()}
+                  onOpenControlledNodes={vi.fn()}
+                  isNativeApp={true}
+                />
+                {servers.slice(0, 6).map((s, idx) => (
+                  <button
+                    key={s.id}
+                    class={`mobile-server-menu-item mobile-server-menu-server${idx === 0 ? ' active' : ''}${idx === 1 ? ' pinned' : ''}${idx === 2 ? ' active pinned' : ''}`}
+                  >
+                    <span class="mobile-server-menu-badges mobile-server-menu-badges-left">
+                      <span class={`mobile-server-menu-dot mobile-server-menu-dot-${s.online ? 'online' : 'offline'}`}>●</span>
+                    </span>
+                    <span class="mobile-server-menu-text">
+                      <span class="mobile-server-menu-name">{s.name}</span>
+                    </span>
+                  </button>
+                ))}
+                <div class="mobile-server-menu-folded">
+                  {servers.slice(6).map((s) => (
+                    <button key={s.id} class="mobile-server-menu-item mobile-server-menu-server">
+                      <span class="mobile-server-menu-badges mobile-server-menu-badges-left">
+                        <span class="mobile-server-menu-dot mobile-server-menu-dot-online">●</span>
+                      </span>
+                      <span class="mobile-server-menu-text">
+                        <span class="mobile-server-menu-name">{s.name}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <MobileSharedEntriesMenu entries={entries} onOpen={vi.fn()} onRefresh={vi.fn()} />
+              </MobileServerMenu>
+            </div>
+          </div>
+        </main>
+      </div>,
+    );
+    view.container.querySelector('.mobile-server-menu')!.removeAttribute('style');
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 393, height: 852 }, hasTouch: true });
+      const viewports = [
+        { width: 320, height: 640 },
+        { width: 393, height: 852 },
+        { width: 430, height: 932 },
+        { width: 812, height: 375 },
+      ];
+      for (const viewport of viewports) {
+        await page.setViewportSize(viewport);
+        await page.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${view.container.innerHTML}</body></html>`);
+
+        const metrics = await page.evaluate(() => {
+          const menuEl = document.querySelector('.mobile-server-menu')!;
+          const bodyEl = document.querySelector('.mobile-server-menu-body')!;
+          const foldedEl = document.querySelector('.mobile-server-menu-folded')!;
+          const sharedEl = document.querySelector('.mobile-server-menu-shared .shared-entries-list')!;
+          const footerEl = document.querySelector('.mobile-server-menu-language')!;
+          const topRowEl = document.querySelector('.mobile-server-menu-top-row')!;
+          const deskRowEl = document.querySelector('.mobile-server-menu-desk-row')!;
+          const cards = Array.from(document.querySelectorAll('.mobile-server-menu-server'));
+          const badge = document.querySelector('.mobile-server-menu-badges')!;
+          const sharedCard = document.querySelector('.mobile-server-menu-shared .shared-entry-row')!;
+
+          const menuCs = getComputedStyle(menuEl);
+          const footerCs = getComputedStyle(footerEl);
+          const cardCs = getComputedStyle(cards[2]); // 3rd column (:nth-of-type(3n))
+          const badgeCs = getComputedStyle(badge);
+          const sharedCs = getComputedStyle(sharedCard);
+          return {
+            menuBlur: menuCs.backdropFilter || menuCs.webkitBackdropFilter,
+            footerBlur: footerCs.backdropFilter || footerCs.webkitBackdropFilter,
+            menuRadius: menuCs.borderRadius,
+            cardRadius: cardCs.borderRadius,
+            cardRightBorderColor: cardCs.borderRightColor,
+            sharedCardRadius: sharedCs.borderRadius,
+            badgeBg: badgeCs.backgroundColor,
+            columns: getComputedStyle(bodyEl).gridTemplateColumns.split(' ').length,
+            foldedColumns: getComputedStyle(foldedEl).gridTemplateColumns.split(' ').length,
+            sharedColumns: getComputedStyle(sharedEl).gridTemplateColumns.split(' ').length,
+            menuOverflow: menuEl.scrollWidth - menuEl.clientWidth,
+            bodyOverflow: bodyEl.scrollWidth - bodyEl.clientWidth,
+            topRowOverflow: topRowEl.scrollWidth - topRowEl.clientWidth,
+            deskRowOverflow: deskRowEl.scrollWidth - deskRowEl.clientWidth,
+            scrollHeight: bodyEl.scrollHeight,
+            clientHeight: bodyEl.clientHeight,
+            footerBottom: footerEl.getBoundingClientRect().bottom,
+            menuBottom: menuEl.getBoundingClientRect().bottom,
+          };
+        });
+
+        expect(metrics.menuBlur).toContain('blur(');
+        expect(metrics.footerBlur).toContain('blur(');
+        expect(metrics.menuRadius).toBe('16px');
+        expect(metrics.cardRadius).toBe('10px');
+        expect(metrics.cardRightBorderColor).not.toBe('rgba(0, 0, 0, 0)');
+        expect(metrics.sharedCardRadius).toBe('10px');
+        expect(metrics.badgeBg).not.toBe('rgb(24, 28, 34)');
+        expect(metrics.columns).toBe(3);
+        expect(metrics.foldedColumns).toBe(3);
+        expect(metrics.sharedColumns).toBe(3);
+        expect(metrics.menuOverflow).toBeLessThanOrEqual(1);
+        expect(metrics.bodyOverflow).toBeLessThanOrEqual(1);
+        expect(metrics.topRowOverflow).toBeLessThanOrEqual(1);
+        expect(metrics.deskRowOverflow).toBeLessThanOrEqual(1);
+        expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+        expect(metrics.footerBottom).toBeLessThanOrEqual(viewport.height);
+        expect(metrics.footerBottom).toBeGreaterThan(metrics.menuBottom - 40);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });

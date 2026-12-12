@@ -12,11 +12,13 @@ import { CODEX_MODEL_IDS } from '../../src/shared/models/options.js';
 import {
   fetchSupervisorDefaults,
   fetchSessionSupervisorDefaults,
+  fetchSessionSupervisorDefaultsState,
   fetchSessionSupervisorExecutionPoolCatalog,
   patchSession,
   patchSessionSupervision,
   patchSubSession,
   saveSessionSupervisorDefaults,
+  saveSessionSupervisorDefaultsState,
   saveSupervisorDefaults,
 } from '../src/api.js';
 
@@ -306,5 +308,44 @@ describe('supervision API helpers', () => {
         }),
       }),
     );
+  });
+
+  it('loads and saves device override state through covered-session defaults API', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      defaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      accountDefaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+      deviceDefaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+    }));
+
+    const loaded = await fetchSessionSupervisorDefaultsState('srv-1', 'deck_proj_brain');
+    expect(loaded).toMatchObject({
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      defaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      accountDefaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+      deviceDefaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+    });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+      accountDefaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+      deviceDefaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: false,
+    }));
+
+    const disabled = await saveSessionSupervisorDefaultsState('srv-1', 'deck_proj_brain', null, {
+      deviceOverrideEnabled: false,
+    });
+    expect(disabled.deviceOverrideEnabled).toBe(false);
+    expect(disabled.effectiveScope).toBe('account');
+    const [, disableInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(JSON.parse(String(disableInit.body))).toEqual({ deviceOverrideEnabled: false });
   });
 });

@@ -1036,6 +1036,44 @@ describe('UI scale layout geometry in real Chromium', () => {
 
         await page.close();
       }
+
+      // CSS-only zoom compensation check (without JS syncOnlyOfficeEditorHostGeometry): 95% mobile zoom must fill wrap without clipping
+      const cssOnlyPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await cssOnlyPage.setContent(`<!doctype html>
+        <html>
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+          <body style="margin:0;width:100vw;height:100vh;">
+            <div class="office-preview-embedded" style="width:100%;height:100%;display:flex;flex-direction:column;">
+              <div class="office-preview-editor-wrap" data-testid="css-wrap" style="flex:1 1 0;width:100%;min-height:0;position:relative;overflow:hidden;">
+                <div class="office-preview-editor-host" data-testid="css-host">
+                  <iframe data-testid="css-iframe" srcdoc="<!doctype html><html><body style='margin:0;width:100%;height:100%;'></body></html>"></iframe>
+                </div>
+              </div>
+            </div>
+          </body>
+        </html>`);
+      await cssOnlyPage.addStyleTag({ content: css });
+      for (const zoomScale of ['0.95', '0.85', '1']) {
+        await cssOnlyPage.evaluate((z) => {
+          document.documentElement.style.setProperty('--imcodes-ui-zoom', z);
+        }, zoomScale);
+        await cssOnlyPage.waitForTimeout(30);
+        const box = await cssOnlyPage.evaluate(() => {
+          const wrap = document.querySelector('[data-testid="css-wrap"]')!.getBoundingClientRect();
+          const host = document.querySelector('[data-testid="css-host"]')!.getBoundingClientRect();
+          const iframe = document.querySelector('[data-testid="css-iframe"]')!.getBoundingClientRect();
+          return {
+            wrap: { width: wrap.width, height: wrap.height },
+            host: { width: host.width, height: host.height },
+            iframe: { width: iframe.width, height: iframe.height },
+          };
+        });
+        expect(Math.abs(box.host.width - box.wrap.width), `CSS zoom=${zoomScale} host width`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.host.height - box.wrap.height), `CSS zoom=${zoomScale} host height`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.iframe.width - box.wrap.width), `CSS zoom=${zoomScale} iframe width`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.iframe.height - box.wrap.height), `CSS zoom=${zoomScale} iframe height`).toBeLessThanOrEqual(2);
+      }
+      await cssOnlyPage.close();
     } finally {
       await browser.close();
     }
@@ -1544,6 +1582,808 @@ Gtk.main()
       expect(errors).toEqual([]);
 
       await page.close();
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it('keeps SessionTabs top-left corner badges zero-growth and unclipped at left scroll edge, narrow viewports, and two-digit labels in real Chromium', { timeout: 60000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      return;
+    }
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const sessionTabsPath = resolve(here, '../src/components/SessionTabs.tsx');
+
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import { SessionTabs } from ${JSON.stringify(sessionTabsPath)};
+          import * as uiScale from ${JSON.stringify(resolve(here, '../src/ui-scale.ts'))};
+          window.__uiScale = uiScale;
+
+          window.__mountTabs = (activeName, alertNames = [], customSessions = null) => {
+            const mount = document.getElementById('tabs-mount');
+            const sessions = customSessions || Array.from({ length: 18 }, (_, i) => ({
+              name: \`sess_\${i + 1}\`,
+              project: \`proj-\${i + 1}\`,
+              label: i === 9 ? 'tenth-tab' : \`tab-\${i + 1}\`,
+              role: i === 0 ? 'brain' : (i === 1 ? 'brain' : (i === 3 ? 'brain' : \`w\${i}\`)),
+              agentType: i === 0 ? 'claude-code-sdk' : 'codex-sdk',
+              state: 'idle',
+              incognito: i === 1,
+            }));
+            render(
+              <SessionTabs
+                sessions={sessions}
+                activeSession={activeName}
+                connected={true}
+                latencyMs={18}
+                onSelect={() => {}}
+                onNewSession={() => {}}
+                onStopProject={() => {}}
+                onRestartProject={() => {}}
+                sessionsLoaded={true}
+                pinned={new Set(['sess_1'])}
+                setPinnedArr={() => {}}
+                idleAlerts={new Set(alertNames)}
+              />,
+              mount,
+            );
+          };
+        `,
+        resolveDir: resolve(here, '..'),
+        loader: 'tsx',
+      },
+      bundle: true,
+      format: 'iife',
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      plugins: [
+        {
+          name: 'tabs-browser-stubs',
+          setup(buildCtx) {
+            buildCtx.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'tabs-stub' }));
+            buildCtx.onResolve({ filter: /^\.\.\/api\.js$/ }, () => ({ path: 'api-stub', namespace: 'tabs-stub' }));
+            buildCtx.onLoad({ filter: /.*/, namespace: 'tabs-stub' }, (args) => ({
+              contents: args.path === 'react-i18next'
+                ? 'export const useTranslation = () => ({ t: (_k, d) => (typeof d === "string" ? d : _k) });'
+                : 'export const getUserPref = async () => null; export const saveUserPref = async () => {}; export const apiFetch = async () => ({}); export class ApiError extends Error {}; export const getApiBaseUrl = () => ""; export const getExpectedUserId = () => "";',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const bundleCode = compiled.outputFiles[0]!.text;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100vw;height:100vh;"><main class="main" style="width:100%;min-width:0;display:flex;flex-direction:column;"><div id="tabs-mount" style="width:100%;min-width:0;"></div></main></div></body></html>`;
+
+    const browser = await chromium.launch({ headless: true, executablePath });
+    try {
+      const scaleViewports = [
+        { width: 375, height: 667, mobile: true },
+        { width: 390, height: 844, mobile: true },
+        { width: 1280, height: 800, mobile: false },
+      ];
+      const scaleFactors = [60, 80, 100, 125, 150];
+
+      for (const vp of scaleViewports) {
+        const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height } });
+        await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+        await page.goto('https://imcodes.test/');
+        await page.addStyleTag({ content: css });
+        await page.addScriptTag({ content: bundleCode });
+        await page.evaluate((isMob) => {
+          document.documentElement.classList.toggle('is-mobile', isMob);
+          (window as unknown as { __mountTabs: (name: string) => void }).__mountTabs('sess_10');
+        }, vp.mobile);
+        await page.waitForSelector('.tab-bar .tab .session-tab-seq');
+
+        // Check corner badges across 60%, 80%, 100%, 125%, 150% scales (15 combinations total across 375, 390, 1280 viewports)
+        for (const scalePct of scaleFactors) {
+          await page.evaluate((s) => {
+            (window as unknown as { __uiScale: { writeUiScale: (v: number) => void } }).__uiScale.writeUiScale(s);
+          }, scalePct);
+
+          const badgeChecks = await page.evaluate(() => {
+            const bar = document.querySelector('.tab-bar') as HTMLElement;
+            const tabs = [...bar.querySelectorAll<HTMLElement>('.tab')];
+            const isNonTransparentBorder = (style: CSSStyleDeclaration) => {
+              const topColor = style.borderTopColor;
+              const topWidth = parseFloat(style.borderTopWidth);
+              const leftWidth = parseFloat(style.borderLeftWidth);
+              const rightWidth = parseFloat(style.borderRightWidth);
+              return topWidth >= 0.5 && leftWidth >= 0.5 && rightWidth >= 0.5 && topColor !== 'transparent' && !topColor.includes('rgba(0, 0, 0, 0)');
+            };
+
+            return tabs.map((tab, idx) => {
+              const tabRect = tab.getBoundingClientRect();
+              const badgeGroup = tab.querySelector('.tab-top-left-badges') as HTMLElement;
+              const seq = tab.querySelector('.session-tab-seq') as HTMLElement;
+              const agent = tab.querySelector('.agent-badge') as HTMLElement;
+
+              if (!badgeGroup || !seq || !agent) {
+                return { idx, found: false };
+              }
+
+              const groupRect = badgeGroup.getBoundingClientRect();
+              const seqRect = seq.getBoundingClientRect();
+              const agentRect = agent.getBoundingClientRect();
+              const tabStyle = window.getComputedStyle(tab);
+
+              const borderOk = isNonTransparentBorder(tabStyle);
+              const noOverlap = seqRect.right <= agentRect.left + 0.5;
+              const hasDimensions = seqRect.width > 0 && seqRect.height > 0 && agentRect.width > 0 && agentRect.height > 0;
+              const insideTab = groupRect.left >= tabRect.left - 0.5 && groupRect.top >= tabRect.top - 4.5 && groupRect.right <= tabRect.right + 0.5;
+
+              return {
+                idx,
+                found: true,
+                borderOk,
+                noOverlap,
+                hasDimensions,
+                insideTab,
+              };
+            });
+          });
+
+          expect(badgeChecks).toHaveLength(18);
+          for (const c of badgeChecks) {
+            expect(c.found, `vp ${vp.width} scale ${scalePct}% tab ${c.idx} found`).toBe(true);
+            expect(c.hasDimensions, `vp ${vp.width} scale ${scalePct}% tab ${c.idx} dimensions`).toBe(true);
+            expect(c.noOverlap, `vp ${vp.width} scale ${scalePct}% tab ${c.idx} noOverlap`).toBe(true);
+            expect(c.insideTab, `vp ${vp.width} scale ${scalePct}% tab ${c.idx} insideTab`).toBe(true);
+            expect(c.borderOk, `vp ${vp.width} scale ${scalePct}% tab ${c.idx} borderOk`).toBe(true);
+          }
+        }
+
+        // Reset scale to 100 for remaining checks
+        await page.evaluate(() => {
+          (window as unknown as { __uiScale: { writeUiScale: (v: number) => void } }).__uiScale.writeUiScale(100);
+        });
+
+        // 1. Compare real rendered non-zero dimensions with corner badges visible vs hidden
+        const dims = await page.evaluate(() => {
+          const bar = document.querySelector('.tab-bar') as HTMLElement;
+          const tabs = [...bar.querySelectorAll<HTMLElement>('.tab')];
+          const measure = () => ({
+            barHeight: bar.getBoundingClientRect().height,
+            tabs: tabs.map((t) => ({
+              width: t.getBoundingClientRect().width,
+              height: t.getBoundingClientRect().height,
+            })),
+          });
+          const withBadges = measure();
+          const hideStyle = document.createElement('style');
+          hideStyle.textContent = '.session-tab-seq { display: none !important; }';
+          document.head.appendChild(hideStyle);
+          void bar.offsetHeight;
+          const withoutBadges = measure();
+          hideStyle.remove();
+          return { withBadges, withoutBadges };
+        });
+
+        expect(dims.withBadges.barHeight).toBeGreaterThanOrEqual(42);
+        expect(Math.abs(dims.withBadges.barHeight - dims.withoutBadges.barHeight)).toBeLessThan(0.01);
+        expect(dims.withBadges.tabs).toHaveLength(18);
+        for (let i = 0; i < dims.withBadges.tabs.length; i++) {
+          expect(dims.withBadges.tabs[i]!.width).toBeGreaterThan(40);
+          expect(dims.withBadges.tabs[i]!.height).toBeGreaterThanOrEqual(34);
+          expect(Math.abs(dims.withBadges.tabs[i]!.width - dims.withoutBadges.tabs[i]!.width)).toBeLessThan(0.01);
+          expect(Math.abs(dims.withBadges.tabs[i]!.height - dims.withoutBadges.tabs[i]!.height)).toBeLessThan(0.01);
+        }
+
+        // 2. Scroll Tab #10 flush to left edge of .tab-bar; verify Tab #10 and two-digit badge '10' are unclipped
+        const edgeCheck = await page.evaluate(() => {
+          const bar = document.querySelector('.tab-bar') as HTMLElement;
+          const tab1 = document.querySelector('[data-testid="session-tab-seq-sess_1"]')?.closest('.tab') as HTMLElement;
+          const badge1 = document.querySelector('[data-testid="session-tab-seq-sess_1"]') as HTMLElement;
+          bar.scrollLeft = 0;
+          const bBar0 = bar.getBoundingClientRect();
+          const b1 = badge1.getBoundingClientRect();
+          const t1 = tab1.getBoundingClientRect();
+
+          const badge10 = document.querySelector('[data-testid="session-tab-seq-sess_10"]') as HTMLElement;
+          const tab10 = badge10.closest('.tab') as HTMLElement;
+          const tab10Wrap = tab10.closest('.tab-wrap') as HTMLElement;
+          bar.scrollLeft = tab10Wrap.offsetLeft;
+          const bBar10 = bar.getBoundingClientRect();
+          const b10 = badge10.getBoundingClientRect();
+          const t10 = tab10.getBoundingClientRect();
+
+          const tab1Style = window.getComputedStyle(tab1);
+          const tab10Style = window.getComputedStyle(tab10);
+          const tab2 = document.querySelector('[data-testid="session-tab-seq-sess_2"]')?.closest('.tab') as HTMLElement;
+          const tab2Style = window.getComputedStyle(tab2);
+
+          const isNonTransparentBorder = (style: CSSStyleDeclaration) => {
+            const topColor = style.borderTopColor;
+            const topWidth = parseFloat(style.borderTopWidth);
+            const leftWidth = parseFloat(style.borderLeftWidth);
+            const rightWidth = parseFloat(style.borderRightWidth);
+            return topWidth >= 1 && leftWidth >= 1 && rightWidth >= 1 && topColor !== 'transparent' && !topColor.includes('rgba(0, 0, 0, 0)');
+          };
+
+          return {
+            tab1Text: badge1.textContent,
+            badge1LeftOk: b1.left >= bBar0.left - 0.5 && b1.left >= t1.left - 0.5,
+            badge1TopOk: b1.top >= bBar0.top - 0.5,
+            badge1SizeOk: b1.width > 0 && b1.height > 0,
+            tab10Text: badge10.textContent,
+            debugRects: { bar: bBar10, tab10: t10, badge10: b10, scrollLeft: bar.scrollLeft, wrapOffsetLeft: tab10Wrap.offsetLeft },
+            tab10VisibleOk: t10.left >= bBar10.left - 0.5 && t10.right <= bBar10.right + 0.5,
+            badge10LeftOk: b10.left >= bBar10.left - 0.5 && b10.left >= t10.left - 0.5,
+            badge10TopOk: b10.top >= bBar10.top - 0.5,
+            badge10RightOk: b10.right <= bBar10.right + 0.5,
+            badge10BottomOk: b10.bottom <= bBar10.bottom + 0.5,
+            badge10SizeOk: b10.width > 0 && b10.height > 0,
+            tab1BorderOk: isNonTransparentBorder(tab1Style),
+            tab2BorderOk: isNonTransparentBorder(tab2Style),
+            tab10BorderOk: isNonTransparentBorder(tab10Style),
+          };
+        });
+
+        expect(edgeCheck.tab1Text).toBe('1');
+        expect(edgeCheck.badge1LeftOk).toBe(true);
+        expect(edgeCheck.badge1TopOk).toBe(true);
+        expect(edgeCheck.badge1SizeOk).toBe(true);
+        expect(edgeCheck.tab10Text).toBe('10');
+        expect(edgeCheck.tab10VisibleOk, JSON.stringify(edgeCheck.debugRects)).toBe(true);
+        expect(edgeCheck.badge10LeftOk).toBe(true);
+        expect(edgeCheck.badge10TopOk).toBe(true);
+        expect(edgeCheck.badge10RightOk).toBe(true);
+        expect(edgeCheck.badge10BottomOk).toBe(true);
+        expect(edgeCheck.badge10SizeOk).toBe(true);
+        expect(edgeCheck.tab1BorderOk).toBe(true);
+        expect(edgeCheck.tab2BorderOk).toBe(true);
+        expect(edgeCheck.tab10BorderOk).toBe(true);
+
+        // 3. Causality test: verify alert pulse CSS animation preserves base borders, active surface gradients,
+        //    and top cyan/violet neon crowns at 0/250/500ms on both desktop and mobile (.layout-mobile), while pulsing red at 250ms.
+        {
+          const toggleMobileLayout = async (enable: boolean) => {
+            await page.evaluate((on) => {
+              const rootEl = document.getElementById('root');
+              rootEl?.classList.toggle('layout-mobile', on);
+            }, enable);
+          };
+
+          await toggleMobileLayout(vp.mobile);
+          await page.evaluate(() => {
+            (window as unknown as { __mountTabs: (active: string, alerts: string[]) => void }).__mountTabs('sess_1', ['sess_1', 'sess_2', 'sess_3', 'sess_4']);
+          });
+
+          const alertChecks1 = await page.evaluate(() => {
+            const sample = (selector: string) => {
+              const el = document.querySelector(selector) as HTMLElement;
+              if (!el) return null;
+              const anim = el.getAnimations().find((a) => (a as CSSAnimation).animationName?.includes('alert'));
+              if (!anim) return null;
+              anim.pause();
+              const times: Record<number, { color: string; style: string; width: string; bgImage: string; boxShadow: string; isTransparent: boolean }> = {};
+              for (const ms of [0, 250, 500]) {
+                anim.currentTime = ms;
+                const s = window.getComputedStyle(el);
+                times[ms] = {
+                  color: s.borderTopColor,
+                  style: s.borderTopStyle,
+                  width: s.borderTopWidth,
+                  bgImage: s.backgroundImage,
+                  boxShadow: s.boxShadow,
+                  isTransparent: s.borderTopColor === 'transparent' || s.borderTopColor.includes('rgba(0, 0, 0, 0)'),
+                };
+              }
+              return times;
+            };
+
+            return {
+              regInactive: sample('.tab:not(.brain):not(.incognito):not(.active).alert'),
+              brainInactive: sample('.tab.brain:not(.incognito):not(.active).alert'),
+              brainIncognitoInactive: sample('.tab.brain.incognito:not(.active).alert'),
+              brainActive: sample('.tab.brain.active.alert'),
+            };
+          });
+
+          for (const item of [alertChecks1.regInactive, alertChecks1.brainInactive, alertChecks1.brainIncognitoInactive, alertChecks1.brainActive]) {
+            expect(item).not.toBeNull();
+            expect(item![0].isTransparent).toBe(false);
+            expect(parseFloat(item![0].width)).toBeGreaterThanOrEqual(1);
+            expect(item![500].isTransparent).toBe(false);
+            expect(parseFloat(item![500].width)).toBeGreaterThanOrEqual(1);
+            expect(item![250].color).toBe('rgb(239, 68, 68)');
+          }
+          expect(alertChecks1.brainIncognitoInactive![0].style).toBe('dashed');
+          expect(alertChecks1.brainIncognitoInactive![250].style).toBe('dashed');
+          expect(alertChecks1.brainIncognitoInactive![500].style).toBe('dashed');
+          // Brain active tab retains purple border at 0 and 500ms, plus active gradient + violet neon crown + red pulse at 250ms
+          expect(alertChecks1.brainActive![0].color).not.toBe('rgb(59, 130, 246)');
+          expect(alertChecks1.brainActive![500].color).not.toBe('rgb(59, 130, 246)');
+          for (const ms of [0, 250, 500] as const) {
+            expect(alertChecks1.brainActive![ms].bgImage).toContain('linear-gradient');
+            expect(alertChecks1.brainActive![ms].boxShadow).toContain('221, 214, 254');
+          }
+          expect(alertChecks1.brainActive![250].boxShadow).toContain('239, 68, 68');
+
+          // Check active regular tab and active brain incognito tab alerts
+          await page.evaluate(() => {
+            (window as unknown as { __mountTabs: (active: string, alerts: string[]) => void }).__mountTabs('sess_2', ['sess_2', 'sess_3']);
+          });
+
+          const alertChecks2 = await page.evaluate(() => {
+            const sample = (selector: string) => {
+              const el = document.querySelector(selector) as HTMLElement;
+              if (!el) return null;
+              const anim = el.getAnimations().find((a) => (a as CSSAnimation).animationName?.includes('alert'));
+              if (!anim) return null;
+              anim.pause();
+              const times: Record<number, { color: string; style: string; width: string; bgImage: string; boxShadow: string; isTransparent: boolean }> = {};
+              for (const ms of [0, 250, 500]) {
+                anim.currentTime = ms;
+                const s = window.getComputedStyle(el);
+                times[ms] = {
+                  color: s.borderTopColor,
+                  style: s.borderTopStyle,
+                  width: s.borderTopWidth,
+                  bgImage: s.backgroundImage,
+                  boxShadow: s.boxShadow,
+                  isTransparent: s.borderTopColor === 'transparent' || s.borderTopColor.includes('rgba(0, 0, 0, 0)'),
+                };
+              }
+              return times;
+            };
+
+            return {
+              brainIncognitoActive: sample('.tab.brain.incognito.active.alert'),
+              regInactive: sample('.tab:not(.brain):not(.incognito):not(.active).alert'),
+            };
+          });
+
+          expect(alertChecks2.brainIncognitoActive).not.toBeNull();
+          expect(alertChecks2.brainIncognitoActive![0].isTransparent).toBe(false);
+          expect(alertChecks2.brainIncognitoActive![0].style).toBe('dashed');
+          expect(alertChecks2.brainIncognitoActive![0].color).not.toBe('rgb(59, 130, 246)');
+          expect(alertChecks2.brainIncognitoActive![250].color).toBe('rgb(239, 68, 68)');
+          expect(alertChecks2.brainIncognitoActive![250].style).toBe('dashed');
+          expect(alertChecks2.brainIncognitoActive![500].isTransparent).toBe(false);
+          expect(alertChecks2.brainIncognitoActive![500].style).toBe('dashed');
+          expect(alertChecks2.brainIncognitoActive![500].color).not.toBe('rgb(59, 130, 246)');
+          for (const ms of [0, 250, 500] as const) {
+            expect(alertChecks2.brainIncognitoActive![ms].bgImage).toContain('linear-gradient');
+            expect(alertChecks2.brainIncognitoActive![ms].boxShadow).toContain('221, 214, 254');
+          }
+          expect(alertChecks2.brainIncognitoActive![250].boxShadow).toContain('239, 68, 68');
+
+          await page.evaluate(() => {
+            (window as unknown as { __mountTabs: (active: string, alerts: string[]) => void }).__mountTabs('sess_3', ['sess_3']);
+          });
+
+          const regActiveAlert = await page.evaluate(() => {
+            const el = document.querySelector('.tab:not(.brain):not(.incognito).active.alert') as HTMLElement;
+            if (!el) return null;
+            const anim = el.getAnimations().find((a) => (a as CSSAnimation).animationName?.includes('alert'));
+            if (!anim) return null;
+            anim.pause();
+            const times: Record<number, { color: string; style: string; width: string; bgImage: string; boxShadow: string; isTransparent: boolean }> = {};
+            for (const ms of [0, 250, 500]) {
+              anim.currentTime = ms;
+              const s = window.getComputedStyle(el);
+              times[ms] = {
+                color: s.borderTopColor,
+                style: s.borderTopStyle,
+                width: s.borderTopWidth,
+                bgImage: s.backgroundImage,
+                boxShadow: s.boxShadow,
+                isTransparent: s.borderTopColor === 'transparent' || s.borderTopColor.includes('rgba(0, 0, 0, 0)'),
+              };
+            }
+            return times;
+          });
+
+          expect(regActiveAlert).not.toBeNull();
+          expect(regActiveAlert![0].isTransparent).toBe(false);
+          expect(regActiveAlert![250].color).toBe('rgb(239, 68, 68)');
+          expect(regActiveAlert![500].isTransparent).toBe(false);
+          for (const ms of [0, 250, 500] as const) {
+            expect(regActiveAlert![ms].bgImage).toContain('linear-gradient');
+            expect(regActiveAlert![ms].boxShadow).toContain('103, 232, 249');
+          }
+          expect(regActiveAlert![250].boxShadow).toContain('239, 68, 68');
+          await toggleMobileLayout(false);
+        }
+
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it('keeps mobile top bar, server latency, chevron, and all tool buttons inside 320px and 375px viewports on web and android in real Chromium', { timeout: 45_000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      return;
+    }
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>${css}</style>
+</head>
+<body style="margin:0;background:#080d16;">
+  <div class="layout layout-mobile" style="width:100vw;height:100vh;">
+    <main class="main" style="width:100%;min-width:0;display:flex;flex-direction:column;">
+      <div class="mobile-server-bar" data-testid="mobile-server-bar">
+        <button class="mobile-sidebar-toggle" type="button">☰</button>
+        <div class="mobile-server-switcher-wrap">
+          <button class="mobile-server-btn" type="button" title="Very Long Production Node Identifier Alpha">
+            <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
+            <span class="mobile-server-btn-name">Very Long Production Node Identifier Alpha</span>
+            <span class="share-state-indicator" aria-label="Shared">👥</span>
+            <span class="mobile-server-latency" title="32ms">●<span class="mobile-server-latency-val"> 32ms</span></span>
+            <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
+          </button>
+        </div>
+        <div class="mobile-server-actions">
+          <div class="mobile-remote-desktop-group">
+            <button class="view-toggle daemon-remote-desktop-btn" type="button">🖥</button>
+            <button class="controlled-nodes-quick-trigger" type="button">▾</button>
+          </div>
+          <button class="view-toggle" type="button">📁</button>
+          <button class="view-toggle" type="button">🌐</button>
+          <button class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" type="button">⚡</button>
+          <button class="view-toggle mobile-cloud-docs-marquee-btn" type="button">📄</button>
+          <button class="view-toggle" type="button">💬</button>
+        </div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>`;
+
+    const browser = await chromium.launch({ headless: true, executablePath });
+    try {
+      const testCases = [
+        { width: 320, height: 568, platform: 'web' },
+        { width: 320, height: 568, platform: 'android' },
+        { width: 375, height: 667, platform: 'web' },
+        { width: 375, height: 667, platform: 'android' },
+      ];
+
+      for (const tc of testCases) {
+        const page = await browser.newPage({ viewport: { width: tc.width, height: tc.height } });
+        await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+        await page.goto('https://imcodes.test/');
+        if (tc.platform === 'android') {
+          await page.evaluate(() => {
+            document.documentElement.setAttribute('data-native-platform', 'android');
+          });
+        }
+
+        const metrics = await page.evaluate((vpWidth) => {
+          const bar = document.querySelector('.mobile-server-bar') as HTMLElement;
+          const toggle = document.querySelector('.mobile-sidebar-toggle') as HTMLElement;
+          const btn = document.querySelector('.mobile-server-btn') as HTMLElement;
+          const icon = document.querySelector('.mobile-server-btn-icon') as HTMLElement;
+          const name = document.querySelector('.mobile-server-btn-name') as HTMLElement;
+          const share = document.querySelector('.share-state-indicator') as HTMLElement;
+          const latency = document.querySelector('.mobile-server-latency') as HTMLElement;
+          const chevron = document.querySelector('.mobile-server-btn-chevron') as HTMLElement;
+          const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+          const actionButtons = Array.from(actions.querySelectorAll('button'));
+          const lastActionBtn = actionButtons[actionButtons.length - 1];
+
+          const bBar = bar.getBoundingClientRect();
+          const bToggle = toggle.getBoundingClientRect();
+          const bBtn = btn.getBoundingClientRect();
+          const bIcon = icon.getBoundingClientRect();
+          const bName = name.getBoundingClientRect();
+          const bShare = share.getBoundingClientRect();
+          const bLatency = latency.getBoundingClientRect();
+          const bChevron = chevron.getBoundingClientRect();
+          const bActions = actions.getBoundingClientRect();
+          const bLastBtn = lastActionBtn.getBoundingClientRect();
+
+          const yCenter = bBtn.top + bBtn.height / 2;
+          const hitPoints = [
+            { label: 'icon', x: bIcon.left + bIcon.width / 2, y: yCenter },
+            { label: 'name', x: bName.left + bName.width / 2, y: yCenter },
+            { label: 'share', x: bShare.left + bShare.width / 2, y: yCenter },
+            { label: 'latency', x: bLatency.left + bLatency.width / 2, y: yCenter },
+            { label: 'chevron', x: bChevron.left + bChevron.width / 2, y: yCenter },
+            { label: 'rightEdge', x: bBtn.right - 2, y: yCenter },
+          ];
+          const hitResults = hitPoints.map((pt) => {
+            const hit = document.elementFromPoint(pt.x, pt.y);
+            return {
+              ...pt,
+              isBtn: hit === btn,
+              hitTag: hit ? `${hit.tagName}.${hit.className}` : 'null',
+            };
+          });
+
+          (window as unknown as { __mobileBtnClicks?: number }).__mobileBtnClicks = 0;
+          btn.addEventListener('click', () => {
+            const w = window as unknown as { __mobileBtnClicks?: number };
+            w.__mobileBtnClicks = (w.__mobileBtnClicks ?? 0) + 1;
+          });
+
+          return {
+            barWidth: bBar.width,
+            toggleRight: bToggle.right,
+            btnLeft: bBtn.left,
+            btnRight: bBtn.right,
+            btnWidth: bBtn.width,
+            nameLeft: bName.left,
+            nameRight: bName.right,
+            nameWidth: bName.width,
+            nameTruncated: name.scrollWidth > name.clientWidth,
+            latencyLeft: bLatency.left,
+            latencyRight: bLatency.right,
+            chevronLeft: bChevron.left,
+            chevronRight: bChevron.right,
+            actionsLeft: bActions.left,
+            actionsRight: bActions.right,
+            actionsWidth: bActions.width,
+            lastBtnRight: bLastBtn.right,
+            vpWidth,
+            hitResults,
+          };
+        }, tc.width);
+
+        // 1. Mobile top bar fits viewport
+        expect(metrics.barWidth, `${tc.platform} ${tc.width} bar width`).toBeLessThanOrEqual(tc.width + 0.5);
+
+        // 2. Server dropdown button does not overlap toggle or actions
+        expect(metrics.btnLeft, `${tc.platform} ${tc.width} btn left`).toBeGreaterThanOrEqual(metrics.toggleRight - 0.5);
+        expect(metrics.btnRight, `${tc.platform} ${tc.width} btn right`).toBeLessThanOrEqual(metrics.actionsLeft + 0.5);
+
+        // 3. Name has usable width (>= 20px) and long server name is truncated
+        expect(metrics.nameWidth, `${tc.platform} ${tc.width} name width`).toBeGreaterThanOrEqual(20);
+        expect(metrics.nameTruncated, `${tc.platform} ${tc.width} name truncated`).toBe(true);
+
+        // 4. Latency and chevron stay inside server button
+        expect(metrics.latencyLeft, `${tc.platform} ${tc.width} latency left`).toBeGreaterThanOrEqual(metrics.nameRight - 0.5);
+        expect(metrics.chevronLeft, `${tc.platform} ${tc.width} chevron left`).toBeGreaterThanOrEqual(metrics.latencyRight - 0.5);
+        expect(metrics.chevronRight, `${tc.platform} ${tc.width} chevron inside btn`).toBeLessThanOrEqual(metrics.btnRight + 0.5);
+
+        // 5. All action buttons stay within the viewport (last action button right <= viewport width)
+        expect(metrics.lastBtnRight, `${tc.platform} ${tc.width} last btn in viewport`).toBeLessThanOrEqual(tc.width + 0.5);
+
+        // 6. Entire width of .mobile-server-btn (including latency badge, chevron, and right edge) resolves
+        // to .mobile-server-btn via elementFromPoint and activates the button on real mouse click.
+        for (const hr of metrics.hitResults) {
+          expect(hr.isBtn, `${tc.platform} ${tc.width} elementFromPoint(${hr.label}) hit ${hr.hitTag}`).toBe(true);
+        }
+        for (const label of ['latency', 'chevron', 'rightEdge']) {
+          const pt = metrics.hitResults.find((hr) => hr.label === label)!;
+          await page.mouse.click(pt.x, pt.y);
+        }
+        const totalClicks = await page.evaluate(() => (window as unknown as { __mobileBtnClicks?: number }).__mobileBtnClicks ?? 0);
+        expect(totalClicks, `${tc.platform} ${tc.width} right-side real clicks`).toBe(3);
+
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  it('keeps mobile top bar, quick-return button, latency, chevron, and full tool actions single-row and clickable across 320-640px web and android in shared return state', { timeout: 60_000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      return;
+    }
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>${css}</style>
+</head>
+<body style="margin:0;background:#080d16;">
+  <div class="layout layout-mobile" style="width:100vw;height:100vh;">
+    <main class="main" style="width:100%;min-width:0;display:flex;flex-direction:column;">
+      <div class="mobile-server-bar has-shared-return" data-testid="mobile-server-bar">
+        <button class="mobile-sidebar-toggle" type="button">☰</button>
+        <div class="mobile-server-switcher-wrap">
+          <button class="mobile-server-btn mobile-server-btn-return-hint" type="button" title="Very Long Production Node Identifier Alpha With Extended Shared Workspace Label">
+            <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
+            <span class="mobile-server-btn-name">Very Long Production Node Identifier Alpha With Extended Shared Workspace Label</span>
+            <span class="share-state-indicator share-state-indicator-icon-only share-state-indicator-shared-in" aria-label="Shared"><span class="share-state-icon">⇄</span></span>
+            <span class="mobile-server-latency" title="32ms">●<span class="mobile-server-latency-val"> 32ms</span></span>
+            <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
+          </button>
+        </div>
+        <button class="mobile-shared-return-btn" data-testid="shared-return-quick-btn" type="button" aria-label="Return to Origin Server">←</button>
+        <div class="mobile-server-actions">
+          <div class="mobile-remote-desktop-group">
+            <button class="view-toggle daemon-remote-desktop-btn" type="button"><svg width="17" height="17" viewBox="0 0 24 24"><rect x="2" y="2.5" width="20" height="14" rx="1.8"/></svg></button>
+            <button class="controlled-nodes-quick-trigger" type="button">▾</button>
+          </div>
+          <button class="view-toggle" type="button">📁</button>
+          <button class="view-toggle" type="button">🌐</button>
+          <button class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" type="button"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 2L2 7"/></svg></button>
+          <button class="view-toggle mobile-cloud-docs-marquee-btn" type="button"><svg width="17" height="17" viewBox="0 0 24 24"><path d="M5.5 3.5h7.25"/></svg></button>
+          <button class="view-toggle" type="button">💬</button>
+        </div>
+      </div>
+      <div class="tab-bar" data-testid="below-tab-bar" style="min-height:36px;">
+        <button class="tab active" type="button">main</button>
+      </div>
+    </main>
+  </div>
+</body>
+</html>`;
+
+    const browser = await chromium.launch({ headless: true, executablePath });
+    try {
+      const testCases = [
+        { width: 320, height: 568, platform: 'web' },
+        { width: 320, height: 568, platform: 'android' },
+        { width: 360, height: 780, platform: 'web' },
+        { width: 360, height: 780, platform: 'android' },
+        { width: 375, height: 667, platform: 'web' },
+        { width: 375, height: 667, platform: 'android' },
+        { width: 390, height: 844, platform: 'web' },
+        { width: 390, height: 844, platform: 'android' },
+        { width: 420, height: 844, platform: 'web' },
+        { width: 420, height: 844, platform: 'android' },
+        { width: 421, height: 844, platform: 'web' },
+        { width: 421, height: 844, platform: 'android' },
+        { width: 430, height: 932, platform: 'web' },
+        { width: 430, height: 932, platform: 'android' },
+        { width: 480, height: 932, platform: 'web' },
+        { width: 480, height: 932, platform: 'android' },
+        { width: 640, height: 932, platform: 'web' },
+        { width: 640, height: 932, platform: 'android' },
+      ];
+
+      for (const tc of testCases) {
+        const page = await browser.newPage({ viewport: { width: tc.width, height: tc.height } });
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+        await page.goto('https://imcodes.test/');
+        if (tc.platform === 'android') {
+          await page.evaluate(() => {
+            document.documentElement.setAttribute('data-native-platform', 'android');
+          });
+        }
+
+        const metrics = await page.evaluate((vpWidth) => {
+          const bar = document.querySelector('.mobile-server-bar') as HTMLElement;
+          const toggle = document.querySelector('.mobile-sidebar-toggle') as HTMLElement;
+          const btn = document.querySelector('.mobile-server-btn') as HTMLElement;
+          const icon = document.querySelector('.mobile-server-btn-icon') as HTMLElement;
+          const name = document.querySelector('.mobile-server-btn-name') as HTMLElement;
+          const share = document.querySelector('.share-state-indicator') as HTMLElement;
+          const latency = document.querySelector('.mobile-server-latency') as HTMLElement;
+          const chevron = document.querySelector('.mobile-server-btn-chevron') as HTMLElement;
+          const quickBtn = document.querySelector('[data-testid="shared-return-quick-btn"]') as HTMLElement;
+          const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+          const actionButtons = Array.from(actions.querySelectorAll('button'));
+          const lastActionBtn = actionButtons[actionButtons.length - 1];
+          const tabBar = document.querySelector('[data-testid="below-tab-bar"]') as HTMLElement;
+
+          const bBar = bar.getBoundingClientRect();
+          const bToggle = toggle.getBoundingClientRect();
+          const bBtn = btn.getBoundingClientRect();
+          const bIcon = icon.getBoundingClientRect();
+          const bName = name.getBoundingClientRect();
+          const bShare = share.getBoundingClientRect();
+          const bLatency = latency.getBoundingClientRect();
+          const bChevron = chevron.getBoundingClientRect();
+          const bQuick = quickBtn.getBoundingClientRect();
+          const bActions = actions.getBoundingClientRect();
+          const bLastBtn = lastActionBtn.getBoundingClientRect();
+          const bTabBar = tabBar.getBoundingClientRect();
+
+          const yCenter = bBtn.top + bBtn.height / 2;
+          const hitPoints = [
+            { label: 'icon', x: bIcon.left + bIcon.width / 2, y: yCenter },
+            { label: 'name', x: bName.left + bName.width / 2, y: yCenter },
+            { label: 'share', x: bShare.left + bShare.width / 2, y: yCenter },
+            { label: 'latency', x: bLatency.left + bLatency.width / 2, y: yCenter },
+            { label: 'chevron', x: bChevron.left + bChevron.width / 2, y: yCenter },
+            { label: 'rightEdge', x: bBtn.right - 2, y: yCenter },
+          ];
+          const hitResults = hitPoints.map((pt) => {
+            const hit = document.elementFromPoint(pt.x, pt.y);
+            return { ...pt, isBtn: hit === btn, hitTag: hit ? `${hit.tagName}.${hit.className}` : 'null' };
+          });
+          const quickHit = document.elementFromPoint(bQuick.left + bQuick.width / 2, bQuick.top + bQuick.height / 2) === quickBtn;
+          const tabHit = document.elementFromPoint(bTabBar.left + 12, bTabBar.top + bTabBar.height / 2) === tabBar.querySelector('.tab');
+
+          (window as unknown as { __mobileBtnClicks?: number; __quickReturnClicks?: number }).__mobileBtnClicks = 0;
+          (window as unknown as { __mobileBtnClicks?: number; __quickReturnClicks?: number }).__quickReturnClicks = 0;
+          btn.addEventListener('click', () => {
+            const w = window as unknown as { __mobileBtnClicks?: number };
+            w.__mobileBtnClicks = (w.__mobileBtnClicks ?? 0) + 1;
+          });
+          quickBtn.addEventListener('click', () => {
+            const w = window as unknown as { __quickReturnClicks?: number };
+            w.__quickReturnClicks = (w.__quickReturnClicks ?? 0) + 1;
+          });
+
+          return {
+            barWidth: bBar.width,
+            barHeight: bBar.height,
+            barBottom: bBar.bottom,
+            tabTop: bTabBar.top,
+            toggleRight: bToggle.right,
+            btnLeft: bBtn.left,
+            btnRight: bBtn.right,
+            nameWidth: bName.width,
+            nameRight: bName.right,
+            nameTruncated: name.scrollWidth > name.clientWidth,
+            latencyLeft: bLatency.left,
+            latencyRight: bLatency.right,
+            chevronLeft: bChevron.left,
+            chevronRight: bChevron.right,
+            quickLeft: bQuick.left,
+            quickRight: bQuick.right,
+            quickBottom: bQuick.bottom,
+            quickWidth: bQuick.width,
+            actionsLeft: bActions.left,
+            lastBtnRight: bLastBtn.right,
+            vpWidth,
+            hitResults,
+            quickHit,
+            tabHit,
+            quickCenter: { x: bQuick.left + bQuick.width / 2, y: bQuick.top + bQuick.height / 2 },
+          };
+        }, tc.width);
+
+        expect(metrics.barWidth, `${tc.platform} ${tc.width} bar width`).toBeLessThanOrEqual(tc.width + 0.5);
+        expect(metrics.barHeight, `${tc.platform} ${tc.width} single-row bar height`).toBeLessThanOrEqual(46);
+        expect(metrics.btnLeft, `${tc.platform} ${tc.width} btn left`).toBeGreaterThanOrEqual(metrics.toggleRight - 0.5);
+        expect(metrics.quickLeft, `${tc.platform} ${tc.width} quick left`).toBeGreaterThanOrEqual(metrics.btnRight - 0.5);
+        expect(metrics.quickRight, `${tc.platform} ${tc.width} quick right`).toBeLessThanOrEqual(metrics.actionsLeft + 0.5);
+        expect(metrics.quickWidth, `${tc.platform} ${tc.width} quick width`).toBeGreaterThanOrEqual(22);
+        expect(metrics.nameWidth, `${tc.platform} ${tc.width} name width`).toBeGreaterThanOrEqual(20);
+        expect(metrics.nameTruncated, `${tc.platform} ${tc.width} name truncated`).toBe(true);
+        expect(metrics.latencyLeft, `${tc.platform} ${tc.width} latency left`).toBeGreaterThanOrEqual(metrics.nameRight - 0.5);
+        expect(metrics.chevronLeft, `${tc.platform} ${tc.width} chevron left`).toBeGreaterThanOrEqual(metrics.latencyRight - 0.5);
+        expect(metrics.chevronRight, `${tc.platform} ${tc.width} chevron inside btn`).toBeLessThanOrEqual(metrics.btnRight + 0.5);
+        expect(metrics.lastBtnRight, `${tc.platform} ${tc.width} last action in viewport`).toBeLessThanOrEqual(tc.width + 0.5);
+        expect(metrics.quickBottom, `${tc.platform} ${tc.width} quick bottom`).toBeLessThanOrEqual(metrics.barBottom + 0.5);
+        expect(metrics.tabTop, `${tc.platform} ${tc.width} tab bar below`).toBeGreaterThanOrEqual(metrics.barBottom - 0.5);
+        expect(metrics.quickHit, `${tc.platform} ${tc.width} quick button hit`).toBe(true);
+        expect(metrics.tabHit, `${tc.platform} ${tc.width} tab below unblocked`).toBe(true);
+
+        for (const hr of metrics.hitResults) {
+          expect(hr.isBtn, `${tc.platform} ${tc.width} elementFromPoint(${hr.label}) hit ${hr.hitTag}`).toBe(true);
+        }
+        for (const label of ['latency', 'chevron', 'rightEdge']) {
+          const pt = metrics.hitResults.find((hr) => hr.label === label)!;
+          await page.mouse.click(pt.x, pt.y);
+        }
+        await page.mouse.click(metrics.quickCenter.x, metrics.quickCenter.y);
+        const clicks = await page.evaluate(() => ({
+          btn: (window as unknown as { __mobileBtnClicks?: number }).__mobileBtnClicks ?? 0,
+          quick: (window as unknown as { __quickReturnClicks?: number }).__quickReturnClicks ?? 0,
+        }));
+        expect(clicks.btn, `${tc.platform} ${tc.width} btn clicks`).toBe(3);
+        expect(clicks.quick, `${tc.platform} ${tc.width} quick clicks`).toBe(1);
+
+        await page.close();
+      }
     } finally {
       await browser.close();
     }

@@ -1,0 +1,389 @@
+/*
+ * Copyright the IM.codes contributors.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0 (MPL-2.0). If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+/*
+ * Collabora Online (CODE) custom branding overrides.
+ *
+ * Loaded by coolwsd via /usr/share/coolwsd/browser/dist/branding.css.
+ *
+ * Complies with Collabora Online trademark guidelines and MPL-2.0
+ * by removing Collabora logos and promotional links while preserving
+ * complete editor layout, menubar document type icon (Writer/Calc/Impress
+ * file icon / createDocument action), and document canvas functionality.
+ *
+ * Note: Welcome dialog is disabled at startup via --o:welcome.enable=false
+ * and deploy/collabora/branding-custom.js rather than hidden via CSS, ensuring
+ * map/editor keyboard focus is never trapped.
+ */
+
+/* 1. Collabora CODE branding logos across notebookbar and classic compact modes */
+#toolbar-logo,
+#product-logo,
+#integrator-logo,
+.integrator-logo,
+.cool-annotation-header .cool-annotation-author-avatar-img[src*="collabora"],
+.cool-annotation-header img[src*="collabora"] {
+	display: none !important;
+	visibility: hidden !important;
+	pointer-events: none !important;
+	width: 0 !important;
+	height: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+/* 2. About dialog branding links & promotional badges */
+#about-dialog-logos,
+#about-dialog-header,
+#lokit-extra,
+.about-dialog-collabora-logo,
+.about-dialog-community-logo {
+	display: none !important;
+}
+
+/* 3. Watermarks (if rendered) */
+#watermark,
+.cool-annotation-watermark {
+	display: none !important;
+}
+
+/* 4. Mobile / narrow-viewport UX & tablet-compact layout overrides (<= 768px) */
+@media (max-width: 768px) {
+	/* Hide redundant back/close controls inside embedded iframe (IM.codes shell owns navigation) */
+	#toolbar-mobile-back,
+	#closebuttonwrapper,
+	#document-title-bar,
+	#document-titlebar,
+	#document-name-input {
+		display: none !important;
+	}
+
+	/* Keep tablet-compact top toolbar in a single horizontally scrollable row with comfortable hit targets */
+	#toolbar-wrapper {
+		min-height: 36px !important;
+	}
+
+	nav.main-nav {
+		min-height: 36px !important;
+	}
+
+	#toolbar-up,
+	.main-nav .toolbar {
+		display: flex !important;
+		flex-wrap: nowrap !important;
+		align-items: center !important;
+		overflow-x: auto !important;
+		overflow-y: hidden !important;
+		-webkit-overflow-scrolling: touch;
+		scrollbar-width: none;
+		min-height: 36px !important;
+		padding: 2px 4px !important;
+	}
+
+	#toolbar-up::-webkit-scrollbar,
+	.main-nav .toolbar::-webkit-scrollbar {
+		display: none;
+	}
+
+	#toolbar-up .w2ui-tb-button,
+	#toolbar-up .unobutton {
+		min-width: 30px;
+		min-height: 30px;
+	}
+
+	/* Minimize dead surrounding canvas padding on narrow Writer/document viewports */
+	#document-container,
+	.leaflet-container {
+		padding: 0 !important;
+		margin: 0 !important;
+	}
+
+	/* Keep document canvas full-width on Impress/Draw; stack slide sorter at bottom if opened */
+	#main-document-content {
+		flex-direction: column !important;
+	}
+
+	#document-and-notes {
+		flex: 1 1 auto !important;
+		width: 100% !important;
+		min-width: 0 !important;
+		min-height: 0 !important;
+	}
+
+	#navigation-sidebar.visible {
+		order: 2;
+		width: 100% !important;
+		max-width: 100% !important;
+		height: 112px !important;
+		max-height: 112px !important;
+		flex: 0 0 auto !important;
+		border-inline-end: none !important;
+		border-top: 1px solid var(--color-border) !important;
+	}
+
+	#navigation-sidebar.visible #slide-sorter {
+		display: flex !important;
+		flex-direction: row !important;
+		overflow-x: auto !important;
+		overflow-y: hidden !important;
+		white-space: nowrap !important;
+	}
+
+	/* Neutralize Collabora mobile bar styling if device-mobile.css ever loads before/alongside tablet overrides */
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row,
+	#toolbar-wrapper.mobile #toolbar-row {
+		background-color: var(--color-background-lighter, #f8fafc) !important;
+		color: var(--color-main-text, #1e293b) !important;
+		border-bottom: 1px solid var(--color-border, rgba(0, 0, 0, 0.08)) !important;
+	}
+
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon,
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon::before,
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon::after {
+		background: var(--color-main-text, #1e293b) !important;
+	}
+
+	/* In mobile read-only mode (IM.codes unified header owns top bar), hide Collabora's redundant chrome cleanly */
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-wrapper,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly nav.main-nav,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-down,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #mobile-edit-button {
+		display: none !important;
+		height: 0 !important;
+		min-height: 0 !important;
+		padding: 0 !important;
+		margin: 0 !important;
+		border: none !important;
+	}
+
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #main-document-content,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-and-notes,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-container,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-container.readonly.mobile {
+		position: relative !important;
+		top: 0 !important;
+		bottom: 0 !important;
+		height: 100% !important;
+		padding: 0 !important;
+		margin: 0 !important;
+	}
+
+	/* Bottom formatting bar & mobile wizard safe-area clearance above virtual keyboard / Home Indicator */
+	#toolbar-down {
+		padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+	}
+
+	.ui-header.level-1.mobile-wizard {
+		min-height: 36px;
+	}
+}
+
+/* 5. Phone narrow-screen (< 768px) Collabora edit-mode chrome & SmartMenus collapse */
+@media (max-width: 767px) {
+	/* Collapse redundant classic menubar chrome (Editing pill, doc logo/title/user list) on phone */
+	html.imcodes-collabora-mobile nav.main-nav,
+	nav.main-nav {
+		height: 0 !important;
+		min-height: 0 !important;
+		max-height: 0 !important;
+		padding: 0 !important;
+		margin: 0 !important;
+		border: none !important;
+		overflow: visible !important;
+		position: relative !important;
+	}
+
+	nav.main-nav > :not(#main-menu-state):not(#main-menu) {
+		display: none !important;
+	}
+
+	#main-menu-state {
+		position: absolute !important;
+		width: 0 !important;
+		height: 0 !important;
+		opacity: 0 !important;
+		pointer-events: none !important;
+		margin: 0 !important;
+	}
+
+	/* SmartMenus bundle.css only applies horizontal rules at min-width:768px; collapse unchecked #main-menu cleanly on <768px */
+	#main-menu-state:not(:checked) ~ #main-menu {
+		display: none !important;
+	}
+
+	/* Floating menu card when hamburger toggle opens #main-menu without covering/displacing #toolbar-row */
+	#main-menu-state:checked ~ #main-menu {
+		display: flex !important;
+		flex-direction: column !important;
+		position: fixed !important;
+		top: 40px !important;
+		right: 6px !important;
+		left: auto !important;
+		width: min(260px, calc(100vw - 12px)) !important;
+		max-height: 65vh !important;
+		overflow-y: auto !important;
+		overflow-x: hidden !important;
+		z-index: 1200 !important;
+		background: var(--color-background-lighter, #ffffff) !important;
+		color: var(--color-main-text, #1e293b) !important;
+		border: 1px solid var(--color-border, rgba(15, 23, 42, 0.16)) !important;
+		border-radius: 10px !important;
+		box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24) !important;
+		padding: 4px !important;
+		margin: 0 !important;
+		list-style: none !important;
+	}
+
+	#main-menu-state:checked ~ #main-menu > li {
+		float: none !important;
+		display: block !important;
+		width: 100% !important;
+		margin: 0 !important;
+	}
+
+	#main-menu-state:checked ~ #main-menu > li > a {
+		display: flex !important;
+		align-items: center !important;
+		justify-content: space-between !important;
+		width: 100% !important;
+		padding: 8px 12px !important;
+		box-sizing: border-box !important;
+		white-space: nowrap !important;
+	}
+
+	#toolbar-wrapper {
+		min-height: 36px !important;
+		overflow: hidden !important;
+	}
+
+	#toolbar-row {
+		display: flex !important;
+		flex-wrap: nowrap !important;
+		align-items: center !important;
+		width: 100% !important;
+		min-height: 36px !important;
+		max-height: 40px !important;
+		overflow: hidden !important;
+		box-sizing: border-box !important;
+	}
+
+	#toolbar-up {
+		flex: 1 1 auto !important;
+		min-width: 0 !important;
+		width: auto !important;
+		height: 36px !important;
+		min-height: 36px !important;
+		max-height: 36px !important;
+		gap: 2px !important;
+		padding: 2px 4px !important;
+	}
+
+	#toolbar-up .jsdialog.ui-toolbar,
+	#toolbar-up > table,
+	#toolbar-up > table > tbody,
+	#toolbar-up > table > tbody > tr {
+		display: flex !important;
+		flex-wrap: nowrap !important;
+		align-items: center !important;
+		gap: 2px !important;
+		height: 32px !important;
+	}
+
+	#toolbar-up .ui-spacer,
+	#toolbar-up .jsdialog.ui-spacer,
+	#toolbar-up .w2ui-break {
+		display: none !important;
+	}
+
+	#toolbar-up .w2ui-tb-button,
+	#toolbar-up .unobutton,
+	#toolbar-up .unotoolbutton,
+	#toolbar-up .ui-menubutton,
+	#toolbar-up .ui-pushbutton,
+	#toolbar-up .ui-combobox {
+		flex: 0 0 auto !important;
+		white-space: nowrap !important;
+		display: inline-flex !important;
+		align-items: center !important;
+		height: 28px !important;
+		min-height: 28px !important;
+	}
+
+	#toolbar-hamburger {
+		display: inline-flex !important;
+		align-items: center !important;
+		justify-content: center !important;
+		flex: 0 0 auto !important;
+		width: 34px !important;
+		height: 34px !important;
+		margin: 0 2px !important;
+		padding: 0 !important;
+		position: relative !important;
+		z-index: 2 !important;
+	}
+
+	#toolbar-hamburger .main-menu-btn,
+	#toolbar-row #main-menu-btn {
+		display: inline-flex !important;
+		align-items: center !important;
+		justify-content: center !important;
+		width: 32px !important;
+		height: 32px !important;
+		padding: 0 !important;
+		margin: 0 !important;
+		border-radius: 6px !important;
+		cursor: pointer !important;
+		background: transparent !important;
+		border: none !important;
+	}
+
+	#toolbar-hamburger .main-menu-btn-icon,
+	#toolbar-row #main-menu-btn .main-menu-btn-icon {
+		display: block !important;
+		position: relative !important;
+		width: 16px !important;
+		height: 2px !important;
+		border-radius: 1px !important;
+		background: var(--color-main-text, #1e293b) !important;
+	}
+
+	#toolbar-hamburger .main-menu-btn-icon::before,
+	#toolbar-hamburger .main-menu-btn-icon::after,
+	#toolbar-row #main-menu-btn .main-menu-btn-icon::before,
+	#toolbar-row #main-menu-btn .main-menu-btn-icon::after {
+		content: '' !important;
+		position: absolute !important;
+		left: 0 !important;
+		width: 16px !important;
+		height: 2px !important;
+		border-radius: 1px !important;
+		background: var(--color-main-text, #1e293b) !important;
+	}
+
+	#toolbar-hamburger .main-menu-btn-icon::before,
+	#toolbar-row #main-menu-btn .main-menu-btn-icon::before {
+		top: -5px !important;
+	}
+
+	#toolbar-hamburger .main-menu-btn-icon::after,
+	#toolbar-row #main-menu-btn .main-menu-btn-icon::after {
+		top: 5px !important;
+	}
+
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #main-menu,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-hamburger {
+		display: none !important;
+	}
+}
+
+@media (min-width: 768px) {
+	#toolbar-hamburger .imcodes-mobile-menu-btn {
+		display: none !important;
+	}
+}

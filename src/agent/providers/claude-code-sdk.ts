@@ -1,3 +1,4 @@
+import { DEFAULT_CLAUDE_CODE_MODEL_ID } from '../../shared/models/options.js';
 import { setSessionIncognito, withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop, bindCapturedChildStop, confirmCapturedChildExit } from '../provider-stop-confirmation.js';
 import { randomUUID } from 'node:crypto';
@@ -43,12 +44,13 @@ import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import type { ActivityGeneration, ProviderActiveWorkSnapshot, SessionActivityBusyReason } from '../../../shared/session-activity-types.js';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import { MEMORY_MCP_STATUS, type MemoryMcpProviderStatusView } from '../../../shared/memory-ws.js';
 import logger from '../../util/logger.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { normalizeTransportCwd, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { claudeRateLimitsToQuotaMeta, type ClaudeRateLimitInfo } from '../claude-rate-limit.js';
 import { formatProviderQuotaLabel } from '../../../shared/provider-quota.js';
@@ -487,6 +489,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     sessionRestore: true,
     multiTurn: true,
     attachments: false,
+    sessionSystemPrompt: true,
     reasoningEffort: true,
     // Every query names its cwd (the pair workspace, else the session cwd); a resumed session keeps its history under another cwd.
     turnCwd: true,
@@ -526,6 +529,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
   private toolCallCallbacks: Array<(sessionId: string, tool: ToolCallEvent) => void> = [];
   private nativeCollaborationGate?: NativeCollaborationGate;
   private toolExecutionGuard?: ToolExecutionGuard;
+  private participantTurnResolver?: (sessionId: string) => boolean;
   private sessionInfoCallbacks: Array<(sessionId: string, info: SessionInfoUpdate) => void> = [];
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private usageCallbacks: Array<(sessionId: string, update: ProviderUsageUpdate) => void> = [];
@@ -538,8 +542,27 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
    * SAME turn. Returns false when nothing was pending (timed out / self-
    * continued) — the daemon then delivers the answer as a normal message.
    */
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
-    return this.questions.resolve(sessionName, { behavior: 'deny', message: answer, interrupt: false });
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
+    return this.questions.resolveIfMatches(
+      sessionName,
+      { behavior: 'deny', message: answer, interrupt: false },
+      expectedToolUseId,
+      options?.onBeforeSubmit,
+    );
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
+  }
+
+  hasPendingQuestion(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId);
+    return this.questions.has(state?.sessionName ?? sessionId);
   }
 
   async connect(config: ProviderConfig): Promise<void> {
@@ -583,7 +606,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     const auth = await detectLocalAuthContext(this.id);
     return {
       models: models.map((id) => ({ id })),
-      defaultModel: models[0],
+      defaultModel: models.includes(DEFAULT_CLAUDE_CODE_MODEL_ID) ? DEFAULT_CLAUDE_CODE_MODEL_ID : models[0],
       isAuthenticated: auth.authenticated && auth.reusable,
       ...(!(auth.authenticated && auth.reusable) ? { error: `Claude local auth unavailable: ${auth.reason ?? 'unknown reason'}` } : {}),
       ...(cfg.planLabel ? {} : {}), // planLabel lives in session-info, not model list
@@ -811,17 +834,30 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     this.toolExecutionGuard = guard;
   }
 
+  setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.participantTurnResolver = resolver;
+  }
+
+  private isParticipantTurn(state: ClaudeSdkSessionState): boolean {
+    if (state.currentPayload?.participantRestricted) return true;
+    try {
+      return this.participantTurnResolver?.(state.routeId) === true;
+    } catch {
+      return true;
+    }
+  }
+
   /**
-   * PreToolUse hook for the Bash tool: the daemon may refuse a command before
-   * it runs (a pair participant writing git state in the main checkout). Any
-   * failure of the guard allows the call: a guard must never break a tool.
+   * PreToolUse hook for Bash and file-access tools: the daemon may refuse a call before
+   * it runs (e.g., pair main-checkout git writes or shared-participant sensitive paths).
+   * Owner guard errors allow the call; shared-participant guard errors fail closed.
    */
-  private evaluateToolExecutionHook(state: ClaudeSdkSessionState, input: unknown): Record<string, unknown> {
+  private async evaluateToolExecutionHook(state: ClaudeSdkSessionState, input: unknown): Promise<Record<string, unknown>> {
     const hookInput = this.asRecord(input);
     const guard = this.toolExecutionGuard;
     if (!guard || !hookInput || hookInput.hook_event_name !== 'PreToolUse') return {};
     try {
-      const decision = guard(state.routeId, {
+      const decision = await guard(state.routeId, {
         toolName: typeof hookInput.tool_name === 'string' ? hookInput.tool_name : '',
         input: hookInput.tool_input,
         cwd: typeof hookInput.cwd === 'string' && hookInput.cwd ? hookInput.cwd : state.cwd,
@@ -830,6 +866,10 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       if (decision.allow) return {};
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: decision.reason } };
     } catch (error) {
+      if (this.isParticipantTurn(state)) {
+        logger.warn({ provider: this.id, sessionName: state.sessionName, error }, 'Claude SDK tool execution guard failed during participant turn; failing closed');
+        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Sensitive path policy: verification failed' } };
+      }
       logger.warn({ provider: this.id, sessionName: state.sessionName, error }, 'Claude SDK tool execution guard failed; allowing the call');
       return {};
     }
@@ -915,7 +955,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       // must get through — delivering it into the live query's streaming input
       // is the only way that does not close the query and kill those subagents.
       if (state.inputQueue && (this.isSubagentOnlyIdle(state) || (state.incognito && state.completed && !state.cancelled))) {
-        const queued = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
+        const queued = rematerializeOutboundPayload(
+          normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt),
+        );
         state.runtimeActivityGeneration = queued.activityGeneration;
         // This is a new visible foreground turn inside the retained query.
         state.completed = false;
@@ -1059,6 +1101,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     state.finalMetadata = undefined;
     state.pendingComplete = undefined;
     state.pendingError = undefined;
+    payload = rematerializeOutboundPayload(payload);
     state.currentPayload = payload;
     state.currentAllowResumeFallback = allowResumeFallback;
     this.clearResultCompletionFallback(state);
@@ -1103,6 +1146,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
           hooks: [async (input: unknown) => this.evaluateNativeAgentToolHook(state, input)],
         }, {
           matcher: 'Bash',
+          hooks: [async (input: unknown) => this.evaluateToolExecutionHook(state, input)],
+        }, {
+          matcher: '^(?:Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|LS)$',
           hooks: [async (input: unknown) => this.evaluateToolExecutionHook(state, input)],
         }],
       },
@@ -1178,9 +1224,28 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     // deny-message the model reads as their choice → same-turn continue) or the
     // wait window elapses (allow → the model self-continues / picks its own).
     // Every other tool is allowed unchanged.
-    options.canUseTool = (toolName: string, input: Record<string, unknown>, opts: { signal?: AbortSignal }) => {
+    options.canUseTool = async (toolName: string, input: Record<string, unknown>, opts: { signal?: AbortSignal; toolUseID?: string }) => {
       if (toolName !== 'AskUserQuestion') {
-        return Promise.resolve({ behavior: 'allow' as const, updatedInput: input });
+        if (this.toolExecutionGuard) {
+          try {
+            const decision = await this.toolExecutionGuard(state.routeId, {
+              toolName,
+              input,
+              cwd: payload.turnCwd ?? state.cwd,
+              ...(opts.toolUseID ? { toolUseId: opts.toolUseID } : {}),
+            });
+            if (!decision.allow) {
+              return { behavior: 'deny' as const, message: decision.reason };
+            }
+          } catch (error) {
+            if (this.isParticipantTurn(state)) {
+              logger.warn({ provider: this.id, sessionName: state.sessionName, error }, 'Claude SDK tool execution guard failed in canUseTool during participant turn; failing closed');
+              return { behavior: 'deny' as const, message: 'Sensitive path policy: verification failed' };
+            }
+            logger.warn({ provider: this.id, sessionName: state.sessionName, error }, 'Claude SDK tool execution guard failed in canUseTool; allowing the call');
+          }
+        }
+        return { behavior: 'allow' as const, updatedInput: input };
       }
       // Key by the daemon-facing sessionName (NOT the internal routeId
       // `sessionId`) so handleAskAnswer — which answers by sessionName — resolves
@@ -1190,6 +1255,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         timeoutMs: ASK_QUESTION_WAIT_MS,
         fallback: { behavior: 'allow', updatedInput: input },
         signal: opts.signal,
+        ...(typeof opts.toolUseID === 'string' && opts.toolUseID ? { toolUseId: opts.toolUseID } : {}),
       });
     };
 

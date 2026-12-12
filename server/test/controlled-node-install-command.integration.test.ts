@@ -35,6 +35,8 @@ import {
   controlledNodeInstallCommand,
   renderControlledNodeInstallScript,
 } from '../src/services/controlled-node-install-command.js';
+import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 
 let db: Database;
 const hex = (n: number) => randomBytes(n).toString('hex');
@@ -63,9 +65,11 @@ function buildApp(routes = controlledNodeInstallCommandRoutes) {
 
 async function windowsArtifactFixture(input: {
   signerSha256?: string;
+  fileName?: string;
+  abiProfile?: string;
 } = {}): Promise<{ dir: string; sha256: string }> {
   const dir = await mkdtemp(join(tmpdir(), 'imcodes-install-command-win-'));
-  const filename = 'imcodes-node.exe';
+  const filename = input.fileName ?? 'imcodes-node.exe';
   await writeFile(join(dir, filename), WINDOWS_ARTIFACT);
   await writeFile(join(dir, `${filename}.manifest.json`), JSON.stringify({
     schemaVersion: 1,
@@ -73,6 +77,7 @@ async function windowsArtifactFixture(input: {
       fileName: filename,
       os: 'win32',
       arch: 'x64',
+      ...(input.abiProfile ? { abiProfile: input.abiProfile } : {}),
       size: WINDOWS_ARTIFACT.length,
       sha256: sha256(WINDOWS_ARTIFACT),
       ...(input.signerSha256 === undefined
@@ -88,7 +93,7 @@ async function windowsArtifactFixture(input: {
 
 /** Seed an enrolment addressable by a known install code. */
 async function seedInstallCode(opts: {
-  code: string; os?: string; arch?: string; expiresInMs?: number; revoked?: boolean;
+  code: string; os?: string; arch?: string; abiProfile?: string; expiresInMs?: number; revoked?: boolean;
   artifactSha256?: string;
 }): Promise<void> {
   const now = Date.now();
@@ -98,14 +103,15 @@ async function seedInstallCode(opts: {
     `INSERT INTO controlled_node_enrollments_v2
        (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
         encrypted_code, consumed_count, max_consumes, ticket_expires_at,
-        expires_at, reusable, created_at, install_code_hash, revoked_at)
-     VALUES ($1, $2, $3, $4, $5, $6, 'test-only', 0, $7, $8, NULL, TRUE, $9, $10, $11)`,
+        expires_at, reusable, created_at, install_code_hash, revoked_at, abi_profile)
+     VALUES ($1, $2, $3, $4, $5, $6, 'test-only', 0, $7, $8, NULL, TRUE, $9, $10, $11, $12)`,
     [
       sha256(hex(16)), sha256(hex(16)), ownerUserId,
       opts.os ?? 'linux', opts.arch ?? 'x64', opts.artifactSha256 ?? sha256(hex(32)),
       CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND],
       now + (opts.expiresInMs ?? 60_000), now,
       sha256(opts.code), opts.revoked ? now : null,
+      opts.abiProfile ?? 'modern',
     ],
   );
 }
@@ -176,6 +182,25 @@ describe('rendered installer script', () => {
     expect(win).toContain('-NoExit');
     // A freshly downloaded exe is blocked by the Mark of the Web otherwise.
     expect(win).toContain('Unblock-File');
+    // Interactive `irm | iex` stays interactive by default; only explicit PC App `-ImcodesNonInteractive`
+    // probes `--help` and passes `--json` when the binary advertises support (safe fallback for older binaries).
+    expect(win).toContain("$script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')");
+    expect(win).toContain('if ($script:ImcodesNonInteractive)');
+    expect(win).toContain("if ($installHelp -match 'imcodes-edge install[^\\r\\n]*--json')");
+    expect(win).toContain('& $binary install --enroll-stdin --json');
+    expect(win).toContain('& $binary install --enroll-stdin\n');
+    // Non-interactive callers must observe non-zero exits on installer/preflight failures while interactive `irm | iex` returns cleanly,
+    // AND both modes must visibly print the installer exit code + hex NTSTATUS (never failing silently).
+    expect(win).toContain('function Exit-ImcodesFailure');
+    expect(win).toContain('Write-Host ("IM.codes: installer exited with code $LASTEXITCODE (0x{0:X8})." -f ([int64]$LASTEXITCODE -band 0xFFFFFFFFL)) -ForegroundColor Red');
+    expect(win).toContain('0xC0000135L');
+    expect(win).toContain('Microsoft Visual C++ Runtime');
+    expect(win).toContain('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    const errPrintIdx = win.indexOf('IM.codes: installer exited with code $LASTEXITCODE');
+    const exitFailureIdx = win.indexOf('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    expect(errPrintIdx).toBeGreaterThan(-1);
+    expect(exitFailureIdx).toBeGreaterThan(errPrintIdx);
+    expect(win).toContain("Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red\n      exit 1");
   });
 
   it('installs and validates the ticket-bound self-signed publisher before executing the SEA', () => {
@@ -298,6 +323,13 @@ describe('rendered installer script', () => {
       expect(linux).toContain('imcodes_download_https_wget');
       expect(linux).toContain('wget -S --max-redirect=0');
       expect(linux).toContain('imcodes_check_https_url');
+      const curlLines = linux.split('\n').filter((line) => line.trimStart().startsWith('curl -fsSL'));
+      expect(curlLines).toHaveLength(3);
+      expect(curlLines[0]).toContain('--connect-timeout 15 --max-time 60');
+      for (const artifactLine of curlLines.slice(1)) {
+        expect(artifactLine).toContain('--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600');
+      }
+      expect(linux).toContain('wget -S --max-redirect=0 --timeout=45 --tries=1');
     }
 
     const win = renderControlledNodeInstallScript({
@@ -310,6 +342,13 @@ describe('rendered installer script', () => {
     expect(win).toContain("if ($nextUri.Scheme -cne 'https')");
     expect(win).toContain('if ($nextUri.UserInfo)');
     expect(win).toContain('if ($hop -ge 5)');
+
+    const winEdge = renderControlledNodeInstallScript({
+      serverUrl: SERVER_URL, installCode: code, os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      windowsAuthenticodeSignerSha256: WINDOWS_SIGNER_SHA256,
+    }).body;
+    expect(winEdge).toContain(`-Method Post -Body @{ ticket = $code; ${CONTROLLED_NODE_ABI_PROFILE_FIELD} = '${CONTROLLED_NODE_ABI_EDGE}' }`);
+    expect(winEdge).toContain(`$payload.${CONTROLLED_NODE_ABI_PROFILE_FIELD} -cne '${CONTROLLED_NODE_ABI_EDGE}'`);
   });
 });
 
@@ -327,6 +366,27 @@ describe('GET /i/:code', () => {
     expect(res.headers.get('cache-control')).toContain('no-store');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
+  it('serves PowerShell for a windows edge code', async () => {
+    const fixture = await windowsArtifactFixture({ fileName: 'imcodes-edge.exe', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+    const app = buildApp(createControlledNodeInstallCommandRoutes(
+      createArtifactCatalog(),
+      () => fixture.dir,
+    ));
+    const code = freshCode();
+    try {
+      await seedInstallCode({
+        code, os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactSha256: fixture.sha256,
+      });
+      const response = await app.request(`/i/${code}`);
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).toContain('Invoke-ImcodesInstall');
+      expect(body).toContain(`${CONTROLLED_NODE_ABI_PROFILE_FIELD} = '${CONTROLLED_NODE_ABI_EDGE}'`);
+    } finally {
+      await rm(fixture.dir, { recursive: true, force: true });
+    }
   });
 
   it('serves PowerShell for a windows code', async () => {
@@ -441,15 +501,13 @@ describe('GET /i/:code', () => {
 });
 
 describe('delivery budget', () => {
-  it('gives the pasted command a lifetime and budget matching a fleet', () => {
+  it('gives the pasted command a 10-year lifetime and unlimited downloads', () => {
     const oneLiner = CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND;
     const browser = CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
     expect(CONTROLLED_NODE_TICKET_TTL_MS[oneLiner])
       .toBeGreaterThan(CONTROLLED_NODE_TICKET_TTL_MS[browser]);
-    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner])
-      .toBeGreaterThan(CONTROLLED_NODE_TICKET_MAX_CONSUMES[browser]);
-    // Bounded, not unlimited: a leaked command cannot mint entries without end.
-    expect(Number.isFinite(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner])).toBe(true);
+    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner]).toBeNull();
+    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[browser]).toBe(3);
   });
 });
 
@@ -618,11 +676,12 @@ describe('the copied one-liner pins its own transport', () => {
 });
 
 describe('generated installer runs against a loopback HTTP origin', () => {
-  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "STDIN=$(cat)"\necho INSTALLED-OK\n';
+  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "RD_ENV=${IMCODES_INSTALL_REMOTE_DESKTOP:-unset}"\necho "STDIN=$(cat)"\nif [ -n "${IMCODES_TEST_FAKE_EXIT_CODE:-}" ]; then exit "$IMCODES_TEST_FAKE_EXIT_CODE"; fi\necho INSTALLED-OK\n';
   let server: Server;
   let origin: string;
   let dir: string;
   let tamperNextDownload = false;
+  let stallStage: 'payload' | 'binary' | null = null;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'imcodes-installer-exec-'));
@@ -631,14 +690,24 @@ describe('generated installer runs against a loopback HTTP origin', () => {
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         if (req.method === 'POST' && (req.url ?? '').startsWith('/api/enroll/v2/install-payload') && body.includes('ticket=')) {
+          if (stallStage === 'payload') {
+            res.writeHead(200, { 'content-length': '100', connection: 'close' });
+            res.write('{');
+            return;
+          }
+          const requestedParams = new URLSearchParams(body);
+          const responseAbi = requestedParams.get(CONTROLLED_NODE_ABI_PROFILE_FIELD) === CONTROLLED_NODE_ABI_EDGE
+            ? CONTROLLED_NODE_ABI_EDGE
+            : 'modern';
           const json = JSON.stringify({
             artifactUrl: `${origin}/api/enroll/v2/install-executable?token=mocktok`,
             sha256: sha256(PAYLOAD),
             sizeBytes: Buffer.byteLength(PAYLOAD),
-            abiProfile: 'modern',
+            abiProfile: responseAbi,
             enrollment: {
               serverUrl: origin,
               enrollToken: 'tok_loopback_secret',
+              ...(responseAbi !== 'modern' ? { abiProfile: responseAbi } : {}),
               ownerName: 'Alice { } "Desk"',
             },
           });
@@ -651,6 +720,11 @@ describe('generated installer runs against a loopback HTTP origin', () => {
           return;
         }
         if (req.method === 'GET' && (req.url ?? '').startsWith('/api/enroll/v2/install-executable?token=mocktok')) {
+          if (stallStage === 'binary') {
+            res.writeHead(200, { 'content-length': '100', connection: 'close' });
+            res.write('#');
+            return;
+          }
           const served = tamperNextDownload ? '#!/bin/sh\necho PWNED-INSTALLED-OK\n' : PAYLOAD;
           tamperNextDownload = false;
           res.writeHead(200, {
@@ -680,16 +754,22 @@ describe('generated installer runs against a loopback HTTP origin', () => {
   });
 
   /** Bounded run: a hang fails the test rather than stalling the suite. */
-  function runScript(script: string, abi: { glibc?: string; kernel?: string; glibcxx?: string; arch?: string } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
+  function runScript(
+    script: string,
+    abi: { glibc?: string; kernel?: string; glibcxx?: string; arch?: string } = {},
+    preShellAssign = '',
+    envOverrides?: Record<string, string | undefined>,
+  ): Promise<{ stdout: string; stderr: string; code: number }> {
     return new Promise((resolve) => {
       const path = join(dir, 'installer.sh');
       const lib = join(dir, 'test-libstdcpp');
       // Explicit Linux ABI fixture, not the old uname shim that returned Linux
       // even for -m/-r. The renderer's detection and real grep/awk still run.
       const rendered = script.replace('/lib64/libstdc++.so.6', `'${lib}'`);
-      const commands = `id() { echo 0; }\nuname() { case "$1" in -m) echo '${abi.arch ?? 'x86_64'}';; -r) echo '${abi.kernel ?? '6.8.0'}';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc ${abi.glibc ?? '2.35'}'; }\n`;
+      const commands = `${preShellAssign}id() { echo 0; }\nuname() { case "$1" in -m) echo '${abi.arch ?? 'x86_64'}';; -r) echo '${abi.kernel ?? '6.8.0'}';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc ${abi.glibc ?? '2.35'}'; }\n`;
+      const env = envOverrides ? { ...process.env, ...envOverrides } : undefined;
       void writeFile(lib, `GLIBCXX_${abi.glibcxx ?? '3.4.21'}`).then(() => writeFile(path, commands + rendered)).then(() => {
-        execFile('sh', [path], { timeout: 20_000, encoding: 'utf8' }, (error, stdout, stderr) => {
+        execFile('sh', [path], { timeout: 20_000, encoding: 'utf8', env }, (error, stdout, stderr) => {
           resolve({
             stdout: String(stdout),
             stderr: String(stderr),
@@ -728,6 +808,148 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     expect(run.code).toBe(0);
   }, 40_000);
 
+  it('enforces unified Remote Desktop contract and blocks shell injection regardless of IMCODES_INSTALL_REMOTE_DESKTOP env', async () => {
+    for (const [assign, envOverrides] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", undefined],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '0' }],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }],
+    ] as const) {
+      const rd = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        withRemoteDesktop: true,
+      });
+      const rdRun = await runScript(rd.body, {}, assign, envOverrides);
+      expect(rdRun.code, rdRun.stderr).toBe(0);
+      expect(rdRun.stdout).toContain('ARGS=install --enroll-stdin --with-remote-desktop');
+      expect(rdRun.stdout).toContain('RD_ENV=1');
+      expect(rdRun.stdout).not.toContain('PWNED');
+    }
+
+    for (const [assign, envOverrides] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", undefined],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1' }],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }],
+    ] as const) {
+      const headless = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      });
+      expect(headless.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+      expect(headless.body).not.toContain('--with-remote-desktop');
+      const headlessRun = await runScript(headless.body, {}, assign, envOverrides);
+      expect(headlessRun.code, headlessRun.stderr).toBe(0);
+      expect(headlessRun.stdout).toContain('ARGS=install --enroll-stdin\n');
+      expect(headlessRun.stdout).not.toContain('--with-remote-desktop');
+      expect(headlessRun.stdout).not.toMatch(/^PWNED$/m);
+    }
+  }, 40_000);
+
+  it('executes edge installer on linux x86_64 and aarch64 without glibc checks and rejects mismatched arch', async () => {
+    for (const { targetArch, hostUnameM, mismatchUnameM } of [
+      { targetArch: 'x64', hostUnameM: 'x86_64', mismatchUnameM: 'aarch64' },
+      { targetArch: 'arm64', hostUnameM: 'aarch64', mismatchUnameM: 'x86_64' },
+    ] as const) {
+      const { body } = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: targetArch,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      });
+      const okRun = await runScript(body, { arch: hostUnameM, glibc: '2.12', kernel: '3.10.0', glibcxx: '3.4.15' });
+      expect(okRun.code, okRun.stderr).toBe(0);
+      expect(okRun.stdout).toContain('INSTALLED-OK');
+      expect(okRun.stdout).toContain(`"abiProfile":"${CONTROLLED_NODE_ABI_EDGE}"`);
+
+      const wrongArch = await runScript(body, { arch: mismatchUnameM });
+      expect(wrongArch.code).not.toBe(0);
+      expect(wrongArch.stdout).not.toContain('INSTALLED-OK');
+      expect(wrongArch.stdout).not.toContain('downloading');
+    }
+  }, 40_000);
+
+  it('passes --with-remote-desktop and IMCODES_INSTALL_REMOTE_DESKTOP=1 only for linux x64 withRemoteDesktop=true', async () => {
+    const rdScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(rdScript.body).toContain('IMCODES_INSTALL_REMOTE_DESKTOP=1');
+    expect(rdScript.body).toContain('--with-remote-desktop');
+    const rdRun = await runScript(rdScript.body);
+    expect(rdRun.code, rdRun.stderr).toBe(0);
+    expect(rdRun.stdout).toContain('ARGS=install --enroll-stdin --with-remote-desktop');
+    expect(rdRun.stdout).toContain('INSTALLED-OK');
+
+    const headlessScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    });
+    expect(headlessScript.body).not.toContain('--with-remote-desktop');
+    expect(headlessScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+
+    // Non-x64 linux or macOS must ignore withRemoteDesktop even if passed to helper directly.
+    const armScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(armScript.body).not.toContain('--with-remote-desktop');
+    expect(armScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+
+    const macScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(macScript.body).not.toContain('--with-remote-desktop');
+    expect(macScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+  }, 40_000);
+
+  it.each([
+    { stage: 'payload', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD },
+    { stage: 'binary', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY },
+  ] as const)('reports a stalled curl $stage download without executing the artifact', async ({ stage, marker }) => {
+    const { body } = renderControlledNodeInstallScript({
+      serverUrl: origin, installCode: freshCode(), os: 'linux', arch: 'x64',
+    });
+    // Shorten the real deadlines in this fixture so both cases exercise curl
+    // itself without waiting for the production timeouts.
+    const shortened = body.replaceAll('--max-time 60 ', '--max-time 1 ').replaceAll('--speed-time 45 ', '--speed-time 1 ');
+    stallStage = stage;
+    try {
+      const run = await runScript(shortened);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain('curl: (28)');
+      expect(run.stderr).toContain(marker);
+      expect(run.stdout).not.toContain('INSTALLED-OK');
+    } finally {
+      stallStage = null;
+      server.closeAllConnections();
+    }
+  });
+
   it('refuses to execute a binary whose sha256 does not match the payload', async () => {
     const code = freshCode();
     const { body } = renderControlledNodeInstallScript({
@@ -763,6 +985,57 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     const run = await runScript(broken);
     expect(run.stdout).not.toContain('INSTALLED-OK');
     expect(run.code).not.toBe(0);
+  }, 40_000);
+
+  it('prints an explicit stderr error and preserves exit code when the installed binary exits non-zero', async () => {
+    const linuxHeadless = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+    });
+    const linuxRes = await runScript(linuxHeadless.body, {}, '', { IMCODES_TEST_FAKE_EXIT_CODE: '42' });
+    expect(linuxRes.code).toBe(42);
+    expect(linuxRes.stderr).toContain('IM.codes: installer exited with code 42.');
+    expect(linuxRes.stdout).not.toContain('INSTALLED-OK');
+
+    const linuxRd = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      withRemoteDesktop: true,
+    });
+    const linuxRdRes = await runScript(linuxRd.body, {}, '', { IMCODES_TEST_FAKE_EXIT_CODE: '17' });
+    expect(linuxRdRes.code).toBe(17);
+    expect(linuxRdRes.stderr).toContain('IM.codes: installer exited with code 17.');
+    expect(linuxRdRes.stdout).not.toContain('INSTALLED-OK');
+
+    const macosScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'mac',
+      arch: 'universal',
+    });
+    const macosPath = join(dir, 'installer-macos.sh');
+    const macosPrelude = `id() { echo 0; }\nuname() { case "$1" in -m) echo 'arm64';; *) echo Darwin;; esac; }\n`;
+    await writeFile(macosPath, macosPrelude + macosScript.body);
+    const macosRes = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+      execFile('sh', [macosPath], {
+        timeout: 20_000,
+        encoding: 'utf8',
+        env: { ...process.env, IMCODES_TEST_FAKE_EXIT_CODE: '137' },
+      }, (error, stdout, stderr) => {
+        resolve({
+          stdout: String(stdout),
+          stderr: String(stderr),
+          code: error ? Number((error as NodeJS.ErrnoException & { code?: number }).code ?? 1) : 0,
+        });
+      });
+    });
+    expect(macosRes.code).toBe(137);
+    expect(macosRes.stderr).toContain('IM.codes: installer exited with code 137.');
+    expect(macosRes.stdout).not.toContain('INSTALLED-OK');
   }, 40_000);
 });
 
@@ -823,6 +1096,16 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
           res.end(json);
           return;
         }
+        if (req.method === 'GET' && req.url === '/artifact') {
+          res.writeHead(200, { 'content-length': String(Buffer.byteLength(PAYLOAD_BIN)), connection: 'close' });
+          res.end(PAYLOAD_BIN);
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/stalled-artifact') {
+          res.writeHead(200, { 'content-length': '100', connection: 'close' });
+          res.write('#');
+          return;
+        }
         res.writeHead(404, { 'content-length': '0', connection: 'close' });
         res.end();
       });
@@ -847,6 +1130,7 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
     shell: string;
     binDir: string;
     extraEnv?: Record<string, string>;
+    shortenWgetTimeout?: boolean;
   }): Promise<{ stdout: string; stderr: string; code: number }> {
     const scriptPath = join(workDir, `installer-${hex(4)}.sh`);
     const libPath = join(workDir, 'test-libstdcpp');
@@ -857,7 +1141,8 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
       os: 'linux',
       arch: 'x64',
     });
-    const rendered = body.replace('/lib64/libstdc++.so.6', `'${libPath}'`);
+    const script = input.shortenWgetTimeout ? body.replace('--timeout=45', '--timeout=1') : body;
+    const rendered = script.replace('/lib64/libstdc++.so.6', `'${libPath}'`);
     const shims = `id() { echo 0; }\nuname() { case "$1" in -m) echo 'x86_64';; -r) echo '6.8.0';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc 2.35'; }\n`;
     await writeFile(scriptPath, shims + rendered);
     return await new Promise((resolve) => {
@@ -883,6 +1168,25 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
       );
     });
   }
+
+  it.skipIf(!gnuWgetAvailable())('uses real wget for loopback HTTP and reports a body read timeout', async () => {
+    const binDir = await mkdtemp(join(workDir, 'real-wget-bin-'));
+    await buildMinimalBinDir(binDir, [...POSIX_UTIL_NAMES, 'wget']);
+    nextArtifactUrl = `${httpOrigin}/artifact`;
+    const run = await runInstallerWithShim({ shell: '/bin/sh', binDir });
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toContain('INSTALLED-OK');
+
+    nextArtifactUrl = `${httpOrigin}/stalled-artifact`;
+    try {
+      const stalled = await runInstallerWithShim({ shell: '/bin/sh', binDir, shortenWgetTimeout: true });
+      expect(stalled.code).toBe(1);
+      expect(stalled.stderr.trim()).toBe(CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY);
+      expect(stalled.stdout).not.toContain('INSTALLED-OK');
+    } finally {
+      server.closeAllConnections();
+    }
+  });
 
   it('curl HTTPS artifact download always passes --proto-redir=https even when serverUrl is HTTP, and rejects credentialed initial HTTPS URLs', async () => {
     const curlBinDir = await mkdtemp(join(workDir, 'curl-bin-'));
@@ -964,6 +1268,10 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         process.stdout.write('GNU Wget mock\\n  --max-redirect=COUNT\\n');
         process.exit(0);
       }
+      if (!['--max-redirect=0', '--timeout=45', '--tries=1'].every((flag) => args.includes(flag))) {
+        process.stderr.write('ERROR: required wget flags missing\\n');
+        process.exit(2);
+      }
       const outIdx = args.indexOf('-O');
       const outPath = outIdx >= 0 ? args[outIdx + 1] : '';
       const url = args.find((a) => a.startsWith('http://') || a.startsWith('https://')) || '';
@@ -986,16 +1294,15 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         req.end(bodyData);
       } else {
         appendFileSync(process.env.WGET_URL_LOG, url + '\\n');
-        // Must pin redirects to 0 on every wget invocation
-        if (!args.includes('--max-redirect=0')) {
-          process.stderr.write('ERROR: --max-redirect=0 missing\\n');
-          process.exit(2);
-        }
         const routes = JSON.parse(readFileSync(process.env.WGET_ROUTES, 'utf8'));
         const route = routes[url];
         if (!route) {
           process.stderr.write('  HTTP/1.1 404 Not Found\\r\\n\\r\\n');
           process.exit(8);
+        }
+        if (route.timeout) {
+          process.stderr.write('Read error at byte 1/100 (Connection timed out). Giving up.\\n');
+          process.exit(4);
         }
         if (route.status >= 300 && route.status < 400) {
           process.stderr.write(\`  HTTP/1.1 \${route.status} Found\\r\\n  Location: \${route.location}\\r\\n\\r\\nMaximum redirections exceeded.\\n\`);
@@ -1112,6 +1419,17 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         'https://github.com/intermediate/artifact',
         'https://objects.githubusercontent.com/final/bin',
       ]);
+
+      nextArtifactUrl = 'https://cdn.example.test/stall';
+      await writeFile(routesPath, JSON.stringify({ [nextArtifactUrl]: { timeout: true } }));
+      const stalled = await runInstallerWithShim({
+        shell,
+        binDir: wgetBinDir,
+        extraEnv: { WGET_ROUTES: routesPath, WGET_URL_LOG: urlLogPath },
+      });
+      expect(stalled.code).toBe(1);
+      expect(stalled.stderr.trim()).toBe(CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY);
+      expect(stalled.stdout).not.toContain('INSTALLED-OK');
     }
   }, 40_000);
 });

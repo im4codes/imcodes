@@ -92,6 +92,8 @@ export interface SessionInfo {
   /** Minimal owner-authoritative projection exposed to shared-tab readers. */
   supervisionMode?: SupervisionMode | null;
   supervisionHeartbeat?: SupervisionHeartbeatSnapshot | null;
+  taskPairEngineState?: 'pairs' | 'legacy' | 'off';
+  taskPairEngineEnvDisabled?: boolean;
   transportPendingMessages?: string[];
   transportPendingMessageEntries?: import('./transport-queue.js').TransportPendingMessageEntry[];
   queueEpoch?: string;
@@ -115,8 +117,11 @@ export interface SessionInfo {
 export interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   online: boolean;
   lastSeen?: number;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 export type { TerminalDiff } from '../../src/shared/transport/terminal.js';

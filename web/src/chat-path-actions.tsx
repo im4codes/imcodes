@@ -1,21 +1,31 @@
 import { h, type ComponentChildren } from 'preact';
-import { useState } from 'preact/hooks';
+import { useContext, useEffect, useRef, useState } from 'preact/hooks';
+import { ChatMachinePresenceContext } from './chat-machine-presence.js';
+import { resolveMachineReferenceMachine } from './remote-desktop-open.js';
+import { canOpenMachineTerminal } from './controlled-node-terminal.js';
+import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
+import { copyToClipboard } from './util/clipboard.js';
 import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
   chatPathHasFileExtension,
+  findNonLocalReferenceRanges,
+  hasExplicitLocalPathPrefix,
+  isKnownBareFilename,
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
+import { FileTypeIcon } from './components/FileTypeIcon.js';
 import {
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
   type CloudDocTextSegment,
 } from './cloud-docs-reference.js';
 import {
-  formatRemoteDesktopCitation,
-  splitTextByRemoteDesktopCitations,
-} from '@shared/remote-desktop-reference.js';
+  formatMachineComposerReference,
+  splitTextByRemoteDesktopAndMachineReferences,
+} from '@shared/machine-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
+import { formatCopyReference } from './util/dom-to-text.js';
 import {
   ChatLocalImagePreview,
   type ChatLocalImagePreviewLoader,
@@ -44,6 +54,7 @@ export interface ChatPathActionOptions {
   path: string;
   children?: ComponentChildren;
   content?: ComponentChildren;
+  copyLabel?: string;
   asCode?: boolean;
   code?: boolean;
   pathClass?: string;
@@ -77,7 +88,7 @@ const IMAGE_PREVIEW_EXTENSIONS = new Set([
   'webp',
 ]);
 
-export { chatPathHasFileExtension, isLikelyDomainPath, isLocalChatPath };
+export { chatPathHasFileExtension, findNonLocalReferenceRanges, hasExplicitLocalPathPrefix, isKnownBareFilename, isLikelyDomainPath, isLocalChatPath };
 
 export function isImagePreviewPath(path: string): boolean {
   const basename = path.split(/[/\\]/).pop() ?? '';
@@ -96,6 +107,7 @@ function ChatPathActions({
   path,
   children,
   content,
+  copyLabel,
   asCode = false,
   code,
   pathClass,
@@ -120,15 +132,19 @@ function ChatPathActions({
     htmlPreview: htmlPreviewLabel ?? '',
   };
   const nodeContent = children ?? content ?? (compactPathBadge ? chatPathBasename(path) : path);
+  const label = copyLabel ?? (typeof nodeContent === 'string' && !compactPathBadge ? nodeContent : undefined);
+  const copyText = badgePrefix ? `${badgePrefix}:(${path})` : formatCopyReference(path, label);
   const shouldRenderCode = asCode || code;
   const resolvedPathClass = pathClass ?? (shouldRenderCode ? 'chat-inline-code chat-path-link' : 'chat-path-link');
+  const useBadgeContentGroup = Boolean(compactPathBadge && badgePrefix);
+  const pathCopyProps = useBadgeContentGroup ? {} : { 'data-copy-text': copyText };
   const pathLabel = resolvedHandlers.onPathClick
     ? shouldRenderCode
-      ? <code class={resolvedPathClass} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</span>
+      ? <code class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</code>
+      : <span class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</span>
     : shouldRenderCode
-      ? <code class={resolvedPathClass} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} title={path}>{nodeContent}</span>;
+      ? <code class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</code>
+      : <span class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</span>;
   const showDownload = !!resolvedHandlers.onDownload && chatPathHasFileExtension(path);
   const showHtmlPreview = canRenderHtmlPreviewAction(path, resolvedHandlers);
   const showImagePreview = !hideInlineImagePreview && !!resolvedHandlers.onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
@@ -140,14 +156,22 @@ function ChatPathActions({
   return (
     <>
       <span class={actionsClass}>
-        {compactPathBadge && badgePrefix && (
-          <span class="chat-path-badge-index">{badgePrefix}</span>
-        )}
-        {pathLabel}
+        {useBadgeContentGroup ? (
+          <span class="chat-path-badge-content" data-copy-text={copyText}>
+            {!hideInlineImagePreview && (
+              <span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true">
+                <FileTypeIcon name={chatPathBasename(path)} isDir={false} />
+              </span>
+            )}
+            <span class="chat-path-badge-index">{badgePrefix}</span>
+            {pathLabel}
+          </span>
+        ) : pathLabel}
         {showDownload && (
           <button
             type="button"
             class={`chat-dl-btn${downloadState === 'busy' ? ' is-busy' : ''}${downloadState === 'error' ? ' is-error' : ''}`}
+            data-copy-ignore="true"
             title={downloadTitle}
             aria-label={downloadTitle}
             aria-busy={downloadState === 'busy'}
@@ -176,6 +200,7 @@ function ChatPathActions({
           <button
             type="button"
             class="chat-dl-btn chat-html-preview-btn"
+            data-copy-ignore="true"
             title={resolvedLabels.htmlPreview}
             aria-label={resolvedLabels.htmlPreview}
             onClick={(e: Event) => {
@@ -317,47 +342,157 @@ export function renderCloudDocAction({
   );
 }
 
+export interface ChatRemoteDesktopActionLabels {
+  copy?: string;
+  copied?: string;
+  quote?: string;
+}
+
 export interface ChatRemoteDesktopActionOptions {
   key?: string | number;
   targetId: string;
   content: ComponentChildren;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
+  labels?: ChatRemoteDesktopActionLabels;
 }
 
-/** Render a clickable Remote Desktop chip for `[RemoteDesktop: <name> | id=<id>]` references. */
-export function renderRemoteDesktopAction({
-  key,
+function ChatRemoteDesktopActions({
   targetId,
   content,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
+  labels,
 }: ChatRemoteDesktopActionOptions): h.JSX.Element {
-  const labelText = typeof content === 'string' ? content : targetId;
-  const title = formatRemoteDesktopCitation(labelText, targetId);
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+  }, []);
+
+  const { machines, servers, onTerminalClick, terminalLabel, subscribePresence } = useContext(ChatMachinePresenceContext);
+  useEffect(() => subscribePresence?.(), [subscribePresence]);
+  const machine = resolveMachineReferenceMachine(targetId, machines, servers);
+  const serverStatus = servers.find((server) => server.id === targetId)?.status;
+  const presence = machine ? (machine.online ? 'online' : 'offline')
+    : serverStatus === 'online' || serverStatus === 'offline' ? serverStatus : 'unknown';
+  const showTerminal = Boolean(onRemoteDesktopClick && onTerminalClick && machine
+    && canOpenRemoteDesktopMachine(machine) && canOpenMachineTerminal(machine));
+  const rawLabel = typeof content === 'string' ? content.trim() : '';
+  const title = formatMachineComposerReference(targetId, rawLabel);
+  const copyLabel = labels?.copy ?? 'Copy';
+  const copiedLabel = labels?.copied ?? 'Copied!';
+  const quoteLabel = labels?.quote ?? 'Quote';
+
   const handleActivate = (e: Event) => {
     if (!onRemoteDesktopClick) return;
     e.stopPropagation();
     onRemoteDesktopClick(targetId);
   };
 
+  const handleCopy = (e: Event) => {
+    e.stopPropagation();
+    copyToClipboard(title, () => {
+      setCopied(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    });
+  };
+
+  const handleQuote = (e: Event) => {
+    if (!onRemoteDesktopQuote) return;
+    e.stopPropagation();
+    onRemoteDesktopQuote(title);
+  };
+
   return (
-    <button
-      key={key}
-      type="button"
-      class="chat-remote-desktop-chip"
-      data-testid="chat-remote-desktop-link"
-      data-remote-desktop-id={targetId}
-      title={title}
-      aria-label={title}
-      disabled={!onRemoteDesktopClick}
-      onClick={handleActivate}
-    >
-      <svg class="chat-remote-desktop-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.8" />
-        <path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-      </svg>
-      <span class="chat-remote-desktop-label">{content}</span>
-    </button>
+    <span class="chat-remote-desktop-actions-wrap">
+      <button
+        type="button"
+        class={`chat-remote-desktop-chip is-${presence}`}
+        data-machine-presence={presence}
+        data-testid="chat-remote-desktop-link"
+        data-remote-desktop-id={targetId}
+        data-copy-text={title}
+        title={title}
+        aria-label={title}
+        disabled={!onRemoteDesktopClick}
+        onClick={handleActivate}
+      >
+        <svg class="chat-remote-desktop-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.8" />
+          <path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        </svg>
+        <span class="chat-remote-desktop-label">{content}</span>
+      </button>
+      <span class="chat-remote-desktop-actions" data-copy-ignore="true">
+        {showTerminal && (
+          <button
+            type="button"
+            class="chat-remote-desktop-action-btn is-terminal"
+            data-testid="chat-machine-terminal-btn"
+            data-copy-ignore="true"
+            title={`${terminalLabel}: ${rawLabel || targetId}`}
+            aria-label={`${terminalLabel}: ${rawLabel || targetId}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTerminalClick?.(targetId);
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2" />
+              <path d="m6 9 3 3-3 3m6 0h5" />
+            </svg>
+          </button>
+        )}
+        <button
+          type="button"
+          class={`chat-remote-desktop-action-btn is-copy${copied ? ' is-copied' : ''}`}
+          data-testid="chat-remote-desktop-copy-btn"
+          data-copy-ignore="true"
+          title={copied ? copiedLabel : copyLabel}
+          aria-label={copied ? copiedLabel : copyLabel}
+          onClick={handleCopy}
+        >
+          {copied ? (
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          )}
+        </button>
+        {onRemoteDesktopQuote && (
+          <button
+            type="button"
+            class="chat-remote-desktop-action-btn is-quote"
+            data-testid="chat-remote-desktop-quote-btn"
+            data-copy-ignore="true"
+            title={quoteLabel}
+            aria-label={quoteLabel}
+            onClick={handleQuote}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
+              <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
+            </svg>
+          </button>
+        )}
+      </span>
+    </span>
   );
+}
+
+/** Render a clickable Remote Desktop chip for `[RemoteDesktop: <name> | id=<id>]` references, with trailing copy & quote buttons. */
+export function renderRemoteDesktopAction(options: ChatRemoteDesktopActionOptions): h.JSX.Element {
+  const { key, ...rest } = options;
+  return <ChatRemoteDesktopActions key={key} {...rest} />;
 }
 
 /**
@@ -370,6 +505,8 @@ export function splitTextWithCloudDocsAndUrls(
   options: {
     onCloudDocClick?: (docId: string) => void;
     onRemoteDesktopClick?: (targetId: string) => void;
+    onRemoteDesktopQuote?: (text: string) => void;
+    remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
     onUrlClick?: (url: string) => void;
     onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
     omitEmptyFallback?: boolean;
@@ -389,14 +526,16 @@ export function splitTextWithCloudDocsAndUrls(
       continue;
     }
 
-    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
+    for (const rdSeg of splitTextByRemoteDesktopAndMachineReferences(quoteSeg.value)) {
       const rdBase = quoteSeg.start + rdSeg.start;
       if (rdSeg.type === 'remote_desktop' && rdSeg.targetId) {
         parts.push(renderRemoteDesktopAction({
           key: `rd${rdBase}`,
           targetId: rdSeg.targetId,
-          content: rdSeg.label ?? rdSeg.value,
+          content: rdSeg.label ?? rdSeg.targetId,
           onRemoteDesktopClick: options.onRemoteDesktopClick,
+          onRemoteDesktopQuote: options.onRemoteDesktopQuote,
+          labels: options.remoteDesktopLabels,
         }));
         continue;
       }
@@ -407,7 +546,7 @@ export function splitTextWithCloudDocsAndUrls(
           parts.push(
             <ChatLoopbackLink
               key={`u${urlBase}`}
-              href={urlChunk.value}
+              href={urlChunk.href ?? urlChunk.value}
               onOpenLocalWebPreview={options.onOpenLocalWebPreview}
               onUrlClick={options.onUrlClick}
             >

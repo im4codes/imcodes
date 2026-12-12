@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyToClipboardWhenReady } from '../src/util/clipboard.js';
+import { copyToClipboard, copyToClipboardWhenReady } from '../src/util/clipboard.js';
 import { installClipboardStub, removeClipboardStub } from './support/clipboard-stub.js';
 
 /**
@@ -25,6 +25,7 @@ function deferred<T>(): { promise: Promise<T>; resolve(value: T): void; reject(e
 
 afterEach(() => {
   removeClipboardStub();
+  Reflect.deleteProperty(globalThis as object, '__IMCODES_PC_APP__');
   vi.restoreAllMocks();
 });
 
@@ -162,5 +163,62 @@ describe('copyToClipboardWhenReady', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+});
+
+describe('PC App native clipboard bridge integration', () => {
+  it('copyToClipboard prefers __IMCODES_PC_APP__.clipboard.writeText and falls back cleanly on false/rejection', async () => {
+    const pcWrite = vi.fn(async () => true);
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      clipboard: { writeText: pcWrite },
+    };
+    const api = installClipboardStub({ activationExpired: true });
+    api.endGesture();
+
+    const ok1 = vi.fn();
+    const fail1 = vi.fn();
+    copyToClipboard('pc-app text', ok1, fail1);
+    await vi.waitFor(() => expect(ok1).toHaveBeenCalledTimes(1));
+    expect(pcWrite).toHaveBeenCalledWith('pc-app text');
+    expect(api.written).toEqual([]);
+    expect(fail1).not.toHaveBeenCalled();
+
+    // Empty text never reaches PC App bridge.
+    const okEmpty = vi.fn();
+    const failEmpty = vi.fn();
+    copyToClipboard('', okEmpty, failEmpty);
+    expect(failEmpty).toHaveBeenCalledTimes(1);
+    expect(okEmpty).not.toHaveBeenCalled();
+    expect(pcWrite).toHaveBeenCalledTimes(1);
+
+    // Fallback when native bridge rejects and browser clipboard is permitted.
+    const activeApi = installClipboardStub({ activationExpired: false });
+    pcWrite.mockRejectedValueOnce(new Error('ipc failed'));
+    const okFallback = vi.fn();
+    copyToClipboard('browser fallback', okFallback, vi.fn());
+    await vi.waitFor(() => expect(okFallback).toHaveBeenCalledTimes(1));
+    expect(activeApi.written).toEqual(['browser fallback']);
+  });
+
+  it('copyToClipboardWhenReady writes resolved text via PC App bridge without requiring ClipboardItem or transient activation', async () => {
+    const pcWrite = vi.fn(async () => true);
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      clipboard: { writeText: pcWrite },
+    };
+    const api = installClipboardStub({ activationExpired: true });
+    Reflect.deleteProperty(globalThis as object, 'ClipboardItem');
+    const pending = deferred<string>();
+    const onSuccess = vi.fn();
+    const onFailure = vi.fn();
+
+    copyToClipboardWhenReady(pending.promise, onSuccess, onFailure);
+    api.endGesture();
+    pending.resolve('from linux selection');
+    await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
+    expect(pcWrite).toHaveBeenCalledWith('from linux selection');
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(api.lateWrites).toEqual([]);
   });
 });

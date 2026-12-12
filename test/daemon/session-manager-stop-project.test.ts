@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
   storeMock,
+  getSessionMock,
   killSessionMock,
   sessionExistsMock,
   removeSessionMock,
@@ -14,6 +15,7 @@ const {
   serverSendMock,
 } = vi.hoisted(() => ({
   storeMock: vi.fn(),
+  getSessionMock: vi.fn(() => null as unknown),
   killSessionMock: vi.fn().mockResolvedValue(undefined),
   sessionExistsMock: vi.fn().mockResolvedValue(false),
   removeSessionMock: vi.fn(),
@@ -44,7 +46,7 @@ vi.mock('../../src/agent/tmux.js', () => ({
 }));
 
 vi.mock('../../src/store/session-store.js', () => ({
-  getSession: vi.fn(() => null),
+  getSession: getSessionMock,
   upsertSession: upsertSessionMock,
   removeSession: removeSessionMock,
   listSessions: storeMock,
@@ -111,6 +113,18 @@ vi.mock('../../src/agent/detect.js', async () => {
   return { ...actual, isTransportAgent: vi.fn(() => false) };
 });
 
+import { createHash } from 'node:crypto';
+import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
+import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
+import {
+  bindProcessSharedMachineActivity,
+  bindTreeTurnAuthority,
+  clearProcessSharedMachineAuthoritiesForTests,
+  readActiveTreeAuthorityForSession,
+  releaseProcessSharedMachineAuthority,
+  resolveCanonicalTurnAuthority,
+} from '../../src/daemon/shared-machine-authority-context.js';
 import { stopProject } from '../../src/agent/session-manager.js';
 
 describe('stopProject', () => {
@@ -261,5 +275,170 @@ describe('stopProject', () => {
     });
     expect(removeSessionMock).toHaveBeenCalledWith('deck_sub_root');
     expect(serverSendMock).toHaveBeenCalledWith({ type: 'subsession.closed', id: 'root', sessionName: 'deck_sub_root' });
+  });
+
+  it('revokes pure owner tree grant on confirmed root close while keeping grant on close error and sparing unrelated roots', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    const reconMain = { name: 'deck_recon_brain', projectName: 'recon', projectDir: '/proj', role: 'brain', agentType: 'claude-code', state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+    const reconChild = { name: 'deck_sub_root', projectName: 'deck_sub_root', projectDir: '/proj', role: 'w1', agentType: 'claude-code', state: 'idle', parentSession: 'deck_recon_brain', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+    const otherMain = { name: 'deck_other_brain', projectName: 'other', projectDir: '/other', role: 'brain', agentType: 'claude-code', state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+    const all = [reconMain, reconChild, otherMain];
+    storeMock.mockReturnValue(all);
+    getSessionMock.mockImplementation((name: string) => all.find((s) => s.name === name) ?? null);
+
+    const revokes: unknown[] = [];
+    setActiveServerLink({
+      isConnected: () => true,
+      getConnectionGeneration: () => 5,
+      send: (frame: unknown) => { revokes.push(frame); },
+      trySend: (frame: unknown) => { revokes.push(frame); return true; },
+    } as never);
+
+    const tokRecon = 'trg_stop_recon_owner_111111111111';
+    const tokOther = 'trg_stop_other_owner_222222222222';
+    bindTreeTurnAuthority(reconMain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokRecon });
+    bindTreeTurnAuthority(otherMain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokOther });
+
+    // Close verify failure puts root into error state without removal -> owner authority stays intact.
+    sessionExistsMock.mockImplementation(async (name: string) => name === reconMain.name);
+    const failed = await stopProject('recon', { send: serverSendMock });
+    expect(failed.ok).toBe(false);
+    expect(removeSessionMock).not.toHaveBeenCalledWith(reconMain.name);
+    expect(readActiveTreeAuthorityForSession(reconMain.name)?.authority).toBe(tokRecon);
+    expect(revokes).toEqual([]);
+
+    // Retry succeeds -> removes reconMain & revokes ONLY tokRecon, sparing tokOther.
+    sessionExistsMock.mockResolvedValue(false);
+    const succeeded = await stopProject('recon', { send: serverSendMock });
+    expect(succeeded).toEqual({
+      ok: true,
+      closed: ['deck_sub_root', 'deck_recon_brain'],
+      failed: [],
+    });
+    expect(readActiveTreeAuthorityForSession(reconMain.name)).toBeNull();
+    expect(revokes).toEqual([{
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: reconMain.name,
+      tokenHash: createHash('sha256').update(tokRecon).digest('hex'),
+    }]);
+    expect(readActiveTreeAuthorityForSession(otherMain.name)?.authority).toBe(tokOther);
+    setActiveServerLink(null);
+    clearProcessSharedMachineAuthoritiesForTests();
+  });
+
+  it('preserves participant and mixed tree provenance when root closes cleanly while an active child sub-session fails to close', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    const t0 = 5_000_000;
+    const reconMain = {
+      name: 'deck_recon_brain', projectName: 'recon', projectDir: '/proj',
+      role: 'brain', agentType: 'claude-code', state: 'idle',
+      sessionInstanceId: 'inst-recon-main', runtimeEpoch: 'epoch-recon-main',
+      restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1,
+    };
+    const reconChild = {
+      name: 'deck_sub_root', projectName: 'deck_sub_root', projectDir: '/proj',
+      role: 'w1', agentType: 'claude-code', state: 'running', parentSession: 'deck_recon_brain',
+      sessionInstanceId: 'inst-recon-sub', runtimeEpoch: 'epoch-recon-sub',
+      restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1,
+    };
+    const all = [reconMain, reconChild];
+    storeMock.mockReturnValue(all);
+    getSessionMock.mockImplementation((name: string) => all.find((s) => s.name === name) ?? null);
+
+    const revokes: unknown[] = [];
+    setActiveServerLink({
+      isConnected: () => true,
+      getConnectionGeneration: () => 9,
+      send: (frame: unknown) => { revokes.push(frame); },
+      trySend: (frame: unknown) => { revokes.push(frame); return true; },
+    } as never);
+
+    // Part A: Active participant child fails to close while root succeeds -> participant provenance & authority remain intact until child settles.
+    const tokPart = 'trg_partial_close_part_111111111';
+    bindProcessSharedMachineActivity(
+      reconChild.name,
+      { sessionInstanceId: reconChild.sessionInstanceId, runtimeEpoch: reconChild.runtimeEpoch },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'user-p1', authority: tokPart },
+      { now: t0 },
+    ).typed(t0);
+    sessionExistsMock.mockImplementation(async (name: string) => name === reconChild.name);
+
+    const partialResult = await stopProject('recon', { send: serverSendMock });
+    expect(partialResult.ok).toBe(false);
+    expect(removeSessionMock).not.toHaveBeenCalledWith(reconChild.name);
+    expect(removeSessionMock).toHaveBeenCalledWith(reconMain.name);
+    expect(revokes).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(reconChild.name)).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'user-p1',
+      authority: tokPart,
+    });
+    expect(resolveCanonicalTurnAuthority({
+      sessionName: reconChild.name,
+      identity: { sessionInstanceId: reconChild.sessionInstanceId, runtimeEpoch: reconChild.runtimeEpoch },
+      sessionRunning: true,
+      now: t0 + 100,
+    })).toMatchObject({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: tokPart,
+    });
+
+    // Once surviving child finishes & settles, participant grant is revoked cleanly.
+    reconChild.state = 'idle';
+    releaseProcessSharedMachineAuthority(reconChild.name, t0 + 5_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readActiveTreeAuthorityForSession(reconChild.name)).toBeNull();
+    expect(revokes).toEqual([{
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: reconMain.name,
+      tokenHash: createHash('sha256').update(tokPart).digest('hex'),
+    }]);
+
+    // Part B: Mixed tree on surviving child keeps fail-closed provenance when root removes, then clears only after child settles.
+    revokes.length = 0;
+    reconChild.state = 'running';
+    bindProcessSharedMachineActivity(
+      reconChild.name,
+      { sessionInstanceId: reconChild.sessionInstanceId, runtimeEpoch: reconChild.runtimeEpoch },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'user-p1', authority: 'trg_mix_1_2222' },
+      { now: t0 + 10_000 },
+    ).typed(t0 + 10_000);
+    bindProcessSharedMachineActivity(
+      reconChild.name,
+      { sessionInstanceId: reconChild.sessionInstanceId, runtimeEpoch: reconChild.runtimeEpoch },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'trg_mix_owner_3333' },
+      { now: t0 + 10_050 },
+    ).typed(t0 + 10_050);
+
+    const partialMixed = await stopProject('recon', { send: serverSendMock });
+    expect(partialMixed.ok).toBe(false);
+    expect(readActiveTreeAuthorityForSession(reconChild.name)).toMatchObject({
+      kind: 'mixed',
+      authority: null,
+    });
+    expect(resolveCanonicalTurnAuthority({
+      sessionName: reconChild.name,
+      identity: { sessionInstanceId: reconChild.sessionInstanceId, runtimeEpoch: reconChild.runtimeEpoch },
+      sessionRunning: true,
+      now: t0 + 10_100,
+    })).toMatchObject({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: null,
+    });
+
+    reconChild.state = 'idle';
+    // Both overlapping turns on the child finish/settle (or child retry close succeeds).
+    releaseProcessSharedMachineAuthority(reconChild.name, t0 + 20_000);
+    releaseProcessSharedMachineAuthority(reconChild.name, t0 + 22_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readActiveTreeAuthorityForSession(reconChild.name)).toBeNull();
+    setActiveServerLink(null);
+    clearProcessSharedMachineAuthoritiesForTests();
   });
 });

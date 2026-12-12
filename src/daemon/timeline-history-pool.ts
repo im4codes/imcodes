@@ -1,5 +1,5 @@
-import { Worker } from 'node:worker_threads';
 import logger from '../util/logger.js';
+import { spawnWorkerWithSafeExecArgv } from '../util/worker-exec-argv.js';
 import { getProjectionDbPath } from './timeline-projection.js';
 import { TIMELINE_HISTORY_ERROR_REASONS, type TimelineHistoryErrorReason } from '../../shared/timeline-history-errors.js';
 import {
@@ -92,13 +92,14 @@ function clampWorkersTarget(value: number | undefined): number {
 }
 
 function createNodeWorker(): TimelineHistoryWorkerThreadLike {
-  const worker = new Worker(getWorkerModuleUrl(), {
-    workerData: { dbPath: getProjectionDbPath() },
-    // Suppress the node:sqlite ExperimentalWarning that fires on first load in
-    // every history worker thread (log noise; bundled SQLite is current).
-    // ExperimentalWarning is the only experimental warning this worker emits.
-    execArgv: [...process.execArgv, '--disable-warning=ExperimentalWarning'],
-  });
+  // Suppress the node:sqlite ExperimentalWarning that fires on first load in
+  // every history worker thread (log noise; bundled SQLite is current).
+  // ExperimentalWarning is the only experimental warning this worker emits.
+  const worker = spawnWorkerWithSafeExecArgv(
+    getWorkerModuleUrl(),
+    { workerData: { dbPath: getProjectionDbPath() } },
+    ['--disable-warning=ExperimentalWarning'],
+  );
   worker.unref();
   return worker as TimelineHistoryWorkerThreadLike;
 }

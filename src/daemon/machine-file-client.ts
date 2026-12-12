@@ -17,7 +17,13 @@ import {
 } from '../../shared/transport/file-transfer.js';
 import { withPreConnectRetry, type PreConnectRetryOptions } from '../util/pre-connect-retry.js';
 import { isFilePreviewPathAllowed } from './file-preview-path-policy.js';
-import { MachineControlPlaneError } from './machine-exec-client.js';
+import {
+  extractHttpErrorDetailsFromObject,
+  formatAllowlistedDiagnosticCode,
+  MachineControlPlaneError,
+  parseControlPlaneHttpError,
+  sanitizeDiagnosticText,
+} from './machine-exec-client.js';
 import {
   MACHINE_FILE_TRANSFER_TRANSPORT,
   MACHINE_DIRECT_FILE_TRANSFER_LIMITS,
@@ -35,7 +41,7 @@ import {
   startMachineDirectFetchReceiver,
   startMachineDirectSender,
 } from './machine-direct-transfer.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { AUTHORITY_DENIAL_HEADER, SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 
 const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
 
@@ -225,9 +231,29 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
   };
 }
 
-function parseAttachmentResponse(value: Record<string, unknown>): AttachmentRef {
+function hasAuthorityInvalidationHeader(res?: Pick<Response, 'headers'>): boolean {
+  return res?.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+}
+
+function httpRejectionError(prefix: string, body: unknown, resOrStatus?: number | Pick<Response, 'status' | 'headers'>): MachineControlPlaneError {
+  const status = typeof resOrStatus === 'number' ? resOrStatus : resOrStatus?.status;
+  const headerInvalidated = typeof resOrStatus === 'number' ? false : hasAuthorityInvalidationHeader(resOrStatus);
+  const details = extractHttpErrorDetailsFromObject(body, status, headerInvalidated);
+  const label = formatAllowlistedDiagnosticCode(details)
+    ?? (status !== undefined ? `http_${status}` : 'file_transfer_rejected');
+  return new MachineControlPlaneError('http_status', `${prefix}${label}`, details);
+}
+
+function parseAttachmentResponse(value: Record<string, unknown>, status?: number): AttachmentRef {
   if (value.ok !== true || !Object.prototype.hasOwnProperty.call(value, 'attachment')) {
-    throw new MachineControlPlaneError('http_status', typeof value.error === 'string' ? value.error : 'file transfer rejected');
+    const details = extractHttpErrorDetailsFromObject(value, status);
+    const label = formatAllowlistedDiagnosticCode(details)
+      ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
+    throw new MachineControlPlaneError(
+      'http_status',
+      label,
+      details,
+    );
   }
   const attachment = validateAttachmentRef(value.attachment);
   if (!attachment) throw new MachineControlPlaneError('malformed', 'malformed attachment response');
@@ -246,8 +272,8 @@ function parseMachineFileSourceIdentity(
 }
 
 function transferErrorDetail(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return String(error);
+  if (error instanceof Error && error.message) return sanitizeDiagnosticText(error.message);
+  return sanitizeDiagnosticText(String(error));
 }
 
 export async function sendFileToMachine(options: SendFileToMachineOptions): Promise<MachineFileTransferResult> {
@@ -306,6 +332,10 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
             signal: controlSignal,
           },
         );
+        if (response.status === 403) {
+          const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
+          throw httpRejectionError('direct upload rejected at control response: ', forbiddenBody, response);
+        }
         const body = await readBoundedJson(response, controlSignal);
         const parsed = validateMachineDirectUploadResponse(body, validateAttachmentRef);
         if (response.ok
@@ -325,8 +355,12 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
             remotePath: attachment.daemonPath,
           };
         }
-        directFailure = `direct upload rejected at control response: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`;
+        const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
+        directFailure = `direct upload rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
       } catch (error) {
+        if (error instanceof MachineControlPlaneError && error.kind === 'http_status' && error.details?.status === 403) {
+          throw error;
+        }
         directFailure = `direct upload failed during control/transfer: ${transferErrorDetail(error)}`;
       } finally {
         removeProgress();
@@ -408,9 +442,10 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
         committedBytes = receiverOffset;
         continue;
       }
-      throw new MachineControlPlaneError(
-        'http_status',
-        `${directFailure}; relay upload rejected at ${committedBytes}/${source.size} bytes: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`,
+      throw httpRejectionError(
+        `${directFailure}; relay upload rejected at ${committedBytes}/${source.size} bytes: `,
+        body,
+        response,
       );
     }
     if (body.complete === false) {
@@ -422,7 +457,7 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
       committedBytes = receiverOffset;
       continue;
     }
-    attachment = parseAttachmentResponse(body);
+    attachment = parseAttachmentResponse(body, response.status);
   }
   if (!attachment) throw new MachineControlPlaneError('malformed', 'missing upload attachment');
   return {
@@ -504,6 +539,10 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
           body: JSON.stringify({ ...requestBase, sourcePath: options.sourcePath, candidates: receiver.candidates }),
           signal: controlSignal,
         });
+        if (response.status === 403) {
+          const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
+          throw httpRejectionError('direct fetch rejected at control response: ', forbiddenBody, response);
+        }
         const body = await readBoundedJson(response, controlSignal);
         const terminal = validateMachineDirectFetchResponse(body);
         if (response.ok
@@ -525,8 +564,12 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
             destinationPath: prepared.destination,
           };
         }
-        directFailure = `direct fetch rejected at control response: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`;
+        const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
+        directFailure = `direct fetch rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
       } catch (error) {
+        if (error instanceof MachineControlPlaneError && error.kind === 'http_status' && error.details?.status === 403) {
+          throw error;
+        }
         directFailure = `direct fetch failed during control/transfer: ${transferErrorDetail(error)}`;
       } finally {
         directDeadline.close();
@@ -558,13 +601,13 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
   }
   const handleBody = await readBoundedJson(handleResponse, handleSignal);
   if (!handleResponse.ok) {
-    const reason = typeof handleBody.error === 'string' ? handleBody.error : `http_${handleResponse.status}`;
-    if (reason === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
+    const details = extractHttpErrorDetailsFromObject(handleBody, handleResponse.status);
+    if (details.serverError === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
       throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
     }
-    throw new MachineControlPlaneError('http_status', `${directFailure}; relay file handle rejected: ${reason}`);
+    throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse);
   }
-  const attachment = parseAttachmentResponse(handleBody);
+  const attachment = parseAttachmentResponse(handleBody, handleResponse.status);
   const sourceIdentity = parseMachineFileSourceIdentity(handleBody, attachment);
 
   let file;
@@ -603,7 +646,16 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
         signal: boundedTransferSignal(options.signal, FILE_TRANSFER_LIMITS.DOWNLOAD_TIMEOUT_MS),
       },
     ), timeouts.preConnectRetry);
-    if (!response.ok || !response.body) {
+    if (!response.ok) {
+      const details = await parseControlPlaneHttpError(response);
+      const label = details.serverReason ?? (details.serverError && details.serverError !== 'forbidden' ? details.serverError : undefined);
+      throw new MachineControlPlaneError(
+        'http_status',
+        `file download rejected: http_${response.status}${label ? ` (${label})` : ''}`,
+        details,
+      );
+    }
+    if (!response.body) {
       throw new MachineControlPlaneError('http_status', `file download rejected: http_${response.status}`);
     }
     if (resumeOffset > 0) {

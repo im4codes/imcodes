@@ -191,4 +191,30 @@ describe('ConfirmButton', () => {
     fireEvent.click(button());
     expect(onConfirm).not.toHaveBeenCalled();
   });
+
+  it('supports ComponentChildren labels and switches title/aria-label between idle and armed states', () => {
+    const { button, onConfirm } = renderButton({
+      label: <span><span>Icon</span>▶</span>,
+      confirmLabel: <strong>Delete?</strong>,
+      title: 'Delete item',
+      confirmTitle: 'Confirm delete?',
+      ariaLabel: 'Delete item',
+      confirmAriaLabel: 'Confirm delete?',
+    });
+
+    expect(button().textContent).toBe('Icon▶');
+    expect(button().getAttribute('title')).toBe('Delete item');
+    expect(button().getAttribute('aria-label')).toBe('Delete item');
+
+    fireEvent.click(button());
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(button().textContent).toBe('Delete?');
+    expect(button().getAttribute('title')).toBe('Confirm delete?');
+    expect(button().getAttribute('aria-label')).toBe('Confirm delete?');
+
+    fireEvent.click(button());
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(button().getAttribute('title')).toBe('Delete item');
+    expect(button().getAttribute('aria-label')).toBe('Delete item');
+  });
 });

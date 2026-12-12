@@ -91,6 +91,7 @@ export interface PcAppGlobalVoiceDeps {
   onError?: (code: string, message?: string) => void;
   onAccessibilityDenied?: (text: string) => void;
   onUipiDenied?: (text: string) => void;
+  log?: (message: string) => void;
   now?: () => number;
 }
 
@@ -167,11 +168,110 @@ export function resolveGlobalVoiceOverlayIconPath(options?: {
   return candidates.find((p) => !isAsarArchivePath(p) && existsSync(p)) ?? null;
 }
 
-const WIN_OVERLAY_WIDTH = 344;
-const WIN_OVERLAY_HEIGHT = 68;
+export const WIN_OVERLAY_WIDTH = 344;
+export const WIN_OVERLAY_MAX_WIDTH = 680;
+export const WIN_OVERLAY_HEIGHT = 68;
+export const WIN_OVERLAY_MAX_HEIGHT = 180;
+const WIN_OVERLAY_EDGE_MARGIN = 16;
+const WIN_OVERLAY_BOTTOM_MARGIN = 28;
+const WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT = 47;
+const WIN_OVERLAY_LINE_HEIGHT_PX = 17;
 const WIN_OVERLAY_BAR_COUNT = 16;
 
-function buildWinOverlayDataUri(iconPath: string | null): string {
+export interface WinOverlayLayoutBounds {
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+  textMaxHeight: number;
+}
+
+function measureWinOverlayLineUnits(line: string): number {
+  let units = 0;
+  for (const ch of line) {
+    const cp = ch.codePointAt(0) ?? 0;
+    // CJK, Hangul, Kana, fullwidth forms, and astral symbols (emoji) take roughly 2x ASCII width.
+    if (
+      cp > 0xffff
+      || (cp >= 0x1100 && (
+        cp <= 0x115f
+        || cp === 0x2329
+        || cp === 0x232a
+        || (cp >= 0x2e80 && cp <= 0x303e)
+        || (cp >= 0x3040 && cp <= 0xa4cf)
+        || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe10 && cp <= 0xfe6f)
+        || (cp >= 0xff00 && cp <= 0xff60)
+        || (cp >= 0xffe0 && cp <= 0xffe6)
+      ))
+    ) {
+      units += 1.85;
+    } else {
+      units += 1;
+    }
+  }
+  return units;
+}
+
+export function computeWinOverlayLayout(
+  text = '',
+  workArea?: GlobalVoiceOverlayWorkArea | null,
+): WinOverlayLayoutBounds {
+  const workAreaWidth =
+    workArea && Number.isFinite(workArea.width) ? Math.max(160, Math.floor(workArea.width)) : null;
+  const workAreaHeight =
+    workArea && Number.isFinite(workArea.height) ? Math.max(120, Math.floor(workArea.height)) : null;
+
+  const availWidth =
+    workAreaWidth !== null
+      ? Math.max(160, workAreaWidth - WIN_OVERLAY_EDGE_MARGIN * 2)
+      : WIN_OVERLAY_MAX_WIDTH;
+  const maxWidth = Math.min(WIN_OVERLAY_MAX_WIDTH, availWidth);
+  const minWidth = Math.min(WIN_OVERLAY_WIDTH, maxWidth);
+  const maxHeight =
+    workAreaHeight !== null
+      ? Math.min(WIN_OVERLAY_MAX_HEIGHT, Math.max(WIN_OVERLAY_HEIGHT, workAreaHeight - 40))
+      : WIN_OVERLAY_MAX_HEIGHT;
+  const minHeight = Math.min(WIN_OVERLAY_HEIGHT, maxHeight);
+
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  let width = minWidth;
+  let height = minHeight;
+  let textMaxHeight = 0;
+
+  if (trimmed.length > 0) {
+    const lines = trimmed.split(/\r?\n/);
+    const charPx = 6.8;
+    let maxSingleLinePx = 0;
+    for (const line of lines) {
+      const linePx = Math.ceil(measureWinOverlayLineUnits(line) * charPx);
+      if (linePx > maxSingleLinePx) maxSingleLinePx = linePx;
+    }
+    width = Math.max(minWidth, Math.min(maxWidth, maxSingleLinePx + 36));
+
+    const contentWidth = Math.max(120, width - 32);
+    let wrappedLines = 0;
+    for (const line of lines) {
+      const units = measureWinOverlayLineUnits(line);
+      const linePx = units * charPx * 1.06;
+      wrappedLines += Math.max(1, Math.ceil(linePx / contentWidth));
+    }
+    const desiredHeight = WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + wrappedLines * WIN_OVERLAY_LINE_HEIGHT_PX + 4;
+    height = Math.max(minHeight, Math.min(maxHeight, desiredHeight));
+    textMaxHeight = Math.max(WIN_OVERLAY_LINE_HEIGHT_PX, height - WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT);
+  }
+
+  if (!workArea) {
+    return { width, height, textMaxHeight };
+  }
+  const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
+  const rawY = workArea.y + workArea.height - height - WIN_OVERLAY_BOTTOM_MARGIN;
+  const y = Math.round(Math.max(workArea.y + 8, Math.min(rawY, workArea.y + workArea.height - height)));
+  return { x, y, width, height, textMaxHeight };
+}
+
+export function buildWinOverlayDataUri(iconPath: string | null): string {
   let iconSrc = '';
   if (iconPath && existsSync(iconPath)) {
     try {
@@ -204,31 +304,39 @@ function buildWinOverlayDataUri(iconPath: string | null): string {
   .pill {
     box-sizing: border-box;
     width: 100%; height: 100%;
-    padding: 8px 14px;
+    padding: 10px 14px;
     border-radius: 16px;
     background: rgba(15, 23, 42, 0.92);
     border: 1px solid rgba(148, 163, 184, 0.24);
-    display: flex; align-items: center; gap: 10px;
+    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+  }
+  .header {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; flex-shrink: 0;
   }
   .logo { width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0; object-fit: cover; }
   .dot { width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: #f59e0b; }
   .dot.listening { background: #22d3ee; }
-  .meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .title { font-size: 12px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .text { font-size: 11px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .text {
+    font-size: 12px; line-height: 17px; color: #cbd5e1;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    overflow-y: auto; scrollbar-width: none; width: 100%;
+  }
+  .text:empty { display: none; }
+  .text::-webkit-scrollbar { display: none; }
   .bars { display: flex; align-items: center; gap: 2px; height: 26px; flex-shrink: 0; }
   .bar { width: 3px; height: 4px; border-radius: 9999px; background: linear-gradient(180deg, #34d399 0%, #22d3ee 100%); opacity: 0.6; transition: height 60ms ease-out; }
 </style>
 </head>
 <body>
   <div class="pill">
-    <img class="logo" src="${imgUrl}" alt="" />
-    <span id="dot" class="dot"></span>
-    <div class="meta">
+    <div class="header">
+      <img class="logo" src="${imgUrl}" alt="" />
+      <span id="dot" class="dot"></span>
       <div id="title" class="title"></div>
-      <div id="text" class="text"></div>
+      <div id="bars" class="bars"></div>
     </div>
-    <div id="bars" class="bars"></div>
+    <div id="text" class="text"></div>
   </div>
   <script>
     const BAR_COUNT = ${WIN_OVERLAY_BAR_COUNT};
@@ -247,7 +355,16 @@ function buildWinOverlayDataUri(iconPath: string | null): string {
       const text = document.getElementById('text');
       dot.className = payload.state === 'listening' ? 'dot listening' : 'dot';
       title.textContent = typeof payload.title === 'string' ? payload.title : '';
-      text.textContent = typeof payload.text === 'string' ? payload.text : '';
+      const nextText = typeof payload.text === 'string' ? payload.text : '';
+      text.textContent = nextText;
+      if (typeof payload.textMaxHeight === 'number' && payload.textMaxHeight > 0) {
+        text.style.maxHeight = payload.textMaxHeight + 'px';
+      } else {
+        text.style.maxHeight = '';
+      }
+      if (nextText) {
+        text.scrollTop = text.scrollHeight;
+      }
       const level = payload.state === 'listening' ? Math.max(0, Math.min(1, Number(payload.level) || 0)) : 0;
       history.shift();
       history.push(level);
@@ -315,6 +432,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let overlayProc: ChildProcess | null = null;
   let winOverlayWin: GlobalVoiceOverlayWindowLike | null = null;
   let pendingWinOverlayState: Record<string, unknown> | null = null;
+  let lastWinOverlayBounds: { x?: number; y?: number; width: number; height: number } | null = null;
 
   let phase: DictationPhase = 'idle';
   let cancelRequestedDuringStart = false;
@@ -363,15 +481,8 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const computeWinOverlayBounds = () => {
-    const workArea = deps.getOverlayWorkArea?.();
-    if (!workArea) {
-      return { width: WIN_OVERLAY_WIDTH, height: WIN_OVERLAY_HEIGHT };
-    }
-    const x = Math.round(workArea.x + (workArea.width - WIN_OVERLAY_WIDTH) / 2);
-    const y = Math.round(workArea.y + workArea.height - WIN_OVERLAY_HEIGHT - 28);
-    return { x, y, width: WIN_OVERLAY_WIDTH, height: WIN_OVERLAY_HEIGHT };
-  };
+  const computeWinOverlayBounds = (text = ''): WinOverlayLayoutBounds =>
+    computeWinOverlayLayout(text, deps.getOverlayWorkArea?.());
 
   const pushWinOverlayPayload = (win: GlobalVoiceOverlayWindowLike, payload: Record<string, unknown>): void => {
     pendingWinOverlayState = payload;
@@ -381,14 +492,17 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     void win.webContents.executeJavaScript?.(script, true)?.catch(() => {});
   };
 
-  const ensureWinOverlayWindow = (): GlobalVoiceOverlayWindowLike | null => {
+  const ensureWinOverlayWindow = (initialBounds?: WinOverlayLayoutBounds): GlobalVoiceOverlayWindowLike | null => {
     if (disposed || !enabled || deps.platform !== 'win32') return null;
     if (!deps.createOverlayWindow) return null;
     if (winOverlayWin && !winOverlayWin.isDestroyed?.()) return winOverlayWin;
 
-    const bounds = computeWinOverlayBounds();
+    const bounds = initialBounds ?? computeWinOverlayBounds('');
     const win = deps.createOverlayWindow({
-      ...bounds,
+      width: bounds.width,
+      height: bounds.height,
+      ...(bounds.x !== undefined ? { x: bounds.x } : {}),
+      ...(bounds.y !== undefined ? { y: bounds.y } : {}),
       frame: false,
       transparent: true,
       focusable: false,
@@ -409,6 +523,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     });
     if (!win) return null;
     winOverlayWin = win;
+    lastWinOverlayBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
     win.setAlwaysOnTop?.(true, 'screen-saver');
     win.setIgnoreMouseEvents?.(true, { forward: true });
     win.webContents.once?.('did-finish-load', () => {
@@ -425,6 +540,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     const win = winOverlayWin;
     winOverlayWin = null;
     pendingWinOverlayState = null;
+    lastWinOverlayBounds = null;
     if (!win || win.isDestroyed?.()) return;
     try {
       win.hide?.();
@@ -476,16 +592,28 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
         }
         return;
       }
-      const win = ensureWinOverlayWindow();
+      const overlayText = typeof payload.text === 'string' ? payload.text : '';
+      const bounds = computeWinOverlayBounds(overlayText);
+      const win = ensureWinOverlayWindow(bounds);
       if (!win) return;
-      const bounds = computeWinOverlayBounds();
-      if (bounds.x !== undefined && bounds.y !== undefined) {
+      if (
+        bounds.x !== undefined
+        && bounds.y !== undefined
+        && (
+          !lastWinOverlayBounds
+          || lastWinOverlayBounds.x !== bounds.x
+          || lastWinOverlayBounds.y !== bounds.y
+          || lastWinOverlayBounds.width !== bounds.width
+          || lastWinOverlayBounds.height !== bounds.height
+        )
+      ) {
+        lastWinOverlayBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
         win.setBounds?.({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height });
       }
       win.setAlwaysOnTop?.(true, 'screen-saver');
       win.setIgnoreMouseEvents?.(true, { forward: true });
       win.showInactive?.();
-      pushWinOverlayPayload(win, payload);
+      pushWinOverlayPayload(win, { ...payload, textMaxHeight: bounds.textMaxHeight });
       return;
     }
 
@@ -539,6 +667,9 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     const bin = deps.getSpeechHelperPath();
     if (!bin) return;
     const runPaste = deps.runPasteHelper ?? defaultRunPasteHelper;
+    const startedAt = currentNow();
+    const formatMeta = (): string =>
+      `len=${trimmed.length} enter=${sendEnter ? 1 : 0} elapsedMs=${Math.max(0, currentNow() - startedAt)}`;
     try {
       const pasteArgs = sendEnter ? ['paste', '--stdin', '--enter'] : ['paste', '--stdin'];
       const stdout = await runPaste(bin, pasteArgs, trimmed);
@@ -547,6 +678,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
         try {
           const parsed = JSON.parse(line) as { type?: string; code?: string; message?: string };
           if (parsed.type === 'error' && parsed.code) {
+            deps.log?.(`global-voice paste error code=${parsed.code} ${formatMeta()}`);
             if (parsed.code === 'accessibility_denied') {
               deps.onAccessibilityDenied?.(trimmed);
             } else if (parsed.code === 'uipi_elevated_target') {
@@ -557,12 +689,19 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
               }
             }
             deps.onError?.(parsed.code, parsed.message);
+            return;
+          }
+          if (parsed.type === 'ok') {
+            deps.log?.(`global-voice paste ok ${formatMeta()}`);
+            return;
           }
         } catch {
-          // Ignore non-JSON paste output.
+          // Fall through to log non-JSON paste output.
         }
       }
+      deps.log?.(`global-voice paste unexpected_output ${formatMeta()}`);
     } catch (err) {
+      deps.log?.(`global-voice paste failed code=paste_failed ${formatMeta()}`);
       deps.onError?.('paste_failed', err instanceof Error ? err.message : String(err));
     }
   };

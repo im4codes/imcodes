@@ -3,6 +3,15 @@ import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPO
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
 import {
+  SUPERVISION_AUTO_RESOLVE_ERROR,
+  SUPERVISION_AUTO_RESOLVE_MSG,
+  resolveSupervisorDefaultsFromSdks,
+} from '../../shared/supervision-auto-resolve.js';
+import { resolvePeerAuditProviderFamily } from '../../shared/peer-audit.js';
+import { normalizeModelTierKnowledgeProvider } from '../../shared/supervision-execution-pool.js';
+import { loadModelTierKnowledge } from './model-tier-knowledge.js';
+import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
+import {
   TASK_PAIR_CLOSE_ERROR,
   TASK_PAIR_CLOSE_MSG,
   readTaskPairCloseBody,
@@ -11,6 +20,8 @@ import {
   TASK_PAIR_BRIEF_ERROR,
   TASK_PAIR_BRIEF_MSG,
 } from '../../shared/task-pair-brief.js';
+import { ENTERPRISE_DELEGATION_MSG } from '../../shared/enterprise-delegation.js';
+import { handleEnterpriseDelegation } from './enterprise-delegation-handler.js';
 import { queuedUserMessageAttribution } from '../agent/transport-queued-user-message.js';
 /**
  * Handle commands from the web UI and inbound chat messages via ServerLink.
@@ -32,13 +43,26 @@ import {
   type SessionModelSwitchResult,
   type SessionThinkingSwitchResult,
 } from '../../shared/session-model-control.js';
-import { startProject, stopProject, teardownProject, getTransportRuntime, launchTransportSession, isProviderSessionBound, persistSessionRecord, relaunchSessionWithSettings, stopTransportRuntimeSession, type ProjectConfig } from '../agent/session-manager.js';
+import {
+  startProject,
+  stopProject,
+  teardownProject,
+  getTransportRuntime,
+  launchTransportSession,
+  isProviderSessionBound,
+  persistSessionRecord,
+  relaunchSessionWithSettings,
+  stopTransportRuntimeSession,
+  type ProjectConfig,
+} from '../agent/session-manager.js';
+import type { AppliedSessionRestartState } from '../../shared/session-restart-contract.js';
 import { buildTransportResumeLaunchOpts } from '../agent/transport-resume-opts.js';
 import { isTransportAgent, type AgentType } from '../agent/detect.js';
 import {
   CLAUDE_CODE_CLI_SDK_AGENT_TYPE,
   isClaudeCodeSdkAgentType,
   isSessionAgentType,
+  isShellLikeAgentType,
   isSubSessionRecord,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
@@ -52,12 +76,21 @@ import { BACKEND, sendKeys, sendKeysDelayedEnter, sendRawInput, resizeSession, s
 import { listSessions, getSession, upsertSession, removeSession, type SessionRecord } from '../store/session-store.js';
 import { routeMessage, type InboundMessage, type RouterContext } from '../router/message-router.js';
 import { terminalStreamer, type StreamSubscriber } from './terminal-streamer.js';
+import { getLiveSessionTerminalBackend, rustPtyHost } from './rust-pty-host.js';
 import { terminalInputNeedsSessionMutex } from './terminal-input.js';
 import type { ServerLink } from './server-link.js';
+import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID as DAEMON_LOCAL_PREFERENCE_USER_ID } from '../../shared/memory-namespace.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import { registerProcessQueueDrainer } from './hook-server.js';
-import { bindProcessSharedMachineCommand, type ProcessSharedMachineBinding } from './shared-machine-authority-context.js';
-import { OWNER_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
+import {
+  allocateTurnAuthorityIssueSeq,
+  bindProcessSharedMachineCommand,
+  captureTurnAuthorityFence,
+  cleanupSessionSharedMachineAuthorityOnRemoval,
+  type ProcessSharedMachineBinding,
+} from './shared-machine-authority-context.js';
+import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
 import {
   emitTransportUserMessage as emitTransportUserMessageEvent,
   persistTransportUserMessage,
@@ -70,6 +103,10 @@ import {
   type ChatFileReferenceResolutionResult,
 } from './session-file-reference-resolver.js';
 import { normalizeChatFileReference } from '../../shared/chat-local-path.js';
+import {
+  buildTargetMachinePreamble,
+  extractTargetMachineNodeIdFromPreamble,
+} from '../../shared/machine-reference.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -87,6 +124,17 @@ import { TimelineProjectionBusyError } from './timeline-projection.js';
 import { FsListPoolError, getDefaultFsListWorkerPool, shouldUseFsListWorkerPool } from './fs-list-pool.js';
 import { scanFsListSnapshot } from './fs-list-worker.js';
 import { FsGitStatusPoolError, getDefaultFsGitStatusWorkerPool, shouldUseFsGitStatusWorkerPool, __resetFsGitStatusWorkerPoolForTests } from './fs-git-status-pool.js';
+import {
+  assertParticipantSubtreeSafe,
+  getUploadTargetFilenameCandidates,
+  isParticipantSensitivePath,
+  isParticipantSensitiveRealPath,
+  isParticipantUploadDestinationSensitive,
+  isSameOrInsideNormalizedRoot,
+  isSharedParticipantActor,
+  isSharedRestrictedReadActor,
+  resolveCanonicalUploadStorageRoot,
+} from './participant-privacy-guard.js';
 import { loadDirectIgnoredChildren, scanFsGitStatusSnapshot } from './fs-git-status-worker.js';
 import { shapeTimelineDetailValueForTransport, shapeTimelineEventsForTransport } from './timeline-response-shaper.js';
 import { getSupervisionTaskRegistry } from './supervision-state-store.js';
@@ -94,7 +142,7 @@ import { getDefaultTimelineDetailStore } from './timeline-detail-store.js';
 import { isUserDeletedTimelineEvent } from '../shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES, TIMELINE_HISTORY_STATE_TYPES, type MemoryContextTimelinePayload, type TimelineEvent, type TimelineEventType } from '../shared/timeline/types.js';
 import { emitSessionInlineError } from './session-error.js';
-import { attachDaemonUserNotice, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
+import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { enqueueResend, getResendCount, getResendEntries, clearResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from './transport-resend-preservation.js';
 import { buildTransportQueueSnapshotPayload, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
@@ -117,6 +165,10 @@ import {
   sendSubSessionSync,
 } from './subsession-sync.js';
 import {
+  onBackgroundQuotaChanged,
+  type BackgroundQuotaProviderKey,
+} from './quota-background-refresh.js';
+import {
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
   SUBSESSION_SYNC_BATCH_MSG,
   SUBSESSION_SYNC_REBUILD_CONCURRENCY,
@@ -125,6 +177,10 @@ import { isMemoryPressureShedding } from './memory-guard.js';
 import { DAEMON_MEMORY_PRESSURE_HISTORY_BUDGET_BYTES } from '../../shared/daemon-memory-guard.js';
 import logger from '../util/logger.js';
 import { getUpgradeReadiness } from './upgrade-readiness.js';
+import {
+  hasActiveDaemonRemoteDesktopConnections,
+  tryAcquireDaemonRemoteDesktopUpgradeCommitFence,
+} from './remote-desktop-registry.js';
 import { markSessionUserStopped, retireRestartContinuation } from './restart-continuation.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { maybeCloneGitRemoteToDirectory } from './git-remote-clone.js';
@@ -139,7 +195,13 @@ import {
   ASK_ANSWER_DELIVERY,
   type AskAnswerDelivery,
 } from '../../shared/ask-answer.js';
-import { AskAnswerLedger, type AskAnswerOutcome } from './ask-answer-ledger.js';
+import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
+import { normalizeAskQuestionsPayload } from '../../shared/ask-question-normalize.js';
+import {
+  AskAnswerLedger,
+  computeAskAnswerFingerprint,
+  type AskAnswerOutcome,
+} from './ask-answer-ledger.js';
 import {
   AGENT_DELEGATION_ERROR_CODES,
   AGENT_DELEGATION_REPLY_TIMELINE_EVENT,
@@ -181,6 +243,8 @@ import {
   type TimelineResponseStatus,
 } from '../../shared/timeline-protocol.js';
 import { homedir } from 'os';
+import { createHash } from 'node:crypto';
+import { constants as fsConstants, createReadStream } from 'node:fs';
 import { chmod as fsChmod, lstat as fsLstat, mkdir as fsMkdir, open as fsOpen, readdir as fsReaddir, realpath as fsRealpath, readFile as fsReadFileRaw, rename as fsRename, rm as fsRm, stat as fsStat, unlink as fsUnlink, writeFile as fsWriteFile } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { startP2pRun, cancelP2pRun, getP2pRun, listP2pRuns, serializeP2pRun, type P2pTarget, type SharedP2pRunScope } from './p2p-orchestrator.js';
@@ -189,22 +253,30 @@ import {
   resolveP2pConfigScopeSession as resolveP2pConfigScopeSessionShared,
   resolveStructuredP2pSessionConfig as resolveStructuredP2pSessionConfigShared,
 } from './p2p-target-selection.js';
-import { buildSessionList } from './session-list.js';
+import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv } from './session-list.js';
 import { setClaudeUsageQuotaOptIn, recordClaudeQuotaActivity } from '../agent/claude-usage-quota.js';
 import { getLastAgyQuotaActivityAt, recordAgyQuotaActivity, refreshAgyQuotaMetadata } from '../agent/agy-usage-quota.js';
 import { getLastGrokQuotaActivityAt, recordGrokQuotaActivity, refreshGrokQuotaMetadata } from '../agent/grok-usage-quota.js';
 import { getLastMuseQuotaActivityAt, recordMuseQuotaActivity, refreshMuseQuotaMetadata } from '../agent/muse-usage-quota.js';
 import { CLAUDE_QUOTA_MSG } from '../../shared/claude-quota.js';
+import { AGY_BANKED_RESETS_DAEMON_MSG, AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
 import { CODEX_RESET_CREDITS_MSG } from '../../shared/codex-reset-credits.js';
 import { CODEX_CREDIT_HISTORY_MSG, type CodexCreditSnapshot } from '../../shared/codex-credit-history.js';
-import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { buildHermesRuntimeFactsPrompt, HERMES_AGENT_PROVIDER_ID, type HermesPresetRouteSnapshot } from '../../shared/hermes-agent.js';
+import {
+  AGY_DEFAULT_MODEL_ID,
+  AGY_SDK_PROVIDER_ID,
+  AGY_UNRECOVERABLE_SESSION_MESSAGE,
+  isUnrecoverableAgySession,
+} from '../../shared/agy-agent.js';
 import { PROVIDER_ERROR_CODES } from '../agent/transport-provider.js';
 import { refreshCodexQuotaMetadataForSessions } from './codex-quota-refresh.js';
 import { fetchCodexResetCredits, consumeCodexResetCredit } from '../agent/codex-reset-credits.js';
+import { setAgyBankedResetsOptIn, listAgyBankedResets, claimAgyBankedReset } from '../agent/agy-banked-resets.js';
 import { supervisionAutomation } from './supervision-automation.js';
-import { refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
+import { applyPushedSupervisorDefaults, refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { syncSessionIdentitiesForCommand } from './session-identity-sync.js';
+import { getProcessSessionSendMutex as getMutex, runWithProcessSessionSendLock } from './process-send-lock.js';
 import { persistExplicitSessionIdentity } from './session-identity-resolver.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
@@ -231,7 +303,7 @@ import {
 } from '../../shared/p2p-modes.js';
 import type { P2pAdvancedRound, P2pContextReducerConfig, P2pRoundPreset } from '../../shared/p2p-advanced.js';
 import { CRON_MSG } from '../../shared/cron-types.js';
-import { getLoadedConfig } from '../config.js';
+import { isDaemonAutoUpgradeDisabledByConfigSync } from '../config.js';
 import {
   INSTALLER_CONFIG_BASENAME,
   INSTALLER_OFFICIAL_NPM_REGISTRY,
@@ -245,6 +317,7 @@ import { copyFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { ensureImcDir, imcSubDir } from '../util/imc-dir.js';
 import { launchWindowsUpgrade } from '../util/windows-upgrade-script.js';
+import { selectManagedMacosLaunchAgent } from '../util/macos-launch-agent.js';
 import { buildPosixRestartCommand, launchPosixUpgrade } from '../util/posix-upgrade-script.js';
 import {
   parsePosixUpgradeFailureStatus,
@@ -272,7 +345,7 @@ import {
   collectRecentSummarySyncCandidates,
   fingerprintRecentSummary,
 } from '../context/summary-sync.js';
-import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, looksLikeCodexModelId, MUSE_MODEL_IDS, normalizeClaudeCodeModelId, selectLatestCodexSolModel } from '../shared/models/options.js';
+import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, looksLikeCodexModelId, MUSE_MODEL_IDS, normalizeClaudeCodeModelId, selectLatestCodexSolModel } from '../shared/models/options.js';
 import type { TransportSessionRuntime } from '../agent/transport-session-runtime.js';
 import { getClaudeSdkRuntimeConfig, normalizeClaudeSdkModelForProvider } from '../agent/sdk-runtime-config.js';
 import { getCodexRuntimeConfig } from '../agent/codex-runtime-config.js';
@@ -313,7 +386,7 @@ import {
 } from '../../shared/memory-ws.js';
 import { buildMemoryProjectionFallbackSource } from '../../shared/memory-projection-source-fallback.js';
 import { parseOpenSpecTasksMarkdown } from '../../shared/openspec-auto-deliver-validators.js';
-import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored } from '../shared/transport/fs.js';
+import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored, type FsReadResponse } from '../shared/transport/fs.js';
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG, MAX_P2P_PARTICIPANTS } from '../../shared/p2p-config-events.js';
 import { P2P_PRESET_DEFAULT_SUMMARY_PROMPT, P2P_WORKFLOW_SCHEMA_VERSION } from '../../shared/p2p-workflow-constants.js';
 import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../shared/p2p-workflow-diagnostics.js';
@@ -411,7 +484,27 @@ import {
   searchLocalMemorySemanticForManagement,
   searchLocalMemorySemanticFrontOfTurn,
 } from '../context/memory-recall-client.js';
-import { resumeAcceptingCompression, stopAcceptingCompression } from '../context/summary-compressor.js';
+import { resumeAcceptingCompression, stopAcceptingCompression, summarizeTextWithCompressionModel } from '../context/summary-compressor.js';
+import { getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
+import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
+  CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER,
+  CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS,
+  CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL,
+  CLOUD_DOC_AUTO_SUMMARY_WS,
+  CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH,
+  CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH,
+  CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH,
+  CLOUD_SKILL_DOCS_WS,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
+} from '../../shared/cloud-docs.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
+import { loadCredentials } from '../bind/bind-flow.js';
+import { setDaemonCliControlEnabled } from './cli-control-state.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
 import { getInflightMasterCompactionCount, resumeAcceptingMasterCompactions, stopAcceptingMasterCompactions } from './master-compaction-registry.js';
 import { detectRepo, parseRemotes } from '../repo/detector.js';
@@ -436,6 +529,7 @@ import {
   PREFERENCE_INGEST_ORIGIN,
   PREFERENCE_INGEST_SCOPE,
   PREFERENCE_IDEMPOTENCY_PREFIX,
+  PREFERENCE_MCP_IDEMPOTENCY_PREFIX,
   prependPreferenceProviderContext,
   processPreferenceLines,
   renderPreferenceProviderContext,
@@ -460,7 +554,7 @@ import {
 } from '../../shared/feature-flags.js';
 import { incrementCounter } from '../util/metrics.js';
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
-import { isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, type MemoryScope } from '../../shared/memory-scope.js';
+import { getMemoryScopePolicy, isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_EVENT, type MemoryScope } from '../../shared/memory-scope.js';
 import { isObservationClass } from '../../shared/memory-observation.js';
 import type { ContextObservationInput } from '../../shared/memory-observation.js';
 import { SKILL_MAX_BYTES } from '../../shared/skill-envelope.js';
@@ -478,6 +572,7 @@ import {
   getSessionControlTimelineFeedbackById,
   isDaemonHandledSessionControlSend,
   isSessionControlCommandText,
+  isSlashControlCommandText,
   shouldHideTimelineUserMessageForSessionControl,
   shouldResetProcessPreferenceContextForSessionControl,
 } from '../../shared/session-control-commands.js';
@@ -517,7 +612,15 @@ import {
   handleFileDelete,
   tryCreateProjectFileHandle,
   lookupAttachment,
+  isSafeRelativePathInsideUploadRoot,
+  isInsideCanonicalUploadRoot,
+  type RegisteredUploadPreview,
+  consumeStagedTempFileLease,
+  consumeStagedTempFileLeasesUnderDirectory,
+  registerStagedTempFileLease,
+  relocateStagedTempFileLeasesUnderDirectory,
 } from './file-transfer-handler.js';
+import { withFsPathsMutationLock } from './fs-mutation-lock.js';
 import { getDefaultPreviewReadCoordinator, __resetPreviewReadCoordinatorForTests } from './file-preview-read-coordinator.js';
 import { expandFilePreviewPath, isFilePreviewPathAllowed, resolveCanonical } from './file-preview-path-policy.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
@@ -531,10 +634,15 @@ import { REMOTE_DESKTOP_INSTALL_MSG } from '../../shared/remote-desktop-install.
 import { REMOTE_DESKTOP_LOGIN_SCREEN_MSG } from '../../shared/remote-desktop-login-screen.js';
 import { handleDaemonRemoteDesktopMessage } from './remote-desktop-registry.js';
 import { handleDirectFileTransferCommand, quiesceDirectFileTransferNative } from './direct-file-transfer.js';
+import { isPortForwardMessageType } from '../../shared/port-forward.js';
+import { PortForwardEngine } from './port-forward-engine.js';
+import { loadOrCreatePortForwardIdentity } from './port-forward-crypto.js';
+import {
+  PORT_FORWARD_IDENTITY_BASENAME,
+  PORT_FORWARD_TRUSTED_PEERS_BASENAME,
+} from './port-forward-trust-cli.js';
 import { REPO_MSG } from '../shared/repo-types.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
-import { handlePreviewCommand } from './preview-relay.js';
-import { PREVIEW_MSG } from '../../shared/preview-types.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { QWEN_MODEL_IDS } from '../../shared/qwen-models.js';
@@ -546,7 +654,7 @@ import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import { getQwenOAuthQuotaUsageLabel, recordQwenOAuthRequest } from '../agent/provider-quota.js';
 import { listProviderSessions as listProviderSessionsImpl } from './provider-sessions.js';
 import { buildMemoryContextTimelinePayload, buildMemoryContextStatusPayload } from './memory-context-timeline.js';
-import { TERMINAL_CONTROL } from '../../shared/terminal-protocol.js';
+import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../shared/terminal-protocol.js';
 import {
   loadDaemonP2pStaticPolicy,
   readCachedHelloSnapshot,
@@ -557,33 +665,6 @@ import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 const MAX_P2P_FILE_PULL_COUNT = 20;
 const TRANSPORT_QUEUE_SEND_SYNC_WAIT_MS = 15_000;
 const TRANSPORT_QUEUE_SEND_SYNC_POLL_MS = 25;
-
-// ── AsyncMutex (per-session serialized stdin writes) ─────────────────────────
-
-class AsyncMutex {
-  private queue: Array<() => void> = [];
-  private locked = false;
-
-  async acquire(): Promise<() => void> {
-    return new Promise<() => void>((resolve) => {
-      const tryLock = () => {
-        if (!this.locked) {
-          this.locked = true;
-          resolve(() => this.release());
-        } else {
-          this.queue.push(tryLock);
-        }
-      };
-      tryLock();
-    });
-  }
-
-  private release(): void {
-    this.locked = false;
-    const next = this.queue.shift();
-    if (next) next();
-  }
-}
 
 // ── CommandId dedup cache (100 entries / 5 min TTL per session) ──────────────
 
@@ -628,7 +709,6 @@ interface InFlightSessionSend {
 // imports (e.g. session-manager -> command-handler) never hit TDZ ReferenceErrors.
 const inFlightSessionSends = new Map<string, InFlightSessionSend>();
 const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentityService();
-const DAEMON_LOCAL_PREFERENCE_USER_ID = 'daemon-local';
 const processPreferenceContextSignatures = new Map<string, string>();
 const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
@@ -645,11 +725,16 @@ const DISCUSS_TOKEN_RE = /@@discuss\(([^,]+),\s*([^)]+)\)/g;
 const ALL_TOKEN_RE = /@@all\(([^)]+)\)/g;
 const P2P_CONFIG_TOKEN_RE = /@@p2p-config\([^)]*\)/g;
 const FILE_TOKEN_RE = /@((?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)/g;
-const sessionMutexes = new Map<string, AsyncMutex>();
 const PROCESS_MEMORY_RECALL_DEADLINE_MS = 2_500;
 const processDeliveryChains = new Map<string, Promise<void>>();
 const sessionDedups = new Map<string, CommandDedup>();
-const activeSubscriptions = new Map<string, { subscriber: StreamSubscriber; unsubscribe: () => void }>();
+const activeSubscriptions = new Map<string, {
+  subscriber: StreamSubscriber;
+  unsubscribe: () => void;
+  raw?: boolean;
+  serverLink?: ServerLink;
+  flush?: () => void;
+}>();
 let routerCtx: RouterContext | null = null;
 // Model intent is independent of the ordinary send/process mutex. A slow
 // catalogue lookup must not let an older selection overwrite a newer one.
@@ -691,6 +776,18 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const askAnswerLedger = new AskAnswerLedger();
+if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
+  timelineEmitter.on((event) => {
+    if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
+      const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
+      if (tid && event.payload?.nonBlocking === true && isCodexAsyncQuestionId(tid)) {
+        askAnswerLedger.recordAsyncQuestion(
+          event.sessionId, tid, normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
+        );
+      } else if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
+    }
+  });
+}
 const P2P_DISCUSSION_HISTORY_LIMIT = 50;
 const P2P_DISCUSSION_PREVIEW_BYTES = 64 * 1024;
 const P2P_DISCUSSION_FILE_STAT_CONCURRENCY = 24;
@@ -776,6 +873,43 @@ let processAutomationHooksRegistered = false;
 let detectAgentsRequestSeq = 0;
 let latestPublishedDetectAgentsSeq = 0;
 let latestPublishedDetectAgentsEpoch = 0;
+let daemonPortForwardEngine: PortForwardEngine | null = null;
+let daemonPortForwardServerLink: ServerLink | null = null;
+let lastQuotaPushServerLink: ServerLink | null = null;
+const pendingBackgroundQuotaPushKeys = new Set<BackgroundQuotaProviderKey>();
+let backgroundQuotaPushTimer: ReturnType<typeof setTimeout> | null = null;
+const inFlightCloudDocSummaries = new Set<string>();
+const queuedCloudDocSummaryKeys = new Set<string>();
+type CloudDocSummaryExecDeps = {
+  summarize?: typeof summarizeTextWithCompressionModel;
+  loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
+  fetchImpl?: typeof fetch;
+  writebackTimeoutMs?: number;
+  maxQueueSize?: number;
+  queueTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  startRetryDelayMs?: number;
+  now?: () => number;
+  serverLink?: Pick<ServerLink, 'send'>;
+};
+type CloudDocSummaryJob = {
+  docId: string;
+  name: string;
+  contentSha256: string;
+  excerpt: string;
+  summaryToken?: string;
+  isV2Protocol: boolean;
+  dedupeKey: string;
+  enqueuedAt: number;
+  queueDeadlineAt: number;
+  deps?: CloudDocSummaryExecDeps;
+  resolve: (ok: boolean) => void;
+};
+const cloudDocSummaryQueue: CloudDocSummaryJob[] = [];
+let activeCloudDocSummaryJob: CloudDocSummaryJob | null = null;
+let cloudDocSummaryActive = false;
+let cloudDocSummaryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 
 function inFlightSessionSendKey(sessionName: string, clientMessageId: string): string {
   return `${sessionName}\u0000${clientMessageId}`;
@@ -899,7 +1033,7 @@ async function waitForSelectedSessionSends(
 
 function isEligibleSupervisionTaskText(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed.length > 0 && !trimmed.startsWith('/');
+  return trimmed.length > 0 && !isSlashControlCommandText(trimmed);
 }
 
 function readBooleanEnv(value: string | undefined): boolean | undefined {
@@ -953,9 +1087,17 @@ function isPreferenceFeatureEnabled(): boolean {
   return isMemoryFeatureEnabled(PREFERENCE_FEATURE_FLAG);
 }
 
-function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined): string {
+function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined, serverId?: string): string | undefined {
+  if (cmd.sharedActor && typeof cmd.sharedActor === 'object') {
+    const actor = metadataUserId((cmd.sharedActor as Partial<SharedActorEnvelope>).actorUserId);
+    // A shared send must never inherit the session's owner identity.
+    return actor === DAEMON_LOCAL_PREFERENCE_USER_ID ? undefined : actor;
+  }
   const fromCommand = typeof cmd.userId === 'string' ? cmd.userId.trim() : '';
-  if (fromCommand) return fromCommand;
+  if (fromCommand) return fromCommand === DAEMON_LOCAL_PREFERENCE_USER_ID ? undefined : fromCommand;
+  // An older remote sender without an authenticated actor is ambiguous.
+  // Do not use the session owner as a substitute for the remote sender.
+  if (serverId) return undefined;
   const fromNamespace = record?.contextNamespace?.userId?.trim();
   return fromNamespace || DAEMON_LOCAL_PREFERENCE_USER_ID;
 }
@@ -972,7 +1114,7 @@ function prepareProcessPreferenceProviderText(input: {
   const context = input.preferenceContext.trim();
   if (!context) return input.providerText;
   const trimmedText = input.providerText.trim();
-  if (trimmedText.startsWith('/')) {
+  if (isSlashControlCommandText(trimmedText)) {
     if (shouldResetProcessPreferenceContextForSessionControl(trimmedText)) {
       processPreferenceContextSignatures.delete(input.sessionName);
     }
@@ -1073,6 +1215,7 @@ function normalizeDedicatedExecutionRoutingPayload(
 async function loadPreferenceProviderContext(input: {
   enabled: boolean;
   userId: string;
+  allowDaemonLocal: boolean;
   currentRecords: readonly PreferenceIngestRecord[];
 }): Promise<string> {
   if (!input.enabled) return '';
@@ -1080,13 +1223,6 @@ async function loadPreferenceProviderContext(input: {
     text: record.text,
     fingerprint: record.fingerprint,
   }));
-  const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${input.userId}`;
-  const idempotencyPrefix = [
-    PREFERENCE_IDEMPOTENCY_PREFIX,
-    input.userId,
-    scopeKey,
-    '',
-  ].join('\u0000');
   try {
     const observations = await getContextStoreClient().run<ContextObservationRow[]>(
       'listContextObservations',
@@ -1098,10 +1234,8 @@ async function loadPreferenceProviderContext(input: {
         ? observation.content.text
         : '';
       if (!preferenceText.trim()) continue;
-      const idempotencyKey = typeof observation.content.idempotencyKey === 'string'
-        ? observation.content.idempotencyKey
-        : '';
-      if (!idempotencyKey.startsWith(idempotencyPrefix)) continue;
+      const owner = preferenceOwnerFromObservation(observation);
+      if (!preferenceMatchesUser(owner, input.userId, input.allowDaemonLocal)) continue;
       records.push({
         text: preferenceText,
         fingerprint: observation.fingerprint,
@@ -1254,6 +1388,21 @@ function normalizeTransportConfigUpdate(value: unknown): Record<string, unknown>
     : undefined;
 }
 
+function isStaleTransportConfigVersion(record: SessionRecord, cmd: Record<string, unknown>): { stale: boolean; incomingVersion?: number } {
+  const incomingVersion = typeof cmd.configVersion === 'number' && Number.isFinite(cmd.configVersion)
+    ? cmd.configVersion
+    : undefined;
+  if (
+    incomingVersion !== undefined
+    && typeof record.transportConfigVersion === 'number'
+    && Number.isFinite(record.transportConfigVersion)
+    && incomingVersion < record.transportConfigVersion
+  ) {
+    return { stale: true, incomingVersion };
+  }
+  return { stale: false, incomingVersion };
+}
+
 async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
   if (!sessionName) {
@@ -1263,6 +1412,14 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   const record = getSession(sessionName);
   if (!record) {
     logger.warn({ sessionName }, 'session.update_transport_config: session not found in store');
+    return;
+  }
+  const versionCheck = isStaleTransportConfigVersion(record, cmd);
+  if (versionCheck.stale) {
+    logger.debug(
+      { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
+      'session.update_transport_config: stale configVersion — ignoring',
+    );
     return;
   }
   // Distinguish "cmd did not include transportConfig" from "cmd set transportConfig=null".
@@ -1287,6 +1444,7 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   const nextRecord: SessionRecord = {
     ...record,
     transportConfig: nextTransportConfig,
+    ...(versionCheck.incomingVersion !== undefined ? { transportConfigVersion: versionCheck.incomingVersion } : {}),
     updatedAt: Date.now(),
   };
   upsertSession(nextRecord);
@@ -1310,6 +1468,14 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
     logger.warn({ sessionName }, 'subsession.update_transport_config: session not found in store');
     return;
   }
+  const versionCheck = isStaleTransportConfigVersion(record, cmd);
+  if (versionCheck.stale) {
+    logger.debug(
+      { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
+      'subsession.update_transport_config: stale configVersion — ignoring',
+    );
+    return;
+  }
   if (!('transportConfig' in cmd)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: missing transportConfig field — ignoring');
     return;
@@ -1327,6 +1493,7 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   const nextRecord: SessionRecord = {
     ...record,
     transportConfig: nextTransportConfig,
+    ...(versionCheck.incomingVersion !== undefined ? { transportConfigVersion: versionCheck.incomingVersion } : {}),
     updatedAt: Date.now(),
   };
   upsertSession(nextRecord);
@@ -1468,8 +1635,7 @@ async function finalizeConversationReset(
   }, { source: 'daemon', confidence: 'high' });
   timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
   if (serverLink) {
-    void handleGetSessions(serverLink).catch(() => {});
-    void syncSubSessionIfNeeded(sessionName, serverLink).catch(() => {});
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
 }
 
@@ -1627,24 +1793,94 @@ async function relaunchFreshTransportConversation(record: SessionRecord): Promis
  * for the same session name (see `session-manager.ts`), so any message that
  * the caller enqueued right before invoking this helper is auto-delivered.
  */
-async function resumeTransportRuntimeAfterLoss(record: SessionRecord): Promise<void> {
+function isSameLogicalSessionInstance(
+  liveRecord: SessionRecord | undefined | null,
+  expectedInstanceId: string | undefined,
+  expectedCreatedAt: number | undefined,
+): liveRecord is SessionRecord {
+  if (!liveRecord) return false;
+  if (expectedInstanceId) {
+    return liveRecord.sessionInstanceId?.trim() === expectedInstanceId;
+  }
+  return !liveRecord.sessionInstanceId && liveRecord.createdAt === expectedCreatedAt;
+}
+
+async function resumeTransportRuntimeAfterLoss(
+  record: SessionRecord,
+  expectedOwner?: { expectedInstanceId?: string; expectedCreatedAt?: number; skipAutoHandoff?: boolean },
+): Promise<void> {
   if (isIncognitoSession(record)) {
     throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
   }
+  const expectedInstanceId = expectedOwner?.expectedInstanceId ?? record.sessionInstanceId?.trim();
+  const expectedCreatedAt = expectedOwner?.expectedCreatedAt ?? record.createdAt;
+  const preStopRecord = getSession(record.name);
+  if (!isSameLogicalSessionInstance(preStopRecord, expectedInstanceId, expectedCreatedAt)) {
+    throw new Error(`Session ${record.name} ownership changed before resume`);
+  }
   const runtime = getTransportRuntime(record.name);
+  let preservedQueue = false;
   if (runtime) {
     const preservation = preserveTransportRuntimeQueuesToResend(record.name, runtime);
-    if (preservation.preservedCount > 0) {
+    preservedQueue = preservation.preservedCount > 0;
+    if (preservedQueue) {
       logger.info(
         { sessionName: record.name, ...preservation },
         'preserved transport runtime queues before provider-session loss resume',
       );
     }
   }
-  await stopTransportRuntimeSession(record.name).catch(() => {});
+  await (preservedQueue
+    ? stopTransportRuntimeSession(record.name, { preserveTransportQueue: true })
+    : stopTransportRuntimeSession(record.name)).catch(() => {});
+  const latest = getSession(record.name);
+  if (!isSameLogicalSessionInstance(latest, expectedInstanceId, expectedCreatedAt)) {
+    throw new Error(`Session ${record.name} ownership changed during resume`);
+  }
+  if (isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false }) && !isIncognitoSession(latest)) {
+    const sm = await import('../agent/session-manager.js');
+    if (typeof sm.ensureTransportRuntimeAvailableWithOutcome === 'function') {
+      const result = await sm.ensureTransportRuntimeAvailableWithOutcome(latest.name, {
+        bypassBackoff: true,
+        expectedSessionInstanceId: expectedInstanceId,
+        expectedCreatedAt,
+        skipAutoHandoff: expectedOwner?.skipAutoHandoff,
+      });
+      const afterRecord = getSession(latest.name);
+      if (!isSameLogicalSessionInstance(afterRecord, expectedInstanceId, expectedCreatedAt)) {
+        throw new Error(`Session ${latest.name} ownership changed during recovery`);
+      }
+      if (result.runtime?.providerSessionId || getTransportRuntime(latest.name)?.providerSessionId) {
+        return;
+      }
+      if (result.autoHandoffError) {
+        const handoffErr = result.autoHandoffError instanceof Error
+          ? result.autoHandoffError
+          : new Error(String(result.autoHandoffError));
+        throw Object.assign(handoffErr, { agyResumeUnavailable: true });
+      }
+      // Transient restore failure or aborted/skipped auto-handoff (e.g. STOP cleared pending input):
+      // return quietly so queued messages remain intact without emitting AGY_RESUME_UNAVAILABLE.
+      return;
+    }
+    if (typeof sm.ensureTransportRuntimeAvailable === 'function') {
+      await sm.ensureTransportRuntimeAvailable(latest.name, {
+        bypassBackoff: true,
+        expectedSessionInstanceId: expectedInstanceId,
+        expectedCreatedAt,
+        skipAutoHandoff: expectedOwner?.skipAutoHandoff,
+        rethrowOnAutoHandoffFailure: true,
+      });
+      return;
+    }
+    if (!expectedOwner?.skipAutoHandoff) {
+      await relaunchSessionWithSettings(latest, { fresh: true, handoff: true });
+    }
+    return;
+  }
   // Resume opts (provider resume ids threaded back) are built by the shared
   // session-manager helper — also used by ensureTransportRuntimeForPendingResend.
-  await launchTransportSession(buildTransportResumeLaunchOpts(record));
+  await launchTransportSession(buildTransportResumeLaunchOpts(latest));
 }
 
 function getSupportedEffortLevels(agentType: string | undefined): readonly TransportEffortLevel[] {
@@ -1731,8 +1967,7 @@ async function applyTransportEffortSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    await handleGetSessions(serverLink);
-    syncSubSessionIfNeeded(sessionName, serverLink);
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
   timelineEmitter.emit(sessionName, 'assistant.text', {
     ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.THINKING_LEVEL_SWITCHED, `Switched thinking level to ${requested}`, { level: requested }),
@@ -1758,6 +1993,12 @@ async function syncSubSessionIfNeeded(sessionName: string, serverLink: ServerLin
   if (!sessionName.startsWith('deck_sub_')) return;
   const subId = sessionName.slice('deck_sub_'.length);
   try { await sendSubSessionSync(serverLink, subId, undefined, getSubSessionSyncOptions(sessionName)); } catch { /* ignore */ }
+}
+
+/** Refresh server metadata after a model/effort/reset change without blocking on main-list quota probes. */
+async function syncSessionMetadataAfterChange(sessionName: string, serverLink: ServerLink): Promise<void> {
+  void handleGetSessions(serverLink).catch(() => {});
+  await syncSubSessionIfNeeded(sessionName, serverLink);
 }
 
 /** Push converged session model projection over the active daemon ServerLink. */
@@ -1909,6 +2150,13 @@ async function waitForPendingSessionRelaunch(sessionName: string): Promise<void>
     await pending;
   } catch {
     // Restart path already emitted its own error and corrective session sync.
+  }
+}
+
+/** Test helper: wait until any active background relaunch/reset for `sessionName` settles. */
+export async function waitForPendingSessionRelaunchForTests(sessionName: string): Promise<void> {
+  while (pendingSessionRelaunches.has(sessionName)) {
+    await waitForPendingSessionRelaunch(sessionName);
   }
 }
 
@@ -2085,6 +2333,56 @@ export async function refreshMuseQuotaMetadataForSessions(serverLink?: ServerLin
   await syncSubSessionsForPeriodicRefresh(serverLink, museSessions);
 }
 
+function sessionMatchesBackgroundQuotaKey(
+  session: SessionRecord,
+  key: BackgroundQuotaProviderKey,
+): boolean {
+  switch (key) {
+    case 'claude-usage-quota':
+      return isClaudeCodeSdkAgentType(session.agentType);
+    case 'agy-usage-quota':
+      return session.agentType === AGY_SDK_PROVIDER_ID;
+    case 'grok-usage-quota':
+      return session.agentType === 'grok-sdk';
+    case 'muse-usage-quota':
+      return session.agentType === 'muse-code-sdk';
+    case 'qwen-runtime-config':
+      return session.agentType === 'qwen';
+  }
+}
+
+async function flushCoalescedBackgroundQuotaPush(): Promise<void> {
+  backgroundQuotaPushTimer = null;
+  const link = lastQuotaPushServerLink;
+  const keys = [...pendingBackgroundQuotaPushKeys];
+  pendingBackgroundQuotaPushKeys.clear();
+  if (!link || keys.length === 0) return;
+
+  const matching = listSessions().filter((s) =>
+    keys.some((key) => sessionMatchesBackgroundQuotaKey(s, key)),
+  );
+  if (matching.length === 0) return;
+
+  if (matching.some((s) => !s.name.startsWith('deck_sub_'))) {
+    await handleGetSessions(link).catch(() => {});
+  }
+  const eligibleSubs = matching.filter(
+    (s) => s.name.startsWith('deck_sub_') && s.state !== 'stopped' && s.state !== 'error',
+  );
+  if (eligibleSubs.length > 0) {
+    await syncSubSessionsForPeriodicRefresh(link, eligibleSubs).catch(() => {});
+  }
+}
+
+onBackgroundQuotaChanged((key) => {
+  pendingBackgroundQuotaPushKeys.add(key);
+  if (backgroundQuotaPushTimer) return;
+  backgroundQuotaPushTimer = setTimeout(() => {
+    void flushCoalescedBackgroundQuotaPush();
+  }, 0);
+  backgroundQuotaPushTimer.unref?.();
+});
+
 // ── @@ token parsing ─────────────────────────────────────────────────────────
 
 /**
@@ -2210,15 +2508,6 @@ function packRawFrame(sessionName: string, data: Buffer): Buffer {
   return Buffer.concat([header, data]);
 }
 
-function getMutex(sessionName: string): AsyncMutex {
-  let mutex = sessionMutexes.get(sessionName);
-  if (!mutex) {
-    mutex = new AsyncMutex();
-    sessionMutexes.set(sessionName, mutex);
-  }
-  return mutex;
-}
-
 async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -2309,15 +2598,48 @@ function expandTilde(p: string): string {
 /** Set the router context for handling inbound chat messages. Must be called before messages arrive. */
 export function setRouterContext(ctx: RouterContext): void {
   routerCtx = ctx;
+  try {
+    loadOrCreatePortForwardIdentity(nodePath.join(imcodesStateDir(), PORT_FORWARD_IDENTITY_BASENAME));
+  } catch {
+    // Non-fatal: PortForwardEngine also generates/loads lazily if state dir is temporarily unwritable.
+  }
 }
 
 export function handleWebCommand(msg: unknown, serverLink: ServerLink): void {
+  lastQuotaPushServerLink = serverLink;
   const cmd = msg && typeof msg === 'object' ? msg as Record<string, unknown> : {};
   const name = resolveSessionCommandName(cmd)
     ?? (cmd.type === 'subsession.start' && typeof cmd.id === 'string' && cmd.id ? subSessionName(cmd.id) : undefined)
     ?? (typeof cmd.project === 'string' ? `deck_${sanitizeProjectName(cmd.project)}_brain` : undefined);
   if ((cmd.type === 'session.start' || cmd.type === 'subsession.start') && name && cmd.incognito === true) setSessionIncognito(name, true);
   withSessionPrivacy(name, cmd.incognito === true || isIncognitoSession(name ? getSession(name) : undefined), () => handleWebCommandInternal(msg, serverLink));
+}
+
+function getDaemonPortForwardEngine(serverLink: ServerLink): PortForwardEngine {
+  if (!daemonPortForwardEngine || daemonPortForwardServerLink !== serverLink) {
+    daemonPortForwardEngine?.closeAll('server_link_replaced');
+    daemonPortForwardServerLink = serverLink;
+    const stateDir = imcodesStateDir();
+    daemonPortForwardEngine = new PortForwardEngine({
+      sendWs: (msg) => {
+        try {
+          return serverLink.trySend(msg);
+        } catch {
+          return false;
+        }
+      },
+      getWsBufferedAmount: () => serverLink.getWsBufferedAmount(),
+      identityFilePath: nodePath.join(stateDir, PORT_FORWARD_IDENTITY_BASENAME),
+      trustedPeersFilePath: nodePath.join(stateDir, PORT_FORWARD_TRUSTED_PEERS_BASENAME),
+    });
+  }
+  return daemonPortForwardEngine;
+}
+
+export function closeDaemonPortForwards(reason = 'shutdown'): void {
+  daemonPortForwardEngine?.closeAll(reason);
+  daemonPortForwardEngine = null;
+  daemonPortForwardServerLink = null;
 }
 
 function handleWebCommandInternal(msg: unknown, serverLink: ServerLink): void {
@@ -2335,6 +2657,11 @@ function handleWebCommandInternal(msg: unknown, serverLink: ServerLink): void {
 
   if (isDirectFileTransferMessageType(cmd.type)) {
     void handleDirectFileTransferCommand(cmd, serverLink);
+    return;
+  }
+
+  if (isPortForwardMessageType(cmd.type)) {
+    void getDaemonPortForwardEngine(serverLink).handleMessage(cmd);
     return;
   }
 
@@ -2441,6 +2768,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case SESSION_IDENTITY_WS.MIGRATE_RESPONSE:
       void handleSessionIdentityMigrateResponse(cmd, serverLink);
       break;
+    case 'shared_context.acl_invalidated': {
+      void handleSharedContextAclInvalidated(cmd);
+      break;
+    }
     case 'session.send':
       dispatchSessionSend(cmd, serverLink);
       break;
@@ -2476,7 +2807,7 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       }, () => handleUnsubscribe(cmd));
       break;
     case 'terminal.snapshot_request':
-      handleSnapshotRequest(cmd);
+      handleSnapshotRequest(cmd, serverLink);
       break;
     case TIMELINE_MESSAGES.REPLAY_REQUEST:
       void traceCommandAsync(cmd, 'web_command.timeline_replay', () => handleTimelineReplay(cmd, serverLink));
@@ -2522,6 +2853,25 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       // weekly (7d) quota. Off by default; gates the /api/oauth/usage pull.
       setClaudeUsageQuotaOptIn(cmd.enabled === true);
       break;
+    case AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN:
+      // User authorized (or revoked) reading local AGY OS keyring/credentials
+      // for listing & claiming banked quota resets. Off by default.
+      // Only accepted from the server-privileged `daemon.*` namespace so older
+      // servers forwarding raw browser frames cannot authorize or trigger reads.
+      if (typeof cmd.enabled === 'boolean') {
+        setAgyBankedResetsOptIn(cmd.enabled);
+      }
+      break;
+    case AGY_BANKED_RESETS_DAEMON_MSG.LIST: {
+      const requestGeneration = serverLink?.getConnectionGeneration?.();
+      void handleAgyBankedResetsList(cmd, serverLink, requestGeneration);
+      break;
+    }
+    case AGY_BANKED_RESETS_DAEMON_MSG.CONSUME: {
+      const requestGeneration = serverLink?.getConnectionGeneration?.();
+      void handleAgyBankedResetsConsume(cmd, serverLink, requestGeneration);
+      break;
+    }
     case CODEX_RESET_CREDITS_MSG.LIST:
       void handleCodexResetCreditsList(cmd, serverLink);
       break;
@@ -2630,11 +2980,20 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleServerDelete();
       break;
     case DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED:
-      // Best-effort, same as the periodic poll this preempts: a fetch
-      // failure here just leaves the existing cache in place until the
-      // next scheduled refresh.
+      if (
+        Object.prototype.hasOwnProperty.call(cmd, 'defaults')
+        && applyPushedSupervisorDefaults(cmd.defaults, cmd.revision)
+      ) {
+        break;
+      }
+      // Best-effort fallback for legacy bare notifications or busy/invalid pushes.
       void refreshSupervisorDefaultsCache().catch((err) => {
         logger.debug({ err }, 'supervisor defaults changed push: refresh failed');
+      });
+      break;
+    case DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY:
+      setDaemonCliControlEnabled(cmd.enabled === true, {
+        ...(typeof cmd.sharedHost === 'boolean' ? { sharedHost: cmd.sharedHost } : {}),
       });
       break;
     case DAEMON_COMMAND_TYPES.DAEMON_UPGRADE:
@@ -2697,6 +3056,12 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case TASK_PAIR_BRIEF_MSG.REQUEST:
       void handleTaskPairBriefRequest(cmd, serverLink);
       break;
+    case SUPERVISION_AUTO_RESOLVE_MSG.REQUEST:
+      void handleSupervisionAutoResolveRequest(cmd, serverLink);
+      break;
+    case ENTERPRISE_DELEGATION_MSG.DELEGATION:
+      void handleEnterpriseDelegation(cmd, serverLink);
+      break;
     case 'fs.ls':
       void traceCommandAsync(cmd, 'web_command.fs_ls', () => handleFsList(cmd, serverLink));
       break;
@@ -2746,6 +3111,12 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY:
       void handleSharedContextRuntimeConfigApply(cmd);
+      break;
+    case CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST:
+      void handleCloudDocSummaryRequest(cmd, { serverLink });
+      break;
+    case CLOUD_SKILL_DOCS_WS.INVALIDATED:
+      invalidateCloudSkillDocsForServerLink(serverLink);
       break;
     case MEMORY_FEATURE_CONFIG_MSG.APPLY:
       handleMemoryFeatureConfigApply(cmd);
@@ -2805,80 +3176,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleMemoryObservationPromote(cmd, serverLink);
       break;
     case 'file.upload':
-      void (async () => {
-        if (typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim()) {
-          const destDir = typeof cmd.destinationDirectory === 'string' ? cmd.destinationDirectory : '';
-          const sessionRoot = await resolveFsSessionRoot(cmd);
-          if (!sessionRoot.ok || !sessionRoot.realRoot) {
-            try {
-              serverLink.send({
-                type: 'file.upload_error',
-                uploadId: cmd.uploadId,
-                error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-              });
-            } catch { /* ignore */ }
-            return;
-          }
-          try {
-            const rawExpanded = destDir.startsWith('~') ? destDir.replace(/^~/, homedir()) : destDir;
-            const resolvedDest = nodePath.resolve(rawExpanded);
-            const realDest = await fsRealpath(resolvedDest);
-            if (!isPathAllowed(realDest)) {
-              try {
-                serverLink.send({
-                  type: 'file.upload_error',
-                  uploadId: cmd.uploadId,
-                  error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                });
-              } catch { /* ignore */ }
-              return;
-            }
-            if (sessionRoot.allowedRootIsFile) {
-              const fileName = typeof cmd.sanitizedName === 'string' && cmd.sanitizedName
-                ? cmd.sanitizedName
-                : typeof cmd.originalName === 'string' ? cmd.originalName : '';
-              const targetBase = nodePath.basename(sessionRoot.realRoot);
-              const targetDir = nodePath.dirname(sessionRoot.realRoot);
-              const isAllowedStage = realDest === targetDir
-                && fileName.startsWith('.oo-stage-')
-                && fileName.endsWith(`-${targetBase}`);
-              const isExactFileTarget = realDest === targetDir && fileName === targetBase;
-              if (!isAllowedStage && !isExactFileTarget) {
-                try {
-                  serverLink.send({
-                    type: 'file.upload_error',
-                    uploadId: cmd.uploadId,
-                    error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                  });
-                } catch { /* ignore */ }
-                return;
-              }
-            } else if (!isSameOrInsidePath(sessionRoot.realRoot, realDest)) {
-              try {
-                serverLink.send({
-                  type: 'file.upload_error',
-                  uploadId: cmd.uploadId,
-                  error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                });
-              } catch { /* ignore */ }
-              return;
-            }
-          } catch {
-            try {
-              serverLink.send({
-                type: 'file.upload_error',
-                uploadId: cmd.uploadId,
-                error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-              });
-            } catch { /* ignore */ }
-            return;
-          }
-        }
-        await handleFileUpload(cmd, serverLink);
-      })();
+      void handleValidatedFileUpload(cmd, serverLink, handleFileUpload);
       break;
     case 'file.upload_fetch':
-      void handleFileUploadFetch(cmd, serverLink);
+      void handleValidatedFileUpload(cmd, serverLink, handleFileUploadFetch);
       break;
     case 'file.download':
       void handleFileDownload(cmd, serverLink);
@@ -2898,15 +3199,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         .then(({ executeCronJob }) => executeCronJob(cmd as unknown as import('../../shared/cron-types.js').CronDispatchMessage, serverLink))
         .catch((err) => { logger.warn({ err }, 'cron dispatch failed'); });
       break;
-    case PREVIEW_MSG.REQUEST:
-    case PREVIEW_MSG.REQUEST_END:
-    case PREVIEW_MSG.CLOSE:
-    case PREVIEW_MSG.ABORT:
-    case PREVIEW_MSG.WS_OPEN:
-    case PREVIEW_MSG.WS_CLOSE:
-      if (handlePreviewCommand(cmd, serverLink)) break;
-      break;
     case 'auth_ok':
+      invalidateCloudSkillDocsForServerLink(serverLink);
+      break;
     case 'heartbeat':
     case 'heartbeat_ack':
     case 'ping':
@@ -3120,6 +3415,60 @@ async function handleTaskPairBriefRequest(cmd: Record<string, unknown>, serverLi
   }
 }
 
+async function handleSupervisionAutoResolveRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  if (!requestId) return;
+  const sessionName = typeof cmd.sessionName === 'string' ? cmd.sessionName.trim() : '';
+  const requestedAgentType = typeof cmd.agentType === 'string' ? cmd.agentType.trim() : '';
+  const requestedModel = typeof cmd.requestedModel === 'string' ? cmd.requestedModel.trim() : '';
+  if (isTaskPairEngineDisabledByDeploymentEnv()) {
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED,
+      message: 'Automatic task pairs are disabled by deployment configuration.',
+    });
+    return;
+  }
+  try {
+    const callerSession = sessionName ? getSession(sessionName) : undefined;
+    const probe = await probeExecutionPoolSdks(callerSession ? { callerSessionName: callerSession.name } : {});
+    const knowledge = loadModelTierKnowledge();
+    const brainProvider = callerSession?.agentType
+      ? normalizeModelTierKnowledgeProvider(callerSession.agentType)
+      : (requestedAgentType ? normalizeModelTierKnowledgeProvider(requestedAgentType) : probe.currentBrain.provider);
+    const brainFamily = resolvePeerAuditProviderFamily({
+      agentType: callerSession?.agentType ?? (requestedAgentType || brainProvider),
+      providerId: brainProvider,
+    });
+    const brainModel = callerSession?.activeModel ?? callerSession?.requestedModel ?? (requestedModel || probe.currentBrain.model);
+    const outcome = resolveSupervisorDefaultsFromSdks({
+      currentBrain: {
+        provider: brainProvider,
+        providerFamily: brainFamily,
+        ...(brainModel ? { model: brainModel } : {}),
+      },
+      availableSdks: probe.sdks,
+      learnedKnowledge: knowledge,
+    });
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ...outcome,
+    });
+  } catch (err) {
+    logger.warn({ err, sessionName, requestId }, 'supervision.auto_resolve_request failed');
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: 'auto_resolve_failed',
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 async function handleCodexResetCreditsList(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const result = await fetchCodexResetCredits();
@@ -3141,6 +3490,68 @@ async function handleCodexResetCreditsConsume(cmd: Record<string, unknown>, serv
   serverLink?.send(result.ok
     ? { type: CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
     : { type: CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error });
+}
+
+function sendAgyBankedResetsResponse(
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+  payload: unknown,
+): void {
+  if (!serverLink) return;
+  if (requestGeneration !== undefined) {
+    if (typeof (serverLink as { sendIfSameConnection?: unknown }).sendIfSameConnection === 'function') {
+      serverLink.sendIfSameConnection(requestGeneration, payload);
+      return;
+    }
+    if (typeof serverLink.getConnectionGeneration === 'function' && serverLink.getConnectionGeneration() !== requestGeneration) {
+      return;
+    }
+  }
+  serverLink.send(payload);
+}
+
+async function handleAgyBankedResetsList(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  const result = await listAgyBankedResets();
+  if (!requestId) return;
+  sendAgyBankedResetsResponse(
+    serverLink,
+    requestGeneration,
+    result.ok
+      ? {
+          type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+          requestId,
+          ok: true,
+          resets: result.list.resets,
+          availableCount: result.list.availableCount,
+          optedIn: result.list.optedIn,
+          ...(result.list.authRequired !== undefined ? { authRequired: result.list.authRequired } : {}),
+        }
+      : { type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE, requestId, ok: false, error: result.error },
+  );
+}
+
+async function handleAgyBankedResetsConsume(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  const creditId = typeof cmd.creditId === 'string' ? cmd.creditId : '';
+  const idempotencyKey = typeof cmd.idempotencyKey === 'string' ? cmd.idempotencyKey : '';
+  const result = await claimAgyBankedReset({ creditId, idempotencyKey });
+  if (!requestId) return;
+  sendAgyBankedResetsResponse(
+    serverLink,
+    requestGeneration,
+    result.ok
+      ? { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
+      : { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error },
+  );
 }
 
 /**
@@ -3233,12 +3644,48 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
     return;
   }
 
+  const incognito = cmd.incognito === true;
+  const rawInitialTransportConfig = 'transportConfig' in cmd
+    ? normalizeTransportConfigUpdate(cmd.transportConfig)
+    : undefined;
+  if (rawInitialTransportConfig && hasInvalidSessionSupervisionSnapshot(rawInitialTransportConfig)) {
+    const message = 'session.start: invalid supervision configuration';
+    logger.warn({ project, agentType }, message);
+    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return;
+  }
+  const rawInitialSupervision = rawInitialTransportConfig
+    ? extractSessionSupervisionSnapshot(rawInitialTransportConfig)
+    : null;
+  let initialTransportConfig = rawInitialTransportConfig;
+  let initialSupervision = rawInitialSupervision;
+  if (initialSupervision && isAutomaticSupervisionEnabled(initialSupervision)) {
+    if (incognito || !isSupportedSupervisionTargetSessionType(agentType)) {
+      initialSupervision = null;
+      initialTransportConfig = undefined;
+    } else {
+      const poolGate = evaluateAutomaticSupervisionEnablement(initialSupervision);
+      if (!poolGate.ok) {
+        logger.warn({ project, agentType, reason: poolGate.reason }, 'session.start rejected: unconfigured supervision execution pool');
+        try { serverLink.send({ type: 'session.error', project, message: poolGate.guidance }); } catch { /* ignore */ }
+        return;
+      }
+    }
+  }
+
   try {
     // Resolve CC env preset if specified
     let extraEnv: Record<string, string> | undefined;
     if (ccPresetName && (agentType === 'claude-code' || agentType === 'claude-code-sdk' || isClaudeCodeSdkAgentType(agentType) || agentType === 'codex' || agentType === 'codex-sdk')) {
-      const { resolvePresetEnv } = await import('./cc-presets.js');
-      extraEnv = await resolvePresetEnv(ccPresetName);
+      const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+      const { CodexUnsupportedPresetProtocolError, getPreset, resolvePresetEnv } = await import('./cc-presets.js');
+      if (agentType === 'codex' || agentType === 'codex-sdk') {
+        const preset = await getPreset(ccPresetName);
+        if (preset && !isCodexCompatibleCcPreset(preset)) {
+          throw new CodexUnsupportedPresetProtocolError(preset.name);
+        }
+      }
+      extraEnv = await resolvePresetEnv(ccPresetName, undefined, requestedModel);
     }
 
     // Reject duplicate main-session starts for an existing project/session namespace.
@@ -3250,7 +3697,6 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       return;
     }
 
-    const incognito = cmd.incognito === true;
     // Only after the duplicate-active-session guard passes can a replacement start
     // reset any closed-session privacy tombstone for this session name.
     setSessionIncognito(sessionName, incognito);
@@ -3270,6 +3716,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       // durable queue must be cleared and its authority rotated first.
       clearResend(`deck_${project}_brain`, 'session_removed');
       removeSession(`deck_${project}_brain`);
+      cleanupSessionSharedMachineAuthorityOnRemoval(`deck_${project}_brain`);
     }
     // The identity chosen at creation lives in the identity store (SESSION scope), not in the session record: that is what a
     // restart, a restore and the identity sync derive it from. It is saved BEFORE the session exists, so nothing that follows can
@@ -3284,8 +3731,10 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       fresh: isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType),
       extraEnv,
       ccPreset: ccPresetName,
+      requestedModel,
       effort,
       identityPrompt,
+      ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
     };
     if (isClaudeCodeSdkAgentType(agentType)) {
       logger.info({ project }, 'SDK fresh session.start launching new Claude SDK main session');
@@ -3304,6 +3753,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'codex-sdk') {
       logger.info({ project }, 'SDK fresh session.start launching new Codex SDK main session');
@@ -3321,6 +3771,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'copilot-sdk' || agentType === 'cursor-headless') {
       logger.info({ project, agentType }, 'SDK fresh session.start launching new transport main session');
@@ -3335,6 +3786,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType)) {
       // Transport providers share the codex-sdk launch shape. DSH/Pi additionally
@@ -3349,11 +3801,12 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         agentType: agentType as AgentType,
         projectDir: dir,
         fresh: true,
-        ...((agentType === 'deepseek-harness' || agentType === 'pi') && ccPresetName ? { ccPreset: ccPresetName } : {}),
+        ...((agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID) && ccPresetName ? { ccPreset: ccPresetName } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'qwen') {
       logger.info({ project }, 'SDK fresh session.start launching new Qwen main session');
@@ -3369,11 +3822,16 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else {
       await startProject(config);
     }
+    if (initialSupervision) {
+      supervisionAutomation.applySnapshotUpdate(sessionName, initialSupervision);
+    }
     logger.info({ project }, 'Session started via web');
+    await handleGetSessions(serverLink);
 
     // Inject preset init message after session starts
     if (agentType === 'claude-code' && (ccPresetName || ccInitPrompt)) {
@@ -3382,7 +3840,8 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       if (ccPresetName) {
         const { getPreset, getPresetInitMessage } = await import('./cc-presets.js');
         const preset = await getPreset(ccPresetName);
-        if (preset) parts.push(getPresetInitMessage(preset));
+        const initMsg = preset ? getPresetInitMessage(preset) : undefined;
+        if (initMsg) parts.push(initMsg);
       }
       if (ccInitPrompt) parts.push(ccInitPrompt);
       if (parts.length > 0) {
@@ -3396,37 +3855,148 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   } catch (err) {
     logger.error({ project, err }, 'session.start failed');
     const message = describeTransportSendError(err);
-    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    const errorCode = extractErrorCode(err);
+    try { serverLink.send({ type: 'session.error', project, message, ...(errorCode ? { errorCode } : {}) }); } catch { /* ignore */ }
   }
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object' || !('code' in err)) return undefined;
+  const raw = (err as { code?: unknown }).code;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function sendRestartResponse(
+  serverLink: ServerLink,
+  responseType: 'session.restart_response' | 'subsession.restart_response',
+  requestId: unknown,
+  result:
+    | { ok: true; applied?: AppliedSessionRestartState; restartEpoch?: number; previousRuntimeEpoch?: string | null }
+    | { ok: false; rejected?: boolean; error: string; errorCode?: string; restartEpoch?: number },
+): void {
+  if (typeof requestId !== 'string' || !requestId) return;
+  try {
+    const previousRuntimeEpoch = result.ok
+      && result.previousRuntimeEpoch
+      && result.previousRuntimeEpoch !== result.applied?.runtimeEpoch
+      ? result.previousRuntimeEpoch
+      : undefined;
+    serverLink.send({
+      type: responseType,
+      requestId,
+      ok: result.ok,
+      ...(typeof result.restartEpoch === 'number' ? { restartEpoch: result.restartEpoch } : {}),
+      ...(result.ok
+        ? {
+            ...(previousRuntimeEpoch ? { previousRuntimeEpoch } : {}),
+            ...(result.applied ? { applied: result.applied } : {}),
+          }
+        : {
+            ...(result.rejected ? { rejected: true } : {}),
+            error: result.error,
+            ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          }),
+    });
+  } catch {
+    // Link not connected; server late-ack / sync tracker handles disconnect.
+  }
+}
+
+function buildAppliedRestartState(record: SessionRecord): AppliedSessionRestartState {
+  return {
+    agentType: record.agentType,
+    ccPreset: record.ccPreset ?? null,
+    requestedModel: record.requestedModel ?? null,
+    activeModel: record.activeModel ?? record.modelDisplay ?? null,
+    modelDisplay: record.modelDisplay ?? null,
+    runtimeType: record.runtimeType ?? null,
+    providerId: record.providerId ?? null,
+    cwd: record.projectDir ?? null,
+    label: record.label ?? null,
+    description: record.description ?? null,
+    effort: record.effort ?? null,
+    transportConfig: record.transportConfig ?? null,
+    runtimeEpoch: record.runtimeEpoch ?? null,
+  };
+}
+
+function isRestartDeadlineExpired(deadlineAt: unknown): boolean {
+  return typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && Date.now() >= deadlineAt;
 }
 
 async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
   if (sessionName) {
+    const restartEpoch = typeof cmd.restartEpoch === 'number' ? cmd.restartEpoch : undefined;
+    const deadlineAt = typeof cmd.deadlineAt === 'number' && Number.isFinite(cmd.deadlineAt) ? cmd.deadlineAt : undefined;
     const record = getSession(sessionName);
     if (!record) {
       logger.warn({ sessionName }, 'session.restart: session not found in store');
+      sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'session_not_found', restartEpoch });
+      return;
+    }
+    if (isRestartDeadlineExpired(deadlineAt)) {
+      logger.warn({ sessionName, deadlineAt }, 'session.restart aborted before queue lock: deadline expired');
+      sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'restart_timeout_before_start', restartEpoch });
       return;
     }
     try {
       await runExclusiveSessionRelaunch(sessionName, async () => {
         try {
-          await relaunchSessionWithSettings(record, {
+          if (isRestartDeadlineExpired(deadlineAt)) {
+            sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'restart_timeout_before_start', restartEpoch });
+            return;
+          }
+          const liveRecord = getSession(sessionName) ?? record;
+          const previousRuntimeEpoch = liveRecord.runtimeEpoch ?? null;
+          const restartTransportCheck = 'transportConfig' in cmd
+            ? isStaleTransportConfigVersion(liveRecord, cmd)
+            : { stale: false, incomingVersion: undefined };
+          await relaunchSessionWithSettings(liveRecord, {
             agentType: (cmd.agentType as any) ?? undefined,
             projectDir: ('cwd' in cmd ? (cmd.cwd as string | undefined) : undefined),
             label: ('label' in cmd ? (cmd.label as string | null) : undefined),
             description: ('description' in cmd ? (cmd.description as string | null) : undefined),
             requestedModel: ('requestedModel' in cmd ? (cmd.requestedModel as string | null) : undefined),
             effort: ('effort' in cmd ? (cmd.effort as any) : undefined),
-            transportConfig: ('transportConfig' in cmd ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+            transportConfig: ('transportConfig' in cmd && !restartTransportCheck.stale ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+            ...(restartTransportCheck.incomingVersion !== undefined && !restartTransportCheck.stale
+              ? { transportConfigVersion: restartTransportCheck.incomingVersion }
+              : {}),
+            ...('ccPreset' in cmd && cmd.ccPreset !== undefined
+              ? { ccPreset: typeof cmd.ccPreset === 'string' && cmd.ccPreset.trim() ? cmd.ccPreset.trim() : null }
+              : {}),
+          }, ...(deadlineAt !== undefined ? [{ deadlineAt }] : []));
+          const liveAfter = getSession(sessionName) ?? liveRecord;
+          sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, {
+            ok: true,
+            applied: buildAppliedRestartState(liveAfter),
+            restartEpoch,
+            previousRuntimeEpoch,
           });
           await handleGetSessions(serverLink);
           logger.info({ sessionName, agentType: cmd.agentType ?? record.agentType }, 'Session relaunched via settings');
         } catch (err) {
+          if (err instanceof Error && err.name === 'RestartBeforeStartTimeoutError') {
+            logger.warn({ sessionName, deadlineAt }, 'session.restart aborted before destructive teardown: deadline expired');
+            sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: err.message, restartEpoch });
+            return;
+          }
           logger.error({ sessionName, err }, 'session.restart(sessionName) failed');
           const message = describeTransportSendError(err);
+          const errorCode = extractErrorCode(err);
           emitSessionInlineError(sessionName, message);
-          try { serverLink.send({ type: 'session.error', project: record.projectName, message }); } catch { /* ignore */ }
+          try {
+            serverLink.send({
+              type: 'session.error',
+              project: record.projectName,
+              session: sessionName,
+              sessionName,
+              message,
+              ...(errorCode ? { errorCode } : {}),
+            });
+          } catch { /* ignore */ }
+          sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
           await handleGetSessions(serverLink);
           throw err;
         }
@@ -3575,6 +4145,20 @@ async function resolveValidatedModelList(record: SessionRecord): Promise<{ model
       const agyModels = await getProvider(AGY_SDK_PROVIDER_ID)?.listModels?.().catch(() => ({ models: [] }));
       return { models: agyModels?.models.map((model) => model.id) ?? [] };
     }
+    case 'kimi-sdk': {
+      if (!record.ccPreset) return null;
+      const { getPreset, getPresetAvailableModelIds } = await import('./cc-presets.js');
+      const preset = await getPreset(record.ccPreset);
+      return { models: preset ? getPresetAvailableModelIds(preset) : [] };
+    }
+    case HERMES_AGENT_PROVIDER_ID: {
+      if (record.ccPreset) {
+        const { getPreset, getPresetAvailableModelIds } = await import('./cc-presets.js');
+        const preset = await getPreset(record.ccPreset);
+        if (preset) return { models: getPresetAvailableModelIds(preset) };
+      }
+      return null;
+    }
     default:
       return null;
   }
@@ -3616,7 +4200,9 @@ async function applyTransportModelSwitch(
   let applied: typeof SESSION_MODEL_APPLIED[keyof typeof SESSION_MODEL_APPLIED] = SESSION_MODEL_APPLIED.LIVE;
 
   const validated = await resolveValidatedModelList(record);
-  if (agentType === AGY_SDK_PROVIDER_ID) {
+  const requiresConfirmedOwner = agentType === AGY_SDK_PROVIDER_ID
+    || (agentType === HERMES_AGENT_PROVIDER_ID && Boolean(record.ccPreset));
+  if (requiresConfirmedOwner) {
     if (!currentOwner()) return modelOwnerChanged(sessionName);
     // Validation yielded. Preserve native-start/info/queue updates from the
     // current owner rather than writing back the pre-await record snapshot.
@@ -3673,7 +4259,8 @@ async function applyTransportModelSwitch(
         transportRuntime?.setSystemPrompt(presetOverrides.systemPrompt ?? '');
       }
     } else {
-      selectedModel = normalizeClaudeCodeModelId(requestedModel);
+      const { resolveClaudeExecutionModelForSwitch } = await import('../../shared/supervision-execution-pool.js');
+      selectedModel = resolveClaudeExecutionModelForSwitch(requestedModel);
     }
     if (!selectedModel) {
       return refuse(
@@ -3759,13 +4346,104 @@ async function applyTransportModelSwitch(
       return refuse(SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED, detail, DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR, undefined, detail);
     }
     contextWindow = resolveContextWindow(undefined, requestedModel);
+  } else if (agentType === HERMES_AGENT_PROVIDER_ID && record.ccPreset) {
+    const availableModels = validated?.models ?? [];
+    if (availableModels.length > 0 && !availableModels.includes(requestedModel)) {
+      return refuse(
+        SESSION_MODEL_CONTROL_ERROR.UNKNOWN_MODEL,
+        `Unknown Hermes preset model: ${requestedModel}`,
+        DAEMON_USER_NOTICE_CODE.UNKNOWN_MODEL,
+        availableModels,
+      );
+    }
+    let fallbackPresetContextWindow: number | undefined;
+    let fallbackPresetSystemPrompt: string | undefined;
+    const hermesProvider = getProvider(HERMES_AGENT_PROVIDER_ID) as {
+      getRoutePresetSnapshot?: (routeId: string) => HermesPresetRouteSnapshot | undefined;
+    } | undefined;
+    const routeSnapshot = record.providerSessionId
+      ? hermesProvider?.getRoutePresetSnapshot?.(record.providerSessionId)
+      : undefined;
+    if (!routeSnapshot) {
+      const { getHermesPresetTransportConfig } = await import('./cc-presets.js');
+      const presetConfig = await getHermesPresetTransportConfig(record.ccPreset, requestedModel);
+      fallbackPresetContextWindow = presetConfig.contextWindow;
+      fallbackPresetSystemPrompt = presetConfig.systemPrompt;
+    }
+    if (!currentOwner()) return modelOwnerChanged(sessionName);
+    record = getSession(sessionName)!;
+    try {
+      applied = SESSION_MODEL_APPLIED.NEXT_START;
+      if (transportRuntime?.supportsConfirmedModelSelection) {
+        applied = await transportRuntime.applyAgentId(requestedModel);
+      } else {
+        transportRuntime?.setAgentId(requestedModel);
+      }
+      if (!currentOwner()) return modelOwnerChanged(sessionName);
+    } catch (error) {
+      if (!currentOwner()) return modelOwnerChanged(sessionName);
+      const detail = typeof error === 'object' && error !== null && 'message' in error
+        ? String(error.message) : 'Hermes model selection was not confirmed';
+      return refuse(SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED, detail, DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR, undefined, detail);
+    }
+    const latestRecord = getSession(sessionName) ?? record;
+    deferred = applied !== SESSION_MODEL_APPLIED.LIVE;
+    const baseTransportConfig = { ...(latestRecord.transportConfig ?? {}) };
+    delete baseTransportConfig.hermesPendingModelSwitch;
+    const nextTransportConfig = deferred && requestedModel !== latestRecord.activeModel
+      ? { ...baseTransportConfig, hermesPendingModelSwitch: requestedModel }
+      : (Object.keys(baseTransportConfig).length > 0 ? baseTransportConfig : undefined);
+    if (!deferred) {
+      const latestRouteSnapshot = (
+        latestRecord.providerSessionId
+          ? hermesProvider?.getRoutePresetSnapshot?.(latestRecord.providerSessionId)
+          : undefined
+      ) ?? routeSnapshot;
+      const presetContextWindow = latestRouteSnapshot?.contextWindow
+        ?? fallbackPresetContextWindow
+        ?? latestRecord.presetContextWindow;
+      const nextSystemPrompt = latestRouteSnapshot
+        ? buildHermesRuntimeFactsPrompt({
+            presetName: latestRouteSnapshot.presetName,
+            baseUrl: latestRouteSnapshot.baseUrl,
+            model: requestedModel,
+          })
+        : fallbackPresetSystemPrompt;
+      if (nextSystemPrompt) {
+        transportRuntime?.setSystemPrompt(nextSystemPrompt);
+      }
+      nextRecord = {
+        ...latestRecord,
+        requestedModel,
+        activeModel: requestedModel,
+        modelDisplay: requestedModel,
+        ...(nextTransportConfig ? { transportConfig: nextTransportConfig } : {}),
+        ...(presetContextWindow ? { presetContextWindow } : {}),
+        updatedAt: Date.now(),
+      };
+      if (!nextTransportConfig && 'transportConfig' in nextRecord) {
+        delete nextRecord.transportConfig;
+      }
+      contextWindow = resolveContextWindow(presetContextWindow, requestedModel);
+    } else {
+      nextRecord = {
+        ...latestRecord,
+        requestedModel,
+        ...(nextTransportConfig ? { transportConfig: nextTransportConfig } : {}),
+        updatedAt: Date.now(),
+      };
+      if (!nextTransportConfig && 'transportConfig' in nextRecord) {
+        delete nextRecord.transportConfig;
+      }
+    }
   } else if (isGenericModelSwitchAgent(agentType)) {
-    if (agentType === 'grok-sdk') {
+    let presetContextWindow = record.presetContextWindow;
+    if (agentType === 'grok-sdk' || (agentType === 'kimi-sdk' && Boolean(record.ccPreset))) {
       const availableModels = validated?.models ?? [];
       if (!availableModels.includes(requestedModel)) {
         return refuse(
           SESSION_MODEL_CONTROL_ERROR.UNKNOWN_MODEL,
-          `Unknown Grok model: ${requestedModel}`,
+          agentType === 'grok-sdk' ? `Unknown Grok model: ${requestedModel}` : `Unknown Kimi preset model: ${requestedModel}`,
           DAEMON_USER_NOTICE_CODE.UNKNOWN_MODEL,
           availableModels,
         );
@@ -3777,9 +4455,13 @@ async function applyTransportModelSwitch(
       requestedModel,
       activeModel: requestedModel,
       modelDisplay: requestedModel,
+      ...(presetContextWindow ? { presetContextWindow } : {}),
       updatedAt: Date.now(),
     };
-    contextWindow = resolveContextWindow(undefined, requestedModel);
+    contextWindow = resolveContextWindow(
+      agentType === 'kimi-sdk' ? presetContextWindow : undefined,
+      requestedModel,
+    );
   } else {
     return {
       ok: false,
@@ -3792,16 +4474,16 @@ async function applyTransportModelSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    void handleGetSessions(serverLink).catch(() => {});
-    syncSubSessionIfNeeded(sessionName, serverLink);
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
-  if (agentType === AGY_SDK_PROVIDER_ID && !currentOwner()) return modelOwnerChanged(sessionName);
+  if (requiresConfirmedOwner && !currentOwner()) return modelOwnerChanged(sessionName);
   if (!deferred) timelineEmitter.emit(sessionName, 'usage.update', { model: requestedModel, contextWindow }, { source: 'daemon', confidence: 'high' });
+  const pendingNoticeText = agentType === AGY_SDK_PROVIDER_ID
+    ? `Antigravity cannot change model inside a running turn; saved ${requestedModel} and it will apply automatically when the current turn ends.`
+    : `Saved ${requestedModel}; it will apply and confirm when the session starts.`;
   timelineEmitter.emit(sessionName, 'assistant.text', {
     ...attachDaemonUserNotice(deferred ? DAEMON_USER_NOTICE_CODE.MODEL_SWITCH_PENDING : DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED,
-      deferred
-        ? `Antigravity cannot change model inside a running turn; saved ${requestedModel} and it will apply automatically when the current turn ends.`
-        : `Switched model to ${requestedModel}`, { model: requestedModel }),
+      deferred ? pendingNoticeText : `Switched model to ${requestedModel}`, { model: requestedModel }),
     streaming: false,
     automation: true,
     memoryExcluded: true,
@@ -3875,7 +4557,7 @@ export async function switchSessionModelNow(sessionName: string, model?: string,
   // provider orders native model writes and checks its captured owner/intent.
   const release = live ? () => {} : await getMutex(sessionName).acquire();
   try {
-    if (target.record.agentType === AGY_SDK_PROVIDER_ID && !isCurrentAgyModelOwner(target.record, target.runtime)) return modelOwnerChanged(sessionName);
+    if ((target.record.agentType === AGY_SDK_PROVIDER_ID || (target.record.agentType === HERMES_AGENT_PROVIDER_ID && Boolean(target.record.ccPreset))) && !isCurrentAgyModelOwner(target.record, target.runtime)) return modelOwnerChanged(sessionName);
     const latest = getSession(sessionName) ?? target.record;
     const switched = await applyTransportModelSwitch(latest, target.runtime, requested, serverLink, modelIntent);
     if (!switched.ok) return switched;
@@ -4226,10 +4908,18 @@ export function stopSessionNow(sessionName: string): boolean {
     logger.warn({ sessionName }, 'Failed to persist userStopped restart-continuation state on stopSessionNow');
   }
   const agentType = record.agentType;
-  // ESC interrupts CC/opencode; Codex and shell only stop on Ctrl+C.
-  const interruptKey = (agentType === 'codex' || agentType === 'shell')
+  // ESC interrupts CC/opencode; Codex, shell, and script only stop on Ctrl+C.
+  const interruptKey = (agentType === 'codex' || agentType === 'shell' || agentType === 'script')
     ? '\x03' // Ctrl+C
     : '\x1b'; // ESC
+  if (rustPtyHost.hasSession(sessionName)) {
+    try {
+      rustPtyHost.sendInput(sessionName, interruptKey);
+    } catch (err) {
+      logger.error({ sessionName, agentType, err }, 'stopSessionNow: rust-pty interrupt failed');
+    }
+    return true;
+  }
   void sendRawInput(sessionName, interruptKey).catch((err) => {
     logger.error({ sessionName, agentType, err }, 'stopSessionNow: terminal interrupt failed');
   });
@@ -4261,14 +4951,7 @@ function resolveProcessSendOptions(sessionName: string, agentType: string, verba
  * to be one atomic critical section, so it must acquire the same mutex that
  * serializes ordinary process sends rather than a private one.
  */
-export async function runWithProcessSessionSendLock<T>(sessionName: string, fn: () => Promise<T>): Promise<T> {
-  const release = await getMutex(sessionName).acquire();
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
-}
+export { runWithProcessSessionSendLock };
 
 /**
  * Peer-audit seam: inject verbatim text into a process session with none of the
@@ -4285,6 +4968,11 @@ export async function prepareProcessSessionPrivateWriter(sessionName: string): P
 
 async function sendShellAwareCommand(sessionName: string, text: string, agentType: string, verbatim?: boolean): Promise<void> {
   const isShellLike = agentType === 'shell' || agentType === 'script';
+  if (isShellLike && getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
+    const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
+    rustPtyHost.sendInput(sessionName, payload);
+    return;
+  }
   const isVerbatim = Boolean(verbatim || isShellLike);
   const opts = resolveProcessSendOptions(sessionName, agentType, isVerbatim);
   if (isShellLike) {
@@ -4866,10 +5554,19 @@ function hasUnsupportedDelegationFields(cmd: Record<string, unknown>): boolean {
 /** The participant-authority binding of one admitted send, shared with the process delivery below. */
 type SendAuthorityBinding = { current?: ProcessSharedMachineBinding };
 
-async function handleSend(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+interface InternalAskAnswerMetadata {
+  askToolUseId?: string;
+  askAnswerCommandId?: string;
+}
+
+async function handleSend(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  internalAskMetadata?: InternalAskAnswerMetadata,
+): Promise<void> {
   const binding: SendAuthorityBinding = {};
   try {
-    await handleSendBound(cmd, serverLink, binding);
+    await handleSendBound(cmd, serverLink, binding, internalAskMetadata);
   } finally {
     // Whatever path the send took (transport, rejection, error), a turn that was never
     // typed into a process terminal is not a turn that will run.
@@ -4877,7 +5574,55 @@ async function handleSend(cmd: Record<string, unknown>, serverLink: ServerLink):
   }
 }
 
-async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerLink, authorityBinding: SendAuthorityBinding): Promise<void> {
+function extractCommandAuthorities(cmd: Record<string, unknown>) {
+  const sharedActor = cmd.sharedActor && typeof cmd.sharedActor === 'object'
+    ? cmd.sharedActor as SharedActorEnvelope
+    : undefined;
+  const sharedMachineAuthority = typeof cmd.sharedMachineAuthority === 'string' && cmd.sharedMachineAuthority.trim()
+    ? cmd.sharedMachineAuthority.trim()
+    : undefined;
+  const rawOwnerMachineAuthority = cmd[OWNER_MACHINE_AUTHORITY_FIELD];
+  const ownerMachineAuthority = sharedActor?.effectiveActorRole !== 'participant'
+    && !sharedMachineAuthority
+    && typeof rawOwnerMachineAuthority === 'string'
+    && rawOwnerMachineAuthority.trim()
+    ? rawOwnerMachineAuthority.trim()
+    : undefined;
+  const authorityIssueSeq = (sharedMachineAuthority || ownerMachineAuthority)
+    ? allocateTurnAuthorityIssueSeq()
+    : undefined;
+  const authorityFence = captureTurnAuthorityFence();
+  const liveCommandAuthorities = () => authorityFence.isCurrent()
+    ? {
+        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
+        ...(authorityIssueSeq !== undefined ? { authorityIssueSeq } : {}),
+      }
+    : {};
+  const liveAuthorityCmd = () => authorityFence.isCurrent()
+    ? cmd
+    : {
+        ...cmd,
+        [SHARED_MACHINE_AUTHORITY_FIELD]: undefined,
+        [OWNER_MACHINE_AUTHORITY_FIELD]: undefined,
+      };
+  return {
+    sharedActor,
+    sharedMachineAuthority,
+    ownerMachineAuthority,
+    authorityIssueSeq,
+    authorityFence,
+    liveCommandAuthorities,
+    liveAuthorityCmd,
+  };
+}
+
+async function handleSendBound(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  authorityBinding: SendAuthorityBinding,
+  internalAskMetadata?: InternalAskAnswerMetadata,
+): Promise<void> {
   const sessionName = (cmd.sessionName ?? cmd.session) as string | undefined;
   // Typed content never carries the daemon's own agent-envelope markers (a participant could otherwise pose as another session).
   const text = typeof cmd.text === 'string' ? neutralizeAgentDelegationEnvelopeMarkers(cmd.text) : undefined;
@@ -4894,19 +5639,15 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     : undefined;
   const directTargetSession = (cmd as any).directTargetSession as string | undefined;
   const directTargetMode = ((cmd as any).directTargetMode as string | undefined) ?? 'discuss';
-  const sharedActor = cmd.sharedActor && typeof cmd.sharedActor === 'object'
-    ? cmd.sharedActor as SharedActorEnvelope
-    : undefined;
-  const sharedMachineAuthority = typeof cmd.sharedMachineAuthority === 'string' && cmd.sharedMachineAuthority.trim()
-    ? cmd.sharedMachineAuthority.trim()
-    : undefined;
-  const rawOwnerMachineAuthority = (cmd as Record<string, unknown>)[OWNER_MACHINE_AUTHORITY_FIELD];
-  const ownerMachineAuthority = sharedActor?.effectiveActorRole !== 'participant'
-    && !sharedMachineAuthority
-    && typeof rawOwnerMachineAuthority === 'string'
-    && rawOwnerMachineAuthority.trim()
-    ? rawOwnerMachineAuthority.trim()
-    : undefined;
+  const {
+    sharedActor,
+    sharedMachineAuthority,
+    ownerMachineAuthority,
+    authorityIssueSeq,
+    authorityFence,
+    liveCommandAuthorities,
+    liveAuthorityCmd,
+  } = extractCommandAuthorities(cmd);
   const shareScope = cmd.shareScope && typeof cmd.shareScope === 'object'
     ? cmd.shareScope as SharedP2pRunScope
     : undefined;
@@ -5549,7 +6290,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       (isTransportSessionFast && supportsTransportClear(fastRecord.agentType))
       || (fastRecord.runtimeType !== 'transport' && supportsProcessClear(fastRecord.agentType))
     ) {
-      authorityBinding.current = bindProcessSharedMachineCommand(sessionName, fastRecord, cmd);
+      authorityBinding.current = bindProcessSharedMachineCommand(sessionName, fastRecord, cmd, undefined, authorityIssueSeq);
       emitTransportUserMessage(text);
       receiptAcked = true;
       await executeDaemonResetCommand({
@@ -5577,11 +6318,17 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   await waitForPendingSessionRelaunch(sessionName);
 
   // Transport sessions — route directly to the provider runtime, bypassing tmux.
-  const transportRuntime = getTransportRuntime(sessionName);
-  const record = (await import('../store/session-store.js')).getSession(sessionName);
+  let transportRuntime = getTransportRuntime(sessionName);
+  let record = (await import('../store/session-store.js')).getSession(sessionName);
   // Records who fed the session. A participant's turn is never cleared by a
   // later owner message: the window ends only when the session goes idle.
-  authorityBinding.current = bindProcessSharedMachineCommand(sessionName, record, cmd);
+  authorityBinding.current = bindProcessSharedMachineCommand(
+    sessionName,
+    record,
+    liveAuthorityCmd(),
+    undefined,
+    authorityFence.isCurrent() ? authorityIssueSeq : undefined,
+  );
 
   // F4 fix (audit f395d49c-78c) — fail closed when the session record is missing.
   //
@@ -5627,9 +6374,13 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     });
     return;
   }
+  const capturedInstanceId = record.sessionInstanceId?.trim();
+  const capturedCreatedAt = record.createdAt;
 
-  const preferenceUserId = preferenceUserIdForSend(cmd, record);
-  const preferenceFeatureEnabled = isPreferenceFeatureEnabled();
+  const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record, preferenceServerId);
+  const preferenceUserId = resolvedPreferenceUserId ?? DAEMON_LOCAL_PREFERENCE_USER_ID;
+  const preferenceFeatureEnabled = isPreferenceFeatureEnabled() && resolvedPreferenceUserId !== undefined;
   const preferenceIngest = processPreferenceLines({
     text,
     featureEnabled: preferenceFeatureEnabled,
@@ -5720,12 +6471,30 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   // no-alias path stays byte-identical. Values are never logged or emitted.
   const aliasAudit: AliasSendAudit | undefined = buildAliasSendAudit(displayText, resolvedAliases, resolvedAliasNotes);
   const aliasAuditExtra: Record<string, unknown> = aliasAudit ? { aliasAudit } : {};
+  const allowDaemonLocalPreference = !isSharedParticipantActor(cmd.sharedActor) && (
+    preferenceUserId === DAEMON_LOCAL_PREFERENCE_USER_ID
+      ? !cmd.sharedActor && !metadataUserId(cmd.userId)
+      : !!preferenceServerId && getAuthenticatedCapabilityOwner(preferenceServerId) === preferenceUserId
+  );
   const preferenceMessagePreamble = await loadPreferenceProviderContext({
     enabled: preferenceFeatureEnabled,
     userId: preferenceUserId,
+    allowDaemonLocal: allowDaemonLocalPreference,
     currentRecords: preferenceIngest.records,
   });
   const attachmentRetentionPreamble = buildAttachmentRetentionPreamble(displayText);
+  const isShellLikeSendTarget = record?.agentType === 'shell' || record?.agentType === 'script';
+  const isControlOrVerbatimCommand = isSlashControlCommandText(trimmedText)
+    || Boolean((cmd as any).verbatim)
+    || isShellLikeSendTarget
+    || (record?.runtimeType !== 'transport' && trimmedText.startsWith('!'));
+  const targetMachinePreamble = isControlOrVerbatimCommand
+    ? undefined
+    : buildTargetMachinePreamble(cmd.targetMachine);
+  const targetMachineNodeId = targetMachinePreamble
+    ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
+    : undefined;
+  const processAgentPreamble = mergeAgentMessagePreambles(targetMachinePreamble, attachmentRetentionPreamble);
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
     ? extractSessionSupervisionSnapshot(record?.transportConfig ?? null)
     : null;
@@ -5758,6 +6527,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   }
   const shouldTrackSupervisionTaskRun = supervisionRunRequested && supervisionPoolGate.ok;
   const agentMessagePreamble = mergeAgentMessagePreambles(
+    targetMachinePreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot
@@ -5794,7 +6564,16 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     });
     return;
   }
+  const liveBeforeTransportDispatch = getSession(sessionName);
+  if (!isSameLogicalSessionInstance(liveBeforeTransportDispatch, capturedInstanceId, capturedCreatedAt)) {
+    logger.warn({ sessionName, commandId: effectiveId }, 'handleSend: session replaced or deleted before transport dispatch');
+    emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+    return;
+  }
+  record = liveBeforeTransportDispatch;
+  transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
   if (!transportRuntime && isTransportSession) {
+    const currentEnqueueRecord = record;
     // No runtime — provider is still (re)connecting. Queue the message for
     // automatic redelivery once `restoreTransportSessions()` rebuilds the
     // runtime instead of dropping it on the floor.
@@ -5807,13 +6586,13 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     // so the UI can surface the queue count. The real user.message event
     // is emitted by restoreTransportSessions when the drain actually
     // dispatches the entry via runtime.send().
-    const providerLabel = record.providerId ?? 'unknown';
+    const providerLabel = currentEnqueueRecord.providerId ?? 'unknown';
     logger.info(
-      { sessionName, providerId: record.providerId, commandId: effectiveId },
+      { sessionName, providerId: currentEnqueueRecord.providerId, commandId: effectiveId },
       'session.send: transport session has no runtime — queuing for resend after reconnect',
     );
     const enqueueResult = enqueueResend(sessionName, {
-      ...(recipientFromSessionRecord(record) ? { recipient: recipientFromSessionRecord(record) } : {}),
+      ...(recipientFromSessionRecord(currentEnqueueRecord) ? { recipient: recipientFromSessionRecord(currentEnqueueRecord) } : {}),
       text: displayText,
       ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
       // The anchor travels with the expansion it describes. Without it an
@@ -5821,9 +6600,11 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // reconnect while the timeline records nothing about what was delivered.
       ...(aliasAudit ? { aliasAudit } : {}),
       ...(agentMessagePreamble ? { messagePreamble: agentMessagePreamble } : {}),
+      ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
-      ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
-      ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
+      ...liveCommandAuthorities(),
+      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -5858,11 +6639,12 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     }
     const queued = getResendEntries(sessionName);
     const infoMsg = `⏳ Agent ${providerLabel} is restoring — ${queued.length} queued message${queued.length === 1 ? '' : 's'} will send automatically once ready.`;
+    const infoDetail = `Agent ${providerLabel} is restoring`;
     timelineEmitter.emit(
       sessionName,
       'assistant.text',
       {
-        ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING, infoMsg, { count: queued.length, detail: `Agent ${providerLabel} is restoring` }),
+        ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING, infoMsg, { count: queued.length, detail: infoDetail }),
         streaming: false,
         memoryExcluded: true,
       },
@@ -5876,19 +6658,42 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     );
     emitAcceptedReceiptAck();
     void syncSubSessionIfNeeded(sessionName, serverLink);
-    // Best-effort resume for sessions that failed to launch or whose runtime
-    // vanished outside the provider reconnect path. The resend queue drains on
-    // successful relaunch, so the queued user message still delivers.
+    // Best-effort resume (or automatic handoff for unrecoverable AGY).
+    // The resend queue drains on successful relaunch in FIFO order.
     void runExclusiveSessionRelaunch(sessionName, async () => {
       try {
-        await resumeTransportRuntimeAfterLoss(record);
+        const liveForRelaunch = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(liveForRelaunch, capturedInstanceId, capturedCreatedAt)) return;
+        if (getTransportRuntime(sessionName)?.providerSessionId) {
+          const sm = await import('../agent/session-manager.js');
+          if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
+            await sm.drainTransportResendQueueForDispatch(sessionName);
+          }
+          return;
+        }
+        await resumeTransportRuntimeAfterLoss(liveForRelaunch, {
+          expectedInstanceId: capturedInstanceId,
+          expectedCreatedAt: capturedCreatedAt,
+        });
+        if (!isSameLogicalSessionInstance(getSession(sessionName), capturedInstanceId, capturedCreatedAt)) return;
+        if (getResendEntries(sessionName).length > 0 && getTransportRuntime(sessionName)?.providerSessionId) {
+          const sm = await import('../agent/session-manager.js');
+          if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
+            await sm.drainTransportResendQueueForDispatch(sessionName);
+          }
+        }
       } catch (err) {
         logger.error({ err, sessionName }, 'auto-resume after missing transport runtime failed');
         const resumeErr = describeTransportSendError(err);
+        const latestFailed = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
+        const payload = (err as { agyResumeUnavailable?: boolean } | null)?.agyResumeUnavailable === true
+          ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
+          : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
         timelineEmitter.emit(
           sessionName,
           'assistant.text',
-          { ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr }), streaming: false, memoryExcluded: true },
+          { ...payload, streaming: false, memoryExcluded: true },
           { source: 'daemon', confidence: 'high' },
         );
       }
@@ -5896,32 +6701,34 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
   if (transportRuntime && !transportRuntime.providerSessionId) {
+    const currentEnqueueRecord = record;
     // Runtime object is registered but its provider session id is null —
     // typically after a cancel or mid-init error left it stuck. Tear it down,
-    // queue the user's message for resend, and kick off a resume (NOT fresh
-    // — we want the same conversation). `launchTransportSession` drains the
-    // resend queue on success, so the message auto-delivers without user
-    // intervention.
+    // queue the user's message for resend, and kick off a resume (or auto-handoff
+    // for unrecoverable AGY). `launchTransportSession` drains the resend queue
+    // on success, so the message auto-delivers without user intervention.
     // Same "don't lie to the timeline" rule as the no-runtime branch above:
     // the agent hasn't seen this message yet. Skip the user.message emit
     // here and let the drain path emit it when the runtime actually
     // dispatches the entry.
-    const providerLabel = record?.providerId ?? 'unknown';
+    const providerLabel = currentEnqueueRecord?.providerId ?? 'unknown';
     logger.info(
-      { sessionName, providerId: record?.providerId, commandId: effectiveId },
+      { sessionName, providerId: currentEnqueueRecord?.providerId, commandId: effectiveId },
       'session.send: transport runtime missing provider session id — queuing and auto-resuming',
     );
     const enqueueResultMissingSid = enqueueResend(sessionName, {
-      ...(recipientFromSessionRecord(record) ? { recipient: recipientFromSessionRecord(record) } : {}),
+      ...(recipientFromSessionRecord(currentEnqueueRecord) ? { recipient: recipientFromSessionRecord(currentEnqueueRecord) } : {}),
       text: displayText,
       ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
       // Same reason as the no-runtime branch above: the anchor must accompany
       // the expansion, or this delivery lands unauditable.
       ...(aliasAudit ? { aliasAudit } : {}),
       ...(agentMessagePreamble ? { messagePreamble: agentMessagePreamble } : {}),
+      ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
-      ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
-      ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
+      ...liveCommandAuthorities(),
+      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -5951,11 +6758,12 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     }
     const queued = getResendEntries(sessionName);
     const infoMsg = `⏳ Provider ${providerLabel} runtime is recovering — will auto-resend ${queued.length} queued message${queued.length === 1 ? '' : 's'} once it is back.`;
+    const infoDetail = `Provider ${providerLabel} runtime is recovering`;
     timelineEmitter.emit(
       sessionName,
       'assistant.text',
       {
-        ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING, infoMsg, { count: queued.length, detail: `Provider ${providerLabel} runtime is recovering` }),
+        ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING, infoMsg, { count: queued.length, detail: infoDetail }),
         streaming: false,
         memoryExcluded: true,
       },
@@ -5969,20 +6777,42 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     );
     emitAcceptedReceiptAck();
     void syncSubSessionIfNeeded(sessionName, serverLink);
-    // Best-effort resume. Failure is logged but doesn't change the ack —
-    // the next user send will re-enter this branch and try again, or a
-    // manual /restart path can recover.
-    if (record) {
+    // Best-effort resume (or automatic handoff for unrecoverable AGY).
+    if (currentEnqueueRecord) {
       void runExclusiveSessionRelaunch(sessionName, async () => {
         try {
-          await resumeTransportRuntimeAfterLoss(record);
+          const liveForRelaunch = getSession(sessionName);
+          if (!isSameLogicalSessionInstance(liveForRelaunch, capturedInstanceId, capturedCreatedAt)) return;
+          if (getTransportRuntime(sessionName)?.providerSessionId) {
+            const sm = await import('../agent/session-manager.js');
+            if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
+              await sm.drainTransportResendQueueForDispatch(sessionName);
+            }
+            return;
+          }
+          await resumeTransportRuntimeAfterLoss(liveForRelaunch, {
+            expectedInstanceId: capturedInstanceId,
+            expectedCreatedAt: capturedCreatedAt,
+          });
+          if (!isSameLogicalSessionInstance(getSession(sessionName), capturedInstanceId, capturedCreatedAt)) return;
+          if (getResendEntries(sessionName).length > 0 && getTransportRuntime(sessionName)?.providerSessionId) {
+            const sm = await import('../agent/session-manager.js');
+            if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
+              await sm.drainTransportResendQueueForDispatch(sessionName);
+            }
+          }
         } catch (err) {
           logger.error({ err, sessionName }, 'auto-resume after provider-session-id loss failed');
           const resumeErr = describeTransportSendError(err);
+          const latestFailed = getSession(sessionName);
+          if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
+          const payload = (err as { agyResumeUnavailable?: boolean } | null)?.agyResumeUnavailable === true
+            ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
+            : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
           timelineEmitter.emit(
             sessionName,
             'assistant.text',
-            { ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr }), streaming: false, memoryExcluded: true },
+            { ...payload, streaming: false, memoryExcluded: true },
             { source: 'daemon', confidence: 'high' },
           );
         }
@@ -5991,6 +6821,16 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
   if (transportRuntime) {
+    if (pendingSessionRelaunches.has(sessionName)) {
+      await waitForPendingSessionRelaunch(sessionName);
+      const liveAfterRelaunch = getSession(sessionName);
+      if (!isSameLogicalSessionInstance(liveAfterRelaunch, capturedInstanceId, capturedCreatedAt)) {
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+        return;
+      }
+      transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+      record = liveAfterRelaunch;
+    }
     // `/compact` is intentionally NOT handled as daemon-side compaction here.
     // The transport runtime/provider capability decides whether it is translated
     // to an SDK RPC, forwarded as a verified slash command, or rejected visibly.
@@ -6030,8 +6870,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         const nextRecord = { ...record, serviceTier: requestedServiceTier, updatedAt: Date.now() };
         upsertSession(nextRecord);
         persistSessionRecord(nextRecord, sessionName);
-        await handleGetSessions(serverLink);
-        syncSubSessionIfNeeded(sessionName, serverLink);
+        await syncSessionMetadataAfterChange(sessionName, serverLink);
         emitTransportUserMessage(text);
         timelineEmitter.emit(sessionName, 'assistant.text', {
           ...attachDaemonUserNotice(
@@ -6100,14 +6939,17 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // `aliasAudit` must ride the metadata, not just the immediate emit: a
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
-      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode)
+      const hasAskMeta = Boolean(internalAskMetadata?.askToolUseId || internalAskMetadata?.askAnswerCommandId);
+      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta)
         ? {
             ...(sharedActor ? { sharedActor } : {}),
-            ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
-            ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
+            ...liveCommandAuthorities(),
             ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
+            ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
+            ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+            ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
           }
         : undefined;
       const result = agentMessagePreamble
@@ -6154,6 +6996,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
               clientMessageId: effectiveId,
               ...(attachments.length > 0 ? { attachments } : {}),
               ...aliasAuditExtra,
+              ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+              ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
             },
             transportUserEventId(effectiveId),
           );
@@ -6243,6 +7087,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     const projectDir = record?.projectDir ?? '';
     const projectRealRoot = projectDir ? nodePath.resolve(projectDir) : '';
     const restrictToSessionUploads = isNonServerSharedActor(sharedActor);
+    const isParticipant = isSharedParticipantActor(sharedActor);
     for (const fp of tokens.files) {
       const absPath = nodePath.isAbsolute(fp) ? fp : nodePath.join(projectDir, fp);
       const entry = lookupAttachment(absPath);
@@ -6251,6 +7096,9 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
           const entrySessionName = extractAttachmentEntrySessionName(entry);
           const insideProject = !!projectRealRoot && isSameOrInsidePath(projectRealRoot, nodePath.resolve(entry.daemonPath));
           if (!insideProject && entrySessionName !== sessionName) continue;
+        }
+        if (isParticipant && entry.source !== 'upload' && await isParticipantSensitiveRealPath(entry.daemonPath, projectRealRoot ? { cwd: projectRealRoot } : undefined)) {
+          continue;
         }
         attachments.push({
           id: entry.id,
@@ -6267,7 +7115,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
       onTyped: () => authorityBinding.current?.typed(),
       originalText: displayText,
-      ...((attachmentRetentionPreamble && !isVerbatimRequested) ? { agentMessagePreamble: attachmentRetentionPreamble } : {}),
+      ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),
       commandId: effectiveId,
       isLegacy,
       ackAlreadySent: receiptAcked,
@@ -6321,6 +7169,8 @@ async function sendProcessSessionMessage(
     onTyped?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
     beforeTyping?: () => boolean;
+    /** Invoked if a queued automation turn aborts in beforeTyping during async drain. */
+    onAborted?: () => void;
     originalText?: string;
     commandId?: string;
     isLegacy?: boolean;
@@ -6349,7 +7199,7 @@ async function sendProcessSessionMessage(
       sharedActor?: SharedActorEnvelope;
     }>;
   },
-): Promise<void> {
+): Promise<boolean> {
   // ── Step 1: Confirm receipt to the user IMMEDIATELY ─────────────────────────
   // This is the daemon-receipt confirmation. It happens BEFORE the mutex,
   // BEFORE memory recall, BEFORE any tmux work — so the spinner clears in one
@@ -6410,7 +7260,10 @@ async function sendProcessSessionMessage(
   }
 
   const agentMessagePreamble = options?.agentMessagePreamble?.trim();
-  if (agentMessagePreamble && !isVerbatim) {
+  const isControlOrBangTurn = isVerbatim
+    || isSlashControlCommandText(finalText.trim())
+    || finalText.trimStart().startsWith('!');
+  if (agentMessagePreamble && !isControlOrBangTurn) {
     sendText = `${agentMessagePreamble}\n\n${sendText}`;
   }
 
@@ -6420,8 +7273,13 @@ async function sendProcessSessionMessage(
   await deliveryTurn.waitForTurn();
   const release = await getMutex(sessionName).acquire();
   try {
-    if (options?.beforeTyping && !options.beforeTyping()) { rollbackSummarySyncReservation(memoryContext.summaryReservation); return; }
-    await sendShellAwareCommand(sessionName, sendText, agentType, isVerbatim);
+    const liveAgentType = getSession(sessionName)?.agentType ?? agentType;
+    const liveIsVerbatim = Boolean(options?.verbatim || isShellLikeAgentType(liveAgentType));
+    if (options?.beforeTyping && !options.beforeTyping()) {
+      rollbackSummarySyncReservation(memoryContext.summaryReservation);
+      return false;
+    }
+    await sendShellAwareCommand(sessionName, sendText, liveAgentType, liveIsVerbatim);
     options?.onTyped?.();
   } catch (sendErr) {
     rollbackSummarySyncReservation(memoryContext.summaryReservation);
@@ -6448,11 +7306,11 @@ async function sendProcessSessionMessage(
       getContextStoreClient().fireAndForget('recordMemoryHits', [memoryContext.hitIds]);
     }
   }
-
   if (agentType === 'opencode') {
     const { scheduleCatchup } = await import('./opencode-watcher.js');
     scheduleCatchup(sessionName);
   }
+  return true;
 }
 
 function scheduleProcessAutomationDrain(sessionName: string): void {
@@ -6501,9 +7359,14 @@ export async function drainProcessAutomationQueue(sessionName: string): Promise<
     while (queue.length > 0) {
       const next = queue.shift()!;
       if (next.options?.beforeTyping && !next.options.beforeTyping()) {
+        next.options.onAborted?.();
         continue;
       }
-      await sendProcessSessionMessage(sessionName, next.text, [], next.options);
+      const delivered = await sendProcessSessionMessage(sessionName, next.text, [], next.options);
+      if (!delivered) {
+        next.options?.onAborted?.();
+        continue;
+      }
       break; // Deliver one queued turn per idle transition.
     }
   } catch (err) {
@@ -6538,6 +7401,8 @@ export async function sendProcessSessionMessageForAutomation(
     onTyped?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
     beforeTyping?: () => boolean;
+    /** Invoked if a queued automation turn aborts in beforeTyping during async drain. */
+    onAborted?: () => void;
     userMessageMetadata?: Readonly<{
       allowDuplicate?: boolean;
       memoryExcluded?: boolean;
@@ -6551,13 +7416,14 @@ export async function sendProcessSessionMessageForAutomation(
       sharedActor?: SharedActorEnvelope;
     }>;
   },
-): Promise<'sent' | 'queued'> {
+): Promise<'sent' | 'queued' | 'aborted'> {
   const sendOpts: Parameters<typeof sendProcessSessionMessage>[3] = {
     originalText: text,
     ...(options?.verbatim ? { verbatim: true } : {}),
     ...(options?.suppressTimeline ? { suppressTimeline: true } : {}),
     ...(options?.onTyped ? { onTyped: options.onTyped } : {}),
     ...(options?.beforeTyping ? { beforeTyping: options.beforeTyping } : {}),
+    ...(options?.onAborted ? { onAborted: options.onAborted } : {}),
     ...(options?.userMessageMetadata ? { userMessageMetadata: options.userMessageMetadata } : {}),
   };
 
@@ -6582,8 +7448,8 @@ export async function sendProcessSessionMessageForAutomation(
     }
   }
 
-  await sendProcessSessionMessage(sessionName, text, [], sendOpts);
-  return 'sent';
+  const delivered = await sendProcessSessionMessage(sessionName, text, [], sendOpts);
+  return delivered ? 'sent' : 'aborted';
 }
 
 async function resolveProcessRecallQueryContext(
@@ -6613,7 +7479,7 @@ async function resolveProcessRecallQueryContext(
     }
   }
 
-  const canonical = processRecallRepositoryIdentityService.resolve({
+  const canonical = await processRecallRepositoryIdentityService.resolveAsync({
     cwd: projectDir,
     originUrl,
   });
@@ -6906,9 +7772,16 @@ async function handleAppendQueuedTransportMessages(cmd: Record<string, unknown>,
   }
 
   if (!runtime.providerSessionId && record) {
+    const appendInstanceId = record.sessionInstanceId?.trim();
+    const appendCreatedAt = record.createdAt;
     void runExclusiveSessionRelaunch(sessionName, async () => {
       try {
-        await resumeTransportRuntimeAfterLoss(record);
+        const live = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(live, appendInstanceId, appendCreatedAt)) return;
+        await resumeTransportRuntimeAfterLoss(live, {
+          expectedInstanceId: appendInstanceId,
+          expectedCreatedAt: appendCreatedAt,
+        });
       } catch (err) {
         logger.error({ err, sessionName }, 'auto-resume after append with missing provider session id failed');
       }
@@ -7151,10 +8024,11 @@ async function handleDeleteTimelineMessage(cmd: Record<string, unknown>, serverL
 async function handleInput(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
   if (!sessionName || cmd.data === undefined) return;
+  const inputRecord = getSession(sessionName);
   // Transport sessions have no terminal and never reach the process authority window.
   const binding = getTransportRuntime(sessionName)
     ? undefined
-    : bindProcessSharedMachineCommand(sessionName, getSession(sessionName), cmd);
+    : bindProcessSharedMachineCommand(sessionName, inputRecord, cmd);
   try {
     await handleInputBound(cmd, serverLink);
   } finally {
@@ -7175,6 +8049,36 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
   if (transportRuntime) {
     if (data === '\x1b') {
       cancelTransportTurnNow(sessionName, undefined, undefined);
+    }
+    return;
+  }
+
+  if (getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
+    const stageStartedAt = Date.now();
+    terminalStageTrace('browser_input_received', sessionName, stageStartedAt);
+    try {
+      rustPtyHost.sendInput(sessionName, data);
+      terminalStageTrace('sendRawInput_complete', sessionName, stageStartedAt);
+    } catch (err) {
+      const record = getSession(sessionName);
+      if (record && isShellLikeAgentType(record.agentType) && record.state !== 'stopped') {
+        try {
+          await runExclusiveSessionRelaunch(sessionName, async () => {
+            await relaunchSessionWithSettings(record, {
+              agentType: record.agentType as AgentType,
+              projectDir: record.projectDir,
+              label: record.label ?? null,
+              description: record.description ?? null,
+            });
+            handleSubscribe({ session: sessionName, raw: true }, serverLink);
+          });
+          rustPtyHost.sendInput(sessionName, data);
+        } catch (recoveryError) {
+          logger.warn({ sessionName, err, recoveryError }, 'rust-pty session.input recovery failed');
+        }
+      } else {
+        logger.error({ sessionName, err }, 'rust-pty session.input failed');
+      }
     }
     return;
   }
@@ -7203,7 +8107,8 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
   try {
     // For Codex and Gemini, ESC doesn't interrupt an ongoing task — they need Ctrl+C.
     // Remap ESC → Ctrl+C for these agents so interrupt behavior is consistent with CC.
-    const agentType = getSession(sessionName)?.agentType;
+    const liveRecord = getSession(sessionName);
+    const agentType = liveRecord?.agentType;
     const isEsc = data === '\x1b';
     if (agentType && agentType !== 'shell' && agentType !== 'script' && (isEsc || data === '\x03')) {
       if (!markSessionUserStopped(sessionName)) {
@@ -7219,7 +8124,7 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
     logger.error({ sessionName, err }, 'session.input failed');
     const record = getSession(sessionName);
     const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    const tmuxGone = record?.agentType === 'shell'
+    const tmuxGone = isShellLikeAgentType(record?.agentType)
       && (message.includes('no server running')
         || message.includes("can't find pane")
         || message.includes("can't find session")
@@ -7255,6 +8160,10 @@ async function handleResize(cmd: Record<string, unknown>): Promise<void> {
   if (!sessionName || !cols || !rows) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
+  if (getLiveSessionTerminalBackend(sessionName, record) === 'rust-pty') {
+    rustPtyHost.resizeSession(sessionName, Math.max(cols - 1, 40), Math.max(rows, 10));
+    return;
+  }
   try {
     // Subtract 1 col so tmux is always slightly narrower than the browser terminal.
     // xterm fitAddon rounds down but container width may have sub-character remainder,
@@ -7270,9 +8179,15 @@ async function handleResize(cmd: Record<string, unknown>): Promise<void> {
 }
 
 async function handleGetSessions(serverLink: ServerLink): Promise<void> {
+  lastQuotaPushServerLink = serverLink;
   const sessions = await buildSessionList();
   try {
-    serverLink.send({ type: 'session_list', daemonVersion: serverLink.daemonVersion, sessions });
+    serverLink.send({
+      type: 'session_list',
+      daemonVersion: serverLink.daemonVersion,
+      sessions,
+      taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
+    });
   } catch {
     // not connected
   }
@@ -7297,15 +8212,25 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
       activeSubscriptions.delete(session);
     }
     const runtime = getTransportRuntime(session);
-    if (!runtime?.providerSessionId && record) {
+    if (!runtime?.providerSessionId && record && !isUnrecoverableAgySession({ ...record, hasLiveRuntime: false })) {
+      const subInstanceId = record.sessionInstanceId?.trim();
+      const subCreatedAt = record.createdAt;
       // A browser subscription is the daemon's strongest signal that this
       // transport session is active/visible after a daemon restart. Warm-restore
       // it here so the user's next message does not have to be the thing that
       // creates the SDK runtime. The per-session relaunch lock prevents repeated
-      // subscribe replays from causing a launch storm.
+      // subscribe replays from causing a launch storm. Unrecoverable legacy AGY
+      // sessions with no pending input are skipped so browsing does not create
+      // unwanted fresh handoff sessions.
       void runExclusiveSessionRelaunch(session, async () => {
         try {
-          await resumeTransportRuntimeAfterLoss(record);
+          const live = getSession(session);
+          if (!isSameLogicalSessionInstance(live, subInstanceId, subCreatedAt)) return;
+          await resumeTransportRuntimeAfterLoss(live, {
+            expectedInstanceId: subInstanceId,
+            expectedCreatedAt: subCreatedAt,
+            skipAutoHandoff: true,
+          });
         } catch (err) {
           logger.warn({ err, session, agentType: record.agentType }, 'Transport warm restore from browser subscription failed');
         }
@@ -7343,6 +8268,47 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
     rawBatchBytes = 0;
   };
 
+  const pushRawChunk = (data: Buffer): void => {
+    rawBatch.push(data);
+    rawBatchBytes += data.length;
+    if (rawBatchBytes >= RAW_BATCH_MAX_BYTES) {
+      flushRawBatch();
+    } else if (!rawBatchTimer) {
+      rawBatchTimer = setTimeout(flushRawBatch, RAW_BATCH_FLUSH_MS);
+    }
+  };
+
+  if (isShellLike && getLiveSessionTerminalBackend(session, record) === 'rust-pty') {
+    const existing = activeSubscriptions.get(session);
+    const dummySubscriber: StreamSubscriber = {
+      sessionName: session,
+      send: () => {},
+      sendRaw: pushRawChunk,
+      onError: () => {
+        if (rawBatchTimer) clearTimeout(rawBatchTimer);
+        activeSubscriptions.delete(session);
+      },
+    };
+    const unsubPty = rustPtyHost.subscribe(session, pushRawChunk, { replay: false });
+    activeSubscriptions.set(session, {
+      subscriber: dummySubscriber,
+      raw: true,
+      serverLink,
+      flush: flushRawBatch,
+      unsubscribe: () => {
+        unsubPty();
+        if (rawBatchTimer) { clearTimeout(rawBatchTimer); rawBatchTimer = null; }
+        rawBatch = [];
+        rawBatchBytes = 0;
+      },
+    });
+    if (existing) {
+      existing.unsubscribe();
+    }
+    logger.debug({ session }, 'Rust PTY terminal subscribed via web');
+    return;
+  }
+
   const subscriber: StreamSubscriber = {
     sessionName: session,
     send: (diff) => {
@@ -7355,15 +8321,7 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
       flushRawBatch();
       try { serverLink.send({ type: 'terminal_update', diff }); } catch { /* ignore */ }
     },
-    sendRaw: (data: Buffer) => {
-      rawBatch.push(data);
-      rawBatchBytes += data.length;
-      if (rawBatchBytes >= RAW_BATCH_MAX_BYTES) {
-        flushRawBatch();
-      } else if (!rawBatchTimer) {
-        rawBatchTimer = setTimeout(flushRawBatch, RAW_BATCH_FLUSH_MS);
-      }
-    },
+    sendRaw: pushRawChunk,
     sendControl: (msg) => {
       // Same ordering rule as `send`: a reset must not be overtaken by bytes
       // that were forwarded before it.
@@ -7441,11 +8399,46 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
   // and empty-line snapshot spam).
   const unsubscribe = terminalStreamer.subscribe(subscriber);
   const existing = activeSubscriptions.get(session);
-  activeSubscriptions.set(session, { subscriber, unsubscribe });
+  activeSubscriptions.set(session, {
+    subscriber,
+    raw,
+    serverLink,
+    flush: flushRawBatch,
+    unsubscribe: () => {
+      unsubscribe();
+      if (rawBatchTimer) { clearTimeout(rawBatchTimer); rawBatchTimer = null; }
+      rawBatch = [];
+      rawBatchBytes = 0;
+    },
+  });
   if (existing) {
     existing.unsubscribe();
   }
   logger.debug({ session }, 'Terminal subscribed via web');
+}
+
+export async function rebindActiveTerminalSubscription(sessionName: string): Promise<void> {
+  const existing = activeSubscriptions.get(sessionName);
+  const record = getSession(sessionName);
+  const liveBackend = getLiveSessionTerminalBackend(sessionName, record);
+  if (existing?.serverLink) {
+    handleSubscribe({ session: sessionName, raw: existing.raw ?? true }, existing.serverLink);
+    if (liveBackend === 'rust-pty') {
+      try {
+        existing.serverLink.send({
+          type: TERMINAL_CONTROL.STREAM_RESET,
+          session: sessionName,
+          reason: TERMINAL_STREAM_RESET_REASON.REBIND,
+        });
+      } catch {
+        // not connected
+      }
+      return;
+    }
+    await terminalStreamer.rebindSession(sessionName);
+    return;
+  }
+  await terminalStreamer.rebindSession(sessionName);
 }
 
 function handleUnsubscribe(cmd: Record<string, unknown>): void {
@@ -7460,11 +8453,30 @@ function handleUnsubscribe(cmd: Record<string, unknown>): void {
   }
 }
 
-function handleSnapshotRequest(cmd: Record<string, unknown>): void {
+function handleSnapshotRequest(cmd: Record<string, unknown>, serverLink: ServerLink): void {
   const sessionName = cmd.sessionName as string | undefined;
   if (!sessionName) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
+  if (getLiveSessionTerminalBackend(sessionName, record) === 'rust-pty') {
+    const requestId = typeof cmd.requestId === 'string' && cmd.requestId.trim() ? cmd.requestId.trim() : undefined;
+    // Flush any pending 42ms live raw batch BEFORE capturing the replay boundary so live
+    // binary chunks cannot be sent out-of-order after the replay that already includes them.
+    activeSubscriptions.get(sessionName)?.flush?.();
+    const replay = rustPtyHost.getReplay(sessionName);
+    try {
+      serverLink.send({
+        type: 'terminal.raw_replay',
+        sessionName,
+        data: replay.toString('base64'),
+        ...(requestId ? { requestId } : {}),
+      });
+    } catch {
+      // not connected
+    }
+    logger.debug({ sessionName, requestId, bytes: replay.length }, 'Rust PTY raw replay sent via web');
+    return;
+  }
   terminalStreamer.requestSnapshot(sessionName);
   logger.debug({ sessionName }, 'Snapshot requested via web');
 }
@@ -8538,6 +9550,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
   const id = cmd.id as string | undefined;
   const type = cmd.sessionType as string | undefined;
   const sessionName = id ? subSessionName(id) : undefined;
+  const existingSub = sessionName ? getSession(sessionName) : undefined;
   if (incognito && (!type || !supportsSessionIncognito(type) || !serverLink.supportsIncognitoSessions())) {
     serverLink.send({
       type: 'session.error',
@@ -8567,7 +9580,6 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
     parentSession ? getSession(parentSession)?.projectDir : undefined,
   );
   const requestedEffort: unknown = cmd.thinking ?? cmd.effort;
-  const existingSub = getSession(sessionName);
   const effort = isTransportEffortLevel(requestedEffort)
     ? requestedEffort
     : existingSub?.effort ?? getDefaultThinkingLevel(type);
@@ -8583,11 +9595,46 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       session: sessionName,
       sessionName,
       ...(parentSession ? { project: parentSession } : {}),
+      ...(incognito ? { incognito: true } : {}),
     });
     if (incognito) {
       serverLink.send({ type: 'subsession.closed', id, sessionName, incognito: true });
     }
     return;
+  }
+
+  const emitSubSessionStartError = (err: unknown): void => {
+    const message = describeTransportSendError(err);
+    const errorCode = extractErrorCode(err);
+    try {
+      serverLink.send({
+        type: 'session.error',
+        project: parentSession ?? sessionName,
+        id,
+        session: sessionName,
+        sessionName,
+        message,
+        ...(errorCode ? { errorCode } : {}),
+        ...(incognito ? { incognito: true } : {}),
+      });
+    } catch { /* ignore */ }
+  };
+
+  if (ccPreset && (type === 'codex' || type === 'codex-sdk')) {
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const { CodexUnsupportedPresetProtocolError, getPreset } = await import('./cc-presets.js');
+    const preset = await getPreset(ccPreset);
+    if (preset && !isCodexCompatibleCcPreset(preset)) {
+      const rejection = new CodexUnsupportedPresetProtocolError(preset.name);
+      logger.warn({ id, type, ccPreset, parentSession }, 'subsession.start rejected: Codex does not support OpenAI Compatible (/chat/completions) preset');
+      emitSubSessionStartError(rejection);
+      if (incognito) {
+        try {
+          serverLink.send({ type: 'subsession.closed', id, sessionName, incognito: true });
+        } catch { /* ignore */ }
+      }
+      return;
+    }
   }
 
   // Transport-backed providers: launch without tmux.
@@ -8626,8 +9673,9 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           userCreated: true,
           parentSession: parentSession || undefined,
         });
-        // Sync to server DB (skipped for incognito sub-sessions)
-        if (!incognito) {
+        // Sync runtime/preset metadata (e.g. codexAvailableModels, activeModel, modelDisplay).
+        // Server WsBridge routes incognito sync strictly to in-memory metadata with zero DB writes.
+        if (!incognito || (typeof serverLink?.supportsIncognitoSessions === 'function' ? serverLink.supportsIncognitoSessions() : false)) {
           try {
             await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sessionName));
           } catch { /* not connected */ }
@@ -8635,7 +9683,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       } catch (e: unknown) {
         logger.error({ err: e, id, type }, 'subsession.start failed (transport)');
         const now = Date.now();
-        const errMsg = e instanceof Error ? e.message : String(e);
+        const errMsg = describeTransportSendError(e);
         const existing = getSession(sessionName);
         const errorRecord: SessionRecord = {
           name: sessionName,
@@ -8668,6 +9716,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           { state: 'error', error: errMsg },
           { source: 'daemon', confidence: 'high' },
         );
+        emitSubSessionStartError(e);
       }
     });
     return;
@@ -8694,6 +9743,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
     } catch { /* not connected */ }
   } catch (e: unknown) {
     logger.error({ err: e, id }, 'subsession.start failed');
+    emitSubSessionStartError(e);
   }
 }
 
@@ -8718,25 +9768,46 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
     return;
   }
   const record = getSession(sName);
+  const restartEpoch = typeof cmd.restartEpoch === 'number' ? cmd.restartEpoch : undefined;
+  const deadlineAt = typeof cmd.deadlineAt === 'number' && Number.isFinite(cmd.deadlineAt) ? cmd.deadlineAt : undefined;
   if (!record) {
     logger.warn({ sessionName: sName }, 'subsession.restart: session not found in store');
+    sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'session_not_found', restartEpoch });
     return;
   }
   if ((isIncognitoSession(record) || isIncognitoSessionName(sName))
     && (record.state === 'error' || record.state === 'stopped' || !getTransportRuntime(sName))) {
     logger.warn({ sessionName: sName }, 'subsession.restart: refusing to restart dead incognito sub-session');
+    const message = 'Incognito session cannot be restored; start a new session.';
     serverLink.send({
       type: 'session.error',
       project: record.projectName,
-      message: 'Incognito session cannot be restored; start a new session.',
+      session: sName,
+      sessionName: sName,
+      message,
     });
+    sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, restartEpoch });
+    return;
+  }
+  if (isRestartDeadlineExpired(deadlineAt)) {
+    logger.warn({ sessionName: sName, deadlineAt }, 'subsession.restart aborted before queue lock: deadline expired');
+    sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'restart_timeout_before_start', restartEpoch });
     return;
   }
   const id = sName.replace(/^deck_sub_/, '');
   try {
     await runExclusiveSessionRelaunch(sName, async () => {
       try {
-        const effectiveRecord = (await recoverOpenCodeSessionRecord(record)) ?? record;
+        if (isRestartDeadlineExpired(deadlineAt)) {
+          sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: 'restart_timeout_before_start', restartEpoch });
+          return;
+        }
+        const liveRecord = getSession(sName) ?? record;
+        const effectiveRecord = (await recoverOpenCodeSessionRecord(liveRecord)) ?? liveRecord;
+        const previousRuntimeEpoch = effectiveRecord.runtimeEpoch ?? liveRecord.runtimeEpoch ?? null;
+        const restartTransportCheck = 'transportConfig' in cmd
+          ? isStaleTransportConfigVersion(liveRecord, cmd)
+          : { stale: false, incomingVersion: undefined };
         await relaunchSessionWithSettings(effectiveRecord, {
           agentType: (cmd.agentType as any) ?? undefined,
           projectDir: ('cwd' in cmd ? (cmd.cwd as string | undefined) : undefined),
@@ -8744,19 +9815,69 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
           description: ('description' in cmd ? (cmd.description as string | null) : undefined),
           requestedModel: ('requestedModel' in cmd ? (cmd.requestedModel as string | null) : undefined),
           effort: ('effort' in cmd ? (cmd.effort as any) : undefined),
-          transportConfig: ('transportConfig' in cmd ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+          transportConfig: ('transportConfig' in cmd && !restartTransportCheck.stale ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+          ...(restartTransportCheck.incomingVersion !== undefined && !restartTransportCheck.stale
+            ? { transportConfigVersion: restartTransportCheck.incomingVersion }
+            : {}),
+          ...('ccPreset' in cmd && cmd.ccPreset !== undefined
+            ? { ccPreset: typeof cmd.ccPreset === 'string' && cmd.ccPreset.trim() ? cmd.ccPreset.trim() : null }
+            : {}),
+        }, ...(deadlineAt !== undefined ? [{ deadlineAt }] : []));
+        const liveAfter = getSession(sName) ?? liveRecord;
+        sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, {
+          ok: true,
+          applied: buildAppliedRestartState(liveAfter),
+          restartEpoch,
+          previousRuntimeEpoch,
         });
         try {
           await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sName));
         } catch { /* not connected */ }
       } catch (e: unknown) {
+        if (e instanceof Error && e.name === 'RestartBeforeStartTimeoutError') {
+          logger.warn({ sessionName: sName, deadlineAt }, 'subsession.restart aborted before destructive teardown: deadline expired');
+          sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: e.message, restartEpoch });
+          return;
+        }
         logger.error({ err: e, sessionName: sName }, 'subsession.restart failed');
+        const message = describeTransportSendError(e);
+        const errorCode = extractErrorCode(e);
+        emitSessionInlineError(sName, message);
+        const liveAfter = getSession(sName) ?? record;
+        try {
+          serverLink.send({
+            type: 'session.error',
+            project: liveAfter.projectName,
+            session: sName,
+            sessionName: sName,
+            message,
+            ...(errorCode ? { errorCode } : {}),
+          });
+        } catch { /* ignore */ }
+        sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
+        try {
+          await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sName));
+        } catch { /* not connected */ }
         throw e;
       }
     });
   } catch {
-    // Failure already logged; keep command handler alive for future sends.
+    // Failure already surfaced via session.error + corrective subsession.sync.
   }
+}
+
+function isSubSessionSyncPayloadCurrent(payload: Record<string, unknown>): boolean {
+  const id = typeof payload.id === 'string' ? payload.id : '';
+  if (!id) return false;
+  const live = getSession(`deck_sub_${id}`);
+  if (!live) return false;
+  if ('runtimeEpoch' in payload && (payload.runtimeEpoch ?? null) !== (live.runtimeEpoch ?? null)) {
+    return false;
+  }
+  if ('sessionInstanceId' in payload && (payload.sessionInstanceId ?? null) !== (live.sessionInstanceId ?? null)) {
+    return false;
+  }
+  return true;
 }
 
 async function handleSubSessionRebuildAll(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
@@ -8783,10 +9904,15 @@ async function handleSubSessionRebuildAll(cmd: Record<string, unknown>, serverLi
   };
   await Promise.all(Array.from({ length: workerCount }, worker));
 
-  const validPayloads = payloads.filter((p): p is Record<string, unknown> => p !== null);
+  const validPayloads = payloads.filter(
+    (p): p is Record<string, unknown> => p !== null
+      && isSubSessionSyncPayloadCurrent(p)
+      && (p.incognito !== true || (typeof serverLink?.supportsIncognitoSessions === 'function' && serverLink.supportsIncognitoSessions())),
+  );
   if (cmd.supportsSyncBatch === true) {
     for (let i = 0; i < validPayloads.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
-      const items = validPayloads.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
+      const items = validPayloads.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS).filter(isSubSessionSyncPayloadCurrent);
+      if (items.length === 0) continue;
       try {
         serverLink.send({ type: SUBSESSION_SYNC_BATCH_MSG, items });
       } catch (e) {
@@ -8798,6 +9924,7 @@ async function handleSubSessionRebuildAll(cmd: Record<string, unknown>, serverLi
 
   // Backward-compatible fallback for older servers that only speak individual `subsession.sync`.
   for (const payload of validPayloads) {
+    if (!isSubSessionSyncPayloadCurrent(payload)) continue;
     try {
       serverLink.send(payload);
     } catch (e) {
@@ -8917,6 +10044,12 @@ export function resetAskAnswerLedgerForTests(): void {
   askAnswerLedger.clear();
 }
 
+/** Test seam: record a surfaced ask.question toolUseId when tests mock timelineEmitter.emit. */
+export function recordSurfacedAskQuestionForTests(sessionName: string, toolUseId: string, asyncPrompt?: string): void {
+  if (asyncPrompt !== undefined) askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, asyncPrompt);
+  else askAnswerLedger.recordQuestion(sessionName, toolUseId);
+}
+
 /**
  * `ask.answer` entrypoint. Never throws and never fails silently: an answer
  * the daemon cannot deliver is acked as an error (when the browser sent a
@@ -8928,11 +10061,12 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const answer = typeof cmd.answer === 'string' ? cmd.answer : undefined;
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
   const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
+  const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
-  const settle = (outcome: AskAnswerOutcome): void => {
+  const settle = (outcome: AskAnswerOutcome, opts?: { preserveClaim?: boolean }): void => {
     if (!commandId) return;
-    askAnswerLedger.settle(commandId, ackSession, toolUseId, outcome);
+    askAnswerLedger.settle(commandId, ackSession, toolUseId, outcome, opts);
     emitCommandAckReliable(serverLink, {
       commandId,
       sessionName: ackSession,
@@ -8941,7 +10075,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       ...(outcome.extras ?? {}),
     });
   };
-  const fail = (error: string): void => settle({ status: 'error', error });
+  const fail = (error: string, opts?: { preserveClaim?: boolean }): void => settle({ status: 'error', error }, opts);
 
   if (!sessionName || answer === undefined) {
     logger.warn({ commandId }, 'ask.answer: missing sessionName or answer');
@@ -8949,14 +10083,35 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
 
+  const authority = extractCommandAuthorities(cmd);
+  const actorKey = authority.sharedActor?.actorUserId ? `share:${authority.sharedActor.actorUserId}` : 'owner';
+  const fingerprint = commandId
+    ? computeAskAnswerFingerprint({
+        sessionName,
+        toolUseId,
+        actorKey,
+        answer,
+      })
+    : undefined;
+
   logger.info({ sessionName, commandId, toolUseId, answerChars: answer.length }, 'ask.answer received');
-  if (commandId) {
-    const begun = askAnswerLedger.begin(commandId);
+  if (commandId && fingerprint) {
+    const begun = askAnswerLedger.begin(commandId, fingerprint);
+    if (begun.state === 'conflict') {
+      emitCommandAckReliable(serverLink, {
+        commandId,
+        sessionName: ackSession,
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+      });
+      return;
+    }
     if (begun.state === 'pending') return; // bridge redispatch of a command still being delivered: its ack is coming
     if (begun.state === 'done') {
-      // The bridge only redispatches when it never saw our ack: replay the SAME
-      // outcome instead of delivering the answer a second time.
-      settle(begun.outcome);
+      // Exact-fingerprint match: replay the SAME outcome instead of re-delivering.
+      settle(begun.outcome, {
+        preserveClaim: begun.preserveClaim ?? begun.outcome.error === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
       return;
     }
     if (isAcceptedSessionCommand(sessionName, commandId)) {
@@ -8965,16 +10120,47 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       emitCommandAckReliable(serverLink, { commandId, sessionName, status: 'error', error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID });
       return;
     }
-    if (toolUseId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
+  }
+
+  if (requireToolUseId && !toolUseId) {
+    fail(ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED);
+    return;
+  }
+
+  if (toolUseId) {
+    if (!isCodexAsyncQuestionId(toolUseId)) {
+      const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
+      if (latestQuestionId && latestQuestionId !== toolUseId) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
+    }
+    if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
       fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
       return;
     }
   }
 
   try {
-    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, serverLink);
+    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, fingerprint, serverLink, authority);
     if (delivery === 'empty') {
       fail(ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER);
+      return;
+    }
+    if (delivery === 'question_mismatch') {
+      fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+      return;
+    }
+    if (delivery === 'delivery_unconfirmed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED, { preserveClaim: true });
+      return;
+    }
+    if (delivery === 'delivery_failed_closed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED, { preserveClaim: true });
+      return;
+    }
+    if (delivery === 'delivery_failed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
       return;
     }
     // Info-level on purpose: this is the only trace that an answer reached the
@@ -8992,14 +10178,18 @@ async function deliverAskAnswer(
   answer: string,
   toolUseId: string | undefined,
   commandId: string | undefined,
+  fingerprint: string | undefined,
   serverLink: ServerLink,
-): Promise<AskAnswerDelivery | 'empty'> {
+  authority: ReturnType<typeof extractCommandAuthorities>,
+): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed' | 'delivery_failed_closed' | 'delivery_unconfirmed'> {
   // The answer's timeline echo carries the question it answers, so every other
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
     ...(toolUseId ? { askToolUseId: toolUseId } : {}),
     ...(commandId ? { askAnswerCommandId: commandId } : {}),
+    ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
   };
+  const isParticipant = isSharedParticipantActor(authority.sharedActor);
   // Transport (SDK) sessions have no TUI to type into. Deliver the chosen answer
   // as an ordinary message via handleSend (which is transport-aware): the
   // provider restarts the turn with it, resolving the AskUserQuestion by having
@@ -9008,24 +10198,206 @@ async function deliverAskAnswer(
   const record = getSession(sessionName);
   const isTransportSession = record?.runtimeType === 'transport'
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+  if (isCodexAsyncQuestionId(toolUseId)) {
+    if (!isTransportSession || record?.agentType !== 'codex-sdk') return 'question_mismatch';
+    if (!commandId) return 'delivery_failed';
+    if (!answer.trim()) return 'empty';
+    let prompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+    if (prompt === undefined) {
+      // A question remains answerable after the daemon reconnects/restarts. Bind
+      // to the exact persisted session and card, including previous answer echoes.
+      const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'user.message'], { limit: 5_000 });
+      const question = history.find(event => event.type === 'ask.question'
+        && event.payload.nonBlocking === true && event.payload.toolUseId === toolUseId);
+      if (!question) return 'question_mismatch';
+      if (history.some(event => event.type === 'user.message' && event.payload.askToolUseId === toolUseId)) {
+        return 'question_mismatch';
+      }
+      prompt = normalizeAskQuestionsPayload(question.payload.questions).map(q => q.question).join('\n');
+      askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
+    }
+    const runtime = getTransportRuntime(sessionName);
+    if (!runtime?.providerSessionId) return 'delivery_failed';
+    const result = runtime.send(answer, commandId, undefined, undefined, {
+      ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+      ...authority.liveCommandAuthorities(),
+      providerText: `Answer to your earlier question(s):\n${prompt}\n\n${answer}`,
+      timelineCommitted: true,
+      // Ordinary native append respects synchronous-question fences and
+      // queues on unsupported/stale admission without cancelling any turn.
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+    });
+    emitTransportUserMessageEvent(sessionName, answer, { ...echoExtra, ...(commandId ? { clientMessageId: commandId } : {}) });
+    return result === 'sent' ? ASK_ANSWER_DELIVERY.SENT : ASK_ANSWER_DELIVERY.QUEUED;
+  }
+
   if (isTransportSession) {
     if (!answer.trim()) return 'empty';
+    const runtime = getTransportRuntime(sessionName) as (ReturnType<typeof getTransportRuntime> & {
+      beginInPlaceAnswerOrigin?: (entry: {
+        sharedActor?: SharedActorEnvelope;
+        sharedMachineAuthority?: string;
+        ownerMachineAuthority?: string;
+        authorityIssueSeq?: number;
+      }) => { commit: () => void; rollback: () => void } | null;
+      recordInPlaceAnswerOrigin?: (entry: {
+        sharedActor?: SharedActorEnvelope;
+        sharedMachineAuthority?: string;
+        ownerMachineAuthority?: string;
+        authorityIssueSeq?: number;
+      }) => void;
+    }) | undefined;
     // If the model is PAUSED on this question (canUseTool wait window), resolve
     // it in place so the model continues in the SAME turn with the user's
     // choice. Otherwise (timed out / already self-continued) deliver the answer
     // as an ordinary message — a force-interrupt that re-steers the model.
     const provider = record?.agentType ? getProvider(record.agentType) : undefined;
+    const resolvePendingAsync = (provider as {
+      resolvePendingQuestionAsync?: (
+        s: string,
+        a: string,
+        id?: string,
+        options?: {
+          onBeforeSubmit?: () => boolean;
+          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void;
+          onSyncNonRetryableFailure?: () => void;
+        },
+      ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'>;
+    } | undefined)?.resolvePendingQuestionAsync;
+    const resolvePending = (provider as {
+      resolvePendingQuestion?: (
+        s: string,
+        a: string,
+        id?: string,
+        options?: { onBeforeSubmit?: () => boolean },
+      ) => 'resolved' | 'no_pending' | 'mismatch' | 'failed';
+    } | undefined)?.resolvePendingQuestion;
     const answerPending = (provider as { answerPendingQuestion?: (s: string, a: string) => boolean } | undefined)?.answerPendingQuestion;
-    const answeredInPlace = typeof answerPending === 'function' && answerPending.call(provider, sessionName, answer) === true;
+
+    const hasAuthorityEntry = Boolean(
+      authority.sharedActor
+      || authority.sharedMachineAuthority
+      || authority.ownerMachineAuthority
+      || authority.authorityIssueSeq !== undefined,
+    );
+    const originEntry = hasAuthorityEntry
+      ? {
+          ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+          ...authority.liveCommandAuthorities(),
+        }
+      : null;
+
+    type InPlaceBindingHandle = { commit: () => void; rollback: () => void };
+    const bindingRef: { current: InPlaceBindingHandle | null } = { current: null };
+    let recordedViaFallback = false;
+    const bindBeforeProviderSubmit = (): boolean => {
+      if (!originEntry) return !isParticipant;
+      if (!runtime) return !isParticipant;
+      if (typeof runtime.beginInPlaceAnswerOrigin === 'function') {
+        bindingRef.current = runtime.beginInPlaceAnswerOrigin(originEntry);
+        if (!bindingRef.current) return !isParticipant;
+        return true;
+      }
+      if (typeof runtime.recordInPlaceAnswerOrigin === 'function') {
+        runtime.recordInPlaceAnswerOrigin(originEntry);
+        recordedViaFallback = true;
+        return true;
+      }
+      return !isParticipant;
+    };
+
+    let lateResolvedOnce = false;
+    let syncNonRetryableFailure = false;
+    let answeredInPlace = false;
+    if (typeof resolvePendingAsync === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId, {
+        onBeforeSubmit: bindBeforeProviderSubmit,
+        onSyncNonRetryableFailure: () => {
+          syncNonRetryableFailure = true;
+        },
+        onLateSettled: (outcome, meta) => {
+          if (!commandId) return;
+          if (outcome === 'failed') {
+            const retryable = meta?.retryable !== false;
+            if (retryable && toolUseId) {
+              askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+            }
+            if (fingerprint) {
+              askAnswerLedger.updateSettledOutcomeIfMatches(
+                commandId,
+                fingerprint,
+                { status: 'error', error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED },
+                { preserveClaim: !retryable },
+              );
+            }
+            return;
+          }
+          if (outcome === 'resolved' && !lateResolvedOnce) {
+            lateResolvedOnce = true;
+            if (
+              fingerprint
+              && askAnswerLedger.updateSettledOutcomeIfMatches(
+                commandId,
+                fingerprint,
+                { status: 'accepted', extras: { delivery: ASK_ANSWER_DELIVERY.IN_PLACE } },
+              )
+            ) {
+              emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+            }
+          }
+        },
+      });
+      if (resolvedStatus === 'mismatch') {
+        bindingRef.current?.rollback();
+        return 'question_mismatch';
+      }
+      if (resolvedStatus === 'unconfirmed') {
+        // Provider reply was already dispatched and timed out or failed ambiguously; keep bound authority on the original turn.
+        bindingRef.current?.commit();
+        return 'delivery_unconfirmed';
+      }
+      if (resolvedStatus === 'failed') {
+        bindingRef.current?.rollback();
+        return syncNonRetryableFailure ? 'delivery_failed_closed' : 'delivery_failed';
+      }
+      if (resolvedStatus === 'no_pending') {
+        bindingRef.current?.rollback();
+      }
+      answeredInPlace = resolvedStatus === 'resolved';
+    } else if (typeof resolvePending === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId, {
+        onBeforeSubmit: originEntry ? bindBeforeProviderSubmit : undefined,
+      });
+      if (resolvedStatus !== 'resolved') {
+        bindingRef.current?.rollback();
+      }
+      if (resolvedStatus === 'mismatch') return 'question_mismatch';
+      if (resolvedStatus === 'failed') return 'delivery_failed';
+      answeredInPlace = resolvedStatus === 'resolved';
+    } else if (typeof answerPending === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      answeredInPlace = answerPending.call(provider, sessionName, answer) === true;
+      if (answeredInPlace && originEntry && !bindBeforeProviderSubmit()) {
+        return 'delivery_failed';
+      }
+    }
+
     if (answeredInPlace) {
+      bindingRef.current?.commit();
+      if (!bindingRef.current && !recordedViaFallback && runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function' && originEntry) {
+        runtime.recordInPlaceAnswerOrigin(originEntry);
+      }
       // Resolved in place: the model continues in the SAME turn without a new
       // user send, so handleSend's echo never fires. Emit the chosen answer as a
       // user.message ourselves so the chat visibly records what the user picked
       // (confirming the answer was received) and persists it across a refresh.
       emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: () => void } | undefined)
+        ?.resumeDeferredAppendsAfterAskAnswer?.();
       return ASK_ANSWER_DELIVERY.IN_PLACE;
     }
-    const runtime = getTransportRuntime(sessionName);
     if (runtime?.providerSessionId) {
       // If the provider cannot resolve the question in place, this answer is
       // still semantically tied to the currently visible dialog. Do not append
@@ -9033,7 +10405,19 @@ async function deliverAskAnswer(
       // transport queue so it is the next provider-visible turn. This fixes
       // the askquestion failure mode where a queued backlog caused the chosen
       // option to arrive too late and the dialog reported "no answer".
-      const result = runtime.send(answer, undefined, undefined, undefined, { queuePlacement: 'front' });
+      const sendMetadata = (authority.sharedActor || authority.sharedMachineAuthority || authority.ownerMachineAuthority || authority.authorityIssueSeq !== undefined)
+        ? {
+            ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+            ...authority.liveCommandAuthorities(),
+          }
+        : undefined;
+      const result = runtime.send(answer, undefined, undefined, undefined, {
+        ...(sendMetadata ?? {}),
+        queuePlacement: 'front',
+        askAnswer: true,
+        ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(commandId ? { askAnswerCommandId: commandId } : {}),
+      });
       if (result === 'sent') {
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
         return ASK_ANSWER_DELIVERY.SENT;
@@ -9076,15 +10460,37 @@ async function deliverAskAnswer(
     }
     // Timed out / already self-continued and no live runtime snapshot is
     // available: fall back to the ordinary transport-aware send path.
-    await handleSend({ sessionName, text: answer }, serverLink);
+    await handleSend({
+      sessionName,
+      text: answer,
+      ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+      ...authority.liveCommandAuthorities(),
+    }, serverLink, (toolUseId || commandId)
+      ? {
+          ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+          ...(commandId ? { askAnswerCommandId: commandId } : {}),
+        }
+      : undefined);
     return ASK_ANSWER_DELIVERY.SENT;
   }
   if (!record) throw new Error(`ask.answer: session not found: ${sessionName}`);
   // Process/TUI path: ESC to dismiss the dialog, then send the answer text + Enter.
-  await sendKey(sessionName, 'Escape');
-  await new Promise<void>((r) => setTimeout(r, 150));
-  await sendKeys(sessionName, answer);
-  return ASK_ANSWER_DELIVERY.TERMINAL;
+  const processBinding = bindProcessSharedMachineCommand(
+    sessionName,
+    record,
+    authority.liveAuthorityCmd(),
+    undefined,
+    authority.authorityIssueSeq,
+  );
+  try {
+    await sendKey(sessionName, 'Escape');
+    await new Promise<void>((r) => setTimeout(r, 150));
+    await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
+    processBinding.typed();
+    return ASK_ANSWER_DELIVERY.TERMINAL;
+  } finally {
+    processBinding.settle();
+  }
 }
 
 // ── P2P discussion file listing ────────────────────────────────────────────
@@ -9835,10 +11241,10 @@ async function handleDaemonUpgrade(
   // Explicitly confirmed manual upgrades and replay of an existing manual
   // lifecycle remain allowed; only legacy source:auto is gated here.
   const envDisabled = isDaemonAutoUpgradeDisabledByEnv();
-  // Read the already-cached config synchronously — no await before the
-  // active-turn / cooldown checks below (an extra async hop would delay them
-  // past their awaiters). Null (config not yet loaded) is treated as enabled.
-  const configDisabled = getLoadedConfig()?.daemon?.autoUpgrade === false;
+  // Read config.yaml synchronously with an inode/stat cache so live
+  // `imcodes config auto-upgrade on|off` toggles take effect without restarting
+  // the daemon or adding an async hop before the busy gates.
+  const configDisabled = isDaemonAutoUpgradeDisabledByConfigSync();
   if (source === DAEMON_UPGRADE_SOURCE.AUTO && (envDisabled || configDisabled)) {
     logger.info(
       { targetVersion, reason: envDisabled ? 'env' : 'config' },
@@ -9894,6 +11300,7 @@ async function handleDaemonUpgrade(
       p2pRunIds: getActiveP2pRunsBlockingDaemonUpgrade().map((run) => run.id),
       autoDeliverRunIds: getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade().map((run) => run.runId),
       activeMasterCompactions: getInflightMasterCompactionCount(),
+      activeRemoteDesktop: hasActiveDaemonRemoteDesktopConnections(),
       activeSessions: getActiveSessionsBlockingDaemonUpgrade().map((reason) => reason.name),
     };
     logger.warn({ targetVersion, source, force: true, ...skippedBusy }, 'daemon.upgrade: FORCED by the operator (force=true) — skipping the busy gates; running work will be interrupted');
@@ -9942,6 +11349,17 @@ async function handleDaemonUpgrade(
         type: DAEMON_MSG.UPGRADE_BLOCKED,
         reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
         activeMasterCompactions,
+      });
+    } catch { /* ignore */ }
+    return;
+  }
+
+  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+    logger.warn({ targetVersion }, 'daemon.upgrade: blocked because remote desktop connections are active');
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
       });
     } catch { /* ignore */ }
     return;
@@ -10184,23 +11602,102 @@ async function handleDaemonUpgrade(
   // Deliberately NOT released on abort, unlike the memory freeze below: a
   // native runtime cannot be un-cleaned, so the safe direction is to stay
   // degraded until the next restart rather than re-enter a replaced mapping.
-  const nativeQuiesce = await quiesceDirectFileTransferNative();
-  if (!nativeQuiesce.ok) {
-    logger.error({
-      targetVersion,
-      reason: nativeQuiesce.reason,
-    }, 'daemon.upgrade: ABORTING — direct-transfer native runtime did not quiesce, so replacing the package could fault a live mapping. Keeping the current version running; direct transfer is degraded to relay.');
+  let upgradeScriptSpawned = false;
+  let upgradeHandoffUncertain = false;
+  let upgradeRdCommitFenceRelease: (() => void) | null = null;
+  const releaseUpgradeRdCommitFence = (): void => {
+    upgradeRdCommitFenceRelease?.();
+    upgradeRdCommitFenceRelease = null;
+  };
+  const detachAttemptLifecycle = (): { complete: () => void; isCompleted: () => boolean } => {
+    const handoffFenceRelease = upgradeRdCommitFenceRelease;
+    upgradeRdCommitFenceRelease = null;
+    let completed = false;
+    return {
+      complete: () => {
+        if (completed) return;
+        completed = true;
+        handoffFenceRelease?.();
+        releaseUpgradeMemoryFreeze();
+      },
+      isCompleted: () => completed,
+    };
+  };
+  const TERMINAL_NO_RESTART_OUTCOMES = new Set(['failed', 'rolled_back', 'refused', 'noop', 'skipped']);
+  const readTerminalUpgradeOutcome = (resultFile: string): string | null => {
     try {
-      serverLink?.send({
-        type: DAEMON_MSG.UPGRADE_BLOCKED,
+      const raw = readFileSync(resultFile, 'utf8').trim();
+      if (!raw) return null;
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw) as { status?: unknown };
+        return typeof parsed.status === 'string' && TERMINAL_NO_RESTART_OUTCOMES.has(parsed.status)
+          ? parsed.status
+          : null;
+      }
+      return TERMINAL_NO_RESTART_OUTCOMES.has(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  };
+  const watchTerminalUpgradeResultFile = (
+    resultFile: string,
+    lifecycle: { complete: () => void; isCompleted: () => boolean },
+  ): void => {
+    // Decoupled from UPGRADE_MEMORY_FREEZE_TTL_MS: Windows dual-attempt installs
+    // can exceed 15 minutes before finally writing upgrade-result.json.
+    const backoffMs = [100, 200, 500, 1000, 2000, 5000, 10_000, 30_000];
+    let step = 0;
+    const poll = () => {
+      if (lifecycle.isCompleted()) return;
+      if (readTerminalUpgradeOutcome(resultFile) !== null) {
+        lifecycle.complete();
+        return;
+      }
+      const delay = backoffMs[Math.min(step, backoffMs.length - 1)]!;
+      step += 1;
+      const timer = setTimeout(poll, delay);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, backoffMs[0]!);
+    timer.unref?.();
+  };
+  const acquireUpgradeCommitPoint = async (): Promise<
+    | { ok: true }
+    | { ok: false; reason: string; detail?: string; activeMasterCompactions?: number }
+  > => {
+    if (!force) {
+      const release = tryAcquireDaemonRemoteDesktopUpgradeCommitFence();
+      if (!release) {
+        return { ok: false, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY };
+      }
+      upgradeRdCommitFenceRelease = release;
+    }
+    const postFreezeMasterCompactions = force ? 0 : getInflightMasterCompactionCount();
+    if (postFreezeMasterCompactions > 0) {
+      releaseUpgradeRdCommitFence();
+      return {
+        ok: false,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
+        activeMasterCompactions: postFreezeMasterCompactions,
+      };
+    }
+    const nativeQuiesce = await quiesceDirectFileTransferNative();
+    if (!nativeQuiesce.ok) {
+      // Do NOT reopen native admission on quiesce failure (existing safety rule),
+      // but release the RD commit fence because no upgrade will spawn.
+      releaseUpgradeRdCommitFence();
+      return {
+        ok: false,
         reason: 'native_quiesce_failed',
         detail: nativeQuiesce.reason ?? 'quiesce_refused',
-      });
-    } catch { /* ignore */ }
-    return;
-  }
-
-  let upgradeScriptSpawned = false;
+      };
+    }
+    if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+      releaseUpgradeRdCommitFence();
+      return { ok: false, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY };
+    }
+    return { ok: true };
+  };
   const releaseUpgradeMemoryFreeze = (() => {
     closeLiveContextMaterializationAdmission('upgrade-pending');
     stopAcceptingCompression('upgrade-pending');
@@ -10237,19 +11734,6 @@ async function handleDaemonUpgrade(
   };
 
   try {
-    const postFreezeMasterCompactions = force ? 0 : getInflightMasterCompactionCount();
-    if (postFreezeMasterCompactions > 0) {
-      logger.warn({ targetVersion, activeMasterCompactions: postFreezeMasterCompactions }, 'daemon.upgrade: blocked because master compaction became active after freeze');
-      try {
-        serverLink?.send({
-          type: DAEMON_MSG.UPGRADE_BLOCKED,
-          reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
-          activeMasterCompactions: postFreezeMasterCompactions,
-        });
-      } catch { /* ignore */ }
-      return;
-    }
-
   let legacyFallbackNodeBin: string | undefined;
   let legacyFallbackPrefix: string | undefined;
   if (runtimeMode.mode === 'bundled') {
@@ -10260,9 +11744,21 @@ async function handleDaemonUpgrade(
       allowLegacyCliFallback: true,
       detachedHandoff: true,
       wasRunning: true,
+      ...(force ? {} : { canHandoff: () => !hasActiveDaemonRemoteDesktopConnections() }),
+      beforeDetachedHandoff: async () => {
+        const commit = await acquireUpgradeCommitPoint();
+        if (!commit.ok) {
+          return { ok: false, reason: commit.reason, detail: commit.detail };
+        }
+        return { ok: true };
+      },
+      onDetachedHandoffAborted: () => {
+        releaseUpgradeRdCommitFence();
+      },
     });
     if (bundledResult.status === 'upgraded' || bundledResult.status === 'handoff_uncertain') {
       if (bundledResult.status === 'handoff_uncertain') {
+        upgradeHandoffUncertain = true;
         logger.warn({
           targetVersion: bundledResult.targetVersion,
           runtimeRoot: bundledResult.runtimeRoot,
@@ -10280,6 +11776,15 @@ async function handleDaemonUpgrade(
           writableRootKind: bundledResult.writableRootKind,
           scriptDir: bundledResult.detachedScriptDir,
         }, 'daemon.upgrade: bundled daemon-runtime detached switch runner spawned');
+      }
+      const attemptLifecycle = detachAttemptLifecycle();
+      const resultFile = bundledResult.status === 'handoff_uncertain'
+        ? join(bundledResult.detachedScriptDir, 'switch-result.json')
+        : (bundledResult.detachedResultFile ?? (bundledResult.detachedScriptDir
+          ? join(bundledResult.detachedScriptDir, 'switch-result.json')
+          : undefined));
+      if (resultFile) {
+        watchTerminalUpgradeResultFile(resultFile, attemptLifecycle);
       }
       upgradeScriptSpawned = true;
       announceUpgrading();
@@ -10349,19 +11854,40 @@ async function handleDaemonUpgrade(
     logger.info({ reason: r2Tarball.reason, fallbackPkgSpec },
       'daemon.upgrade: R2 npm tarball unavailable, falling back to npm registry');
   }
+  const finalCommit = await acquireUpgradeCommitPoint();
+  if (!finalCommit.ok) {
+    logger.warn({ targetVersion, reason: finalCommit.reason }, 'daemon.upgrade: blocked at final commit point');
+    try {
+      const { rmSync } = await import('fs');
+      rmSync(scriptDir, { recursive: true, force: true });
+    } catch { /* best-effort staging cleanup */ }
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: finalCommit.reason,
+        ...(finalCommit.detail !== undefined ? { detail: finalCommit.detail } : {}),
+        ...(finalCommit.activeMasterCompactions !== undefined
+          ? { activeMasterCompactions: finalCommit.activeMasterCompactions }
+          : {}),
+      });
+    } catch { /* ignore */ }
+    return;
+  }
   // Build the platform-specific restart command.
   // We always restart regardless of whether npm install succeeded, so the daemon
   // is never left permanently dead.
   let restartCmd: string;
+  const launchAgentPath = process.platform === 'darwin' ? selectManagedMacosLaunchAgent({ home: homedir(), stateDir: imcodesStateDir() }) ?? null : null;
   if (process.platform === 'linux' || process.platform === 'darwin') {
-    restartCmd = buildPosixRestartCommand({ platform: process.platform, home: homedir(), stateDir: imcodesStateDir() });
+    restartCmd = buildPosixRestartCommand({ platform: process.platform, home: homedir(), stateDir: imcodesStateDir(), launchAgentPath });
   } else if (process.platform === 'win32') {
     // Windows: the Node.js runner (never a cmd.exe batch: paren-counting, timeout
     // needing stdin, codepage trouble with non-ASCII paths). The launcher is shared
     // with `imcodes upgrade`; it stages the runner with its import closure first,
     // because the in-flight install replaces the package it would otherwise run from.
+    let launched: ReturnType<typeof launchWindowsUpgrade>;
     try {
-      const launched = launchWindowsUpgrade({
+      launched = launchWindowsUpgrade({
         scriptDir,
         logFile,
         pkgSpec: effectivePkgSpec,
@@ -10378,6 +11904,18 @@ async function handleDaemonUpgrade(
     } catch (err) {
       logger.error({ err }, 'daemon.upgrade: failed to stage upgrade runner — cannot proceed');
       return;
+    }
+    const attemptLifecycle = detachAttemptLifecycle();
+    launched.wscriptChild?.on?.('error', () => {
+      attemptLifecycle.complete();
+    });
+    launched.wscriptChild?.on?.('exit', (code, signal) => {
+      if ((code !== 0 && code !== null) || signal !== null) {
+        attemptLifecycle.complete();
+      }
+    });
+    if (launched.resultFile) {
+      watchTerminalUpgradeResultFile(launched.resultFile, attemptLifecycle);
     }
     upgradeScriptSpawned = true;
     announceUpgrading();
@@ -10458,44 +11996,53 @@ async function handleDaemonUpgrade(
     nodeBin,
     nodeDir,
     stateDir: imcodesStateDir(),
+    launchAgentPath,
     restartCmd,
     cleanupAfterSec: CLEANUP_AFTER_SEC,
     ...(r2Tarball.ok ? { fallbackPkgSpec, expectedBytes: r2Tarball.expectedBytes } : {}),
     ...(legacyFallbackPrefix ? { npmPrefix: legacyFallbackPrefix } : {}),
   });
+  const attemptLifecycle = detachAttemptLifecycle();
+  child.on('error', () => {
+    attemptLifecycle.complete();
+  });
   child.on('exit', (code, signal) => {
-    if (code !== POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE) return;
-    let status = null;
     try {
-      status = parsePosixUpgradeFailureStatus(readFileSync(statusFile, 'utf8'));
-    } catch {
-      // The exit code is still authoritative even if the diagnostic marker
-      // could not be read (for example, the tmp directory was removed).
+      if (code === POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE) {
+        let status = null;
+        try {
+          status = parsePosixUpgradeFailureStatus(readFileSync(statusFile, 'utf8'));
+        } catch {
+          // The exit code is still authoritative even if the diagnostic marker
+          // could not be read (for example, the tmp directory was removed).
+        }
+        const diagnostic = {
+          targetVersion: targetVersion ?? DAEMON_UPGRADE_TARGET_LATEST,
+          log: logFile,
+          retryReason: status?.retryReason ?? 'unknown',
+          exitCode: status?.exitCode ?? code,
+          ...(signal ? { signal } : {}),
+          ...(status?.attempts !== undefined ? { attempts: status.attempts } : {}),
+        };
+        warnOncePerHour('daemon.upgrade.install_failed', diagnostic);
+        const blockedMessage = {
+          type: DAEMON_MSG.UPGRADE_BLOCKED,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED,
+          failureId: randomUUID(),
+          ...(upgradeId ? { upgradeId } : {}),
+          fromVersion: DAEMON_VERSION,
+          ...diagnostic,
+          ts: Date.now(),
+        } as const;
+        void getDefaultUpgradeBlockedOutbox()
+          .report(blockedMessage, (message) => serverLink?.trySend?.(message) ?? false)
+          .catch((err) => {
+            logger.warn({ err, failureId: blockedMessage.failureId }, 'daemon.upgrade: failed to persist install failure');
+          });
+      }
+    } finally {
+      attemptLifecycle.complete();
     }
-    const diagnostic = {
-      targetVersion: targetVersion ?? DAEMON_UPGRADE_TARGET_LATEST,
-      log: logFile,
-      retryReason: status?.retryReason ?? 'unknown',
-      exitCode: status?.exitCode ?? code,
-      ...(signal ? { signal } : {}),
-      ...(status?.attempts !== undefined ? { attempts: status.attempts } : {}),
-    };
-    warnOncePerHour('daemon.upgrade.install_failed', diagnostic);
-    const blockedMessage = {
-      type: DAEMON_MSG.UPGRADE_BLOCKED,
-      reason: DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED,
-      failureId: randomUUID(),
-      ...(upgradeId ? { upgradeId } : {}),
-      fromVersion: DAEMON_VERSION,
-      ...diagnostic,
-      ts: Date.now(),
-    } as const;
-    void getDefaultUpgradeBlockedOutbox()
-      .report(blockedMessage, (message) => serverLink?.trySend?.(message) ?? false)
-      .catch((err) => {
-        logger.warn({ err, failureId: blockedMessage.failureId }, 'daemon.upgrade: failed to persist install failure');
-      });
-    releaseUpgradeMemoryFreeze();
   });
   child.unref();
 
@@ -10505,6 +12052,9 @@ async function handleDaemonUpgrade(
   scheduleUpgradeMemoryFreezeRelease();
   } finally {
     if (!upgradeScriptSpawned) {
+      if (!upgradeHandoffUncertain) {
+        releaseUpgradeRdCommitFence();
+      }
       releaseUpgradeMemoryFreeze();
     }
   }
@@ -10538,12 +12088,19 @@ function extractAttachmentEntrySessionName(entry: unknown): string {
  * whole-server share participants have global download/read access to valid
  * registered uploads on that device regardless of `entry.sessionName`.
  */
+interface RegisteredUploadTarget {
+  realPath: string;
+  realUploadRoot: string;
+  lexicalUploadRoot: string;
+  preview: RegisteredUploadPreview;
+}
+
 async function resolveRegisteredUploadReadTarget(
   sessionName: string,
   rawPath: string,
   sharedActor?: unknown,
-): Promise<string | null> {
-  if (!sessionName) return null;
+): Promise<RegisteredUploadTarget | null> {
+  if (isNonServerSharedActor(sharedActor) && !sessionName) return null;
   const entry = lookupAttachment(rawPath);
   if (!entry || entry.source !== 'upload' || Date.now() > entry.expiresAt) return null;
 
@@ -10554,7 +12111,7 @@ async function resolveRegisteredUploadReadTarget(
 
   const uploadRoot = nodePath.resolve(imcodesStateDir(), 'uploads');
   const registeredPath = nodePath.resolve(entry.daemonPath);
-  if (registeredPath === uploadRoot || !isSameOrInsidePath(uploadRoot, registeredPath)) return null;
+  if (!isSafeRelativePathInsideUploadRoot(uploadRoot, registeredPath)) return null;
 
   try {
     const linkStats = await fsLstat(registeredPath);
@@ -10563,8 +12120,21 @@ async function resolveRegisteredUploadReadTarget(
       fsRealpath(uploadRoot),
       fsRealpath(registeredPath),
     ]);
-    if (!isSameOrInsidePath(realRoot, realTarget) || !isPathAllowed(realTarget)) return null;
-    return realTarget;
+    if (!isSafeRelativePathInsideUploadRoot(realRoot, realTarget) || !isPathAllowed(realTarget)) return null;
+    return {
+      realPath: realTarget,
+      realUploadRoot: realRoot,
+      lexicalUploadRoot: uploadRoot,
+      preview: {
+        uploadId: entry.id,
+        realPath: realTarget,
+        sessionName: entrySessionName || undefined,
+        device: linkStats.dev,
+        inode: linkStats.ino,
+        size: linkStats.size,
+        mtimeMs: linkStats.mtimeMs,
+      },
+    };
   } catch {
     return null;
   }
@@ -10576,7 +12146,16 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
   inProjectError: string;
   isChatFileReference: boolean;
 }): Promise<
-  | { ok: true; realPath: string; attemptedLocations?: string[]; matchCount?: number }
+  | {
+      ok: true;
+      realPath: string;
+      attemptedLocations?: string[];
+      matchCount?: number;
+      registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
+      uploadRoot?: string;
+      lexicalUploadRoot?: string;
+    }
   | { ok: false; error: string; attemptedLocations?: string[] }
 > {
   const hasExplicitAllowedRoot = typeof input.cmd.allowedRoot === 'string' && input.cmd.allowedRoot.trim().length > 0;
@@ -10596,7 +12175,15 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
     input.cmd.sharedActor,
   );
   if (registeredUpload) {
-    return { ok: true, realPath: registeredUpload, matchCount: 1 };
+    return {
+      ok: true,
+      realPath: registeredUpload.realPath,
+      matchCount: 1,
+      registeredUpload: true,
+      registeredUploadPreview: registeredUpload.preview,
+      uploadRoot: registeredUpload.realUploadRoot,
+      lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
+    };
   }
   const published = await resolveAssistantPublishedReadTarget(sessionName, input.rawPath);
   if (!published.granted) {
@@ -10614,11 +12201,45 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
         }
       : { ok: false, error: input.inProjectError };
   }
+  const uploadRoot = nodePath.resolve(imcodesStateDir(), 'uploads');
+  const registeredPublishedUpload = await resolveRegisteredUploadReadTarget(
+    sessionName,
+    published.resolution.realPath,
+    input.cmd.sharedActor,
+  );
+  let authorizedUploadRoots: { uploadRoot: string; lexicalUploadRoot: string } | undefined = registeredPublishedUpload
+    ? {
+        uploadRoot: registeredPublishedUpload.realUploadRoot,
+        lexicalUploadRoot: registeredPublishedUpload.lexicalUploadRoot,
+      }
+    : undefined;
+  if (!authorizedUploadRoots) {
+    try {
+      const [realUploadRoot, realPublished] = await Promise.all([
+        fsRealpath(uploadRoot),
+        fsRealpath(published.resolution.realPath),
+      ]);
+      const linkStats = await fsLstat(published.resolution.realPath);
+      if (
+        !linkStats.isSymbolicLink()
+        && linkStats.isFile()
+        && isSafeRelativePathInsideUploadRoot(realUploadRoot, realPublished)
+      ) {
+        authorizedUploadRoots = { uploadRoot: realUploadRoot, lexicalUploadRoot: uploadRoot };
+      }
+    } catch { /* ignore */ }
+  }
   return {
     ok: true,
     realPath: published.resolution.realPath,
     attemptedLocations: published.resolution.attemptedLocations,
     matchCount: published.resolution.matchCount,
+    ...(registeredPublishedUpload ? { registeredUploadPreview: registeredPublishedUpload.preview } : {}),
+    ...(authorizedUploadRoots ? {
+      registeredUpload: true,
+      uploadRoot: authorizedUploadRoots.uploadRoot,
+      lexicalUploadRoot: authorizedUploadRoots.lexicalUploadRoot,
+    } : {}),
   };
 }
 
@@ -10702,7 +12323,16 @@ async function resolveUnconfinedSessionReadTarget(input: {
   rawPath: string;
   isChatFileReference: boolean;
 }): Promise<
-  | { ok: true; realPath: string; attemptedLocations?: string[]; matchCount?: number }
+  | {
+      ok: true;
+      realPath: string;
+      attemptedLocations?: string[];
+      matchCount?: number;
+      registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
+      uploadRoot?: string;
+      lexicalUploadRoot?: string;
+    }
   | { ok: false; error: string; attemptedLocations?: string[] }
 > {
   const normalizedRef = input.isChatFileReference
@@ -10724,7 +12354,15 @@ async function resolveUnconfinedSessionReadTarget(input: {
       input.cmd.sharedActor,
     );
     if (registeredUpload) {
-      return { ok: true, realPath: registeredUpload, matchCount: 1 };
+      return {
+        ok: true,
+        realPath: registeredUpload.realPath,
+        matchCount: 1,
+        registeredUpload: true,
+        registeredUploadPreview: registeredUpload.preview,
+        uploadRoot: registeredUpload.realUploadRoot,
+        lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
+      };
     }
   }
 
@@ -10856,6 +12494,122 @@ async function resolveFsSessionRoot(cmd: Record<string, unknown>): Promise<
   }
 
   return { ok: true, realRoot: sessionRealRoot };
+}
+
+function getParticipantPrivacyCheckOpts(sessionRealRoot?: string): { cwd: string } {
+  return { cwd: sessionRealRoot ?? process.cwd() };
+}
+
+async function canonicalizePathForParticipantCheck(rawPath: string, baseCwd = process.cwd()): Promise<string> {
+  const expanded = rawPath.startsWith('~') ? rawPath.replace(/^~/, homedir()) : rawPath;
+  const resolved = nodePath.resolve(baseCwd, expanded);
+  try {
+    return await fsRealpath(resolved);
+  } catch {
+    let probe = nodePath.dirname(resolved);
+    const suffixParts: string[] = [nodePath.basename(resolved)];
+    while (true) {
+      try {
+        const realParent = await fsRealpath(probe);
+        return nodePath.join(realParent, ...suffixParts);
+      } catch {
+        const parent = nodePath.dirname(probe);
+        if (parent === probe) return resolved;
+        suffixParts.unshift(nodePath.basename(probe));
+        probe = parent;
+      }
+    }
+  }
+}
+
+function sendFileUploadError(serverLink: ServerLink, uploadId: unknown, error: string): void {
+  try {
+    serverLink.send({
+      type: 'file.upload_error',
+      uploadId,
+      error,
+    });
+  } catch { /* ignore */ }
+}
+
+async function handleValidatedFileUpload(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  executor: (cmd: Record<string, unknown>, serverLink: ServerLink) => Promise<void>,
+): Promise<void> {
+  const hasExplicitAllowedRoot = typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim().length > 0;
+  const destDir = typeof cmd.destinationDirectory === 'string' ? cmd.destinationDirectory : '';
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
+  const confinedDestination = hasExplicitAllowedRoot || (destDir.length > 0 && isNonServerSharedActor(cmd.sharedActor));
+  const sessionRoot = confinedDestination
+    ? await resolveFsSessionRoot(cmd)
+    : { ok: true as const, realRoot: undefined, allowedRootIsFile: undefined };
+  const confinedBaseDir = confinedDestination && sessionRoot.ok && sessionRoot.realRoot
+    ? (sessionRoot.allowedRootIsFile ? nodePath.dirname(sessionRoot.realRoot) : sessionRoot.realRoot)
+    : undefined;
+
+  if (isParticipant) {
+    const checkCwd = confinedBaseDir ?? process.cwd();
+    if (await isParticipantUploadDestinationSensitive({
+      destinationDirectory: destDir,
+      originalName: cmd.originalName,
+      sanitizedName: cmd.sanitizedName,
+      cwd: checkCwd,
+    })) {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
+      return;
+    }
+  }
+
+  let forwardCmd = cmd;
+  if (confinedDestination) {
+    if (!sessionRoot.ok || !sessionRoot.realRoot || !confinedBaseDir || !destDir) {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+      return;
+    }
+    try {
+      const rawExpanded = destDir.startsWith('~') ? destDir.replace(/^~/, homedir()) : destDir;
+      const resolvedDest = nodePath.resolve(confinedBaseDir, rawExpanded);
+      const linkStats = await fsLstat(resolvedDest);
+      if (linkStats.isSymbolicLink() || !linkStats.isDirectory()) {
+        sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+        return;
+      }
+      const realDest = await fsRealpath(resolvedDest);
+      if (!isPathAllowed(realDest)) {
+        sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+        return;
+      }
+      if (sessionRoot.allowedRootIsFile) {
+        const targetBase = nodePath.basename(sessionRoot.realRoot);
+        const targetDir = nodePath.dirname(sessionRoot.realRoot);
+        const candidates = getUploadTargetFilenameCandidates({
+          originalName: cmd.originalName,
+          sanitizedName: cmd.sanitizedName,
+        });
+        const allCandidatesAllowed = candidates.length > 0 && candidates.every((fileName) => {
+          const isAllowedStage = realDest === targetDir
+            && fileName.startsWith('.oo-stage-')
+            && fileName.endsWith(`-${targetBase}`);
+          const isExactFileTarget = realDest === targetDir && fileName === targetBase;
+          return isAllowedStage || isExactFileTarget;
+        });
+        if (!allCandidatesAllowed) {
+          sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+          return;
+        }
+      } else if (!isSameOrInsidePath(sessionRoot.realRoot, realDest)) {
+        sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+        return;
+      }
+      forwardCmd = { ...cmd, destinationDirectory: realDest };
+    } catch {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+      return;
+    }
+  }
+
+  await executor(forwardCmd, serverLink);
 }
 
 // ── P2P cancel/status handlers ────────────────────────────────────────────
@@ -11118,6 +12872,7 @@ async function handleFileSearch(cmd: Record<string, unknown>, serverLink: Server
   const projectDir = cmd.projectDir as string | undefined;
   const requestId = cmd.requestId as string | undefined;
   if (!requestId || !projectDir) return;
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   try {
     const sessionRoot = await resolveFsSessionRoot(cmd);
@@ -11129,13 +12884,30 @@ async function handleFileSearch(cmd: Record<string, unknown>, serverLink: Server
       try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
       return;
     }
+    if (isParticipant && projectDir !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(projectDir, getParticipantPrivacyCheckOpts())) {
+      try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
     const searchRoot = projectDir === FS_SESSION_ROOT_PATH ? sessionRoot.realRoot! : projectDir;
     const canonical = await resolveCanonical(searchRoot, 'strict');
     if (!canonical || (sessionRoot.realRoot && !isSameOrInsidePath(sessionRoot.realRoot, canonical.realPath))) {
       try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
       return;
     }
-    const allPaths = (await getFileSearchSnapshot(canonical.realPath)).paths;
+    if (isParticipant && await isParticipantSensitiveRealPath(canonical.realPath, getParticipantPrivacyCheckOpts())) {
+      try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
+    const snapshotPaths = (await getFileSearchSnapshot(canonical.realPath)).paths;
+    const canonicalUploadRoot = isParticipant ? await resolveCanonicalUploadStorageRoot() : null;
+    const allPaths = isParticipant
+      ? snapshotPaths.filter((p) => {
+          const candidateAbs = nodePath.resolve(canonical.realPath, p);
+          return !isParticipantSensitivePath(p)
+            && !isParticipantSensitivePath(candidateAbs)
+            && (!canonicalUploadRoot || !isSameOrInsideNormalizedRoot(canonicalUploadRoot, candidateAbs));
+        })
+      : snapshotPaths;
 
     let top: string[];
     if (!query) {
@@ -11304,11 +13076,17 @@ async function mapWithConcurrency<T, U>(
   return results;
 }
 
-function getFsListCacheKey(realPath: string, includeFiles: boolean, includeMetadata: boolean, allowDownloadHandles: boolean): string {
+function getFsListCacheKey(
+  realPath: string,
+  includeFiles: boolean,
+  includeMetadata: boolean,
+  allowDownloadHandles: boolean,
+  includeSymlinkNames = false,
+): string {
   const metadataMode = includeMetadata
     ? (allowDownloadHandles ? 'meta' : 'meta-no-downloads')
     : 'plain';
-  return `${realPath}::${includeFiles ? 'files' : 'dirs'}::${metadataMode}`;
+  return `${realPath}::${includeFiles ? 'files' : 'dirs'}${includeSymlinkNames ? '+symlinks' : ''}::${metadataMode}`;
 }
 
 function shouldAttachOpenSpecTaskStats(realPath: string, includeOpenSpecTaskStats: boolean): boolean {
@@ -11424,14 +13202,22 @@ function fsGitStatusWorkerQueueDepth(): number {
   }
 }
 
-async function loadFsListSnapshot(real: string, includeFiles: boolean, includeMetadata: boolean, allowDownloadHandles: boolean): Promise<FsLsSnapshot> {
+async function loadFsListSnapshot(
+  real: string,
+  includeFiles: boolean,
+  includeMetadata: boolean,
+  allowDownloadHandles: boolean,
+  includeSymlinkNames = false,
+): Promise<FsLsSnapshot> {
+  const workerInput = {
+    realPath: real,
+    includeFiles,
+    includeMetadata,
+    ...(includeSymlinkNames ? { includeSymlinkNames: true } : {}),
+  };
   const snapshot = shouldUseFsListWorkerPool()
-    ? await getDefaultFsListWorkerPool().dispatch({
-      realPath: real,
-      includeFiles,
-      includeMetadata,
-    })
-    : await scanFsListSnapshot({ realPath: real, includeFiles, includeMetadata });
+    ? await getDefaultFsListWorkerPool().dispatch(workerInput)
+    : await scanFsListSnapshot(workerInput);
 
   const entries: Array<Record<string, unknown>> = snapshot.entries.map((entry) => ({ ...entry }));
   if (includeMetadata && allowDownloadHandles) {
@@ -11452,10 +13238,16 @@ async function loadFsListSnapshot(real: string, includeFiles: boolean, includeMe
   };
 }
 
-async function getFsListSnapshot(real: string, includeFiles: boolean, includeMetadata: boolean, allowDownloadHandles: boolean): Promise<FsLsSnapshot> {
+async function getFsListSnapshot(
+  real: string,
+  includeFiles: boolean,
+  includeMetadata: boolean,
+  allowDownloadHandles: boolean,
+  includeSymlinkNames = false,
+): Promise<FsLsSnapshot> {
   sweepExpiredCache(fsListCache);
   const dirSignature = await safeStatSignature(real);
-  const cacheKey = getFsListCacheKey(real, includeFiles, includeMetadata, allowDownloadHandles);
+  const cacheKey = getFsListCacheKey(real, includeFiles, includeMetadata, allowDownloadHandles, includeSymlinkNames);
   const cached = getCachedFsListSnapshot(cacheKey, dirSignature, false);
   if (cached) {
     recordFsWorkerMetric({
@@ -11495,7 +13287,7 @@ async function getFsListSnapshot(real: string, includeFiles: boolean, includeMet
 
   const workerStartedAt = Date.now();
   const queueDepthAtDispatch = fsListWorkerQueueDepth();
-  const promise = loadFsListSnapshot(real, includeFiles, includeMetadata, allowDownloadHandles)
+  const promise = loadFsListSnapshot(real, includeFiles, includeMetadata, allowDownloadHandles, includeSymlinkNames)
     .then(async (value) => {
       const currentSignature = await safeStatSignature(real);
       if (
@@ -11567,18 +13359,22 @@ function invalidateFsListCachesForPath(targetPath: string): void {
   const realTarget = normalizeFsPath(targetPath);
   bumpResourceGeneration(fsListGenerations, realTarget);
   for (const includeFiles of [false, true]) {
-    fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, false, true));
-    fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, true, true));
-    fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, true, false));
+    for (const includeSymlinkNames of [false, true]) {
+      fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, false, true, includeSymlinkNames));
+      fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, true, true, includeSymlinkNames));
+      fsListCache.delete(getFsListCacheKey(realTarget, includeFiles, true, false, includeSymlinkNames));
+    }
   }
 
   const parent = nodePath.dirname(realTarget);
   if (parent !== realTarget) {
     bumpResourceGeneration(fsListGenerations, parent);
     for (const includeFiles of [false, true]) {
-      fsListCache.delete(getFsListCacheKey(parent, includeFiles, false, true));
-      fsListCache.delete(getFsListCacheKey(parent, includeFiles, true, true));
-      fsListCache.delete(getFsListCacheKey(parent, includeFiles, true, false));
+      for (const includeSymlinkNames of [false, true]) {
+        fsListCache.delete(getFsListCacheKey(parent, includeFiles, false, true, includeSymlinkNames));
+        fsListCache.delete(getFsListCacheKey(parent, includeFiles, true, true, includeSymlinkNames));
+        fsListCache.delete(getFsListCacheKey(parent, includeFiles, true, false, includeSymlinkNames));
+      }
     }
   }
 }
@@ -11589,7 +13385,9 @@ async function handleFsList(cmd: Record<string, unknown>, serverLink: ServerLink
   const includeFiles = cmd.includeFiles === true;
   const includeMetadata = cmd.includeMetadata === true;
   const includeOpenSpecTaskStats = cmd.includeOpenSpecTaskStats === true;
+  const includeSymlinkNames = cmd.includeSymlinkNames === true;
   if (!rawPath || !requestId) return;
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
@@ -11608,6 +13406,10 @@ async function handleFsList(cmd: Record<string, unknown>, serverLink: ServerLink
     try { serverLink.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
     return;
   }
+  if (isParticipant && !isDrivesSentinel && rawPath !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(rawPath, getParticipantPrivacyCheckOpts())) {
+    try { serverLink.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+    return;
+  }
   const expanded = rawPath === FS_SESSION_ROOT_PATH
     ? sessionRoot.realRoot!
     : isDrivesSentinel
@@ -11623,7 +13425,7 @@ async function handleFsList(cmd: Record<string, unknown>, serverLink: ServerLink
   });
 
   try {
-    await Promise.race([handleFsListInner(resolved, rawPath, requestId, includeFiles, includeMetadata, includeOpenSpecTaskStats, requestContext, sessionRoot.realRoot), deadline]);
+    await Promise.race([handleFsListInner(resolved, rawPath, requestId, includeFiles, includeMetadata, includeOpenSpecTaskStats, includeSymlinkNames, requestContext, sessionRoot.realRoot, isParticipant), deadline]);
   } catch (err) {
     const msg = fsListErrorCode(err);
     if (msg === FS_GENERIC_ERROR_CODES.FS_LIST_TIMEOUT || msg === FS_GENERIC_ERROR_CODES.FS_LIST_WORKER_TIMEOUT) {
@@ -11647,8 +13449,10 @@ async function handleFsListInner(
   includeFiles: boolean,
   includeMetadata: boolean,
   includeOpenSpecTaskStats: boolean,
+  includeSymlinkNames: boolean,
   requestContext: FsListRequestContext,
   sessionRealRoot?: string,
+  isParticipant = false,
 ): Promise<void> {
   // Windows drive picker — only triggered by the explicit `:drives:` path,
   // NOT by `~` (which always means the user's home directory on every OS).
@@ -11681,10 +13485,21 @@ async function handleFsListInner(
     requestContext.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH });
     return;
   }
+  if (isParticipant && await isParticipantSensitiveRealPath(canonical.realPath, getParticipantPrivacyCheckOpts())) {
+    requestContext.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+    return;
+  }
 
-  const snapshot = await getFsListSnapshot(canonical.realPath, includeFiles, includeMetadata, !canonical.usedFallback);
+  const effectiveIncludeSymlinkNames = includeSymlinkNames && !sessionRealRoot && !includeMetadata;
+  const snapshot = await getFsListSnapshot(
+    canonical.realPath,
+    includeFiles,
+    includeMetadata,
+    !canonical.usedFallback && !effectiveIncludeSymlinkNames,
+    effectiveIncludeSymlinkNames,
+  );
   let visibleEntries = snapshot.entries;
-  if (sessionRealRoot) {
+  if (sessionRealRoot || isParticipant) {
     const filtered: Array<Record<string, unknown>> = [];
     for (const entry of visibleEntries) {
       const candidatePath = typeof entry.path === 'string' && entry.path
@@ -11693,14 +13508,21 @@ async function handleFsListInner(
           ? nodePath.join(canonical.realPath, entry.name)
           : '';
       if (!candidatePath) continue;
+      if (isParticipant && isParticipantSensitivePath(candidatePath)) {
+        continue;
+      }
       try {
         const realCandidate = await fsRealpath(candidatePath);
-        if (!isPathAllowed(realCandidate) || !isSameOrInsidePath(sessionRealRoot, realCandidate)) {
-          continue;
-        }
+        if (!isPathAllowed(realCandidate)) continue;
+        if (sessionRealRoot && !isSameOrInsidePath(sessionRealRoot, realCandidate)) continue;
+        if (isParticipant && await isParticipantSensitiveRealPath(realCandidate, getParticipantPrivacyCheckOpts())) continue;
         filtered.push(entry);
       } catch {
-        // Broken symlink or inaccessible entry inside scoped root — omit
+        // Broken symlink or inaccessible entry inside scoped root — omit for scoped roots;
+        // for unconfined participant browse, keep regular entries only if non-sensitive.
+        if (!sessionRealRoot && isParticipant && !(await isParticipantSensitiveRealPath(candidatePath, getParticipantPrivacyCheckOpts()))) {
+          filtered.push(entry);
+        }
       }
     }
     visibleEntries = filtered;
@@ -11712,10 +13534,19 @@ async function handleFsListInner(
   requestContext.send({ type: 'fs.ls_response', requestId, path: rawPath, resolvedPath: snapshot.resolvedPath, status: 'ok', entries });
 }
 
+function isDirectUploadDirFileCandidate(rawPath: string): boolean {
+  const expanded = rawPath.startsWith('~') ? rawPath.replace(/^~/, homedir()) : rawPath;
+  if (expanded.replace(/\\/g, '/').split('/').includes('..')) return false;
+  const resolved = nodePath.resolve(expanded);
+  const uploadRoot = nodePath.resolve(imcodesStateDir(), 'uploads');
+  return isSafeRelativePathInsideUploadRoot(uploadRoot, resolved);
+}
+
 async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const rawPath = typeof cmd.path === 'string' ? cmd.path : '';
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : '';
   if (!rawPath || !requestId) return;
+  const isParticipant = isSharedRestrictedReadActor(cmd.sharedActor);
   const hasExplicitAllowedRoot = typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim().length > 0;
   const confinedToSessionRoot = isNonServerSharedActor(cmd.sharedActor) || hasExplicitAllowedRoot;
   const sessionRoot = await resolveFsSessionRoot(cmd);
@@ -11724,21 +13555,167 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
     return;
   }
   const isChatFileReference = cmd.chatFileReference === true;
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.ok ? sessionRoot.realRoot : undefined);
+  const isSafeAuthorizedUploadPath = (candidate: string, allowedRoots: readonly string[]): boolean => {
+    if (candidate.replace(/\\/g, '/').split('/').includes('..')) return false;
+    const expanded = candidate.startsWith('~') ? candidate.replace(/^~/, homedir()) : candidate;
+    const resolved = nodePath.resolve(expanded);
+    if (isParticipantSensitivePath(nodePath.basename(resolved))) return false;
+    return allowedRoots.some((rawRoot) => Boolean(rawRoot) && isSafeRelativePathInsideUploadRoot(rawRoot, resolved));
+  };
+  const hasRawSensitiveSegment = (candidate: string): boolean => {
+    if (isParticipantSensitivePath(candidate, cwdOpts)) return true;
+    for (const seg of candidate.replace(/\\/g, '/').split('/')) {
+      if (seg && seg !== '.' && seg !== '..' && isParticipantSensitivePath(seg)) return true;
+    }
+    return false;
+  };
   const sendReadResult = (
     realPath: string,
-    metadata?: { attemptedLocations?: string[]; matchCount?: number },
+    metadata?: {
+      attemptedLocations?: string[];
+      matchCount?: number;
+      registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
+      uploadRoot?: string;
+      lexicalUploadRoot?: string;
+    },
   ) => {
-    if (!isChatFileReference) {
-      getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send(message));
+    const defaultUploadRoot = nodePath.resolve(imcodesStateDir(), 'uploads');
+    const canonicalUploadRoots = metadata?.uploadRoot ? [metadata.uploadRoot] : [defaultUploadRoot];
+    const requestedUploadRoots = Array.from(new Set([
+      ...canonicalUploadRoots,
+      ...(metadata?.lexicalUploadRoot ? [metadata.lexicalUploadRoot] : []),
+      defaultUploadRoot,
+    ]));
+    const allowExactRegisteredUpload = Boolean(
+      metadata?.registeredUpload
+      && !hasExplicitAllowedRoot
+      && isSafeAuthorizedUploadPath(realPath, canonicalUploadRoots)
+      && (
+        (!hasRawSensitiveSegment(rawPath) && !rawPath.replace(/\\/g, '/').split('/').includes('..'))
+        || isSafeAuthorizedUploadPath(rawPath, requestedUploadRoots)
+      ),
+    );
+    if (
+      isParticipant
+      && !allowExactRegisteredUpload
+      && (hasRawSensitiveSegment(rawPath) || isParticipantSensitivePath(realPath, cwdOpts))
+    ) {
+      try {
+        serverLink.send({
+          type: 'fs.read_response',
+          requestId,
+          path: rawPath,
+          status: 'error',
+          error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+      } catch { /* ignore */ }
       return;
     }
-    getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send({
-      ...message,
-      path: rawPath,
-      resolvedPath: realPath,
-      ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
-      resolutionMatchCount: metadata?.matchCount ?? 1,
-    }));
+    const deliverResolvedRead = async () => {
+      // An uploads directory may be redirected to a separate volume. The
+      // registered-upload exception must not depend on its lexical .imcodes name.
+      if (isParticipant && !allowExactRegisteredUpload && (await isParticipantSensitiveRealPath(realPath, cwdOpts) || await isInsideCanonicalUploadRoot(realPath))) {
+        serverLink.send({
+          type: 'fs.read_response', requestId, path: rawPath, status: 'error',
+          error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+        return;
+      }
+      const requestedMaxBytes =
+        typeof cmd.maxBytes === 'number' && Number.isFinite(cmd.maxBytes) && cmd.maxBytes > 0
+          ? cmd.maxBytes
+          : null;
+      if (cmd.statOnly === true || requestedMaxBytes !== null) {
+        try {
+          const st = await fsStat(realPath);
+          if (typeof st.isFile === 'function' && !st.isFile()) {
+            serverLink.send({ type: 'fs.read_response', requestId, path: rawPath, status: 'error', error: 'ENOENT' });
+            return;
+          }
+          if (requestedMaxBytes !== null && st.size > requestedMaxBytes) {
+            serverLink.send({
+              type: 'fs.read_response',
+              requestId,
+              path: rawPath,
+              status: 'error',
+              error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
+              size: st.size,
+              mtime: st.mtimeMs,
+            });
+            return;
+          }
+          if (cmd.statOnly === true) {
+            let sha256: string | undefined;
+            if (cmd.includeSha256 === true) {
+              const hashMaxBytes = requestedMaxBytes ?? 50 * 1024 * 1024;
+              if (st.size > hashMaxBytes) {
+                serverLink.send({
+                  type: 'fs.read_response',
+                  requestId,
+                  path: rawPath,
+                  status: 'error',
+                  error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
+                  size: st.size,
+                  mtime: st.mtimeMs,
+                });
+                return;
+              }
+              sha256 = await new Promise<string>((resolve, reject) => {
+                const hasher = createHash('sha256');
+                let seenBytes = 0;
+                const stream = createReadStream(realPath);
+                stream.on('data', (chunk) => {
+                  seenBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+                  if (seenBytes > hashMaxBytes) {
+                    stream.destroy(new Error(FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE));
+                    return;
+                  }
+                  hasher.update(chunk);
+                });
+                stream.on('end', () => resolve(hasher.digest('hex')));
+                stream.on('error', reject);
+              });
+            }
+            serverLink.send({
+              type: 'fs.read_response',
+              requestId,
+              path: rawPath,
+              status: 'ok',
+              size: st.size,
+              mtime: st.mtimeMs,
+              ...(sha256 ? { sha256 } : {}),
+              ...(typeof st.dev === 'number' ? { dev: st.dev } : {}),
+              ...(typeof st.ino === 'number' ? { ino: st.ino } : {}),
+              ...(isChatFileReference ? { resolvedPath: realPath } : {}),
+            });
+            return;
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          serverLink.send({
+            type: 'fs.read_response',
+            requestId,
+            path: rawPath,
+            status: 'error',
+            error: code === 'ENOENT' ? 'ENOENT' : 'fs_stat_failed',
+          });
+          return;
+        }
+      }
+      const previewUpload = allowExactRegisteredUpload ? metadata?.registeredUploadPreview : undefined;
+      const send = (message: FsReadResponse) => serverLink.send(isChatFileReference ? {
+        ...message,
+        path: rawPath,
+        resolvedPath: realPath,
+        ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
+        resolutionMatchCount: metadata?.matchCount ?? 1,
+      } : message);
+      if (previewUpload) getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload);
+      else getDefaultPreviewReadCoordinator().handle(realPath, requestId, send);
+    };
+    void deliverResolvedRead();
   };
 
   if (confinedToSessionRoot && sessionRoot.ok && sessionRoot.realRoot) {
@@ -11757,16 +13734,28 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       sendReadResult(outOfRoot.realPath, {
         attemptedLocations: outOfRoot.attemptedLocations,
         matchCount: outOfRoot.matchCount,
+        registeredUpload: outOfRoot.registeredUpload,
+        registeredUploadPreview: outOfRoot.registeredUploadPreview,
+        uploadRoot: outOfRoot.uploadRoot,
+        lexicalUploadRoot: outOfRoot.lexicalUploadRoot,
       });
       return;
     }
+    const errorCode = isParticipant
+      && !isDirectUploadDirFileCandidate(rawPath)
+      && (
+        await isParticipantSensitiveRealPath(rawPath, getParticipantPrivacyCheckOpts())
+        || await isParticipantSensitiveRealPath(rawPath, cwdOpts)
+      )
+      ? FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN
+      : outOfRoot.error;
     try {
       serverLink.send({
         type: 'fs.read_response',
         requestId,
         path: rawPath,
         status: 'error',
-        error: outOfRoot.error,
+        error: errorCode,
         ...(outOfRoot.attemptedLocations ? { attemptedLocations: outOfRoot.attemptedLocations } : {}),
       });
     } catch { /* ignore */ }
@@ -11785,23 +13774,61 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       sendReadResult(resolvedTarget.realPath, {
         attemptedLocations: resolvedTarget.attemptedLocations,
         matchCount: resolvedTarget.matchCount,
+        registeredUpload: resolvedTarget.registeredUpload,
+        registeredUploadPreview: resolvedTarget.registeredUploadPreview,
+        uploadRoot: resolvedTarget.uploadRoot,
+        lexicalUploadRoot: resolvedTarget.lexicalUploadRoot,
       });
       return;
     }
+    const errorCode = isParticipant
+      && !isDirectUploadDirFileCandidate(rawPath)
+      && await isParticipantSensitiveRealPath(rawPath, cwdOpts)
+      ? FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN
+      : resolvedTarget.error;
     try {
       serverLink.send({
         type: 'fs.read_response',
         requestId,
         path: rawPath,
         status: 'error',
-        error: resolvedTarget.error,
+        error: errorCode,
         ...(resolvedTarget.attemptedLocations ? { attemptedLocations: resolvedTarget.attemptedLocations } : {}),
       });
     } catch { /* ignore */ }
     return;
   }
 
-  getDefaultPreviewReadCoordinator().handle(rawPath, requestId, (message) => serverLink.send(message));
+  if (isParticipant) {
+    const registeredUpload = !hasExplicitAllowedRoot
+      ? await resolveRegisteredUploadReadTarget('', rawPath, cmd.sharedActor)
+      : null;
+    if (registeredUpload) {
+      sendReadResult(registeredUpload.realPath, {
+        matchCount: 1,
+        registeredUpload: true,
+        registeredUploadPreview: registeredUpload.preview,
+        uploadRoot: registeredUpload.realUploadRoot,
+        lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
+      });
+      return;
+    }
+    if (await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+      try {
+        serverLink.send({
+          type: 'fs.read_response',
+          requestId,
+          path: rawPath,
+          status: 'error',
+          error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+      } catch { /* ignore */ }
+      return;
+    }
+  }
+
+  const canonicalReadPath = await canonicalizePathForParticipantCheck(rawPath, cwdOpts.cwd);
+  sendReadResult(canonicalReadPath);
 }
 
 type GitStatusFile = { path: string; code: string; additions?: number; deletions?: number };
@@ -12564,10 +14591,16 @@ async function handleFsGitStatus(cmd: Record<string, unknown>, serverLink: Serve
   const summaryOnly = cmd.summaryOnly === true;
   const includeStats = !summaryOnly && cmd.includeStats === true;
   if (!rawPath || !requestId) return;
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
     try { serverLink.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', files: [], error: sessionRoot.error }); } catch { /* ignore */ }
+    return;
+  }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+    try { serverLink.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', files: [], error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
@@ -12581,7 +14614,7 @@ async function handleFsGitStatus(cmd: Record<string, unknown>, serverLink: Serve
     deadlineTimer.unref?.();
   });
   try {
-    await Promise.race([handleFsGitStatusInner(resolved, rawPath, requestId, includeStats, summaryOnly, requestContext, sessionRoot.realRoot), deadline]);
+    await Promise.race([handleFsGitStatusInner(resolved, rawPath, requestId, includeStats, summaryOnly, requestContext, sessionRoot.realRoot, isParticipant), deadline]);
   } catch (err) {
     const msg = fsGitStatusErrorCode(err);
     if (msg === FS_GENERIC_ERROR_CODES.FS_LIST_WORKER_TIMEOUT) {
@@ -12604,21 +14637,35 @@ async function handleFsGitStatusInner(
   summaryOnly: boolean,
   requestContext: FsListRequestContext,
   sessionRealRoot?: string,
+  isParticipant = false,
 ): Promise<void> {
   const real = await fsRealpath(resolved);
+  if (isParticipant && await isParticipantSensitiveRealPath(real, getParticipantPrivacyCheckOpts())) {
+    requestContext.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+    return;
+  }
   const allowed = isPathAllowed(real) && (!sessionRealRoot || isSameOrInsidePath(sessionRealRoot, real));
   if (!allowed) {
     requestContext.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.FORBIDDEN_PATH });
     return;
   }
   const snapshot = await getRepoGitStatusResponseSnapshot(real, includeStats, summaryOnly);
+  const canonicalUploadRoot = isParticipant ? await resolveCanonicalUploadStorageRoot() : null;
+  const visibleFiles = isParticipant
+    ? (snapshot?.files ?? []).filter((f) => {
+        const absFile = nodePath.resolve(real, f.path);
+        return !isParticipantSensitivePath(f.path)
+          && !isParticipantSensitivePath(absFile)
+          && (!canonicalUploadRoot || !isSameOrInsideNormalizedRoot(canonicalUploadRoot, absFile));
+      })
+    : (snapshot?.files ?? []);
   requestContext.send({
     type: 'fs.git_status_response',
     requestId,
     path: rawPath,
     resolvedPath: real,
     status: 'ok',
-    files: snapshot?.files ?? [],
+    files: visibleFiles,
     ...(snapshot?.totalCount !== undefined ? { totalCount: snapshot.totalCount } : {}),
     ...(snapshot?.truncated !== undefined ? { truncated: snapshot.truncated } : {}),
   });
@@ -12629,10 +14676,16 @@ async function handleFsGitDiff(cmd: Record<string, unknown>, serverLink: ServerL
   const rawPath = cmd.path as string | undefined;
   const requestId = cmd.requestId as string | undefined;
   if (!rawPath || !requestId) return;
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
     try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
+    return;
+  }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+    try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
@@ -12657,6 +14710,10 @@ async function handleFsGitDiff(cmd: Record<string, unknown>, serverLink: ServerL
       try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
       return;
     }
+    if (isParticipant && await isParticipantSensitiveRealPath(allowedProbe, cwdOpts)) {
+      try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
     const snapshot = await getFileGitDiffSnapshot(resolved);
     const diff = snapshot?.diff ?? '';
     // Untracked files: no diff (nothing meaningful to compare against)
@@ -12671,10 +14728,16 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
   const rawPath = cmd.path as string | undefined;
   const requestId = cmd.requestId as string | undefined;
   if (!rawPath || !requestId) return;
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok || sessionRoot.allowedRootIsFile) {
     try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: sessionRoot.ok ? FS_READ_ERROR_CODES.FORBIDDEN_PATH : sessionRoot.error }); } catch { /* ignore */ }
+    return;
+  }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+    try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
@@ -12685,6 +14748,10 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
   const parent = nodePath.dirname(resolved);
   try {
     const realParent = await fsRealpath(parent);
+    if (isParticipant && await isParticipantSensitiveRealPath(nodePath.join(realParent, nodePath.basename(resolved)), cwdOpts)) {
+      try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
     const allowed = isPathAllowed(realParent)
       && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
     if (!allowed) {
@@ -12712,6 +14779,28 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
   }
 }
 
+/** Per-path serialization queue coordinating daemon fs.write, fs.rename, and fs.delete on target paths. */
+async function canonicalMutationLockKey(rawPath: string): Promise<string> {
+  const expanded = rawPath.startsWith('~') ? rawPath.replace(/^~/, homedir()) : rawPath;
+  const resolved = nodePath.resolve(expanded);
+  let probe = resolved;
+  const suffixParts: string[] = [];
+  while (true) {
+    try {
+      const real = await fsRealpath(probe);
+      if (typeof real === 'string' && real.length > 0) {
+        return suffixParts.length > 0 ? nodePath.join(real, ...suffixParts) : real;
+      }
+    } catch {
+      // fall through to nearest existing ancestor
+    }
+    const parent = nodePath.dirname(probe);
+    if (parent === probe) return resolved;
+    suffixParts.unshift(nodePath.basename(probe));
+    probe = parent;
+  }
+}
+
 /** fs.write — write a file (with optional mtime conflict detection) */
 function getFsWriteErrorCode(err: unknown): string {
   const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
@@ -12733,12 +14822,22 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
   }
 
   const expectedMtime = typeof cmd.expectedMtime === 'number' ? cmd.expectedMtime : undefined;
+  const expectedSize = typeof cmd.expectedSize === 'number' ? cmd.expectedSize : undefined;
+  const expectedDev = typeof cmd.expectedDev === 'number' ? cmd.expectedDev : undefined;
+  const expectedIno = typeof cmd.expectedIno === 'number' ? cmd.expectedIno : undefined;
+  const requireExisting = cmd.requireExisting === true;
   const createOnly = cmd.createOnly === true;
   const isBase64 = cmd.encoding === 'base64';
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
     try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
+    return;
+  }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+    try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
@@ -12753,104 +14852,211 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
     return;
   }
 
-  // Determine if file exists to choose sandbox validation strategy
-  let fileExists = false;
-  try {
-    await fsStat(resolved);
-    fileExists = true;
-  } catch {
-    fileExists = false;
-  }
+  let lockPaths = [
+    resolved,
+    ...(
+      requireExisting
+      || expectedMtime !== undefined
+      || expectedSize !== undefined
+      || expectedDev !== undefined
+      || expectedIno !== undefined
+        ? [await canonicalMutationLockKey(resolved)]
+        : []
+    ),
+  ];
 
-  if (fileExists) {
-    // Existing file: realpath of target must be within FS_ALLOWED_ROOTS
-    try {
-      const real = await fsRealpath(resolved);
-      const allowed = isPathAllowed(real)
-        && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, real));
-      if (!allowed) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-        return;
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(lockPaths, async () => {
+      // Determine if file exists inside the path lock so concurrent rename/delete cannot race between stat and open/write
+      let fileExists = false;
+      try {
+        await fsStat(resolved);
+        fileExists = true;
+      } catch {
+        fileExists = false;
       }
 
-      if (createOnly) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_WRITE_ERROR.FILE_EXISTS }); } catch { /* ignore */ }
-        return;
-      }
+      if (fileExists) {
+        // Existing file: realpath of target must be within FS_ALLOWED_ROOTS
+        try {
+          const real = await fsRealpath(resolved);
+          const normalizedLocked = new Set(lockPaths.map((p) => nodePath.resolve(p)));
+          const normalizedReal = nodePath.resolve(real);
+          if (lockAttempt === 0 && !normalizedLocked.has(normalizedReal)) {
+            relockPaths = [...lockPaths, normalizedReal];
+            return;
+          }
+          const allowed = isPathAllowed(real)
+            && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, real));
+          if (!allowed) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
+          if (isParticipant && (await isParticipantSensitiveRealPath(real, cwdOpts) || await isInsideCanonicalUploadRoot(real))) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+            return;
+          }
 
-      // mtime conflict check
-      if (expectedMtime !== undefined) {
-        const stats = await fsStat(real);
-        if (stats.mtimeMs !== expectedMtime) {
-          // Read disk content (capped at 1MB)
-          let diskContent: string | undefined;
-          try {
-            const diskBuf = await fsReadFileRaw(real, 'utf-8');
-            diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
-              ? diskBuf.slice(0, 1_048_576)
-              : diskBuf;
-          } catch { /* ignore read errors for conflict content */ }
-          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+          if (createOnly) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_WRITE_ERROR.FILE_EXISTS }); } catch { /* ignore */ }
+            return;
+          }
+
+          if (requireExisting) {
+            // Non-creating handle open + fstat check on the open fd so concurrent delete cannot recreate
+            // the file and concurrent swap/modification cannot pass stale path stat checks.
+            const openFlags = fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0);
+            let fh: Awaited<ReturnType<typeof fsOpen>>;
+            try {
+              fh = await fsOpen(real, openFlags);
+            } catch (openErr) {
+              const openCode = typeof openErr === 'object' && openErr !== null && 'code' in openErr
+                ? String((openErr as { code?: unknown }).code)
+                : '';
+              const errCode = openCode === 'ENOENT'
+                ? 'ENOENT'
+                : openCode === 'ELOOP'
+                  ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH
+                  : getFsWriteErrorCode(openErr);
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errCode }); } catch { /* ignore */ }
+              return;
+            }
+            try {
+              const stats = await fh.stat();
+              const mtimeMismatch = expectedMtime !== undefined && stats.mtimeMs !== expectedMtime;
+              const sizeMismatch = expectedSize !== undefined && stats.size !== expectedSize;
+              const devMismatch = expectedDev !== undefined && typeof stats.dev === 'number' && stats.dev !== expectedDev;
+              const inoMismatch = expectedIno !== undefined && typeof stats.ino === 'number' && stats.ino !== expectedIno;
+              if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+                let diskContent: string | undefined;
+                try {
+                  const diskBuf = await fh.readFile('utf-8');
+                  diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
+                    ? diskBuf.slice(0, 1_048_576)
+                    : diskBuf;
+                } catch { /* ignore read errors for conflict content */ }
+                try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+                return;
+              }
+              await fh.truncate(0);
+              let offset = 0;
+              while (offset < writeBuffer.byteLength) {
+                const { bytesWritten } = await fh.write(writeBuffer, offset, writeBuffer.byteLength - offset, offset);
+                if (bytesWritten <= 0) throw new Error('short_write');
+                offset += bytesWritten;
+              }
+              const newStats = await fh.stat();
+              invalidateFsListCachesForPath(real);
+              invalidateFileSearchCachesForPath(real);
+              invalidateGitCachesForPath(real);
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+            } finally {
+              await fh.close().catch(() => {});
+            }
+            return;
+          }
+
+          // Strict equality mtime / size / inode conflict check for standard overwrite path
+          if (
+            expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          ) {
+            const stats = await fsStat(real);
+            const mtimeMismatch = expectedMtime !== undefined && stats.mtimeMs !== expectedMtime;
+            const sizeMismatch = expectedSize !== undefined && stats.size !== expectedSize;
+            const devMismatch = expectedDev !== undefined && typeof stats.dev === 'number' && stats.dev !== expectedDev;
+            const inoMismatch = expectedIno !== undefined && typeof stats.ino === 'number' && stats.ino !== expectedIno;
+            if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+              // Read disk content (capped at 1MB)
+              let diskContent: string | undefined;
+              try {
+                const diskBuf = await fsReadFileRaw(real, 'utf-8');
+                diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
+                  ? diskBuf.slice(0, 1_048_576)
+                  : diskBuf;
+              } catch { /* ignore read errors for conflict content */ }
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          // Write the file preserving mode and inode
+          if (isBase64) {
+            await fsWriteFile(real, writeBuffer);
+          } else {
+            await fsWriteFile(real, content, 'utf-8');
+          }
+          const newStats = await fsStat(real);
+          invalidateFsListCachesForPath(real);
+          invalidateFileSearchCachesForPath(real);
+          invalidateGitCachesForPath(real);
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+        } catch (err) {
+          logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.write failed');
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+        }
+      } else {
+        if (requireExisting) {
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: 'ENOENT' }); } catch { /* ignore */ }
           return;
         }
+        if (sessionRoot.allowedRootIsFile) {
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+          return;
+        }
+        // New file: realpath of parent must be within FS_ALLOWED_ROOTS
+        const parent = nodePath.dirname(resolved);
+        try {
+          const realParent = await fsRealpath(parent);
+          const allowed = isPathAllowed(realParent)
+            && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
+          if (!allowed) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
+          if (
+            isParticipant
+            && (
+              await isParticipantSensitiveRealPath(nodePath.join(realParent, nodePath.basename(resolved)), cwdOpts)
+              || await isInsideCanonicalUploadRoot(realParent)
+            )
+          ) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+            return;
+          }
+          try {
+            const targetStats = await fsLstat(resolved);
+            const error = targetStats.isSymbolicLink() ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH : FS_WRITE_ERROR.FILE_EXISTS;
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error }); } catch { /* ignore */ }
+            return;
+          } catch (err) {
+            const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+            if (code !== 'ENOENT') throw err;
+          }
+          // Keep exclusive creation for both binary and UTF-8 text writes.
+          if (isBase64) {
+            await fsWriteFile(resolved, writeBuffer, { flag: 'wx' });
+          } else {
+            await fsWriteFile(resolved, content, { encoding: 'utf-8', flag: 'wx' });
+          }
+          const newStats = await fsStat(resolved);
+          const real = await fsRealpath(resolved);
+          invalidateFsListCachesForPath(real);
+          invalidateFileSearchCachesForPath(real);
+          invalidateGitCachesForPath(real);
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+        } catch (err) {
+          const errorCode = getFsWriteErrorCode(err);
+          logger.warn({ requestId, errorCode }, 'fs.write failed');
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errorCode }); } catch { /* ignore */ }
+        }
       }
-
-      // Write the file preserving mode and inode
-      if (isBase64) {
-        await fsWriteFile(real, writeBuffer);
-      } else {
-        await fsWriteFile(real, content, 'utf-8');
-      }
-      const newStats = await fsStat(real);
-      invalidateFsListCachesForPath(real);
-      invalidateFileSearchCachesForPath(real);
-      invalidateGitCachesForPath(real);
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
-    } catch (err) {
-      logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.write failed');
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
-    }
-  } else {
-    if (sessionRoot.allowedRootIsFile) {
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-      return;
-    }
-    // New file: realpath of parent must be within FS_ALLOWED_ROOTS
-    const parent = nodePath.dirname(resolved);
-    try {
-      const realParent = await fsRealpath(parent);
-      const allowed = isPathAllowed(realParent)
-        && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
-      if (!allowed) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-        return;
-      }
-      try {
-        const targetStats = await fsLstat(resolved);
-        const error = targetStats.isSymbolicLink() ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH : FS_WRITE_ERROR.FILE_EXISTS;
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error }); } catch { /* ignore */ }
-        return;
-      } catch (err) {
-        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
-        if (code !== 'ENOENT') throw err;
-      }
-      // Keep exclusive creation for both binary and UTF-8 text writes.
-      if (isBase64) {
-        await fsWriteFile(resolved, writeBuffer, { flag: 'wx' });
-      } else {
-        await fsWriteFile(resolved, content, { encoding: 'utf-8', flag: 'wx' });
-      }
-      const newStats = await fsStat(resolved);
-      const real = await fsRealpath(resolved);
-      invalidateFsListCachesForPath(real);
-      invalidateFileSearchCachesForPath(real);
-      invalidateGitCachesForPath(real);
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
-    } catch (err) {
-      const errorCode = getFsWriteErrorCode(err);
-      logger.warn({ requestId, errorCode }, 'fs.write failed');
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errorCode }); } catch { /* ignore */ }
-    }
+    });
+    if (!relockPaths) break;
+    lockPaths = relockPaths;
   }
 }
 
@@ -12949,56 +15155,203 @@ async function handleFsRename(cmd: Record<string, unknown>, serverLink: ServerLi
     }
     return;
   }
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
     try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-
-  const source = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
-    allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!source.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.resolved, status: 'error', error: source.error }); } catch { /* ignore */ }
-    return;
-  }
-  const destination = await resolveFsMutationDestination(rawNewPath, sessionRoot.realRoot, {
-    overwrite,
-    allowedRootIsFile: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!destination.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: destination.resolved, status: 'error', error: destination.error }); } catch { /* ignore */ }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (
+    isParticipant
+    && (
+      await isParticipantSensitiveRealPath(rawPath, cwdOpts)
+      || await isParticipantSensitiveRealPath(rawNewPath, cwdOpts)
+    )
+  ) {
+    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
-  try {
-    const priorStats = overwrite ? await fsStat(destination.resolved).catch(() => null) : null;
-    await fsRename(source.resolved, destination.resolved);
-    if (priorStats) {
-      await fsChmod(destination.resolved, priorStats.mode).catch(() => {});
-    }
-    const destStats = await fsStat(destination.resolved).catch(() => null);
-    invalidateFsListCachesForPath(source.real);
-    invalidateFsListCachesForPath(destination.resolved);
-    invalidateFileSearchCachesForPath(source.real);
-    invalidateFileSearchCachesForPath(destination.resolved);
-    invalidateGitCachesForPath(source.real);
-    invalidateGitCachesForPath(destination.resolved);
-    try {
-      serverLink.send({
-        type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
-        requestId,
-        path: rawPath,
-        newPath: rawNewPath,
-        resolvedPath: destination.resolved,
-        ...(destStats ? { mtime: destStats.mtimeMs } : {}),
-        status: 'ok',
+  const sourceLockKey = await canonicalMutationLockKey(rawPath);
+  const destLockKey = await canonicalMutationLockKey(rawNewPath);
+  let renameLockPaths = [sourceLockKey, destLockKey];
+
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(renameLockPaths, async () => {
+      const source = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
+        allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
       });
-    } catch { /* ignore */ }
-  } catch (err) {
-    logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.rename failed');
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+      if (!source.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.resolved, status: 'error', error: source.error }); } catch { /* ignore */ }
+        return;
+      }
+      const destination = await resolveFsMutationDestination(rawNewPath, sessionRoot.realRoot, {
+        overwrite,
+        allowedRootIsFile: sessionRoot.allowedRootIsFile === true,
+      });
+      if (!destination.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: destination.resolved, status: 'error', error: destination.error }); } catch { /* ignore */ }
+        return;
+      }
+      const normalizedLocked = new Set(renameLockPaths.map((p) => nodePath.resolve(p)));
+      const expandedPaths = [source.resolved, source.real, destination.resolved].map((p) => nodePath.resolve(p));
+      if (lockAttempt === 0 && expandedPaths.some((p) => !normalizedLocked.has(p))) {
+        relockPaths = [...renameLockPaths, ...expandedPaths];
+        return;
+      }
+      const canonicalDest = nodePath.join(destination.realParent, nodePath.basename(destination.resolved));
+      if (
+        isParticipant
+        && (
+          await isParticipantSensitiveRealPath(source.real, cwdOpts)
+          || await isParticipantSensitiveRealPath(canonicalDest, cwdOpts)
+          || !(await assertParticipantSubtreeSafe(source.real, {
+            ...cwdOpts,
+            projectedDestinationRoot: canonicalDest,
+          }))
+          || (overwrite && (await fsLstat(destination.resolved).then(() => true, () => false)) && !(await assertParticipantSubtreeSafe(destination.resolved, cwdOpts)))
+        )
+      ) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+        return;
+      }
+
+      const executeRename = async () => {
+        try {
+          const requireExisting = cmd.requireExisting === true;
+          const expectedMtime = typeof cmd.expectedMtime === 'number' && Number.isFinite(cmd.expectedMtime) ? cmd.expectedMtime : undefined;
+          const expectedSize = typeof cmd.expectedSize === 'number' && Number.isFinite(cmd.expectedSize) ? cmd.expectedSize : undefined;
+          const expectedDev = typeof cmd.expectedDev === 'number' && Number.isFinite(cmd.expectedDev) ? cmd.expectedDev : undefined;
+          const expectedIno = typeof cmd.expectedIno === 'number' && Number.isFinite(cmd.expectedIno) ? cmd.expectedIno : undefined;
+
+          if (
+            requireExisting
+            || expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          ) {
+            let linkStats: Awaited<ReturnType<typeof fsLstat>> | null = null;
+            try {
+              linkStats = await fsLstat(destination.resolved);
+            } catch (lstatErr) {
+              const code = typeof lstatErr === 'object' && lstatErr !== null && 'code' in lstatErr
+                ? String((lstatErr as { code?: unknown }).code)
+                : '';
+              if (code !== 'ENOENT') throw lstatErr;
+            }
+            if (linkStats?.isSymbolicLink()) {
+              try {
+                serverLink.send({
+                  type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                  requestId,
+                  path: rawPath,
+                  newPath: rawNewPath,
+                  resolvedPath: destination.resolved,
+                  status: 'error',
+                  error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+                });
+              } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          const priorStats = (
+            overwrite
+            || requireExisting
+            || expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          )
+            ? await fsStat(destination.resolved).catch(() => null)
+            : null;
+
+          if (requireExisting && !priorStats) {
+            try {
+              serverLink.send({
+                type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                requestId,
+                path: rawPath,
+                newPath: rawNewPath,
+                resolvedPath: destination.resolved,
+                status: 'error',
+                error: 'ENOENT',
+              });
+            } catch { /* ignore */ }
+            return;
+          }
+          if (priorStats) {
+            const mtimeMismatch = expectedMtime !== undefined && priorStats.mtimeMs !== expectedMtime;
+            const sizeMismatch = expectedSize !== undefined && priorStats.size !== expectedSize;
+            const devMismatch = expectedDev !== undefined && typeof priorStats.dev === 'number' && priorStats.dev !== expectedDev;
+            const inoMismatch = expectedIno !== undefined && typeof priorStats.ino === 'number' && priorStats.ino !== expectedIno;
+            if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+              try {
+                serverLink.send({
+                  type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                  requestId,
+                  path: rawPath,
+                  newPath: rawNewPath,
+                  resolvedPath: destination.resolved,
+                  status: 'conflict',
+                  diskMtime: priorStats.mtimeMs,
+                });
+              } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          const consumedLease =
+            consumeStagedTempFileLease(source.resolved)
+            ?? consumeStagedTempFileLease(source.real);
+          try {
+            await fsRename(source.resolved, destination.resolved);
+          } catch (renameErr) {
+            if (consumedLease) {
+              registerStagedTempFileLease(consumedLease);
+            }
+            throw renameErr;
+          }
+          const destReal = await fsRealpath(destination.resolved).catch(() => destination.resolved);
+          relocateStagedTempFileLeasesUnderDirectory([
+            { oldPrefix: source.resolved, newPrefix: destination.resolved },
+            { oldPrefix: source.real, newPrefix: destReal },
+          ]);
+          if (priorStats) {
+            await fsChmod(destination.resolved, priorStats.mode).catch(() => {});
+          }
+          const destStats = await fsStat(destination.resolved).catch(() => null);
+          invalidateFsListCachesForPath(source.real);
+          invalidateFsListCachesForPath(destination.resolved);
+          invalidateFileSearchCachesForPath(source.real);
+          invalidateFileSearchCachesForPath(destination.resolved);
+          invalidateGitCachesForPath(source.real);
+          invalidateGitCachesForPath(destination.resolved);
+          try {
+            serverLink.send({
+              type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+              requestId,
+              path: rawPath,
+              newPath: rawNewPath,
+              resolvedPath: destination.resolved,
+              ...(destStats ? { mtime: destStats.mtimeMs } : {}),
+              status: 'ok',
+            });
+          } catch { /* ignore */ }
+        } catch (err) {
+          logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.rename failed');
+          try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+        }
+      };
+
+      await executeRename();
+    });
+    if (!relockPaths) break;
+    renameLockPaths = relockPaths;
   }
 }
 
@@ -13011,30 +15364,68 @@ async function handleFsDelete(cmd: Record<string, unknown>, serverLink: ServerLi
     }
     return;
   }
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
 
   const sessionRoot = await resolveFsSessionRoot(cmd);
   if (!sessionRoot.ok) {
     try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-
-  const target = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
-    allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!target.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.resolved, status: 'error', error: target.error }); } catch { /* ignore */ }
+  const cwdOpts = getParticipantPrivacyCheckOpts();
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
+    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
 
-  try {
-    await fsRm(target.real, { recursive: true, force: false });
-    invalidateFsListCachesForPath(target.real);
-    invalidateFileSearchCachesForPath(target.real);
-    invalidateGitCachesForPath(target.real);
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'ok' }); } catch { /* ignore */ }
-  } catch (err) {
-    logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.delete failed');
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+  const deleteLockKey = await canonicalMutationLockKey(rawPath);
+  let deleteLockPaths = [deleteLockKey];
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(deleteLockPaths, async () => {
+      const target = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
+        allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
+      });
+      if (!target.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.resolved, status: 'error', error: target.error }); } catch { /* ignore */ }
+        return;
+      }
+      const normalizedLocked = new Set(deleteLockPaths.map((p) => nodePath.resolve(p)));
+      const expandedPaths = [target.resolved, target.real].map((p) => nodePath.resolve(p));
+      if (lockAttempt === 0 && expandedPaths.some((p) => !normalizedLocked.has(p))) {
+        relockPaths = [...deleteLockPaths, ...expandedPaths];
+        return;
+      }
+      if (
+        isParticipant
+        && !(await assertParticipantSubtreeSafe(target.real, cwdOpts))
+      ) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+        return;
+      }
+
+      const consumedLease =
+        consumeStagedTempFileLease(target.real)
+        ?? consumeStagedTempFileLease(target.resolved);
+      const consumedChildLeases = consumeStagedTempFileLeasesUnderDirectory([target.real, target.resolved]);
+      try {
+        await fsRm(target.real, { recursive: true, force: false });
+        invalidateFsListCachesForPath(target.real);
+        invalidateFileSearchCachesForPath(target.real);
+        invalidateGitCachesForPath(target.real);
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'ok' }); } catch { /* ignore */ }
+      } catch (err) {
+        if (getFsWriteErrorCode(err) !== 'ENOENT') {
+          if (consumedLease) registerStagedTempFileLease(consumedLease);
+          for (const childLease of consumedChildLeases) {
+            registerStagedTempFileLease(childLease);
+          }
+        }
+        logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.delete failed');
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+      }
+    });
+    if (!relockPaths) break;
+    deleteLockPaths = relockPaths;
   }
 }
 
@@ -13336,7 +15727,9 @@ async function loadPassiveTransportListModels(agentType: string): Promise<Transp
   if (isClaudeCodeSdkAgentType(agentType)) {
     return {
       models: modelIdsToTransportModels(CLAUDE_CODE_MODEL_IDS),
-      defaultModel: CLAUDE_CODE_MODEL_IDS[0],
+      defaultModel: CLAUDE_CODE_MODEL_IDS.includes(DEFAULT_CLAUDE_CODE_MODEL_ID)
+        ? DEFAULT_CLAUDE_CODE_MODEL_ID
+        : CLAUDE_CODE_MODEL_IDS[0],
     };
   }
   if (agentType === 'qwen') {
@@ -13506,8 +15899,8 @@ export async function listProviderSessions(providerId: string): Promise<Array<{ 
 // ── CC env presets ────────────────────────────────────────────────────────
 
 async function handleCcPresetsList(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
-  const { loadPresets } = await import('./cc-presets.js');
-  const presets = await loadPresets();
+  const { loadPresetsWithVersion } = await import('./cc-presets.js');
+  const { presets, version } = await loadPresetsWithVersion();
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId.trim() : '';
   const sessionName = typeof cmd.sessionName === 'string' ? cmd.sessionName.trim() : '';
   serverLink.send({
@@ -13515,12 +15908,14 @@ async function handleCcPresetsList(cmd: Record<string, unknown>, serverLink: Ser
     ...(requestId ? { requestId } : {}),
     ...(sessionName ? { sessionName } : {}),
     presets,
+    version,
   });
 }
 
 async function handleCcPresetsSave(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const presets = Array.isArray(cmd.presets) ? cmd.presets as CcPreset[] : undefined;
+  const expectedVersion = typeof cmd.expectedVersion === 'string' ? cmd.expectedVersion : undefined;
   if (!presets) {
     serverLink.send({
       type: CC_PRESET_MSG.SAVE_RESPONSE,
@@ -13530,11 +15925,29 @@ async function handleCcPresetsSave(cmd: Record<string, unknown>, serverLink: Ser
     });
     return;
   }
-  const { savePresets } = await import('./cc-presets.js');
+  const { CcPresetConflictError, savePresetsVersioned } = await import('./cc-presets.js');
   try {
-    await savePresets(presets);
-    serverLink.send({ type: CC_PRESET_MSG.SAVE_RESPONSE, ...(requestId ? { requestId } : {}), ok: true });
+    const saved = await savePresetsVersioned(presets, expectedVersion);
+    serverLink.send({
+      type: CC_PRESET_MSG.SAVE_RESPONSE,
+      ...(requestId ? { requestId } : {}),
+      ok: true,
+      version: saved.version,
+      presets: saved.presets,
+    });
   } catch (err) {
+    if (err instanceof CcPresetConflictError) {
+      serverLink.send({
+        type: CC_PRESET_MSG.SAVE_RESPONSE,
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        conflict: true,
+        version: err.currentVersion,
+        presets: err.currentPresets,
+        error: err.message,
+      });
+      return;
+    }
     logger.error({ err }, 'Failed to save CC presets');
     serverLink.send({
       type: CC_PRESET_MSG.SAVE_RESPONSE,
@@ -13582,20 +15995,26 @@ async function handleCcPresetsDiscoverModels(cmd: Record<string, unknown>, serve
       preset: catalog.preset,
       models: catalog.models,
       endpoint: catalog.endpoint,
+      ...(catalog.presets ? { presets: catalog.presets } : {}),
+      ...(catalog.version ? { version: catalog.version } : {}),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const updatedPreset = await getPreset(preset.name) ?? {
-      ...preset,
-      modelDiscoveryError: message,
-    };
+    const { CcPresetDiscoveryStaleError, loadPresetsWithVersion, toSafeDiscoveryErrorMessage } = await import('./cc-presets.js');
+    const message = toSafeDiscoveryErrorMessage(error);
+    const latest = error instanceof CcPresetDiscoveryStaleError
+      ? { presets: error.currentPresets, version: error.currentVersion }
+      : await loadPresetsWithVersion();
+    const normalizedName = normalizeCcPresetName(preset.name);
+    const updatedPreset = latest.presets.find((item) => normalizeCcPresetName(item.name) === normalizedName);
     serverLink.send({
       type: CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE,
       ...(requestId ? { requestId } : {}),
-      presetName: updatedPreset.name,
+      presetName: updatedPreset?.name ?? preset.name,
       ok: false,
       error: message,
-      preset: updatedPreset,
+      ...(updatedPreset ? { preset: updatedPreset } : {}),
+      presets: latest.presets,
+      version: latest.version,
     });
   }
 }
@@ -13959,12 +16378,36 @@ function recordOwnedOrCreatedByUser(content: Record<string, unknown>, namespace:
   return ownerUserId === userId || createdByUserId === userId;
 }
 
-function preferenceOwnerFromObservation(observation: { content: Record<string, unknown> }): string {
+function preferenceOwnerFromObservation(observation: { content: Record<string, unknown> }): string | undefined {
   const explicitOwner = trustedRecordOwnerUserIdFromContent(observation.content);
   if (explicitOwner) return explicitOwner;
+
+  // Older preference rows may predate explicit ownership metadata. Only
+  // infer ownership from a recognized key with the matching private scope.
   const idempotencyKey = typeof observation.content.idempotencyKey === 'string' ? observation.content.idempotencyKey : '';
-  const parts = idempotencyKey.split('\u0000');
-  return typeof parts[1] === 'string' && parts[1].trim() ? parts[1] : DAEMON_LOCAL_PREFERENCE_USER_ID;
+  const [prefix, owner, scopeKey] = idempotencyKey.split('\u0000');
+  if ((prefix === PREFERENCE_IDEMPOTENCY_PREFIX || prefix === PREFERENCE_MCP_IDEMPOTENCY_PREFIX)
+    && owner && scopeKey === PREFERENCE_INGEST_SCOPE + ':' + owner) {
+    return owner;
+  }
+  return undefined;
+}
+
+function isVerifiedDaemonOwnerManagementContext(ctx: AuthenticatedMemoryManagementContext): boolean {
+  if (ctx.isServerOwner === false) return false;
+  const boundOwner = typeof ctx.serverId === 'string' ? getAuthenticatedCapabilityOwner(ctx.serverId) : undefined;
+  if (boundOwner && boundOwner !== ctx.userId) return false;
+  return ctx.source === 'local_daemon' || ctx.isServerOwner === true || boundOwner === ctx.userId;
+}
+
+function preferenceMatchesUser(ownerUserId: string | undefined, userId: string, allowDaemonLocal: boolean): boolean {
+  if (ownerUserId === DAEMON_LOCAL_PREFERENCE_USER_ID) return allowDaemonLocal;
+  return ownerUserId === userId;
+}
+
+function preferenceMatchesManagementUser(ownerUserId: string | undefined, ctx: AuthenticatedMemoryManagementContext): boolean {
+  return preferenceMatchesUser(ownerUserId, ctx.userId,
+    ownerUserId === DAEMON_LOCAL_PREFERENCE_USER_ID && isVerifiedDaemonOwnerManagementContext(ctx));
 }
 
 async function observationNamespace(namespaceId: string): Promise<ContextNamespace | undefined> {
@@ -13981,7 +16424,7 @@ function personalOwnerMatchesManagementUser(namespaceUserId: string | undefined,
 function managementContextCanAccessNamespace(namespace: ContextNamespace | undefined, ctx: AuthenticatedMemoryManagementContext): boolean {
   if (!namespace) return false;
   if (namespace.scope === 'user_private') {
-    return namespace.userId === ctx.userId;
+    return preferenceMatchesManagementUser(namespace.userId, ctx);
   }
   const boundProjects = ctx.boundProjects ?? [];
   if (namespace.scope === 'personal') {
@@ -14087,7 +16530,7 @@ async function validateCanonicalProjectIdentity(projectDir: string, projectIdent
     const remotes = parseRemotes(stdout);
     const selected = remotes.find((remote) => remote.name === 'origin') ?? remotes[0];
     if (!selected) return false;
-    const canonical = processRecallRepositoryIdentityService.resolve({ originUrl: selected.url });
+    const canonical = await processRecallRepositoryIdentityService.resolveAsync({ originUrl: selected.url });
     return canonical.key === projectIdentity.trim();
   } catch {
     return false;
@@ -14490,7 +16933,7 @@ async function handleMemoryProjectResolve(cmd: Record<string, unknown>, serverLi
       return;
     }
 
-    const canonical = processRecallRepositoryIdentityService.resolve({
+    const canonical = await processRecallRepositoryIdentityService.resolveAsync({
       cwd: projectDir,
       originUrl: repo.info.remoteUrl,
     });
@@ -14574,8 +17017,9 @@ async function handleMemoryPreferencesQuery(cmd: Record<string, unknown>, server
         updatedAt: observation.updatedAt,
       };
     })
-    .filter((record) => record.userId === ctx.userId)
-    .filter((record) => !userIdFilter || userIdFilter === ctx.userId && record.userId === userIdFilter)
+    .filter((record) => preferenceMatchesManagementUser(record.userId, ctx))
+    .filter((record) => !userIdFilter || userIdFilter === ctx.userId
+      || (userIdFilter === DAEMON_LOCAL_PREFERENCE_USER_ID && record.userId === userIdFilter))
     .slice(0, 100);
   serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records, featureEnabled: isPreferenceFeatureEnabled() });
 }
@@ -14658,21 +17102,22 @@ async function handleMemoryPreferenceUpdate(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
     return;
   }
-  if (preferenceOwnerFromObservation(existingPreference) !== ctx.userId) {
+  const recordOwner = preferenceOwnerFromObservation(existingPreference);
+  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
     incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
     return;
   }
   try {
-    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${ctx.userId}`;
+    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${recordOwner}`;
     const fingerprint = computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey });
     const updateArgs = {
       observationId: id,
       text,
       observationClass: PREFERENCE_INGEST_OBSERVATION_CLASS,
       fingerprint,
-      ownerUserId: ctx.userId,
-      createdByUserId: trustedRecordCreatedByUserIdFromContent(existingPreference.content, ctx.userId),
+      ownerUserId: recordOwner,
+      createdByUserId: trustedRecordCreatedByUserIdFromContent(existingPreference.content, recordOwner),
       updatedByUserId: ctx.actorId,
     };
     const row = await getContextStoreClient().run<ContextObservationRow | null>('updateContextObservationText', [updateArgs]);
@@ -14712,7 +17157,8 @@ async function handleMemoryPreferenceDelete(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
     return;
   }
-  if (preferenceOwnerFromObservation(existingPreference) !== ctx.userId) {
+  const recordOwner = preferenceOwnerFromObservation(existingPreference);
+  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
     incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
     return;
@@ -15546,6 +17992,111 @@ async function handleMemoryPin(cmd: Record<string, unknown>, serverLink: ServerL
  * `target.namespace` is matched against the projection's namespace before
  * its content is returned — same isolation `memoryGetSources` provides.
  */
+function normalizeNullableProjectionMetaId(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function invalidateCloudSkillDocsForServerLink(serverLink: ServerLink): void {
+  const sid = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  void import('./cloud-docs-mcp-client.js')
+    .then(({ invalidateCloudSkillDocsIndexCache, prewarmCloudSkillDocsIndexCacheForServer }) => {
+      invalidateCloudSkillDocsIndexCache(sid);
+      const cleanSid = sid?.trim();
+      if (!cleanSid) return;
+      const creds = getSharedContextRuntimeCredentials();
+      if (!creds?.workerUrl || !creds.serverId || !creds.token) return;
+      if (creds.serverId.trim() !== cleanSid) return;
+      void prewarmCloudSkillDocsIndexCacheForServer(cleanSid, {
+        serverUrl: creds.workerUrl,
+        serverId: creds.serverId,
+        token: creds.token,
+      }).catch(() => {});
+    })
+    .catch(() => {});
+}
+
+/** Handle cloud `shared_context.acl_invalidated` events across ACL, SQLite, owner, CloudDocs, and runtime caches. */
+export async function handleSharedContextAclInvalidated(cmd: Record<string, unknown>): Promise<void> {
+  try {
+    const actorUserId = normalizeNullableProjectionMetaId(cmd.actorUserId);
+    const scope = normalizeNullableProjectionMetaId(cmd.scope);
+    const enterpriseId = normalizeNullableProjectionMetaId(cmd.enterpriseId);
+    const hasWorkspaceId = Object.prototype.hasOwnProperty.call(cmd, 'workspaceId') && cmd.workspaceId !== undefined;
+    const workspaceId = hasWorkspaceId ? normalizeNullableProjectionMetaId(cmd.workspaceId) : undefined;
+    const projectId = normalizeNullableProjectionMetaId(cmd.projectId);
+    const memoryId = normalizeNullableProjectionMetaId(cmd.memoryId);
+    const reason = typeof cmd.reason === 'string' ? cmd.reason : '';
+    const cacheOnly = cmd.cacheOnly === true;
+    const fullEnterpriseRevoked = cmd.fullEnterpriseRevoked === true;
+
+    const [aclMod, ownerCacheMod, cloudDocsMod] = await Promise.all([
+      import('./shared-context-acl-state.js'),
+      import('./memory-projection-owner-cache.js'),
+      import('./cloud-docs-mcp-client.js'),
+    ]);
+
+    aclMod.invalidateSharedMemoryAcl(
+      typeof cmd.aclEpoch === 'number' ? cmd.aclEpoch : undefined,
+      (actorUserId || scope || enterpriseId)
+        ? {
+            ...(actorUserId ? { actorUserId } : {}),
+            ...(scope ? { scope } : {}),
+            ...(enterpriseId ? { enterpriseId } : {}),
+          }
+        : undefined,
+    );
+
+    cloudDocsMod.invalidateCloudSkillDocsIndexCache();
+
+    const client = getContextStoreClient();
+    if (memoryId) {
+      ownerCacheMod.projectionOwnerCache.delete(memoryId);
+      const existing = await client.run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [memoryId]).catch(() => undefined);
+      if (!cacheOnly) {
+        const existingScope = existing?.namespace.scope ?? null;
+        const scopeIsShared = scope ? (isMemoryScope(scope) && isSharedProjectionScope(scope)) : null;
+        const existingIsShared = existingScope ? isSharedProjectionScope(existingScope) : null;
+        const originServerId = normalizeNullableProjectionMetaId(cmd.originServerId);
+        if (scope === 'personal' && existingScope === 'personal' && projectId && existing?.namespace.projectId === projectId
+          && originServerId && getSharedContextRuntimeCredentials()?.serverId === originServerId) {
+          if (reason === MEMORY_RETIREMENT_EVENT.archive) await client.run<boolean>('archiveMemory', [memoryId]);
+          if (reason === MEMORY_RETIREMENT_EVENT.delete) await client.run<boolean>('deleteMemory', [memoryId]);
+        } else if (existingIsShared !== false && scopeIsShared !== false) {
+          // Generic shared invalidation must never purge personal rows.
+          await client.run<number>('retireProcessedProjectionsByIds', [[memoryId]]).catch(() => {});
+        }
+      }
+      publishRuntimeMemoryCacheInvalidation({
+        kind: 'projection',
+        projectionId: memoryId,
+        ...(existing?.namespace ? { namespace: existing.namespace } : {}),
+      });
+    } else if (projectId || scope || enterpriseId || hasWorkspaceId || actorUserId) {
+      ownerCacheMod.projectionOwnerCache.clear();
+      const isAmbiguousPartialMembership = reason === 'enterprise_membership_changed'
+        && !hasWorkspaceId
+        && !projectId
+        && !scope
+        && !fullEnterpriseRevoked;
+      if (!cacheOnly && !isAmbiguousPartialMembership) {
+        await client.run('purgeSharedMemoryByScope', [{
+          ...(scope ? { scope } : {}),
+          ...(enterpriseId ? { enterpriseId } : {}),
+          ...(hasWorkspaceId ? { workspaceId } : {}),
+          ...(projectId ? { projectId } : {}),
+          ...(actorUserId ? { actorUserId } : {}),
+        }]).catch(() => {});
+      }
+      publishRuntimeMemoryCacheInvalidation({
+        kind: 'projection',
+        projectionId: projectId ? `acl:${projectId}` : 'acl:shared',
+      });
+    }
+  } catch (err) {
+    logger.warn({ err }, 'shared_context.acl_invalidated handling failed');
+  }
+}
+
 async function handleMemoryGetSourcesRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const projectionId = typeof cmd.projectionId === 'string' ? cmd.projectionId.trim() : '';
@@ -15573,9 +18124,49 @@ async function handleMemoryGetSourcesRequest(cmd: Record<string, unknown>, serve
 
   try {
     const projection = await getContextStoreClient().run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [projectionId]);
-    if (!projection || !expectedProjectId || projection.namespace.projectId !== expectedProjectId) {
-      // Isomorphic with missing/cross-project rows. The cloud route already
-      // authenticates the caller, but the daemon still enforces project scope
+    const hasExpectedScope = Object.prototype.hasOwnProperty.call(cmd, 'expectedScope');
+    const hasExpectedUserId = Object.prototype.hasOwnProperty.call(cmd, 'expectedUserId');
+    const hasExpectedEnterpriseId = Object.prototype.hasOwnProperty.call(cmd, 'expectedEnterpriseId');
+    const hasExpectedWorkspaceId = Object.prototype.hasOwnProperty.call(cmd, 'expectedWorkspaceId');
+    const expectedScope = hasExpectedScope ? normalizeNullableProjectionMetaId(cmd.expectedScope) : undefined;
+    const expectedUserId = hasExpectedUserId ? normalizeNullableProjectionMetaId(cmd.expectedUserId) : undefined;
+    const expectedEnterpriseId = hasExpectedEnterpriseId ? normalizeNullableProjectionMetaId(cmd.expectedEnterpriseId) : undefined;
+    const expectedWorkspaceId = hasExpectedWorkspaceId ? normalizeNullableProjectionMetaId(cmd.expectedWorkspaceId) : undefined;
+    const projectionStatus: string | undefined = projection
+      ? (projection as ProcessedContextProjection & { status?: string }).status
+      : undefined;
+    const isInactive = projectionStatus === 'archived' || projectionStatus === 'archived_dedup' || projectionStatus === 'deleted';
+    const rawAccessPolicy = projection ? getMemoryScopePolicy(projection.namespace.scope).rawSourceAccess : 'none';
+    const isSharedProjection = projection ? isSharedProjectionScope(projection.namespace.scope) : false;
+    const localUserId = projection ? normalizeNullableProjectionMetaId(projection.namespace.userId) : null;
+    const localEnterpriseId = projection ? normalizeNullableProjectionMetaId(projection.namespace.enterpriseId) : null;
+    const localWorkspaceId = projection ? normalizeNullableProjectionMetaId(projection.namespace.workspaceId) : null;
+    const ownerMismatch = Boolean(
+      projection
+      && hasExpectedUserId
+      && (
+        isSharedProjection
+          ? localUserId !== expectedUserId
+          : (expectedUserId === null
+              ? localUserId !== null
+              : (localUserId !== 'daemon-local' && localUserId !== expectedUserId))
+      ),
+    );
+    const scopeMetaMismatch = Boolean(
+      projection
+      && (
+        isInactive
+        || rawAccessPolicy === 'none'
+        || (isSharedProjection && !expectedScope)
+        || (hasExpectedScope && projection.namespace.scope !== expectedScope)
+        || (hasExpectedEnterpriseId && localEnterpriseId !== expectedEnterpriseId)
+        || (hasExpectedWorkspaceId && localWorkspaceId !== expectedWorkspaceId)
+        || ownerMismatch
+      ),
+    );
+    if (!projection || !expectedProjectId || projection.namespace.projectId !== expectedProjectId || scopeMetaMismatch) {
+      // Isomorphic with missing/cross-project/policy-denied rows. The cloud route already
+      // authenticates the caller, but the daemon still enforces project/scope/raw-source policy
       // before expanding local raw events.
       serverLink.send({
         type: MEMORY_WS.GET_SOURCES_RESPONSE,
@@ -15683,7 +18274,7 @@ async function prependLocalMemory(
 }> {
   const query = prompt.slice(0, 200);
   let summaryReservation: SummarySyncReservation | undefined;
-  if (prompt.trim().startsWith('/')) {
+  if (isSlashControlCommandText(prompt)) {
     return {
       text: prompt,
       timelinePayload: buildMemoryContextStatusPayload(query, 'skipped_control_message'),
@@ -15810,5 +18401,519 @@ async function prependLocalMemory(
       text: prompt,
       timelinePayload: buildMemoryContextStatusPayload(query, 'failed'),
     }; // non-fatal
+  }
+}
+
+async function postCloudDocSummaryJson(
+  deps: CloudDocSummaryExecDeps | undefined,
+  url: string,
+  creds: { serverId: string; token: string },
+  body: Record<string, unknown>,
+): Promise<Response | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const fetchFn = deps?.fetchImpl ?? fetch;
+    const timeoutMs = Math.max(10, deps?.writebackTimeoutMs ?? DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS);
+    const controller = new AbortController();
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, timeoutMs);
+    });
+    const fetchPromise = fetchFn(url, {
+      method: 'POST',
+      headers: daemonServerAuthHeaders(creds, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    }).catch(() => null);
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function reportCloudDocSummaryFailure(
+  job: Pick<CloudDocSummaryJob, 'docId' | 'contentSha256' | 'deps'>,
+  creds: { workerUrl: string; serverId: string; token: string } | null | undefined,
+  summaryToken: string | undefined,
+  reason: 'timeout' | 'failed',
+): Promise<void> {
+  if (!creds?.workerUrl || !creds?.token || !summaryToken) return;
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  await postCloudDocSummaryJson(
+    job.deps,
+    `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH}`,
+    creds,
+    {
+      contentSha256: job.contentSha256,
+      summaryToken,
+      reason,
+    },
+  );
+}
+
+function stopCloudDocSummaryHeartbeatIfIdle(): void {
+  if (!cloudDocSummaryActive && cloudDocSummaryQueue.length === 0 && cloudDocSummaryHeartbeatTimer) {
+    clearInterval(cloudDocSummaryHeartbeatTimer);
+    cloudDocSummaryHeartbeatTimer = null;
+  }
+}
+
+async function sweepAndHeartbeatCloudDocSummaries(): Promise<void> {
+  const jobs: CloudDocSummaryJob[] = [
+    ...(activeCloudDocSummaryJob ? [activeCloudDocSummaryJob] : []),
+    ...cloudDocSummaryQueue,
+  ];
+  if (jobs.length === 0) {
+    stopCloudDocSummaryHeartbeatIfIdle();
+    return;
+  }
+  const refDeps = jobs.find((j) => j.deps)?.deps;
+  const creds = await (refDeps?.loadCreds ?? loadCredentials)().catch(() => null);
+  const now = refDeps?.now?.() ?? Date.now();
+
+  // Drop and report any queued items that exceeded their waiting deadline before model execution.
+  for (let i = cloudDocSummaryQueue.length - 1; i >= 0; i -= 1) {
+    const qJob = cloudDocSummaryQueue[i]!;
+    const qNow = qJob.deps?.now?.() ?? now;
+    if (qNow > qJob.queueDeadlineAt) {
+      cloudDocSummaryQueue.splice(i, 1);
+      queuedCloudDocSummaryKeys.delete(qJob.dedupeKey);
+      if (qJob.isV2Protocol) {
+        void reportCloudDocSummaryFailure(qJob, creds, qJob.summaryToken, 'timeout');
+      }
+      qJob.resolve(false);
+    }
+  }
+
+  if (!creds?.workerUrl || !creds?.token) return;
+  const itemsToRefresh = [
+    ...(activeCloudDocSummaryJob ? [activeCloudDocSummaryJob] : []),
+    ...cloudDocSummaryQueue,
+  ]
+    .filter((j) => j.isV2Protocol && typeof j.summaryToken === 'string' && j.summaryToken.length > 0)
+    .map((j) => ({
+      docId: j.docId,
+      contentSha256: j.contentSha256,
+      summaryToken: j.summaryToken!,
+      key: j.dedupeKey,
+    }));
+  if (itemsToRefresh.length === 0) {
+    stopCloudDocSummaryHeartbeatIfIdle();
+    return;
+  }
+
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  const hbRes = await postCloudDocSummaryJson(
+    refDeps,
+    `${baseUrl}/api${CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH}`,
+    creds,
+    { items: itemsToRefresh },
+  );
+  if (hbRes?.ok) {
+    const hbData = await hbRes.json().catch(() => null) as {
+      results?: Array<{ docId?: string; contentSha256?: string; alive?: boolean; key?: string }>;
+    } | null;
+    if (hbData && Array.isArray(hbData.results)) {
+      const deadDedupeKeys = new Set<string>();
+      const aliveFallbackDocSha = new Set<string>();
+      const rawDeadDocSha = new Set<string>();
+      for (const r of hbData.results) {
+        if (typeof r.key === 'string' && r.key.trim()) {
+          if (r.alive === false) deadDedupeKeys.add(r.key.trim());
+        } else if (r.docId && r.contentSha256) {
+          const docSha = `${r.docId}:${r.contentSha256}`;
+          if (r.alive === true) aliveFallbackDocSha.add(docSha);
+          else if (r.alive === false) rawDeadDocSha.add(docSha);
+        }
+      }
+      for (const docSha of rawDeadDocSha) {
+        if (!aliveFallbackDocSha.has(docSha)) {
+          for (const qJob of cloudDocSummaryQueue) {
+            if (`${qJob.docId}:${qJob.contentSha256}` === docSha) {
+              deadDedupeKeys.add(qJob.dedupeKey);
+            }
+          }
+        }
+      }
+      for (let i = cloudDocSummaryQueue.length - 1; i >= 0; i -= 1) {
+        const qJob = cloudDocSummaryQueue[i]!;
+        if (deadDedupeKeys.has(qJob.dedupeKey)) {
+          cloudDocSummaryQueue.splice(i, 1);
+          queuedCloudDocSummaryKeys.delete(qJob.dedupeKey);
+          qJob.resolve(false);
+        }
+      }
+    }
+  }
+  stopCloudDocSummaryHeartbeatIfIdle();
+}
+
+function ensureCloudDocSummaryHeartbeatTimer(deps?: CloudDocSummaryExecDeps): void {
+  if (cloudDocSummaryHeartbeatTimer) return;
+  const intervalMs = Math.max(
+    50,
+    deps?.heartbeatIntervalMs ?? Math.floor(CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS / 3),
+  );
+  cloudDocSummaryHeartbeatTimer = setInterval(() => {
+    void sweepAndHeartbeatCloudDocSummaries();
+  }, intervalMs);
+  if (typeof (cloudDocSummaryHeartbeatTimer as { unref?: () => void }).unref === 'function') {
+    (cloudDocSummaryHeartbeatTimer as { unref: () => void }).unref();
+  }
+}
+
+function parseUnverifiedJwtPayload(token: string | undefined): Record<string, unknown> | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const raw = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+  });
+}
+
+async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> {
+  const getNow = job.deps?.now ?? Date.now;
+  const creds = await (job.deps?.loadCreds ?? loadCredentials)().catch(() => null);
+  let activeSummaryToken = job.summaryToken;
+
+  if (getNow() > job.queueDeadlineAt) {
+    if (job.isV2Protocol) {
+      await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'timeout');
+    }
+    return false;
+  }
+  if (!creds?.workerUrl || !creds?.token) return false;
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  const summarizeFn = job.deps?.summarize ?? summarizeTextWithCompressionModel;
+
+  // Explicit legacy v1 compatibility branch (baseline pods without /start, /heartbeat, /fail, or v2 protocol marker).
+  if (!job.isV2Protocol) {
+    const summaryRes = await summarizeFn({
+      title: job.name,
+      content: job.excerpt,
+    }).catch(() => null);
+    const boundedSummary = sanitizeCloudDocAutoAiSummary(
+      summaryRes?.summary,
+      CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+    );
+    if (!boundedSummary) return false;
+    const res = await postCloudDocSummaryJson(
+      job.deps,
+      `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}/auto-summary`,
+      creds,
+      {
+        contentSha256: job.contentSha256,
+        aiSummary: boundedSummary,
+        ...(activeSummaryToken ? { summaryToken: activeSummaryToken } : {}),
+      },
+    );
+    return Boolean(res?.ok);
+  }
+
+  // Strict v2 fail-closed branch: execution permit must be explicitly granted by /start after acquiring the compression slot.
+  if (!activeSummaryToken) return false;
+
+  let v2PermitState = 'pending' as 'pending' | 'granted' | 'aborted' | 'failed';
+  const acquireV2ExecutionPermit = async (): Promise<boolean> => {
+    const maxAttempts = 3;
+    const baseRetryDelay = job.deps?.startRetryDelayMs ?? 250;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (getNow() > job.queueDeadlineAt) {
+        await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'timeout');
+        v2PermitState = 'failed';
+        return false;
+      }
+      const startRes = await postCloudDocSummaryJson(
+        job.deps,
+        `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`,
+        creds,
+        {
+          contentSha256: job.contentSha256,
+          summaryToken: activeSummaryToken,
+        },
+      );
+      if (startRes === null || startRes.status === 429 || startRes.status >= 500) {
+        if (attempt + 1 < maxAttempts) {
+          await sleepMs(baseRetryDelay * (attempt + 1));
+          continue;
+        }
+        await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+        v2PermitState = 'failed';
+        return false;
+      }
+      if (!startRes.ok) {
+        await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+        v2PermitState = 'failed';
+        return false;
+      }
+      const startData = await startRes.json().catch(() => null) as {
+        proceed?: unknown;
+        summaryToken?: unknown;
+      } | null;
+      if (startData?.proceed === false) {
+        v2PermitState = 'aborted';
+        return false;
+      }
+      if (startData?.proceed === true && typeof startData.summaryToken === 'string' && startData.summaryToken.trim()) {
+        activeSummaryToken = startData.summaryToken.trim();
+        job.summaryToken = activeSummaryToken;
+        v2PermitState = 'granted';
+        return true;
+      }
+      await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+      v2PermitState = 'failed';
+      return false;
+    }
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+    v2PermitState = 'failed';
+    return false;
+  };
+
+  const usesRealCompressor = summarizeFn === summarizeTextWithCompressionModel;
+  if (!usesRealCompressor) {
+    const permitted = await acquireV2ExecutionPermit();
+    if (!permitted) return false;
+  }
+
+  let modelTimedOut = false;
+  const summaryRes = await summarizeFn(
+    usesRealCompressor
+      ? {
+          title: job.name,
+          content: job.excerpt,
+          beforeExecute: acquireV2ExecutionPermit,
+        }
+      : {
+          title: job.name,
+          content: job.excerpt,
+        },
+  ).catch((err: unknown) => {
+    const errObj = err as { name?: unknown; message?: unknown } | null;
+    const msg = typeof errObj?.message === 'string' ? errObj.message : '';
+    if (errObj?.name === 'AbortError' || /timeout|timed out/i.test(msg)) {
+      modelTimedOut = true;
+    }
+    return null;
+  });
+  if (v2PermitState !== 'granted') {
+    return false;
+  }
+  const boundedSummary = sanitizeCloudDocAutoAiSummary(
+    summaryRes?.summary,
+    CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  );
+  if (!boundedSummary) {
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, modelTimedOut ? 'timeout' : 'failed');
+    return false;
+  }
+
+  // v2 completion MUST target the v2 /auto-summary/start endpoint so legacy pods (7699a5fe5) reject instead of writing unhashed ai_summary on /auto-summary.
+  const writeRes = await postCloudDocSummaryJson(
+    job.deps,
+    `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`,
+    creds,
+    {
+      contentSha256: job.contentSha256,
+      aiSummary: boundedSummary,
+      summaryToken: activeSummaryToken,
+    },
+  );
+  if (!writeRes?.ok) {
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+    return false;
+  }
+  const hdrProto = writeRes.headers?.get?.(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER);
+  if (hdrProto === String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL)) {
+    return true;
+  }
+  const writeData = await writeRes.json().catch(() => null) as { protocolVersion?: unknown } | null;
+  if (writeData?.protocolVersion === CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL) {
+    return true;
+  }
+  await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+  return false;
+}
+
+function drainNextQueuedCloudDocSummary(): void {
+  if (cloudDocSummaryActive) return;
+  while (cloudDocSummaryQueue.length > 0) {
+    const next = cloudDocSummaryQueue.shift()!;
+    queuedCloudDocSummaryKeys.delete(next.dedupeKey);
+    const getNow = next.deps?.now ?? Date.now;
+    if (getNow() > next.queueDeadlineAt) {
+      if (next.isV2Protocol) {
+        void (next.deps?.loadCreds ?? loadCredentials)()
+          .catch(() => null)
+          .then((creds) => reportCloudDocSummaryFailure(next, creds, next.summaryToken, 'timeout'))
+          .finally(() => next.resolve(false));
+      } else {
+        next.resolve(false);
+      }
+      continue;
+    }
+    cloudDocSummaryActive = true;
+    activeCloudDocSummaryJob = next;
+    inFlightCloudDocSummaries.add(next.dedupeKey);
+    void runCloudDocSummaryJob(next)
+      .then((ok) => {
+        next.resolve(ok);
+      })
+      .finally(() => {
+        activeCloudDocSummaryJob = null;
+        cloudDocSummaryActive = false;
+        inFlightCloudDocSummaries.delete(next.dedupeKey);
+        drainNextQueuedCloudDocSummary();
+        stopCloudDocSummaryHeartbeatIfIdle();
+      });
+    return;
+  }
+  stopCloudDocSummaryHeartbeatIfIdle();
+}
+
+export async function handleCloudDocSummaryRequest(
+  cmd: Record<string, unknown>,
+  deps?: CloudDocSummaryExecDeps,
+): Promise<boolean> {
+  const requestId = typeof cmd.requestId === 'string' && cmd.requestId.trim() ? cmd.requestId.trim() : undefined;
+  const docId = typeof cmd.docId === 'string' ? cmd.docId.trim() : '';
+  const name = typeof cmd.name === 'string' ? cmd.name.trim() : '';
+  const contentSha256 = typeof cmd.contentSha256 === 'string' ? cmd.contentSha256.trim() : '';
+  const excerpt = truncateUtf8ByBytes(
+    typeof cmd.excerpt === 'string' ? cmd.excerpt.trim() : '',
+    CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  );
+  const emitAck = (accepted: boolean, reason?: string): void => {
+    if (!requestId || !deps?.serverLink) return;
+    try {
+      deps.serverLink.send({
+        type: CLOUD_DOC_AUTO_SUMMARY_WS.ACK,
+        requestId,
+        docId,
+        accepted,
+        ...(reason ? { reason } : {}),
+      });
+    } catch {
+      // Ignore WS send failure during disconnect
+    }
+  };
+  if (!docId || !name || !contentSha256 || !excerpt) {
+    emitAck(false, 'invalid');
+    return false;
+  }
+
+  const summaryToken = typeof cmd.summaryToken === 'string' && cmd.summaryToken.trim()
+    ? cmd.summaryToken.trim()
+    : undefined;
+  const rawClaimGeneration = typeof cmd.claimGeneration === 'string' && cmd.claimGeneration.trim()
+    ? cmd.claimGeneration.trim()
+    : '';
+  const jwtPayload = parseUnverifiedJwtPayload(summaryToken);
+  const jwtClaimToken = typeof jwtPayload?.claimToken === 'string' && jwtPayload.claimToken.trim()
+    ? jwtPayload.claimToken.trim()
+    : '';
+  const isV2Protocol = cmd.protocolVersion === CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL
+    || Boolean(rawClaimGeneration)
+    || Boolean(jwtClaimToken)
+    || jwtPayload?.tokenUse === 'dispatch';
+  const claimGeneration = rawClaimGeneration
+    || jwtClaimToken
+    || (isV2Protocol && summaryToken ? `tok:${summaryToken}` : 'legacy');
+  const dedupeKey = `${docId}:${contentSha256}:${claimGeneration}`;
+
+  if (inFlightCloudDocSummaries.has(dedupeKey) || queuedCloudDocSummaryKeys.has(dedupeKey)) {
+    emitAck(true, 'duplicate');
+    return false;
+  }
+
+  // Evict superseded queued items for this docId before checking queue capacity so dead generations don't stall or fill slots.
+  if (isV2Protocol) {
+    for (let i = cloudDocSummaryQueue.length - 1; i >= 0; i -= 1) {
+      const queuedItem = cloudDocSummaryQueue[i]!;
+      if (queuedItem.docId === docId && queuedItem.dedupeKey !== dedupeKey) {
+        cloudDocSummaryQueue.splice(i, 1);
+        queuedCloudDocSummaryKeys.delete(queuedItem.dedupeKey);
+        queuedItem.resolve(false);
+      }
+    }
+  }
+
+  const enqueuedAt = deps?.now?.() ?? Date.now();
+  const rawCmdQueueTimeout = typeof cmd.queueTimeoutMs === 'number' && Number.isFinite(cmd.queueTimeoutMs) && cmd.queueTimeoutMs > 0
+    ? cmd.queueTimeoutMs
+    : undefined;
+  const queueTimeoutMs = Math.max(50, deps?.queueTimeoutMs ?? rawCmdQueueTimeout ?? CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS);
+  const queueDeadlineAt = enqueuedAt + queueTimeoutMs;
+
+  if (cloudDocSummaryActive) {
+    const queueLimit = Math.max(0, deps?.maxQueueSize ?? CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX);
+    if (cloudDocSummaryQueue.length >= queueLimit) {
+      emitAck(false, 'queue_full');
+      return false;
+    }
+    const queuedPromise = new Promise<boolean>((resolve) => {
+      queuedCloudDocSummaryKeys.add(dedupeKey);
+      cloudDocSummaryQueue.push({
+        docId,
+        name,
+        contentSha256,
+        excerpt,
+        summaryToken,
+        isV2Protocol,
+        dedupeKey,
+        enqueuedAt,
+        queueDeadlineAt,
+        deps,
+        resolve,
+      });
+    });
+    emitAck(true);
+    ensureCloudDocSummaryHeartbeatTimer(deps);
+    return queuedPromise;
+  }
+
+  cloudDocSummaryActive = true;
+  inFlightCloudDocSummaries.add(dedupeKey);
+  const job: CloudDocSummaryJob = {
+    docId,
+    name,
+    contentSha256,
+    excerpt,
+    summaryToken,
+    isV2Protocol,
+    dedupeKey,
+    enqueuedAt,
+    queueDeadlineAt,
+    deps,
+    resolve: () => {},
+  };
+  activeCloudDocSummaryJob = job;
+  emitAck(true);
+  ensureCloudDocSummaryHeartbeatTimer(deps);
+  try {
+    return await runCloudDocSummaryJob(job);
+  } finally {
+    activeCloudDocSummaryJob = null;
+    cloudDocSummaryActive = false;
+    inFlightCloudDocSummaries.delete(dedupeKey);
+    drainNextQueuedCloudDocSummary();
+    stopCloudDocSummaryHeartbeatIfIdle();
   }
 }

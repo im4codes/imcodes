@@ -11,6 +11,10 @@ import {
   ingestTimelineEventForCache,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
+import {
+  getTimelineHistoryMeta,
+  isTimelineHistoryCanonicalOrdered,
+} from '../src/timeline/timeline-history-meta.js';
 import { TimelineDB } from '../src/timeline-db.js';
 
 function makeEvent(text: string, overrides: Partial<TimelineEvent> = {}): TimelineEvent {
@@ -59,6 +63,7 @@ describe('useTimeline streaming coalescing', () => {
 
   afterEach(() => {
     cleanup();
+    localStorage.clear();
     __resetTimelineCacheForTests();
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -198,5 +203,110 @@ describe('useTimeline streaming coalescing', () => {
     expect(persisted.length).toBeGreaterThan(0);
     expect(persisted.at(-1)?.payload.text).toBe('hel');
     expect(persisted.at(-1)?.payload.streaming).toBe(true);
+  });
+
+  it('falls back to canonical merge without reusing tail lineage when a same-ts replacement advances seq past a neighbor', async () => {
+    let handler: ((msg: ServerMessage) => void) | null = null;
+    const ws = {
+      connected: false,
+      onMessage: (fn: (msg: ServerMessage) => void) => { handler = fn; return () => { handler = null; }; },
+      sendTimelineHistoryRequest: vi.fn(() => 'history-req'),
+    } as unknown as WsClient;
+
+    let latestEvents: TimelineEvent[] = [];
+    function Probe() {
+      const result = useTimeline('deck_tail_order_1', ws, null);
+      latestEvents = result.events;
+      return <div data-testid="order">{result.events.map((e) => `${e.eventId}:${e.seq}`).join(',')}</div>;
+    }
+
+    const { getByTestId } = render(<Probe />);
+    await act(async () => {});
+    await act(async () => { vi.runOnlyPendingTimers(); await Promise.resolve(); });
+
+    const e1 = makeEvent('first-v1', { sessionId: 'deck_tail_order_1', eventId: 'ev-1', ts: 5000, seq: 1, payload: { text: 'first-v1', streaming: true } });
+    const e2 = makeEvent('second', { sessionId: 'deck_tail_order_1', eventId: 'ev-2', ts: 5000, seq: 2, payload: { text: 'second', streaming: true } });
+    act(() => {
+      handler?.({ type: 'timeline.event', event: e1 } as ServerMessage);
+      handler?.({ type: 'timeline.event', event: e2 } as ServerMessage);
+    });
+    await act(async () => { vi.advanceTimersByTime(1); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(getByTestId('order').textContent).toBe('ev-1:1,ev-2:2');
+    const epochBeforeReorder = getTimelineHistoryMeta(latestEvents)?.epoch;
+    expect(isTimelineHistoryCanonicalOrdered(latestEvents)).toBe(true);
+
+    // Same-ts update on ev-1 with seq=3 must NOT stay in slot 0 ahead of ev-2:seq=2.
+    act(() => {
+      handler?.({
+        type: 'timeline.event',
+        event: makeEvent('first-v3', { sessionId: 'deck_tail_order_1', eventId: 'ev-1', ts: 5000, seq: 3, payload: { text: 'first-v3', streaming: false } }),
+      } as ServerMessage);
+    });
+    await act(async () => { vi.advanceTimersByTime(1); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(getByTestId('order').textContent).toBe('ev-2:2,ev-1:3');
+    expect(getTimelineHistoryMeta(latestEvents)?.epoch).not.toBe(epochBeforeReorder);
+    expect(isTimelineHistoryCanonicalOrdered(latestEvents)).toBe(true);
+  });
+
+  it('heals untrusted out-of-order persisted cache via canonical merge before enabling verified tail updates', async () => {
+    const outOfOrderCached: TimelineEvent[] = [
+      makeEvent('later', { sessionId: 'deck_tail_order_2', eventId: 'ev-late', ts: 2000, seq: 2, payload: { text: 'later', streaming: true } }),
+      makeEvent('earlier', { sessionId: 'deck_tail_order_2', eventId: 'ev-early', ts: 1000, seq: 1, payload: { text: 'earlier', streaming: false } }),
+    ];
+    localStorage.setItem('rcc_timeline_snapshot:deck_tail_order_2', JSON.stringify(outOfOrderCached));
+    vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue(null);
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+
+    let handler: ((msg: ServerMessage) => void) | null = null;
+    const ws = {
+      connected: false,
+      onMessage: (fn: (msg: ServerMessage) => void) => { handler = fn; return () => { handler = null; }; },
+      sendTimelineHistoryRequest: vi.fn(() => 'history-req'),
+    } as unknown as WsClient;
+
+    let latestEvents: TimelineEvent[] = [];
+    function Probe() {
+      const result = useTimeline('deck_tail_order_2', ws, null);
+      latestEvents = result.events;
+      return <div data-testid="cache-order">{result.events.map((e) => `${e.eventId}:${e.payload.text}`).join(',')}</div>;
+    }
+
+    const { getByTestId } = render(<Probe />);
+    await act(async () => {});
+    await act(async () => { vi.runOnlyPendingTimers(); await Promise.resolve(); await Promise.resolve(); });
+
+    // Untrusted persisted cache must NOT be marked canonicalOrdered or preserve false tail lineage.
+    expect(latestEvents).toHaveLength(2);
+    expect(isTimelineHistoryCanonicalOrdered(latestEvents)).toBe(false);
+    const untrustedEpoch = getTimelineHistoryMeta(latestEvents)?.epoch;
+
+    // A tail update on ev-late must fall back to canonical merge, sort ev-early before ev-late, and reset epoch.
+    act(() => {
+      handler?.({
+        type: 'timeline.event',
+        event: makeEvent('later-c2', { sessionId: 'deck_tail_order_2', eventId: 'ev-late', ts: 2000, seq: 3, payload: { text: 'later-c2', streaming: true } }),
+      } as ServerMessage);
+    });
+    await act(async () => { vi.advanceTimersByTime(1); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(getByTestId('cache-order').textContent).toBe('ev-early:earlier,ev-late:later-c2');
+    const healedEpoch = getTimelineHistoryMeta(latestEvents)?.epoch;
+    expect(healedEpoch).not.toBe(untrustedEpoch);
+    expect(isTimelineHistoryCanonicalOrdered(latestEvents)).toBe(true);
+
+    // Now that baseline order is canonically proven, subsequent streaming chunks reuse the same epoch lineage.
+    act(() => {
+      handler?.({
+        type: 'timeline.event',
+        event: makeEvent('later-c3', { sessionId: 'deck_tail_order_2', eventId: 'ev-late', ts: 2000, seq: 4, payload: { text: 'later-c3', streaming: false } }),
+      } as ServerMessage);
+    });
+    await act(async () => { vi.advanceTimersByTime(1); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(getByTestId('cache-order').textContent).toBe('ev-early:earlier,ev-late:later-c3');
+    expect(getTimelineHistoryMeta(latestEvents)?.epoch).toBe(healedEpoch);
   });
 });

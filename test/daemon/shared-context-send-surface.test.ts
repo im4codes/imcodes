@@ -124,9 +124,6 @@ vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   lookupAttachment: vi.fn(() => undefined),
 }));
 
-vi.mock('../../src/daemon/preview-relay.js', () => ({
-  handlePreviewCommand: vi.fn(),
-}));
 
 vi.mock('../../src/daemon/provider-sessions.js', () => ({
   listProviderSessions: vi.fn(() => []),
@@ -236,16 +233,17 @@ describe('shared-context send-surface parity integration', () => {
     };
     getTransportRuntimeMock.mockReturnValue(runtime);
     detectStatusAsyncMock.mockResolvedValue('idle');
-    getSessionMock.mockImplementation((name: string) => {
-      if (name === 'deck_transport_brain') return makeSession({ name: 'deck_transport_brain', runtimeType: 'transport', agentType: 'codex-sdk' });
-      if (name === 'deck_proj_brain') return makeSession({ name: 'deck_proj_brain' });
-      if (name === 'deck_proj_w1') return makeSession({ name: 'deck_proj_w1', role: 'w1', runtimeType: 'transport', agentType: 'openclaw', label: 'OpenClaw' });
-      if (name === 'deck_myapp_brain') return makeSession({ name: 'deck_myapp_brain', projectName: 'myapp', runtimeType: 'transport', projectDir: '/myapp' });
-      return null;
-    });
+    const baseCreatedAt = Date.now();
+    const sessionRecords = new Map([
+      ['deck_transport_brain', makeSession({ name: 'deck_transport_brain', runtimeType: 'transport', agentType: 'codex-sdk', createdAt: baseCreatedAt })],
+      ['deck_proj_brain', makeSession({ name: 'deck_proj_brain', createdAt: baseCreatedAt })],
+      ['deck_proj_w1', makeSession({ name: 'deck_proj_w1', role: 'w1', runtimeType: 'transport', agentType: 'openclaw', label: 'OpenClaw', createdAt: baseCreatedAt })],
+      ['deck_myapp_brain', makeSession({ name: 'deck_myapp_brain', projectName: 'myapp', runtimeType: 'transport', projectDir: '/myapp', createdAt: baseCreatedAt })],
+    ]);
+    getSessionMock.mockImplementation((name: string) => sessionRecords.get(name) ?? null);
     listSessionsMock.mockReturnValue([
-      makeSession({ name: 'deck_proj_brain' }),
-      makeSession({ name: 'deck_proj_w1', role: 'w1', runtimeType: 'transport', agentType: 'openclaw', label: 'OpenClaw' }),
+      sessionRecords.get('deck_proj_brain')!,
+      sessionRecords.get('deck_proj_w1')!,
     ]);
     const started = await startHookServer(vi.fn());
     server = started.server;

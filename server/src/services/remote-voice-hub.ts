@@ -12,16 +12,18 @@ import {
   REMOTE_VOICE_SESSION_IDLE_TIMEOUT_MS,
   REMOTE_VOICE_SESSION_READY_TIMEOUT_MS,
   formatDefaultRemoteVoiceNickname,
+  formatVoiceHotwordsContext,
   isValidRemoteVoiceModelRegistration,
   parseProviderNicknamesPref,
   parseRemoteVoiceInboundFrame,
   parseServerSharedProvidersSetting,
   resolveOpenAiTranscriptionEndpoint,
-  sanitizeAsrRepetitionLoop,
+  resolveSessionTranscriptResult,
   sanitizeCrossAccountOwnerLabel,
   sanitizeRemoteVoiceDeviceName,
   sanitizeRemoteVoiceNickname,
   sanitizeRemoteVoiceProviderErrorCode,
+  sanitizeVoiceTranscriptWithHotwords,
   type RemoteVoiceErrorCode,
   type RemoteVoiceModelId,
   type RemoteVoiceModelLabel,
@@ -30,8 +32,18 @@ import {
   type RemoteVoiceServerFrame,
   type RemoteVoiceServerSharedEntry,
 } from '../../../shared/remote-voice.js';
+import { hasPcm16SpeechEnergy } from '../../../shared/voice-hotwords.js';
 import type { Database } from '../db/client.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { getSetting, getUserById, getUserPref } from '../db/queries.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  matchesCompanionFilter,
+  type CompanionCredentialRecord,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
+import { ACCOUNT_WS_CLOSE_CODE } from '../../../shared/user-status.js';
 import {
   encodePcm16MonoToWav,
   loadRuntimeServerAsrServices,
@@ -186,8 +198,10 @@ interface ActiveVoiceSession {
   durationTimer: ReturnType<typeof setTimeout> | null;
   locale?: string;
   sampleRate?: number;
+  hotwords?: string[];
   audioChunks?: Buffer[];
   totalAudioBytes?: number;
+  lastNonEmptyText?: string;
   stopping?: boolean;
   abortController?: AbortController;
 }
@@ -240,6 +254,9 @@ export class RemoteVoiceHub {
   private readonly fetchFn: typeof fetch;
 
   private readonly userSockets = new Map<string, Set<WebSocket>>();
+  private readonly socketSessionEpochs = new Map<WebSocket, number>();
+  private readonly socketAuthKinds = new Map<WebSocket, 'api_key' | 'browser_session'>();
+  private readonly socketCompanions = new Map<WebSocket, { userId: string; credential: CompanionCredentialRecord }>();
   private readonly socketProviderKeys = new Map<WebSocket, { userId: string; deviceId: string }>();
   private readonly providers = new Map<string, Map<string, ProviderConnection>>();
   private readonly sessions = new Map<string, ActiveVoiceSession>();
@@ -500,7 +517,37 @@ export class RemoteVoiceHub {
     });
   }
 
-  listProviders(userId: string): RemoteVoiceProviderInfo[] {
+  private async resolveVisibleSharedOwners(
+    db: Database | undefined,
+    userId: string,
+  ): Promise<ReadonlySet<string> | undefined> {
+    const ownerIds: string[] = [];
+    for (const [ownerUserId, byDevice] of this.providers) {
+      if (ownerUserId === userId) continue;
+      for (const conn of byDevice.values()) {
+        if (this.isServerShared(ownerUserId, conn.info.deviceId)) {
+          ownerIds.push(ownerUserId);
+          break;
+        }
+      }
+    }
+    if (ownerIds.length === 0) return new Set<string>();
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (!db || !plugin?.authorizeVoiceServerShare) {
+      return undefined;
+    }
+    const vis = await plugin.authorizeVoiceServerShare(db, {
+      action: 'filter_visible',
+      actorUserId: userId,
+      providerOwnerUserIds: ownerIds,
+    });
+    if (!vis.allowed) {
+      return new Set<string>();
+    }
+    return vis.visibleOwnerUserIds ? new Set(vis.visibleOwnerUserIds) : undefined;
+  }
+
+  listProviders(userId: string, visibleSharedOwners?: ReadonlySet<string>): RemoteVoiceProviderInfo[] {
     const ownProviders: RemoteVoiceProviderInfo[] = [];
 
     const own = this.providers.get(userId);
@@ -514,6 +561,7 @@ export class RemoteVoiceHub {
 
     for (const [ownerUserId, byDevice] of this.providers) {
       if (ownerUserId === userId) continue;
+      if (visibleSharedOwners !== undefined && !visibleSharedOwners.has(ownerUserId)) continue;
       for (const conn of byDevice.values()) {
         if (!this.isServerShared(ownerUserId, conn.info.deviceId)) continue;
         out.push(this.formatProviderInfo(conn, false));
@@ -566,7 +614,8 @@ export class RemoteVoiceHub {
       }
     }
     await Promise.all([...ownerIdsToLoad].map((id) => this.loadOwnerMetaFromDb(db, id)));
-    return this.listProviders(userId);
+    const visibleOwners = await this.resolveVisibleSharedOwners(db, userId);
+    return this.listProviders(userId, visibleOwners);
   }
 
   getActiveSessionCount(): number {
@@ -593,6 +642,55 @@ export class RemoteVoiceHub {
         }
         closed += 1;
       }
+    }
+    return closed;
+  }
+
+  closeBrowserSocketsForSessionReset(userValidAfter: ReadonlyMap<string, number>, reason = 'session_revoked'): number {
+    let closed = 0;
+    for (const [userId, minValidAfter] of userValidAfter) {
+      if (minValidAfter <= 0) continue;
+      const sockets = this.userSockets.get(userId);
+      if (!sockets) continue;
+      for (const ws of [...sockets]) {
+        if (this.socketAuthKinds.get(ws) === 'api_key') continue;
+        const socketEpoch = this.socketSessionEpochs.get(ws) ?? 0;
+        if (socketEpoch >= minValidAfter) continue;
+        this.teardownSocket(ws, userId, REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED);
+        try {
+          ws.close(4003, reason);
+        } catch {
+          // Ignore close errors.
+        }
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  collectLiveCompanionConnections(): LiveCompanionConnectionEntry[] {
+    const out: LiveCompanionConnectionEntry[] = [];
+    for (const { userId, credential } of this.socketCompanions.values()) {
+      out.push({
+        targetUserId: userId,
+        provenance: credential.provenance,
+        ...(credential.targetIssuedAt !== undefined ? { targetIssuedAt: credential.targetIssuedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  closeCompanionSockets(filter: CompanionWsFilter, reason = COMPANION_REVOKED_WS_REASON): number {
+    let closed = 0;
+    for (const [ws, entry] of [...this.socketCompanions]) {
+      if (!matchesCompanionFilter(entry.credential, entry.userId, filter)) continue;
+      this.teardownSocket(ws, entry.userId, REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED);
+      try {
+        ws.close(ACCOUNT_WS_CLOSE_CODE, reason);
+      } catch {
+        // Ignore close errors.
+      }
+      closed += 1;
     }
     return closed;
   }
@@ -625,6 +723,9 @@ export class RemoteVoiceHub {
       }
     }
     this.userSockets.clear();
+    this.socketSessionEpochs.clear();
+    this.socketAuthKinds.clear();
+    this.socketCompanions.clear();
     this.providers.clear();
     this.socketProviderKeys.clear();
     this.sessions.clear();
@@ -635,7 +736,15 @@ export class RemoteVoiceHub {
     this.db = undefined;
   }
 
-  handleConnection(ws: WebSocket, userId: string, db?: Database, env?: ServerAsrEnvInput): void {
+  handleConnection(
+    ws: WebSocket,
+    userId: string,
+    db?: Database,
+    env?: ServerAsrEnvInput,
+    sessionEpoch = 0,
+    authKind: 'api_key' | 'browser_session' = 'browser_session',
+    companion?: CompanionCredentialRecord,
+  ): void {
     if (db) {
       this.db = db;
     }
@@ -648,6 +757,11 @@ export class RemoteVoiceHub {
           this.broadcastProvidersForOwnerChange(userId);
         }).catch(() => {});
       }
+    }
+    this.socketSessionEpochs.set(ws, sessionEpoch);
+    this.socketAuthKinds.set(ws, authKind);
+    if (companion) {
+      this.socketCompanions.set(ws, { userId, credential: companion });
     }
     let sockets = this.userSockets.get(userId);
     if (!sockets) {
@@ -851,11 +965,21 @@ export class RemoteVoiceHub {
         this.refreshServerAsrServices(this.db, this.envConfig),
       ]);
     }
+    const plugin = getLoadedEnterpriseServerPlugin();
     for (const [ownerUserId, byDevice] of this.providers) {
       if (ownerUserId === callerUserId) continue;
       if (!this.isServerShared(ownerUserId, targetDeviceId)) continue;
       const candidate = byDevice.get(targetDeviceId);
-      if (candidate) return { kind: 'pc_app', provider: candidate };
+      if (!candidate) continue;
+      if (this.db && plugin?.authorizeVoiceServerShare) {
+        const decision = await plugin.authorizeVoiceServerShare(this.db, {
+          action: 'connect',
+          actorUserId: callerUserId,
+          providerOwnerUserId: ownerUserId,
+        });
+        if (!decision.allowed) continue;
+      }
+      return { kind: 'pc_app', provider: candidate };
     }
     const asrSvc = this.serverAsrServices.get(targetDeviceId);
     if (asrSvc && asrSvc.enabled) {
@@ -867,7 +991,7 @@ export class RemoteVoiceHub {
   private async startSession(
     clientWs: WebSocket,
     clientUserId: string,
-    frame: { sessionId: string; targetDeviceId: string; locale?: string; sampleRate: number },
+    frame: { sessionId: string; targetDeviceId: string; locale?: string; sampleRate: number; hotwords?: string[]; allowSharedHotwords?: boolean },
   ): Promise<void> {
     if (this.sessions.has(frame.sessionId)) {
       safeSendWs(clientWs, {
@@ -906,6 +1030,7 @@ export class RemoteVoiceHub {
         durationTimer: null,
         locale: frame.locale,
         sampleRate: frame.sampleRate,
+        ...(frame.hotwords && frame.hotwords.length > 0 ? { hotwords: [...frame.hotwords] } : {}),
         audioChunks: [],
         totalAudioBytes: 0,
         stopping: false,
@@ -950,6 +1075,12 @@ export class RemoteVoiceHub {
       return;
     }
 
+    const isOwnProvider = provider.userId === clientUserId;
+    const canForwardHotwords = isOwnProvider || frame.allowSharedHotwords === true;
+    const effectiveHotwords = canForwardHotwords && frame.hotwords && frame.hotwords.length > 0
+      ? [...frame.hotwords]
+      : undefined;
+
     const session: ActiveVoiceSession = {
       sessionId: frame.sessionId,
       kind: 'pc_app',
@@ -963,6 +1094,7 @@ export class RemoteVoiceHub {
       readyTimer: null,
       idleTimer: null,
       durationTimer: null,
+      ...(effectiveHotwords ? { hotwords: effectiveHotwords } : {}),
     };
     provider.activeSessionId = frame.sessionId;
     this.sessions.set(frame.sessionId, session);
@@ -992,6 +1124,7 @@ export class RemoteVoiceHub {
       sessionId: frame.sessionId,
       ...(frame.locale ? { locale: frame.locale } : {}),
       sampleRate: frame.sampleRate,
+      ...(effectiveHotwords ? { hotwords: effectiveHotwords } : {}),
     });
   }
 
@@ -1099,7 +1232,7 @@ export class RemoteVoiceHub {
     session.audioChunks = [];
     session.totalAudioBytes = 0;
 
-    if (pcmBuffer.length === 0) {
+    if (pcmBuffer.length === 0 || !hasPcm16SpeechEnergy(pcmBuffer, session.sampleRate)) {
       if (this.sessions.get(session.sessionId) === session) {
         safeSendWs(session.clientWs, { type: 'voice.session.end', sessionId: session.sessionId });
         this.cleanupSession(session.sessionId);
@@ -1125,6 +1258,12 @@ export class RemoteVoiceHub {
     const lang = normalizeAsrLanguage(session.locale);
     if (lang) {
       formData.append('language', lang);
+    }
+    if (session.hotwords && session.hotwords.length > 0) {
+      const prompt = formatVoiceHotwordsContext(session.hotwords);
+      if (prompt) {
+        formData.append('prompt', prompt);
+      }
     }
 
     const abortController = session.abortController ?? new AbortController();
@@ -1190,7 +1329,7 @@ export class RemoteVoiceHub {
         return;
       }
 
-      const sanitized = sanitizeAsrRepetitionLoop(transcript);
+      const sanitized = sanitizeVoiceTranscriptWithHotwords(transcript, session.hotwords);
       if (sanitized.length > 0) {
         safeSendWs(session.clientWs, {
           type: 'voice.session.result',
@@ -1234,14 +1373,20 @@ export class RemoteVoiceHub {
     const session = this.sessions.get(sessionId);
     if (!session || session.providerUserId !== providerUserId || session.providerWs !== providerWs) return;
     this.resetIdleTimer(session);
-    const sanitized = sanitizeAsrRepetitionLoop(text);
-    if (!isFinal && sanitized.length === 0) {
+    const resolved = resolveSessionTranscriptResult(
+      text,
+      isFinal,
+      session.lastNonEmptyText ?? '',
+      session.hotwords,
+    );
+    session.lastNonEmptyText = resolved.nextLastNonEmptyText;
+    if (!resolved.emit) {
       return;
     }
     safeSendWs(session.clientWs, {
       type: 'voice.session.result',
       sessionId,
-      text: sanitized,
+      text: resolved.text,
       isFinal,
     });
   }
@@ -1285,6 +1430,7 @@ export class RemoteVoiceHub {
     if (session.readyTimer) clearTimeout(session.readyTimer);
     if (session.idleTimer) clearTimeout(session.idleTimer);
     if (session.durationTimer) clearTimeout(session.durationTimer);
+    session.hotwords = undefined;
     if (session.audioChunks) {
       session.audioChunks = [];
       session.totalAudioBytes = 0;
@@ -1299,6 +1445,9 @@ export class RemoteVoiceHub {
   }
 
   private teardownSocket(ws: WebSocket, userId: string, disconnectErrorCode: RemoteVoiceErrorCode): void {
+    this.socketSessionEpochs.delete(ws);
+    this.socketAuthKinds.delete(ws);
+    this.socketCompanions.delete(ws);
     const sockets = this.userSockets.get(userId);
     if (sockets) {
       sockets.delete(ws);
@@ -1460,6 +1609,20 @@ export class RemoteVoiceHub {
   private broadcastProvidersUpdated(userId: string): void {
     const sockets = this.userSockets.get(userId);
     if (!sockets || sockets.size === 0) return;
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (this.db && plugin?.authorizeVoiceServerShare) {
+      void this.resolveVisibleSharedOwners(this.db, userId)
+        .then((visibleOwners) => {
+          const currentSockets = this.userSockets.get(userId);
+          if (!currentSockets || currentSockets.size === 0) return;
+          const providers = this.listProviders(userId, visibleOwners);
+          for (const ws of currentSockets) {
+            safeSendWs(ws, { type: 'voice.providers.updated', providers });
+          }
+        })
+        .catch(() => {});
+      return;
+    }
     const providers = this.listProviders(userId);
     for (const ws of sockets) {
       safeSendWs(ws, { type: 'voice.providers.updated', providers });

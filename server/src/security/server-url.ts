@@ -32,3 +32,13 @@ export function isCanonicalServerOrigin(value: string): boolean {
     return false;
   }
 }
+
+export function allowedServerOrigins(env: { SERVER_URL?: string; ALLOWED_ORIGINS?: string }): Set<string> {
+  const origins = new Set<string>();
+  if (env.SERVER_URL) origins.add(env.SERVER_URL.replace(/\/$/, ''));
+  for (const value of (env.ALLOWED_ORIGINS ?? '').split(',')) {
+    const origin = value.trim();
+    if (origin) origins.add(origin.replace(/\/$/, ''));
+  }
+  return origins;
+}

@@ -17,8 +17,8 @@ export function LanguageSwitcher() {
 
   const onChange = (e: Event) => {
     const next = (e.target as HTMLSelectElement).value;
-    i18n.changeLanguage(next);
     try { localStorage.setItem('imcodes_lang', next); } catch { /* ignore */ }
+    i18n.changeLanguage(next);
   };
 
   return (

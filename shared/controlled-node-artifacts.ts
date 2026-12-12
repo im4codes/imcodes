@@ -4,8 +4,10 @@
 // binary while the enrolled machine still reports its real runtime architecture.
 
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILES,
   isControlledNodeAbiTarget,
   normalizeControlledNodeAbiProfile,
   type ControlledNodeAbiProfile,
@@ -51,7 +53,61 @@ export const CONTROLLED_NODE_CANONICAL_ARTIFACTS: readonly ControlledNodeArtifac
 export const CONTROLLED_NODE_ARTIFACT_VARIANTS: readonly ControlledNodeArtifactPair[] = [
   ...CONTROLLED_NODE_CANONICAL_ARTIFACTS,
   { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_GLIBC217 },
+  { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARM64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
 ];
+
+export const CONTROLLED_NODE_MODERN_FILENAMES = {
+  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-node.exe',
+  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-node-macos',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-node-linux',
+} as const;
+
+export const CONTROLLED_NODE_EDGE_FILENAMES = {
+  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge.exe',
+  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-edge-macos',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge-linux',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARM64}`]: 'imcodes-edge-linux-arm64',
+} as const;
+
+/** Resolve the exact packaged executable filename for a canonical artifact target, or null if unsupported. */
+export function controlledNodeArtifactFilename(
+  os: string,
+  arch: string,
+  abiProfile?: unknown,
+): string | null {
+  const profile = normalizeControlledNodeAbiProfile(abiProfile);
+  if (!profile) return null;
+  if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
+    return os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64
+      ? CONTROLLED_NODE_ABI_PROFILES.GLIBC217.fileName
+      : null;
+  }
+  const key = `${os}:${arch}`;
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    return (CONTROLLED_NODE_EDGE_FILENAMES as Record<string, string | undefined>)[key] ?? null;
+  }
+  return (CONTROLLED_NODE_MODERN_FILENAMES as Record<string, string | undefined>)[key] ?? null;
+}
+
+/**
+ * Derive the user-visible download filename for a selected edition.
+ * Only Linux x64 Remote Desktop Edition adds a `-desktop` suffix (`imcodes-edge-linux`
+ * -> `imcodes-edge-linux-desktop`); headless, Windows, macOS, and arm64 stay unchanged.
+ */
+export function controlledNodeArtifactFilenameForEdition(
+  filename: string,
+  withRemoteDesktop = false,
+): string {
+  if (!withRemoteDesktop) return filename;
+  if (filename.toLowerCase().endsWith('.exe')) {
+    const base = filename.slice(0, -4);
+    return base.endsWith('-desktop') ? filename : `${base}-desktop.exe`;
+  }
+  return filename.endsWith('-desktop') ? filename : `${filename}-desktop`;
+}
 
 export const CONTROLLED_NODE_OS_ORDER: readonly ControlledNodeOs[] = [
   CONTROLLED_NODE_OS_WIN,
@@ -213,11 +269,29 @@ export const CONTROLLED_NODE_ARTIFACT_HEADERS = {
   FILENAME: 'x-imcodes-node-artifact-filename',
   VERSION: 'x-imcodes-node-artifact-version',
   ABI_PROFILE: 'x-imcodes-node-artifact-abi-profile',
+  RUNTIME_ARCH: 'x-imcodes-node-runtime-arch',
   AUTHENTICODE_SIGNER_SHA256: 'x-imcodes-node-artifact-authenticode-signer-sha256',
   REMOTE_DESKTOP_PROTOCOL_VERSION: 'x-imcodes-remote-desktop-protocol-version',
   RELEASE_MANIFEST_SHA256: 'x-imcodes-node-release-manifest-sha256',
   EXTERNAL_REDIRECT: 'x-imcodes-external-artifact-redirect',
 } as const;
+
+/**
+ * Resolve a controlled node's concrete runtime architecture (`'x64'` | `'arm64'`),
+ * preferring a valid caller-declared header over the enrolled DB row while
+ * safely ignoring unrecognized values such as `'universal'`.
+ */
+export function resolveControlledNodeRuntimeArch(
+  headerArch?: unknown,
+  dbArch?: unknown,
+): ControlledNodeArch | null {
+  for (const candidate of [headerArch, dbArch]) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = candidate.trim().toLowerCase();
+    if (isControlledNodeArch(normalized)) return normalized;
+  }
+  return null;
+}
 
 export const CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN = '1';
 export const CONTROLLED_NODE_EXTERNAL_MAX_REDIRECTS = 5;
@@ -270,7 +344,7 @@ export function controlledNodeArtifactKey(
 
 export function isCanonicalControlledNodePair(os: string, arch: string, abiProfile?: unknown): boolean {
   if (!isControlledNodeAbiTarget(os, arch, abiProfile)) return false;
-  return CONTROLLED_NODE_CANONICAL_ARTIFACTS.some((pair) => pair.os === os && pair.arch === arch);
+  return controlledNodeArtifactFilename(os, arch, abiProfile) !== null;
 }
 
 /** Normalize a current artifact target or a legacy macOS runtime target. */
@@ -279,6 +353,19 @@ export function normalizeControlledNodeArtifactPair(os: string, arch: string, ab
   if (!profile || !isControlledNodeAbiTarget(os, arch, profile)) return null;
   if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
     return { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: profile };
+  }
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    if (os === CONTROLLED_NODE_OS_MAC
+      && (arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL || arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64)) {
+      return { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL, abiProfile: profile };
+    }
+    if (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64) {
+      return { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: profile };
+    }
+    if (os === CONTROLLED_NODE_OS_LINUX && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64)) {
+      return { os: CONTROLLED_NODE_OS_LINUX, arch, abiProfile: profile };
+    }
+    return null;
   }
   const canonical = CONTROLLED_NODE_CANONICAL_ARTIFACTS.find((pair) => pair.os === os && pair.arch === arch);
   if (canonical) return canonical;
@@ -289,7 +376,19 @@ export function normalizeControlledNodeArtifactPair(os: string, arch: string, ab
   return null;
 }
 
-export function isControlledNodeRuntimePair(os: string, arch: string): boolean {
+export function isControlledNodeRuntimePair(os: string, arch: string, abiProfile?: unknown): boolean {
+  const profile = normalizeControlledNodeAbiProfile(abiProfile);
+  if (!profile) return false;
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    return (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64)
+      || (os === CONTROLLED_NODE_OS_MAC
+        && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64))
+      || (os === CONTROLLED_NODE_OS_LINUX
+        && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64));
+  }
+  if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
+    return os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64;
+  }
   return (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64)
     || (os === CONTROLLED_NODE_OS_MAC
       && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64))
@@ -301,14 +400,21 @@ export function isControlledNodeArtifactCompatibleWithRuntime(
   artifactArch: string,
   runtimeOs: string,
   runtimeArch: string,
+  abiProfile?: unknown,
 ): boolean {
-  if (!isControlledNodeRuntimePair(runtimeOs, runtimeArch) || artifactOs !== runtimeOs) return false;
+  if (!isControlledNodeRuntimePair(runtimeOs, runtimeArch, abiProfile) || artifactOs !== runtimeOs) return false;
   // Preserve redemption of already-downloaded legacy per-architecture packages.
   if (artifactArch === runtimeArch) return true;
   return artifactOs === CONTROLLED_NODE_OS_MAC
     && artifactArch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
-    && isCanonicalControlledNodePair(artifactOs, artifactArch);
+    && isCanonicalControlledNodePair(artifactOs, artifactArch, abiProfile);
 }
+
+const ABI_PROFILE_SORT_ORDER = new Map<ControlledNodeAbiProfile, number>([
+  [CONTROLLED_NODE_ABI_MODERN, 0],
+  [CONTROLLED_NODE_ABI_GLIBC217, 1],
+  [CONTROLLED_NODE_ABI_EDGE, 2],
+]);
 
 export function compareControlledNodeArtifactPairs(
   a: ControlledNodeArtifactPair,
@@ -318,7 +424,9 @@ export function compareControlledNodeArtifactPairs(
   if (osCmp !== 0) return osCmp;
   const archCmp = CONTROLLED_NODE_ARCH_ORDER.indexOf(a.arch) - CONTROLLED_NODE_ARCH_ORDER.indexOf(b.arch);
   if (archCmp !== 0) return archCmp;
-  return Number(a.abiProfile === CONTROLLED_NODE_ABI_GLIBC217) - Number(b.abiProfile === CONTROLLED_NODE_ABI_GLIBC217);
+  const aRank = ABI_PROFILE_SORT_ORDER.get(a.abiProfile ?? CONTROLLED_NODE_ABI_MODERN) ?? 0;
+  const bRank = ABI_PROFILE_SORT_ORDER.get(b.abiProfile ?? CONTROLLED_NODE_ABI_MODERN) ?? 0;
+  return aRank - bRank;
 }
 
 /* ────────────────────────────────────────────────────────────────────────── */
@@ -389,19 +497,19 @@ export const CONTROLLED_NODE_TICKET_TTL_MS: Readonly<
  * How many downloads a ticket admits, per delivery mode.
  *
  * `browser` enrols one machine, with spare attempts so a failed download is
- * recoverable. `remote_link` uses `null` deliberately: it may be carried to any
- * number of machines until explicit revocation and must never fail because a
- * consume counter crossed an arbitrary threshold. The install command is a
- * separate, ten-year credential whose bounded fleet budget remains unchanged.
+ * recoverable. `remote_link` and `install_command` both use `null`
+ * deliberately: they may be carried to any number of machines until explicit
+ * revocation/expiry and must never fail because a consume counter crossed an
+ * arbitrary threshold.
  *
  * `null` is persisted as SQL NULL. Do not replace it with a very large integer:
  * doing so would only hide a finite limit and eventually make an otherwise-live
- * link fail for the wrong reason.
+ * credential fail for the wrong reason.
  */
 export const CONTROLLED_NODE_TICKET_MAX_CONSUMES = {
   [CONTROLLED_NODE_TICKET_DELIVERY.BROWSER]: 3,
   [CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK]: null,
-  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: 500,
+  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: null,
 } as const satisfies Readonly<Record<ControlledNodeTicketDelivery, number | null>>;
 
 /**
@@ -475,6 +583,35 @@ export function controlledNodeTicketTtlMs(delivery?: ControlledNodeTicketDeliver
 export const CONTROLLED_NODE_ENROLL_AUDIT_ACTION = {
   TICKET_REVOKE: 'enroll.v2.ticket.revoke',
 } as const;
+
+/** Mount-relative and full API paths for listing active stable remote-link bindings (metadata only). */
+export const CONTROLLED_NODE_REMOTE_LINKS_SUBPATH = '/v2/tickets/remote-links';
+export const CONTROLLED_NODE_REMOTE_LINKS_PATH = '/api/enroll/v2/tickets/remote-links';
+
+export const CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS = {
+  UNGROUPED: 'ungrouped',
+  ACTIVE: 'active',
+  DELETED: 'deleted',
+  UNAUTHORIZED: 'unauthorized',
+} as const;
+
+export const CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING = 'controlled_node_target_group_rollout_pending';
+
+export type ControlledNodeRemoteLinkTeamStatus =
+  (typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS)[keyof typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS];
+
+export interface ControlledNodeRemoteLinkMetadata {
+  ticketId: string;
+  os: string;
+  arch: string;
+  abiProfile: string;
+  withRemoteDesktop?: boolean;
+  hostServerId: string | null;
+  targetTeamId: string | null;
+  teamName: string | null;
+  teamStatus: ControlledNodeRemoteLinkTeamStatus;
+  createdAt: number;
+}
 
 /**
  * Download budget for a delivery mode, validated for the same reason as the

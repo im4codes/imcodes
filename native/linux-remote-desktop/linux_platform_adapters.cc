@@ -120,10 +120,14 @@ std::unique_ptr<LinuxPlatformAdapters> LinuxPlatformAdapters::Create(
   // scripts/install-linux-desktop-environment.sh --with-vnc wires up.
   adapters->vnc_capture_ = std::make_unique<VncCaptureAdapter>(
       "127.0.0.1", static_cast<std::uint16_t>(5900), DiscoverVncPassword());
+  adapters->disclosure_ = std::make_unique<X11DisclosureAdapter>(connection);
   adapters->input_ = std::make_unique<X11InputAdapter>(connection);
+  adapters->input_->SetActivityCallback(
+      [disclosure = adapters->disclosure_.get()]() {
+        if (disclosure != nullptr) disclosure->NotifyActivity();
+      });
   adapters->clipboard_ = std::make_unique<X11ClipboardAdapter>(connection);
   adapters->display_ = std::make_unique<X11DisplayAdapter>(connection);
-  adapters->disclosure_ = std::make_unique<X11DisclosureAdapter>(connection);
   adapters->session_monitor_ = std::make_unique<LinuxSessionMonitor>(adapters->facts_);
 
   // Prefer the portal, then direct X11, then VNC as a last resort -- in

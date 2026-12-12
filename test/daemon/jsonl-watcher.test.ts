@@ -394,6 +394,21 @@ describe('parseLine — event type coverage', () => {
       multiSelect: true,
       options: [{ label: 'Daemon' }, { label: 'Web' }],
     }]);
+    expect(askEvents[0].payload.suppressPush).toBeUndefined();
+  });
+
+  it('marks ask.question emitted during Claude JSONL history replay with suppressPush', async () => {
+    const filePath = join(testDir, 'replay-ask.jsonl');
+    await writeFile(filePath, askUserQuestion(['Replay old prompt?']));
+
+    await startWatchingFile('test_session', filePath);
+    emittedEvents.length = 0;
+    await emitRecentHistory('test_session', filePath);
+    await new Promise((r) => setTimeout(r, 100));
+
+    const askEvents = emittedEvents.filter((e) => e.session === 'test_session' && e.type === 'ask.question');
+    expect(askEvents).toHaveLength(1);
+    expect(askEvents[0].payload.suppressPush).toBe(true);
   });
 
   it('falls back to generic tool.call for malformed ask_question tool_use in JSONL', async () => {

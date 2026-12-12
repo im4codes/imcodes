@@ -9,17 +9,19 @@
  * - All existing chat CSS classes
  */
 import { h } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
+import katex from 'katex';
 import { useTranslation } from 'react-i18next';
 import {
-  chatPathHasFileExtension,
   findChatFileReferencesInText,
+  hasExplicitLocalPathPrefix,
+  isBareWebDomain,
   markdownLocalPath,
-  normalizeChatFileReference,
   normalizeLocalMarkdownDestinations,
+  resolveDelimitedChatFileReference,
 } from '@shared/chat-local-path.js';
-import { splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
+import { isHttpUrl, sanitizePublicImageSrc, sanitizePublicLinkHref, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
@@ -35,11 +37,19 @@ import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
   parseCloudDocQuoteTag,
+  splitTextByCloudDocQuoteTags,
 } from '../cloud-docs-reference.js';
 import {
   REMOTE_DESKTOP_CITATION_PREFIX,
+  matchRemoteDesktopCitationAt,
   parseRemoteDesktopCitationTag,
 } from '@shared/remote-desktop-reference.js';
+import {
+  MACHINE_MARKER_PREFIX,
+  parseMachineReferenceTag,
+  scanMachineReferenceAt,
+  splitTextByRemoteDesktopAndMachineReferences,
+} from '@shared/machine-reference.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import {
   ChatLoopbackLink,
@@ -55,6 +65,7 @@ interface Props {
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   /** Called to download a file path. Only shown for paths with extensions. */
   onDownload?: ChatPathDownloadHandler;
@@ -67,6 +78,7 @@ interface RenderContext {
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -74,6 +86,7 @@ interface RenderContext {
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   downloadLabel: string;
   htmlPreviewLabel: string;
+  remoteDesktopLabels: { copy: string; copied: string; quote: string };
   trailingCloudDocId?: string | null;
 }
 
@@ -85,6 +98,7 @@ function CodeBlock({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -92,12 +106,14 @@ function CodeBlock({
   onOpenLocalWebPreview,
   downloadLabel,
   htmlPreviewLabel,
+  remoteDesktopLabels,
 }: {
   lang?: string;
   text: string;
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -105,6 +121,7 @@ function CodeBlock({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   downloadLabel: string;
   htmlPreviewLabel: string;
+  remoteDesktopLabels: { copy: string; copied: string; quote: string };
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -121,6 +138,7 @@ function CodeBlock({
     onPathClick,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
     onUrlClick,
     onDownload,
     onHtmlPreview,
@@ -128,6 +146,7 @@ function CodeBlock({
     onOpenLocalWebPreview,
     downloadLabel,
     htmlPreviewLabel,
+    remoteDesktopLabels,
   };
 
   return (
@@ -138,6 +157,7 @@ function CodeBlock({
           <button
             type="button"
             class={`chat-code-copy-btn${copied ? ' is-copied' : ''}`}
+            data-copy-ignore="true"
             onClick={handleCopy}
             title={copied ? t('common.copied') : t('common.copy')}
             aria-label={copied ? t('common.copied') : t('common.copy')}
@@ -235,6 +255,19 @@ function renderToken(
       return <span key={key}>{splitPathsAndUrlsInternal(t.raw, ctx)}</span>;
     }
 
+    case 'remoteDesktopRef': {
+      const t = token as unknown as { raw: string; targetId: string; label?: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderRemoteDesktopAction({
+        key,
+        targetId: t.targetId,
+        content: t.label ?? t.targetId,
+        onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+        onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
     case 'strong': {
       const t = token as Tokens.Strong;
       return <strong key={key}>{renderInlineTokens(t.tokens, ctx, inLink, !!ctx.trailingCloudDocId)}</strong>;
@@ -263,13 +296,15 @@ function renderToken(
             onCloudDocClick: ctx.onCloudDocClick,
           });
         }
-        const rdTag = parseRemoteDesktopCitationTag(t.text);
+        const rdTag = parseRemoteDesktopCitationTag(t.text) ?? parseMachineReferenceTag(t.text);
         if (rdTag) {
           return renderRemoteDesktopAction({
             key,
             targetId: rdTag.targetId,
-            content: rdTag.name,
+            content: rdTag.name ?? rdTag.targetId,
             onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+            onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           });
         }
         const cloudDocIdToken = extractCloudDocIdToken(t.text);
@@ -284,13 +319,15 @@ function renderToken(
           });
         }
       }
-      if (!inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
+      const trimmedCode = t.text.trim();
+      const codePath = resolveDelimitedChatFileReference(t.text, { allowSpaces: true });
+      const isExplicitCodeFile = hasExplicitLocalPathPrefix(trimmedCode) && !!codePath;
+      if (!isExplicitCodeFile && !inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
         return <code key={key} class="chat-inline-code">{splitPathsAndUrlsInternal(t.text, { ...ctx, trailingCloudDocId: undefined })}</code>;
       }
       // Detect complete file references inside backtick code spans — agents
-      // commonly use this old output format, including source `path:line`.
-      const codePath = normalizeChatFileReference(t.text);
-      if (codePath && chatPathHasFileExtension(codePath)) {
+      // commonly use this old output format, including source `path:line` or spaced bare names.
+      if (codePath) {
         if (!inLink && ctx.trailingCloudDocId) {
           return renderCloudDocAction({
             key,
@@ -329,6 +366,7 @@ function renderToken(
           onPathClick={ctx.onPathClick}
           onCloudDocClick={ctx.onCloudDocClick}
           onRemoteDesktopClick={ctx.onRemoteDesktopClick}
+          onRemoteDesktopQuote={ctx.onRemoteDesktopQuote}
           onUrlClick={ctx.onUrlClick}
           onDownload={ctx.onDownload}
           onHtmlPreview={ctx.onHtmlPreview}
@@ -336,6 +374,7 @@ function renderToken(
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           downloadLabel={ctx.downloadLabel}
           htmlPreviewLabel={ctx.htmlPreviewLabel}
+          remoteDesktopLabels={ctx.remoteDesktopLabels}
         />
       );
     }
@@ -358,6 +397,7 @@ function renderToken(
           key,
           path,
           content: renderInlineTokens(t.tokens, ctx, true),
+          copyLabel: t.text,
           onPathClick: ctx.onPathClick,
           onDownload: ctx.onDownload,
           onHtmlPreview: ctx.onHtmlPreview,
@@ -367,15 +407,28 @@ function renderToken(
         });
       }
       const sanitizedHref = trimDetectedUrl(t.href);
+      const resolvedHref = !isHttpUrl(sanitizedHref) && isBareWebDomain(sanitizedHref)
+        ? `https://${sanitizedHref}`
+        : sanitizedHref;
       const inlineText = typeof (t as { text?: unknown }).text === 'string' ? String((t as { text?: unknown }).text) : '';
       const isAutoLinkLike = !inlineText || inlineText === t.href;
       const trailingText = isAutoLinkLike && inlineText.startsWith(sanitizedHref)
         ? inlineText.slice(sanitizedHref.length)
         : '';
       const linkText = isAutoLinkLike ? sanitizedHref : renderInlineTokens(t.tokens, ctx, true);
+      const safeHref = sanitizePublicLinkHref(resolvedHref);
+      if (!safeHref) {
+        return (
+          <span key={key} class="chat-unsafe-link">
+            {linkText}
+            {trailingText ? <span>{trailingText}</span> : null}
+          </span>
+        );
+      }
       const link = (
         <ChatLoopbackLink
-          href={sanitizedHref}
+          href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -388,7 +441,8 @@ function renderToken(
       return (
         <ChatLoopbackLink
           key={key}
-          href={sanitizedHref}
+          href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -413,7 +467,11 @@ function renderToken(
           htmlPreviewLabel: ctx.htmlPreviewLabel,
         });
       }
-      return <img key={key} src={t.href} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
+      const safeSrc = sanitizePublicImageSrc(t.href);
+      if (!safeSrc) {
+        return <span key={key} class="chat-unsafe-link">{t.text || (/^data:/i.test(t.href.trim()) ? '' : t.href)}</span>;
+      }
+      return <img key={key} src={safeSrc} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
     }
 
     case 'table': {
@@ -474,14 +532,40 @@ function renderToken(
       return <span key={key} />;
 
     case 'html': {
-      // Strip raw HTML for security — render as plain text
+      // Allow bare <br> tags (common in GFM table cells); strip all other raw HTML to plain text
       const t = token as Tokens.HTML;
+      if (/^<br\s*\/?>$/i.test(t.raw.trim())) {
+        return <br key={key} />;
+      }
       return <span key={key}>{t.raw}</span>;
     }
 
     case 'escape': {
       const t = token as Tokens.Escape;
       return <span key={key}>{t.text}</span>;
+    }
+
+    case 'mathBlock': {
+      const t = token as unknown as { text: string };
+      return (
+        <div
+          key={key}
+          class="chat-math-block"
+          dangerouslySetInnerHTML={{ __html: renderLatexToHtml(t.text, true) }}
+        />
+      );
+    }
+
+    case 'mathInline': {
+      const t = token as unknown as { text: string; displayMode?: boolean };
+      const isDisplay = Boolean(t.displayMode);
+      return (
+        <span
+          key={key}
+          class={isDisplay ? 'chat-math-inline chat-math-inline-display' : 'chat-math-inline'}
+          dangerouslySetInnerHTML={{ __html: renderLatexToHtml(t.text, isDisplay) }}
+        />
+      );
     }
 
     default:
@@ -497,18 +581,19 @@ function splitPathsAndUrlsInternal(
   ctx: RenderContext,
 ): h.JSX.Element[] {
   const hasCloudDocText = text.includes('cdoc_') || text.includes('[CloudDoc:');
-  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
-  if (
-    !ctx.onPathClick
-    && !ctx.onUrlClick
-    && !ctx.onImagePreview
-    && !ctx.onOpenLocalWebPreview
-    && !ctx.onCloudDocClick
-    && !ctx.onRemoteDesktopClick
-    && !ctx.trailingCloudDocId
-    && !hasCloudDocText
-    && !hasRemoteDesktopText
-  ) {
+  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
+  const hasAnyHandler = Boolean(
+    ctx.onPathClick
+    || ctx.onUrlClick
+    || ctx.onImagePreview
+    || ctx.onOpenLocalWebPreview
+    || ctx.onCloudDocClick
+    || ctx.onRemoteDesktopClick
+    || ctx.trailingCloudDocId
+    || hasCloudDocText
+    || hasRemoteDesktopText,
+  );
+  if (!hasAnyHandler && (!text.includes('.') || !splitTextByHttpUrls(text).some((chunk) => chunk.type === 'url'))) {
     return [<span>{text}</span>];
   }
 
@@ -558,6 +643,8 @@ function splitPathsAndUrlsInternal(
   return splitTextWithCloudDocsAndUrls(text, {
     onCloudDocClick: ctx.onCloudDocClick,
     onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+    onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+    remoteDesktopLabels: ctx.remoteDesktopLabels,
     onUrlClick: ctx.onUrlClick,
     onOpenLocalWebPreview: ctx.onOpenLocalWebPreview,
     renderPlainText: (chunkText, baseOffset) => {
@@ -643,25 +730,468 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // or raw logs under the 20k markdown limit). Once the failed-scan budget for a
 // single parse pass is exhausted, remaining unclosed delimiters degrade cleanly to
 // plain text instead of wedging the main thread.
-const MAX_FAILED_INLINE_SCAN_CHARS = 120_000;
+const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false };
+
+/**
+ * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
+ * intraword underscores like `foo_bar`, trailing globs like `eth*`) do not
+ * drain the failed-scan budget; only unclosed opening candidates that scanned
+ * `src` are charged by `src.length`.
+ */
+function didEnterInlineDelimiterScan(
+  lDelimMatch: RegExpExecArray | null,
+  leadingPrefix: string | undefined,
+  prevChar: string,
+  punctuation: RegExp,
+): boolean {
+  if (!lDelimMatch) return false;
+  return !leadingPrefix || !prevChar || Boolean(punctuation.exec(prevChar));
+}
+function escapeUnescapedPipes(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === '|') {
+      let backslashes = 0;
+      for (let j = i - 1; j >= 0 && value[j] === '\\'; j -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 0) {
+        out += '\\|';
+        continue;
+      }
+    }
+    out += value[i];
+  }
+  return out;
+}
+
+function isSingleLineSinglePipeToken(value: string): boolean {
+  if (!value || value.includes('\n') || value.includes('\r')) return false;
+  const firstPipe = value.indexOf('|');
+  return firstPipe !== -1 && value.indexOf('|', firstPipe + 1) === -1;
+}
+
+function protectCitationPipesInTableLine(line: string): string {
+  if (!line.includes('[CloudDoc:') && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !line.includes(MACHINE_MARKER_PREFIX)) {
+    return line;
+  }
+  let out = '';
+  for (const quoteSeg of splitTextByCloudDocQuoteTags(line)) {
+    if (quoteSeg.type === 'cloud_doc') {
+      out += isSingleLineSinglePipeToken(quoteSeg.value)
+        ? escapeUnescapedPipes(quoteSeg.value)
+        : quoteSeg.value;
+      continue;
+    }
+    for (const rdSeg of splitTextByRemoteDesktopAndMachineReferences(quoteSeg.value)) {
+      out += rdSeg.type === 'remote_desktop' && isSingleLineSinglePipeToken(rdSeg.value)
+        ? escapeUnescapedPipes(rdSeg.value)
+        : rdSeg.value;
+    }
+  }
+  return out;
+}
+
+function protectCitationPipesInTableText(text: string): string {
+  if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !text.includes(MACHINE_MARKER_PREFIX)) {
+    return text;
+  }
+  return text.includes('\n')
+    ? text.split('\n').map(protectCitationPipesInTableLine).join('\n')
+    : protectCitationPipesInTableLine(text);
+}
+
+function renderLatexToHtml(expr: string, displayMode: boolean): string {
+  return katex.renderToString(expr, {
+    displayMode,
+    throwOnError: false,
+    strict: false,
+    trust: false,
+  });
+}
+
+const MATH_BLOCK_OPEN_RE = /^ {0,3}(\$\$|\\\[)/;
+const MATH_BLOCK_START_LINE_RE = /^ {0,3}(?:\$\$|\\\[)/m;
+const MATH_INLINE_START_RE = /\\[\(\[]|\$/;
+const FENCE_OPEN_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_LINE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function lineBreaksMath(line: string): boolean {
+  return /^[ \t]*$/.test(line) || FENCE_OPEN_LINE_RE.test(line);
+}
+
+function nextLineSlice(src: string, lineStart: number): string {
+  const nl = src.indexOf('\n', lineStart);
+  return nl === -1 ? src.slice(lineStart) : src.slice(lineStart, nl);
+}
+
+/**
+ * Returns the end index of a matching CommonMark backtick codespan starting at
+ * `tickStart` within the current paragraph/block, or -1 if unmatched.
+ * Prevents unclosed math/currency openers from swallowing subsequent codespans.
+ */
+function hasMatchingBacktickCodespan(src: string, tickStart: number): number {
+  let len = 0;
+  while (tickStart + len < src.length && src[tickStart + len] === '`') {
+    len += 1;
+  }
+  let j = tickStart + len;
+  while (j < src.length) {
+    const ch = src[j]!;
+    if (ch === '\n') {
+      if (lineBreaksMath(nextLineSlice(src, j + 1))) return -1;
+      j += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let closeLen = 0;
+      while (j + closeLen < src.length && src[j + closeLen] === '`') {
+        closeLen += 1;
+      }
+      if (closeLen === len) return j + closeLen;
+      j += closeLen;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+function matchMathBlock(src: string): { raw: string; expr: string } | null {
+  const openMatch = MATH_BLOCK_OPEN_RE.exec(src);
+  if (!openMatch) return null;
+  const closeDelim = openMatch[1] === '$$' ? '$$' : '\\]';
+  const contentStart = openMatch[0].length;
+  let i = contentStart;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      if (closeDelim === '\\]' && src[i + 1] === ']') {
+        const lineEnd = src.indexOf('\n', i + 2);
+        const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
+        if (!/^[ \t]*$/.test(after)) return null;
+        const expr = src.slice(contentStart, i).trim();
+        if (!expr) return null;
+        let rawEnd = lineEnd === -1 ? src.length : lineEnd;
+        while (rawEnd < src.length && src[rawEnd] === '\n') rawEnd += 1;
+        return { raw: src.slice(0, rawEnd), expr };
+      }
+      if (i + 1 < src.length && src[i + 1] !== '\n') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (lineBreaksMath(nextLineSlice(src, i + 1))) return null;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      if (hasMatchingBacktickCodespan(src, i) !== -1) return null;
+      while (i < src.length && src[i] === '`') i += 1;
+      continue;
+    }
+    if (closeDelim === '$$' && src[i] === '$' && src[i + 1] === '$') {
+      const lineEnd = src.indexOf('\n', i + 2);
+      const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
+      if (!/^[ \t]*$/.test(after)) return null;
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      let rawEnd = lineEnd === -1 ? src.length : lineEnd;
+      while (rawEnd < src.length && src[rawEnd] === '\n') rawEnd += 1;
+      return { raw: src.slice(0, rawEnd), expr };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function findMathBlockStartIndex(src: string): number {
+  if (!MATH_BLOCK_START_LINE_RE.test(src)) return -1;
+  let pos = 0;
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  while (pos < src.length) {
+    const nl = src.indexOf('\n', pos);
+    const line = nl === -1 ? src.slice(pos) : src.slice(pos, nl);
+    if (fenceChar === null) {
+      const fMatch = FENCE_OPEN_LINE_RE.exec(line);
+      if (fMatch) {
+        const marker = fMatch[1]!;
+        if (marker[0] === '~' || !line.slice(fMatch[0].length).includes('`')) {
+          fenceChar = marker[0] as '`' | '~';
+          fenceLen = marker.length;
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
+      }
+      if (MATH_BLOCK_OPEN_RE.test(line) && matchMathBlock(src.slice(pos))) {
+        return pos;
+      }
+    } else {
+      const cMatch = FENCE_CLOSE_LINE_RE.exec(line);
+      if (cMatch && cMatch[1]![0] === fenceChar && cMatch[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return -1;
+}
+
+function findInlineMathClose(
+  src: string,
+  contentStart: number,
+  closer: '$$' | '\\]' | '\\)' | '$',
+  allowNewlines: boolean,
+): { raw: string; expr: string; displayMode: boolean } | null {
+  let i = contentStart;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      if ((closer === '\\)' || closer === '\\]') && src[i + 1] === closer[1]) {
+        const expr = src.slice(contentStart, i).trim();
+        if (!expr) return null;
+        return { raw: src.slice(0, i + 2), expr, displayMode: closer === '\\]' };
+      }
+      if (i + 1 < src.length && src[i + 1] !== '\n') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (!allowNewlines) return null;
+      if (lineBreaksMath(nextLineSlice(src, i + 1))) return null;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      if (hasMatchingBacktickCodespan(src, i) !== -1) return null;
+      while (i < src.length && src[i] === '`') i += 1;
+      continue;
+    }
+    if (closer === '$$' && ch === '$' && src[i + 1] === '$') {
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      return { raw: src.slice(0, i + 2), expr, displayMode: true };
+    }
+    if (closer === '$' && ch === '$') {
+      // Pandoc-style single-$ inline guard: no whitespace before closing $,
+      // closing $ not followed by digit/$, and never skip past an unescaped $.
+      const trailingSpace = /\s/.test(src[i - 1] ?? '');
+      const nextChar = src[i + 1] ?? '';
+      if (trailingSpace || (nextChar !== '' && /[\d$]/.test(nextChar))) {
+        return null;
+      }
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      return { raw: src.slice(0, i + 1), expr, displayMode: false };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function matchMathInline(src: string): { raw: string; expr: string; displayMode: boolean } | null {
+  if (src.startsWith('$$')) {
+    return findInlineMathClose(src, 2, '$$', true);
+  }
+  if (src.startsWith('\\[')) {
+    return findInlineMathClose(src, 2, '\\]', true);
+  }
+  if (src.startsWith('\\(')) {
+    return findInlineMathClose(src, 2, '\\)', true);
+  }
+  if (src[0] === '$') {
+    if (src.length < 3 || /\s/.test(src[1]!)) return null;
+    return findInlineMathClose(src, 1, '$', false);
+  }
+  return null;
+}
+
 const chatMarkdownLexer = new Marked({
   breaks: true,
   gfm: true,
   tokenizer: {
+    table(src) {
+      const cap = this.rules.block.table.exec(src);
+      if (!cap || !this.rules.other.tableDelimiter.test(cap[2])) return undefined;
+      const header = cap[1]!;
+      const delimiter = cap[2]!;
+      const body = cap[3] ?? '';
+      const protectedHeader = protectCitationPipesInTableText(header);
+      const protectedBody = body ? protectCitationPipesInTableText(body) : '';
+      if (protectedHeader === header && protectedBody === body) {
+        return Tokenizer.prototype.table.call(this, src);
+      }
+      const headerStart = cap[0].indexOf(header);
+      const headerEnd = headerStart + header.length;
+      const delimStart = cap[0].indexOf(delimiter, headerEnd + 1);
+      const delimEnd = delimStart + delimiter.length;
+      let protectedTableSrc: string;
+      if (cap[3]) {
+        const bodyStart = delimEnd + 1;
+        const bodyEnd = bodyStart + cap[3].length;
+        protectedTableSrc =
+          cap[0].slice(0, headerStart)
+          + protectedHeader
+          + cap[0].slice(headerEnd, bodyStart)
+          + protectedBody
+          + cap[0].slice(bodyEnd);
+      } else {
+        protectedTableSrc =
+          cap[0].slice(0, headerStart)
+          + protectedHeader
+          + cap[0].slice(headerEnd);
+      }
+      const token = Tokenizer.prototype.table.call(this, protectedTableSrc);
+      if (token) token.raw = cap[0];
+      return token;
+    },
+    inlineText(src) {
+      // Prevent marked's `^([`~]+|[^`~])` inline.text rule from swallowing adjacent
+      // `~` + `` ` `` together (e.g. `~`3175M``) and inverting later backticks.
+      const boundary = /^(?:~+(?=`)|`+(?=~))/.exec(src);
+      if (boundary) {
+        return {
+          type: 'text',
+          raw: boundary[0],
+          text: boundary[0],
+          escaped: this.lexer.state.inRawBlock,
+        };
+      }
+      return Tokenizer.prototype.inlineText.call(this, src);
+    },
     emStrong(src, maskedSrc, prevChar) {
+      if (src[0] !== '*' && src[0] !== '_') return undefined;
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.emStrong.call(this, src, maskedSrc, prevChar);
-      if (!token) activeFailedInlineScanBudget.remaining -= maskedSrc.length;
+      if (!token) {
+        const prev = prevChar ?? '';
+        const lDelim = this.rules.inline.emStrongLDelim.exec(src);
+        const intrawordUnderscore = Boolean(
+          lDelim?.[3] && prev.match(this.rules.other.unicodeAlphaNumeric),
+        );
+        if (
+          !intrawordUnderscore &&
+          didEnterInlineDelimiterScan(
+            lDelim,
+            lDelim?.[1] || lDelim?.[2],
+            prev,
+            this.rules.inline.punctuation,
+          )
+        ) {
+          activeFailedInlineScanBudget.remaining -= src.length;
+        }
+      }
       return token;
     },
     del(src, maskedSrc, prevChar) {
+      if (!src.startsWith('~~')) return undefined;
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.del.call(this, src, maskedSrc, prevChar);
-      if (!token) activeFailedInlineScanBudget.remaining -= maskedSrc.length;
+      if (!token) {
+        const prev = prevChar ?? '';
+        const lDelim = this.rules.inline.delLDelim.exec(src);
+        if (
+          didEnterInlineDelimiterScan(
+            lDelim,
+            lDelim?.[1],
+            prev,
+            this.rules.inline.punctuation,
+          )
+        ) {
+          activeFailedInlineScanBudget.remaining -= src.length;
+        }
+      }
       return token;
     },
   },
+  extensions: [
+    {
+      name: 'mathBlock',
+      level: 'block',
+      start(src) {
+        return findMathBlockStartIndex(src);
+      },
+      tokenizer(src) {
+        const matched = matchMathBlock(src);
+        if (!matched) return undefined;
+        return {
+          type: 'mathBlock',
+          raw: matched.raw,
+          text: matched.expr,
+        };
+      },
+    },
+    {
+      name: 'mathInline',
+      level: 'inline',
+      start(src) {
+        return src.search(MATH_INLINE_START_RE);
+      },
+      tokenizer(src) {
+        const matched = matchMathInline(src);
+        if (!matched) return undefined;
+        return {
+          type: 'mathInline',
+          raw: matched.raw,
+          text: matched.expr,
+          displayMode: matched.displayMode,
+        };
+      },
+    },
+    {
+      name: 'remoteDesktopRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.rdCitation && !activeRemoteDesktopScanFlags.machineRef) {
+          return undefined;
+        }
+        const idxRd = activeRemoteDesktopScanFlags.rdCitation
+          ? src.indexOf(REMOTE_DESKTOP_CITATION_PREFIX)
+          : -1;
+        const idxMachine = activeRemoteDesktopScanFlags.machineRef
+          ? src.indexOf(MACHINE_MARKER_PREFIX)
+          : -1;
+        if (idxRd === -1) return idxMachine;
+        if (idxMachine === -1) return idxRd;
+        return Math.min(idxRd, idxMachine);
+      },
+      tokenizer(src) {
+        if (activeRemoteDesktopScanFlags.rdCitation && src.startsWith(REMOTE_DESKTOP_CITATION_PREFIX)) {
+          const match = matchRemoteDesktopCitationAt(src, 0, MACHINE_MARKER_PREFIX);
+          if (!match.matched) return undefined;
+          return {
+            type: 'remoteDesktopRef',
+            raw: src.slice(0, match.end),
+            targetId: match.targetId,
+            label: match.name,
+          };
+        }
+        if (activeRemoteDesktopScanFlags.machineRef && src.startsWith(MACHINE_MARKER_PREFIX)) {
+          const match = scanMachineReferenceAt(src, 0, REMOTE_DESKTOP_CITATION_PREFIX);
+          if (!match.matched) return undefined;
+          return {
+            type: 'remoteDesktopRef',
+            raw: src.slice(0, match.end),
+            targetId: match.targetId,
+            ...(match.name ? { label: match.name } : {}),
+          };
+        }
+        return undefined;
+      },
+    },
+  ],
 });
 
 function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
@@ -674,12 +1204,18 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
     return hit.tokens;
   }
   const previousBudget = activeFailedInlineScanBudget;
+  const previousScanFlags = activeRemoteDesktopScanFlags;
   activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+  activeRemoteDesktopScanFlags = {
+    rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
+    machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
+  };
   let tokens: Token[];
   try {
     tokens = chatMarkdownLexer.lexer(normalized);
   } finally {
     activeFailedInlineScanBudget = previousBudget;
+    activeRemoteDesktopScanFlags = previousScanFlags;
   }
   markdownTokenCache.set(key, { text: normalized, tokens });
   while (markdownTokenCache.size > MARKDOWN_CACHE_LIMIT) {
@@ -690,7 +1226,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   return tokens;
 }
 
-export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
+export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
   const { t } = useTranslation();
   // A streaming block re-parses at most every STREAMING_MARKDOWN_REFRESH_MS
   // (a THROTTLE with a trailing update: a steady stream can never starve it, and
@@ -703,23 +1239,34 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
   latestTextRef.current = text;
   const timerRef = useRef<number | null>(null);
   const lastAppliedAtRef = useRef(0);
-  useEffect(() => {
+  const cancelPending = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+  useLayoutEffect(() => {
     if (!streaming) {
-      if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
+      cancelPending();
       setParsedText(text);
       return;
     }
     if (parsedText === text || timerRef.current !== null) return;
-    const wait = Math.max(0, lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - Date.now());
+    const now = Date.now();
+    const wait = lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - now;
+    if (wait <= 0) {
+      // Throttle window already elapsed: commit synchronously instead of deferring through timers.
+      lastAppliedAtRef.current = now;
+      setParsedText(text);
+      return;
+    }
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       lastAppliedAtRef.current = Date.now();
       setParsedText(latestTextRef.current);
     }, wait);
   }, [text, streaming, parsedText]);
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
+  useLayoutEffect(() => cancelPending, []);
   const skipRichTextEnhancement = shouldSkipRichTextEnhancement(text);
   // Final/non-streaming updates must be visible in the same render.
   const effectiveParsedText = streaming ? repairStreamingMarkdown(parsedText) : text;
@@ -730,6 +1277,7 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     onPathClick,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
     onUrlClick,
     onDownload,
     onHtmlPreview,
@@ -737,7 +1285,12 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     onOpenLocalWebPreview,
     downloadLabel: t('upload.download_file'),
     htmlPreviewLabel: t('chat.html_preview', 'Render HTML'),
-  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
+    remoteDesktopLabels: {
+      copy: t('common.copy'),
+      copied: t('common.copied'),
+      quote: t('common.quote'),
+    },
+  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
 
   if (skipRichTextEnhancement) {
     return (

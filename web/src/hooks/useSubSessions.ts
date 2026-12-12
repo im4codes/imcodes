@@ -2,8 +2,14 @@
  * useSubSessions — loads sub-session list from PG, handles create/close,
  * and triggers daemon rebuild on connect.
  */
-import { replaceAtIfChanged } from '../session-state-updates.js';
+import {
+  isSessionSwitchSupersededBySync,
+  replaceAtIfChanged,
+  type SessionSwitchBaseline,
+} from '../session-state-updates.js';
+import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import i18next from 'i18next';
 import {
   listSubSessions,
   createSubSession as apiCreate,
@@ -13,7 +19,7 @@ import {
 import type { WsClient } from '../ws-client.js';
 import { isRunningTimelineEvent } from '../timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
-import { mergeTransportConfigPreservingSupervision } from '@shared/supervision-config.js';
+import { mergeTransportConfigPreservingSupervision, normalizeTransportConfigVersion, resolveVersionedTransportConfig } from '@shared/supervision-config.js';
 import {
   buildTransportQueueEventPatch,
   buildTransportPendingSyncPatch,
@@ -25,6 +31,7 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, getSessionRuntimeType, isTransportSessi
 import { getAutoSessionLabelPrefix } from '../agent-display.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
 import {
   parseSupervisionHeartbeatSnapshot,
   type SupervisionHeartbeatSnapshot,
@@ -134,7 +141,37 @@ export function buildSubSessionRebuildInputs(
     activeModel: s.activeModel,
     effort: s.effort,
     transportConfig: s.transportConfig,
+    ...(typeof s.transportConfigVersion === 'number' && Number.isFinite(s.transportConfigVersion)
+      ? { transportConfigVersion: s.transportConfigVersion }
+      : {}),
   }));
+}
+
+function mergeWireSubSessionTransportConfig(
+  existing: Pick<SubSession, 'transportConfig' | 'transportConfigVersion'> | undefined,
+  incoming: { transportConfig?: Record<string, unknown> | null; transportConfigVersion?: unknown; configVersion?: unknown },
+): { transportConfig?: Record<string, unknown> | null; transportConfigVersion?: number } {
+  const existingVersion = normalizeTransportConfigVersion(existing?.transportConfigVersion);
+  const incomingVersion = normalizeTransportConfigVersion(incoming.transportConfigVersion ?? incoming.configVersion);
+  if (existingVersion !== undefined) {
+    const resolved = resolveVersionedTransportConfig({
+      existingConfig: existing?.transportConfig ?? undefined,
+      existingVersion,
+      hasIncomingConfig: incoming.transportConfig !== undefined,
+      incomingConfig: incoming.transportConfig,
+      incomingVersion,
+    });
+    return {
+      transportConfig: resolved.transportConfig ?? null,
+      ...(resolved.transportConfigVersion !== undefined ? { transportConfigVersion: resolved.transportConfigVersion } : {}),
+    };
+  }
+  return {
+    ...(incoming.transportConfig !== undefined
+      ? { transportConfig: mergeTransportConfigPreservingSupervision(incoming.transportConfig, existing?.transportConfig) }
+      : {}),
+    ...(incomingVersion !== undefined ? { transportConfigVersion: incomingVersion } : {}),
+  };
 }
 
 function mergeIncognitoSubSessions(
@@ -157,14 +194,19 @@ export function useSubSessions(
   connected: boolean,
   activeSession?: string | null,
   disableHttpLoad = false,
+  onCreateError?: (message: string) => void,
 ) {
   const [subSessions, setSubSessionsRaw] = useState<SubSession[]>([]);
   const [loadedServerId, setLoadedServerId] = useState<string | null>(null);
+  const [authoritativeHttpScope, setAuthoritativeHttpScope] = useState<{ serverId: string; epoch: number } | null>(null);
+  const [hydratedSharedScope, setHydratedSharedScope] = useState<{ serverId: string; epoch: number } | null>(null);
   const loadedServerIdRef = useRef<string | null>(loadedServerId);
   loadedServerIdRef.current = loadedServerId;
   const rebuiltRef = useRef(false);
   const serverIdRef = useRef<string | null>(serverId);
   serverIdRef.current = serverId;
+  const connectedRef = useRef<boolean>(connected);
+  connectedRef.current = connected;
   const cachedByServerRef = useRef<Map<string, SubSession[]>>(new Map());
   const incognitoByServerRef = useRef<Map<string, SubSession[]>>(new Map());
   const hydratedSharedRef = useRef<{ serverId: string; items: SubSession[] } | null>(null);
@@ -172,7 +214,41 @@ export function useSubSessions(
   rawSubSessionsSnapshotRef.current = subSessions;
   const disableHttpLoadRef = useRef(disableHttpLoad);
   disableHttpLoadRef.current = disableHttpLoad;
+  const onCreateErrorRef = useRef(onCreateError);
+  onCreateErrorRef.current = onCreateError;
   const prevDisableHttpLoadRef = useRef(disableHttpLoad);
+  const prevScopeInputsRef = useRef<{ serverId: string | null; connected: boolean; disableHttpLoad: boolean }>({
+    serverId,
+    connected,
+    disableHttpLoad,
+  });
+  const scopeEpochRef = useRef(0);
+  if (
+    prevScopeInputsRef.current.serverId !== serverId
+    || prevScopeInputsRef.current.connected !== connected
+    || prevScopeInputsRef.current.disableHttpLoad !== disableHttpLoad
+  ) {
+    scopeEpochRef.current += 1;
+    prevScopeInputsRef.current = { serverId, connected, disableHttpLoad };
+    if (!disableHttpLoad) {
+      hydratedSharedRef.current = null;
+    }
+  }
+  const currentScopeEpoch = scopeEpochRef.current;
+  const authoritativeHttpLoaded = Boolean(serverId)
+    && connected
+    && !disableHttpLoad
+    && authoritativeHttpScope?.serverId === serverId
+    && authoritativeHttpScope?.epoch === currentScopeEpoch;
+  const authoritativeSharedLoaded = Boolean(serverId)
+    && disableHttpLoad
+    && (hydratedSharedRef.current?.serverId === serverId
+      || (hydratedSharedScope?.serverId === serverId && hydratedSharedScope?.epoch === currentScopeEpoch));
+  const authoritativeLoadedServerId = authoritativeHttpLoaded
+    ? serverId
+    : authoritativeSharedLoaded
+      ? serverId
+      : null;
   const pendingIncognitoCreateIdsByServerRef = useRef<Map<string, Set<string>>>(new Map());
   const prevServerIdForEffectRef = useRef<string | null>(serverId);
   const getPendingIncognitoSet = useCallback((targetServerId: string | null | undefined): Set<string> | null => {
@@ -196,9 +272,27 @@ export function useSubSessions(
     markCacheAuthoritative = false,
   ) => {
     const targetServerId = explicitServerId === undefined ? serverIdRef.current : explicitServerId;
+    if (!targetServerId) {
+      if (explicitServerId === undefined) {
+        setSubSessionsRaw(updater);
+      }
+      return;
+    }
+    if (explicitServerId !== undefined && serverIdRef.current !== targetServerId) {
+      if (!disableHttpLoadRef.current) {
+        const cached = cachedByServerRef.current.get(targetServerId);
+        if (cached) {
+          const next = typeof updater === 'function' ? updater(cached) : updater;
+          syncIncognitoStore(targetServerId, next);
+          cachedByServerRef.current.set(targetServerId, next);
+        }
+      }
+      return;
+    }
     setSubSessionsRaw((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
-      if (targetServerId && serverIdRef.current === targetServerId) {
+      if (serverIdRef.current === targetServerId) {
+        rawSubSessionsSnapshotRef.current = next;
         if (disableHttpLoadRef.current) {
           if (hydratedSharedRef.current?.serverId === targetServerId) {
             hydratedSharedRef.current = { serverId: targetServerId, items: next };
@@ -224,14 +318,20 @@ export function useSubSessions(
     prevDisableHttpLoadRef.current = disableHttpLoad;
     if (!disableHttpLoad) {
       hydratedSharedRef.current = null;
+      setHydratedSharedScope(null);
     }
     if (!serverId) {
+      loadGenRef.current += 1;
       loadedServerIdRef.current = null;
       setSubSessionsRaw([]);
       setLoadedServerId(null);
+      setAuthoritativeHttpScope(null);
+      setHydratedSharedScope(null);
       return;
     }
     if (disableHttpLoad) {
+      loadGenRef.current += 1;
+      setAuthoritativeHttpScope(null);
       const shared = hydratedSharedRef.current?.serverId === serverId
         ? hydratedSharedRef.current.items
         : null;
@@ -250,11 +350,15 @@ export function useSubSessions(
       loadedGenRef.current = gen;
       loadedServerIdRef.current = serverId;
       setLoadedServerId(serverId);
+      if (shared) {
+        setHydratedSharedScope({ serverId, epoch: currentScopeEpoch });
+      }
       rebuiltRef.current = false;
       return;
     }
     const savedIncognito = incognitoByServerRef.current.get(serverId) ?? [];
     if (serverChanged) {
+      setAuthoritativeHttpScope(null);
       const cached = cachedByServerRef.current.get(serverId);
       if (cached) {
         const nonIncognito = cached.filter((s) => !s.incognito);
@@ -272,20 +376,25 @@ export function useSubSessions(
       }
     }
     if (!connected) {
+      loadGenRef.current += 1;
+      setAuthoritativeHttpScope(null);
       rebuiltRef.current = false;
       return;
     }
+    setAuthoritativeHttpScope(null);
     rebuiltRef.current = false;
+    const effectServerId = serverId;
+    const effectScopeEpoch = currentScopeEpoch;
     const gen = ++loadGenRef.current;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     function load() {
-      if (gen !== loadGenRef.current) return; // stale
-      listSubSessions(serverId!)
+      if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return; // stale
+      listSubSessions(effectServerId)
         .then((list) => {
-          if (gen !== loadGenRef.current) return;
-          console.warn(`[sub-sessions] loaded ${list.length} for server ${serverId}`);
+          if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return;
+          console.warn(`[sub-sessions] loaded ${list.length} for server ${effectServerId}`);
           loadedGenRef.current = gen;
           setSubSessions((prev) => {
             const previousById = new Map(prev.map((existing) => [existing.id, existing] as const));
@@ -293,15 +402,16 @@ export function useSubSessions(
             const loadedIds = new Set(loaded.map((s) => s.id));
             const preservedIncognito = mergeIncognitoSubSessions(
               prev,
-              incognitoByServerRef.current.get(serverId!) ?? [],
+              incognitoByServerRef.current.get(effectServerId) ?? [],
             ).filter((s) => !loadedIds.has(s.id));
             return preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
-          }, serverId, true);
-          loadedServerIdRef.current = serverId;
-          setLoadedServerId(serverId);
+          }, effectServerId, true);
+          loadedServerIdRef.current = effectServerId;
+          setLoadedServerId(effectServerId);
+          setAuthoritativeHttpScope({ serverId: effectServerId, epoch: effectScopeEpoch });
         })
         .catch((err) => {
-          if (gen !== loadGenRef.current) return;
+          if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return;
           attempt++;
           // Backoff: 1s, 2s, 3s, then cap at 5s
           const delay = Math.min(attempt * 1000, 5000);
@@ -311,8 +421,11 @@ export function useSubSessions(
     }
     load();
 
-    return () => { if (timer) clearTimeout(timer); };
-  }, [serverId, connected, disableHttpLoad]);
+    return () => {
+      loadGenRef.current += 1;
+      if (timer) clearTimeout(timer);
+    };
+  }, [serverId, connected, disableHttpLoad, currentScopeEpoch]);
 
   const hydrateShared = useCallback((serverIdForShare: string, list: Array<{
     subSessionId: string;
@@ -359,6 +472,7 @@ export function useSubSessions(
     setSubSessionsRaw(items);
     loadedServerIdRef.current = serverIdForShare;
     setLoadedServerId(serverIdForShare);
+    setHydratedSharedScope({ serverId: serverIdForShare, epoch: scopeEpochRef.current });
   }, []);
 
   // Rebuild all when daemon connects (once per connection)
@@ -486,6 +600,16 @@ export function useSubSessions(
                   ...existing,
                   ...(isIncog || existing.incognito ? { incognito: true, serverId: currentServerId ?? existing.serverId } : {}),
                   ...(m.activityGeneration !== undefined && { activityGeneration: m.activityGeneration as ActivityGenerationLike }),
+                  ...(m.sessionType ? { type: m.sessionType } : {}),
+                  ...(m.runtimeType != null
+                    ? { runtimeType: m.runtimeType }
+                    : m.sessionType
+                      ? { runtimeType: getSessionRuntimeType(m.sessionType) }
+                      : {}),
+                  ...(m.providerId !== undefined && { providerId: m.providerId }),
+                  ...((isIncog || existing.incognito)
+                    ? { providerSessionId: null }
+                    : (m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId } : {})),
                   ...(m.state != null && { state: m.state as SubSession['state'] }),
                   ...(m.sessionInstanceId !== undefined && { sessionInstanceId: m.sessionInstanceId }),
                   ...(m.runtimeEpoch !== undefined && { runtimeEpoch: m.runtimeEpoch }),
@@ -504,12 +628,7 @@ export function useSubSessions(
                   ...(m.contextNamespaceDiagnostics !== undefined && { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics }),
                   ...(m.executionCloneKind !== undefined && { executionCloneKind: m.executionCloneKind }),
                   ...(m.parentRunId !== undefined && { parentRunId: m.parentRunId }),
-                  ...(m.transportConfig !== undefined && {
-                    transportConfig: mergeTransportConfigPreservingSupervision(
-                      m.transportConfig,
-                      existing.transportConfig,
-                    ),
-                  }),
+                  ...mergeWireSubSessionTransportConfig(existing, m),
                   ...(m.supervisionMode !== undefined && { supervisionMode: m.supervisionMode }),
                   ...(m.supervisionHeartbeat !== undefined && {
                     supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),
@@ -534,7 +653,7 @@ export function useSubSessions(
                   sessionName: sessionNameForCreate,
                   runtimeType: m.runtimeType ?? getSessionRuntimeType(m.sessionType || 'shell'),
                   providerId: m.providerId ?? null,
-                  providerSessionId: m.providerSessionId ?? null,
+                  providerSessionId: isIncog ? null : (m.providerSessionId ?? null),
                   cwd: m.cwd || null,
                   label: m.label || null,
                   ccPresetId: m.ccPresetId ?? null,
@@ -561,6 +680,9 @@ export function useSubSessions(
                   executionCloneKind: m.executionCloneKind ?? null,
                   parentRunId: m.parentRunId ?? null,
                   transportConfig: m.transportConfig ?? null,
+                  ...(normalizeTransportConfigVersion(m.transportConfigVersion ?? m.configVersion) !== undefined
+                    ? { transportConfigVersion: normalizeTransportConfigVersion(m.transportConfigVersion ?? m.configVersion) }
+                    : {}),
                   supervisionMode: m.supervisionMode ?? null,
                   supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),
                   ...transportPendingPatch,
@@ -590,7 +712,7 @@ export function useSubSessions(
       }
 
       if (msg.type === 'session.error') {
-        const m = msg as { id?: unknown; session?: unknown; sessionName?: unknown; message?: unknown };
+        const m = msg as { id?: unknown; session?: unknown; sessionName?: unknown; message?: unknown; errorCode?: unknown };
         const rawSession = typeof m.sessionName === 'string' && m.sessionName
           ? m.sessionName
           : (typeof m.session === 'string' && m.session ? m.session : '');
@@ -598,6 +720,7 @@ export function useSubSessions(
           ? m.id
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         const messageText = typeof m.message === 'string' ? m.message : '';
+        const errorCode = typeof m.errorCode === 'string' ? m.errorCode : '';
         const activeServer = serverIdRef.current;
         const pendingSet = getPendingIncognitoSet(activeServer);
         const isIncognitoUnsupported = messageText === SESSION_INCOGNITO_UNSUPPORTED;
@@ -606,6 +729,10 @@ export function useSubSessions(
           pendingSet?.delete(errId);
           forgetIncognitoTimelineSessions(activeServer, rawSession || toSessionName(errId));
           setSubSessions((prev) => prev.filter((s) => s.id !== errId));
+        } else if (errId && errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE) {
+          setSubSessions((prev) => prev.map((s) => (
+            s.id === errId && s.state === 'starting' ? { ...s, state: 'error' } : s
+          )));
         } else if (!errId && isPendingIncognitoError && pendingSet && pendingSet.size > 0) {
           const rollbackIds = new Set(pendingSet);
           pendingSet.clear();
@@ -650,12 +777,7 @@ export function useSubSessions(
               ...(m.contextNamespaceDiagnostics !== undefined ? { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics } : {}),
               ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind } : {}),
               ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId } : {}),
-              ...(m.transportConfig !== undefined ? {
-                transportConfig: mergeTransportConfigPreservingSupervision(
-                  m.transportConfig,
-                  s.transportConfig,
-                ),
-              } : {}),
+              ...mergeWireSubSessionTransportConfig(s, m),
               ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode } : {}),
               ...(m.supervisionHeartbeat !== undefined ? {
                 supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),
@@ -882,20 +1004,26 @@ export function useSubSessions(
     label?: string,
     extra?: Record<string, unknown>,
   ): Promise<SubSession | null> => {
-    if (!serverId) return null;
+    const requestServerId = serverId;
+    if (!requestServerId) return null;
+    const requestDisableHttpLoad = disableHttpLoadRef.current;
+    const requestWs = ws;
+    const autoBootstrap = extra?.autoBootstrap === true;
+    const rethrowRetryable = extra?.rethrowRetryable === true;
     try {
       const effectiveParentSession = (extra?.parentSession as string | undefined) ?? activeSession ?? null;
+      const siblings = subSessions.filter((s) =>
+        (!s.serverId || s.serverId === requestServerId) && s.parentSession === effectiveParentSession,
+      );
       // Auto-generate label if not provided: agentType + incrementing number
       let effectiveLabel = label;
       if (!effectiveLabel) {
-        const siblings = subSessions.filter((s) => s.parentSession === effectiveParentSession);
         const prefix = getAutoSessionLabelPrefix(type);
         let n = siblings.filter((s) => s.type === type).length + 1;
         effectiveLabel = `${prefix}${n}`;
         while (siblings.some((s) => s.label === effectiveLabel)) { n++; effectiveLabel = `${prefix}${n}`; }
       } else {
         // Prevent duplicate labels within the same parent session
-        const siblings = subSessions.filter((s) => s.parentSession === effectiveParentSession);
         if (siblings.some((s) => s.label === effectiveLabel)) {
           let n = 2;
           while (siblings.some((s) => s.label === `${effectiveLabel}${n}`)) n++;
@@ -908,7 +1036,12 @@ export function useSubSessions(
       const requestedModel = (extra?.requestedModel as string | undefined) ?? (extra?.model as string | undefined);
       const transportConfig = extra?.transportConfig as Record<string, unknown> | undefined;
       const incognito = extra?.incognito === true;
-      const res = await apiCreate(serverId, {
+      const wsExtras = extra
+        ? Object.fromEntries(
+            Object.entries(extra).filter(([key]) => key !== 'autoBootstrap' && key !== 'rethrowRetryable'),
+          )
+        : undefined;
+      const res = await apiCreate(requestServerId, {
         type,
         shellBin,
         cwd,
@@ -922,17 +1055,46 @@ export function useSubSessions(
         effort: (extra?.thinking as SubSession['effort'] | undefined) ?? null,
         transportConfig: transportConfig ?? null,
         ...(incognito ? { incognito: true } : {}),
+        ...(autoBootstrap ? { autoBootstrap: true } : {}),
       });
+      const responseServerId = res.subSession.serverId || requestServerId;
+      if (responseServerId !== requestServerId) {
+        return null;
+      }
+      const stillSameContext = serverIdRef.current === requestServerId
+        && disableHttpLoadRef.current === requestDisableHttpLoad;
+
+      if (res.reused === true) {
+        const reusedType = res.subSession.type || type;
+        const reusedSub: SubSession = {
+          ...res.subSession,
+          serverId: responseServerId,
+          sessionName: res.sessionName,
+          runtimeType: res.subSession.runtimeType ?? getSessionRuntimeType(reusedType),
+          providerId: res.subSession.providerId ?? (getSessionRuntimeType(reusedType) === 'transport' ? reusedType : null),
+          state: 'unknown',
+          ...(res.subSession.incognito === true ? { incognito: true } : {}),
+        };
+        const existingSnapshot = stillSameContext
+          ? rawSubSessionsSnapshotRef.current.find((s) => s.id === res.id)
+          : undefined;
+        setSubSessions(
+          (prev) => (prev.some((s) => s.id === res.id) ? prev : [...prev, reusedSub]),
+          requestServerId,
+        );
+        return existingSnapshot ?? reusedSub;
+      }
       const isPrivate = incognito || res.subSession.incognito === true;
-      if (isPrivate && (!ws || !connected)) {
+      if (isPrivate && (!stillSameContext || !requestWs || !connectedRef.current)) {
         return null;
       }
       if (isPrivate) {
-        registerIncognitoTimelineSession(serverId, res.sessionName);
-        getPendingIncognitoSet(serverId)?.add(res.id);
+        registerIncognitoTimelineSession(requestServerId, res.sessionName);
+        getPendingIncognitoSet(requestServerId)?.add(res.id);
       }
       const sub: SubSession = {
         ...res.subSession,
+        serverId: responseServerId,
         sessionName: res.sessionName,
         runtimeType: res.subSession.runtimeType ?? getSessionRuntimeType(type),
         providerId: res.subSession.providerId ?? (getSessionRuntimeType(type) === 'transport' ? type : null),
@@ -943,7 +1105,16 @@ export function useSubSessions(
         transportConfig: res.subSession.transportConfig ?? transportConfig ?? null,
         ...(isPrivate ? { incognito: true } : {}),
       };
-      setSubSessions((prev) => [...prev, sub]);
+      setSubSessions(
+        (prev) => (prev.some((s) => s.id === sub.id) ? prev : [...prev, sub]),
+        requestServerId,
+      );
+      if (res.startDisposition === 'dispatched' || res.startDisposition === 'queued') {
+        return sub;
+      }
+      if (!stillSameContext || !requestWs || !connectedRef.current) {
+        return sub;
+      }
       // Ask daemon to start it — transport providers may need extra fields
       // ALL transport agent types (qwen/openclaw/copilot-sdk/cursor-headless/
       // claude-code-sdk/codex-sdk) need the full subsession.start message so the
@@ -954,34 +1125,44 @@ export function useSubSessions(
       // Use `isTransportSessionAgentType(type)` as the primary guard (not && extra)
       // so that copilot/cursor work even when extra is falsy.
       if (isTransportSessionAgentType(type)) {
-        ws?.send({
+        requestWs.send({
           type: 'subsession.start',
           id: sub.id,
           sessionType: type,
           cwd,
           ccSessionId,
           parentSession: effectiveParentSession,
-          ...(extra ?? {}),
+          ...(wsExtras ?? {}),
         });
       } else if (extra?.ccPreset || extra?.ccInitPrompt) {
         // Plain claude-code with preset — no transport provider but has CC extras
-        ws?.send({
+        requestWs.send({
           type: 'subsession.start',
           id: sub.id,
           sessionType: type,
           cwd,
           ccSessionId,
           parentSession: effectiveParentSession,
-          ...extra,
+          ...(wsExtras ?? {}),
         });
       } else {
-        ws?.subSessionStart(sub.id, type, shellBin, cwd, ccSessionId, effectiveParentSession ?? undefined);
+        requestWs.subSessionStart(sub.id, type, shellBin, cwd, ccSessionId, effectiveParentSession ?? undefined);
       }
       return sub;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error('Sub-session create failed:', msg);
-      alert(`Failed to create session: ${msg}`);
+      if (!autoBootstrap) {
+        onCreateErrorRef.current?.(i18next.t('session.create_failed', { error: msg }));
+      }
+      if (rethrowRetryable) {
+        const status = typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : null;
+        if (status === null || status === 429 || status >= 500) {
+          throw err;
+        }
+      }
       return null;
     }
   }, [serverId, ws, connected, activeSession, subSessions]);
@@ -1017,27 +1198,35 @@ export function useSubSessions(
   }, [serverId, ws, subSessions]);
 
   const rename = useCallback(async (id: string, label: string) => {
-    if (!serverId) return;
+    const targetServerId = serverId;
+    if (!targetServerId) return;
     const sub = subSessions.find((s) => s.id === id);
     if (sub?.incognito) {
       ws?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
     } else {
-      await patchSubSession(serverId, id, { label }).catch(() => {});
+      await patchSubSession(targetServerId, id, { label }).catch(() => {});
     }
     setSubSessions((prev) => prev.map((s) =>
       s.id === id ? { ...s, label } : s,
-    ));
-  }, [serverId, subSessions, ws]);
+    ), targetServerId);
+  }, [serverId, subSessions, ws, setSubSessions]);
 
   /** Update local state for a sub-session (does NOT write to DB — caller handles that). */
-  const updateLocal = useCallback((id: string, fields: Partial<Pick<SubSession,
-    'type' | 'runtimeType' | 'label' | 'description' | 'cwd' | 'state' | 'authoritativeIdleAt' | 'transportConfig'
-    | 'requestedModel' | 'activeModel' | 'modelDisplay'
-  >>) => {
+  const updateLocal = useCallback((
+    id: string,
+    fields: Partial<Pick<SubSession,
+      'type' | 'runtimeType' | 'runtimeEpoch' | 'label' | 'description' | 'cwd' | 'state' | 'authoritativeIdleAt' | 'transportConfig'
+      | 'ccPresetId' | 'requestedModel' | 'activeModel' | 'modelDisplay'
+    >>,
+    switchGuard?: { baseline?: SessionSwitchBaseline | null; applied?: AppliedSessionRestartState | null } | null,
+  ) => {
     setSubSessions((prev) => {
       const idx = prev.findIndex((s) => s.id === id);
       if (idx === -1) return prev;
       const existing = prev[idx];
+      if (switchGuard && isSessionSwitchSupersededBySync(existing, switchGuard.baseline, switchGuard.applied)) {
+        return prev;
+      }
       let changed = false;
       for (const key of Object.keys(fields) as Array<keyof typeof fields>) {
         if (existing[key] !== fields[key]) {
@@ -1063,6 +1252,7 @@ export function useSubSessions(
     }
     const cache = new Map<string, boolean>();
     const isUnderActive = (s: SubSession): boolean => {
+      if (s.sessionName === activeSession || s.id === activeSession) return true;
       if (!s.parentSession) return true;
       const visited = new Set<string>();
       let cur: SubSession | undefined = s;
@@ -1079,11 +1269,17 @@ export function useSubSessions(
       return false;
     };
     return subSessions.filter((s) => {
+      if (serverId && s.serverId && s.serverId !== serverId) return false;
       const ok = isUnderActive(s);
       if (s.parentSession) cache.set(s.sessionName, ok);
       return ok;
     });
-  }, [subSessions, activeSession]);
+  }, [subSessions, activeSession, serverId]);
 
-  return { subSessions, visibleSubSessions, loadedServerId, create, close, restart, rename, updateLocal, hydrateShared };
+  const getSnapshotById = useCallback(
+    (id: string) => rawSubSessionsSnapshotRef.current.find((s) => s.id === id),
+    [],
+  );
+
+  return { subSessions, visibleSubSessions, loadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, getSnapshotById };
 }

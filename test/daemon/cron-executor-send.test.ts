@@ -229,6 +229,43 @@ describe('executeCronJob structured send actions', () => {
     }));
   });
 
+  it('allows server retry of the same executionId for idle-only send after skipped_busy, then dedupes replays', async () => {
+    const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
+      dispatchId: 'send_dispatch_retry_same_id',
+      status: 'dispatched' as const,
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_retry_same_id', status: 'delivered' as const }],
+    }));
+    __setCronSendDispatcherForTests(dispatchCronSend);
+    (detectStatusAsync as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('streaming')
+      .mockResolvedValue('idle');
+
+    const msg = {
+      ...makeSendMsg(),
+      executionId: 'exec-send-retry-same-id',
+      action: { ...makeSendMsg().action, onlyWhenIdle: true },
+    };
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).not.toHaveBeenCalled();
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-send-retry-same-id',
+      status: 'skipped_busy',
+    }));
+
+    // Retry with same executionId once idle -> delivers once
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
+
+    // Replay after real send -> deduped
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-send-retry-same_id'.replace('_id', '-id'),
+      status: 'dispatched',
+      detail: 'Cron execution already accepted; duplicate dispatch ignored',
+    }));
+  });
+
   it('defaults daily structured sends to skip busy recipients', async () => {
     const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
       dispatchId: 'send_dispatch_default',
@@ -602,6 +639,38 @@ describe('executeCronJob structured send actions', () => {
       sharedActor: participantActor,
       sharedMachineAuthority: 'part-send-jwt',
     }));
+
+    // External-CLI restricted structured send preserves restricted sharedActor with zero machine authorities
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
+    const extActor: SharedActorEnvelope = {
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      actorDisplayName: IMCODES_EXTERNAL_CLI_SENDER,
+      snapshot: {
+        shareId: 'external-cli',
+        serverId: 'srv-1',
+        userId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveRole: 'participant',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_myapp_w1' },
+        authorizedAt: 1,
+        issuedAt: 1,
+      },
+      primaryShareId: null,
+      effectiveActorRole: 'participant',
+      actionId: 'cron-send-ext',
+      origin: 'server-member',
+      authorizedAt: 1,
+    };
+    dispatchCronSend.mockClear();
+    await executeCronJob({
+      ...makeSendMsg(),
+      executionId: 'exec-ext-send',
+      sharedActor: extActor,
+    }, mockServerLink);
+    expect(dispatchCronSend).toHaveBeenCalledWith(expect.objectContaining({
+      sharedActor: extActor,
+    }));
+    expect((dispatchCronSend.mock.calls[0] as any)[0].ownerMachineAuthority).toBeUndefined();
+    expect((dispatchCronSend.mock.calls[0] as any)[0].sharedMachineAuthority).toBeUndefined();
 
     __setCronExactSelfSenderForTests(null);
   });

@@ -70,6 +70,9 @@ function createDocBuilderTestDb() {
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: false, updated_at: '0' } as unknown as T;
+      }
       if (s.includes('FROM users WHERE id = $1')) {
         const u = users.get(params[0] as string);
         return (u ? { ...u } : null) as unknown as T | null;
@@ -111,8 +114,14 @@ function createDocBuilderTestDb() {
         return (shares.get(params[0] as string) ?? null) as unknown as T | null;
       }
       if (s.startsWith('INSERT INTO cloud_docs')) {
-        const [id, userId, folderId, name, ext, mimeType, sizeBytes, sha, storageKey, createdAt, updatedAt] = params as [
-          string, string, string | null, string, string, string, number, string, string, number, number,
+        const [
+          id, userId, folderId, name, ext, mimeType, sizeBytes, sha,
+          storageKey, docVersion, aiIndexMode, aiSummary, aiSummarySource,
+          createdAt, updatedAt, lastOpenedAt,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
         ];
         const row: CloudDocRow = {
           id,
@@ -124,16 +133,18 @@ function createDocBuilderTestDb() {
           size_bytes: sizeBytes,
           content_sha256: sha,
           storage_key: storageKey,
-          doc_version: 1,
+          doc_version: docVersion,
+          ai_index_mode: aiIndexMode,
+          ai_summary: aiSummary,
+          ai_summary_source: aiSummarySource,
           created_at: createdAt,
           updated_at: updatedAt,
-          last_opened_at: null,
+          last_opened_at: lastOpenedAt,
         };
         docs.set(id, row);
         return row as unknown as T;
       }
-      if (s.startsWith('UPDATE cloud_docs SET')) {
-        const hasMeta = s.includes('name = COALESCE');
+      if (s.startsWith('UPDATE cloud_docs SET storage_key = $1')) {
         const id = params[5] as string;
         const userId = params[6] as string;
         const expectedVersion = params[7] as number;
@@ -147,11 +158,22 @@ function createDocBuilderTestDb() {
         nextRow.content_sha256 = params[2] as string;
         nextRow.doc_version = params[3] as number;
         nextRow.updated_at = params[4] as number;
-        if (hasMeta) {
-          if (params[8] !== null) nextRow.name = params[8] as string;
-          if (params[9] !== null) nextRow.ext = params[9] as string;
-          if (params[10] !== null) nextRow.mime_type = params[10] as string;
-          if (params[11] === true) nextRow.folder_id = params[12] as string | null;
+        if (s.includes('write_lease_token = NULL')) {
+          nextRow.write_lease_token = null;
+          nextRow.write_lease_expires_at = null;
+        }
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const nameMatch = /\bname = \$(\d+)/.exec(setPart);
+        if (nameMatch) nextRow.name = params[Number(nameMatch[1]) - 1] as string;
+        const extMatch = /\bext = \$(\d+)/.exec(setPart);
+        if (extMatch) nextRow.ext = params[Number(extMatch[1]) - 1] as string;
+        const mimeMatch = /\bmime_type = \$(\d+)/.exec(setPart);
+        if (mimeMatch) nextRow.mime_type = params[Number(mimeMatch[1]) - 1] as string;
+        const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
+        if (folderMatch) nextRow.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (nextRow.ai_summary_source ?? 'auto') === 'auto') {
+          nextRow.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
         }
         docs.set(id, nextRow);
         return nextRow as unknown as T;
@@ -166,6 +188,19 @@ function createDocBuilderTestDb() {
         const row = scripts.get(id);
         scripts.delete(id);
         return (row && row.expires_at > now ? { script: row.script } : null) as unknown as T | null;
+      }
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const id = idMatch ? (params[Number(idMatch[1]) - 1] as string) : undefined;
+        const row = id ? docs.get(id) : undefined;
+        if (!row) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
+        }
+        return { ...row } as unknown as T;
       }
       return null;
     },
@@ -226,6 +261,24 @@ function createDocBuilderTestDb() {
           shares.set(id, { ...existing, role, allow_download: allowDownload, updated_at: updatedAt });
           return { rowCount: 1 };
         }
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = $1')) {
+        const [token, epoch, expiresAt, docId] = params as [string, number, number, string];
+        const row = docs.get(docId);
+        if (row) {
+          row.write_lease_token = token;
+          row.write_lease_epoch = epoch;
+          row.write_lease_expires_at = expiresAt;
+        }
+        return { rowCount: row ? 1 : 0 };
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const row = docs.get(params[0] as string);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { rowCount: row ? 1 : 0 };
       }
       return { rowCount: 0 };
     },
@@ -344,6 +397,12 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
                 fileUrl: `${ooBaseUrl}/cache/conv/out.${outExt}`,
               }),
             );
+            return;
+          }
+
+          if (req.method === 'POST' && req.url === '/coauthoring/CommandService.ashx') {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 1 }));
             return;
           }
 
@@ -561,6 +620,7 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
     expect(lastDocbuilderArg?.inputUrl).toContain('/api/cloud-docs/onlyoffice/file/');
     expect(lastDocbuilderArg?._imcodesInputUrl).toBe(lastDocbuilderArg?.inputUrl);
 
+    const initialBytes = await storage.read(v1Key);
     // save=true with CAS expectedVersion=1 succeeds and bumps to v2, cleaning up v1 blob
     const updateRes = await app.request(`/api/cloud-docs/${doc.id}/docbuilder`, {
       method: 'POST',
@@ -578,6 +638,9 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
     expect(updated.doc.docVersion).toBe(2);
     expect(updated.role).toBe('owner');
     expect(await storage.exists(v1Key)).toBe(false);
+
+    expect(lastInputFileDownloaded).toEqual(initialBytes);
+    expect((await fetch(String(lastDocbuilderArg?.inputUrl))).status).toBe(409);
 
     // Stale CAS expectedVersion=1 -> 409 version_conflict
     const conflictRes = await app.request(`/api/cloud-docs/${doc.id}/docbuilder`, {

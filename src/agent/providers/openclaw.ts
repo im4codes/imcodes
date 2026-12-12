@@ -33,6 +33,7 @@ import { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES } from '../../../shared/agen
 import logger from '../../util/logger.js';
 import { normalizeOpenClawDisplayName } from '../openclaw-display.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { OPENCLAW_THINKING_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
 
@@ -185,36 +186,42 @@ export class OpenClawProvider implements TransportProvider {
   }
 
   async send(sessionId: string, payloadOrMessage: string | ProviderContextPayload, _attachments?: TransportAttachment[], extraSystemPrompt?: string): Promise<void> {
-    const payload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
+    const rawPayload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
     const ocKey = unsanitizeKey(sessionId);
     const thinking = this.sessionThinking.get(sessionId) ?? 'off';
-    const systemParts = getProviderSystemTextParts(payload);
-    const message = systemParts.hasSplitSystemText && systemParts.turnSystemText
-      ? composeMessageSideProviderPrompt(payload, { includeSessionSystemText: false })
-      : payload.assembledMessage;
-    const routedExtraSystemPrompt = systemParts.hasSplitSystemText
-      ? systemParts.sessionSystemText
-      : systemParts.combinedSystemText;
+    const buildOpenClawSubmission = () => {
+      const payload = rematerializeOutboundPayload(rawPayload);
+      const systemParts = getProviderSystemTextParts(payload);
+      const message = systemParts.hasSplitSystemText && systemParts.turnSystemText
+        ? composeMessageSideProviderPrompt(payload, { includeSessionSystemText: false })
+        : payload.assembledMessage;
+      const routedExtraSystemPrompt = systemParts.hasSplitSystemText
+        ? systemParts.sessionSystemText
+        : systemParts.combinedSystemText;
+      return { message, routedExtraSystemPrompt };
+    };
+    const initialSubmission = buildOpenClawSubmission();
     try {
       // Prefer sessions.send (v2026.3.24+): auto canonicalKey, messageSeq, subagent reactivation
       await this.rpc('sessions.send', {
         key: ocKey,
-        message,
+        message: initialSubmission.message,
         thinking,
         idempotencyKey: randomUUID(),
-        ...(routedExtraSystemPrompt ? { extraSystemPrompt: routedExtraSystemPrompt } : {}),
+        ...(initialSubmission.routedExtraSystemPrompt ? { extraSystemPrompt: initialSubmission.routedExtraSystemPrompt } : {}),
       });
       logger.info({ provider: this.id, ocKey }, 'sessions.send succeeded');
     } catch (err) {
       logger.debug({ provider: this.id, ocKey, err: (err as Error).message }, 'sessions.send failed, falling back to agent RPC');
       // Fallback to agent RPC (v2026.3.7+)
+      const fallbackSubmission = buildOpenClawSubmission();
       await this.rpc('agent', {
         sessionKey: ocKey,
-        message,
+        message: fallbackSubmission.message,
         agentId: this.agentId,
         thinking,
         idempotencyKey: randomUUID(),
-        ...(routedExtraSystemPrompt ? { extraSystemPrompt: routedExtraSystemPrompt } : {}),
+        ...(fallbackSubmission.routedExtraSystemPrompt ? { extraSystemPrompt: fallbackSubmission.routedExtraSystemPrompt } : {}),
       });
       logger.info({ provider: this.id, ocKey }, 'agent RPC fallback succeeded');
     }
@@ -426,12 +433,21 @@ export class OpenClawProvider implements TransportProvider {
         if (!handshakeDone) {
           handshakeDone = true;
           ws.removeAllListeners();
-          ws.close();
+          ws.on('error', () => {});
+          try {
+            ws.close();
+          } catch { /* ignore already closed */ }
           reject(this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, String(err), false, err));
         }
       };
 
+      const onHandshakeClose = (code: number, reason: Buffer): void => {
+        const reasonText = reason?.toString() ?? '';
+        failHandshake(new Error(`WebSocket closed during handshake (${code}${reasonText ? `: ${reasonText}` : ''})`));
+      };
+
       ws.once('error', failHandshake);
+      ws.once('close', onHandshakeClose);
 
       ws.on('message', (raw: Buffer | string) => {
         let frame: OcFrame;
@@ -484,6 +500,7 @@ export class OpenClawProvider implements TransportProvider {
             this.connected = true;
             this.backoffMs = BACKOFF_INITIAL_MS;
             ws.removeListener('error', failHandshake);
+            ws.removeListener('close', onHandshakeClose);
             ws.on('error', (err) => this.handleWsError(err));
             ws.on('close', (code, reason) => this.handleWsClose(code, reason));
             this.resetTickTimer();

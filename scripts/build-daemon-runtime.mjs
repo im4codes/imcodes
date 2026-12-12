@@ -28,7 +28,7 @@ import {
 } from 'node:fs';
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -51,6 +51,7 @@ import {
   sha256File,
   verifyOfficialNodeArtifact,
 } from './node-exe-artifacts.mjs';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -294,8 +295,84 @@ function machoSupportsArch(filePath, targetArch) {
   }
 }
 
-function verifyStagedDarwinNativeBinaries(packageDir, targetInfo) {
+export function buildCrossDarwinNpmCiInvocation({
+  hostExecPath = process.execPath,
+  nodeInfoNodeBin,
+  targetArch,
+  repoRoot: rootDir = repoRoot,
+  baseEnv = process.env,
+  npmCliPath,
+} = {}) {
+  const realHostExec = existsSync(hostExecPath) ? realpathSync(hostExecPath) : hostExecPath;
+  const hostNpmCli = resolve(dirname(realHostExec), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  const bundledNpmCli = nodeInfoNodeBin
+    ? resolve(dirname(nodeInfoNodeBin), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : '';
+  const resolvedNpmCli = npmCliPath
+    ?? (existsSync(hostNpmCli) ? hostNpmCli : bundledNpmCli || hostNpmCli);
+  if (!existsSync(resolvedNpmCli)) {
+    throw new Error(
+      `cannot cross-stage darwin-${targetArch} node_modules automatically without npm at ${resolvedNpmCli}; pass --source-node-modules <dir>`,
+    );
+  }
+  const hostBinDir = dirname(hostExecPath);
+  const realHostBinDir = dirname(realHostExec);
+  const pathPrefix = realHostBinDir === hostBinDir
+    ? `${hostBinDir}:${join(rootDir, 'node_modules', '.bin')}`
+    : `${hostBinDir}:${realHostBinDir}:${join(rootDir, 'node_modules', '.bin')}`;
+  return {
+    command: hostExecPath,
+    args: [resolvedNpmCli, 'ci', '--omit=dev', '--ignore-scripts', `--cpu=${targetArch}`, '--os=darwin', '--no-audit', '--no-fund'],
+    env: {
+      ...baseEnv,
+      HUSKY: '0',
+      npm_config_arch: targetArch,
+      npm_config_cpu: targetArch,
+      npm_config_os: 'darwin',
+      PATH: `${pathPrefix}:${baseEnv.PATH ?? ''}`,
+    },
+  };
+}
+
+export function buildCrossDarwinPrebuildInvocation({
+  hostExecPath = process.execPath,
+  targetArch,
+  crossNodeModulesDir,
+  baseEnv = process.env,
+  prebuildInstallScript,
+} = {}) {
+  const pkgDir = join(crossNodeModulesDir, 'node-datachannel');
+  const topBin = join(crossNodeModulesDir, 'prebuild-install', 'bin.js');
+  const nestedBin = join(pkgDir, 'node_modules', 'prebuild-install', 'bin.js');
+  const resolvedBin = prebuildInstallScript ?? (existsSync(topBin) ? topBin : nestedBin);
+  if (!existsSync(resolvedBin)) {
+    throw new Error(
+      `cannot fetch darwin-${targetArch} node-datachannel prebuild without prebuild-install at ${resolvedBin}`,
+    );
+  }
+  return {
+    command: hostExecPath,
+    args: [resolvedBin, '-r', 'napi', '--arch', targetArch, '--platform', 'darwin'],
+    cwd: pkgDir,
+    env: {
+      ...baseEnv,
+      npm_config_arch: targetArch,
+      npm_config_platform: 'darwin',
+    },
+  };
+}
+
+export function verifyStagedDarwinNativeBinaries(packageDir, targetInfo, opts = {}) {
   if (targetInfo.os !== 'darwin') return;
+
+  if (opts.nodeBinPath) {
+    if (!existsSync(opts.nodeBinPath) || !isMachOBinary(opts.nodeBinPath) || !machoSupportsArch(opts.nodeBinPath, targetInfo.arch)) {
+      throw new Error(
+        `staged node binary ${opts.nodeBinPath} is missing or does not support target darwin-${targetInfo.arch}`,
+      );
+    }
+  }
+
   const nodeModulesDir = join(packageDir, 'node_modules');
   if (!existsSync(nodeModulesDir)) return;
 
@@ -309,9 +386,32 @@ function verifyStagedDarwinNativeBinaries(packageDir, targetInfo) {
     }
   }
 
+  const nodePtyDir = join(nodeModulesDir, 'node-pty');
+  if (existsSync(nodePtyDir)) {
+    const prebuildNode = join(nodePtyDir, 'prebuilds', `darwin-${targetInfo.arch}`, 'pty.node');
+    if (!existsSync(prebuildNode) || !isMachOBinary(prebuildNode) || !machoSupportsArch(prebuildNode, targetInfo.arch)) {
+      throw new Error(
+        `darwin-${targetInfo.arch} daemon-runtime is missing node-pty/prebuilds/darwin-${targetInfo.arch}/pty.node; `
+        + `pass --source-node-modules staged for darwin-${targetInfo.arch}`,
+      );
+    }
+  }
+
+  const nodeDataChannelDir = join(nodeModulesDir, 'node-datachannel');
+  if (existsSync(nodeDataChannelDir)) {
+    const prebuiltDataChannel = join(nodeDataChannelDir, 'build', 'Release', 'node_datachannel.node');
+    if (!existsSync(prebuiltDataChannel) || !isMachOBinary(prebuiltDataChannel) || !machoSupportsArch(prebuiltDataChannel, targetInfo.arch)) {
+      throw new Error(
+        `darwin-${targetInfo.arch} daemon-runtime is missing node-datachannel/build/Release/node_datachannel.node for darwin-${targetInfo.arch}; `
+        + `pass --source-node-modules staged for darwin-${targetInfo.arch}`,
+      );
+    }
+  }
+
   for (const { path } of walkRegularFiles(nodeModulesDir)) {
     const ext = extname(path).toLowerCase();
-    if (ext !== '.node' && ext !== '.dylib') continue;
+    const base = basename(path);
+    if (ext !== '.node' && ext !== '.dylib' && base !== 'spawn-helper') continue;
     if (!isMachOBinary(path)) continue;
     if (!machoSupportsArch(path, targetInfo.arch)) {
       throw new Error(
@@ -397,7 +497,7 @@ function signMacosBundle(stageDir) {
     if (!identity) {
       sh('codesign', ['--force', '--sign', '-', binary]);
     } else {
-      sh('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
+      runCodesignWithTimestampRetry('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
     }
   }
 
@@ -406,7 +506,7 @@ function signMacosBundle(stageDir) {
     return undefined;
   }
 
-  sh('codesign', [
+  runCodesignWithTimestampRetry('codesign', [
     '--force',
     '--timestamp',
     '--options', 'runtime',
@@ -531,27 +631,37 @@ async function main() {
       && targetInfo.arch !== process.arch
       && !opts.explicitSourceNodeModules
     ) {
-      const npmCli = resolve(dirname(nodeInfo.nodeBin), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-      if (!existsSync(npmCli)) {
-        throw new Error(
-          `cannot cross-stage darwin-${targetInfo.arch} node_modules automatically without bundled npm at ${npmCli}; pass --source-node-modules <dir>`,
-        );
-      }
+      const invocation = buildCrossDarwinNpmCiInvocation({
+        hostExecPath: process.execPath,
+        nodeInfoNodeBin: nodeInfo.nodeBin,
+        targetArch: targetInfo.arch,
+        repoRoot,
+        baseEnv: process.env,
+      });
       const crossDir = join(workDir, 'cross-node-modules');
       mkdirSync(crossDir, { recursive: true });
       cpSync(join(repoRoot, 'package.json'), join(crossDir, 'package.json'));
       cpSync(join(repoRoot, 'package-lock.json'), join(crossDir, 'package-lock.json'));
-      const crossEnv = {
-        ...process.env,
-        HUSKY: '0',
-        PATH: `${dirname(nodeInfo.nodeBin)}:${join(repoRoot, 'node_modules', '.bin')}:${process.env.PATH ?? ''}`,
-      };
-      execFileSync(
-        nodeInfo.nodeBin,
-        [npmCli, 'ci', '--omit=dev', `--cpu=${targetInfo.arch}`, '--no-audit', '--no-fund'],
-        { cwd: crossDir, env: crossEnv, stdio: 'inherit' },
-      );
+      execFileSync(invocation.command, invocation.args, {
+        cwd: crossDir,
+        env: invocation.env,
+        stdio: 'inherit',
+      });
       sourceNodeModulesDir = join(crossDir, 'node_modules');
+      const nodeDataChannelDir = join(sourceNodeModulesDir, 'node-datachannel');
+      if (existsSync(nodeDataChannelDir) && !existsSync(join(nodeDataChannelDir, 'build', 'Release', 'node_datachannel.node'))) {
+        const prebuildInv = buildCrossDarwinPrebuildInvocation({
+          hostExecPath: process.execPath,
+          targetArch: targetInfo.arch,
+          crossNodeModulesDir: sourceNodeModulesDir,
+          baseEnv: invocation.env,
+        });
+        execFileSync(prebuildInv.command, prebuildInv.args, {
+          cwd: prebuildInv.cwd,
+          env: prebuildInv.env,
+          stdio: 'inherit',
+        });
+      }
     }
 
     const pruneStats = stageProductionNodeModules(
@@ -574,7 +684,7 @@ async function main() {
           }
         }
       }
-      verifyStagedDarwinNativeBinaries(packageDir, targetInfo);
+      verifyStagedDarwinNativeBinaries(packageDir, targetInfo, { nodeBinPath: destNodePath });
     }
 
     if (!targetInfo.isWindows) {

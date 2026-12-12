@@ -21,9 +21,11 @@ function buildResendMetadata(
 ): TransportSendMetadata {
   return {
     ...(entry.deliveryMode ? { deliveryMode: entry.deliveryMode } : {}),
+    ...(entry.appendFallbackReason ? { appendFallbackReason: entry.appendFallbackReason } : {}),
     ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
     ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
     ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+    ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
     ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
     ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
     ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
@@ -35,12 +37,17 @@ function buildResendMetadata(
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
+    ...(entry.askAnswer ? { askAnswer: true as const, queuePlacement: 'front' as const } : {}),
+    ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
+    ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
       : {}),
     ...(entry.registeredSystemContract
       ? { registeredSystemContract: entry.registeredSystemContract }
       : {}),
+    ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
 }
@@ -50,7 +57,9 @@ function buildAppendPrivateMetadata(
 ): TransportSendMetadata | undefined {
   const metadata = {
     ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
+    ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
     ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+    ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
     ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
     ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
     ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
@@ -60,12 +69,16 @@ function buildAppendPrivateMetadata(
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
+    ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }
 
 function canUseNativeAppend(entry: ResendEntry): boolean {
   return entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+    && !entry.askQuestionBlocked
+    && !entry.askAnswer
     && !entry.messagePreamble
     && !entry.registeredSystemContract
     && !entry.sharedMachineAuthority

@@ -14,8 +14,20 @@
  * All hook scripts and plugins read this value at write time.
  */
 import { isLocalHookRequest } from './hook-request-guard.js';
-import { hookClaimAllowed } from './hook-session-credential.js';
+import { hookClaimAllowed, hookCredentialMatches } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
+import {
+  EXECUTION_POOL_DAEMON_RPC_PATH,
+  EXECUTION_POOL_SDKS_HOOK_PATH,
+  isExecutionPoolDaemonToolName,
+  type ExecutionPoolMcpToolName,
+} from '../../shared/execution-pool-mcp.js';
+import {
+  P2P_DAEMON_RPC_PATH,
+  isP2pDaemonToolName,
+  type P2pMcpToolName,
+} from '../../shared/p2p-mcp-tools.js';
 import { TASK_PAIR_ENGINE_HOOK_PATH, TASK_PAIR_LEGACY_TOOL_HOOK_PATH } from '../../shared/task-pair.js';
 import {
   MEMORY_MCP_TOOL_NAMES,
@@ -25,14 +37,22 @@ import {
 import http from 'http';
 import logger from '../util/logger.js';
 import { timelineEmitter } from './timeline-emitter.js';
+import { readProcessSharedMachineActivityEpoch } from './shared-machine-authority-context.js';
 import { getSession, upsertSession, listSessions } from '../store/session-store.js';
 import { DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR } from './memory-mcp-error-codes.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { refreshSessionWatcher } from './watcher-controls.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
-import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
+import {
+  isCliControlExternalTurnBypassable,
+  verifyCliControlExternalTurnBypassable,
+  type CliControlVerifyResult,
+} from './cli-control-state.js';
+import { isDiscoverableInterAgentSession, resolveEffectiveProjectName } from '../../shared/session-scope.js';
+import { isExecutionClone } from './execution-clone.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
+import { crossProjectRejectionHintCli } from '../../shared/cross-project-send.js';
 import {
   DEFAULT_HOOK_PORT,
   HOOK_BIND_RETRY_SPAN,
@@ -60,7 +80,6 @@ import {
   AGENT_DELEGATION_REPLY_TOTAL_BYTES,
 } from '../../shared/agent-delegation.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
-import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
@@ -85,18 +104,38 @@ import {
   isMemoryMcpDaemonToolName,
   type MemoryMcpDaemonToolName,
 } from '../../shared/memory-mcp-daemon-rpc.js';
-import { normalizeDaemonLocalMemoryNamespace, LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
+import type { MemoryMcpHttpHandler } from './memory-mcp-http.js';
+import {
+  resolveSessionMcpCallerContext,
+  scopeMemoryCallerForParticipantTurn,
+  validCapabilityNamespace,
+} from './memory-mcp-caller-context.js';
+import {
+  MEMORY_MCP_HTTP_PATH,
+  clearLiveHookServerPort,
+  getActiveHookServerPort,
+  setLiveHookServerPort,
+} from './hook-server-state.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
+  SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
+  SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+  SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
-import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn, type SenderParticipantTurn } from './sender-participant-turn.js';
-import { readProcessSharedMachineAuthority } from './shared-machine-authority-context.js';
+import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
+import {
+  readActiveTreeAuthorityForSession,
+  readProcessSharedMachineParticipants,
+  refreshOwnerTurnAuthorityForSession,
+  resolveSessionEffectiveSharedMachineAuthority,
+  revalidateDeniedOwnerTurnAuthorityForSession,
+} from './shared-machine-authority-context.js';
 
-export { DEFAULT_HOOK_PORT };
+export { DEFAULT_HOOK_PORT, getActiveHookServerPort };
 
 
 /** Max body size: 1 MB */
@@ -119,19 +158,6 @@ const SESSION_RESTART_BATCH_MAX = 50;
 const LIFECYCLE_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
 /** Max broadcast recipients */
 const MAX_BROADCAST_RECIPIENTS = 8;
-
-function validCapabilityNamespace(value: unknown): value is ContextNamespace {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const namespace = value as ContextNamespace;
-  if (!isMemoryScope(namespace.scope)) return false;
-  return validateMemoryScopeIdentity(namespace.scope, {
-    user_id: namespace.userId,
-    project_id: namespace.projectId,
-    workspace_id: namespace.workspaceId,
-    org_id: namespace.enterpriseId,
-    tenant_id: namespace.localTenant,
-  }).ok;
-}
 
 function capabilityNamespaceForSession(session: SessionRecord, ownerId: string): ContextNamespace {
   const rawNamespace: unknown = session.contextNamespace;
@@ -288,12 +314,20 @@ class HookRebindPublishError extends Error {
 
 /** Servers whose close was REQUESTED by the daemon. */
 const intentionallyClosing = new WeakSet<http.Server>();
+const serverCloseCleanups = new WeakMap<http.Server, () => Promise<void>>();
 
 /** Close the hook server and await it. Daemon shutdown MUST use this so the
  *  self-healing rebind is not armed in the middle of teardown. */
-export function closeHookServer(server: http.Server): Promise<void> {
+export async function closeHookServer(server: http.Server): Promise<void> {
   intentionallyClosing.add(server);
-  return new Promise<void>((resolve, reject) => {
+  clearLiveHookServerPort(server);
+  const cleanup = serverCloseCleanups.get(server);
+  if (cleanup) {
+    serverCloseCleanups.delete(server);
+    await cleanup().catch(() => {});
+  }
+  server.closeAllConnections?.();
+  await new Promise<void>((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));
   });
 }
@@ -335,6 +369,7 @@ function extractToolSummary(tool: string, input?: Record<string, unknown>): stri
 export type ResolveResult = {
   ok: true;
   targets: SessionRecord[];
+  crossProjectForced?: true;
 } | {
   ok: false;
   error: string;
@@ -351,6 +386,167 @@ function resolveSenderRecord(from: string, allSessions: SessionRecord[]): Sessio
   if (byLabel.length === 1) return byLabel[0];
   if (byLabel.length > 1) return 'ambiguous';
   return null;
+}
+
+type VerifiedHookSender =
+  | { kind: 'verified'; session: SessionRecord }
+  | { kind: 'credential_rejected' }
+  | { kind: 'untrusted'; ambiguous: boolean };
+
+function resolveVerifiedHookSender(
+  from: string,
+  headers: http.IncomingHttpHeaders,
+  allSessions: SessionRecord[],
+): VerifiedHookSender {
+  const resolved = resolveSenderRecord(from, allSessions);
+  if (resolved === 'ambiguous') return { kind: 'untrusted', ambiguous: true };
+  if (!resolved) return { kind: 'untrusted', ambiguous: false };
+  // A session with a stored hookCredential requires an exact matching header.
+  // A legacy/adopted session lacking a stored hookCredential stays compatible (no 403)
+  // but CANNOT prove identity, so it must take the untrusted external policy branch.
+  if (resolved.hookCredential?.trim()) {
+    return hookCredentialMatches(resolved.name, headers)
+      ? { kind: 'verified', session: resolved }
+      : { kind: 'credential_rejected' };
+  }
+  return { kind: 'untrusted', ambiguous: false };
+}
+
+async function readEffectiveHookParticipantTurn(
+  sessionName: string,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
+) {
+  const turn = readSenderParticipantTurn(sessionName);
+  if (!turn) return null;
+  const bypassable = await verifyCliControlExternalTurnBypassable(
+    () => readSenderParticipantTurn(sessionName),
+    listSessions,
+    readSenderParticipantTurn,
+    verifyCliControl ? { verifyCliControl } : undefined,
+  );
+  return bypassable ? null : (readSenderParticipantTurn(sessionName) ?? turn);
+}
+
+function validateHookRuntimeSession(
+  senderSessionName: string | undefined,
+  body: Record<string, unknown>,
+  unavailableError: string,
+): { ok: true; session: SessionRecord } | { ok: false; status: number; error: string } {
+  const session = senderSessionName ? getSession(senderSessionName) : null;
+  if (!session || session.state === 'stopped') {
+    return { ok: false, status: 403, error: unavailableError };
+  }
+  if (body.sessionInstanceId !== session.sessionInstanceId
+    || body.runtimeEpoch !== session.runtimeEpoch) {
+    return { ok: false, status: 409, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR };
+  }
+  return { ok: true, session };
+}
+
+async function resolveSharedMachineAuthorityWithBypass(params: {
+  sessionName: string;
+  expectedInstanceId: string;
+  expectedRuntimeEpoch: string;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
+}) {
+  const initialLive = await resolveLiveSessionSharedMachineAuthority({
+    sessionName: params.sessionName,
+    expectedInstanceId: params.expectedInstanceId,
+    expectedRuntimeEpoch: params.expectedRuntimeEpoch,
+  });
+  if (!initialLive.ok) return { ok: false as const };
+
+  let live = initialLive;
+  let externalCliBypass = false;
+  if (
+    live.resolved.required
+    && !live.resolved.authority
+    && (
+      (live.resolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER && live.resolved.pureExternalCli === true)
+      || live.resolved.hasHumanParticipant === false
+    )
+  ) {
+    const confirmed = await verifyCliControlExternalTurnBypassable(
+      () => readSenderParticipantTurn(live.session.name),
+      listSessions,
+      readSenderParticipantTurn,
+      params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : undefined,
+    );
+    const postLive = await resolveLiveSessionSharedMachineAuthority({
+      sessionName: params.sessionName,
+      expectedInstanceId: params.expectedInstanceId,
+      expectedRuntimeEpoch: params.expectedRuntimeEpoch,
+    });
+    if (!postLive.ok) return { ok: false as const };
+    live = postLive;
+    externalCliBypass = confirmed
+      && live.resolved.required
+      && !live.resolved.authority
+      && isCliControlExternalTurnBypassable(
+        {
+          actorUserId: live.resolved.actorUserId,
+          authority: live.resolved.authority,
+          ...(live.resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
+          ...(live.resolved.hasHumanParticipant === false ? { hasHumanParticipant: false } : {}),
+        },
+        listSessions(),
+        readSenderParticipantTurn,
+      );
+  }
+  return { ok: true as const, session: live.session, resolved: live.resolved, externalCliBypass };
+}
+
+async function resolveSharedMachineAuthorityWithDeniedRevalidation(params: {
+  sessionName: string;
+  expectedInstanceId: string;
+  expectedRuntimeEpoch: string;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
+}) {
+  let live = await resolveSharedMachineAuthorityWithBypass(params);
+  if (!live.ok) return live;
+  if (
+    live.resolved.required
+    && !live.resolved.authority
+    && !live.externalCliBypass
+    && !live.resolved.isParticipantScoped
+    && live.resolved.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER
+  ) {
+    const treeState = readActiveTreeAuthorityForSession(live.session.name);
+    if (treeState?.kind === 'owner' && treeState.ownerRefreshState === 'denied') {
+      const { getTransportRuntime } = await import('../agent/session-manager.js');
+      const verifyRuntimeIdentity = () => {
+        const s = getSession(params.sessionName);
+        if (
+          !s
+          || s.state === 'stopped'
+          || s.sessionInstanceId !== params.expectedInstanceId
+          || s.runtimeEpoch !== params.expectedRuntimeEpoch
+        ) {
+          return { ok: false as const };
+        }
+        return {
+          ok: true as const,
+          identity: { sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch },
+          sessionRunning: s.state === 'running',
+          runtime: getTransportRuntime(s.name),
+        };
+      };
+      const revalidated = await revalidateDeniedOwnerTurnAuthorityForSession({
+        sessionName: live.session.name,
+        identity: { sessionInstanceId: params.expectedInstanceId, runtimeEpoch: params.expectedRuntimeEpoch },
+        sessionRunning: live.session.state === 'running',
+        runtime: getTransportRuntime(live.session.name),
+        getRuntime: getTransportRuntime,
+        verifyRuntimeIdentity,
+        ...(params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : {}),
+      });
+      if (revalidated.retry) {
+        live = await resolveSharedMachineAuthorityWithBypass(params);
+        if (!live.ok) return live;
+      }
+    }
+  }
+  return live;
 }
 
 /**
@@ -391,9 +587,16 @@ export function isSiblingSessionOf(candidate: SessionRecord, fromRecord: Session
     || candidate.parentSession === fromRecord.name;
 }
 
-export function resolveTarget(from: string, to: string): ResolveResult {
+export function resolveTarget(
+  from: string,
+  to: string,
+  preResolvedFromRecord?: SessionRecord | null | 'ambiguous',
+  options?: { force?: boolean },
+): ResolveResult {
   const allSessions = listSessions();
-  const fromRecord = resolveSenderRecord(from, allSessions);
+  const fromRecord = preResolvedFromRecord !== undefined
+    ? preResolvedFromRecord
+    : resolveSenderRecord(from, allSessions);
 
   if (fromRecord === 'ambiguous') {
     return {
@@ -426,6 +629,9 @@ export function resolveTarget(from: string, to: string): ResolveResult {
   const availableNames = siblings.map((s) => s.label || s.name);
 
   if (to === '*' || to === '--all') {
+    if (options?.force) {
+      return { ok: false, error: '--force cannot be combined with --all broadcast', available: availableNames };
+    }
     const targets = siblings.slice(0, MAX_BROADCAST_RECIPIENTS);
     if (targets.length === 0) {
       return { ok: false, error: 'no sibling sessions found', available: availableNames };
@@ -433,22 +639,69 @@ export function resolveTarget(from: string, to: string): ResolveResult {
     return { ok: true, targets };
   }
 
-  // 1. Match by label (case-insensitive)
+  const callerProjectName = resolveEffectiveProjectName(fromRecord, allSessions);
+
+  // 1. Canonical exact session name ALWAYS takes priority over fuzzy label/agentType
+  // matches — separate existence from sendability (state/scope) so a stopped,
+  // self, or inaccessible canonical session can never fall back to a colliding alias.
+  const canonicalMatch = allSessions.find((s) => s.name === to);
+  if (canonicalMatch) {
+    if (canonicalMatch.name === fromRecord.name || canonicalMatch.state === 'stopped') {
+      return { ok: false, error: `target "${to}" not found`, available: availableNames };
+    }
+
+    const exactSibling = siblings.find((s) => s.name === to);
+    if (exactSibling) return { ok: true, targets: [exactSibling] };
+
+    if (resolveEffectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
+      const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
+      if (options?.force === true) {
+        if (restricted) {
+          return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
+        }
+        return { ok: true, targets: [canonicalMatch], crossProjectForced: true };
+      }
+      return {
+        ok: false,
+        error: restricted ? `target "${to}" is outside the caller project` : crossProjectRejectionHintCli(to),
+        available: availableNames,
+      };
+    }
+
+    return { ok: false, error: `target "${to}" not found`, available: availableNames };
+  }
+
+  // 2. Match by label (case-insensitive, same-project siblings only)
   const byLabel = siblings.filter((s) => s.label && s.label.toLowerCase() === to.toLowerCase());
   if (byLabel.length === 1) return { ok: true, targets: [byLabel[0]] };
   if (byLabel.length > 1) {
     return { ok: false, error: `ambiguous target "${to}" matches ${byLabel.length} sessions`, available: availableNames };
   }
 
-  // 2. Match by session name (exact, siblings only — no cross-project)
-  const byName = siblings.filter((s) => s.name === to);
-  if (byName.length === 1) return { ok: true, targets: [byName[0]] };
-
-  // 3. Match by agent type
+  // 3. Match by agent type (same-project siblings only)
   const byType = siblings.filter((s) => s.agentType === to);
   if (byType.length === 1) return { ok: true, targets: [byType[0]] };
   if (byType.length > 1) {
     return { ok: false, error: `ambiguous target "${to}" matches ${byType.length} sessions by agent type`, available: availableNames };
+  }
+
+  // 4. Cross-project fuzzy label/agentType detection (never delivered even with --force)
+  const crossProjectFuzzy = allSessions.some((s) => (
+    s.name !== fromRecord.name
+    && s.state !== 'stopped'
+    && !isExecutionClone(s)
+    && isDiscoverableInterAgentSession(s)
+    && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
+    && ((s.label && s.label.toLowerCase() === to.toLowerCase()) || s.agentType === to)
+  ));
+  if (crossProjectFuzzy) {
+    return {
+      ok: false,
+      error: options?.force === true
+        ? 'cross-project --force requires an exact session name; label and agentType matching are not allowed across projects'
+        : crossProjectRejectionHintCli(to),
+      available: availableNames,
+    };
   }
 
   return { ok: false, error: `target "${to}" not found`, available: availableNames };
@@ -638,6 +891,7 @@ interface SendRequest {
   context?: string;
   depth?: number;
   reply?: boolean;
+  force?: boolean;
   /** Only meaningful on SEND_COMMAND_HOOK_PATH; rejected on `/send` (see handleSend). */
   command?: boolean;
   deliveryMode?: MemoryMcpSendDeliveryMode;
@@ -669,6 +923,7 @@ function validSupervisionSendBinding(value: unknown): value is NonNullable<SendR
 async function handleSend(
   body: SendRequest,
   commandMode = false,
+  headers: http.IncomingHttpHeaders = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { from, to, message, depth = 0 } = body;
 
@@ -716,13 +971,40 @@ async function handleSend(
     return { status: 429, body: { ok: false, error: 'depth limit exceeded' } };
   }
 
+  const allSessions = listSessions();
+  const senderAuth = resolveVerifiedHookSender(from, headers, allSessions);
+  if (senderAuth.kind === 'credential_rejected') {
+    return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
+  }
+  const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
+
+  const canonicalFrom = senderRecord ? senderRecord.name : from;
+  const resolvedSenderArg: SessionRecord | null | 'ambiguous' = senderAuth.kind === 'verified'
+    ? senderAuth.session
+    : senderAuth.ambiguous
+      ? 'ambiguous'
+      : null;
+
+  if (body.force === true && (to === '*' || to === '--all' || body.supervision !== undefined)) {
+    return { status: 400, body: { ok: false, error: '--force requires one exact non-supervised target session' } };
+  }
+
   // Resolve target
-  const result = resolveTarget(from, to);
+  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg, { force: body.force === true });
   if (!result.ok) {
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
   if (body.supervision && result.targets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
+  }
+  if (result.crossProjectForced) {
+    if (message.trim() === '/stop') {
+      return { status: 403, body: { ok: false, error: 'cross-project --force cannot be used with /stop' } };
+    }
+    logger.info(
+      { from: canonicalFrom, target: result.targets[0]?.name, commandMode },
+      'Cross-project hook send allowed via --force',
+    );
   }
 
   // Transport command liveness mandate (CLAUDE.md): `/stop` is a CONTROL
@@ -758,23 +1040,23 @@ async function handleSend(
 
   // Ordinary messages retain abuse protection. Urgent /stop was handled above
   // on the priority path and must never consume or wait on this bucket.
-  if (!checkRateLimit(from)) {
-    return { status: 429, body: { ok: false, error: 'rate limit exceeded', retryAfterMs: ordinaryRateLimitRetryAfterMs(from) } };
+  if (!checkRateLimit(canonicalFrom)) {
+    return { status: 429, body: { ok: false, error: 'rate limit exceeded', retryAfterMs: ordinaryRateLimitRetryAfterMs(canonicalFrom) } };
   }
   // Record only after exact target validation; failed requests do not pollute
   // the ordinary send bucket.
-  recordSend(from);
+  recordSend(canonicalFrom);
 
-  const sender = resolveSenderRecord(from, listSessions());
-  const projectRoot = sender && sender !== 'ambiguous' ? sender.projectDir : null;
+  const projectRoot = senderRecord ? senderRecord.projectDir : null;
   let dispatch;
   try {
     dispatch = await dispatchHookSend({
-      from,
+      from: canonicalFrom,
       targetRecords: result.targets,
       message,
       files: body.files,
       projectRoot,
+      senderRecord,
       reply: body.reply === true,
       ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
       ...(commandMode ? { command: true } : {}),
@@ -846,12 +1128,27 @@ interface StopRequest {
  * send_stop MCP tool so a busy session (which would otherwise just queue a
  * message) can be interrupted.
  */
-async function handleStop(body: StopRequest): Promise<{ status: number; body: Record<string, unknown> }> {
+async function handleStop(
+  body: StopRequest,
+  headers: http.IncomingHttpHeaders = {},
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const { from, to } = body;
   if (!from || !to) {
     return { status: 400, body: { ok: false, error: 'missing required fields: from, to' } };
   }
-  const result = resolveTarget(from, to);
+  const allSessions = listSessions();
+  const senderAuth = resolveVerifiedHookSender(from, headers, allSessions);
+  if (senderAuth.kind === 'credential_rejected') {
+    return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
+  }
+  const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
+  const canonicalFrom = senderRecord ? senderRecord.name : from;
+  const resolvedSenderArg: SessionRecord | null | 'ambiguous' = senderAuth.kind === 'verified'
+    ? senderAuth.session
+    : senderAuth.ambiguous
+      ? 'ambiguous'
+      : null;
+  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg);
   if (!result.ok) {
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
@@ -947,6 +1244,20 @@ export interface HookServerOptions {
     tool: MemoryMcpDaemonToolName,
     input?: unknown,
   ) => Promise<Record<string, unknown>>;
+  /** Test seam; production executes execution_pool_get/set against daemon-local supervisor defaults cache. */
+  invokeExecutionPoolMcpTool?: (
+    caller: McpRuntimeCaller,
+    tool: ExecutionPoolMcpToolName,
+    input?: unknown,
+  ) => Promise<Record<string, unknown>>;
+  /** Test seam; production executes p2p_* inside the daemon where activeRuns & ServerLink live. */
+  invokeP2pMcpTool?: (
+    caller: McpRuntimeCaller,
+    tool: P2pMcpToolName,
+    input?: unknown,
+  ) => Promise<Record<string, unknown>>;
+  /** Test seam; production dynamically imports `./memory-mcp-http.js` on the first `/mcp` request. */
+  loadMemoryMcpHttp?: () => Promise<Pick<typeof import('./memory-mcp-http.js'), 'createMemoryMcpHttpHandler'>>;
   /** Exact ServerLink identity injected by the daemon, never by the MCP child. */
   memoryMcpServerId?: string;
   /** Test seam; production is closeSessionOnBehalf (the daemon decides who may close what). */
@@ -956,61 +1267,248 @@ export interface HookServerOptions {
   /** Test seams for the session model MCP tools. */
   listSessionModels?: (sessionName: string) => Promise<import('../../shared/session-model-control.js').SessionModelListResult>;
   switchSessionModel?: (sessionName: string, model?: string, thinking?: string) => Promise<import('../../shared/session-model-control.js').SessionModelSwitchResult | import('../../shared/session-model-control.js').SessionThinkingSwitchResult>;
+  /** Test seam for live host CLI-control authoritative verification without touching local config files. */
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }
 
-const PARTICIPANT_SCOPED_MEMORY_TOOLS = new Set<MemoryMcpDaemonToolName>([
-  MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY,
-  MEMORY_MCP_TOOL_NAMES.LIST_MEMORY_SUMMARIES,
-  MEMORY_MCP_TOOL_NAMES.GET_MEMORY_SOURCES,
-  MEMORY_MCP_TOOL_NAMES.ARCHIVE_MEMORY,
-  MEMORY_MCP_TOOL_NAMES.RESTORE_MEMORY,
-  MEMORY_MCP_TOOL_NAMES.DELETE_MEMORY,
-  MEMORY_MCP_TOOL_NAMES.UPDATE_MEMORY,
-  MEMORY_MCP_TOOL_NAMES.MEMORY_FEEDBACK,
-  MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
-  MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-]);
-
-function scopeMemoryCallerForParticipantTurn(
-  baseCaller: McpRuntimeCaller,
-  participantTurn: SenderParticipantTurn | boolean | null,
-  tool: MemoryMcpDaemonToolName,
-): McpRuntimeCaller {
-  if (!participantTurn || !PARTICIPANT_SCOPED_MEMORY_TOOLS.has(tool)) {
-    return baseCaller;
+async function resolveLiveSessionSharedMachineAuthority(params: {
+  sessionName: string;
+  expectedInstanceId?: string;
+  expectedRuntimeEpoch?: string;
+}) {
+  if (!params.sessionName) {
+    return { ok: false as const };
   }
-  const actorUserId = typeof participantTurn === 'object'
-    && participantTurn !== null
-    && typeof participantTurn.actorUserId === 'string'
-    && participantTurn.actorUserId.trim()
-    ? participantTurn.actorUserId.trim()
-    : AMBIGUOUS_PARTICIPANT_ACTOR;
-  const participantAuthority = typeof participantTurn === 'object'
-    && participantTurn !== null
-    && typeof participantTurn.authority === 'string'
-    && participantTurn.authority.trim()
-    ? participantTurn.authority.trim()
-    : null;
-  return Object.freeze({
-    ...baseCaller,
-    userId: actorUserId,
-    namespace: {
-      ...baseCaller.namespace,
-      userId: actorUserId,
+  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const session = getSession(params.sessionName);
+  if (
+    !session
+    || session.state === 'stopped'
+    || typeof session.sessionInstanceId !== 'string'
+    || !session.sessionInstanceId
+    || typeof session.runtimeEpoch !== 'string'
+    || !session.runtimeEpoch
+    || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
+    || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
+  ) {
+    return { ok: false as const };
+  }
+  const runtime = getTransportRuntime(session.name);
+  const resolved = resolveSessionEffectiveSharedMachineAuthority({
+    sessionName: session.name,
+    identity: {
+      sessionInstanceId: session.sessionInstanceId,
+      runtimeEpoch: session.runtimeEpoch,
     },
-    isParticipantTurn: true,
-    participantAuthority,
+    sessionRunning: session.state === 'running',
+    now: Date.now(),
+    runtime,
   });
+  return { ok: true as const, session, resolved };
 }
 
-async function invokeDaemonMemoryMcpTool(
+function createDaemonSessionSharedMachineAuthorityLoader(
+  caller: McpRuntimeCaller,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
+): () => Promise<string | null> {
+  const sessionName = caller.sessionName?.trim() ?? '';
+  const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
+  const initialSession = !hasCallerRuntimeBinding && sessionName ? getSession(sessionName) : null;
+  const boundInstanceId = hasCallerRuntimeBinding
+    ? (caller.sessionInstanceId?.trim() ?? '')
+    : (typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
+        ? initialSession.sessionInstanceId
+        : '');
+  const boundRuntimeEpoch = hasCallerRuntimeBinding
+    ? (caller.runtimeEpoch?.trim() ?? '')
+    : (typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
+        ? initialSession.runtimeEpoch
+        : '');
+  return async () => {
+    if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    const live = await resolveSharedMachineAuthorityWithDeniedRevalidation({
+      sessionName,
+      expectedInstanceId: boundInstanceId,
+      expectedRuntimeEpoch: boundRuntimeEpoch,
+      ...(verifyCliControl ? { verifyCliControl } : {}),
+    });
+    if (!live.ok) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    const { resolved, externalCliBypass } = live;
+    if (resolved.required && !resolved.authority && !externalCliBypass) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    if (caller.isParticipantTurn) {
+      if (
+        (!resolved.isParticipantScoped && !resolved.required)
+        || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR
+        || (resolved.actorUserId && resolved.actorUserId !== caller.userId)
+      ) {
+        throw new Error('shared_machine_authority_unavailable');
+      }
+    } else if ((resolved.isParticipantScoped || resolved.required) && !externalCliBypass) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    return resolved.authority ?? null;
+  };
+}
+
+async function refreshLiveSessionSharedMachineAuthority(params: {
+  sessionName: string;
+  expectedInstanceId?: string;
+  expectedRuntimeEpoch?: string;
+  usedAuthority: string | null;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
+}) {
+  if (!params.sessionName) return { ok: false as const };
+  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const readVerifiedRuntime = () => {
+    const session = getSession(params.sessionName);
+    if (
+      !session
+      || session.state === 'stopped'
+      || typeof session.sessionInstanceId !== 'string'
+      || !session.sessionInstanceId
+      || typeof session.runtimeEpoch !== 'string'
+      || !session.runtimeEpoch
+      || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
+      || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
+    ) {
+      return { ok: false as const };
+    }
+    return {
+      ok: true as const,
+      identity: {
+        sessionInstanceId: session.sessionInstanceId,
+        runtimeEpoch: session.runtimeEpoch,
+      },
+      sessionRunning: session.state === 'running',
+      runtime: getTransportRuntime(session.name),
+    };
+  };
+  const initialRuntime = readVerifiedRuntime();
+  if (!initialRuntime.ok) {
+    return { ok: false as const };
+  }
+  const result = await refreshOwnerTurnAuthorityForSession({
+    sessionName: params.sessionName,
+    identity: initialRuntime.identity,
+    usedAuthority: params.usedAuthority,
+    sessionRunning: initialRuntime.sessionRunning,
+    runtime: initialRuntime.runtime,
+    getRuntime: getTransportRuntime,
+    verifyRuntimeIdentity: readVerifiedRuntime,
+    ...(params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : {}),
+  });
+  return { ok: true as const, result };
+}
+
+function createDaemonSessionSharedMachineAuthorityRefresher(
+  caller: McpRuntimeCaller,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
+) {
+  const sessionName = caller.sessionName?.trim() ?? '';
+  const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
+  const initialSession = !hasCallerRuntimeBinding && sessionName ? getSession(sessionName) : null;
+  const boundInstanceId = hasCallerRuntimeBinding
+    ? (caller.sessionInstanceId?.trim() ?? '')
+    : (typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
+        ? initialSession.sessionInstanceId
+        : '');
+  const boundRuntimeEpoch = hasCallerRuntimeBinding
+    ? (caller.runtimeEpoch?.trim() ?? '')
+    : (typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
+        ? initialSession.runtimeEpoch
+        : '');
+  return async (usedAuthority: string | null) => {
+    if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
+      return { retry: false as const, reason: 'shared_machine_authority_unavailable' };
+    }
+    const refreshed = await refreshLiveSessionSharedMachineAuthority({
+      sessionName,
+      expectedInstanceId: boundInstanceId,
+      expectedRuntimeEpoch: boundRuntimeEpoch,
+      usedAuthority,
+      ...(verifyCliControl ? { verifyCliControl } : {}),
+    });
+    if (!refreshed.ok) {
+      return { retry: false as const, reason: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR };
+    }
+    return refreshed.result;
+  };
+}
+
+export async function invokeDaemonMemoryMcpTool(
   caller: McpRuntimeCaller,
   tool: MemoryMcpDaemonToolName,
   input?: unknown,
+  opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
-  const { createMemoryMcpToolHandlers } = await import('./memory-mcp-tools.js');
-  const { withPairsLegacyTools } = await import('./task-pairs/legacy-tools.js');
-  return withPairsLegacyTools(caller.sessionName, createMemoryMcpToolHandlers(caller))[tool](input) as Promise<Record<string, unknown>>;
+  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl);
+  const refreshSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityRefresher(caller, opts?.verifyCliControl);
+  const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
+    import('./memory-mcp-tools.js'),
+    import('./task-pairs/legacy-tools.js'),
+  ]);
+  const handlers = createMemoryMcpToolHandlers(caller, {
+    cronOptions: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
+    memorySearchOptions: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
+    orchestratorDeps: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
+  });
+  return withPairsLegacyTools(caller.sessionName, handlers)[tool](input) as Promise<Record<string, unknown>>;
+}
+
+async function invokeDaemonExecutionPoolMcpTool(
+  caller: McpRuntimeCaller,
+  tool: ExecutionPoolMcpToolName,
+  input?: unknown,
+  opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
+): Promise<Record<string, unknown>> {
+  const [
+    { createExecutionPoolMcpToolHandlers },
+    { createSupervisionMcpToolDeps },
+    { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache },
+    { probeExecutionPoolSdks },
+  ] = await Promise.all([
+    import('./execution-pool-mcp-tools.js'),
+    import('./supervision-registry-port.js'),
+    import('./supervisor-defaults-cache.js'),
+    import('./sdk-execution-pool-probe.js'),
+  ]);
+  const supervisionDeps = createSupervisionMcpToolDeps();
+  const defaultsOptions = {
+    loadSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl),
+    refreshSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityRefresher(caller, opts?.verifyCliControl),
+  };
+  const handlers = createExecutionPoolMcpToolHandlers(caller, {
+    getDefaults: async () => {
+      await refreshSupervisorDefaultsCache(defaultsOptions);
+      return getCachedSupervisorDefaults();
+    },
+    setDefaults: (_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate, defaultsOptions),
+    isProjectBrain: supervisionDeps.isProjectBrain,
+    probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),
+  });
+  return handlers[tool](input);
+}
+
+async function invokeDaemonP2pMcpTool(
+  caller: McpRuntimeCaller,
+  tool: P2pMcpToolName,
+  input?: unknown,
+): Promise<Record<string, unknown>> {
+  const [{ createP2pMcpToolHandlers }, { createSupervisionMcpToolDeps }] = await Promise.all([
+    import('./p2p-mcp-tools.js'),
+    import('./supervision-registry-port.js'),
+  ]);
+  const supervisionDeps = createSupervisionMcpToolDeps();
+  const handlers = createP2pMcpToolHandlers(caller, {
+    isProjectBrain: supervisionDeps.isProjectBrain,
+  });
+  return handlers[tool](input);
 }
 
 export async function startHookServer(
@@ -1023,9 +1521,91 @@ export async function startHookServer(
   // identity on the instance so one server can never advertise another
   // server's port when starts overlap.
   let boundPort = preferredPort;
+  let memoryMcpHttp: MemoryMcpHttpHandler | null = null;
+  let memoryMcpHttpPromise: Promise<MemoryMcpHttpHandler | null> | null = null;
+  let memoryMcpHttpClosed = false;
+  let listenerBound = false;
+  let rebinding = false;
+
+  const isTerminalCloseOrClosed = (): boolean =>
+    memoryMcpHttpClosed
+    || intentionallyClosing.has(server)
+    || (listenerBound && !rebinding && !options.rebindOnListenerLoss && !server.listening);
+
+  const getMemoryMcpHttpHandler = async (): Promise<MemoryMcpHttpHandler | null> => {
+    if (isTerminalCloseOrClosed()) {
+      memoryMcpHttpClosed = true;
+      return null;
+    }
+    if (memoryMcpHttp) return memoryMcpHttp;
+    if (!memoryMcpHttpPromise) {
+      memoryMcpHttpPromise = (async () => {
+        const loader = options.loadMemoryMcpHttp ?? (() => import('./memory-mcp-http.js'));
+        const { createMemoryMcpHttpHandler } = await loader();
+        if (isTerminalCloseOrClosed()) {
+          memoryMcpHttpClosed = true;
+          return null;
+        }
+        const handler = createMemoryMcpHttpHandler({
+          port: () => boundPort,
+          memoryMcpServerId: options.memoryMcpServerId,
+          invokeMemoryMcpTool: options.invokeMemoryMcpTool ?? ((caller, tool, input) => invokeDaemonMemoryMcpTool(
+            caller,
+            tool,
+            input,
+            options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
+          )),
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+        });
+        if (isTerminalCloseOrClosed()) {
+          memoryMcpHttpClosed = true;
+          await handler.closeAll().catch(() => {});
+          return null;
+        }
+        memoryMcpHttp = handler;
+        return handler;
+      })().catch((err) => {
+        memoryMcpHttpPromise = null;
+        throw err;
+      });
+    }
+    return await memoryMcpHttpPromise;
+  };
+
+  const resetMemoryMcpHttpSessions = async (): Promise<void> => {
+    if (memoryMcpHttp) {
+      await memoryMcpHttp.resetSessions().catch(() => {});
+      return;
+    }
+    if (memoryMcpHttpPromise) {
+      const handler = await memoryMcpHttpPromise.catch(() => null);
+      await handler?.resetSessions().catch(() => {});
+    }
+  };
+
+  const closeMemoryMcpHttp = async (): Promise<void> => {
+    memoryMcpHttpClosed = true;
+    if (memoryMcpHttp) {
+      await memoryMcpHttp.closeAll().catch(() => {});
+      return;
+    }
+    if (memoryMcpHttpPromise) {
+      const handler = await memoryMcpHttpPromise.catch(() => null);
+      await handler?.closeAll().catch(() => {});
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
-    if (req.method !== 'POST') {
+    try {
+    const urlPath = (req.url ?? '').split('?', 1)[0];
+    const isMemoryMcpHttp = urlPath === MEMORY_MCP_HTTP_PATH;
+    if (isMemoryMcpHttp) {
+      if (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'DELETE') {
+        res.writeHead(405, { 'Allow': 'GET, POST, DELETE' });
+        res.end();
+        return;
+      }
+    } else if (req.method !== 'POST') {
       res.writeHead(404);
       res.end();
       return;
@@ -1043,12 +1623,40 @@ export async function startHookServer(
     // checked the same way on the routes that read one).
     const claimedHeader = req.headers['x-imcodes-session'];
     const rejectUnverifiedClaim = (claimed: string | undefined): boolean => {
-      if (hookClaimAllowed(claimed, req.headers)) return false;
+      const resolved = claimed ? resolveSenderRecord(claimed, listSessions()) : null;
+      const canonicalClaim = resolved && resolved !== 'ambiguous' ? resolved.name : claimed;
+      if (hookClaimAllowed(canonicalClaim, req.headers)) return false;
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR }));
       return true;
     };
     if (rejectUnverifiedClaim(Array.isArray(claimedHeader) ? claimedHeader[0] : claimedHeader)) return;
+
+    if (isMemoryMcpHttp) {
+      let handler: MemoryMcpHttpHandler | null;
+      try {
+        handler = await getMemoryMcpHttpHandler();
+      } catch (error) {
+        if (!res.headersSent) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: false,
+            error: 'memory_mcp_http_unavailable',
+            message: error instanceof Error ? error.message : String(error),
+          }));
+        }
+        return;
+      }
+      if (!handler) {
+        if (!res.headersSent) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'memory_mcp_http_shutting_down' }));
+        }
+        return;
+      }
+      await handler.handleRequest(req, res);
+      return;
+    }
 
     // Owner verification. Unauthenticated on purpose: every local client (the
     // stdio MCP child, `imcodes send`, the peer-audit CLI) must be able to ask
@@ -1103,18 +1711,18 @@ export async function startHookServer(
     if (url === MEMORY_MCP_DAEMON_RPC_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
-        if (body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR }));
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_memory_worker_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
           return;
         }
         if (!isMemoryMcpDaemonToolName(body.tool)) {
@@ -1122,43 +1730,25 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_tool_forbidden' }));
           return;
         }
-        const requestedServerId = typeof body.serverId === 'string' ? body.serverId.trim() : '';
-        const authenticatedOwner = requestedServerId
-          ? getAuthenticatedCapabilityOwner(requestedServerId)
-          : undefined;
-        const daemonServerId = options.memoryMcpServerId?.trim() ?? '';
-        // Normalize the legacy implicit owner before validation. Validating
-        // first rejects persisted personal namespaces that intentionally omit
-        // userId, then silently falls back to a different user_private
-        // namespace and makes every existing project memory row disappear.
-        const normalizedStoredNamespace = session.contextNamespace
-          ? normalizeDaemonLocalMemoryNamespace(session.contextNamespace)
-          : null;
-        const storedNamespace = validCapabilityNamespace(normalizedStoredNamespace)
-          ? normalizedStoredNamespace
-          : { scope: 'user_private' as const, userId: LEGACY_DAEMON_LOCAL_USER_ID };
-        const storedUserId = storedNamespace.userId?.trim() || LEGACY_DAEMON_LOCAL_USER_ID;
-        const isDaemonBoundLegacyNamespace = storedUserId === LEGACY_DAEMON_LOCAL_USER_ID
-          && Boolean(daemonServerId)
-          && requestedServerId === daemonServerId;
-        if (requestedServerId
-          && authenticatedOwner !== storedUserId
-          && !isDaemonBoundLegacyNamespace) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_server_identity_unavailable' }));
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_memory_worker_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
           return;
         }
-        const baseCaller: McpRuntimeCaller = Object.freeze({
-          userId: storedUserId,
-          namespace: storedNamespace,
-          sessionName: session.name,
-          projectName: session.projectName,
-          projectRoot: session.projectDir,
-          serverId: requestedServerId || null,
-          providerId: session.providerId ?? session.agentType,
+        const callerCtx = resolveSessionMcpCallerContext({
+          session: postCheck.session,
+          requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
+          daemonServerId: options.memoryMcpServerId,
           transport: 'in_process',
+          fallbackToDaemonServerId: false,
         });
-        const participantTurn = readSenderParticipantTurn(session.name);
+        if (!callerCtx.ok) {
+          res.writeHead(callerCtx.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
+          return;
+        }
         // Strictly user-personal preference writes stay isolated from shared-session participant turns;
         // memory read/write tools are scoped to the participant actor identity rather than owner-private storage,
         // while server, session, identity, history, pair, and send operations match owner parity.
@@ -1174,9 +1764,13 @@ export async function startHookServer(
           }));
           return;
         }
-        const caller = scopeMemoryCallerForParticipantTurn(baseCaller, participantTurn, body.tool);
+        const caller = scopeMemoryCallerForParticipantTurn(callerCtx.caller, participantTurn, body.tool);
         const invoke = options.invokeMemoryMcpTool ?? invokeDaemonMemoryMcpTool;
-        const result = await invoke(caller, body.tool, body.input);
+        const result = options.invokeMemoryMcpTool
+          ? await invoke(caller, body.tool, body.input)
+          : await invokeDaemonMemoryMcpTool(caller, body.tool, body.input, {
+              ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+            });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, result }));
       } catch (error) {
@@ -1190,17 +1784,163 @@ export async function startHookServer(
       return;
     }
 
+    if (url === EXECUTION_POOL_DAEMON_RPC_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_identity_unavailable' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_execution_pool_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
+          return;
+        }
+        if (!isExecutionPoolDaemonToolName(body.tool)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_tool_forbidden' }));
+          return;
+        }
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_execution_pool_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
+          return;
+        }
+        const callerCtx = resolveSessionMcpCallerContext({
+          session: postCheck.session,
+          requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
+          daemonServerId: options.memoryMcpServerId,
+          transport: 'in_process',
+          fallbackToDaemonServerId: false,
+        });
+        if (!callerCtx.ok) {
+          res.writeHead(callerCtx.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
+          return;
+        }
+        if (participantTurn) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+              message: 'execution pool tools are not available during a shared-session participant turn',
+            },
+          }));
+          return;
+        }
+        const invoke = options.invokeExecutionPoolMcpTool ?? invokeDaemonExecutionPoolMcpTool;
+        const result = options.invokeExecutionPoolMcpTool
+          ? await invoke(callerCtx.caller, body.tool, body.input)
+          : await invokeDaemonExecutionPoolMcpTool(callerCtx.caller, body.tool, body.input, {
+              ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+            });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result }));
+      } catch (error) {
+        const status = (error as Error).message === 'body too large' ? 413 : 500;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          error: status === 413 ? 'daemon_execution_pool_request_oversize' : 'daemon_execution_pool_failed',
+        }));
+      }
+      return;
+    }
+
+    if (url === P2P_DAEMON_RPC_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_identity_unavailable' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_p2p_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
+          return;
+        }
+        if (!isP2pDaemonToolName(body.tool)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_tool_forbidden' }));
+          return;
+        }
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_p2p_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
+          return;
+        }
+        const callerCtx = resolveSessionMcpCallerContext({
+          session: postCheck.session,
+          requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
+          daemonServerId: options.memoryMcpServerId,
+          transport: 'in_process',
+          fallbackToDaemonServerId: false,
+        });
+        if (!callerCtx.ok) {
+          res.writeHead(callerCtx.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
+          return;
+        }
+        if (participantTurn) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+              message: 'Team P2P MCP tools are not available during a shared-session participant turn',
+            },
+          }));
+          return;
+        }
+        const invoke = options.invokeP2pMcpTool ?? invokeDaemonP2pMcpTool;
+        const result = await invoke(callerCtx.caller, body.tool, body.input);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result }));
+      } catch (error) {
+        const status = (error as Error).message === 'body too large' ? 413 : 500;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          error: status === 413 ? 'daemon_p2p_request_oversize' : 'daemon_p2p_failed',
+        }));
+      }
+      return;
+    }
+
     if (url === TASK_ADMISSION_HOOK_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'task_admission_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
+        const session = senderSessionName ? getSession(senderSessionName) : null;
+        if (!session || session.state === 'stopped') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'task_admission_identity_unavailable' }));
+          return;
+        }
         if (body.sessionInstanceId !== session.sessionInstanceId
           || body.runtimeEpoch !== session.runtimeEpoch) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1230,44 +1970,143 @@ export async function startHookServer(
       return;
     }
 
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
     if (url === SHARED_MACHINE_AUTHORITY_HOOK_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
       try {
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
-        const session = senderSessionName ? getSession(senderSessionName) : null;
-        if (!session || session.state === 'stopped'
-          || typeof session.sessionInstanceId !== 'string' || !session.sessionInstanceId
-          || typeof session.runtimeEpoch !== 'string' || !session.runtimeEpoch
-          || body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const live = await resolveSharedMachineAuthorityWithDeniedRevalidation({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+        });
+        if (!live.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
           return;
         }
-        const { getTransportRuntime } = await import('../agent/session-manager.js');
-        const runtime = getTransportRuntime(session.name);
-        const processContext = readProcessSharedMachineAuthority(session.name, {
-          sessionInstanceId: session.sessionInstanceId,
-          runtimeEpoch: session.runtimeEpoch,
-        }, Date.now(), session.state === 'running');
-        const required = runtime ? runtime.requiresSharedMachineAuthority() : processContext.required;
-        const authority = runtime
-          ? (required ? runtime.getActiveSharedMachineAuthority() : (runtime.getActiveOwnerMachineAuthority?.() ?? null))
-          : processContext.authority;
-        if (required && !authority) {
+        let { session, resolved, externalCliBypass } = live;
+        if (externalCliBypass) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null }));
+          return;
+        }
+        if (resolved.required && !resolved.authority) {
+          const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
+          const postLive = await resolveLiveSessionSharedMachineAuthority({
+            sessionName: senderSessionName ?? '',
+            expectedInstanceId,
+            expectedRuntimeEpoch,
+          });
+          if (!postLive.ok) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+            return;
+          }
+          resolved = postLive.resolved;
+          if (
+            body.purpose === SHARED_MACHINE_AUTHORITY_CRON_PURPOSE
+            && participantTurn?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+          ) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              required: true,
+              actorKind: SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
+              authority: null,
+            }));
+            return;
+          }
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'shared_machine_authority_unavailable' }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(
-          required
-            ? { ok: true, required: true, authority }
-            : authority
-              ? { ok: true, required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority }
-              : { ok: true, required: false, authority: null },
+          resolved.required
+            ? {
+                ok: true,
+                required: true,
+                isParticipantScoped: true,
+                ...(resolved.actorKind ? { actorKind: resolved.actorKind } : {}),
+                ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
+                authority: resolved.authority,
+              }
+            : resolved.authority
+              ? {
+                  ok: true,
+                  required: false,
+                  isParticipantScoped: false,
+                  actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+                  authority: resolved.authority,
+                }
+              : { ok: true, required: false, isParticipantScoped: false, authority: null },
         ));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'malformed' }));
@@ -1298,6 +2137,37 @@ export async function startHookServer(
           namespace: capabilityNamespaceForSession(session, ownerId),
           ...(projectDir ? { projectDir } : {}),
         }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'malformed' }));
@@ -1408,7 +2278,11 @@ export async function startHookServer(
         const body = await readBody(req);
         const parsed = JSON.parse(body) as SendRequest;
         if (rejectUnverifiedClaim(typeof parsed.from === 'string' ? parsed.from : undefined)) return;
-        const result = await handleSend(parsed, url === SEND_COMMAND_HOOK_PATH);
+        const result = await handleSend(
+          parsed,
+          url === SEND_COMMAND_HOOK_PATH,
+          req.headers,
+        );
         const retryAfterMs = result.status === 429 && typeof result.body.retryAfterMs === 'number' ? result.body.retryAfterMs : undefined;
         res.writeHead(result.status, {
           'Content-Type': 'application/json',
@@ -1720,7 +2594,7 @@ export async function startHookServer(
         const body = await readBody(req);
         const parsed = JSON.parse(body) as StopRequest;
         if (rejectUnverifiedClaim(typeof parsed.from === 'string' ? parsed.from : undefined)) return;
-        const result = await handleStop(parsed);
+        const result = await handleStop(parsed, req.headers);
         res.writeHead(result.status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result.body));
       } catch (err) {
@@ -1789,22 +2663,49 @@ export async function startHookServer(
       return;
     }
 
-    if (url === '/notify') {
-      // /notify handler — existing CC hook behavior (no Content-Type enforcement)
-      let body = '';
-      let size = 0;
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > MAX_BODY_SIZE) {
-          req.destroy();
+    if (url === EXECUTION_POOL_SDKS_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        if (rejectUnverifiedClaim(from)) return;
+        if (!from || !getSession(from)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'execution pool sdk probe caller identity is unavailable' }));
           return;
         }
-        body += chunk.toString();
-      });
-      req.on('end', async () => {
-        try {
-          const msg = JSON.parse(body) as Record<string, unknown>;
-          const event = msg['event'] as string | undefined;
+        const { probeExecutionPoolSdks } = await import('./sdk-execution-pool-probe.js');
+        const probeResult = await probeExecutionPoolSdks({ callerSessionName: from });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...probeResult }));
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === '/notify') {
+      // /notify handler — existing CC hook behavior (no Content-Type enforcement)
+      let msg: Record<string, unknown>;
+      try {
+        const body = await readBody(req, MAX_BODY_SIZE);
+        msg = JSON.parse(body) as Record<string, unknown>;
+      } catch (err) {
+        const status = err instanceof Error && err.message === 'body too large' ? 413 : 400;
+        if (!res.headersSent && !res.writableEnded) {
+          res.writeHead(status, status === 413 ? { Connection: 'close' } : undefined);
+          res.end(status === 413 ? 'payload too large' : 'bad request');
+        }
+        return;
+      }
+      const event = msg['event'] as string | undefined;
           const session = msg['session'] as string | undefined;
 
           if (!event || !session) {
@@ -1825,14 +2726,49 @@ export async function startHookServer(
             return;
           }
 
+          const hasParticipantAuth = () =>
+            readProcessSharedMachineParticipants(session).length > 0
+            || readSenderParticipantTurn(session) !== null;
+          if (hasParticipantAuth() && !hookCredentialMatches(session, req.headers)) {
+            logger.warn({ session, event }, 'Hook: rejected /notify during active participant turn — missing or mismatched hook session credential');
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR }));
+            return;
+          }
+
           if (event === 'idle') {
             const agentType = (msg['agentType'] as string | undefined) ?? 'unknown';
+            const initialInstanceId = record.sessionInstanceId;
+            const initialRuntimeEpoch = record.runtimeEpoch;
+            const idleActivityEpoch = readProcessSharedMachineActivityEpoch(session);
             logger.info({ session, agentType }, 'Hook: session idle');
             await refreshSessionWatcher(session);
+            // Re-verify session identity and active participant window synchronously after async await
+            // with zero awaits before emitting session.state=idle so a new participant turn cannot be erased.
+            const latestRecord = getSession(session);
+            if (!latestRecord || latestRecord.agentType !== 'claude-code'
+              || (initialInstanceId && latestRecord.sessionInstanceId !== initialInstanceId)
+              || (initialRuntimeEpoch && latestRecord.runtimeEpoch !== initialRuntimeEpoch)) {
+              logger.debug({ session, event }, 'Hook: ignored idle after async refresh — session rotated or no longer managed claude-code');
+              res.writeHead(200);
+              res.end('ignored');
+              return;
+            }
+            if (hasParticipantAuth() && !hookCredentialMatches(session, req.headers)) {
+              logger.warn({ session, event }, 'Hook: rejected /notify post-refresh — participant turn started without valid hook session credential');
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR }));
+              return;
+            }
+            if (readProcessSharedMachineActivityEpoch(session) !== idleActivityEpoch) {
+              logger.debug({ session, event }, 'Hook: ignored idle after async refresh — window activity epoch changed');
+              res.writeHead(200);
+              res.end('ignored');
+              return;
+            }
             onHook({ event: 'idle', session, agentType });
-            timelineEmitter.emit(session, 'session.state', { state: 'idle' }, { source: 'hook' });
-            const sess = getSession(session);
-            if (sess) upsertSession({ ...sess, state: 'idle', updatedAt: Date.now() });
+            timelineEmitter.emit(session, 'session.state', { state: 'idle' }, { source: 'hook', activityEpoch: idleActivityEpoch });
+            upsertSession({ ...latestRecord, state: 'idle', updatedAt: Date.now() });
             // Drain queued messages when session becomes idle
             void drainQueue(session);
           } else if (event === 'notification') {
@@ -1859,19 +2795,23 @@ export async function startHookServer(
             timelineEmitter.emit(session, 'mode.state', { mode, active }, { source: 'hook' });
           }
 
-          res.writeHead(200);
-          res.end('ok');
-        } catch {
-          res.writeHead(400);
-          res.end('bad request');
-        }
-      });
+      res.writeHead(200);
+      res.end('ok');
       return;
     }
 
     // Unknown route
     res.writeHead(404);
     res.end();
+    } catch (err) {
+      logger.error({ err, url: req.url, method: req.method }, 'Hook server: unhandled request error');
+      if (!res.headersSent && !res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: FS_READ_ERROR_CODES.INTERNAL_ERROR }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
   });
 
   const bind = options.bindListener ?? tryBind;
@@ -1893,6 +2833,7 @@ export async function startHookServer(
           : port;
         boundPort = actualPort;
         activeHookPort = actualPort;
+        setLiveHookServerPort(server, actualPort);
         return actualPort;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
@@ -1921,11 +2862,22 @@ export async function startHookServer(
   /** Close the listener if it is up. Re-entry is already blocked by
    *  `rebinding`, so the `'close'` this emits is ignored. */
   const releaseListener = async (): Promise<void> => {
+    clearLiveHookServerPort(server);
+    await resetMemoryMcpHttpSessions().catch(() => {});
+    server.closeAllConnections?.();
     if (!server.listening) return;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
   };
+
+  serverCloseCleanups.set(server, () => closeMemoryMcpHttp());
+  server.on('close', () => {
+    clearLiveHookServerPort(server);
+    if (!rebinding && (!options.rebindOnListenerLoss || intentionallyClosing.has(server))) {
+      void closeMemoryMcpHttp();
+    }
+  });
 
   const rebindOnce = async (cause: string): Promise<number> => {
     // An `'error'` event does NOT imply the handle was released, and `listen()`
@@ -1954,7 +2906,6 @@ export async function startHookServer(
     return port;
   };
 
-  let rebinding = false;
   const handleUnexpectedLoss = (cause: string, err?: unknown): void => {
     if (intentionallyClosing.has(server) || rebinding) return;
     if (!options.rebindOnListenerLoss) return;
@@ -1974,6 +2925,7 @@ export async function startHookServer(
               // "after exhaustion nothing is serving", so enforce it here too
               // rather than relying on every failure path remembering.
               await releaseListener();
+              await closeMemoryMcpHttp().catch(() => {});
               logger.error(
                 { err: rebindError, cause, attempts: attempt, listening: server.listening },
                 'Hook server: rebind failed; hook endpoint is down',
@@ -2015,6 +2967,7 @@ export async function startHookServer(
   };
 
   const port = await bindWithin(preferredPort);
+  listenerBound = true;
   if (port !== preferredPort) {
     logger.info({ port, preferredPort }, 'Hook server: port conflict, using new port');
   } else {

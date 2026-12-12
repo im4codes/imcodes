@@ -20,5 +20,8 @@
     "minimumGlibc": "2.17",
     "minimumKernel": "3.10",
     "minimumGlibcxx": "3.4.19"
+  },
+  "EDGE": {
+    "id": "edge"
   }
 }

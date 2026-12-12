@@ -44,7 +44,8 @@ global.ResizeObserver = vi.fn().mockImplementation(() => ({
   disconnect: vi.fn(),
 }));
 
-import { TerminalView } from '../../src/components/TerminalView.js';
+import { TerminalView, type TerminalTransport } from '../../src/components/TerminalView.js';
+import { createWsTerminalTransport } from '../../src/ws-terminal-transport.js';
 import { Terminal as TerminalMock } from 'xterm';
 import type { TerminalDiff } from '../../src/types.js';
 
@@ -883,5 +884,601 @@ describe('TerminalView desktop autoFocus guard', () => {
       expect(termInstance.focus).not.toHaveBeenCalled();
       unmount();
     }
+  });
+
+  it('blocks terminal keystrokes and paste while displaying readOnlyHint when readOnly is true', () => {
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const sendInput = vi.fn();
+    const ws = {
+      sendInput,
+      sendResize: vi.fn(),
+      sendSnapshotRequest: vi.fn(),
+      onTerminalRaw: vi.fn(() => vi.fn()),
+      onMessage: vi.fn(() => vi.fn()),
+    } as any;
+    const { container, unmount } = render(
+      <TerminalView
+        sessionName="deck_sub_sh1"
+        ws={ws}
+        connected={true}
+        readOnly={true}
+        readOnlyHint="Shared participants cannot use shell sessions."
+      />,
+    );
+    const termInstance = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+    expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({
+      disableStdin: true,
+    });
+    const onDataCb = termInstance.onData.mock.calls[0]?.[0] as ((d: string) => void) | undefined;
+    expect(onDataCb).toBeDefined();
+    onDataCb!('rm -rf /\r');
+    expect(sendInput).not.toHaveBeenCalled();
+
+    const termContainer = container.querySelector('.terminal-container')!;
+    const pasteEv = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEv, 'clipboardData', { value: { getData: () => 'ls\n' } });
+    termContainer.dispatchEvent(pasteEv);
+    expect(sendInput).not.toHaveBeenCalled();
+
+    const hint = screen.getByTestId('terminal-readonly-hint');
+    expect(hint.textContent).toBe('Shared participants cannot use shell sessions.');
+    unmount();
+  });
+
+  it('uses bounded scrollback on mobile (400 preview / 1200 normal) vs desktop (2000 / 5000) and releases pending raw chunks on memory warning', () => {
+    // Desktop normal + preview
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const d1 = render(<TerminalView sessionName="sb-desktop-normal" />);
+    expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 5000 });
+    d1.unmount();
+
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const d2 = render(<TerminalView sessionName="sb-desktop-preview" preview />);
+    expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 2000 });
+    d2.unmount();
+
+    // Mobile normal + preview
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390, writable: true });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+      Object.defineProperty(globalThis, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: (q: string) => ({ matches: q === '(pointer: coarse)', media: q, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+      });
+
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m1 = render(<TerminalView sessionName="sb-mobile-normal" />);
+      expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 1200 });
+      m1.unmount();
+
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m2 = render(<TerminalView sessionName="sb-mobile-preview" preview />);
+      expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 400 });
+      m2.unmount();
+
+      // Memory warning flushes pending raw chunks while visible, and discards queued bytes when hidden
+      let rawHandler: ((data: Uint8Array) => void) | null = null;
+      const ws = {
+        sendInput: vi.fn(),
+        sendResize: vi.fn(),
+        sendSnapshotRequest: vi.fn(),
+        onTerminalRaw: vi.fn((_session: string, handler: (data: Uint8Array) => void) => {
+          rawHandler = handler;
+          return vi.fn();
+        }),
+        onMessage: vi.fn(() => vi.fn()),
+      } as any;
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m3 = render(<TerminalView sessionName="sb-mem-warn" ws={ws} connected active />);
+      const termInstance = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+      termInstance.write.mockClear();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      rawHandler!(new Uint8Array([65, 66, 67]));
+      expect(termInstance.write).not.toHaveBeenCalled();
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(termInstance.write).toHaveBeenCalledTimes(1);
+
+      // While hidden, memory warning discards buffered chunks without writing to xterm, blocks partial writes, and triggers snapshot on rapid (<3s) resume
+      let diffHandler: ((diff: TerminalDiff) => void) | null = null;
+      let controlHandler: ((msg: any) => void) | null = null;
+      const sendSnapshotRequest = vi.fn();
+      const wsRapid = {
+        sendInput: vi.fn(),
+        sendResize: vi.fn(),
+        sendSnapshotRequest,
+        onTerminalRaw: vi.fn((_session: string, handler: (data: Uint8Array) => void) => {
+          rawHandler = handler;
+          return vi.fn();
+        }),
+        onMessage: vi.fn((fn: (msg: any) => void) => {
+          controlHandler = fn;
+          return vi.fn();
+        }),
+      } as any;
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m4 = render(
+        <TerminalView
+          sessionName="sb-mem-rapid-resume"
+          ws={wsRapid}
+          connected
+          active
+          onDiff={(fn) => { diffHandler = fn; return vi.fn(); }}
+        />,
+      );
+      const term4 = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+      term4.write.mockImplementation((_data: unknown, cb?: () => void) => cb?.());
+      term4.write.mockClear();
+      sendSnapshotRequest.mockClear();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      rawHandler!(new Uint8Array([68, 69]));
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(term4.write).not.toHaveBeenCalled();
+
+      // Partial raw bytes and partial diffs while waiting for full snapshot MUST be dropped
+      rawHandler!(new Uint8Array([70, 71]));
+      vi.advanceTimersByTime(100);
+      diffHandler!({ sessionName: 'sb-mem-rapid-resume', cols: 80, rows: 24, lines: [[0, 'partial']], fullFrame: false, seq: 1 } as any);
+      expect(term4.write).not.toHaveBeenCalled();
+
+      // Rapid resume (<3s = 200ms later) MUST immediately request snapshot without waiting for 3s threshold
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      vi.advanceTimersByTime(200);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(sendSnapshotRequest).toHaveBeenCalledTimes(1);
+
+      // Authoritative full frame restores terminal and re-enables live raw writes
+      diffHandler!({ sessionName: 'sb-mem-rapid-resume', cols: 80, rows: 24, lines: [[0, 'restored']], fullFrame: true, seq: 2 } as any);
+      expect(term4.write).toHaveBeenCalledTimes(1);
+      term4.write.mockClear();
+      rawHandler!(new Uint8Array([72, 73]));
+      vi.advanceTimersByTime(50);
+      expect(term4.write).toHaveBeenCalledTimes(1);
+
+      // Already-pending resync (from stream_reset) must survive hidden memory warning + rapid (<3s) resume
+      term4.write.mockClear();
+      sendSnapshotRequest.mockClear();
+      controlHandler!({ type: 'terminal.stream_reset', session: 'sb-mem-rapid-resume' });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      rawHandler!(new Uint8Array([74, 75]));
+      vi.advanceTimersByTime(100);
+      expect(term4.write).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      vi.advanceTimersByTime(150);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(sendSnapshotRequest).toHaveBeenCalledTimes(1);
+
+      m4.unmount();
+      m3.unmount();
+    } finally {
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('preserves Ctrl/Cmd+C selection copy while rejecting defaultPrevented and active app-reserved shortcuts in attachCustomKeyEventHandler', async () => {
+    const { Terminal } = await import('xterm');
+    const { setActiveAppShortcutConfig } = await import('../../src/keyboard-shortcuts.js');
+    let customKeyHandler: ((ev: KeyboardEvent) => boolean) | undefined;
+    let hasSelection = false;
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: vi.fn(),
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn((cb: (ev: KeyboardEvent) => boolean) => {
+        customKeyHandler = cb;
+      }),
+      hasSelection: vi.fn(() => hasSelection),
+      getSelection: vi.fn(() => 'selected-line'),
+      getSelectionPosition: vi.fn(() => ({ start: { y: 0 }, end: { y: 0 } })),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0, getLine: () => ({ isWrapped: false }) } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    setActiveAppShortcutConfig(null);
+
+    const xtermWrap = document.createElement('div');
+    xtermWrap.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    xtermWrap.appendChild(xtermTa);
+    document.body.appendChild(xtermWrap);
+    xtermTa.focus();
+
+    const { unmount } = render(<TerminalView sessionName="term-shortcut-guard" />);
+    expect(typeof customKeyHandler).toBe('function');
+
+    try {
+      // 1. Ctrl+C without selection reaches PTY (`true`); with selection copies & returns `false`
+      hasSelection = false;
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(true);
+      hasSelection = true;
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(false);
+      expect(writeText).toHaveBeenCalledWith('selected-line');
+      hasSelection = false;
+
+      // 2. Any already-prevented event is blocked from xterm PTY translation
+      const prePrevented = new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', ctrlKey: true, cancelable: true });
+      prePrevented.preventDefault();
+      expect(customKeyHandler!(prePrevented)).toBe(false);
+
+      // 3. Active app-reserved shortcuts return `false` inside xterm even on raw keydown
+      for (const init of [
+        { key: 'l', code: 'KeyL', altKey: true },
+        { key: '1', code: 'Digit1', altKey: true },
+        { key: '1', code: 'Digit1', ctrlKey: true },
+        { key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true },
+        { key: '0', code: 'Digit0', ctrlKey: true },
+        { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true },
+        { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true },
+        { key: 'b', code: 'KeyB', ctrlKey: true },
+      ]) {
+        const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'target', { value: xtermTa });
+        expect(customKeyHandler!(ev)).toBe(false);
+      }
+
+      // 4. Normal shell keys (Ctrl+Z, Ctrl+L) and cleared slots stay `true` (sent to shell)
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true }))).toBe(true);
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', ctrlKey: true }))).toBe(true);
+    } finally {
+      setActiveAppShortcutConfig(null);
+      unmount();
+      xtermWrap.remove();
+    }
+  });
+
+  it('routes input, resize, raw output, and readOnly state through custom TerminalTransport', async () => {
+    const { Terminal } = await import('xterm');
+    let onDataCb: ((data: string) => void) | null = null;
+    let onResizeCb: ((dims: { cols: number; rows: number }) => void) | null = null;
+    const mockWrite = vi.fn();
+    const termInstance = {
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: { disableStdin: false },
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn((cb: (data: string) => void) => { onDataCb = cb; }),
+      onResize: vi.fn((cb: (dims: { cols: number; rows: number }) => void) => { onResizeCb = cb; }),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 100,
+      rows: 30,
+    };
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => termInstance);
+
+    let rawHandler: ((data: Uint8Array) => void) | null = null;
+    const sendInput = vi.fn();
+    const sendResize = vi.fn();
+    const onReady = vi.fn();
+    const transport: TerminalTransport = {
+      sendInput,
+      sendResize,
+      onRawOutput: (h) => {
+        rawHandler = h;
+        return () => { rawHandler = null; };
+      },
+      onReady,
+    };
+
+    const { container, rerender, unmount } = render(
+      <TerminalView sessionName="machine:srv-1:mt_1" ws={null} connected={true} transport={transport} />,
+    );
+    const termEl = container.querySelector('.terminal-container') as HTMLElement;
+    Object.defineProperty(termEl, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(termEl, 'clientHeight', { value: 480, configurable: true });
+
+    onDataCb!('pwd\n');
+    expect(sendInput).toHaveBeenCalledWith('pwd\n');
+
+    onResizeCb!({ cols: 120, rows: 40 });
+    expect(sendResize).toHaveBeenCalledWith(120, 40);
+
+    rawHandler?.(new TextEncoder().encode('output-chunk'));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(mockWrite).toHaveBeenCalled();
+
+    rerender(
+      <TerminalView sessionName="machine:srv-1:mt_1" ws={null} connected={true} transport={transport} readOnly={true} />,
+    );
+    expect(termInstance.options.disableStdin).toBe(true);
+    sendInput.mockClear();
+    onDataCb!('ignored');
+    expect(sendInput).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  it('aborts direct transport via onStreamTruncated instead of dropping output on overflow or hidden memory warning', async () => {
+    const { Terminal } = await import('xterm');
+    const mockWrite = vi.fn();
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: { disableStdin: false },
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 100,
+      rows: 30,
+    }));
+
+    let rawHandler: ((data: Uint8Array) => void) | null = null;
+    const onStreamTruncated = vi.fn();
+    const transport: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler = h;
+        return () => { rawHandler = null; };
+      },
+      onStreamTruncated,
+    };
+
+    const { unmount } = render(
+      <TerminalView sessionName="machine:srv-1:mt_ov" ws={null} connected={true} transport={transport} />,
+    );
+
+    // Hold first xterm write in-flight (never invoke its done callback), then push >64 KiB backlog
+    rawHandler?.(new Uint8Array(1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mockWrite).toHaveBeenCalledTimes(1);
+
+    rawHandler?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    rawHandler?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onStreamTruncated).toHaveBeenCalledWith('output_overflow');
+
+    // Subsequent chunks after truncation must never reach term.write
+    mockWrite.mockClear();
+    rawHandler?.(new Uint8Array(512));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mockWrite).not.toHaveBeenCalled();
+    unmount();
+
+    // Hidden memory warning with queued pending raw bytes also truncates cleanly
+    const onStreamTruncatedMem = vi.fn();
+    let rawHandler2: ((data: Uint8Array) => void) | null = null;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    try {
+      const m2 = render(
+        <TerminalView
+          sessionName="machine:srv-1:mt_mem"
+          ws={null}
+          connected={true}
+          transport={{
+            sendInput: vi.fn(),
+            sendResize: vi.fn(),
+            onRawOutput: (h) => {
+              rawHandler2 = h;
+              return () => { rawHandler2 = null; };
+            },
+            onStreamTruncated: onStreamTruncatedMem,
+          }}
+        />,
+      );
+      rawHandler2?.(new Uint8Array(128));
+      window.dispatchEvent(new Event('imcodes:memory-warning'));
+      expect(onStreamTruncatedMem).toHaveBeenCalledWith('memory_warning_hidden');
+      m2.unmount();
+    } finally {
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+
+  it('resets write in-flight lock across generation switch after overflow and ignores late callbacks from disposed Terminal', async () => {
+    const { Terminal } = await import('xterm');
+    const createdTerms: Array<{
+      write: ReturnType<typeof vi.fn>;
+      scrollToBottom: ReturnType<typeof vi.fn>;
+      pendingDone: Array<() => void>;
+    }> = [];
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      const pendingDone: Array<() => void> = [];
+      const termObj = {
+        open: vi.fn(),
+        write: vi.fn((_data: unknown, done?: () => void) => {
+          if (done) pendingDone.push(done);
+        }),
+        reset: vi.fn(),
+        loadAddon: vi.fn(),
+        dispose: vi.fn(),
+        options: { disableStdin: false },
+        attachCustomKeyEventHandler: vi.fn(),
+        hasSelection: vi.fn().mockReturnValue(false),
+        getSelection: vi.fn().mockReturnValue(''),
+        onData: vi.fn(),
+        onResize: vi.fn(),
+        onScroll: vi.fn(),
+        focus: vi.fn(),
+        scrollToBottom: vi.fn(),
+        buffer: { active: { baseY: 0, viewportY: 0 } },
+        cols: 100,
+        rows: 30,
+        pendingDone,
+      };
+      createdTerms.push(termObj);
+      return termObj;
+    });
+
+    let rawHandler1: ((data: Uint8Array) => void) | null = null;
+    const onTruncated1 = vi.fn();
+    const t1: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler1 = h;
+        return () => { rawHandler1 = null; };
+      },
+      onStreamTruncated: onTruncated1,
+    };
+
+    const { rerender, unmount } = render(
+      <TerminalView sessionName="machine:srv-1:gen1" ws={null} connected={true} transport={t1} />,
+    );
+    const term1 = createdTerms[0]!;
+
+    // Hold gen1 first write callback without invoking it, then overflow >64 KiB
+    rawHandler1?.(new Uint8Array(512));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term1.write).toHaveBeenCalledTimes(1);
+    expect(term1.pendingDone).toHaveLength(1);
+
+    rawHandler1?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    rawHandler1?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onTruncated1).toHaveBeenCalledWith('output_overflow');
+
+    // Switch same TerminalView instance to gen2 WITHOUT ever completing gen1's write callback
+    let rawHandler2: ((data: Uint8Array) => void) | null = null;
+    const onTruncated2 = vi.fn();
+    const t2: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler2 = h;
+        return () => { rawHandler2 = null; };
+      },
+      onStreamTruncated: onTruncated2,
+    };
+    rerender(
+      <TerminalView sessionName="machine:srv-1:gen2" ws={null} connected={true} transport={t2} />,
+    );
+    const term2 = createdTerms[1]!;
+
+    // Gen2 must write cleanly immediately without being blocked by gen1's in-flight write
+    rawHandler2?.(new TextEncoder().encode('gen2-first'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term2.write).toHaveBeenCalledTimes(1);
+
+    // Invoke late gen1 write callback while gen2 write is in flight — must be ignored (cannot touch term2 or unlock early)
+    term1.pendingDone[0]!();
+    expect(term1.scrollToBottom).not.toHaveBeenCalled();
+
+    // Complete gen2's write callback and verify gen2 keeps streaming cleanly
+    term2.pendingDone[0]!();
+    expect(term2.scrollToBottom).toHaveBeenCalledTimes(1);
+    rawHandler2?.(new TextEncoder().encode('gen2-second'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term2.write).toHaveBeenCalledTimes(2);
+    expect(onTruncated2).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  it('createWsTerminalTransport delegates to WsClient and preserves onDiff fallback for older daemons', async () => {
+    const { Terminal } = await import('xterm');
+    const mockWrite = vi.fn((_data: unknown, cb?: () => void) => cb?.());
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    let registeredRaw: ((data: Uint8Array) => void) | null = null;
+    const unsubRaw = vi.fn();
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn((_name: string, cb: (data: Uint8Array) => void) => {
+        registeredRaw = cb;
+        return unsubRaw;
+      }),
+    };
+    const onTruncated = vi.fn();
+    const transport = createWsTerminalTransport(fakeWs as never, 'deck_sub_sh1', onTruncated);
+
+    transport.sendInput('ls\n');
+    transport.sendResize(110, 32);
+    expect(fakeWs.sendInput).toHaveBeenCalledWith('deck_sub_sh1', 'ls\n');
+    expect(fakeWs.sendResize).toHaveBeenCalledWith('deck_sub_sh1', 110, 32);
+
+    let applyDiffFn: ((diff: TerminalDiff) => void) | null = null;
+    const { unmount } = render(
+      <TerminalView
+        sessionName="deck_sub_sh1"
+        ws={fakeWs as never}
+        connected={true}
+        transport={transport}
+        onDiff={(apply) => {
+          applyDiffFn = apply;
+          return () => { applyDiffFn = null; };
+        }}
+      />,
+    );
+
+    registeredRaw?.(new TextEncoder().encode('raw-pty-bytes'));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(mockWrite).toHaveBeenCalled();
+
+    // Version skew: older daemon sending terminal.diff still renders when transport is attached
+    mockWrite.mockClear();
+    applyDiffFn?.({
+      sessionName: 'deck_sub_sh1',
+      timestamp: Date.now(),
+      fullFrame: true,
+      cols: 80,
+      rows: 24,
+      lines: [[0, 'legacy-tmux-frame']],
+    });
+    expect(mockWrite).toHaveBeenCalled();
+
+    unmount();
+    expect(unsubRaw).toHaveBeenCalled();
   });
 });

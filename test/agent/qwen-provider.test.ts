@@ -1630,4 +1630,64 @@ describe('qwen system prompt argv budget', () => {
     const { sent, full } = await sentSystemPrompt('sess-argv-small', identityPrompt);
     expect(sent).toBe(full);
   });
+
+  it('re-materializes outbound CLI system prompt after ensureSettingsPath wait (positive and mid-wait revocation)', async () => {
+    const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
+    const provider = new QwenProvider();
+    await provider.connect({});
+    await provider.createSession({ sessionKey: 'sess-acl-qwen', cwd: '/tmp/project' });
+
+    const plainIdentity = '<imcodes-agent-identity>\n<user>\nQwen Plain Rule\n</user>\n</imcodes-agent-identity>';
+    const protectedIdentity = '<imcodes-agent-identity>\n<user>\nQwen Plain Rule\n\n[CloudDoc: QwenDoc | id=cdoc_qw] Qwen Secret\n</user>\n</imcodes-agent-identity>';
+    let currentlyAuthorized = true;
+    const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
+
+    // 1. Positive authorized turn delivers protected identity in spawned --append-system-prompt
+    //    while the default serialized payload handed to provider.send() stays plain-only.
+    const sendSpy = vi.spyOn(provider, 'send');
+    await dispatchSharedContextSend(provider, 'sess-acl-qwen', {
+      userMessage: 'Positive Qwen turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).toContain('Qwen Plain Rule');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('Qwen Secret');
+    sendSpy.mockRestore();
+    const firstRun = lastSpawn();
+    const firstSys = String(firstRun.args[firstRun.args.indexOf('--append-system-prompt') + 1]);
+    expect(firstSys).toContain('Qwen Secret');
+    firstRun.child.stdout.write(`${JSON.stringify({ type: 'assistant', message: { id: 'qw-1', content: [{ type: 'text', text: 'ok' }] } })}\n`);
+    firstRun.child.emit('close', 0, null);
+    await flushIO();
+
+    // 2. Revocation while awaiting ensureSettingsPath drops secret before spawn
+    let enteredSettings!: () => void;
+    const settingsEntered = new Promise<void>((resolve) => { enteredSettings = resolve; });
+    let releaseSettings!: () => void;
+    const origEnsureSettingsPath = (provider as any).ensureSettingsPath.bind(provider);
+    vi.spyOn(provider as any, 'ensureSettingsPath').mockImplementationOnce(async (st: unknown) => {
+      enteredSettings();
+      await new Promise<void>((resolve) => { releaseSettings = resolve; });
+      return await origEnsureSettingsPath(st);
+    });
+
+    const pendingSend = dispatchSharedContextSend(provider, 'sess-acl-qwen', {
+      userMessage: 'Revoked Qwen turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await settingsEntered;
+    currentlyAuthorized = false;
+    releaseSettings();
+    await pendingSend;
+
+    const secondRun = lastSpawn();
+    const secondSys = String(secondRun.args[secondRun.args.indexOf('--append-system-prompt') + 1]);
+    expect(secondSys).toContain('Qwen Plain Rule');
+    expect(secondSys).not.toContain('Qwen Secret');
+  });
 });

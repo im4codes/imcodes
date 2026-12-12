@@ -341,6 +341,12 @@ export class AgyForegroundOwnership {
   private latestBindSeq = 0;
   private turnStartGeneration?: number;
   private continuationWatermark?: AgyTranscriptCursor;
+  // A completed interactive response can leave the native question open after
+  // its ACP RPC and local turn have both ended. Only the next fresh prompt may
+  // inherit this anchor, and only until an explicit input or peer wakeup.
+  private interactiveAnchor?: number;
+  private interactiveResume?: { generation: number; afterStep: number; invalidated: boolean };
+  private lastObservedStep = -1;
   private stateChangeResolve?: () => void;
   private stateChangePromise?: Promise<void>;
   latest?: { generation: number; row: AgyTranscriptRow };
@@ -370,6 +376,7 @@ export class AgyForegroundOwnership {
     this.retainedLane = undefined;
     this.turnStartGeneration = undefined;
     this.continuationWatermark = undefined;
+    this.interactiveResume = undefined;
     this.notifyStateChange();
   }
 
@@ -387,6 +394,14 @@ export class AgyForegroundOwnership {
     if ((!shareActiveTurn && !hasIncompletePrompt) || this.turnStartGeneration === undefined) {
       this.turnStartGeneration = generation;
     }
+    if (!shareActiveTurn && !hasIncompletePrompt && this.interactiveAnchor !== undefined) {
+      this.interactiveResume = {
+        generation,
+        afterStep: Math.max(this.interactiveAnchor, this.lastObservedStep),
+        invalidated: false,
+      };
+      this.interactiveAnchor = undefined;
+    }
     if (shareActiveTurn) {
       // A shared-turn continuation (e.g., ask_question answer or mid-turn steer)
       // invalidates any earlier pending interactive/tool response as a terminal candidate.
@@ -398,15 +413,17 @@ export class AgyForegroundOwnership {
       if (this.retainedLane && !this.retainedLane.output && this.retainedLane.lastResponse?.tool_calls?.length) {
         this.retainedLane.lastResponse = undefined;
       }
-      const nextWatermark = normalizeTranscriptCursor(continuationCursor);
-      if (nextWatermark) {
-        this.continuationWatermark = !this.continuationWatermark || this.continuationWatermark.incarnation !== nextWatermark.incarnation
-          ? nextWatermark
-          : {
-              incarnation: nextWatermark.incarnation,
-              byteOffset: Math.max(this.continuationWatermark.byteOffset, nextWatermark.byteOffset),
-            };
-      }
+    }
+    const nextWatermark = normalizeTranscriptCursor(continuationCursor);
+    if (!shareActiveTurn) {
+      this.continuationWatermark = nextWatermark;
+    } else if (nextWatermark) {
+      this.continuationWatermark = !this.continuationWatermark || this.continuationWatermark.incarnation !== nextWatermark.incarnation
+        ? nextWatermark
+        : {
+            incarnation: nextWatermark.incarnation,
+            byteOffset: Math.max(this.continuationWatermark.byteOffset, nextWatermark.byteOffset),
+          };
     }
     const normText = collapseWhitespace(text);
     const tagCount = countUserRequestTags(text);
@@ -629,10 +646,11 @@ export class AgyForegroundOwnership {
     return candidates.find(p => promptMatchesBoundCompanionBody(p, candidateBody, isPlain));
   }
 
-  private bindMatchedPrompt(prompt: Prompt, row: AgyTranscriptRow, boundBody: string): void {
+  private bindMatchedPrompt(prompt: Prompt, inputStep: number, boundBody: string): void {
     this.lane = prompt.generation;
-    prompt.inputStep = row.step_index;
+    prompt.inputStep = inputStep;
     if (boundBody) {
+      this.interactiveResume = undefined;
       prompt.boundBody = boundBody;
       prompt.boundNormBody = collapseWhitespace(boundBody);
     }
@@ -697,11 +715,48 @@ export class AgyForegroundOwnership {
     return undefined;
   }
 
+  hasInteractiveContinuation(): boolean {
+    return this.interactiveAnchor !== undefined;
+  }
+
+  /** A stale or preempted inferred lane must not publish foreground prose. */
+  suppressUnownedContinuationRow(row: AgyTranscriptRow): boolean {
+    if (!this.interactiveResume) {
+      // beginTurn() has run, but we may still be draining old rows before
+      // registering the outbound prompt. Do not fill the new turn's buffer.
+      return this.interactiveAnchor !== undefined && this.turnStartGeneration === undefined;
+    }
+    const prompt = this.prompts.get(this.interactiveResume.generation) ?? this.retainedLane;
+    return prompt?.lastResponse !== row && prompt?.output !== row;
+  }
+
+  private invalidateInteractiveContinuation(): void {
+    this.interactiveAnchor = undefined;
+    const resume = this.interactiveResume;
+    if (!resume || resume.invalidated) return;
+    resume.invalidated = true;
+    const prompt = this.prompts.get(resume.generation) ?? this.retainedLane;
+    if (!prompt || prompt.generation !== resume.generation || prompt.output) return;
+    // Inference is not a matched USER_INPUT. Discard even a previously
+    // observed tool candidate so settle() cannot later publish foreign output.
+    prompt.inputStep = undefined;
+    prompt.lastResponse = undefined;
+    prompt.lastResponseAt = undefined;
+    if (this.latestBound?.generation === resume.generation) this.latestBound = undefined;
+    if (this.lane === resume.generation || this.retainedLane?.generation === resume.generation) {
+      this.clearActiveLane();
+    }
+    this.notifyStateChange();
+  }
+
   private recordLatest(prompt: Prompt, row: AgyTranscriptRow): void {
     const seq = prompt.bindSeq ?? 0;
     if (!this.latest || seq > this.latestBindSeq || (seq === this.latestBindSeq && prompt.generation >= this.latest.generation)) {
       this.latest = { generation: prompt.generation, row };
       this.latestBindSeq = seq;
+      this.interactiveAnchor = isTerminalForegroundRow(row) && row.tool_calls?.some(
+        call => typeof call?.name === 'string' && isAgyInteractiveTool(call.name),
+      ) ? row.step_index : undefined;
     }
   }
 
@@ -725,7 +780,22 @@ export class AgyForegroundOwnership {
   }
 
   observe(row: AgyTranscriptRow, cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
-    if (row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT') {
+    this.lastObservedStep = Math.max(this.lastObservedStep, row.step_index);
+    const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
+    const resume = this.interactiveResume;
+    const watermark = this.continuationWatermark;
+    const explicitInput = row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT';
+    const peerWakeup = row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '');
+    if (resume && row.step_index <= resume.afterStep) return false;
+    if (resume && cursor && watermark && cursor.incarnation === watermark.incarnation && cursor.byteOffset <= watermark.byteOffset) {
+      // A previously unseen input/peer boundary may have been appended between
+      // the preflight drain and the cursor snapshot. It cannot bind this RPC,
+      // but must still revoke the inferred continuation before a later row.
+      if (explicitInput || peerWakeup) this.invalidateInteractiveContinuation();
+      return false;
+    }
+    if (explicitInput) {
+      this.invalidateInteractiveContinuation();
       const content = row.content ?? '';
       let unbound = [...this.prompts.values()].filter(p => p.inputStep === undefined && p.text);
       const normRaw = collapseWhitespace(content);
@@ -738,7 +808,7 @@ export class AgyForegroundOwnership {
           ? unbound.find(p => promptMatchTargets(p).some(t => t.normText.length > 0 && normRaw === t.normText))
           : undefined);
         if (exactRaw) {
-          this.bindMatchedPrompt(exactRaw, row, content);
+          this.bindMatchedPrompt(exactRaw, row.step_index, content);
           this.notifyStateChange();
           return false;
         }
@@ -760,7 +830,7 @@ export class AgyForegroundOwnership {
           const matched = unbound.length > 0 ? this.matchSingleWrappedBody(body, unbound) : [];
           if (matched.length > 0) {
             for (const entry of matched) {
-              this.bindMatchedPrompt(entry.prompt, row, entry.boundBody);
+              this.bindMatchedPrompt(entry.prompt, row.step_index, entry.boundBody);
             }
             stateChanged = true;
           } else if (this.findBoundCompanionPrompt(body, false)) {
@@ -778,7 +848,7 @@ export class AgyForegroundOwnership {
       const matchedPlain = normRaw && unbound.length > 0 ? this.matchPlainBody(content, normRaw, unbound) : [];
       if (matchedPlain.length > 0) {
         for (const entry of matchedPlain) {
-          this.bindMatchedPrompt(entry.prompt, row, entry.boundBody);
+          this.bindMatchedPrompt(entry.prompt, row.step_index, entry.boundBody);
         }
         this.notifyStateChange();
         return false;
@@ -796,7 +866,8 @@ export class AgyForegroundOwnership {
         prompt.lastResponseAt = undefined;
       }
       return false;
-    } else if (row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '')) {
+    } else if (peerWakeup) {
+      this.invalidateInteractiveContinuation();
       const prompt = this.activeLanePrompt();
       if (!prompt || prompt.output) {
         this.lane = undefined;
@@ -804,9 +875,17 @@ export class AgyForegroundOwnership {
       }
       return false;
     } else if (row.type === 'PLANNER_RESPONSE') {
-      const prompt = this.activeLanePrompt();
+      let prompt = this.activeLanePrompt();
+      if (resume && watermark && !cursor) return false;
+      if (!prompt && resume && !resume.invalidated) {
+        const candidates = [...this.prompts.values()].filter(p => !p.output && !p.timedOut);
+        const candidate = candidates[0];
+        if (candidates.length === 1 && candidate.generation === resume.generation && candidate.inputStep === undefined) {
+          this.bindMatchedPrompt(candidate, resume.afterStep, '');
+          prompt = candidate;
+        }
+      }
       if (!prompt || prompt.inputStep === undefined || row.step_index <= prompt.inputStep) return false;
-      const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
       if (
         row.tool_calls?.length
         && cursor
@@ -925,6 +1004,7 @@ export class AgyForegroundOwnership {
           }
         }
         current.timedOut = true;
+        if (this.interactiveResume?.generation === generation) this.invalidateInteractiveContinuation();
         if (adoptable) {
           adoptable.timedOut = true;
           if (this.lane === adoptable.generation) this.lane = undefined;
@@ -979,12 +1059,15 @@ export class AgyForegroundOwnership {
     this.latestBindSeq = 0;
     this.turnStartGeneration = undefined;
     this.continuationWatermark = undefined;
+    this.interactiveResume = undefined;
     this.latest = undefined;
     this.notifyStateChange();
   }
 
   clear(): void {
     this.releaseTurn();
+    this.interactiveAnchor = undefined;
+    this.lastObservedStep = -1;
     this.authoritative = false;
   }
 }

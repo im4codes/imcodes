@@ -17,8 +17,8 @@ function StatBox({ label, value, valueColor }: StatBoxProps) {
     <div
       class="stats-bar__box"
       style={{
-        background: '#1e293b',
-        border: '1px solid #334155',
+        background: 'rgba(255, 255, 255, 0.045)',
+        border: '1px solid rgba(255, 255, 255, 0.12)',
         borderRadius: '6px',
         padding: '10px 16px',
         flex: 1,

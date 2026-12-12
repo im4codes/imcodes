@@ -30,7 +30,9 @@ const {
     disableUser: vi.fn(),
     fetchAdminSettings: vi.fn(),
     fetchAdminUsers: vi.fn(),
+    fetchControlledNodeTargetGroupRollout: vi.fn(),
     updateAdminSettings: vi.fn(),
+    updateControlledNodeTargetGroupRollout: vi.fn(),
   },
   dashboardApi: {
     apiFetch: vi.fn(),
@@ -84,7 +86,11 @@ vi.mock('../../src/api.js', () => ({
   disableUser: (...args: unknown[]) => adminApi.disableUser(...args),
   fetchAdminSettings: (...args: unknown[]) => adminApi.fetchAdminSettings(...args),
   fetchAdminUsers: (...args: unknown[]) => adminApi.fetchAdminUsers(...args),
+  fetchControlledNodeTargetGroupRollout: (...args: unknown[]) => adminApi.fetchControlledNodeTargetGroupRollout(...args),
+  getAuthIdentityEpoch: () => 1,
+  subscribeAuthIdentityChange: () => () => {},
   updateAdminSettings: (...args: unknown[]) => adminApi.updateAdminSettings(...args),
+  updateControlledNodeTargetGroupRollout: (...args: unknown[]) => adminApi.updateControlledNodeTargetGroupRollout(...args),
 }));
 
 vi.mock('../../src/native.js', () => ({
@@ -92,9 +98,11 @@ vi.mock('../../src/native.js', () => ({
   addServerToList: (...args: unknown[]) => nativeApi.addServerToList(...args),
   getLocaleDefaultServers: () => [],
   getServerList: (...args: unknown[]) => nativeApi.getServerList(...args),
+  isBuiltInDefaultServerUrl: (url: string) => url === 'https://cloud.im.codes',
   isDefaultServerUrl: (url: string) => url === 'https://cloud.im.codes',
   isNative: (...args: unknown[]) => nativeApi.isNative(...args),
   isValidServerUrl: (url: string) => /^https?:\/\//.test(url),
+  normalizeServerUrl: (url: string | null | undefined) => (url ? String(url).trim().replace(/\/+$/, '') : null),
   removeServerFromList: (...args: unknown[]) => nativeApi.removeServerFromList(...args),
   setServerUrl: (...args: unknown[]) => nativeApi.setServerUrl(...args),
 }));
@@ -149,10 +157,24 @@ beforeEach(() => {
     registration_enabled: 'true',
     require_approval: 'false',
   });
+  adminApi.fetchControlledNodeTargetGroupRollout.mockResolvedValue({
+    targetGroupRedeemReady: false,
+    effectiveReady: false,
+    updatedAt: 0,
+    activeGroupedTickets: 0,
+  });
   adminApi.approveUser.mockResolvedValue(undefined);
   adminApi.deleteAdminUser.mockResolvedValue(undefined);
   adminApi.disableUser.mockResolvedValue(undefined);
   adminApi.updateAdminSettings.mockResolvedValue(undefined);
+  adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValue({
+    ok: true,
+    targetGroupRedeemReady: true,
+    effectiveReady: true,
+    updatedAt: 1778460000001,
+    activeGroupedTickets: 0,
+    revokedGroupedTickets: 0,
+  });
   dashboardApi.apiFetch.mockImplementation(async (path: string) => {
     if (path === '/api/server') return { servers: [] };
     if (path === '/api/auth/user/me/keys') return { keys: [] };
@@ -170,7 +192,7 @@ beforeEach(() => {
   voiceApi.onAudioLevel.mockClear();
   voiceApi.startListening.mockClear();
   voiceApi.stopListening.mockClear();
-  xlsxApi.read.mockReturnValue({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } });
+  xlsxApi.read.mockReturnValue({ SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': 'A1:B2' } } });
   xlsxApi.sheetToHtml.mockReturnValue('<table><tr><td>Total</td></tr></table>');
 });
 
@@ -540,6 +562,72 @@ describe('low-coverage page and component surfaces', () => {
     expect(toggleButtons.length).toBeGreaterThan(0);
     fireEvent.click(toggleButtons[0]);
     await waitFor(() => expect(adminApi.updateAdminSettings).toHaveBeenCalledWith({ registration_enabled: 'false' }));
+
+    const rolloutToggle = screen.getByTestId('admin-target-group-rollout-toggle');
+    expect(rolloutToggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(rolloutToggle);
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: true }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('true');
+
+    adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000002,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    fireEvent.click(screen.getByTestId('admin-target-group-rollout-toggle'));
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: false }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
+
+    // Counterexample A: env-enabled single-instance mode (targetGroupRedeemReady=false, effectiveReady=true, updatedAt=0)
+    // shows toggle active and disables on the very first click by submitting ready: false.
+    cleanup();
+    adminApi.fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: false,
+      effectiveReady: true,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+    adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000003,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    render(<AdminPage onBack={vi.fn()} />);
+    const envEnabledToggle = await screen.findByTestId('admin-target-group-rollout-toggle');
+    expect(envEnabledToggle.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(envEnabledToggle);
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenLastCalledWith({ ready: false }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
+
+    // Counterexample B: DB ready=true while env kill-switch forces effectiveReady=false still shows warning and lets admin withdraw DB flag cleanly.
+    cleanup();
+    adminApi.fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: true,
+      effectiveReady: false,
+      updatedAt: 1778460000004,
+      activeGroupedTickets: 0,
+    });
+    adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000005,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    render(<AdminPage onBack={vi.fn()} />);
+    const killSwitchToggle = await screen.findByTestId('admin-target-group-rollout-toggle');
+    expect(killSwitchToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('admin.controlled_node_target_group_env_blocked')).toBeTruthy();
+    fireEvent.click(killSwitchToggle);
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenLastCalledWith({ ready: false }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
   });
 
   it('AdminPage paginates filtered users and resets pagination when searching', async () => {
@@ -609,11 +697,11 @@ describe('low-coverage page and component surfaces', () => {
     const view = render(<DashboardPage {...props} />);
 
     expect(await screen.findByText('Shared Conversation')).toBeTruthy();
-    expect(screen.queryByText('Connect a Device')).toBeNull();
+    expect(screen.queryByText('getting_started.title')).toBeNull();
     fireEvent.click(screen.getByText('Shared Conversation'));
     expect(onOpenSharedEntry).toHaveBeenCalledWith(sharedEntry);
 
     view.rerender(<DashboardPage {...props} sharedEntries={[]} />);
-    expect(await screen.findByText('Connect a Device')).toBeTruthy();
+    expect(await screen.findByText('getting_started.title')).toBeTruthy();
   });
 });

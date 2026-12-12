@@ -110,7 +110,30 @@ describe('embedding sticky-disable behavior', () => {
 
     // One pipelineFactory call total — second/third short-circuited.
     expect(mocks.pipelineFactory).toHaveBeenCalledTimes(1);
-    expect(getEmbeddingUnavailableReason()).toBe('ERR_MODULE_NOT_FOUND');
+    expect(getEmbeddingUnavailableReason()).toBe('ERR_MODULE_NOT_FOUND: @huggingface/transformers');
+  });
+
+  it.each([
+    ['ERR_MODULE_NOT_FOUND', "Cannot find package 'sharp' imported from transformers", 'ERR_MODULE_NOT_FOUND: sharp'],
+    ['MODULE_NOT_FOUND', "Cannot find module 'detect-libc'", 'MODULE_NOT_FOUND: detect-libc'],
+    [undefined, 'Could not load the "sharp" module using the linux-x64 runtime', 'sharp_native_load_failed'],
+  ])('reports the actual dependency failure and recovers after cooldown (%s)', async (code, message, reason) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      mocks.pipelineFactory.mockRejectedValueOnce(Object.assign(new Error(message), { code }));
+      expect(await generateEmbedding('before repair')).toBeNull();
+      expect(getEmbeddingUnavailableReason()).toBe(reason);
+      expect(await generateEmbedding('during cooldown')).toBeNull();
+      expect(mocks.pipelineFactory).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(61_001);
+      const vec = new Float32Array(384).fill(0.1);
+      mocks.pipelineFactory.mockResolvedValueOnce(async () => ({ data: vec }));
+      expect(await generateEmbedding('after repair')).toEqual(vec);
+      expect(getEmbeddingUnavailableReason()).toBeNull();
+      expect(mocks.pipelineFactory).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("does NOT sticky-disable on transient errors (e.g. network OOM during model download)", async () => {

@@ -2,29 +2,26 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
+**Workbench de AI Force autoalojado, de código disponible y sin vendor lock-in: Task Pairs y Execution Pool multi-proveedor, Nodos Controlados y Computer Use detrás de NAT, Escritorio Remoto 4K integrado, Cloud Docs + ONLYOFFICE y colaboración en equipo en tiempo real.**
 
-**El IM para agentes. Escritorio remoto con IA, memoria compartida, OpenSpec Auto Deliver, herramientas MCP gestionadas, ejecución supervisada y auditoría cruzada.**
-
-> Two heads are better than one.<br>
-> But minds in concert don't answer fate, they author it.<br>
+> Deja de chatear con una sola IA. Dirige una AI Force.<br>
+> Un solo workbench: cada modelo y cada máquina bajo tu mando.<br>
 > — IM.codes
 
-IM.codes conecta a los agentes de IA no solo con sesiones de código, sino también con los ordenadores donde se realiza el trabajo. Registra máquinas compatibles como **nodos controlados** restringidos y permite que un agente autorizado opere directamente uno o varios equipos mediante comandos con alcance, transferencia de archivos y Computer Use tipado. Cuando una persona necesita ver o tomar el control, los nodos Windows compatibles también ofrecen escritorio remoto desde el navegador o el móvil.
-
-Además del control de máquinas, IM.codes ofrece a los coding agents una memoria compartida entre proveedores y una superficie MCP gestionada. Convierte el trabajo completado en contexto reutilizable para [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), GitHub Copilot, Cursor, OpenCode, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent) y más. Terminal, archivos y Git, localhost preview, notificaciones, flujos multiagente, OpenSpec Auto Deliver, Auto supervision y auditoría Team mantienen visible y conectado el trabajo de personas y agentes.
+IM.codes unifica tus agentes de IA, máquinas remotas y documentación del equipo en un solo workbench en tiempo real. **Autoalojado, de código disponible ([BSL 1.1](#licencia)) y sin vendor lock-in** — tu memoria, código, documentos y herramientas permanecen en tu propia infraestructura y puedes combinar o cambiar de modelo y proveedor libremente ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy y más).
 
 > **Nota:** Este archivo es una traducción. **El README en inglés (`../README.md`) es la versión canónica.** Si hay alguna diferencia, prevalece la versión en inglés.
 
-Varios agentes admiten dos modos de integración: CLI y SDK.
+## Pilares principales
 
-## Nodos controlados: escritorio remoto con IA
-
-Convierte ordenadores compatibles en nodos operados por IA sin configurar cada máquina como un source server completo de IM.codes.
-
-- **Una IA, varios ordenadores.** Registra varias máquinas y deja que un agente —o un equipo de agentes— las opere directamente para realizar el trabajo.
-- **Acciones reales en el ordenador.** Ejecuta comandos con alcance, mueve archivos individuales y controla aplicaciones mediante herramientas Computer Use tipadas.
-- **Escritorio remoto para intervención humana.** Abre un nodo Windows compatible desde el navegador o el móvil para ver la pantalla o tomar el control.
-- **Acceso limitado y revocable.** Cada nodo usa credenciales independientes, queda fuera de las listas normales de server/session y su propietario puede desactivar o revocar la ejecución.
+| Pilar | Qué ofrece |
+|---|---|
+| **Task Pairs y Execution Pool (`Pair`)** | Un Brain insignia descompone objetivos en Briefs con dependencias y checklists numerados, despacha pares aislados `Executor × Auditor` en Split View nativo, cubre puntos ciegos de un solo modelo , distribuye el uso entre proveedores y cambia según tu Execution Pool ante límites de cuota con convergencia `PASS` / `REWORK`. |
+| **Nodos Controlados y AI Computer Use (`OCU`)** | Convierte máquinas Linux, Windows y macOS detrás de NAT en nodos operados por IA sin IP pública, VPN ni puertos abiertos. Ejecución `exec_remote` acotada, transferencia directa/relé y automatización GUI/CDP mediante `computer_use_call` (`^^(nodeId)`). |
+| **Escritorio Remoto 4K integrado** | Integrado directamente en IM.codes sin cuotas adicionales de escritorio remoto bajo tu licencia de IM.codes. Abre escritorios 4K de Windows, macOS y Linux desde navegador o móvil, supervisa hasta 4 equipos en el Muro Desktop y mantén siempre el control humano final. |
+| **Cloud Docs y edición colaborativa (`ONLYOFFICE`)** | Cloud Docs + ONLYOFFICE + DocBuilder integrados. Guarda especificaciones, runbooks y AI Skills, inyecta cualquier documento con `&` en el chat y crea, convierte y edita DOCX/XLSX/PPTX/Markdown en equipo. |
+| **Colaboración en tiempo real y control de acceso** | Colabora en tiempo real en ordenadores de desarrollo del equipo, Nodos Controlados, sesiones/sub-sesiones y Cloud Docs por usuario o grupo (`viewer` o `participant`) con revocación en un clic; grupos privados aíslan tus equipos personales y familiares. |
+| **Sincronización de 3 pantallas e iPhone Duo** | Continuidad fluida entre escritorio, tablet, **iPhone Duo / Plegable**, móvil y Apple Watch con pestañas y paneles sincronizados. |
 
 ## Capturas
 
@@ -35,6 +32,9 @@ Convierte ordenadores compatibles en nodos operados por IA sin configurar cada m
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
 </p>
 
 ### iPad / Tableta
@@ -44,18 +44,25 @@ Convierte ordenadores compatibles en nodos operados por IA sin configurar cada m
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-ipad3.png"><img src="../landing/imcodes-ipad3.png" width="48%" /></a>
 </p>
 
+### iPhone Duo / Plegable
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo1.png"><img src="../landing/imcodes-duo1.png" width="48%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo2.png"><img src="../landing/imcodes-duo2.png" width="48%" /></a>
+</p>
+
 ### Móvil
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
 </p>
 
 ### Apple Watch
@@ -66,14 +73,45 @@ Convierte ordenadores compatibles en nodos operados por IA sin configurar cada m
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-watch2.png"><img src="../landing/imcodes-watch2.png" width="31%" /></a>
 </p>
 
-
 La compatibilidad con Apple Watch cubre monitorización rápida de sesiones, contadores de no leídos, notificaciones push y respuestas rápidas desde la muñeca.
+
+## Task Pairs y Execution Pool multi-proveedor
+
+Coordina múltiples modelos de IA como un equipo de ingeniería disciplinado en lugar de depender de un solo modelo en una ventana de chat.
+
+- **Descomposición por Brain y dependencias.** Un Brain insignia divide objetivos en Briefs con dependencias y checklists numerados (`pair_create`, `pair_task_update`) en worktrees o directorios aislados.
+- **Execution Pool multi-proveedor.** Combina modelos de Claude Code, Codex, Antigravity CLI, Qwen y más para cubrir puntos ciegos, distribuir el uso entre proveedores y cambiar según la configuración del Execution Pool ante límites de cuota.
+- **Split View nativo (`Executor × Auditor`).** Supervisa implementación y auditoría en paralelo con actualización de checklist y convergencia estructurada `PASS` / `REWORK`.
+- **Global Task Mode sin ataduras.** Orquesta flujos multifase entre servidores y cambia de modelo o proveedor en cualquier momento.
+
+## Nodos Controlados y Escritorio Remoto 4K integrado
+
+Convierte equipos Linux, Windows y macOS detrás de NAT en nodos operados por IA y escritorios remotos accesibles para humanos sin IP pública, VPN ni redirección de puertos.
+
+- **Una AI Force, múltiples máquinas.** Escribe `^` (o `^^(nodeId)`) para ejecutar `exec_remote`, transferir archivos o automatizar GUI y navegador CDP con `computer_use_call` y [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) (Leo, MIT).
+- **Escritorio Remoto 4K integrado.** Abre escritorios Windows, macOS y Linux en navegador o móvil con navegación táctil y ratón virtual.
+- **Muro Desktop de 4 mosaicos.** Supervisa hasta cuatro máquinas a la vez manteniendo siempre el control humano final.
+- **Credenciales independientes y acceso revocable.** Desactiva o revoca el acceso de cualquier nodo en un clic.
+
+## Cloud Docs y edición colaborativa
+
+Cloud Docs integrado con ONLYOFFICE y DocBuilder para mantener especificaciones, runbooks y AI Skills junto al código.
+
+- **Inyección instantánea con `&`.** Escribe `&` en el composer o usa la herramienta MCP `cloud_docs` para listar, leer, editar, convertir y compartir documentos DOCX/XLSX/PPTX/Markdown.
+
+## Colaboración en equipo en tiempo real (equipos, servidores y escritorios)
+
+Trabaja en equipo en tiempo real sobre ordenadores de desarrollo dedicados, Nodos Controlados, sesiones vivas, sub-sesiones y Cloud Docs — igual que un escritorio remoto y pair programming sobre el mismo proyecto — con roles `viewer` (observación de solo lectura) o `participant` (pair programming, envío de prompts y operación en nodos autorizados), revocación en un clic y grupos privados para máquinas personales.
 
 ## Descarga
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-Compatible con iPhone, iPad y Apple Watch. También disponible como [web app](https://app.im.codes).
+- **iOS, iPadOS y Apple Watch:** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424) (lista de sesiones, contadores de no leídos y respuestas rápidas desde la muñeca)
+- **App web:** [app.im.codes](https://app.im.codes)
+- **Android (última versión · R2 CDN):** [APK (Google Play)](https://im.codes/api/downloads/latest/android-with-fcm) · [APK (Sin Google)](https://im.codes/api/downloads/latest/android-without-fcm)
+- **Instaladores de escritorio (última versión · R2 CDN):** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **Versiones anteriores:** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## Por qué
 
@@ -98,7 +136,7 @@ Para cambios basados en OpenSpec, Auto Deliver convierte un change folder en una
 
 ## Programación colaborativa
 
-Comparte una pestaña, sub-sesión o source server completo con otro usuario. Usa `viewer` para review de solo lectura o `participant` cuando un teammate deba enviar prompts a las sesiones cubiertas. Los mensajes compartidos llevan actor label y el acceso puede degradarse o revocarse desde la UI.
+Colabora en tiempo real en una pestaña, sub-sesión o equipo de desarrollo del equipo con otro compañero. Usa `viewer` para review de solo lectura o `participant` cuando un teammate deba hacer pair programming y enviar prompts a las sesiones cubiertas. Los mensajes colaborativos llevan actor label y el acceso puede degradarse o revocarse desde la UI.
 
 ## Shared Agent Context y memoria
 
@@ -113,14 +151,14 @@ IM.codes convierte continuamente el trabajo ya resuelto de los agentes en memori
 
 ## Herramientas MCP gestionadas
 
-IM.codes expone un servidor stdio MCP gestionado por el daemon a los providers basados en SDK compatibles. Los agentes reciben una única superficie de herramientas con alcance de runtime para memoria, mensajería agent-to-agent y seguimientos programados, sin tokens de autenticación crudos ni comandos shell improvisados.
+IM.codes expone un servidor stdio MCP gestionado por el daemon a los providers basados en SDK compatibles. Los agentes reciben una única superficie de herramientas con alcance de runtime para memoria, orquestación de Task Pairs y Execution Pool, Nodos Controlados y Computer Use (OCU), Cloud Docs, mensajería agent-to-agent, Cron, capacidades, alias privados, mensajes fijados, hotwords de voz y reenvío P2P — sin tokens de autenticación crudos ni comandos shell improvisados.
 
-- **Recuperación de memoria y procedencia.** `search_memory` busca en el namespace de memoria ligado al llamador: trabajo previo, historial del proyecto, decisiones, preferencias, bugs, commits, despliegues y contexto discutido anteriormente. `list_memory_summaries` recupera resúmenes compactos recientes sin consulta. Los resultados incluyen refs compactos y `projectionId`; `get_memory_sources` expande un hit relevante en fragmentos de procedencia cuando el modelo necesita instrucciones previas exactas, detalles de bugs, contexto de commit/despliegue o evidencia fuente.
-- **Escrituras de memoria.** `save_observation` guarda hechos útiles, decisiones o notas de implementación como candidatos de memoria privada del usuario; `save_preference` guarda preferencias estables por la ruta explícita de preferencias.
-- **Mensajería de agentes.** `send_list_targets` enumera sesiones hermanas del proyecto actual, y `send_message` envía mensajes con alcance, referencias opcionales a rutas de archivos, solicitudes de respuesta o broadcasts mediante el mismo pipeline protegido de `imcodes send`.
-- **Programación Cron.** `cron_create`, `cron_list`, `cron_update` y `cron_delete` gestionan envíos estructurados futuros para recordatorios, comprobaciones recurrentes, reviews delegadas o seguimientos Team programados, con campos de target/session/project y datos opcionales de expiración/zona horaria.
-- **Identidad de runtime y seguridad.** Las llamadas se vinculan en runtime a la session, project, user y server actuales de IM.codes. Los agentes no pueden falsificar namespace, user, server, token ni campos de routing; Memory, Send y Cron quedan protegidos por sus feature gates base y por kill-switches MCP.
-- **Visibilidad operativa.** La UI de Shared Context muestra disponibilidad MCP por provider, estado de tool-family gates, razones de degradación, hora de actualización y llamadas recientes redactadas por el daemon para confirmar si el modelo realmente tiene Memory, Send y Cron disponibles.
+- **Memoria y procedencia.** `search_memory` y `list_memory_summaries` buscan o consultan el namespace de memoria vinculado al llamador; `get_memory_sources` expande hits en fragmentos fuente; `save_observation` y `save_preference` guardan hechos, decisiones y preferencias del usuario.
+- **Task Pairs y Execution Pool.** `pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update` y `execution_pool_get` / `execution_pool_set` coordinan flujos aislados `Executor × Auditor` entre proveedores.
+- **Nodos Controlados y AI Computer Use.** `list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs` y `computer_use_call` operan equipos detrás de NAT y automatización GUI/CDP con seguridad.
+- **Cloud Docs y herramientas colaborativas.** `cloud_docs` permite listar, leer, crear, convertir, editar y compartir documentos ONLYOFFICE / DocBuilder, junto con alias privados (`resolve_alias`, `save_alias`), gestión de capacidades (`capability_*`), mensajes fijados, hotwords de voz y P2P / port forwarding (`p2p_*`, `port_forward_*`).
+- **Mensajería de agentes y programación Cron.** `send_list_targets` y `send_im_message` (`send_message`) coordinan sesiones hermanas mediante el pipeline protegido de `imcodes send`, mientras que `cron_create`, `cron_list`, `cron_update` y `cron_delete` (y `cron_*_self`) gestionan tareas programadas con expiración y zona horaria.
+- **Identidad de runtime y visibilidad.** Las llamadas se vinculan en runtime a la session, project, user y server actuales sin posibilidad de falsificación. La UI de Shared Context muestra disponibilidad MCP por provider, estado de tool-family gates, razones de degradación y llamadas recientes redactadas.
 
 ## Ejecución Supervisada y Auto Audit
 
@@ -143,11 +181,11 @@ Guarda fragmentos de texto reutilizables vinculados al propietario y búscalos e
 
 Registra uno o varios ordenadores, escribe `^` para elegir un destino (o inserta `^^(name)`) y permite que los agentes autorizados trabajen en la máquina seleccionada. Pueden ejecutar comandos con alcance, transferir archivos individuales y usar herramientas Computer Use tipadas, lo que permite operar y coordinar una flota desde la misma conversación. La ejecución sigue bajo control del propietario y puede revocarse; cada nodo usa credenciales independientes y queda fuera de las listas normales de server/session. Los enlaces de descarga caducan, pero el instalador descargado puede conservarse y reutilizarse.
 
-### Control de escritorio remoto
+### Escritorio Remoto 4K integrado
 
-Los nodos Windows compatibles ofrecen escritorio remoto en el navegador a Owners y Participants autorizados. Permite alternar entre control y solo vista, cambiar pantalla y resolución, y colaborar con varios espectadores o controladores autorizados. En móvil, la navegación táctil y el ratón virtual permiten manejar el escritorio desde un teléfono o una tableta.
+Los nodos controlados y servidores compatibles con **Windows, macOS y Linux** ofrecen escritorio remoto 4K en vivo en navegador y móvil a Owners y Participants autorizados — incluido un Muro Desktop de 4 mosaicos para supervisar y controlar hasta cuatro equipos simultáneamente. Permite alternar entre control y solo vista, cambiar pantalla y resolución/calidad, y colaborar con varios espectadores o controladores autorizados; en móvil, la navegación táctil y el ratón virtual permiten manejar el escritorio desde un teléfono o una tableta.
 
-El escritorio remoto selecciona automáticamente la conexión disponible y el acceso puede revocarse en cualquier momento. **Actualmente está disponible en Windows; los nodos macOS y Linux conservan las demás capacidades, con soporte de escritorio remoto previsto.**
+El escritorio remoto selecciona automáticamente la mejor conexión disponible y usa fallback cuando no hay ruta directa. El acceso puede revocarse en cualquier momento y el propietario humano conserva siempre el control final.
 
 ### Computer Use y automatización del navegador
 
@@ -171,18 +209,18 @@ Soporte completo para móvil, autenticación biométrica, notificaciones push, e
 Ejecuta un cambio guiado por spec mediante un pipeline estructurado: auditoría proposal/spec, prompts de implementación, sugerencias de validación basadas en manifests, auditoría/retrabajo Team, scoring automático de spec/tasks/implementation/tests/risk y handoff fail-closed visible.
 
 ### Programación colaborativa
-Comparte una sesión viva para pair programming, o invita a más personas a un workspace de servidor con alcance mediante roles viewer/participant.
+Colabora en una sesión viva para pair programming, o invita a compañeros a un workspace de servidor de desarrollo con alcance mediante roles viewer/participant.
 
 ### Auditoría cross-modelo y discusiones Team
 La salida de un solo modelo no debería confiarse ciegamente. Las discusiones Team permiten que múltiples agentes — de distintos proveedores y estilos de pensamiento — colaboren en el análisis del mismo código antes de escribir una sola línea. Cada ronda sigue un pipeline multifase personalizable, donde cada agente lee todas las contribuciones anteriores. Diferentes modelos detectan diferentes tipos de problemas. Esta revisión cruzada entre proveedores encuentra problemas que un solo modelo suele pasar por alto antes de la implementación, reduciendo el retrabajo.
 
-Modos integrados: `audit` (pipeline estructurado audit → review → plan), `review`, `discuss` y `brainstorm` — o define tu propia secuencia de fases. Funciona con Claude Code, Codex, Gemini CLI y Qwen.
+Modos integrados: `audit` (pipeline estructurado audit → review → plan), `review`, `discuss` y `brainstorm` — o define tu propia secuencia de fases. Funciona con Claude Code, Codex, Antigravity CLI y Qwen.
 
 ### Agentes transport con streaming
-Soporte nativo de streaming para agentes transport como OpenClaw y Qwen, sin scraping de terminal.
+Soporte nativo de streaming para más de 15 integraciones CLI y SDK/transport — incluidos [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript), [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript), Antigravity CLI (`agy-sdk`), [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes ACP, Pi, Muse Code y CodeBuddy — mediante protocolos de red, ACP o SDKs locales, sin scraping de terminal.
 
 ### Superficie MCP gestionada
-Los providers SDK compatibles pueden recibir automáticamente la superficie MCP gestionada de diez herramientas de IM.codes: búsqueda/fuentes de memoria, captura de observaciones y preferencias, Send con alcance y programación Cron. La UI informa estados ready/degraded por provider para saber si Memory, Send y Cron están realmente disponibles para ese modelo.
+Los providers SDK y ACP compatibles reciben automáticamente la superficie MCP gestionada por IM.codes con alcance de runtime: Memoria (búsqueda, resúmenes, fuentes, observaciones y preferencias), Task Pairs y Execution Pool, Nodos Controlados y AI Computer Use (OCU), Cloud Docs (`cloud_docs`), mensajería (`send_im_message` / `send_list_targets`), Cron (`cron_*`), capacidades, alias privados, mensajes fijados, hotwords de voz y P2P port forwarding. La UI informa estados ready/degraded por provider para saber qué familias de herramientas tiene disponibles cada modelo.
 
 ### Comunicación agente a agente
 Los agentes pueden enviarse mensajes directamente mediante `imcodes send`.
@@ -256,7 +294,7 @@ El daemon puede actualizarse vía npm y dispararse desde la web.
 - No es otro IDE de IA
 - No es solo un wrapper de chat
 - No es solo un cliente de terminal remota
-- No reemplaza Claude Code, Codex, Gemini CLI, OpenClaw o Qwen
+- No reemplaza Claude Code, Codex, Antigravity CLI, OpenClaw o Qwen
 - Es la capa de mensajería y control alrededor de ellos
 
 ## Arquitectura
@@ -268,11 +306,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Gemini CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode y más)
         ↔ imcodes send (agent-to-agent)
 ```
 
-El daemon se ejecuta en tu máquina y gestiona sesiones process-backed mediante tmux y sesiones transport-backed mediante SDKs o protocolos de red. También posee el servidor MCP gestionado que expone herramientas Memory, Send y Cron con alcance de runtime a los providers SDK compatibles. El servidor reenvía las conexiones entre tus dispositivos y el daemon. Todo permanece en tu propia infraestructura.
+El daemon se ejecuta en tus máquinas y Nodos Controlados detrás de NAT, gestionando sesiones process-backed mediante tmux/ConPTY y sesiones transport-backed mediante SDKs, ACP o protocolos de red (Claude Code SDK, Codex SDK, Antigravity CLI, OpenClaw gateway, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code y CodeBuddy). También posee el servidor MCP gestionado que expone herramientas con alcance de runtime (Memoria, Task Pairs, Nodos Controlados/OCU, Cloud Docs, Send, Cron, capacidades, alias, pins, voz y P2P) a los providers compatibles. El servidor autoalojado retransmite sesiones, Cloud Docs y flujos de Escritorio Remoto 4K entre tus dispositivos y el daemon. Todo permanece en tu propia infraestructura.
 
 ## Instalación
 
@@ -375,11 +413,11 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - Windows (experimental) vía ConPTY
 - Node.js >= 22
 - tmux en Linux/macOS
-- Al menos un coding agent: Claude Code, Codex, Gemini CLI, OpenClaw o Qwen
+- Al menos un coding agent: Claude Code (CLI o SDK), Codex (CLI o SDK), Antigravity CLI, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code o CodeBuddy
 
 ## Acerca de
 
-Este es un proyecto personal. Yo prácticamente no escribí código: fue construido casi por completo por [Claude Code](https://github.com/anthropics/claude-code), con contribuciones importantes de [Codex](https://github.com/openai/codex) y [Gemini CLI](https://github.com/google-gemini/gemini-cli).
+Este es un proyecto personal. Yo prácticamente no escribí código: fue construido casi por completo por [Claude Code](https://github.com/anthropics/claude-code), con contribuciones importantes de [Codex](https://github.com/openai/codex) y Antigravity CLI.
 
 ## Descargo de responsabilidad
 

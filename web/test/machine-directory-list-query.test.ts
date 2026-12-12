@@ -6,11 +6,24 @@ vi.mock('../src/api.js', async (importOriginal) => ({
   apiFetch,
 }));
 
+import {
+  clearCompanionAccountState,
+  resolveExplicitTargetAccountScope,
+  setCompanionControlledNodeOwners,
+  setCompanionServerOwners,
+  setCompanionTokenEntries,
+  setSelectedServerAccountScope,
+} from '../src/api.js';
+import * as machinesApi from '../src/api/machines.js';
 import { listMachineDirectories } from '../src/api/machines.js';
 import { MachineDirectoryWsAdapter } from '../src/machine-directory-ws-adapter.js';
 import type { FileDirectoryListQuery } from '@shared/transport/file-transfer.js';
 
-afterEach(() => apiFetch.mockReset());
+afterEach(() => {
+  apiFetch.mockReset();
+  setSelectedServerAccountScope(null);
+  clearCompanionAccountState();
+});
 
 const QUERY: FileDirectoryListQuery = { sort: { key: 'modified', direction: 'desc', dirsFirst: true }, nameFilter: 'report' };
 const entry = { name: 'a.txt', path: '/d/a.txt', isDir: false, hidden: false };
@@ -102,5 +115,51 @@ describe('MachineDirectoryWsAdapter listing query', () => {
     await flush();
     expect(seen[0]).not.toHaveProperty('truncated');
     expect(seen[0]).not.toHaveProperty('partial');
+  });
+
+  it('keeps explicit primary/companion adapter ownership fixed across scope switches and logout while preserving 4-arg single-account arity', async () => {
+    apiFetch.mockResolvedValue({ ok: true, resolvedPath: '/d', entries: [entry] });
+    const listSpy = vi.spyOn(machinesApi, 'listMachineDirectories');
+    try {
+      const legacyAdapter = new MachineDirectoryWsAdapter('srv-overlap', { supportsQuery: true });
+      legacyAdapter.fsListDir('/d0', true, false, { query: QUERY });
+      await flush();
+      expect(listSpy.mock.calls[0]).toHaveLength(4);
+      expect(apiFetch.mock.calls[0]![1]).not.toHaveProperty('accountUserId');
+
+      const primaryAdapter = new MachineDirectoryWsAdapter('srv-overlap', { supportsQuery: true, accountUserId: null });
+      const companionAdapter = new MachineDirectoryWsAdapter('srv-overlap', { supportsQuery: true, accountUserId: 'usr-comp' });
+
+      primaryAdapter.fsListDir('/d1');
+      companionAdapter.fsListDir('/d1');
+      await flush();
+      expect((apiFetch.mock.calls[1]![1] as { accountUserId?: string | null }).accountUserId).toBeNull();
+      expect((apiFetch.mock.calls[2]![1] as { accountUserId?: string | null }).accountUserId).toBe('usr-comp');
+
+      // Mutate active UI scope and companion registries after adapter creation.
+      setCompanionTokenEntries([{ userId: 'usr-comp', token: 'tok-comp', expiresAt: Date.now() + 60_000 }]);
+      setSelectedServerAccountScope({ serverId: 'srv-overlap', accountUserId: 'usr-comp' });
+      setCompanionControlledNodeOwners([['srv-overlap', 'usr-comp']]);
+      setCompanionServerOwners([['srv-overlap', 'usr-comp']]);
+
+      primaryAdapter.fsListDir('/d2');
+      await flush();
+      expect(apiFetch.mock.calls[3]![1]).toHaveProperty('accountUserId', null);
+
+      // Signing out companion leaves invalidated scope; explicit primary adapter and legacy adapter stay pinned to primary null.
+      clearCompanionAccountState('usr-comp');
+      legacyAdapter.fsListDir('/d3');
+      await flush();
+      expect(apiFetch.mock.calls[4]![1]).toHaveProperty('accountUserId', null);
+      expect(resolveExplicitTargetAccountScope(undefined)).toEqual({ accountUserId: null });
+
+      // Switching active UI scope back to primary (null) must not alter an existing companion adapter.
+      setSelectedServerAccountScope({ serverId: 'srv-overlap', accountUserId: null });
+      companionAdapter.fsListDir('/d4');
+      await flush();
+      expect(apiFetch.mock.calls[5]![1]).toHaveProperty('accountUserId', 'usr-comp');
+    } finally {
+      listSpy.mockRestore();
+    }
   });
 });

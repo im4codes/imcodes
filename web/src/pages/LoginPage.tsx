@@ -1,9 +1,11 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
 import { useTranslation } from 'react-i18next';
+import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import {
   exchangeNonceWithRetry,
+  passkeyDesktopExchange,
   passkeyLoginBegin,
   passkeyLoginComplete,
   passkeyRegisterBegin,
@@ -11,22 +13,54 @@ import {
   passwordLogin,
   passwordChange,
   passwordRegister,
-  ApiError,
 } from '../api.js';
+import {
+  extractAuthErrorDetails,
+  fetchEmailAuthConfig,
+  mapEmailAuthErrorCode,
+  passwordResetWithEmail,
+  sendEmailVerificationCode,
+} from '../api/email-auth.js';
 import { isNative } from '../native.js';
+import { getPcAppBridge, type PcAppAuthBridge } from '../native-platform.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
+import {
+  EMAIL_AUTH_PURPOSE,
+  EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+  isValidEmail,
+  isValidEmailOtp,
+} from '@shared/email-auth.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
+import {
+  PASSKEY_SLOW_PROMPT_MS,
+  cancelWebAuthnCeremony,
+  checkBrowserWebAuthnSupport,
+  classifyPasskeyError,
+  isNativeAuthSheetCancellation,
+  validateNativePasskeyServerUrl,
+} from '../passkey-errors.js';
 
 export interface LoginAuthAttempt {
   isCurrent: () => boolean;
   finish: () => void;
 }
 
+export interface NativeLoginSubmission {
+  userId: string;
+  serverUrl: string;
+  apiKey: string;
+  keyId: string;
+  username?: string | null;
+  displayName?: string | null;
+  r2RelayEnabled?: boolean;
+}
+
 interface Props {
   onLogin?: () => void;
   serverUrl?: string | null;
   onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
+  onCommitNativeLogin?: (submission: NativeLoginSubmission, attempt?: LoginAuthAttempt) => Promise<void> | void;
   onChangeServer?: () => void | Promise<void>;
   beginAuthAttempt?: () => LoginAuthAttempt;
   /** Completion strategy after web auth: reload the page (default) or run callback in-place. */
@@ -35,6 +69,8 @@ interface Props {
   initialMode?: LoginMode;
   /** Disable external OAuth when a caller must resume exact in-tab state. */
   showGithub?: boolean;
+  /** Deployment email-auth availability override (when omitted, queried from /api/auth/email/config). */
+  emailAuthEnabled?: boolean;
   /**
    * True only once the app's own mount-verification has confirmed a just-
    * completed login did not keep its session (a 401 after the flag a login
@@ -43,9 +79,19 @@ interface Props {
    * DID stick never flashes this message.
    */
   sessionNotStuck?: boolean;
+  /** True when adding a secondary account while another account session is active. */
+  addAccountMode?: boolean;
+  /** Cancel callback in addAccountMode — must return without tearing down active session. */
+  onCancelAddAccount?: () => void;
+  /** Saved accounts available for 1-click sign-in when currently logged out. */
+  savedAccounts?: SavedAccountInfo[];
+  onQuickSwitchAccount?: (userId: string) => void | Promise<void>;
+  quickSwitchError?: string | null;
+  /** Called right before reloading or redirecting for a web add-account completion. */
+  onBeforeWebComplete?: () => void;
 }
 
-type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password';
+type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password';
 
 // localStorage keys for the optional "remember password" feature on the
 // password login form. Cleartext storage is opt-in via the checkbox; the
@@ -85,42 +131,115 @@ function persistRememberedCredentials(remember: boolean, username: string, passw
   } catch { /* ignore quota / disabled storage */ }
 }
 
+function clearSharedRememberedCredentials(): void {
+  try {
+    localStorage.removeItem(REMEMBER_USERNAME_KEY);
+    localStorage.removeItem(REMEMBER_PASSWORD_KEY);
+  } catch { /* ignore */ }
+}
+
+function getPcAppAuthBridge(): PcAppAuthBridge | null {
+  const pcApp = getPcAppBridge();
+  if (!pcApp?.isElectron || typeof pcApp.auth?.startPasskeyAuth !== 'function') return null;
+  return pcApp.auth;
+}
+
 export function LoginPage({
   onLogin,
   serverUrl,
   onLoginSuccess,
+  onCommitNativeLogin,
   onChangeServer,
   beginAuthAttempt,
   completionMode = 'reload',
   initialMode = 'buttons',
   showGithub = true,
+  emailAuthEnabled: emailAuthEnabledProp,
   sessionNotStuck = false,
+  addAccountMode = false,
+  onCancelAddAccount,
+  savedAccounts = [],
+  onQuickSwitchAccount,
+  quickSwitchError = null,
+  onBeforeWebComplete,
 }: Props) {
   const completeWebLogin = (options?: { markSessionNotStuck?: boolean }) => {
     onLogin?.();
     if (completionMode === 'callback') return;
+    onBeforeWebComplete?.();
     if (options?.markSessionNotStuck) {
       try { sessionStorage.setItem(LOGIN_SESSION_NOT_STUCK_KEY, '1'); } catch { /* ignore */ }
     }
     window.location.reload();
   };
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [mode, setMode] = useState<LoginMode>(initialMode);
+  const [emailAuthEnabled, setEmailAuthEnabled] = useState(emailAuthEnabledProp === true);
+  const [email, setEmail] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [emailSending, setEmailSending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [resetSuccessMsg, setResetSuccessMsg] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState('');
   const [deviceName, setDeviceName] = useState('');
-  // Hydrate username + password from localStorage when the user previously
-  // ticked "remember password". If they didn't, both keys are absent and we
-  // start with empty strings.
+  const multiAccountIsolationActive = addAccountMode || savedAccounts.length > 0;
+  // Hydrate username + password only for single-account cold login. In addAccountMode
+  // or when multi-account switcher entries exist, never pre-fill another account's
+  // remembered credentials.
   const initialRemembered = (() => {
-    if (!readRememberPreference()) return { username: '', password: '' };
+    if (multiAccountIsolationActive || !readRememberPreference()) return { username: '', password: '' };
     return readRememberedCredentials();
   })();
+  const userEditedCredentialsRef = useRef(false);
   const [username, setUsername] = useState(initialRemembered.username);
   const [password, setPassword] = useState(initialRemembered.password);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [pendingNativeAccessToken, setPendingNativeAccessToken] = useState<string | null>(null);
+  const [pendingNativeCredentials, setPendingNativeCredentials] = useState<{
+    apiKey: string;
+    keyId: string;
+    userId: string;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!multiAccountIsolationActive) return;
+    clearSharedRememberedCredentials();
+    if (!userEditedCredentialsRef.current) {
+      setUsername('');
+      setPassword('');
+    }
+  }, [multiAccountIsolationActive]);
+
+  const activeLoginAttemptRef = useRef<LoginAuthAttempt | null>(null);
+
+  const submitNativeCredentials = async (submission: NativeLoginSubmission) => {
+    if (onCommitNativeLogin) {
+      await onCommitNativeLogin(submission, activeLoginAttemptRef.current ?? undefined);
+      return;
+    }
+    const { configureApiKey } = await import('../api.js');
+    const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+    const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
+    await storeAuthKey(submission.apiKey, submission.serverUrl);
+    configureApiKey(submission.apiKey);
+    await storeAuthKeyId(submission.keyId, submission.serverUrl);
+    await storeAccountCredentials({
+      serverUrl: submission.serverUrl,
+      userId: submission.userId,
+      apiKey: submission.apiKey,
+      keyId: submission.keyId,
+      username: submission.username ?? null,
+      displayName: submission.displayName ?? null,
+    });
+    if (submission.r2RelayEnabled !== undefined) {
+      onLoginSuccess?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
+    } else {
+      onLoginSuccess?.(submission.userId, submission.serverUrl);
+    }
+  };
   // Only show this once the app confirms mount verification actually failed
   // for a login that had just completed (see the `sessionNotStuck` prop doc);
   // never derived eagerly at mount, or a session that DID stick would flash
@@ -129,18 +248,69 @@ export function LoginPage({
     if (sessionNotStuck) setError(t('login.session_not_stuck'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionNotStuck]);
-  const [passkeySupported, setPasskeySupported] = useState(false);
+  const [passkeySupported] = useState(
+    () => isNative() || !!getPcAppAuthBridge() || (typeof window !== 'undefined' && !!window.PublicKeyCredential),
+  );
+  const [webPasskeyUnavailableReason] = useState(
+    () => (isNative() || getPcAppAuthBridge()) ? null : checkBrowserWebAuthnSupport(),
+  );
+  const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
+  const [passkeyPromptPending, setPasskeyPromptPending] = useState(false);
+  const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const passkeySlowTimerOwnerRef = useRef<object | null>(null);
+  const pendingPasskeyRef = useRef<{ attempt: LoginAuthAttempt & { cancel: () => void } } | null>(null);
+  const clearPasskeySlowWatchdog = (clearNotice = true, ownerAttempt?: object) => {
+    if (ownerAttempt && passkeySlowTimerOwnerRef.current !== ownerAttempt) {
+      return;
+    }
+    passkeySlowTimerOwnerRef.current = null;
+    if (passkeySlowTimerRef.current !== null) {
+      clearTimeout(passkeySlowTimerRef.current);
+      passkeySlowTimerRef.current = null;
+    }
+    if (clearNotice) setPasskeySlowNotice(null);
+  };
+  const startPasskeySlowWatchdog = (attempt: LoginAuthAttempt) => {
+    clearPasskeySlowWatchdog(true);
+    passkeySlowTimerOwnerRef.current = attempt;
+    passkeySlowTimerRef.current = setTimeout(() => {
+      if (passkeySlowTimerOwnerRef.current !== attempt) return;
+      passkeySlowTimerRef.current = null;
+      if (attempt.isCurrent()) {
+        setPasskeySlowNotice(t('login.passkey_slow_prompt'));
+      }
+    }, PASSKEY_SLOW_PROMPT_MS);
+  };
+  const cancelPendingPasskeyCeremony = (options?: { nextMode?: 'buttons' | 'password'; unmount?: boolean }) => {
+    const pending = pendingPasskeyRef.current;
+    pendingPasskeyRef.current = null;
+    if (!options?.unmount) {
+      setPasskeyPromptPending(false);
+      clearPasskeySlowWatchdog(true);
+      setLoading(false);
+      setError(null);
+      if (options?.nextMode) {
+        setMode(options.nextMode);
+      }
+    } else {
+      clearPasskeySlowWatchdog(false);
+    }
+    pending?.attempt.cancel();
+    cancelWebAuthnCeremony();
+  };
+  const desktopPasskeyInFlightRef = useRef(false);
+  useEffect(() => () => {
+    cancelPendingPasskeyCeremony({ unmount: true });
+    if (desktopPasskeyInFlightRef.current) {
+      desktopPasskeyInFlightRef.current = false;
+      void getPcAppAuthBridge()?.cancelPasskeyAuth?.().catch(() => {});
+    }
+  }, []);
   const [rememberPassword, setRememberPassword] = useState(readRememberPreference);
   const authErrorMessage = (err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
-    const apiError = err instanceof ApiError ? err : null;
-    const body = apiError?.body ?? '';
-    let code = apiError?.code ?? null;
-    let retryAfterMs: number | null = null;
-    try {
-      const parsed = JSON.parse(body) as { error?: unknown; retryAfterMs?: unknown };
-      if (!code && typeof parsed.error === 'string') code = parsed.error;
-      if (typeof parsed.retryAfterMs === 'number') retryAfterMs = parsed.retryAfterMs;
-    } catch { /* non-JSON error body */ }
+    const { code, retryAfterMs, apiError } = extractAuthErrorDetails(err);
+    const emailMsg = mapEmailAuthErrorCode(t, 'login', code, retryAfterMs);
+    if (emailMsg) return emailMsg;
     if (code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS) {
       const minutes = Math.max(1, Math.ceil((retryAfterMs ?? 60_000) / 60_000));
       return t('login.too_many_attempts', { minutes });
@@ -172,7 +342,7 @@ export function LoginPage({
   // Serialize every auth ceremony with a synchronous ref so an older attempt
   // is never superseded while it may own a credential write.
   const authAttemptInFlightRef = useRef(false);
-  const startAuthAttempt = (): LoginAuthAttempt | null => {
+  const startAuthAttempt = (): (LoginAuthAttempt & { cancel: () => void }) | null => {
     if (authAttemptInFlightRef.current) return null;
     authAttemptInFlightRef.current = true;
     let parentAttempt: LoginAuthAttempt;
@@ -186,11 +356,19 @@ export function LoginPage({
       throw error;
     }
     let finished = false;
-    return {
-      isCurrent: parentAttempt.isCurrent,
+    let cancelled = false;
+    const wrapped: LoginAuthAttempt & { cancel: () => void } = {
+      isCurrent: () => !cancelled && parentAttempt.isCurrent(),
+      cancel: () => {
+        cancelled = true;
+        wrapped.finish();
+      },
       finish: () => {
         if (finished) return;
         finished = true;
+        if (activeLoginAttemptRef.current === wrapped) {
+          activeLoginAttemptRef.current = null;
+        }
         try {
           parentAttempt.finish();
         } finally {
@@ -198,15 +376,38 @@ export function LoginPage({
         }
       },
     };
+    activeLoginAttemptRef.current = wrapped;
+    return wrapped;
   };
 
   useEffect(() => {
-    // Native apps always support passkey (WebAuthn runs in Custom Tab / ASWebAuthSession, not WebView).
-    // On web, show passkey buttons whenever the browser supports WebAuthn.
-    setPasskeySupported(isNative() || (typeof window !== 'undefined' && !!window.PublicKeyCredential));
-  }, []);
+    if (emailAuthEnabledProp !== undefined) {
+      setEmailAuthEnabled(emailAuthEnabledProp);
+      return;
+    }
+    let cancelled = false;
+    void fetchEmailAuthConfig()
+      .then((res) => {
+        if (!cancelled && res && typeof res.emailAuthEnabled === 'boolean') {
+          setEmailAuthEnabled(res.emailAuthEnabled);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [emailAuthEnabledProp]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setTimeout(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [resendCooldown]);
 
   const handleOAuthProvider = (provider: 'github' | 'google') => {
+    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
     const attempt = startAuthAttempt();
     if (!attempt) return;
     const params = new URLSearchParams({ reauth: '1', origin: window.location.origin });
@@ -216,6 +417,7 @@ export function LoginPage({
       params.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
     }
     try {
+      onBeforeWebComplete?.();
       window.location.href = `/api/auth/${provider}?${params}`;
     } finally {
       // Navigation owns the server-side ceremony. Releasing the local lock is
@@ -231,6 +433,7 @@ export function LoginPage({
     // performs the authority cleanup), but it shares the same local admission
     // boundary. This closes the same-render window where a native credential
     // write and Change Server could otherwise start concurrently.
+    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
     if (authAttemptInFlightRef.current || !onChangeServer) return;
     authAttemptInFlightRef.current = true;
     setLoading(true);
@@ -242,65 +445,197 @@ export function LoginPage({
     }
   };
 
+  const handleNativeAuthCallbackUrl = async (
+    callbackUrl: string,
+    targetServerUrl: string,
+    attempt: LoginAuthAttempt,
+  ) => {
+    const parsed = new URL(callbackUrl);
+    const cbError = parsed.searchParams.get('error');
+    if (cbError) {
+      if (cbError === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+        setError(t('login.account_pending'));
+      } else if (cbError === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+        setError(t('login.account_disabled'));
+      } else {
+        setError(t(classifyPasskeyError(cbError, 'login.passkey_error')));
+      }
+      return;
+    }
+    const nonce = parsed.searchParams.get('nonce');
+    const key = parsed.searchParams.get('key');
+    const userId = parsed.searchParams.get('userId');
+    const keyId = parsed.searchParams.get('keyId');
+    // Try nonce exchange first (secure path), fall back to legacy direct key
+    let resolved = false;
+    let nonceExchangeFailed = false;
+    if (nonce) {
+      try {
+        const exchanged = await exchangeNonceWithRetry(targetServerUrl, nonce);
+        if (!attempt.isCurrent()) return;
+        await submitNativeCredentials({
+          serverUrl: targetServerUrl,
+          userId: exchanged.userId,
+          apiKey: exchanged.apiKey,
+          keyId: exchanged.keyId,
+        });
+        resolved = true;
+      } catch {
+        // Nonce exchange failed — fall through to legacy key path
+        nonceExchangeFailed = true;
+      }
+    }
+    if (!resolved && key && userId && keyId) {
+      if (!attempt.isCurrent()) return;
+      await submitNativeCredentials({
+        serverUrl: targetServerUrl,
+        userId,
+        apiKey: key,
+        keyId,
+      });
+      resolved = true;
+    }
+    if (!resolved) {
+      setError(t(nonceExchangeFailed || !nonce ? 'login.nonce_exchange_failed' : 'login.passkey_error'));
+    }
+  };
+
+  const coldCallbackOriginCheckedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isNative() || !serverUrl) return;
+    const serverCheck = validateNativePasskeyServerUrl(serverUrl);
+    if (!serverCheck.valid) return;
+    const normalizedOrigin = new URL(serverUrl).origin;
+    if (coldCallbackOriginCheckedRef.current === normalizedOrigin) return;
+    coldCallbackOriginCheckedRef.current = normalizedOrigin;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const AuthSession = (await import('../plugins/auth-session.js')).default;
+        if (typeof AuthSession.consumePendingCallback !== 'function') return;
+        const res = await AuthSession.consumePendingCallback({ host: 'auth' });
+        const pending = res?.callback ?? null;
+        if (cancelled || !pending?.url) return;
+        if (pending.serverOrigin && pending.serverOrigin !== normalizedOrigin) {
+          return;
+        }
+        const attempt = startAuthAttempt();
+        if (!attempt) return;
+        setLoading(true);
+        setError(null);
+        try {
+          await handleNativeAuthCallbackUrl(pending.url, serverUrl, attempt);
+        } catch (err: unknown) {
+          if (!attempt.isCurrent()) return;
+          if (!isNativeAuthSheetCancellation(err)) {
+            setError(t(classifyPasskeyError(err, 'login.passkey_error')));
+          }
+        } finally {
+          attempt.finish();
+          if (attempt.isCurrent()) setLoading(false);
+        }
+      } catch {
+        // Cold-launch recovery is best-effort and unavailable on iOS/web.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverUrl]);
+
   // Native: open ASWebAuthenticationSession → server page auto-triggers passkey →
   // redirect to imcodes://auth?key=...&userId=...&keyId=... → session auto-closes.
   // Works with ANY server domain — no hardcoding.
   const handleNativeAuth = async (action?: string) => {
-    if (!serverUrl) return;
+    const serverCheck = validateNativePasskeyServerUrl(serverUrl);
+    if (!serverCheck.valid) {
+      setError(t(serverCheck.key));
+      return;
+    }
+    const targetServerUrl = serverUrl!;
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
     setError(null);
     try {
       const AuthSession = (await import('../plugins/auth-session.js')).default;
-      let url = `${serverUrl}/api/auth/passkey/native?callback=${encodeURIComponent('imcodes://auth')}&_t=${Date.now()}`;
+      let url = `${targetServerUrl}/api/auth/passkey/native?callback=${encodeURIComponent('imcodes://auth')}&_t=${Date.now()}`;
       if (action) url += `&action=${action}`;
-      const result = await AuthSession.start({ url, callbackScheme: 'imcodes' });
+      const result = await AuthSession.start({ url, callbackScheme: 'imcodes', prefersEphemeral: false });
       if (!attempt.isCurrent()) return;
-      const parsed = new URL(result.url);
-      const nonce = parsed.searchParams.get('nonce');
-      const key = parsed.searchParams.get('key');
-      const userId = parsed.searchParams.get('userId');
-      const keyId = parsed.searchParams.get('keyId');
-      // Try nonce exchange first (secure path), fall back to legacy direct key
-      let resolved = false;
-      if (nonce) {
-        try {
-          const exchanged = await exchangeNonceWithRetry(serverUrl, nonce);
-          if (!attempt.isCurrent()) return;
-          const { configureApiKey } = await import('../api.js');
-          const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-          await storeAuthKey(exchanged.apiKey, serverUrl);
-          if (!attempt.isCurrent()) return;
-          configureApiKey(exchanged.apiKey);
-          await storeAuthKeyId(exchanged.keyId, serverUrl);
-          if (!attempt.isCurrent()) return;
-          onLoginSuccess?.(exchanged.userId, serverUrl);
-          resolved = true;
-        } catch {
-          // Nonce exchange failed — fall through to legacy key path
+      await handleNativeAuthCallbackUrl(result.url, targetServerUrl, attempt);
+    } catch (err: unknown) {
+      if (!attempt.isCurrent()) return;
+      if (!isNativeAuthSheetCancellation(err)) {
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
+      }
+    } finally {
+      attempt.finish();
+      if (attempt.isCurrent()) setLoading(false);
+    }
+  };
+
+  const handleDesktopPasskeyAuth = async (
+    pcAuth: PcAppAuthBridge,
+    action: 'login' | 'register',
+  ) => {
+    if (!pcAuth.startPasskeyAuth) return;
+    const attempt = startAuthAttempt();
+    if (!attempt) return;
+    desktopPasskeyInFlightRef.current = true;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await pcAuth.startPasskeyAuth(
+        action === 'register'
+          ? {
+              action: 'register',
+              displayName: displayName.trim(),
+              ...(deviceName.trim() ? { deviceName: deviceName.trim() } : {}),
+            }
+          : { action: 'login' },
+      );
+      if (!attempt.isCurrent()) return;
+      if (!res?.ok || !res.nonce) {
+        const errCode = typeof res?.error === 'string' ? res.error : '';
+        if (errCode === 'cancelled' || errCode.toLowerCase().includes('cancel')) {
+          return;
         }
+        if (errCode === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+          setError(t('login.account_pending'));
+        } else if (errCode === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+          setError(t('login.account_disabled'));
+        } else if (errCode === 'wrong_passkey') {
+          setError(t('login.passkey_not_found'));
+        } else {
+          setError(t(classifyPasskeyError(errCode, 'login.passkey_error')));
+        }
+        return;
       }
-      if (!resolved && key && userId && keyId) {
-        if (!attempt.isCurrent()) return;
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        await storeAuthKey(key, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(key);
-        await storeAuthKeyId(keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
-        onLoginSuccess?.(userId, serverUrl);
-        resolved = true;
-      }
-      if (!resolved) setError(t('login.nonce_exchange_failed'));
+      await passkeyDesktopExchange(res.nonce);
+      if (!attempt.isCurrent()) return;
+      completeWebLogin();
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('cancel')) {
+      if (msg.toLowerCase().includes('cancel')) return;
+      const { code, apiError } = extractAuthErrorDetails(err);
+      if (
+        code === AUTH_ERROR_CODES.ACCOUNT_PENDING
+        || code === AUTH_ERROR_CODES.ACCOUNT_DISABLED
+        || code === AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH
+        || code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS
+        || (apiError && (apiError.status >= 500 || apiError.status === 0))
+      ) {
+        setError(authErrorMessage(err));
+      } else if (code === 'invalid_or_expired_nonce') {
         setError(t('login.nonce_exchange_failed'));
+      } else {
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
+      desktopPasskeyInFlightRef.current = false;
       attempt.finish();
       if (attempt.isCurrent()) setLoading(false);
     }
@@ -308,54 +643,97 @@ export function LoginPage({
 
   const handlePasskeyLogin = async () => {
     if (isNative()) return handleNativeAuth();
+    const pcAuth = getPcAppAuthBridge();
+    if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'login');
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
     setError(null);
+    clearPasskeySlowWatchdog(true);
     try {
       const beginRes = await passkeyLoginBegin();
       const { challengeId, ...options } = beginRes;
+      if (!attempt.isCurrent()) return;
+      pendingPasskeyRef.current = { attempt };
+      setPasskeyPromptPending(true);
+      startPasskeySlowWatchdog(attempt);
       const authResponse = await startAuthentication(options as never);
+      if (!attempt.isCurrent()) return;
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
+      clearPasskeySlowWatchdog(true, attempt);
+      setPasskeyPromptPending(false);
       await passkeyLoginComplete(challengeId, authResponse);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('NotAllowedError') || msg.toLowerCase().includes('not allowed')) {
-        setError(t('login.passkey_not_found'));
-      } else if (!msg.toLowerCase().includes('cancel')) {
-        setError(t('login.passkey_error'));
+      const { code } = extractAuthErrorDetails(err);
+      if (code === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+        setError(t('login.account_pending'));
+      } else if (code === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+        setError(t('login.account_disabled'));
+      } else {
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
+      const stillCurrent = attempt.isCurrent();
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      if (stillCurrent) {
+        clearPasskeySlowWatchdog(true, attempt);
+        setPasskeyPromptPending(false);
+        setLoading(false);
+      }
     }
   };
 
   const handlePasskeyRegister = async () => {
     if (isNative()) return handleNativeAuth('register');
     if (!displayName.trim()) return;
+    const pcAuth = getPcAppAuthBridge();
+    if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'register');
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
     setError(null);
+    clearPasskeySlowWatchdog(true);
     try {
       const beginRes = await passkeyRegisterBegin(displayName.trim());
       const { challengeId, ...options } = beginRes;
+      if (!attempt.isCurrent()) return;
+      pendingPasskeyRef.current = { attempt };
+      setPasskeyPromptPending(true);
+      startPasskeySlowWatchdog(attempt);
       const regResponse = await startRegistration(options as never);
+      if (!attempt.isCurrent()) return;
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
+      clearPasskeySlowWatchdog(true, attempt);
+      setPasskeyPromptPending(false);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('cancel')) {
-        setError(t('login.passkey_error'));
-      }
+      setError(t(classifyPasskeyError(err, 'login.passkey_error')));
     } finally {
+      const stillCurrent = attempt.isCurrent();
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      if (stillCurrent) {
+        clearPasskeySlowWatchdog(true, attempt);
+        setPasskeyPromptPending(false);
+        setLoading(false);
+      }
     }
   };
 
@@ -369,24 +747,27 @@ export function LoginPage({
       const native = isNative();
       const res = await passwordLogin(username.trim(), password, native);
       if (!attempt.isCurrent()) return;
-      // On any success path (including forced password change) we persist the
-      // remember preference so flipping it OFF clears the storage even if the
-      // user never re-types their password. Always pass the credentials that
-      // just succeeded — `password` is still the original (pre-change) value
-      // when `passwordMustChange` is true; the change flow re-saves below.
-      persistRememberedCredentials(rememberPassword, username.trim(), password);
-      if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        await storeAuthKey(res.apiKey, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(res.apiKey);
-        await storeAuthKeyId(res.keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, username.trim(), password);
+      }
+      if (native && serverUrl && res.passwordMustChange && !res.apiKey && res.accessToken) {
+        setPendingNativeAccessToken(res.accessToken);
+        setPendingNativeCredentials(null);
+        setMode('change_password');
+      } else if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
+        setPendingNativeAccessToken(null);
         if (res.passwordMustChange) {
+          setPendingNativeCredentials({ apiKey: res.apiKey, keyId: res.keyId, userId: res.userId });
           setMode('change_password');
         } else {
-          onLoginSuccess?.(res.userId, serverUrl!);
+          setPendingNativeCredentials(null);
+          await submitNativeCredentials({
+            serverUrl,
+            userId: res.userId,
+            apiKey: res.apiKey,
+            keyId: res.keyId,
+            username: username.trim() || null,
+          });
         }
       } else if (res.passwordMustChange) {
         setMode('change_password');
@@ -402,8 +783,44 @@ export function LoginPage({
     }
   };
 
+  const handleSendEmailCode = async (purpose: typeof EMAIL_AUTH_PURPOSE.REGISTER | typeof EMAIL_AUTH_PURPOSE.PASSWORD_RESET) => {
+    if (!isValidEmail(email)) {
+      setError(t('login.invalid_email'));
+      return;
+    }
+    setEmailSending(true);
+    setError(null);
+    setResetSuccessMsg(null);
+    try {
+      await sendEmailVerificationCode({
+        email: email.trim(),
+        purpose,
+        lang: i18n?.language,
+      });
+      setResendCooldown(EMAIL_OTP_RESEND_COOLDOWN_SECONDS);
+    } catch (err: unknown) {
+      setError(authErrorMessage(err));
+    } finally {
+      setEmailSending(false);
+    }
+  };
+
   const handlePasswordRegister = async () => {
     if (!username.trim() || !password) return;
+    if (emailAuthEnabled) {
+      if (!email.trim()) {
+        setError(t('login.email_required'));
+        return;
+      }
+      if (!isValidEmail(email)) {
+        setError(t('login.invalid_email'));
+        return;
+      }
+      if (!isValidEmailOtp(emailCode)) {
+        setError(t('login.email_code_required'));
+        return;
+      }
+    }
     if (password !== confirmPassword) {
       setError(t('login.passwords_mismatch'));
       return;
@@ -419,7 +836,14 @@ export function LoginPage({
     setError(null);
     try {
       const native = isNative();
-      const res = await passwordRegister(username.trim(), password, displayName.trim() || undefined, native);
+      const res = await passwordRegister(
+        username.trim(),
+        password,
+        displayName.trim() || undefined,
+        native,
+        emailAuthEnabled ? email.trim() : undefined,
+        emailAuthEnabled ? emailCode.trim() : undefined,
+      );
       if (!attempt.isCurrent()) return;
       if (res.pending) {
         setMode('buttons');
@@ -427,14 +851,14 @@ export function LoginPage({
         return;
       }
       if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        await storeAuthKey(res.apiKey, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(res.apiKey);
-        await storeAuthKeyId(res.keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
-        onLoginSuccess?.(res.userId, serverUrl!);
+        await submitNativeCredentials({
+          serverUrl,
+          userId: res.userId,
+          apiKey: res.apiKey,
+          keyId: res.keyId,
+          username: username.trim() || null,
+          displayName: displayName.trim() || null,
+        });
       } else {
         completeWebLogin({ markSessionNotStuck: true });
       }
@@ -459,6 +883,51 @@ export function LoginPage({
     }
   };
 
+  const handleResetPasswordWithEmail = async () => {
+    if (!isValidEmail(email)) {
+      setError(t('login.invalid_email'));
+      return;
+    }
+    if (!isValidEmailOtp(emailCode)) {
+      setError(t('login.email_code_required'));
+      return;
+    }
+    if (!newPassword || newPassword !== confirmPassword) {
+      setError(t('login.passwords_mismatch'));
+      return;
+    }
+    const complexity = validatePasswordComplexity(newPassword);
+    if (!complexity.valid) {
+      setError(t(`login.${complexity.errorKey}`));
+      return;
+    }
+    const attempt = startAuthAttempt();
+    if (!attempt) return;
+    setLoading(true);
+    setError(null);
+    setResetSuccessMsg(null);
+    try {
+      await passwordResetWithEmail(email.trim(), emailCode.trim(), newPassword);
+      if (!attempt.isCurrent()) return;
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, email.trim(), newPassword);
+      }
+      setUsername(email.trim());
+      setPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setEmailCode('');
+      setResetSuccessMsg(t('login.password_reset_success'));
+      setMode('password');
+    } catch (err: unknown) {
+      if (!attempt.isCurrent()) return;
+      setError(authErrorMessage(err));
+    } finally {
+      attempt.finish();
+      if (attempt.isCurrent()) setLoading(false);
+    }
+  };
+
   const handleChangePassword = async () => {
     if (!newPassword || newPassword !== confirmPassword) {
       setError(t('login.passwords_mismatch'));
@@ -474,21 +943,65 @@ export function LoginPage({
     setLoading(true);
     setError(null);
     try {
-      await passwordChange(password, newPassword);
+      const native = isNative();
+      const res = await passwordChange(password, newPassword, {
+        ...(native ? { native: true } : {}),
+        ...(native && pendingNativeAccessToken ? { accessToken: pendingNativeAccessToken, expectedUserId: null } : {}),
+        ...(native && !pendingNativeAccessToken && pendingNativeCredentials
+          ? { accessToken: pendingNativeCredentials.apiKey, expectedUserId: pendingNativeCredentials.userId }
+          : {}),
+      });
       if (!attempt.isCurrent()) return;
-      // The persisted password is now stale — refresh storage with the new
-      // value (or wipe it if the user has unticked remember in the meantime).
-      persistRememberedCredentials(rememberPassword, username.trim(), newPassword);
-      if (isNative() && serverUrl) {
-        // API key was already stored during login — just proceed
-        const { getAuthKey } = await import('../biometric-auth.js');
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, username.trim(), newPassword);
+      }
+      if (native && serverUrl) {
+        const { apiFetch } = await import('../api.js');
+        const resolvedApiKey = res?.apiKey ?? pendingNativeCredentials?.apiKey ?? null;
+        const resolvedKeyId = res?.keyId ?? pendingNativeCredentials?.keyId ?? null;
+        const resolvedUserId = res?.userId ?? pendingNativeCredentials?.userId ?? null;
+        if (resolvedApiKey && resolvedKeyId && resolvedUserId) {
+          setPendingNativeAccessToken(null);
+          setPendingNativeCredentials(null);
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+            bearerToken: resolvedApiKey,
+            expectedUserId: resolvedUserId,
+            skipAuthExpired: true,
+          });
+          if (!attempt.isCurrent()) return;
+          await submitNativeCredentials({
+            serverUrl,
+            userId: me.id,
+            apiKey: resolvedApiKey,
+            keyId: resolvedKeyId,
+            username: username.trim() || null,
+            r2RelayEnabled: me.r2RelayEnabled === true,
+          });
+          return;
+        }
+        // Fallback when key was already stored during login (standalone legacy path)
+        const { getAuthKey, getAuthKeyId } = await import('../biometric-auth.js');
         const key = await getAuthKey(serverUrl);
         if (key) {
-          // Re-resolve userId from /me endpoint
-          const { apiFetch } = await import('../api.js');
-          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+            bearerToken: key,
+            expectedUserId: null,
+            skipAuthExpired: true,
+          });
           if (!attempt.isCurrent()) return;
-          onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
+          const fallbackKeyId = await getAuthKeyId(serverUrl);
+          if (onCommitNativeLogin && fallbackKeyId) {
+            await onCommitNativeLogin({
+              serverUrl,
+              userId: me.id,
+              apiKey: key,
+              keyId: fallbackKeyId,
+              username: username.trim() || null,
+              r2RelayEnabled: me.r2RelayEnabled === true,
+            }, activeLoginAttemptRef.current ?? undefined);
+          } else {
+            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
+          }
           return;
         }
       }
@@ -506,27 +1019,132 @@ export function LoginPage({
     <div class="login-page">
       <div class="login-card">
         <div class="login-brand">
-          <img
-            class="login-brand-logo"
-            src="/imcodes-brand-logo.png"
-            alt=""
-            aria-hidden="true"
-            draggable={false}
-          />
+          <div class="login-brand-logo-wrap">
+            <svg
+              class="login-brand-pro-crown"
+              viewBox="0 0 32 22"
+              fill="none"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path
+                d="M5.5 16.5L3.2 7l6.8 4.4L16 3.8l6 7.6L28.8 7l-2.3 9.5H5.5Z"
+                fill="#f5c451"
+                stroke="#fde68a"
+                stroke-width="1.2"
+                stroke-linejoin="round"
+              />
+              <rect x="6" y="17.8" width="20" height="2.4" rx="1.2" fill="#fbbf24" />
+              <circle cx="3.2" cy="6.4" r="1.3" fill="#fef3c7" />
+              <circle cx="16" cy="3.1" r="1.6" fill="#fef3c7" />
+              <circle cx="28.8" cy="6.4" r="1.3" fill="#fef3c7" />
+            </svg>
+            <img
+              class="login-brand-logo"
+              src="/imcodes-brand-logo.png"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+            />
+          </div>
           <h1>IM.codes</h1>
           <p class="login-subtitle">
-            {t('login.subtitle')}
+            {addAccountMode ? t('account.add_account_subtitle') : t('login.subtitle')}
           </p>
         </div>
 
-        {error && (
-          <div style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
-            {error}
+        {addAccountMode && onCancelAddAccount && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+            <button
+              type="button"
+              class="btn btn-ghost"
+              data-testid="add-account-cancel-btn"
+              onClick={onCancelAddAccount}
+              disabled={loading}
+              style={{ fontSize: 13 }}
+            >
+              {t('common.cancel')}
+            </button>
+          </div>
+        )}
+
+        {!addAccountMode && savedAccounts.length > 0 && onQuickSwitchAccount && (
+          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)' }}>
+            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('account.saved_accounts_signin')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {savedAccounts.map((acc) => (
+                <button
+                  key={acc.userId}
+                  type="button"
+                  class="btn btn-secondary"
+                  data-testid={`quick-switch-${acc.userId}`}
+                  disabled={loading}
+                  onClick={() => { void onQuickSwitchAccount(acc.userId); }}
+                  style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}
+                >
+                  <span>{acc.displayName?.trim() || acc.username?.trim() || acc.userId}</span>
+                  {acc.enterprise?.enterpriseName && (
+                    <span style={{ fontSize: 11, color: '#94a3b8' }}>{acc.enterprise.enterpriseName}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {(error || quickSwitchError) && (
+          <div role="alert" style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+            {error || quickSwitchError}
+          </div>
+        )}
+        {passkeySlowNotice && (
+          <div
+            role="status"
+            data-testid="passkey-slow-prompt-notice"
+            style={{ color: '#fbbf24', marginBottom: 16, textAlign: 'center', fontSize: 13, lineHeight: 1.5 }}
+          >
+            <div>{passkeySlowNotice}</div>
+            {passkeyPromptPending && (
+              <button
+                type="button"
+                class="btn btn-ghost"
+                data-testid="passkey-cancel-pending"
+                style={{ marginTop: 8, fontSize: 13, padding: '6px 12px', textDecoration: 'underline' }}
+                onClick={() => cancelPendingPasskeyCeremony({ nextMode: mode === 'register' ? 'buttons' : 'password' })}
+              >
+                {mode === 'register' ? t('common.cancel') : t('login.password_signin')}
+              </button>
+            )}
+          </div>
+        )}
+        {resetSuccessMsg && (
+          <div style={{ color: '#4ade80', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+            {resetSuccessMsg}
           </div>
         )}
 
         {mode === 'buttons' && (
           <>
+            {webPasskeyUnavailableReason && (
+              <div
+                role="status"
+                data-testid="passkey-unavailable-notice"
+                style={{
+                  color: '#fbbf24',
+                  background: 'rgba(251, 191, 36, 0.08)',
+                  border: '1px solid rgba(251, 191, 36, 0.25)',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  marginBottom: 14,
+                  fontSize: 13,
+                  lineHeight: 1.5,
+                  textAlign: 'center',
+                }}
+              >
+                {t(webPasskeyUnavailableReason)}
+              </div>
+            )}
+
             {passkeySupported && (
               <>
                 <button
@@ -545,8 +1163,12 @@ export function LoginPage({
                 <button
                   class="btn btn-secondary"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 16 }}
-                  onClick={() => { setMode('register'); setError(null); }}
-                  disabled={loading}
+                  onClick={() => {
+                    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
+                    setMode('register');
+                    setError(null);
+                  }}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   {t('login.passkey_create')}
                 </button>
@@ -565,7 +1187,7 @@ export function LoginPage({
                   class="btn btn-ghost"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                   onClick={handleGithub}
-                  disabled={loading}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                     <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/>
@@ -577,7 +1199,7 @@ export function LoginPage({
                   class="btn btn-ghost"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                   onClick={handleGoogle}
-                  disabled={loading}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                     <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
@@ -593,7 +1215,14 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
-              onClick={() => { setMode('password'); setError(null); }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'password' });
+                } else {
+                  setMode('password');
+                  setError(null);
+                }
+              }}
             >
               {t('login.password_signin')}
             </button>
@@ -606,9 +1235,12 @@ export function LoginPage({
               class="input"
               style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
               type="text"
-              placeholder={t('login.username_placeholder')}
+              placeholder={emailAuthEnabled ? t('login.username_or_email_placeholder') : t('login.username_placeholder')}
               value={username}
-              onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                userEditedCredentialsRef.current = true;
+                setUsername((e.target as HTMLInputElement).value);
+              }}
               autoFocus
             />
             <input
@@ -617,35 +1249,58 @@ export function LoginPage({
               type="password"
               placeholder={t('login.password_placeholder')}
               value={password}
-              onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                userEditedCredentialsRef.current = true;
+                setPassword((e.target as HTMLInputElement).value);
+              }}
               onKeyDown={(e) => e.key === 'Enter' && handlePasswordLogin()}
             />
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                marginBottom: 16,
-                color: '#94a3b8',
-                fontSize: 13,
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={rememberPassword}
-                onChange={(e) => {
-                  const next = (e.target as HTMLInputElement).checked;
-                  setRememberPassword(next);
-                  // Persist the toggle immediately so unchecking wipes saved
-                  // creds even if the user never completes a login attempt.
-                  persistRememberedCredentials(next, username.trim(), password);
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 16 }}>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  color: '#94a3b8',
+                  fontSize: 13,
+                  cursor: 'pointer',
+                  userSelect: 'none',
                 }}
-                style={{ cursor: 'pointer' }}
-              />
-              {t('login.remember_password')}
-            </label>
+              >
+                <input
+                  type="checkbox"
+                  checked={rememberPassword}
+                  onChange={(e) => {
+                    const next = (e.target as HTMLInputElement).checked;
+                    setRememberPassword(next);
+                    if (!multiAccountIsolationActive) {
+                      // Persist the toggle immediately so unchecking wipes saved
+                      // creds even if the user never completes a login attempt.
+                      persistRememberedCredentials(next, username.trim(), password);
+                    }
+                  }}
+                  style={{ cursor: 'pointer' }}
+                />
+                {t('login.remember_password')}
+              </label>
+              {emailAuthEnabled && (
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', color: '#60a5fa', fontSize: 13, cursor: 'pointer', padding: 0 }}
+                  onClick={() => {
+                    setMode('forgot_password');
+                    setError(null);
+                    setResetSuccessMsg(null);
+                    setEmailCode('');
+                    setNewPassword('');
+                    setConfirmPassword('');
+                  }}
+                  disabled={loading}
+                >
+                  {t('login.forgot_password')}
+                </button>
+              )}
+            </div>
             <button
               class="btn btn-primary"
               style={{ width: '100%', marginBottom: 10 }}
@@ -657,7 +1312,14 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%', marginBottom: 10 }}
-              onClick={() => { setMode('password_register'); setError(null); setPassword(''); setConfirmPassword(''); }}
+              onClick={() => {
+                setMode('password_register');
+                setError(null);
+                setResetSuccessMsg(null);
+                setPassword('');
+                setConfirmPassword('');
+                setEmailCode('');
+              }}
               disabled={loading}
             >
               {t('login.password_register')}
@@ -665,7 +1327,7 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
-              onClick={() => { setMode('buttons'); setError(null); }}
+              onClick={() => { setMode('buttons'); setError(null); setResetSuccessMsg(null); }}
               disabled={loading}
             >
               {t('common.cancel')}
@@ -676,7 +1338,7 @@ export function LoginPage({
         {mode === 'password_register' && (
           <>
             <p style={{ color: '#94a3b8', fontSize: 13, marginBottom: 16 }}>
-              {t('login.password_register_hint')}
+              {emailAuthEnabled ? t('login.password_register_email_hint') : t('login.password_register_hint')}
             </p>
             <input
               class="input"
@@ -697,6 +1359,39 @@ export function LoginPage({
               onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
               maxLength={32}
             />
+            {emailAuthEnabled && (
+              <>
+                <input
+                  class="input"
+                  style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
+                  type="email"
+                  placeholder={t('login.email_placeholder')}
+                  value={email}
+                  onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                />
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <input
+                    class="input"
+                    style={{ flex: 1, minWidth: 0, boxSizing: 'border-box' }}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder={t('login.email_code_placeholder')}
+                    value={emailCode}
+                    onInput={(e) => setEmailCode((e.target as HTMLInputElement).value)}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                    onClick={() => handleSendEmailCode(EMAIL_AUTH_PURPOSE.REGISTER)}
+                    disabled={emailSending || resendCooldown > 0 || !email.trim()}
+                  >
+                    {resendCooldown > 0 ? t('login.resend_email_code', { seconds: resendCooldown }) : t('login.send_email_code')}
+                  </button>
+                </div>
+              </>
+            )}
             <input
               class="input"
               style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
@@ -718,9 +1413,86 @@ export function LoginPage({
               class="btn btn-primary"
               style={{ width: '100%', marginBottom: 10 }}
               onClick={handlePasswordRegister}
-              disabled={loading || !username.trim() || !password || !confirmPassword}
+              disabled={
+                loading
+                || !username.trim()
+                || !password
+                || !confirmPassword
+                || (emailAuthEnabled && (!email.trim() || !isValidEmailOtp(emailCode)))
+              }
             >
               {loading ? t('common.loading') : t('login.password_register_btn')}
+            </button>
+            <button
+              class="btn btn-ghost"
+              style={{ width: '100%' }}
+              onClick={() => { setMode('password'); setError(null); }}
+              disabled={loading}
+            >
+              {t('common.cancel')}
+            </button>
+          </>
+        )}
+
+        {mode === 'forgot_password' && (
+          <>
+            <p style={{ color: '#94a3b8', fontSize: 13, marginBottom: 16 }}>
+              {t('login.forgot_password_hint')}
+            </p>
+            <input
+              class="input"
+              style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
+              type="email"
+              placeholder={t('login.email_placeholder')}
+              value={email}
+              onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+              autoFocus
+            />
+            <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+              <input
+                class="input"
+                style={{ flex: 1, minWidth: 0, boxSizing: 'border-box' }}
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder={t('login.email_code_placeholder')}
+                value={emailCode}
+                onInput={(e) => setEmailCode((e.target as HTMLInputElement).value)}
+              />
+              <button
+                type="button"
+                class="btn btn-secondary"
+                style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                onClick={() => handleSendEmailCode(EMAIL_AUTH_PURPOSE.PASSWORD_RESET)}
+                disabled={emailSending || resendCooldown > 0 || !email.trim()}
+              >
+                {resendCooldown > 0 ? t('login.resend_email_code', { seconds: resendCooldown }) : t('login.send_email_code')}
+              </button>
+            </div>
+            <input
+              class="input"
+              style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
+              type="password"
+              placeholder={t('login.new_password_placeholder')}
+              value={newPassword}
+              onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
+            />
+            <input
+              class="input"
+              style={{ width: '100%', marginBottom: 16, boxSizing: 'border-box' }}
+              type="password"
+              placeholder={t('login.confirm_password_placeholder')}
+              value={confirmPassword}
+              onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleResetPasswordWithEmail()}
+            />
+            <button
+              class="btn btn-primary"
+              style={{ width: '100%', marginBottom: 10 }}
+              onClick={handleResetPasswordWithEmail}
+              disabled={loading || !email.trim() || !isValidEmailOtp(emailCode) || !newPassword || !confirmPassword}
+            >
+              {loading ? t('common.loading') : t('login.reset_password_btn')}
             </button>
             <button
               class="btn btn-ghost"
@@ -802,8 +1574,15 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
-              onClick={() => { setMode('buttons'); setError(null); }}
-              disabled={loading}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'buttons' });
+                } else {
+                  setMode('buttons');
+                  setError(null);
+                }
+              }}
+              disabled={loading && !passkeyPromptPending}
             >
               {t('common.cancel')}
             </button>
@@ -817,7 +1596,7 @@ export function LoginPage({
           <button
             style={{ background: 'none', border: 'none', color: '#64748b', fontSize: 12, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
             onClick={handleChangeServerClick}
-            disabled={loading}
+            disabled={loading && !passkeyPromptPending}
           >
             {t('serverSetup.changeServer')}
           </button>

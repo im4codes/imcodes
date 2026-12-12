@@ -1,0 +1,7365 @@
+use crate::config::{now_epoch_ms, EdgeConfig};
+use crate::enrollment::ControlledNodeCredential;
+use crate::extension::{LocalRemoteDesktopStatusSnapshot, RemoteDesktopBridge};
+use crate::remote_desktop::artifact::{
+    discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
+    verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
+};
+#[cfg(target_os = "linux")]
+use crate::remote_desktop::linux_desktop::ensure_linux_desktop_if_needed_cancellable;
+use crate::remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
+#[cfg(not(target_os = "windows"))]
+use crate::remote_desktop::ipc::{
+    clear_macos_unlock_secret, read_macos_unlock_secret, store_macos_unlock_secret,
+    MACOS_UNLOCK_SECRET_DIR,
+};
+use crate::remote_desktop::ipc::{
+    make_terminal_message, protocol_error_terminal, PlatformWorkerLauncher,
+    RemoteDesktopWorkerCore, WorkerEvent, WorkerLauncher, WorkerSessionHandle,
+    DEFAULT_DISCONNECT_GRACE_MS, DEFAULT_OFFER_ANSWER_TIMEOUT_MS, DEFAULT_PREPARE_READY_TIMEOUT_MS,
+};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED;
+#[cfg(target_os = "windows")]
+use crate::remote_desktop::{
+    validate_daemon_message, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
+};
+use crate::remote_desktop::{
+    is_remote_desktop_feature_enabled, validate_auto_unlock_command, validate_daemon_command,
+    validate_node_authority_context, ControlledNodeAutoUnlockCommand, NodeAuthorityContextUpdate,
+    CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED,
+    CONTROLLED_NODE_AUTO_UNLOCK_MSG, CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
+    CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+    REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY, REMOTE_DESKTOP_ACCESS_STATE_FILE,
+    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+    REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+    REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
+    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
+    REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
+    REMOTE_DESKTOP_INSTALL_STATE_FAILED, REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
+    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
+    REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
+    REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+    REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
+    REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED,
+    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE, REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
+    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, WORKER_REFRESH_PHASE_DEFERRED,
+    WORKER_REFRESH_PHASE_FAILED, WORKER_REFRESH_PHASE_STARTED, WORKER_REFRESH_PHASE_SUCCEEDED,
+};
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::{Duration, Instant};
+use uuid::Uuid;
+
+struct QueuedSessionItem {
+    cmd: Value,
+    has_prepare_reservation: bool,
+    origin_epoch: u64,
+    origin_auth_rx: watch::Receiver<bool>,
+    origin_out_tx: mpsc::UnboundedSender<Value>,
+}
+
+#[derive(Default)]
+struct FenceState {
+    prepare_counts: HashMap<String, usize>,
+    active_sessions: HashSet<String>,
+    pending_cleanups: HashSet<u64>,
+    revoking_cleanup: bool,
+    sidecar_commit_active: bool,
+    node_upgrade_commit_active: bool,
+}
+
+impl FenceState {
+    fn is_upgrade_blocked(&self) -> bool {
+        !self.prepare_counts.is_empty()
+            || !self.active_sessions.is_empty()
+            || !self.pending_cleanups.is_empty()
+            || self.revoking_cleanup
+            || self.sidecar_commit_active
+    }
+
+    fn is_completely_idle(&self) -> bool {
+        !self.is_upgrade_blocked() && !self.node_upgrade_commit_active
+    }
+}
+
+struct OutboundBinding {
+    epoch: u64,
+    tx: mpsc::UnboundedSender<Value>,
+    auth_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeAuthorityContext {
+    pub authoritative_host_id: String,
+    pub daemon_generation: Option<u64>,
+    pub generation_replacements: u64,
+}
+
+#[derive(Clone)]
+pub struct EdgeRemoteDesktopBridge {
+    inner: Arc<BridgeInner>,
+}
+
+struct BridgeInner {
+    cfg: EdgeConfig,
+    cred: Arc<Mutex<ControlledNodeCredential>>,
+    feature_enabled: bool,
+    override_exe: Option<PathBuf>,
+    capabilities: StdMutex<Vec<String>>,
+    installed_version: Mutex<Option<String>>,
+    installable: StdMutex<bool>,
+    has_runnable_worker: AtomicBool,
+    launcher: Arc<dyn WorkerLauncher>,
+    has_platform_launcher: bool,
+    core: Mutex<RemoteDesktopWorkerCore>,
+    worker_handle: Mutex<Option<WorkerSessionHandle>>,
+    worker_nonce: Mutex<Option<String>>,
+    start_lock: Mutex<()>,
+    conn_gen_seq: AtomicU64,
+    last_prepare_worker_gen: AtomicU64,
+    auth_epoch: AtomicU64,
+    shutting_down: AtomicBool,
+    upgrade_grace_timeout: Duration,
+    upgrade_force_timeout: Duration,
+    fence: StdMutex<FenceState>,
+    install_in_flight: AtomicBool,
+    session_queues: StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedSessionItem>>>,
+    outbound: StdMutex<Option<OutboundBinding>>,
+    node_context: StdMutex<NodeAuthorityContext>,
+    cap_version_tx: watch::Sender<u64>,
+    cap_version_rx: watch::Receiver<u64>,
+    fence_clear_tx: watch::Sender<u64>,
+    fence_clear_rx: watch::Receiver<u64>,
+    access_paused: AtomicBool,
+    pause_mutation_lock: Mutex<()>,
+}
+
+impl EdgeRemoteDesktopBridge {
+    pub fn new(cfg: EdgeConfig, cred: Arc<Mutex<ControlledNodeCredential>>) -> Self {
+        let feature_enabled = is_remote_desktop_feature_enabled();
+        let override_exe = std::env::var("IMCODES_REMOTE_DESKTOP_WORKER_EXE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let state = discover_installed_worker_state(
+            &cfg.state_dir,
+            feature_enabled,
+            override_exe.as_deref(),
+        );
+        let caps_shared = Arc::new(StdMutex::new(state.capabilities.clone()));
+        let caps_read = Arc::clone(&caps_shared);
+        let sd_verify = cfg.state_dir.clone();
+        let ov_verify = override_exe.clone();
+        let launch_verifier = Arc::new(move || {
+            verify_worker_executable_for_launch(&sd_verify, feature_enabled, ov_verify.as_deref())
+        });
+        let platform_launcher = Arc::new(PlatformWorkerLauncher::new(
+            cfg.state_dir.clone(),
+            launch_verifier,
+            Arc::new(move || caps_read.lock().unwrap().clone()),
+        ));
+        let has_worker = state.executable_path.is_some();
+
+        Self::with_components(
+            cfg,
+            cred,
+            feature_enabled,
+            override_exe,
+            state.capabilities,
+            state.installed_version,
+            state.installable,
+            has_worker,
+            platform_launcher,
+            true,
+            Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_test_launcher(
+        cfg: EdgeConfig,
+        cred: Arc<Mutex<ControlledNodeCredential>>,
+        feature_enabled: bool,
+        has_runnable_worker: bool,
+        launcher: Arc<dyn WorkerLauncher>,
+        prepare_timeout: Duration,
+        offer_timeout: Duration,
+        disconnect_grace: Duration,
+    ) -> Self {
+        let initial_caps = if feature_enabled {
+            launcher.runtime_capabilities()
+        } else {
+            Vec::new()
+        };
+        Self::with_components(
+            cfg,
+            cred,
+            feature_enabled,
+            None,
+            initial_caps,
+            None,
+            false,
+            has_runnable_worker,
+            launcher,
+            false,
+            prepare_timeout,
+            offer_timeout,
+            disconnect_grace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_components(
+        cfg: EdgeConfig,
+        cred: Arc<Mutex<ControlledNodeCredential>>,
+        feature_enabled: bool,
+        override_exe: Option<PathBuf>,
+        initial_caps: Vec<String>,
+        installed_version: Option<String>,
+        installable: bool,
+        has_runnable_worker: bool,
+        launcher: Arc<dyn WorkerLauncher>,
+        has_platform_launcher: bool,
+        prepare_timeout: Duration,
+        offer_timeout: Duration,
+        disconnect_grace: Duration,
+    ) -> Self {
+        let (cap_version_tx, cap_version_rx) = watch::channel(0u64);
+        let (fence_clear_tx, fence_clear_rx) = watch::channel(0u64);
+        let initial_paused = load_access_paused(&cfg.state_dir);
+        let bridge = Self {
+            inner: Arc::new(BridgeInner {
+                cfg,
+                cred,
+                feature_enabled,
+                override_exe,
+                capabilities: StdMutex::new(initial_caps),
+                installed_version: Mutex::new(installed_version),
+                installable: StdMutex::new(installable),
+                has_runnable_worker: AtomicBool::new(has_runnable_worker),
+                launcher,
+                has_platform_launcher,
+                core: Mutex::new(RemoteDesktopWorkerCore::new(
+                    prepare_timeout,
+                    offer_timeout,
+                    disconnect_grace,
+                )),
+                worker_handle: Mutex::new(None),
+                worker_nonce: Mutex::new(None),
+                start_lock: Mutex::new(()),
+                conn_gen_seq: AtomicU64::new(0),
+                last_prepare_worker_gen: AtomicU64::new(0),
+                auth_epoch: AtomicU64::new(0),
+                shutting_down: AtomicBool::new(false),
+                upgrade_grace_timeout: Duration::from_millis(250),
+                upgrade_force_timeout: Duration::from_millis(1500),
+                fence: StdMutex::new(FenceState::default()),
+                install_in_flight: AtomicBool::new(false),
+                session_queues: StdMutex::new(HashMap::new()),
+                outbound: StdMutex::new(None),
+                node_context: StdMutex::new(NodeAuthorityContext::default()),
+                cap_version_tx,
+                cap_version_rx,
+                fence_clear_tx,
+                fence_clear_rx,
+                access_paused: AtomicBool::new(initial_paused),
+                pause_mutation_lock: Mutex::new(()),
+            }),
+        };
+        bridge.spawn_watchdog_loop();
+        bridge
+    }
+
+    fn spawn_watchdog_loop(&self) {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(200));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if inner.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let now = Instant::now();
+                let (expired_watchdogs, expired_grace) = {
+                    let mut core = inner.core.lock().await;
+                    let w = core.collect_expired_watchdogs(now);
+                    let g = core.check_disconnect_grace_expired(now);
+                    (w, g)
+                };
+                if expired_watchdogs.is_empty() && expired_grace.is_empty() {
+                    continue;
+                }
+                if !expired_watchdogs.is_empty() {
+                    for item in &expired_watchdogs {
+                        #[cfg(target_os = "windows")]
+                        log_windows_worker_diag(
+                            &inner,
+                            "terminal",
+                            diag_terminal(
+                                Some(item.connection_generation),
+                                Some(&item.session_id),
+                                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                                Some("watchdog_timeout"),
+                            ),
+                        );
+                        send_current_outbound(&inner, item.terminal.clone());
+                    }
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner,
+                        None,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    )
+                    .await;
+                    continue;
+                }
+                if !expired_grace.is_empty() {
+                    for t in expired_grace {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let sid = t.get("sessionId").and_then(|v| v.as_str());
+                            log_windows_worker_diag(
+                                &inner,
+                                "terminal",
+                                diag_terminal(
+                                    None,
+                                    sid,
+                                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                                    Some("disconnect_grace_expired"),
+                                ),
+                            );
+                        }
+                        send_current_outbound(&inner, t);
+                    }
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner,
+                        None,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn try_acquire_commit_fence_sync(&self) -> bool {
+        try_acquire_sidecar_commit(&self.inner)
+    }
+
+    #[cfg(test)]
+    pub fn release_commit_fence(&self) {
+        release_sidecar_commit(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub async fn update_test_capabilities(&self, new_caps: Vec<String>, has_runnable_worker: bool) {
+        self.inner
+            .has_runnable_worker
+            .store(has_runnable_worker, Ordering::Release);
+        let mut cur = self.inner.capabilities.lock().unwrap();
+        if *cur != new_caps {
+            *cur = new_caps;
+            let next = *self.inner.cap_version_tx.borrow() + 1;
+            let _ = self.inner.cap_version_tx.send(next);
+        }
+    }
+
+    pub async fn terminate_all_sessions(&self, reason: &str) {
+        let _start_guard = self.inner.start_lock.lock().await;
+        self.inner.session_queues.lock().unwrap().clear();
+        cleanup_worker_generation_and_fail_sessions(&self.inner, None, reason).await;
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        {
+            let mut outbound = self.inner.outbound.lock().unwrap();
+            self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
+            *outbound = None;
+        }
+        clear_node_context(&self.inner);
+        self.terminate_all_sessions(REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED)
+            .await;
+    }
+
+    pub async fn shutdown_for_upgrade_checked(&self) -> Result<(), String> {
+        let _start_guard = self.inner.start_lock.lock().await;
+        self.inner.session_queues.lock().unwrap().clear();
+        let cleaned = cleanup_worker_generation_and_fail_sessions_checked(
+            &self.inner,
+            None,
+            REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
+            true,
+        )
+        .await;
+        let pending_left = !self.inner.fence.lock().unwrap().pending_cleanups.is_empty();
+        if !cleaned || pending_left {
+            return Err("rd_worker_shutdown_timeout".to_string());
+        }
+        self.inner.shutting_down.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn cancel_upgrade_shutdown_impl(&self) {
+        if self.inner.shutting_down.swap(false, Ordering::AcqRel) {
+            self.spawn_watchdog_loop();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn node_authority_context(&self) -> NodeAuthorityContext {
+        self.inner.node_context.lock().unwrap().clone()
+    }
+
+    fn handle_node_context(&self, payload: &Value, origin_epoch: u64) {
+        let Ok(update) = validate_node_authority_context(payload) else {
+            return;
+        };
+        let mut ctx = self.inner.node_context.lock().unwrap();
+        if origin_epoch == 0
+            || self.inner.shutting_down.load(Ordering::Acquire)
+            || self.inner.auth_epoch.load(Ordering::Acquire) != origin_epoch
+        {
+            return;
+        }
+        match update {
+            NodeAuthorityContextUpdate::Unavailable { daemon_generation } => {
+                let replaced = !ctx.authoritative_host_id.is_empty()
+                    || ctx.daemon_generation != Some(daemon_generation);
+                ctx.authoritative_host_id.clear();
+                ctx.daemon_generation = Some(daemon_generation);
+                if replaced {
+                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                }
+            }
+            NodeAuthorityContextUpdate::Current {
+                host_id,
+                daemon_generation,
+            } => {
+                let replaced = ctx.authoritative_host_id != host_id
+                    || ctx.daemon_generation != Some(daemon_generation);
+                ctx.authoritative_host_id = host_id;
+                ctx.daemon_generation = Some(daemon_generation);
+                if replaced {
+                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn handle_auto_unlock(
+        &self,
+        payload: &Value,
+        origin_epoch: u64,
+        auth_rx: watch::Receiver<bool>,
+        out_tx: mpsc::UnboundedSender<Value>,
+    ) {
+        let Some(cmd) = validate_auto_unlock_command(payload) else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let auto_unlock_capable = inner.feature_enabled
+            && inner
+                .capabilities
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY);
+        tokio::spawn(async move {
+            let (request_id, is_set, secret_opt) = match cmd {
+                ControlledNodeAutoUnlockCommand::Set { request_id, secret } => {
+                    (request_id, true, Some(secret))
+                }
+                ControlledNodeAutoUnlockCommand::Clear { request_id } => (request_id, false, None),
+            };
+            let (ok, configured, error): (bool, bool, Option<&'static str>) = if !auto_unlock_capable
+            {
+                (
+                    false,
+                    false,
+                    Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                )
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let unlock_dir = inner.cfg.state_dir.join(MACOS_UNLOCK_SECRET_DIR);
+                    let res = tokio::task::spawn_blocking(move || {
+                        let ok = match secret_opt {
+                            Some(mut secret) => {
+                                let stored = store_macos_unlock_secret(&unlock_dir, &secret);
+                                // Best-effort in-place wipe of secret string bytes before drop.
+                                unsafe {
+                                    for b in secret.as_bytes_mut() {
+                                        std::ptr::write_volatile(b, 0);
+                                    }
+                                }
+                                stored
+                            }
+                            None => clear_macos_unlock_secret(&unlock_dir),
+                        };
+                        let configured = if ok {
+                            is_set
+                        } else {
+                            read_macos_unlock_secret(&unlock_dir, false).0
+                        };
+                        (ok, configured)
+                    })
+                    .await;
+                    match res {
+                        Ok((true, configured)) => (true, configured, None),
+                        Ok((false, configured)) => (
+                            false,
+                            configured,
+                            Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                        ),
+                        Err(_) => (
+                            false,
+                            false,
+                            Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                        ),
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let exe_res = verify_worker_executable_for_launch(
+                        &inner.cfg.state_dir,
+                        inner.feature_enabled,
+                        inner.override_exe.as_deref(),
+                    );
+                    match exe_res {
+                        Err(_) => {
+                            let _ = secret_opt;
+                            (
+                                false,
+                                false,
+                                Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                            )
+                        }
+                        Ok(exe) => {
+                            use std::process::Stdio;
+                            use tokio::io::AsyncWriteExt;
+                            let mode_flag = if is_set {
+                                "--set-unlock-secret"
+                            } else {
+                                "--clear-unlock-secret"
+                            };
+                            let mut ok = false;
+                            if let Ok(mut child) = tokio::process::Command::new(&exe)
+                                .arg(mode_flag)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    if let Some(mut secret) = secret_opt {
+                                        let _ = stdin.write_all(secret.as_bytes()).await;
+                                        unsafe {
+                                            for b in secret.as_bytes_mut() {
+                                                std::ptr::write_volatile(b, 0);
+                                            }
+                                        }
+                                    }
+                                    let _ = stdin.shutdown().await;
+                                }
+                                if let Ok(status) = child.wait().await {
+                                    ok = status.success();
+                                }
+                            }
+                            let configured = if ok {
+                                is_set
+                            } else {
+                                tokio::process::Command::new(&exe)
+                                    .arg("--unlock-secret-state")
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status()
+                                    .await
+                                    .is_ok_and(|s| s.success())
+                            };
+                            if ok {
+                                (true, configured, None)
+                            } else {
+                                (
+                                    false,
+                                    configured,
+                                    Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                                )
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let _ = (is_set, secret_opt);
+                    let _ = (
+                        &clear_macos_unlock_secret,
+                        &read_macos_unlock_secret,
+                        &store_macos_unlock_secret,
+                        MACOS_UNLOCK_SECRET_DIR,
+                    );
+                    (
+                        false,
+                        false,
+                        Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                    )
+                }
+            };
+            let mut reply = json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
+                "requestId": request_id,
+                "ok": ok,
+                "configured": configured,
+            });
+            if let Some(err) = error {
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("error".to_string(), json!(err));
+                }
+            }
+            send_to_origin_if_active(&inner, origin_epoch, &auth_rx, &out_tx, reply);
+        });
+    }
+
+    #[cfg(test)]
+    pub async fn set_upgrade_shutdown_timeouts_for_test(
+        &mut self,
+        grace: Duration,
+        force: Duration,
+    ) {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.upgrade_grace_timeout = grace;
+            inner.upgrade_force_timeout = force;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_paused(&self) -> bool {
+        self.inner.access_paused.load(Ordering::Acquire)
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let _guard = self.inner.pause_mutation_lock.lock().await;
+        if paused {
+            pause_and_stop_all_locked(&self.inner).await;
+            persist_access_paused(&self.inner.cfg.state_dir, true)?;
+        } else {
+            persist_access_paused(&self.inner.cfg.state_dir, false)?;
+            resume_access_locked(&self.inner).await;
+        }
+        let next = *self.inner.cap_version_tx.borrow() + 1;
+        let _ = self.inner.cap_version_tx.send(next);
+        Ok(())
+    }
+
+    pub async fn stop_all(&self) -> Result<(), String> {
+        stop_all_locked(&self.inner).await;
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, public_id: &str) -> Result<bool, String> {
+        let cmd = {
+            self.inner
+                .core
+                .lock()
+                .await
+                .find_stop_command_for_public_id(public_id)
+        };
+        let Some(pair) = cmd else {
+            return Ok(false);
+        };
+        stop_sessions_list(&self.inner, vec![pair]).await;
+        Ok(true)
+    }
+
+    pub async fn status_snapshot(&self) -> LocalRemoteDesktopStatusSnapshot {
+        let core = self.inner.core.lock().await;
+        LocalRemoteDesktopStatusSnapshot {
+            paused: self.inner.access_paused.load(Ordering::Acquire),
+            connections: core.active_connections_snapshot(),
+            traffic: core.traffic_snapshot(),
+        }
+    }
+}
+
+fn load_access_paused(state_dir: &Path) -> bool {
+    let path = state_dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return true;
+        }
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return true;
+    };
+    if val.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return true;
+    }
+    val.get("paused").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn persist_access_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("access_state_mkdir_failed: {e}"))?;
+    let path = state_dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+    let mut rand_suffix = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rand_suffix);
+    let temp = state_dir.join(format!(
+        "{REMOTE_DESKTOP_ACCESS_STATE_FILE}.tmp-{}-{}",
+        std::process::id(),
+        hex::encode(rand_suffix)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&temp)
+            .map_err(|e| format!("access_state_open_failed: {e}"))?;
+        let payload = serde_json::to_vec(&json!({ "version": 1, "paused": paused }))
+            .map_err(|e| format!("access_state_serialize_failed: {e}"))?;
+        file.write_all(&payload)
+            .map_err(|e| format!("access_state_write_failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("access_state_sync_failed: {e}"))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("access_state_chmod_failed: {e}"))?;
+        }
+        std::fs::rename(&temp, &path)
+            .map_err(|e| format!("access_state_rename_failed: {e}"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res
+}
+
+fn stop_commands_in_core_locked(
+    inner: &Arc<BridgeInner>,
+    core: &mut RemoteDesktopWorkerCore,
+    handle_opt: &Option<WorkerSessionHandle>,
+    commands: Vec<(String, Value)>,
+) {
+    let now = Instant::now();
+    for (sid, stop_cmd) in commands {
+        let conn_gen = handle_opt
+            .as_ref()
+            .map(|h| h.connection_generation)
+            .unwrap_or(0);
+        let worker_pid = handle_opt.as_ref().and_then(|h| h.worker_pid);
+        match (
+            handle_opt.as_ref(),
+            core.track_command(&stop_cmd, conn_gen, worker_pid, now),
+        ) {
+            (Some(handle), Ok(outbound_cmd)) => {
+                if handle.send(outbound_cmd).is_err() {
+                    if let Some(term) = core.force_remove_session(&sid) {
+                        send_current_outbound(inner, term);
+                    }
+                }
+            }
+            _ => {
+                if let Some(term) = core.force_remove_session(&sid) {
+                    send_current_outbound(inner, term);
+                }
+            }
+        }
+    }
+    sync_fence_active_sessions(inner, core);
+}
+
+async fn pause_and_stop_all_locked(inner: &Arc<BridgeInner>) {
+    // Consistent short-lock order: worker_handle -> core.
+    let wh = inner.worker_handle.lock().await;
+    let handle_opt = wh.as_ref().filter(|h| !h.is_closed()).cloned();
+    let mut core = inner.core.lock().await;
+    inner.access_paused.store(true, Ordering::SeqCst);
+    let commands = core.all_stop_commands();
+    stop_commands_in_core_locked(inner, &mut core, &handle_opt, commands);
+    if let Some(ref handle) = handle_opt {
+        let _ = handle.send(json!({
+            "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+            "paused": true,
+        }));
+    }
+}
+
+async fn resume_access_locked(inner: &Arc<BridgeInner>) {
+    // Consistent short-lock order: worker_handle -> core.
+    let wh = inner.worker_handle.lock().await;
+    let handle_opt = wh.as_ref().filter(|h| !h.is_closed()).cloned();
+    let _core = inner.core.lock().await;
+    inner.access_paused.store(false, Ordering::SeqCst);
+    if let Some(ref handle) = handle_opt {
+        let _ = handle.send(json!({
+            "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+            "paused": false,
+        }));
+    }
+}
+
+async fn stop_all_locked(inner: &Arc<BridgeInner>) {
+    let handle_opt = {
+        let guard = inner.worker_handle.lock().await;
+        guard.as_ref().filter(|h| !h.is_closed()).cloned()
+    };
+    let mut core = inner.core.lock().await;
+    let commands = core.all_stop_commands();
+    stop_commands_in_core_locked(inner, &mut core, &handle_opt, commands);
+}
+
+async fn stop_sessions_list(inner: &Arc<BridgeInner>, commands: Vec<(String, Value)>) {
+    if commands.is_empty() {
+        return;
+    }
+    let handle_opt = {
+        let guard = inner.worker_handle.lock().await;
+        guard.as_ref().filter(|h| !h.is_closed()).cloned()
+    };
+    let mut core = inner.core.lock().await;
+    stop_commands_in_core_locked(inner, &mut core, &handle_opt, commands);
+}
+
+fn is_origin_active(
+    inner: &BridgeInner,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+) -> bool {
+    !inner.shutting_down.load(Ordering::Acquire)
+        && origin_epoch != 0
+        && inner.auth_epoch.load(Ordering::Acquire) == origin_epoch
+        && *origin_auth_rx.borrow()
+}
+
+fn send_to_origin_if_active(
+    inner: &BridgeInner,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    origin_tx: &mpsc::UnboundedSender<Value>,
+    msg: Value,
+) {
+    if is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        let _ = origin_tx.send(msg);
+    }
+}
+
+fn send_current_outbound(inner: &BridgeInner, msg: Value) {
+    if inner.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let guard = inner.outbound.lock().unwrap();
+    if let Some(ref b) = *guard {
+        if inner.auth_epoch.load(Ordering::Acquire) == b.epoch && *b.auth_rx.borrow() {
+            let _ = b.tx.send(msg);
+        }
+    }
+}
+
+fn notify_fence_if_idle(inner: &BridgeInner, state: &FenceState) {
+    if state.is_completely_idle() {
+        let next = *inner.fence_clear_tx.borrow() + 1;
+        let _ = inner.fence_clear_tx.send(next);
+    }
+}
+
+fn clear_node_context(inner: &BridgeInner) {
+    let mut ctx = inner.node_context.lock().unwrap();
+    ctx.authoritative_host_id.clear();
+    ctx.daemon_generation = None;
+}
+
+fn try_enter_prepare(inner: &BridgeInner, session_id: &str) -> bool {
+    let mut state = inner.fence.lock().unwrap();
+    if state.sidecar_commit_active || state.node_upgrade_commit_active {
+        return false;
+    }
+    *state
+        .prepare_counts
+        .entry(session_id.to_string())
+        .or_insert(0) += 1;
+    true
+}
+
+fn release_prepare_reservation(inner: &BridgeInner, session_id: &str) {
+    let mut state = inner.fence.lock().unwrap();
+    if let Some(cnt) = state.prepare_counts.get_mut(session_id) {
+        if *cnt <= 1 {
+            state.prepare_counts.remove(session_id);
+        } else {
+            *cnt -= 1;
+        }
+        notify_fence_if_idle(inner, &state);
+    }
+}
+
+fn promote_prepare_to_active_synced(
+    inner: &BridgeInner,
+    session_id: &str,
+    core: &RemoteDesktopWorkerCore,
+) -> bool {
+    let mut state = inner.fence.lock().unwrap();
+    if let Some(cnt) = state.prepare_counts.get_mut(session_id) {
+        if *cnt <= 1 {
+            state.prepare_counts.remove(session_id);
+        } else {
+            *cnt -= 1;
+        }
+    }
+    state.active_sessions = core.active_session_ids();
+    notify_fence_if_idle(inner, &state);
+    !(state.sidecar_commit_active || state.node_upgrade_commit_active)
+}
+
+fn sync_fence_active_sessions(inner: &BridgeInner, core: &RemoteDesktopWorkerCore) {
+    let mut state = inner.fence.lock().unwrap();
+    state.active_sessions = core.active_session_ids();
+    notify_fence_if_idle(inner, &state);
+}
+
+async fn finalize_taken_worker_cleanup(
+    inner: &Arc<BridgeInner>,
+    mut handle: WorkerSessionHandle,
+    upgrade_teardown: bool,
+) -> bool {
+    let gen_id = handle.connection_generation;
+    handle.close_outbound();
+    terminate_worker_handle(&handle);
+    let grace = if upgrade_teardown {
+        inner.upgrade_grace_timeout
+    } else {
+        Duration::from_millis(250)
+    };
+    if handle.wait_fully_closed(grace).await {
+        let mut state = inner.fence.lock().unwrap();
+        state.pending_cleanups.remove(&gen_id);
+        notify_fence_if_idle(inner, &state);
+        return true;
+    }
+
+    if upgrade_teardown || inner.shutting_down.load(Ordering::Acquire) {
+        force_terminate_worker_handle(&handle);
+        if handle.wait_fully_closed(inner.upgrade_force_timeout).await {
+            let mut state = inner.fence.lock().unwrap();
+            state.pending_cleanups.remove(&gen_id);
+            notify_fence_if_idle(inner, &state);
+            return true;
+        }
+        // Keep `gen_id` inside `pending_cleanups` so upgrade fencing stays dirty until
+        // the stubborn worker actually confirms closed & exited; if senders drop unconfirmed,
+        // keep `pending_cleanups` dirty instead of assuming exit!
+        let inner_wait = Arc::clone(inner);
+        tokio::spawn(async move {
+            if handle.wait_fully_closed_unbounded().await {
+                let mut state = inner_wait.fence.lock().unwrap();
+                state.pending_cleanups.remove(&gen_id);
+                notify_fence_if_idle(&inner_wait, &state);
+            }
+        });
+        return false;
+    }
+
+    let inner_wait = Arc::clone(inner);
+    tokio::spawn(async move {
+        if handle.wait_fully_closed_unbounded().await {
+            let mut state = inner_wait.fence.lock().unwrap();
+            state.pending_cleanups.remove(&gen_id);
+            notify_fence_if_idle(&inner_wait, &state);
+        }
+    });
+    true
+}
+
+async fn cleanup_worker_generation_and_fail_sessions(
+    inner: &Arc<BridgeInner>,
+    expected_gen: Option<u64>,
+    reason: &str,
+) {
+    let _ = cleanup_worker_generation_and_fail_sessions_checked(inner, expected_gen, reason, false)
+        .await;
+}
+
+async fn cleanup_worker_generation_and_fail_sessions_checked(
+    inner: &Arc<BridgeInner>,
+    expected_gen: Option<u64>,
+    reason: &str,
+    upgrade_teardown: bool,
+) -> bool {
+    let taken_handle = {
+        let mut wh = inner.worker_handle.lock().await;
+        let handle = match expected_gen {
+            Some(g) => match wh.as_ref() {
+                Some(h) if h.connection_generation == g => wh.take(),
+                _ => None,
+            },
+            None => wh.take(),
+        };
+        if let Some(ref h) = handle {
+            let mut state = inner.fence.lock().unwrap();
+            state.pending_cleanups.insert(h.connection_generation);
+        }
+        handle
+    };
+
+    let terminals = {
+        let mut core = inner.core.lock().await;
+        let terms = match expected_gen {
+            Some(g) => core.fail_sessions_for_generation(g, reason),
+            None => core.fail_all_sessions(reason),
+        };
+        if expected_gen.is_none() || taken_handle.is_some() || !terms.is_empty() {
+            let mut state = inner.fence.lock().unwrap();
+            state.active_sessions = core.active_session_ids();
+            if expected_gen.is_none() {
+                state.revoking_cleanup = false;
+            }
+            notify_fence_if_idle(inner, &state);
+        }
+        terms
+    };
+
+    let term_gen = expected_gen.or_else(|| taken_handle.as_ref().map(|h| h.connection_generation));
+    emit_failed_generation_terminals(inner, term_gen, reason, terminals);
+
+    if let Some(handle) = taken_handle {
+        finalize_taken_worker_cleanup(inner, handle, upgrade_teardown).await
+    } else {
+        true
+    }
+}
+
+fn emit_failed_generation_terminals(
+    inner: &Arc<BridgeInner>,
+    term_gen: Option<u64>,
+    reason: &str,
+    terminals: Vec<Value>,
+) {
+    for t in terminals {
+        #[cfg(target_os = "windows")]
+        {
+            let sid = t.get("sessionId").and_then(|v| v.as_str());
+            let treasons = t
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(reason);
+            log_windows_worker_diag(
+                inner,
+                "terminal",
+                diag_terminal(term_gen, sid, treasons, None),
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (term_gen, reason);
+        send_current_outbound(inner, t);
+    }
+}
+
+fn try_acquire_sidecar_commit(inner: &BridgeInner) -> bool {
+    let mut state = inner.fence.lock().unwrap();
+    if !state.is_completely_idle() {
+        return false;
+    }
+    state.sidecar_commit_active = true;
+    true
+}
+
+fn release_sidecar_commit(inner: &BridgeInner) {
+    let mut state = inner.fence.lock().unwrap();
+    state.sidecar_commit_active = false;
+    notify_fence_if_idle(inner, &state);
+}
+
+fn refresh_local_worker_state_inner(inner: &BridgeInner) {
+    if !inner.has_platform_launcher {
+        return;
+    }
+    let state = discover_installed_worker_state(
+        &inner.cfg.state_dir,
+        inner.feature_enabled,
+        inner.override_exe.as_deref(),
+    );
+    inner
+        .has_runnable_worker
+        .store(state.executable_path.is_some(), Ordering::Release);
+    *inner.installable.lock().unwrap() = state.installable;
+    let mut cur = inner.capabilities.lock().unwrap();
+    if *cur != state.capabilities {
+        *cur = state.capabilities;
+        let next = *inner.cap_version_tx.borrow() + 1;
+        let _ = inner.cap_version_tx.send(next);
+    }
+}
+
+const SESSION_QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn enqueue_session_command_sync(inner: &Arc<BridgeInner>, sid: String, item: QueuedSessionItem) {
+    enqueue_session_command_with_timeout(inner, sid, item, SESSION_QUEUE_IDLE_TIMEOUT);
+}
+
+fn enqueue_session_command_with_timeout(
+    inner: &Arc<BridgeInner>,
+    sid: String,
+    item: QueuedSessionItem,
+    idle_timeout: Duration,
+) {
+    let mut map = inner.session_queues.lock().unwrap();
+    let item_to_send = if let Some(tx) = map.get(&sid) {
+        match tx.send(item) {
+            Ok(()) => return,
+            Err(mpsc::error::SendError(returned)) => returned,
+        }
+    } else {
+        item
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<QueuedSessionItem>();
+    let _ = tx.send(item_to_send);
+    let tx_self = tx.clone();
+    let sid_worker = sid.clone();
+    map.insert(sid, tx);
+    drop(map);
+    let inner_loop = Arc::clone(inner);
+    tokio::spawn(async move {
+        loop {
+            let next_item = match tokio::time::timeout(idle_timeout, rx.recv()).await {
+                Ok(Some(it)) => it,
+                Ok(None) => {
+                    let mut map = inner_loop.session_queues.lock().unwrap();
+                    if map
+                        .get(&sid_worker)
+                        .is_some_and(|cur| cur.same_channel(&tx_self))
+                    {
+                        map.remove(&sid_worker);
+                    }
+                    break;
+                }
+                Err(_) => {
+                    let mut map = inner_loop.session_queues.lock().unwrap();
+                    match rx.try_recv() {
+                        Ok(it) => it,
+                        Err(mpsc::error::TryRecvError::Empty)
+                        | Err(mpsc::error::TryRecvError::Disconnected) => {
+                            if map
+                                .get(&sid_worker)
+                                .is_some_and(|cur| cur.same_channel(&tx_self))
+                            {
+                                map.remove(&sid_worker);
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            process_session_command(&inner_loop, next_item).await;
+        }
+    });
+}
+
+fn terminate_worker_handle(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    if let Some(ref identity) = handle.worker_identity {
+        let _ = crate::remote_desktop::ipc::signal_verified_unix_process(identity, libc::SIGTERM);
+        return;
+    }
+    if let Some(pid) = handle.worker_pid {
+        terminate_pid(pid);
+    }
+}
+
+fn force_terminate_worker_handle(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    if let Some(ref identity) = handle.worker_identity {
+        let _ = crate::remote_desktop::ipc::signal_verified_unix_process(identity, libc::SIGKILL);
+        return;
+    }
+    if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+        force_terminate_pid(pid);
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn force_terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+async fn wait_for_origin_revoked(
+    inner: &BridgeInner,
+    origin_epoch: u64,
+    origin_auth_rx: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
+            return;
+        }
+        tokio::select! {
+            _ = origin_auth_rx.changed() => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn truncate_diag_token(raw: &str) -> String {
+    raw.chars()
+        .take(128)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn classify_worker_error_reason(err: &str) -> &'static str {
+    match err {
+        "session_revoked" => "session_revoked",
+        "session_locked" => "session_locked",
+        "protected_desktop" => "protected_desktop",
+        "worker_recycle_timeout" => "worker_recycle_timeout",
+        "worker_cleanup_pending" => "worker_cleanup_pending",
+        "worker_handle_closed" => "worker_handle_closed",
+        "worker_pipe_closed" => "worker_pipe_closed",
+        "hello_timeout" => "hello_timeout",
+        "commit_in_progress" => "commit_in_progress",
+        "access_paused" => "access_paused",
+        "watchdog_timeout" => "watchdog_timeout",
+        "disconnect_grace_expired" => "disconnect_grace_expired",
+        "idle_prepare" => "idle_prepare",
+        "unknown_session" => "unknown_session",
+        "capability_mismatch" => "capability_mismatch",
+        "invalid_state" => "invalid_state",
+        "duplicate_prepare" => "duplicate_prepare",
+        "worker_start_failed" => "worker_start_failed",
+        "worker_send_failed" => "worker_send_failed",
+        _ => "worker_error",
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn classify_terminal_reason(reason: &str) -> &'static str {
+    match reason {
+        "stopped_by_controller" => "stopped_by_controller",
+        "session_stopped" => "session_stopped",
+        "worker_failed" => "worker_failed",
+        "capability_unavailable" => "capability_unavailable",
+        "protected_desktop" => "protected_desktop",
+        "daemon_replaced" => "daemon_replaced",
+        "authority_revoked" => "authority_revoked",
+        "offer_answer_timeout" => "offer_answer_timeout",
+        "prepare_ready_timeout" => "prepare_ready_timeout",
+        "disconnect_grace_expired" => "disconnect_grace_expired",
+        "peer_failed" => "peer_failed",
+        "protocol_error" => "protocol_error",
+        "user_cancelled" => "user_cancelled",
+        "idle_timeout" => "idle_timeout",
+        _ => "terminal_other",
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_worker_recycled(conn_gen: u64, reason: &'static str) -> Value {
+    json!({
+        "connectionGeneration": conn_gen,
+        "reason": reason,
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_prepare_sent(conn_gen: u64, session_id: &str) -> Value {
+    json!({
+        "connectionGeneration": conn_gen,
+        "sessionId": truncate_diag_token(session_id),
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_worker_answer(conn_gen: u64, session_id: &str) -> Value {
+    json!({
+        "connectionGeneration": conn_gen,
+        "sessionId": truncate_diag_token(session_id),
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_terminal(
+    conn_gen: Option<u64>,
+    session_id: Option<&str>,
+    terminal_reason: &str,
+    reason: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(g) = conn_gen {
+        obj.insert("connectionGeneration".to_string(), json!(g));
+    }
+    if let Some(sid) = session_id {
+        if !sid.is_empty() {
+            obj.insert("sessionId".to_string(), json!(truncate_diag_token(sid)));
+        }
+    }
+    obj.insert(
+        "terminalReason".to_string(),
+        json!(classify_terminal_reason(terminal_reason)),
+    );
+    if let Some(r) = reason {
+        obj.insert("reason".to_string(), json!(classify_worker_error_reason(r)));
+    }
+    Value::Object(obj)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_validation_rejected(
+    conn_gen: Option<u64>,
+    direction: &'static str,
+    msg_type: Option<&str>,
+    reason: &'static str,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(g) = conn_gen {
+        obj.insert("connectionGeneration".to_string(), json!(g));
+    }
+    obj.insert("direction".to_string(), json!(direction));
+    if let Some(mt) = msg_type {
+        obj.insert(
+            "msgType".to_string(),
+            json!(crate::remote_desktop::sanitize_remote_desktop_log_type(mt)),
+        );
+    }
+    obj.insert("reason".to_string(), json!(reason));
+    Value::Object(obj)
+}
+
+#[cfg(target_os = "windows")]
+fn log_windows_worker_diag(inner: &BridgeInner, event: &str, details: Value) {
+    crate::remote_desktop::windows_session::append_worker_diagnostic_event(
+        &inner.cfg.state_dir,
+        event,
+        details,
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn log_windows_ignored_worker_line(inner: &BridgeInner, gen_id: u64, line: &str) {
+    match serde_json::from_str::<Value>(line) {
+        Err(_) => {
+            log_windows_worker_diag(
+                inner,
+                "validation_rejected",
+                diag_validation_rejected(Some(gen_id), "worker_message", None, "invalid_json"),
+            );
+        }
+        Ok(val) => {
+            let msg_type = val.get("type").and_then(|v| v.as_str());
+            if msg_type == Some(REMOTE_DESKTOP_TRAFFIC_WORKER_MSG) {
+                return;
+            }
+            let reason = match validate_daemon_message(&val) {
+                Err(r) => r,
+                Ok(()) => "untracked_or_mismatched_session",
+            };
+            log_windows_worker_diag(
+                inner,
+                "validation_rejected",
+                diag_validation_rejected(Some(gen_id), "worker_message", msg_type, reason),
+            );
+        }
+    }
+}
+
+type CommandSendOutcome = Result<bool, Result<String, &'static str>>;
+
+struct PrepareSubmission<'a> {
+    cmd: &'a Value,
+    sid: &'a str,
+    has_prepare_reservation: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_command_under_locks(
+    inner: &Arc<BridgeInner>,
+    core: &mut RemoteDesktopWorkerCore,
+    worker_handle: &WorkerSessionHandle,
+    cmd: &Value,
+    sid: &str,
+    is_prepare: bool,
+    has_prepare_reservation: bool,
+    is_teardown: bool,
+    conn_gen: u64,
+    worker_pid: Option<u32>,
+) -> CommandSendOutcome {
+    if !is_teardown && inner.access_paused.load(Ordering::SeqCst) {
+        Err(Err("access_paused"))
+    } else {
+        match core.track_command(cmd, conn_gen, worker_pid, Instant::now()) {
+            Err(reason) => Err(Err(reason)),
+            Ok(outbound_cmd) => match worker_handle.send(outbound_cmd) {
+                Ok(()) => {
+                    if is_prepare {
+                        inner
+                            .last_prepare_worker_gen
+                            .store(conn_gen, Ordering::Release);
+                    }
+                    if has_prepare_reservation {
+                        Ok(promote_prepare_to_active_synced(inner, sid, core))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Err(send_err) => {
+                    if has_prepare_reservation {
+                        release_prepare_reservation(inner, sid);
+                    }
+                    Err(Ok(send_err))
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+async fn ensure_worker_started(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+) -> Result<(), String> {
+    prepare_or_start_worker_locked(inner, origin_epoch, origin_auth_rx, None)
+        .await
+        .map(|_| ())
+}
+
+async fn prepare_or_start_worker_locked(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    prepare: Option<PrepareSubmission<'_>>,
+) -> Result<Option<(u64, CommandSendOutcome)>, String> {
+    if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        return Err("session_revoked".to_string());
+    }
+    {
+        // Fast path: reuse an active worker or an unused fresh worker atomically under
+        // worker_handle -> core -> fence, linearizing worker selection with PREPARE track/send.
+        let wh = inner.worker_handle.lock().await;
+        if let Some(ref handle) = *wh {
+            if !handle.is_closed() {
+                let mut core = inner.core.lock().await;
+                let cleanups_empty = inner.fence.lock().unwrap().pending_cleanups.is_empty();
+                let is_dirty = inner.last_prepare_worker_gen.load(Ordering::Acquire)
+                    == handle.connection_generation;
+                let has_active = !core.active_session_ids().is_empty();
+                if has_active || (!is_dirty && cleanups_empty) {
+                    if let Some(ref p) = prepare {
+                        let conn_gen = handle.connection_generation;
+                        let worker_pid = handle.worker_pid;
+                        let outcome = send_command_under_locks(
+                            inner,
+                            &mut core,
+                            handle,
+                            p.cmd,
+                            p.sid,
+                            true,
+                            p.has_prepare_reservation,
+                            false,
+                            conn_gen,
+                            worker_pid,
+                        );
+                        return Ok(Some((conn_gen, outcome)));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let _guard = inner.start_lock.lock().await;
+    if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        return Err("session_revoked".to_string());
+    }
+    enum SlowPathHandleCleanup {
+        None,
+        Recycle {
+            handle: WorkerSessionHandle,
+            reason: &'static str,
+            terminals: Vec<Value>,
+        },
+    }
+
+    let handle_cleanup = {
+        let mut wh = inner.worker_handle.lock().await;
+        match wh.as_ref() {
+            Some(handle) if !handle.is_closed() => {
+                let mut core = inner.core.lock().await;
+                let cleanups_empty = inner.fence.lock().unwrap().pending_cleanups.is_empty();
+                let is_dirty = inner.last_prepare_worker_gen.load(Ordering::Acquire)
+                    == handle.connection_generation;
+                let has_active = !core.active_session_ids().is_empty();
+                if has_active || (!is_dirty && cleanups_empty) {
+                    if let Some(ref p) = prepare {
+                        let conn_gen = handle.connection_generation;
+                        let worker_pid = handle.worker_pid;
+                        let outcome = send_command_under_locks(
+                            inner,
+                            &mut core,
+                            handle,
+                            p.cmd,
+                            p.sid,
+                            true,
+                            p.has_prepare_reservation,
+                            false,
+                            conn_gen,
+                            worker_pid,
+                        );
+                        return Ok(Some((conn_gen, outcome)));
+                    }
+                    return Ok(None);
+                }
+                if is_dirty && !has_active {
+                    let taken = wh.take().expect("open worker handle checked");
+                    inner
+                        .fence
+                        .lock()
+                        .unwrap()
+                        .pending_cleanups
+                        .insert(taken.connection_generation);
+                    SlowPathHandleCleanup::Recycle {
+                        handle: taken,
+                        reason: "idle_prepare",
+                        terminals: Vec::new(),
+                    }
+                } else {
+                    SlowPathHandleCleanup::None
+                }
+            }
+            Some(_) => {
+                // IPC is already marked closed while Disconnected cleanup has not yet taken the
+                // handle: fail any sessions still bound to that generation, track pending_cleanups,
+                // and require confirmed process exit before spawning or overwriting worker_handle.
+                let taken = wh.take().expect("closed worker handle checked");
+                let closed_gen = taken.connection_generation;
+                let mut core = inner.core.lock().await;
+                let terminals = core.fail_sessions_for_generation(
+                    closed_gen,
+                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                );
+                {
+                    let mut state = inner.fence.lock().unwrap();
+                    state.pending_cleanups.insert(closed_gen);
+                    state.active_sessions = core.active_session_ids();
+                    notify_fence_if_idle(inner, &state);
+                }
+                SlowPathHandleCleanup::Recycle {
+                    handle: taken,
+                    reason: "closed_handle_cleanup",
+                    terminals,
+                }
+            }
+            None => SlowPathHandleCleanup::None,
+        }
+    };
+    if let SlowPathHandleCleanup::Recycle {
+        handle: old_handle,
+        reason: recycle_reason,
+        terminals,
+    } = handle_cleanup
+    {
+        let recycled_gen = old_handle.connection_generation;
+        if !terminals.is_empty() {
+            emit_failed_generation_terminals(
+                inner,
+                Some(recycled_gen),
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                terminals,
+            );
+        }
+        #[cfg(target_os = "windows")]
+        log_windows_worker_diag(
+            inner,
+            "worker_recycled",
+            diag_worker_recycled(recycled_gen, recycle_reason),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = (recycled_gen, recycle_reason);
+        if !finalize_taken_worker_cleanup(inner, old_handle, true).await {
+            return Err("worker_recycle_timeout".to_string());
+        }
+    }
+    if !inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+        return Err("worker_cleanup_pending".to_string());
+    }
+
+    let gen_id = inner.conn_gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut auth_rx_watch = origin_auth_rx.clone();
+    let started = tokio::select! {
+        _ = wait_for_origin_revoked(inner, origin_epoch, &mut auth_rx_watch) => {
+            Err("session_revoked".to_string())
+        }
+        res = inner.launcher.start_worker(gen_id, event_tx) => res,
+    };
+
+    let (handle, nonce) = match started {
+        Ok(pair) => {
+            if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
+                {
+                    let mut state = inner.fence.lock().unwrap();
+                    state.pending_cleanups.insert(pair.0.connection_generation);
+                }
+                let _ = finalize_taken_worker_cleanup(inner, pair.0, true).await;
+                refresh_local_worker_state_inner(inner);
+                return Err("session_revoked".to_string());
+            }
+            pair
+        }
+        Err(e) => {
+            refresh_local_worker_state_inner(inner);
+            return Err(e);
+        }
+    };
+
+    *inner.worker_nonce.lock().await = nonce;
+    let prep_result = {
+        // Hold worker_handle -> core across initial access_state publish, handle install,
+        // and atomic PREPARE admission (if any) so neither pause nor another PREPARE
+        // can interleave between handle installation and track/send.
+        let mut wh = inner.worker_handle.lock().await;
+        let mut core = inner.core.lock().await;
+        let paused_now = inner.access_paused.load(Ordering::SeqCst);
+        if paused_now {
+            let _ = handle.send(json!({
+                "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+                "paused": true,
+            }));
+        }
+        let conn_gen = handle.connection_generation;
+        let worker_pid = handle.worker_pid;
+        *wh = Some(handle);
+        prepare.as_ref().map(|p| {
+            let h = wh.as_ref().expect("worker handle just installed");
+            (
+                conn_gen,
+                send_command_under_locks(
+                    inner,
+                    &mut core,
+                    h,
+                    p.cmd,
+                    p.sid,
+                    true,
+                    p.has_prepare_reservation,
+                    false,
+                    conn_gen,
+                    worker_pid,
+                ),
+            )
+        })
+    };
+
+    let inner_ev = Arc::clone(inner);
+    tokio::spawn(async move {
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                WorkerEvent::Line(line) => {
+                    let expected_nonce = inner_ev.worker_nonce.lock().await.clone();
+                    let outcome = {
+                        let mut core = inner_ev.core.lock().await;
+                        let out = core.push_inbound_line_for_generation(
+                            &line,
+                            expected_nonce.as_deref(),
+                            Some(gen_id),
+                        );
+                        if let crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(ref msg) = out {
+                            if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
+                                sync_fence_active_sessions(&inner_ev, &core);
+                            }
+                        }
+                        out
+                    };
+                    match outcome {
+                        crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(msg) => {
+                            #[cfg(target_os = "windows")]
+                            {
+                                let ftype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                let fsid = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                                if ftype == REMOTE_DESKTOP_MSG_ANSWER {
+                                    log_windows_worker_diag(
+                                        &inner_ev,
+                                        "answer",
+                                        diag_worker_answer(gen_id, fsid),
+                                    );
+                                } else if ftype == REMOTE_DESKTOP_MSG_TERMINAL {
+                                    let freason =
+                                        msg.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                                    log_windows_worker_diag(
+                                        &inner_ev,
+                                        "terminal",
+                                        diag_terminal(Some(gen_id), Some(fsid), freason, None),
+                                    );
+                                }
+                            }
+                            send_current_outbound(&inner_ev, msg);
+                        }
+                        crate::remote_desktop::ipc::WorkerInboundOutcome::Crash(crash) => {
+                            #[cfg(target_os = "windows")]
+                            crate::remote_desktop::windows_session::append_worker_diagnostic_event(
+                                &inner_ev.cfg.state_dir,
+                                "crash_frame",
+                                serde_json::json!({
+                                    "connectionGeneration": gen_id,
+                                    "workerPid": crash.pid,
+                                    "exceptionCode": crash.exception_code,
+                                    "module": crash.module,
+                                    "moduleOffset": crash.module_offset,
+                                }),
+                            );
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = crash;
+                            cleanup_worker_generation_and_fail_sessions(
+                                &inner_ev,
+                                Some(gen_id),
+                                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                            )
+                            .await;
+                            break;
+                        }
+                        crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore => {
+                            #[cfg(target_os = "windows")]
+                            log_windows_ignored_worker_line(&inner_ev, gen_id, &line);
+                        }
+                    }
+                }
+                WorkerEvent::Disconnected(reason) => {
+                    let term_reason = if reason == "protected_desktop" {
+                        "protected_desktop"
+                    } else {
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+                    };
+                    #[cfg(target_os = "windows")]
+                    crate::remote_desktop::windows_session::append_worker_diagnostic_event(
+                        &inner_ev.cfg.state_dir,
+                        "pipe_close",
+                        serde_json::json!({
+                            "connectionGeneration": gen_id,
+                            "reason": reason,
+                            "terminalReason": term_reason,
+                        }),
+                    );
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner_ev,
+                        Some(gen_id),
+                        term_reason,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(prep_result)
+}
+
+async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionItem) {
+    let cmd = item.cmd;
+    let msg_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let sid = cmd
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let rid = cmd
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cap = cmd
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_teardown = matches!(
+        msg_type,
+        REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL
+    );
+
+    // Originating auth epoch must still be active before processing queued command.
+    if !is_origin_active(inner, item.origin_epoch, &item.origin_auth_rx) {
+        if item.has_prepare_reservation {
+            release_prepare_reservation(inner, &sid);
+        }
+        return;
+    }
+
+    if !inner.feature_enabled || !inner.has_runnable_worker.load(Ordering::Acquire) {
+        if item.has_prepare_reservation {
+            release_prepare_reservation(inner, &sid);
+        }
+        if !is_teardown {
+            #[cfg(target_os = "windows")]
+            log_windows_worker_diag(
+                inner,
+                "terminal",
+                diag_terminal(
+                    None,
+                    Some(&sid),
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    None,
+                ),
+            );
+            send_to_origin_if_active(
+                inner,
+                item.origin_epoch,
+                &item.origin_auth_rx,
+                &item.origin_out_tx,
+                make_terminal_message(
+                    &rid,
+                    &sid,
+                    &cap,
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    None,
+                ),
+            );
+        }
+        return;
+    }
+
+    if msg_type == REMOTE_DESKTOP_MSG_PREPARE && inner.access_paused.load(Ordering::Acquire) {
+        if item.has_prepare_reservation {
+            release_prepare_reservation(inner, &sid);
+        }
+        #[cfg(target_os = "windows")]
+        log_windows_worker_diag(
+            inner,
+            "terminal",
+            diag_terminal(
+                None,
+                Some(&sid),
+                REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                Some("access_paused"),
+            ),
+        );
+        send_to_origin_if_active(
+            inner,
+            item.origin_epoch,
+            &item.origin_auth_rx,
+            &item.origin_out_tx,
+            make_terminal_message(
+                &rid,
+                &sid,
+                &cap,
+                REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                Some("access_paused"),
+            ),
+        );
+        return;
+    }
+
+    let (conn_gen, send_outcome) = if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
+        match prepare_or_start_worker_locked(
+            inner,
+            item.origin_epoch,
+            &item.origin_auth_rx,
+            Some(PrepareSubmission {
+                cmd: &cmd,
+                sid: &sid,
+                has_prepare_reservation: item.has_prepare_reservation,
+            }),
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                if item.has_prepare_reservation {
+                    release_prepare_reservation(inner, &sid);
+                }
+                return;
+            }
+            Err(err) => {
+                if item.has_prepare_reservation {
+                    release_prepare_reservation(inner, &sid);
+                }
+                if err != "session_revoked" {
+                    #[cfg(target_os = "windows")]
+                    log_windows_worker_diag(
+                        inner,
+                        "terminal",
+                        diag_terminal(None, Some(&sid), REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, Some(&err)),
+                    );
+                    send_to_origin_if_active(
+                        inner,
+                        item.origin_epoch,
+                        &item.origin_auth_rx,
+                        &item.origin_out_tx,
+                        make_terminal_message(
+                            &rid,
+                            &sid,
+                            &cap,
+                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                            Some(classify_worker_error_reason(&err)),
+                        ),
+                    );
+                }
+                return;
+            }
+        }
+    } else {
+        let wh = inner.worker_handle.lock().await;
+        let Some(handle) = wh.as_ref().filter(|h| !h.is_closed()) else {
+            drop(wh);
+            if item.has_prepare_reservation {
+                release_prepare_reservation(inner, &sid);
+            }
+            if !is_teardown {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "terminal",
+                    diag_terminal(
+                        None,
+                        Some(&sid),
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        Some("worker_handle_closed"),
+                    ),
+                );
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        None,
+                    ),
+                );
+            }
+            return;
+        };
+        let conn_gen = handle.connection_generation;
+        let worker_pid = handle.worker_pid;
+        let mut core = inner.core.lock().await;
+        let outcome = send_command_under_locks(
+            inner,
+            &mut core,
+            handle,
+            &cmd,
+            &sid,
+            false,
+            item.has_prepare_reservation,
+            is_teardown,
+            conn_gen,
+            worker_pid,
+        );
+        (conn_gen, outcome)
+    };
+
+    match send_outcome {
+        Ok(true) => {
+            if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(inner, "prepare_sent", diag_prepare_sent(conn_gen, &sid));
+            }
+        }
+        Ok(false) => {
+            if !is_teardown {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "terminal",
+                    diag_terminal(
+                        Some(conn_gen),
+                        Some(&sid),
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        Some("commit_in_progress"),
+                    ),
+                );
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        Some("commit_in_progress"),
+                    ),
+                );
+            }
+        }
+        Err(Err(reason)) => {
+            if item.has_prepare_reservation {
+                release_prepare_reservation(inner, &sid);
+            }
+            if reason != "access_paused" {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "validation_rejected",
+                    diag_validation_rejected(
+                        Some(conn_gen),
+                        "track_command",
+                        Some(msg_type),
+                        reason,
+                    ),
+                );
+            }
+            if !is_teardown {
+                let term_reason = if reason == "access_paused" {
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE
+                } else {
+                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+                };
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "terminal",
+                    diag_terminal(Some(conn_gen), Some(&sid), term_reason, Some(reason)),
+                );
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        term_reason,
+                        Some(reason),
+                    ),
+                );
+            }
+        }
+        Err(Ok(err)) => {
+            let term_reason = if err == "protected_desktop" {
+                "protected_desktop"
+            } else {
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+            };
+            if !is_teardown {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "terminal",
+                    diag_terminal(Some(conn_gen), Some(&sid), term_reason, Some(&err)),
+                );
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        term_reason,
+                        Some(&err),
+                    ),
+                );
+            }
+            cleanup_worker_generation_and_fail_sessions(
+                inner,
+                Some(conn_gen),
+                term_reason,
+            )
+            .await;
+        }
+    }
+}
+
+fn trigger_install(
+    inner: Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: watch::Receiver<bool>,
+    origin_out_tx: mpsc::UnboundedSender<Value>,
+) {
+    if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
+        return;
+    }
+    if !inner.feature_enabled {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": REMOTE_DESKTOP_INSTALL_MSG_STATE,
+                "state": REMOTE_DESKTOP_INSTALL_STATE_FAILED,
+                "error": REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
+            }),
+        );
+        return;
+    }
+    if inner
+        .install_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": REMOTE_DESKTOP_INSTALL_MSG_STATE,
+                "state": REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
+            }),
+        );
+        let outcome =
+            run_install_or_refresh_locked(&inner, origin_epoch, &origin_auth_rx).await;
+        inner.install_in_flight.store(false, Ordering::Release);
+        if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
+            return;
+        }
+        if (outcome.updated || outcome.reason == "worker_current")
+            && (!inner.has_platform_launcher || inner.has_runnable_worker.load(Ordering::Acquire))
+        {
+            send_to_origin_if_active(
+                &inner,
+                origin_epoch,
+                &origin_auth_rx,
+                &origin_out_tx,
+                json!({
+                    "type": REMOTE_DESKTOP_INSTALL_MSG_STATE,
+                    "state": REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
+                }),
+            );
+        } else {
+            let err_code = outcome.install_error_code.unwrap_or(
+                if outcome.updated || outcome.reason == "worker_current" {
+                    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED
+                } else {
+                    REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED
+                },
+            );
+            send_to_origin_if_active(
+                &inner,
+                origin_epoch,
+                &origin_auth_rx,
+                &origin_out_tx,
+                json!({
+                    "type": REMOTE_DESKTOP_INSTALL_MSG_STATE,
+                    "state": REMOTE_DESKTOP_INSTALL_STATE_FAILED,
+                    "error": err_code,
+                }),
+            );
+        }
+    });
+}
+
+fn trigger_refresh(
+    inner: Arc<BridgeInner>,
+    payload: &Value,
+    origin_epoch: u64,
+    origin_auth_rx: watch::Receiver<bool>,
+    origin_out_tx: mpsc::UnboundedSender<Value>,
+) {
+    if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
+        return;
+    }
+    let attempt_id = payload
+        .get("attemptId")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            (8..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if !inner.feature_enabled {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+                "attemptId": attempt_id,
+                "phase": WORKER_REFRESH_PHASE_FAILED,
+                "reason": "feature_disabled",
+                "recordedAt": now_epoch_ms(),
+            }),
+        );
+        return;
+    }
+
+    if !inner.fence.lock().unwrap().is_completely_idle() {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+                "attemptId": attempt_id,
+                "phase": WORKER_REFRESH_PHASE_DEFERRED,
+                "reason": "worker_busy",
+                "recordedAt": now_epoch_ms(),
+            }),
+        );
+        return;
+    }
+
+    if inner
+        .install_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+                "attemptId": attempt_id,
+                "phase": WORKER_REFRESH_PHASE_DEFERRED,
+                "reason": "refresh_in_progress",
+                "recordedAt": now_epoch_ms(),
+            }),
+        );
+        return;
+    }
+
+    tokio::spawn(async move {
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+                "attemptId": attempt_id,
+                "phase": WORKER_REFRESH_PHASE_STARTED,
+                "recordedAt": now_epoch_ms(),
+            }),
+        );
+
+        let outcome =
+            run_install_or_refresh_locked(&inner, origin_epoch, &origin_auth_rx).await;
+        inner.install_in_flight.store(false, Ordering::Release);
+
+        if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
+            return;
+        }
+
+        let phase = if outcome.updated || outcome.reason == "worker_current" {
+            WORKER_REFRESH_PHASE_SUCCEEDED
+        } else if outcome.reason == "worker_busy" {
+            WORKER_REFRESH_PHASE_DEFERRED
+        } else {
+            WORKER_REFRESH_PHASE_FAILED
+        };
+        let mut status = json!({
+            "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+            "attemptId": attempt_id,
+            "phase": phase,
+            "recordedAt": now_epoch_ms(),
+        });
+        if let Some(obj) = status.as_object_mut() {
+            if let Some(ref iv) = outcome.installed_version {
+                obj.insert("installedVersion".to_string(), json!(iv));
+            }
+            if let Some(ref tv) = outcome.target_version {
+                obj.insert("targetVersion".to_string(), json!(tv));
+            }
+            if let Some(ref sha) = outcome.artifact_sha256 {
+                obj.insert("artifactSha256".to_string(), json!(sha));
+            }
+            if phase != WORKER_REFRESH_PHASE_SUCCEEDED || outcome.reason == "worker_current" {
+                obj.insert(
+                    "reason".to_string(),
+                    json!(outcome.reason.chars().take(256).collect::<String>()),
+                );
+            }
+        }
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            status,
+        );
+    });
+}
+
+async fn run_install_or_refresh_locked(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+) -> WorkerInstallOutcome {
+    let state_dir = inner.cfg.state_dir.clone();
+    let feature_enabled = inner.feature_enabled;
+    let override_exe = inner.override_exe.clone();
+
+    run_install_or_refresh_locked_with(
+        inner,
+        origin_epoch,
+        origin_auth_rx,
+        cfg!(target_os = "linux"),
+        move |cred, current_ver, cancel_cb| {
+            let sd = state_dir.clone();
+            async move {
+                install_or_refresh_platform_worker_cancellable(
+                    &sd,
+                    &cred,
+                    current_ver.as_deref(),
+                    &|| cancel_cb(),
+                )
+                .await
+            }
+        },
+        move |worker_path, cancel_ctx| async move {
+            #[cfg(target_os = "linux")]
+            {
+                ensure_linux_desktop_if_needed_cancellable(worker_path.as_deref(), cancel_ctx).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (worker_path, cancel_ctx);
+                None
+            }
+        },
+        move || {
+            discover_installed_worker_state(&inner.cfg.state_dir, feature_enabled, override_exe.as_deref())
+                .executable_path
+        },
+    )
+    .await
+}
+
+async fn await_with_origin_revoke<T, Fut>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    revoke_watch: &mut watch::Receiver<bool>,
+    cancel_flag: &AtomicBool,
+    fut: Fut,
+) -> Result<T, T>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    tokio::select! {
+        res = &mut pinned => Ok(res),
+        _ = wait_for_origin_revoked(inner, origin_epoch, revoke_watch) => {
+            cancel_flag.store(true, Ordering::Release);
+            // Wait for bounded teardown / privilege-boundary check to finish before releasing sidecar commit,
+            // returning the completed future output so local unconfirmed-termination diagnostics are preserved.
+            Err((&mut pinned).await)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_install_or_refresh_locked_with<
+    FInstall,
+    FutInstall,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    is_linux: bool,
+    install_worker: FInstall,
+    ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+) -> WorkerInstallOutcome
+where
+    FInstall: FnMut(
+        ControlledNodeCredential,
+        Option<String>,
+        Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> FutInstall,
+    FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
+    FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
+    FDiscoverExe: Fn() -> Option<PathBuf>,
+{
+    run_install_or_refresh_locked_with_diag(
+        inner,
+        origin_epoch,
+        origin_auth_rx,
+        is_linux,
+        install_worker,
+        ensure_linux_desktop,
+        discover_worker_exe,
+        |msg| eprintln!("{msg}"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_install_or_refresh_locked_with_diag<
+    FInstall,
+    FutInstall,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+    FLog,
+>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    is_linux: bool,
+    mut install_worker: FInstall,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+    mut log_warning: FLog,
+) -> WorkerInstallOutcome
+where
+    FInstall: FnMut(
+        ControlledNodeCredential,
+        Option<String>,
+        Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> FutInstall,
+    FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
+    FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
+    FDiscoverExe: Fn() -> Option<PathBuf>,
+    FLog: FnMut(&str),
+{
+    let current_ver = inner.installed_version.lock().await.clone();
+    let cred = inner.cred.lock().await.clone();
+
+    if !inner.feature_enabled {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_ver,
+            target_version: None,
+            artifact_sha256: None,
+            reason: "feature_disabled".to_string(),
+            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM),
+        };
+    }
+
+    if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_ver,
+            target_version: None,
+            artifact_sha256: None,
+            reason: "session_revoked".to_string(),
+            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+        };
+    }
+
+    if !try_acquire_sidecar_commit(inner) {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_ver,
+            target_version: None,
+            artifact_sha256: None,
+            reason: "worker_busy".to_string(),
+            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+        };
+    }
+
+    // Stop idle worker cleanly before swapping binaries on disk
+    if let Some(handle) = inner.worker_handle.lock().await.take() {
+        let gen_id = handle.connection_generation;
+        inner.fence.lock().unwrap().pending_cleanups.insert(gen_id);
+        if !finalize_taken_worker_cleanup(inner, handle, true).await {
+            release_sidecar_commit(inner);
+            return WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_ver,
+                target_version: None,
+                artifact_sha256: None,
+                reason: "worker_shutdown_timeout".to_string(),
+                install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+            };
+        }
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_inner = Arc::clone(inner);
+    let cancel_flag_cb = Arc::clone(&cancel_flag);
+    let cancel_auth_rx = origin_auth_rx.clone();
+    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        cancel_flag_cb.load(Ordering::Acquire)
+            || !is_origin_active(&cancel_inner, origin_epoch, &cancel_auth_rx)
+    });
+
+    let desktop_cancel_ctx = WorkerInstallCancelContext::new(Arc::clone(&cancel_flag), None);
+    let mut revoke_watch = origin_auth_rx.clone();
+    let revoked_outcome = |target_version: Option<String>, artifact_sha256: Option<String>| {
+        WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_ver.clone(),
+            target_version,
+            artifact_sha256,
+            reason: "session_revoked".to_string(),
+            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+        }
+    };
+
+    let mut outcome = match await_with_origin_revoke(
+        inner,
+        origin_epoch,
+        &mut revoke_watch,
+        &cancel_flag,
+        install_worker(cred.clone(), current_ver.clone(), Arc::clone(&is_cancelled)),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            release_sidecar_commit(inner);
+            return revoked_outcome(None, None);
+        }
+    };
+
+    if is_linux && is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        if outcome.reason == "linux_worker_missing_shared_libs" {
+            let prov_opt = match await_with_origin_revoke(
+                inner,
+                origin_epoch,
+                &mut revoke_watch,
+                &cancel_flag,
+                ensure_linux_desktop(None, desktop_cancel_ctx.clone()),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(cancelled_prov) => {
+                    handle_revoked_linux_desktop_provision(cancelled_prov, &mut log_warning);
+                    release_sidecar_commit(inner);
+                    return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
+                }
+            };
+            match prov_opt {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    eprintln!(
+                        "imcodes-edge: provisioned headless Linux desktop session for user {user}; retrying worker verification"
+                    );
+                    if is_origin_active(inner, origin_epoch, origin_auth_rx) {
+                        outcome = match await_with_origin_revoke(
+                            inner,
+                            origin_epoch,
+                            &mut revoke_watch,
+                            &cancel_flag,
+                            install_worker(cred, current_ver.clone(), Arc::clone(&is_cancelled)),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                release_sidecar_commit(inner);
+                                return revoked_outcome(
+                                    outcome.target_version,
+                                    outcome.artifact_sha256,
+                                );
+                            }
+                        };
+                    }
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    log_warning(&format_linux_desktop_provision_warning(
+                        reason,
+                        detail.as_deref(),
+                    ));
+                }
+                None => {}
+            }
+        } else if outcome.updated || outcome.reason == "worker_current" {
+            let exe_path = discover_worker_exe();
+            let prov_opt = match await_with_origin_revoke(
+                inner,
+                origin_epoch,
+                &mut revoke_watch,
+                &cancel_flag,
+                ensure_linux_desktop(exe_path, desktop_cancel_ctx),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(cancelled_prov) => {
+                    handle_revoked_linux_desktop_provision(cancelled_prov, &mut log_warning);
+                    release_sidecar_commit(inner);
+                    return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
+                }
+            };
+            match prov_opt {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    eprintln!(
+                        "imcodes-edge: provisioned headless Linux desktop session for user {user}"
+                    );
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    log_warning(&format_linux_desktop_provision_warning(
+                        reason,
+                        detail.as_deref(),
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+
+    if (outcome.updated || outcome.reason == "worker_current")
+        && is_origin_active(inner, origin_epoch, origin_auth_rx)
+    {
+        *inner.installed_version.lock().await = outcome.installed_version.clone();
+        refresh_local_worker_state_inner(inner);
+    }
+
+    release_sidecar_commit(inner);
+    outcome
+}
+
+fn handle_revoked_linux_desktop_provision(
+    cancelled_prov: Option<LinuxDesktopProvisionResult>,
+    log_warning: &mut impl FnMut(&str),
+) {
+    if let Some(LinuxDesktopProvisionResult::Err {
+        reason: crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+        detail,
+    }) = cancelled_prov
+    {
+        log_warning(&format_linux_desktop_provision_warning(
+            crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+            detail.as_deref(),
+        ));
+    }
+}
+
+fn format_linux_desktop_provision_warning(
+    reason: crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
+    detail: Option<&str>,
+) -> String {
+    match detail {
+        Some(d) if !d.is_empty() => {
+            format!(
+                "imcodes-edge: warning: headless Linux desktop provisioning failed ({}): {d}",
+                reason.as_str()
+            )
+        }
+        _ => {
+            format!(
+                "imcodes-edge: warning: headless Linux desktop provisioning unavailable ({})",
+                reason.as_str()
+            )
+        }
+    }
+}
+
+impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
+    fn capabilities(&self) -> Vec<String> {
+        let paused = self.inner.access_paused.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        for c in self.inner.capabilities.lock().unwrap().iter() {
+            if paused
+                && c != REMOTE_DESKTOP_INSTALLABLE_CAPABILITY
+                && c != REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY
+                && c != REMOTE_DESKTOP_CONFIGURING_CAPABILITY
+            {
+                continue;
+            }
+            if !out.contains(c) && out.len() < 24 {
+                out.push(c.clone());
+            }
+        }
+        if paused
+            && !out
+                .iter()
+                .any(|c| c == REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY)
+            && out.len() < 24
+        {
+            out.push(REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string());
+        }
+        out
+    }
+
+    fn is_upgrade_blocked(&self) -> bool {
+        self.inner.fence.lock().unwrap().is_upgrade_blocked()
+    }
+
+    fn try_begin_node_upgrade_commit(&self) -> bool {
+        let mut state = self.inner.fence.lock().unwrap();
+        if !state.is_completely_idle() {
+            return false;
+        }
+        state.node_upgrade_commit_active = true;
+        true
+    }
+
+    fn end_node_upgrade_commit(&self) {
+        let mut state = self.inner.fence.lock().unwrap();
+        state.node_upgrade_commit_active = false;
+        notify_fence_if_idle(&self.inner, &state);
+    }
+
+    fn on_authenticated(
+        &self,
+        out_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        let mut outbound = self.inner.outbound.lock().unwrap();
+        let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
+        if let Some(ref existing) = *outbound {
+            if !self.inner.shutting_down.load(Ordering::Acquire)
+                && existing.epoch == current_epoch
+                && *auth_rx.borrow()
+                && existing.tx.same_channel(&out_tx)
+                && existing.auth_rx.same_channel(&auth_rx)
+            {
+                // Same-generation confirmation (e.g. routine heartbeat_ack): keep auth_epoch
+                // untouched so in-flight RD/install operations are not invalidated.
+                drop(outbound);
+                let inner = Arc::clone(&self.inner);
+                tokio::spawn(async move {
+                    let mut core = inner.core.lock().await;
+                    core.clear_disconnect_grace();
+                });
+                return;
+            }
+        }
+        let epoch = self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *outbound = Some(OutboundBinding {
+            epoch,
+            tx: out_tx,
+            auth_rx,
+        });
+        drop(outbound);
+        clear_node_context(&self.inner);
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut core = inner.core.lock().await;
+            core.clear_disconnect_grace();
+        });
+    }
+
+    fn on_disconnected(&self) {
+        {
+            let mut outbound = self.inner.outbound.lock().unwrap();
+            self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
+            *outbound = None;
+        }
+        clear_node_context(&self.inner);
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut core = inner.core.lock().await;
+            core.arm_disconnect_grace(Instant::now());
+        });
+    }
+
+    fn on_auth_revoked(&self) {
+        {
+            let mut outbound = self.inner.outbound.lock().unwrap();
+            self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
+            *outbound = None;
+        }
+        clear_node_context(&self.inner);
+        {
+            let mut state = self.inner.fence.lock().unwrap();
+            if !state.prepare_counts.is_empty()
+                || !state.active_sessions.is_empty()
+                || !state.pending_cleanups.is_empty()
+                || self
+                    .inner
+                    .worker_handle
+                    .try_lock()
+                    .is_ok_and(|g| g.is_some())
+            {
+                state.revoking_cleanup = true;
+            }
+        }
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            bridge
+                .terminate_all_sessions(REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED)
+                .await;
+        });
+    }
+
+    fn capability_watch(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.inner.cap_version_rx.clone())
+    }
+
+    fn upgrade_fence_watch(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.inner.fence_clear_rx.clone())
+    }
+
+    fn shutdown(&self) {
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            EdgeRemoteDesktopBridge::shutdown(&bridge).await;
+        });
+    }
+
+    fn shutdown_for_upgrade(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.shutdown_for_upgrade_checked().await
+        })
+    }
+
+    fn cancel_upgrade_shutdown(&self) {
+        self.cancel_upgrade_shutdown_impl();
+    }
+
+    fn dispatch_command(
+        &self,
+        msg_type: &str,
+        payload: &Value,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        auth_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        let origin_epoch = {
+            let outbound = self.inner.outbound.lock().unwrap();
+            let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
+            match outbound.as_ref() {
+                Some(b)
+                    if !self.inner.shutting_down.load(Ordering::Acquire)
+                        && b.epoch == current_epoch
+                        && *auth_rx.borrow()
+                        && b.tx.same_channel(out_tx)
+                        && b.auth_rx.same_channel(auth_rx) =>
+                {
+                    b.epoch
+                }
+                _ => 0,
+            }
+        };
+        if origin_epoch == 0 {
+            return msg_type.starts_with("remote_desktop.")
+                || msg_type == CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST
+                || msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG;
+        }
+
+        if msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
+            || msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
+        {
+            self.handle_node_context(payload, origin_epoch);
+            return true;
+        }
+
+        if msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG {
+            self.handle_auto_unlock(payload, origin_epoch, auth_rx.clone(), out_tx.clone());
+            return true;
+        }
+
+        if msg_type == REMOTE_DESKTOP_INSTALL_MSG_REQUEST {
+            trigger_install(
+                Arc::clone(&self.inner),
+                origin_epoch,
+                auth_rx.clone(),
+                out_tx.clone(),
+            );
+            return true;
+        }
+        if msg_type == CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST {
+            trigger_refresh(
+                Arc::clone(&self.inner),
+                payload,
+                origin_epoch,
+                auth_rx.clone(),
+                out_tx.clone(),
+            );
+            return true;
+        }
+        if msg_type == REMOTE_DESKTOP_PERMISSION_MSG_REQUEST {
+            return true;
+        }
+        if !msg_type.starts_with("remote_desktop.") {
+            return false;
+        }
+
+        if let Err(reason) = validate_daemon_command(payload) {
+            #[cfg(target_os = "windows")]
+            log_windows_worker_diag(
+                &self.inner,
+                "validation_rejected",
+                diag_validation_rejected(
+                    None,
+                    "daemon_command",
+                    Some(msg_type),
+                    reason,
+                ),
+            );
+            eprintln!(
+                "{}",
+                crate::remote_desktop::format_rejected_remote_desktop_command_log(msg_type, reason)
+            );
+            if let Some(term) = protocol_error_terminal(payload) {
+                #[cfg(target_os = "windows")]
+                {
+                    let term_reason = term
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("protocol_error");
+                    log_windows_worker_diag(
+                        &self.inner,
+                        "terminal",
+                        diag_terminal(None, None, term_reason, Some(reason)),
+                    );
+                }
+                send_to_origin_if_active(&self.inner, origin_epoch, auth_rx, out_tx, term);
+            }
+            return true;
+        }
+
+        let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+        let rid = payload["requestId"].as_str().unwrap_or("").to_string();
+        let cap = payload["capability"].as_str().unwrap_or("").to_string();
+        let is_prepare = msg_type == REMOTE_DESKTOP_MSG_PREPARE;
+        if is_prepare && self.inner.access_paused.load(Ordering::Acquire) {
+            #[cfg(target_os = "windows")]
+            log_windows_worker_diag(
+                &self.inner,
+                "terminal",
+                diag_terminal(
+                    None,
+                    Some(&sid),
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    Some("access_paused"),
+                ),
+            );
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                auth_rx,
+                out_tx,
+                make_terminal_message(
+                    &rid,
+                    &sid,
+                    &cap,
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    Some("access_paused"),
+                ),
+            );
+            return true;
+        }
+        if is_prepare && !try_enter_prepare(&self.inner, &sid) {
+            #[cfg(target_os = "windows")]
+            log_windows_worker_diag(
+                &self.inner,
+                "terminal",
+                diag_terminal(
+                    None,
+                    Some(&sid),
+                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    Some("commit_in_progress"),
+                ),
+            );
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                auth_rx,
+                out_tx,
+                make_terminal_message(
+                    &rid,
+                    &sid,
+                    &cap,
+                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    Some("commit_in_progress"),
+                ),
+            );
+            return true;
+        }
+
+        let normalized_cmd = crate::remote_desktop::normalize_daemon_command_for_worker(payload.clone());
+        enqueue_session_command_sync(
+            &self.inner,
+            sid,
+            QueuedSessionItem {
+                cmd: normalized_cmd,
+                has_prepare_reservation: is_prepare,
+                origin_epoch,
+                origin_auth_rx: auth_rx.clone(),
+                origin_out_tx: out_tx.clone(),
+            },
+        );
+        true
+    }
+
+    fn local_status_snapshot(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, LocalRemoteDesktopStatusSnapshot> {
+        Box::pin(async move { self.status_snapshot().await })
+    }
+
+    fn set_local_access_paused(
+        &self,
+        paused: bool,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.set_paused(paused).await })
+    }
+
+    fn stop_all_local_sessions(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.stop_all().await })
+    }
+
+    fn disconnect_local_session(
+        &self,
+        public_id: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<bool, String>> {
+        let public_id = public_id.to_string();
+        Box::pin(async move { self.disconnect(&public_id).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_desktop::{
+        REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_MODE_STATE,
+        REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+    };
+    use crate::remote_desktop::ipc::{
+        frame_jsonl, read_bounded_jsonl_line, WorkerSessionHandle,
+        REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+    };
+    use crate::upgrade::UpgradeCoordinator;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::BufReader;
+
+    fn sample_cap() -> &'static str {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+
+    fn make_prepare(sid: &str) -> Value {
+        json!({
+            "type": REMOTE_DESKTOP_MSG_PREPARE,
+            "requestId": "req_1",
+            "sessionId": sid,
+            "capability": sample_cap(),
+            "expiresAt": 9_999_999_999_999u64,
+            "leaseExpiresAt": 9_999_999_999_999u64,
+            "daemonGeneration": 1,
+            "mode": "control",
+            "inputEpoch": 1,
+            "iceServers": []
+        })
+    }
+
+    fn test_cfg(dir: &PathBuf) -> EdgeConfig {
+        EdgeConfig {
+            credential_path: crate::config::default_credential_path(dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        }
+    }
+
+    fn test_cred() -> ControlledNodeCredential {
+        ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        }
+    }
+
+    struct DuplexTestLauncher {
+        seen_order: Arc<StdMutex<Vec<String>>>,
+        capabilities: Arc<StdMutex<Vec<String>>>,
+        spawn_count: Arc<AtomicUsize>,
+        auto_emit_terminal_on_stop: bool,
+        hold_close_rx: Option<watch::Receiver<bool>>,
+        recorded_commands: Option<Arc<StdMutex<Vec<Value>>>>,
+    }
+
+    impl DuplexTestLauncher {
+        fn new(
+            seen_order: Arc<StdMutex<Vec<String>>>,
+            capabilities: Arc<StdMutex<Vec<String>>>,
+            spawn_count: Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                seen_order,
+                capabilities,
+                spawn_count,
+                auto_emit_terminal_on_stop: true,
+                hold_close_rx: None,
+                recorded_commands: None,
+            }
+        }
+
+        fn with_recorded_commands(
+            mut self,
+            recorded_commands: Arc<StdMutex<Vec<Value>>>,
+        ) -> Self {
+            self.recorded_commands = Some(recorded_commands);
+            self
+        }
+
+        fn clone_with_hold(&self, hold_rx: watch::Receiver<bool>) -> Self {
+            Self {
+                seen_order: Arc::clone(&self.seen_order),
+                capabilities: Arc::clone(&self.capabilities),
+                spawn_count: Arc::clone(&self.spawn_count),
+                auto_emit_terminal_on_stop: self.auto_emit_terminal_on_stop,
+                hold_close_rx: Some(hold_rx),
+                recorded_commands: self.recorded_commands.clone(),
+            }
+        }
+
+        fn clone_with_recorded(&self, rec: Arc<StdMutex<Vec<Value>>>) -> Self {
+            Self {
+                seen_order: Arc::clone(&self.seen_order),
+                capabilities: Arc::clone(&self.capabilities),
+                spawn_count: Arc::clone(&self.spawn_count),
+                auto_emit_terminal_on_stop: self.auto_emit_terminal_on_stop,
+                hold_close_rx: self.hold_close_rx.clone(),
+                recorded_commands: Some(rec),
+            }
+        }
+    }
+
+    impl WorkerLauncher for DuplexTestLauncher {
+        fn start_worker(
+            &self,
+            connection_generation: u64,
+            event_tx: mpsc::UnboundedSender<WorkerEvent>,
+        ) -> crate::remote_desktop::ipc::BoxFuture<
+            '_,
+            Result<(WorkerSessionHandle, Option<String>), String>,
+        > {
+            self.spawn_count.fetch_add(1, Ordering::AcqRel);
+            let seen = Arc::clone(&self.seen_order);
+            let recorded_commands = self.recorded_commands.clone();
+            let auto_term = self.auto_emit_terminal_on_stop;
+            let hold_close = self.hold_close_rx.clone();
+            Box::pin(async move {
+                let (daemon_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+                let (d_read, mut d_write) = tokio::io::split(daemon_stream);
+                let (w_read, mut w_write) = tokio::io::split(worker_stream);
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let closed = Arc::new(StdMutex::new(false));
+                let closed_pump = Arc::clone(&closed);
+                let (closed_tx, closed_rx) = watch::channel(false);
+                let ev_tx = event_tx.clone();
+
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut reader = BufReader::new(d_read);
+                    loop {
+                        tokio::select! {
+                            cmd = out_rx.recv() => {
+                                match cmd {
+                                    Some(v) => {
+                                        let bytes = frame_jsonl(&v, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).unwrap();
+                                        if d_write.write_all(&bytes).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            line = read_bounded_jsonl_line(&mut reader, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES) => {
+                                match line {
+                                    Ok(Some(l)) => { let _ = ev_tx.send(WorkerEvent::Line(l)); }
+                                    _ => {
+                                        *closed_pump.lock().unwrap() = true;
+                                        let _ = ev_tx.send(WorkerEvent::Disconnected("duplex_eof".into()));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mut release_rx) = hold_close {
+                        while !*release_rx.borrow() {
+                            if release_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    *closed_pump.lock().unwrap() = true;
+                    let _ = closed_tx.send(true);
+                });
+
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut wr = BufReader::new(w_read);
+                    while let Ok(Some(line)) =
+                        read_bounded_jsonl_line(&mut wr, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).await
+                    {
+                        let val: Value = serde_json::from_str(&line).unwrap();
+                        let t = val["type"].as_str().unwrap_or("").to_string();
+                        if let Some(rec) = recorded_commands.as_ref() {
+                            rec.lock().unwrap().push(val.clone());
+                        }
+                        seen.lock().unwrap().push(format!("{t}:{}", val["sessionId"].as_str().unwrap_or("")));
+                        match t.as_str() {
+                            REMOTE_DESKTOP_MSG_PREPARE => {
+                                let reply = json!({
+                                    "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                    "requestId": val["requestId"],
+                                    "sessionId": val["sessionId"],
+                                    "capability": val["capability"],
+                                    "mode": val["mode"],
+                                    "inputEpoch": val["inputEpoch"],
+                                    "reason": "initial"
+                                });
+                                let _ = w_write
+                                    .write_all(&frame_jsonl(&reply, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).unwrap())
+                                    .await;
+                            }
+                            "remote_desktop.offer" => {
+                                let reply = json!({
+                                    "type": REMOTE_DESKTOP_MSG_ANSWER,
+                                    "requestId": val["requestId"],
+                                    "sessionId": val["sessionId"],
+                                    "capability": val["capability"],
+                                    "sdp": "v=0-answer"
+                                });
+                                let _ = w_write
+                                    .write_all(&frame_jsonl(&reply, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).unwrap())
+                                    .await;
+                            }
+                            REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL if auto_term => {
+                                let reply = json!({
+                                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                    "requestId": val["requestId"],
+                                    "sessionId": val["sessionId"],
+                                    "capability": val["capability"],
+                                    "reason": "stopped_by_controller"
+                                });
+                                let _ = w_write
+                                    .write_all(&frame_jsonl(&reply, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).unwrap())
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                Ok((
+                    WorkerSessionHandle::from_raw_with_close_for_test(
+                        out_tx,
+                        connection_generation,
+                        None,
+                        closed,
+                        closed_rx,
+                        None,
+                    ),
+                    None,
+                ))
+            })
+        }
+
+        fn runtime_capabilities(&self) -> Vec<String> {
+            self.capabilities.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_or_uninstalled_bridge_returns_capability_unavailable_and_silent_stop() {
+        let dir = std::env::temp_dir().join(format!("rd_br_dis_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s1"), &out_tx, &auth_rx));
+        let stop = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": "req_2",
+            "sessionId": "s1",
+            "capability": sample_cap()
+        });
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_STOP, &stop, &out_tx, &auth_rx));
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(msg["reason"], REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(out_rx.try_recv().is_err(), "STOP must stay silent on failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enforces_session_ordering_lazy_spawn_upgrade_block_and_dynamic_cap_watch() {
+        let dir = std::env::temp_dir().join(format!("rd_br_ord_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen),
+            Arc::new(StdMutex::new(vec![
+                "remote.desktop.session.v3".into(),
+                "remote.desktop.platform.macos.v1".into(),
+            ])),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let cred_shared = Arc::new(Mutex::new(test_cred()));
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred_shared.clone(),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
+        let upgrader = UpgradeCoordinator::new(test_cfg(&dir), cred_shared, dyn_bridge.clone());
+        let mut cap_rx = dyn_bridge.capability_watch().unwrap();
+        let mut fence_rx = dyn_bridge.upgrade_fence_watch().unwrap();
+
+        let prep = make_prepare("s_order");
+        let offer = json!({
+            "type": "remote_desktop.offer",
+            "requestId": "req_1",
+            "sessionId": "s_order",
+            "capability": sample_cap(),
+            "sdp": "v=0-offer"
+        });
+        let stop = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": "req_2",
+            "sessionId": "s_order",
+            "capability": sample_cap()
+        });
+        assert!(dyn_bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &prep, &out_tx, &auth_rx));
+        assert!(dyn_bridge.is_upgrade_blocked(), "PREPARE must block upgrade immediately");
+        assert!(!dyn_bridge.try_begin_node_upgrade_commit(), "Atomic commit must fail while RD active");
+
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+
+        upgrader
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
+                out_tx.clone(),
+                shutdown_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], "daemon.upgrade_blocked");
+
+        assert!(dyn_bridge.dispatch_command("remote_desktop.offer", &offer, &out_tx, &auth_rx));
+        let m3 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3["type"], REMOTE_DESKTOP_MSG_ANSWER);
+
+        assert!(dyn_bridge.dispatch_command(REMOTE_DESKTOP_MSG_STOP, &stop, &out_tx, &auth_rx));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dyn_bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!dyn_bridge.is_upgrade_blocked());
+        let m4 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m4["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(m4["reason"], "stopped_by_controller");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "remote_desktop.prepare:s_order",
+                "remote_desktop.offer:s_order",
+                "remote_desktop.stop:s_order"
+            ]
+        );
+
+        bridge
+            .update_test_capabilities(vec!["remote.desktop.windows.h264.v2".into()], true)
+            .await;
+        assert!(cap_rx.changed().await.is_ok());
+        assert_eq!(dyn_bridge.capabilities(), vec!["remote.desktop.windows.h264.v2"]);
+
+        assert!(bridge.try_acquire_commit_fence_sync());
+        assert!(dyn_bridge.is_upgrade_blocked());
+        assert!(!dyn_bridge.try_begin_node_upgrade_commit());
+        assert!(dyn_bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s_fenced"), &out_tx, &auth_rx));
+        let fenced_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fenced_msg["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(fenced_msg["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        bridge.release_commit_fence();
+        assert!(!dyn_bridge.is_upgrade_blocked());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revoked_and_disabled_operations_cancel_without_launching_or_writing_across_reconnect() {
+        let dir = std::env::temp_dir().join(format!("rd_br_rev_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(vec!["remote.desktop.session.v3".into()])),
+            Arc::clone(&spawn_count),
+        ));
+
+        // 1. Feature disabled must fail closed on worker_refresh_request with ZERO writes/downloads
+        let disabled_bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            false,
+            false,
+            launcher.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out1_tx, mut out1_rx) = mpsc::unbounded_channel();
+        let (auth1_tx, auth1_rx) = watch::channel(true);
+        disabled_bridge.on_authenticated(out1_tx.clone(), auth1_rx.clone());
+        assert!(disabled_bridge.dispatch_command(
+            CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST,
+            &json!({ "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, "attemptId": "attempt-dis-1234" }),
+            &out1_tx,
+            &auth1_rx,
+        ));
+        let dis_status = out1_rx.recv().await.unwrap();
+        assert_eq!(dis_status["phase"], WORKER_REFRESH_PHASE_FAILED);
+        assert_eq!(dis_status["reason"], "feature_disabled");
+        assert!(!dir.join("remote-desktop-worker").exists());
+
+        // 2. Disconnect / revoke BEFORE queued command executes must abort without launch or cross-epoch delivery
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge.on_authenticated(out1_tx.clone(), auth1_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_stale_epoch"),
+            &out1_tx,
+            &auth1_rx
+        ));
+        // Immediately revoke & disconnect and bind a fresh epoch 2 connection
+        let _ = auth1_tx.send(false);
+        bridge.on_auth_revoked();
+        let (out2_tx, mut out2_rx) = mpsc::unbounded_channel();
+        let (_auth2_tx, auth2_rx) = watch::channel(true);
+        bridge.on_authenticated(out2_tx, auth2_rx);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            0,
+            "revoked queued PREPARE must never launch worker"
+        );
+        assert!(out1_rx.try_recv().is_err());
+        assert!(out2_rx.try_recv().is_err(), "stale epoch must never deliver onto new epoch");
+        assert!(!bridge.is_upgrade_blocked());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_upgrade_commit_and_rd_or_sidecar_commit_are_mutually_exclusive() {
+        let dir = std::env::temp_dir().join(format!("rd_br_atom_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(vec!["remote.desktop.session.v3".into()])),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
+        // Hold exclusive node-upgrade commit reservation
+        assert!(dyn_bridge.try_begin_node_upgrade_commit());
+        // Cannot acquire second node-upgrade commit, sidecar commit, or RD PREPARE
+        assert!(!dyn_bridge.try_begin_node_upgrade_commit());
+        assert!(!bridge.try_acquire_commit_fence_sync());
+        assert!(dyn_bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_during_upgrade"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(spawn_count.load(Ordering::Acquire), 0);
+
+        // Also worker refresh defers cleanly while node upgrade commits
+        assert!(dyn_bridge.dispatch_command(
+            CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST,
+            &json!({ "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, "attemptId": "attempt-upg-1234" }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let ref_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ref_msg["phase"], WORKER_REFRESH_PHASE_DEFERRED);
+
+        dyn_bridge.end_node_upgrade_commit();
+        // Now RD commit succeeds cleanly
+        assert!(bridge.try_acquire_commit_fence_sync());
+        assert!(!dyn_bridge.try_begin_node_upgrade_commit());
+        bridge.release_commit_fence();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_request_defers_while_active_and_disconnect_grace_cleans_up_sessions() {
+        let dir = std::env::temp_dir().join(format!("rd_br_ref_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()])),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s_grace"), &out_tx, &auth_rx));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST,
+            &json!({ "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, "attemptId": "attempt-busy-1234" }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let ref_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ref_msg["type"], CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS);
+        assert_eq!(ref_msg["attemptId"], "attempt-busy-1234");
+        assert_eq!(ref_msg["phase"], WORKER_REFRESH_PHASE_DEFERRED);
+        assert_eq!(ref_msg["reason"], "worker_busy");
+
+        bridge.on_disconnected();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!bridge.is_upgrade_blocked());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn routine_refresh_preserves_session_while_revocation_stops_all_new_work() {
+        let dir = std::env::temp_dir().join(format!("rd_br_gen_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen),
+            Arc::new(StdMutex::new(vec!["remote.desktop.session.v3".into()])),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let initial_epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        // Same-generation confirmation must not increment auth_epoch or invalidate active work.
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert_eq!(
+            bridge.inner.auth_epoch.load(Ordering::Acquire),
+            initial_epoch,
+            "routine heartbeat/auth refresh must keep auth_epoch stable"
+        );
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s_gen"), &out_tx, &auth_rx));
+        // Another routine confirmation while PREPARE is queued/running must preserve it cleanly.
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(
+            bridge.inner.auth_epoch.load(Ordering::Acquire),
+            initial_epoch
+        );
+
+        // Explicit revocation must increment epoch, drop outbound, and block subsequent dispatches
+        // even if caller's auth_rx watch hasn't flipped false yet.
+        bridge.on_auth_revoked();
+        assert!(bridge.inner.auth_epoch.load(Ordering::Acquire) > initial_epoch);
+        let before_count = seen.lock().unwrap().len();
+        let before_spawns = spawn_count.load(Ordering::Acquire);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_after_revoke"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(seen.lock().unwrap().len(), before_count, "no worker traffic after revocation");
+        assert_eq!(spawn_count.load(Ordering::Acquire), before_spawns, "no worker launch after revocation");
+        assert!(out_rx.try_recv().is_err(), "no outbound traffic after revocation");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commit_fence_stays_blocked_on_rejected_commands_and_unconfirmed_cleanup() {
+        let dir = std::env::temp_dir().join(format!("rd_br_fence_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (release_tx, release_rx) = watch::channel(false);
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(DuplexTestLauncher {
+            seen_order: Arc::clone(&seen),
+            capabilities: Arc::new(StdMutex::new(vec!["remote.desktop.session.v3".into()])),
+            spawn_count: Arc::new(AtomicUsize::new(0)),
+            auto_emit_terminal_on_stop: false,
+            hold_close_rx: Some(release_rx),
+            recorded_commands: None,
+        });
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_live"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert!(bridge.is_upgrade_blocked());
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // 1. Rejected command (capability mismatch on OFFER and STOP) must NOT release live session fence.
+        let bad_cap = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(bridge.dispatch_command(
+            "remote_desktop.offer",
+            &json!({
+                "type": "remote_desktop.offer",
+                "requestId": "req_bad_offer",
+                "sessionId": "s_live",
+                "capability": bad_cap,
+                "sdp": "v=0"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let bad_term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(bad_term["detail"], "capability_mismatch");
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_bad_stop",
+                "sessionId": "s_live",
+                "capability": bad_cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "rejected commands must never release an active session fence"
+        );
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // 2. Valid STOP enqueued when worker has NOT emitted TERMINAL must keep fence blocked.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop",
+                "sessionId": "s_live",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            seen.lock().unwrap().iter().any(|e| e == "remote_desktop.stop:s_live"),
+            "STOP must have reached mock worker"
+        );
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "enqueueing STOP without worker TERMINAL confirmation must retain fence"
+        );
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // 3. Explicit on_auth_revoked while worker close is unconfirmed MUST keep fence blocked
+        // both synchronously and asynchronously until closure actually completes.
+        let mut fence_rx = bridge.upgrade_fence_watch().unwrap();
+        bridge.on_auth_revoked();
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "on_auth_revoked must not release fence synchronously before worker closes"
+        );
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "pending unconfirmed worker cleanup must retain fence past bounded wait"
+        );
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // Confirm mock worker closure -> fence must now clear cleanly.
+        let _ = release_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn immediate_terminal_never_leaves_stale_fence_under_multithreaded_race() {
+        struct ImmediateTerminalLauncher;
+        impl WorkerLauncher for ImmediateTerminalLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                Box::pin(async move {
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                    let closed = Arc::new(StdMutex::new(false));
+                    let closed_task = Arc::clone(&closed);
+                    let (closed_tx, closed_rx) = watch::channel(false);
+                    tokio::spawn(async move {
+                        while let Some(cmd) = out_rx.recv().await {
+                            let sid = cmd["sessionId"].as_str().unwrap_or("");
+                            let t = cmd["type"].as_str().unwrap_or("");
+                            let reply = if sid.starts_with("fast_") && t == REMOTE_DESKTOP_MSG_PREPARE {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+                                }))
+                            } else if t == REMOTE_DESKTOP_MSG_PREPARE {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "mode": cmd["mode"],
+                                    "inputEpoch": cmd["inputEpoch"],
+                                    "reason": "initial"
+                                }))
+                            } else if t == REMOTE_DESKTOP_MSG_STOP {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "reason": "stopped_by_controller"
+                                }))
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = reply {
+                                let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                            }
+                        }
+                        *closed_task.lock().unwrap() = true;
+                        let _ = closed_tx.send(true);
+                        let _ = event_tx.send(WorkerEvent::Disconnected("closed".into()));
+                    });
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            out_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::new(ImmediateTerminalLauncher),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let mut fence_rx = bridge.upgrade_fence_watch().unwrap();
+
+        // 1. Rapid sequential/concurrent immediate-TERMINAL sessions must never leave stale fence entries.
+        for i in 0..20 {
+            let sid = format!("fast_{i}");
+            assert!(bridge.dispatch_command(
+                REMOTE_DESKTOP_MSG_PREPARE,
+                &make_prepare(&sid),
+                &out_tx,
+                &auth_rx,
+            ));
+        }
+        for _ in 0..20 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+            assert_eq!(msg["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        // 2. Concurrent fast-exit session alongside a held active session must keep only `hold` fenced
+        // until `hold` emits TERMINAL.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("hold"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let mode_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode_msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(mode_msg["sessionId"], "hold");
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("fast_concurrent"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let fast_term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fast_term["sessionId"], "fast_concurrent");
+        assert_eq!(fast_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert!(bridge.is_upgrade_blocked(), "live `hold` session must still block fence");
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_hold_stop",
+                "sessionId": "hold",
+                "capability": sample_cap()
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let hold_term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hold_term["sessionId"], "hold");
+        assert_eq!(hold_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cleanup_does_not_invalidate_active_generation_fence() {
+        struct TwoGenLauncher {
+            spawn_num: AtomicUsize,
+            gen1_event_tx: StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>,
+            gen1_closed: Arc<StdMutex<bool>>,
+            gen2_event_tx: StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>,
+        }
+
+        impl WorkerLauncher for TwoGenLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let n = self.spawn_num.fetch_add(1, Ordering::AcqRel);
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let closed = if n == 0 {
+                    *self.gen1_event_tx.lock().unwrap() = Some(event_tx.clone());
+                    Arc::clone(&self.gen1_closed)
+                } else {
+                    *self.gen2_event_tx.lock().unwrap() = Some(event_tx.clone());
+                    Arc::new(StdMutex::new(false))
+                };
+                let (closed_tx, closed_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    while let Some(cmd) = out_rx.recv().await {
+                        let t = cmd["type"].as_str().unwrap_or("");
+                        let msg = if t == REMOTE_DESKTOP_MSG_PREPARE {
+                            Some(json!({
+                                "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "mode": cmd["mode"],
+                                "inputEpoch": cmd["inputEpoch"],
+                                "reason": "initial"
+                            }))
+                        } else if t == REMOTE_DESKTOP_MSG_STOP {
+                            Some(json!({
+                                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "reason": "stopped_by_controller"
+                            }))
+                        } else {
+                            None
+                        };
+                        if let Some(m) = msg {
+                            let _ = event_tx.send(WorkerEvent::Line(m.to_string()));
+                        }
+                    }
+                    let _ = closed_tx.send(true);
+                });
+                Box::pin(async move {
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            out_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_gen_iso_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(TwoGenLauncher {
+            spawn_num: AtomicUsize::new(0),
+            gen1_event_tx: StdMutex::new(None),
+            gen1_closed: Arc::new(StdMutex::new(false)),
+            gen2_event_tx: StdMutex::new(None),
+        });
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Start generation 1 and activate session s_g1
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_g1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["sessionId"], "s_g1");
+
+        // Mark gen1 handle closed so a new PREPARE starts gen2 WITHOUT yet sending gen1 Disconnected/Crash.
+        *launcher.gen1_closed.lock().unwrap() = true;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_g2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        // Expect stale gen1 session s_g1 to fail closed before gen2 admits s_g2.
+        let m_term_g1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_term_g1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(m_term_g1["sessionId"], "s_g1");
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m2["sessionId"], "s_g2");
+        assert!(bridge.is_upgrade_blocked());
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // Also hold a revoking_cleanup flag as an independent defense check and deliver late events
+        // on generation 1 (late TERMINAL for s_g2, Crash, and Disconnected).
+        let gen1_tx = launcher.gen1_event_tx.lock().unwrap().take().unwrap();
+        let _ = gen1_tx.send(WorkerEvent::Line(
+            json!({
+                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                "requestId": "req_1",
+                "sessionId": "s_g2",
+                "capability": sample_cap(),
+                "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+            })
+            .to_string(),
+        ));
+        let _ = gen1_tx.send(WorkerEvent::Line(
+            json!({
+                "type": REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+                "ipcVersion": 1,
+                "pid": 123,
+                "exceptionCode": 1,
+                "module": "old.dll",
+                "moduleOffset": 0
+            })
+            .to_string(),
+        ));
+        let _ = gen1_tx.send(WorkerEvent::Disconnected("stale_gen1_eof".into()));
+
+        // Also invoke cleanup_worker_generation_and_fail_sessions directly for stale generation 1
+        // while generation 2's s_g2 is active.
+        cleanup_worker_generation_and_fail_sessions(
+            &bridge.inner,
+            Some(1),
+            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Generation 2's active session s_g2 and its fence MUST remain intact!
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "stale gen1 cleanup/crash/disconnect must never clear active gen2 fence"
+        );
+        assert!(!bridge.try_begin_node_upgrade_commit());
+        {
+            let core = bridge.inner.core.lock().await;
+            assert!(
+                core.active_session_ids().contains("s_g2"),
+                "active gen2 session must remain tracked in core"
+            );
+        }
+
+        // Only generation 2's own STOP/TERMINAL releases s_g2 and clears the fence.
+        let mut fence_rx = bridge.upgrade_fence_watch().unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_g2",
+                "sessionId": "s_g2",
+                "capability": sample_cap()
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_queue_reaps_idle_worker_and_restarts_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rd_br_idle_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        enqueue_session_command_with_timeout(
+            &bridge.inner,
+            "s_idle".into(),
+            QueuedSessionItem {
+                cmd: make_prepare("s_idle"),
+                has_prepare_reservation: false,
+                origin_epoch: epoch,
+                origin_auth_rx: auth_rx.clone(),
+                origin_out_tx: out_tx.clone(),
+            },
+            Duration::from_millis(40),
+        );
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["sessionId"], "s_idle");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            bridge.inner.session_queues.lock().unwrap().is_empty(),
+            "idle session_queues entry must be reaped"
+        );
+
+        // Enqueue again after idle reap -> spawns a fresh worker cleanly and reaps again.
+        let mut second_cmd = make_prepare("s_idle");
+        second_cmd["requestId"] = json!("req_after_reap");
+        enqueue_session_command_with_timeout(
+            &bridge.inner,
+            "s_idle".into(),
+            QueuedSessionItem {
+                cmd: second_cmd,
+                has_prepare_reservation: false,
+                origin_epoch: epoch,
+                origin_auth_rx: auth_rx,
+                origin_out_tx: out_tx,
+            },
+            Duration::from_millis(40),
+        );
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["requestId"], "req_after_reap");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bridge.inner.session_queues.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_queue_concurrent_enqueue_across_idle_reap_never_drops_items() {
+        let dir = std::env::temp_dir().join(format!("rd_br_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        let total = 24usize;
+        for i in 0..total {
+            let mut cmd = make_prepare("s_race");
+            cmd["requestId"] = json!(format!("req_race_{i}"));
+            enqueue_session_command_with_timeout(
+                &bridge.inner,
+                "s_race".into(),
+                QueuedSessionItem {
+                    cmd,
+                    has_prepare_reservation: false,
+                    origin_epoch: epoch,
+                    origin_auth_rx: auth_rx.clone(),
+                    origin_out_tx: out_tx.clone(),
+                },
+                Duration::from_millis(5),
+            );
+            tokio::time::sleep(Duration::from_millis(if i % 2 == 0 { 4 } else { 6 })).await;
+        }
+
+        let mut seen = HashSet::new();
+        for _ in 0..total {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.insert(msg["requestId"].as_str().unwrap().to_string());
+        }
+        assert_eq!(seen.len(), total, "every queued item across idle reap boundaries must be processed");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(bridge.inner.session_queues.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_messages_dispatch_cleanly_without_error() {
+        let dir = std::env::temp_dir().join(format!("rd_br_ctx_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Pre-auth (before on_authenticated)
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 1
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(out_rx.try_recv().is_err());
+
+        // Post-auth
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 2
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+                "daemonGeneration": 2
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(out_rx.try_recv().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_with_real_server_string_stun_and_turn_ice_servers_launches_worker() {
+        let dir = std::env::temp_dir().join(format!("imcodes_rd_ice_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let capabilities = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let recorded_commands = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(
+            DuplexTestLauncher::new(
+                Arc::clone(&seen_order),
+                Arc::clone(&capabilities),
+                Arc::clone(&spawn_count),
+            )
+            .with_recorded_commands(Arc::clone(&recorded_commands)),
+        );
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Invalid ICE server entry fails validation without launching the worker.
+        let mut bad_prepare = make_prepare("sid_ice_bad");
+        bad_prepare["iceServers"] = json!(["http:invalid.example:3478"]);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &bad_prepare,
+            &out_tx,
+            &auth_rx
+        ));
+        let bad_term = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("expected protocol_error terminal within timeout")
+            .unwrap();
+        assert_eq!(bad_term["reason"], "protocol_error");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 0);
+
+        let mut prepare = make_prepare("sid_ice_live");
+        prepare["iceServers"] = json!([
+            "stun:stun.cloudflare.com:3478",
+            {
+                "urls": ["turn:turn.example.com:3478?transport=udp"],
+                "username": "turn_user",
+                "credential": "turn_cred",
+            },
+            {
+                "urls": "stun:single.example.com:3478",
+            }
+        ]);
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &prepare, &out_tx, &auth_rx));
+
+        let deadline_wait = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if seen_order
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "remote_desktop.prepare:sid_ice_live")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(deadline_wait.is_ok(), "worker should receive real-server PREPARE");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        let forwarded_prepare = recorded_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|cmd| cmd["type"] == REMOTE_DESKTOP_MSG_PREPARE && cmd["sessionId"] == "sid_ice_live")
+            .cloned()
+            .expect("expected recorded PREPARE command forwarded to worker");
+        assert_eq!(
+            forwarded_prepare["iceServers"],
+            json!([
+                "stun:stun.cloudflare.com:3478",
+                {
+                    "urls": ["turn:turn.example.com:3478?transport=udp"],
+                    "username": "turn_user",
+                    "credential": "turn_cred",
+                },
+                {
+                    "urls": ["stun:single.example.com:3478"],
+                }
+            ])
+        );
+        let worker_msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("expected mode_state from worker")
+            .unwrap();
+        assert_eq!(worker_msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(worker_msg["sessionId"], "sid_ice_live");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_closes_idle_worker_synchronously() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::clone(&recorded),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Start a session and then stop it so worker stays warm/idle in worker_handle
+        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_idle_up"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_up",
+                "sessionId": "sid_idle_up",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Wait until worker_handle is present and session is no longer active (upgrade fence idle)
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bridge.try_begin_node_upgrade_commit());
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+
+        // shutdown_for_upgrade must tear down the warm/idle worker synchronously before returning
+        RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .expect("idle worker should shut down cleanly");
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
+        assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_blocks_handoff_when_worker_refuses_to_exit_and_preserves_pending_cleanup() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_hang_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(30))
+            .await;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (_exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            77,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        let err = RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "rd_worker_shutdown_timeout");
+        assert!(!bridge.inner.shutting_down.load(Ordering::Acquire));
+        assert!(
+            bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&77),
+            "timed-out worker must stay tracked in pending_cleanups"
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        // When the worker finally closes and exits, the background reaper clears pending_cleanups
+        *closed.lock().unwrap() = true;
+        let _ = closed_tx.send(true);
+        let _ = _exit_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pending cleanup should clear after late exit");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_succeeds_after_delayed_worker_exit_escalation() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_delay_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(300))
+            .await;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            88,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        // Simulate worker closing only after grace period expires (inside escalation wait)
+        let closed_bg = Arc::clone(&closed);
+        tokio::spawn(async move {
+            let _ = cmd_rx.recv().await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            *closed_bg.lock().unwrap() = true;
+            let _ = closed_tx.send(true);
+            let _ = exit_tx.send(true);
+        });
+
+        RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .expect("delayed worker exit within escalation window should succeed");
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
+        assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_keeps_pending_cleanup_dirty_when_exit_watch_drops_unconfirmed() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_drop_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(30))
+            .await;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(true));
+        let (_closed_tx, closed_rx) = watch::channel(true);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            99,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        // Drop exit_tx WITHOUT sending true (simulating child.wait() error or dropped waiter task)
+        drop(exit_tx);
+        let err = RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "rd_worker_shutdown_timeout");
+        assert!(!bridge.inner.shutting_down.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&99),
+            "unconfirmed dropped exit_tx must leave pending_cleanups dirty even after reaper settles"
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_lock_disconnect_terminates_active_session_as_protected_desktop_and_refuses_restart() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lock_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        struct LockGateLauncher {
+            locked: Arc<std::sync::atomic::AtomicBool>,
+            spawn_count: Arc<AtomicUsize>,
+            ev_tx_slot: Arc<StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>>,
+        }
+        impl WorkerLauncher for LockGateLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let locked = Arc::clone(&self.locked);
+                let spawn_count = Arc::clone(&self.spawn_count);
+                let ev_tx_slot = Arc::clone(&self.ev_tx_slot);
+                Box::pin(async move {
+                    spawn_count.fetch_add(1, Ordering::AcqRel);
+                    if locked.load(Ordering::Acquire) {
+                        return Err("session_locked".to_string());
+                    }
+                    *ev_tx_slot.lock().unwrap() = Some(event_tx);
+                    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
+                    tokio::spawn(async move {
+                        while cmd_rx.recv().await.is_some() {}
+                    });
+                    let closed = Arc::new(StdMutex::new(false));
+                    let (_closed_tx, closed_rx) = watch::channel(true);
+                    let (_exit_tx, exit_rx) = watch::channel(true);
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            cmd_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            Some(exit_rx),
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec![sample_cap().to_string()]
+            }
+        }
+
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let ev_tx_slot = Arc::new(StdMutex::new(None));
+        let launcher = Arc::new(LockGateLauncher {
+            locked: Arc::clone(&locked),
+            spawn_count: Arc::clone(&spawn_count),
+            ev_tx_slot: Arc::clone(&ev_tx_slot),
+        });
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_lock"),
+            &out_tx,
+            &auth_rx,
+        ));
+        for _ in 0..40 {
+            if bridge.inner.worker_handle.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Lock desktop mid-session: watchdog disconnect stops session with `protected_desktop`
+        // and does NOT auto-restart a second worker.
+        locked.store(true, Ordering::Release);
+        let ev_tx = ev_tx_slot.lock().unwrap().take().unwrap();
+        let _ = ev_tx.send(WorkerEvent::Disconnected("protected_desktop".to_string()));
+
+        let term1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term1["reason"], "protected_desktop");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Subsequent prepare while still locked is refused cleanly (`session_locked`).
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_lock_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(term2["detail"], "session_locked");
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn origin_revoked_after_start_worker_tracks_confirmed_cleanup_fence() {
+        struct LateRevokeLauncher {
+            auth_tx: watch::Sender<bool>,
+            closed: Arc<StdMutex<bool>>,
+            closed_rx: watch::Receiver<bool>,
+            exit_tx: StdMutex<Option<watch::Sender<bool>>>,
+            exit_rx: watch::Receiver<bool>,
+        }
+        impl WorkerLauncher for LateRevokeLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                _event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                Box::pin(async move {
+                    // Simulate origin revocation winning right as start_worker finishes.
+                    let _ = self.auth_tx.send(false);
+                    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+                    let handle = WorkerSessionHandle::from_raw_with_close_for_test(
+                        cmd_tx,
+                        connection_generation,
+                        None,
+                        Arc::clone(&self.closed),
+                        self.closed_rx.clone(),
+                        Some(self.exit_rx.clone()),
+                    );
+                    Ok((handle, None))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_rev_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let launcher = Arc::new(LateRevokeLauncher {
+            auth_tx,
+            closed: Arc::clone(&closed),
+            closed_rx,
+            exit_tx: StdMutex::new(Some(exit_tx)),
+            exit_rx,
+        });
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(15), Duration::from_millis(20))
+            .await;
+        bridge.inner.auth_epoch.store(1, Ordering::Release);
+
+        let err = ensure_worker_started(&bridge.inner, 1, &auth_rx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "session_revoked");
+        assert!(
+            !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty(),
+            "unconfirmed worker cleanup after late origin revocation must block upgrade fence"
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        *closed.lock().unwrap() = true;
+        let _ = closed_tx.send(true);
+        if let Some(etx) = launcher.exit_tx.lock().unwrap().take() {
+            let _ = etx.send(true);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fence should clear once revoked worker confirms close and exit");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_and_auto_unlock_dispatch_handle_valid_and_invalid_frames() {
+        let dir = std::env::temp_dir().join(format!("rd_ctx_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), cred);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Malformed node_context (extra key) ignored without altering state
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 1,
+                "extra": true
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext::default()
+        );
+
+        // Valid node_context.current updates authoritative host & generation
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_alpha",
+                "daemonGeneration": 3
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext {
+                authoritative_host_id: "host_alpha".to_string(),
+                daemon_generation: Some(3),
+                generation_replacements: 1,
+            }
+        );
+
+        // Identical context does not bump generation_replacements
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_alpha",
+                "daemonGeneration": 3
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(bridge.node_authority_context().generation_replacements, 1);
+
+        // node_context.unavailable clears authoritative_host_id & increments replacements
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+                "daemonGeneration": 4
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext {
+                authoritative_host_id: String::new(),
+                daemon_generation: Some(4),
+                generation_replacements: 2,
+            }
+        );
+
+        // Invalid clear with secret field is ignored safely (no response emitted)
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-bad-clear",
+                "action": "clear",
+                "secret": "should-not-be-here"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(out_rx.try_recv().is_err());
+
+        // Valid auto_unlock on non-auto-unlock host replies cleanly with unsupported_platform
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-unavail",
+                "action": "clear"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["type"], CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG);
+        assert_eq!(reply["requestId"], "req-unavail");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED);
+
+        // Auth revocation clears authoritative context
+        let _ = auth_tx.send(false);
+        bridge.on_auth_revoked();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_clears_on_disconnect_and_rejects_stale_or_unauth_channels() {
+        let dir = std::env::temp_dir().join(format!("rd_ctx_disc_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), cred);
+        let (out_tx1, _out_rx1) = mpsc::unbounded_channel();
+        let (_auth_tx1, auth_rx1) = watch::channel(true);
+
+        // Pre-auth notification before on_authenticated must NOT populate context
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_preauth",
+                "daemonGeneration": 99
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext::default()
+        );
+
+        // Authenticate connection 1 -> current updates context
+        bridge.on_authenticated(out_tx1.clone(), auth_rx1.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_conn1",
+                "daemonGeneration": 1
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn1");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(1));
+
+        // Routine same-channel re-auth preserves current context
+        bridge.on_authenticated(out_tx1.clone(), auth_rx1.clone());
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn1");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(1));
+
+        // Ordinary disconnect clears context and ignores stale channel frames
+        bridge.on_disconnected();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_stale_after_disc",
+                "daemonGeneration": 2
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        // Reconnect on connection 2 accepts fresh node_context.current, while channel 1 remains rejected
+        let (out_tx2, _out_rx2) = mpsc::unbounded_channel();
+        let (_auth_tx2, auth_rx2) = watch::channel(true);
+        bridge.on_authenticated(out_tx2.clone(), auth_rx2.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_stale_channel1",
+                "daemonGeneration": 3
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_conn2",
+                "daemonGeneration": 4
+            }),
+            &out_tx2,
+            &auth_rx2,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn2");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(4));
+
+        // Replacing connection via on_authenticated without prior disconnect also clears old context
+        let (out_tx3, _out_rx3) = mpsc::unbounded_channel();
+        let (_auth_tx3, auth_rx3) = watch::channel(true);
+        bridge.on_authenticated(out_tx3, auth_rx3);
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_desktop_provision_coordinates_with_worker_install_and_skips_when_feature_disabled() {
+        use crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure;
+
+        let dir = std::env::temp_dir().join(format!("bridge_linux_desktop_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_headless = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+
+        let mk_launcher = || {
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+        };
+
+        // 1. Feature disabled (Linux Headless Edition): NEVER installs worker or desktop
+        let bridge_disabled = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg_headless.clone(),
+            Arc::clone(&cred),
+            false,
+            false,
+            mk_launcher(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge_disabled.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch_disabled = bridge_disabled.inner.auth_epoch.load(Ordering::Acquire);
+        let install_calls = Arc::new(StdMutex::new(0usize));
+        let prov_calls = Arc::new(StdMutex::new(0usize));
+        let ic = Arc::clone(&install_calls);
+        let pc = Arc::clone(&prov_calls);
+        let res_disabled = run_install_or_refresh_locked_with(
+            &bridge_disabled.inner,
+            epoch_disabled,
+            &auth_rx,
+            true,
+            move |_, _, _| {
+                *ic.lock().unwrap() += 1;
+                async {
+                    panic!("must not download worker when feature_enabled is false");
+                }
+            },
+            move |_, _| {
+                *pc.lock().unwrap() += 1;
+                async {
+                    panic!("must not provision desktop when feature_enabled is false");
+                }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(res_disabled.reason, "feature_disabled");
+        assert_eq!(*install_calls.lock().unwrap(), 0);
+        assert_eq!(*prov_calls.lock().unwrap(), 0);
+
+        // 2. Headless Linux missing shared libs -> provisions desktop -> retries worker install and succeeds
+        let bridge_enabled = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg_headless,
+            cred,
+            true,
+            false,
+            mk_launcher(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge_enabled.on_authenticated(out_tx, auth_rx.clone());
+        let epoch_enabled = bridge_enabled.inner.auth_epoch.load(Ordering::Acquire);
+
+        let attempts = Arc::new(StdMutex::new(0usize));
+        let prov_count = Arc::new(StdMutex::new(0usize));
+        let a1 = Arc::clone(&attempts);
+        let p1 = Arc::clone(&prov_count);
+        let res_retry = run_install_or_refresh_locked_with(
+            &bridge_enabled.inner,
+            epoch_enabled,
+            &auth_rx,
+            true,
+            move |_, _, cancel_cb| {
+                assert!(
+                    !cancel_cb(),
+                    "cancel callback must remain false across initial attempt and desktop retry"
+                );
+                let mut g = a1.lock().unwrap();
+                *g += 1;
+                let attempt = *g;
+                async move {
+                    if attempt == 1 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED),
+                        }
+                    } else {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: Some("abc".to_string()),
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            move |exe, _| {
+                assert!(exe.is_none());
+                *p1.lock().unwrap() += 1;
+                async {
+                    Some(LinuxDesktopProvisionResult::Ok {
+                        user: "imcodes-desktop".to_string(),
+                    })
+                }
+            },
+            || None,
+        )
+        .await;
+        assert!(res_retry.updated);
+        assert_eq!(res_retry.reason, "updated");
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        assert_eq!(*prov_count.lock().unwrap(), 1);
+
+        // 3. Worker install succeeds while display missing & sudo_required -> best-effort non-fatal
+        let prov_sudo = Arc::new(StdMutex::new(0usize));
+        let ps = Arc::clone(&prov_sudo);
+        let res_nonfatal = run_install_or_refresh_locked_with(
+            &bridge_enabled.inner,
+            epoch_enabled,
+            &auth_rx,
+            true,
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.1".to_string()),
+                    target_version: Some("1.0.1".to_string()),
+                    artifact_sha256: Some("def".to_string()),
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            move |exe, _| {
+                assert_eq!(exe, Some(PathBuf::from("/tmp/fake-linux-worker")));
+                *ps.lock().unwrap() += 1;
+                async {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some("sudo apt-get install ...".to_string()),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/tmp/fake-linux-worker")),
+        )
+        .await;
+        assert!(res_nonfatal.updated);
+        assert_eq!(res_nonfatal.reason, "updated");
+        assert_eq!(*prov_sudo.lock().unwrap(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_desktop_revoke_waits_for_subprocess_teardown_and_temp_cleanup_before_releasing_sidecar_lock() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user,
+            provision_linux_desktop_environment_with, run_supervised_tail_command,
+            LinuxPackageManager, OUTPUT_TAIL_BYTES,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_revoke_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge.on_authenticated(out_tx, auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        let pid_file = dir.join("grandchild.pid");
+        let pid_file_str = pid_file.to_string_lossy().into_owned();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_clone = Arc::clone(&entered);
+        let observed_temp_dir = Arc::new(StdMutex::new(None::<PathBuf>));
+        let td_clone = Arc::clone(&observed_temp_dir);
+        let inner_check = Arc::clone(&bridge.inner);
+
+        let task_inner = Arc::clone(&bridge.inner);
+        let task_auth_rx = auth_rx.clone();
+        let task = tokio::spawn(async move {
+            run_install_or_refresh_locked_with(
+                &task_inner,
+                epoch,
+                &task_auth_rx,
+                true,
+                |_, _, _| async {
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some("1.0.0".to_string()),
+                        target_version: Some("1.0.0".to_string()),
+                        artifact_sha256: Some("abc".to_string()),
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                },
+                move |exe, cancel_ctx| {
+                    let pf = pid_file_str.clone();
+                    let ent = Arc::clone(&entered_clone);
+                    let tdc = Arc::clone(&td_clone);
+                    let lock_check = Arc::clone(&inner_check);
+                    async move {
+                        ensure_linux_desktop_if_needed_with(
+                            exe.as_deref(),
+                            || async { false },
+                            |_| true,
+                            move || {
+                                provision_linux_desktop_environment_with(
+                                    || true,
+                                    || Some(LinuxPackageManager::Apt),
+                                    || async { true },
+                                    || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+                                    pick_linux_desktop_user,
+                                    move |script_path, _args| {
+                                        let td = script_path.parent().unwrap().to_path_buf();
+                                        *tdc.lock().unwrap() = Some(td.clone());
+                                        async move {
+                                            ent.notify_one();
+                                            let res = run_supervised_tail_command(
+                                                std::ffi::OsString::from("sh"),
+                                                vec![
+                                                    std::ffi::OsString::from("-c"),
+                                                    std::ffi::OsString::from(format!(
+                                                        "sleep 30 & echo $! > \"{}\"; wait",
+                                                        pf
+                                                    )),
+                                                ],
+                                                None,
+                                                Duration::from_secs(10),
+                                                OUTPUT_TAIL_BYTES,
+                                                cancel_ctx,
+                                            )
+                                            .await;
+                                            // Sidecar commit lock MUST still be held while TempDirGuard unwinds!
+                                            assert!(
+                                                !try_acquire_sidecar_commit(&lock_check),
+                                                "sidecar commit lock was released before provisioning unwound"
+                                            );
+                                            assert!(td.exists());
+                                            res
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    }
+                },
+                || Some(PathBuf::from("/tmp/fake-linux-worker")),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Sidecar lock is held and temp dir exists while desktop installer subprocess is running.
+        assert!(!try_acquire_sidecar_commit(&bridge.inner));
+        let td = observed_temp_dir.lock().unwrap().clone().unwrap();
+        assert!(td.exists());
+
+        // Revoke session auth: lock MUST only be released AFTER child process group dies & temp dir cleans up.
+        let _ = auth_tx.send(false);
+        let outcome = task.await.unwrap();
+        assert_eq!(outcome.reason, "session_revoked");
+        assert!(
+            !td.exists(),
+            "temp dir must be removed before bridge revoke returns"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>() {
+                assert_ne!(
+                    unsafe { libc::kill(gpid, 0) },
+                    0,
+                    "grandchild process {gpid} must be dead before lock release"
+                );
+            }
+        }
+        // Now sidecar lock MUST be cleanly re-acquirable.
+        assert!(try_acquire_sidecar_commit(&bridge.inner));
+        release_sidecar_commit(&bridge.inner);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_desktop_missing_libs_retry_preserves_cancel_cb_after_real_supervised_subprocess_and_skips_retry_on_revoke() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user,
+            provision_linux_desktop_environment_with, run_supervised_tail_command,
+            LinuxPackageManager, OUTPUT_TAIL_BYTES,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_retry_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        // Part A: real two-stage supervised commands (sudo probe + script) succeed; retry worker sees !cancel_cb() and succeeds.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_a = Arc::clone(&attempts);
+        let res_ok = run_install_or_refresh_locked_with(
+            &bridge.inner,
+            epoch,
+            &auth_rx,
+            true,
+            move |_, _, cancel_cb| {
+                assert!(
+                    !cancel_cb(),
+                    "cancel_cb must stay uncancelled before attempt and on retry after desktop provisioning"
+                );
+                let idx = att_a.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if idx == 0 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    } else {
+                        assert!(!cancel_cb(), "cancel_cb became poisoned during retry");
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: Some("abc".to_string()),
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            move |exe, cancel_ctx| async move {
+                ensure_linux_desktop_if_needed_with(
+                    exe.as_deref(),
+                    || async { false },
+                    |_| true,
+                    move || {
+                        let elev_ctx = cancel_ctx.clone();
+                        provision_linux_desktop_environment_with(
+                            || true,
+                            || Some(LinuxPackageManager::Apt),
+                            move || async move {
+                                let out = run_supervised_tail_command(
+                                    std::ffi::OsString::from("sh"),
+                                    vec![
+                                        std::ffi::OsString::from("-c"),
+                                        std::ffi::OsString::from("true"),
+                                    ],
+                                    None,
+                                    Duration::from_secs(3),
+                                    0,
+                                    elev_ctx,
+                                )
+                                .await;
+                                out.code == 0
+                            },
+                            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+                            pick_linux_desktop_user,
+                            move |_script_path, _args| async move {
+                                run_supervised_tail_command(
+                                    std::ffi::OsString::from("sh"),
+                                    vec![
+                                        std::ffi::OsString::from("-c"),
+                                        std::ffi::OsString::from("echo desktop_done"),
+                                    ],
+                                    None,
+                                    Duration::from_secs(5),
+                                    OUTPUT_TAIL_BYTES,
+                                    cancel_ctx,
+                                )
+                                .await
+                            },
+                        )
+                    },
+                )
+                .await
+            },
+            || None,
+        )
+        .await;
+        assert!(res_ok.updated);
+        assert_eq!(res_ok.reason, "updated");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Part B: parent auth revocation during desktop provisioning skips retry stage completely and cleans temp dir before lock release.
+        let attempts_rev = Arc::new(AtomicUsize::new(0));
+        let att_b = Arc::clone(&attempts_rev);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ent_b = Arc::clone(&entered);
+        let td_rev = Arc::new(StdMutex::new(None::<PathBuf>));
+        let td_b = Arc::clone(&td_rev);
+        let inner_rev = Arc::clone(&bridge.inner);
+        let auth_rx_rev = auth_rx.clone();
+        let task = tokio::spawn(async move {
+            run_install_or_refresh_locked_with(
+                &inner_rev,
+                epoch,
+                &auth_rx_rev,
+                true,
+                move |_, _, cancel_cb| {
+                    assert!(!cancel_cb());
+                    let idx = att_b.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(idx, 0, "retry phase 2 must never start after parent cancel");
+                    async {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    }
+                },
+                move |exe, cancel_ctx| {
+                    let ent = Arc::clone(&ent_b);
+                    let tdc = Arc::clone(&td_b);
+                    async move {
+                        ensure_linux_desktop_if_needed_with(
+                            exe.as_deref(),
+                            || async { false },
+                            |_| true,
+                            move || {
+                                provision_linux_desktop_environment_with(
+                                    || true,
+                                    || Some(LinuxPackageManager::Apt),
+                                    || async { true },
+                                    || {
+                                        Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
+                                            .to_string())
+                                    },
+                                    pick_linux_desktop_user,
+                                    move |script_path, _args| {
+                                        let td = script_path.parent().unwrap().to_path_buf();
+                                        *tdc.lock().unwrap() = Some(td.clone());
+                                        async move {
+                                            ent.notify_one();
+                                            run_supervised_tail_command(
+                                                std::ffi::OsString::from("sh"),
+                                                vec![
+                                                    std::ffi::OsString::from("-c"),
+                                                    std::ffi::OsString::from("sleep 10"),
+                                                ],
+                                                None,
+                                                Duration::from_secs(10),
+                                                OUTPUT_TAIL_BYTES,
+                                                cancel_ctx,
+                                            )
+                                            .await
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    }
+                },
+                || None,
+            )
+            .await
+        });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!try_acquire_sidecar_commit(&bridge.inner));
+        let td_path = td_rev.lock().unwrap().clone().unwrap();
+        assert!(td_path.exists());
+
+        let _ = auth_tx.send(false);
+        let outcome = task.await.unwrap();
+        assert_eq!(outcome.reason, "session_revoked");
+        assert_eq!(attempts_rev.load(Ordering::SeqCst), 1);
+        assert!(!td_path.exists());
+        assert!(try_acquire_sidecar_commit(&bridge.inner));
+        release_sidecar_commit(&bridge.inner);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_desktop_termination_unconfirmed_returns_promptly_logs_warning_and_releases_sidecar_lock() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user_with,
+            provision_linux_desktop_environment_outcome_with, LinuxPackageManager,
+            ScriptExecOutcome,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_unconf_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        for missing_libs_case in [false, true] {
+            bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+            let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+            let td_observed: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+            let td_clone = Arc::clone(&td_observed);
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let ent_clone = Arc::clone(&entered);
+            let warnings: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+            let warn_clone = Arc::clone(&warnings);
+
+            let inner_run = Arc::clone(&bridge.inner);
+            let auth_rx_run = auth_rx.clone();
+            let task = tokio::spawn(async move {
+                run_install_or_refresh_locked_with_diag(
+                    &inner_run,
+                    epoch,
+                    &auth_rx_run,
+                    true,
+                    move |_, _, _| async move {
+                        if missing_libs_case {
+                            WorkerInstallOutcome {
+                                updated: false,
+                                installed_version: None,
+                                target_version: Some("1.0.0".to_string()),
+                                artifact_sha256: Some("abc".to_string()),
+                                reason: "linux_worker_missing_shared_libs".to_string(),
+                                install_error_code: Some(
+                                    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                ),
+                            }
+                        } else {
+                            WorkerInstallOutcome {
+                                updated: true,
+                                installed_version: Some("1.0.0".to_string()),
+                                target_version: Some("1.0.0".to_string()),
+                                artifact_sha256: Some("abc".to_string()),
+                                reason: "updated".to_string(),
+                                install_error_code: None,
+                            }
+                        }
+                    },
+                    move |exe, _cancel_ctx| {
+                        let tdc = Arc::clone(&td_clone);
+                        let ent = Arc::clone(&ent_clone);
+                        async move {
+                            ensure_linux_desktop_if_needed_with(
+                                exe.as_deref(),
+                                || async { false },
+                                |_| !missing_libs_case,
+                                move || {
+                                    provision_linux_desktop_environment_outcome_with(
+                                        || true,
+                                        || Some(LinuxPackageManager::Apt),
+                                        || async { true },
+                                        || {
+                                            Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
+                                                .to_string())
+                                        },
+                                        |passwd| pick_linux_desktop_user_with(passwd, |_| true),
+                                        move |script_path, _args| {
+                                            *tdc.lock().unwrap() =
+                                                Some(script_path.parent().unwrap().to_path_buf());
+                                            async move {
+                                                ent.notify_one();
+                                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                                ScriptExecOutcome::TerminationUnconfirmed {
+                                                    detail: "elevated child EPERM; may still be finishing".to_string(),
+                                                }
+                                            }
+                                        },
+                                    )
+                                },
+                            )
+                            .await
+                        }
+                    },
+                    || Some(PathBuf::from("/tmp/fake-linux-worker")),
+                    move |msg| warn_clone.lock().unwrap().push(msg.to_string()),
+                )
+                .await
+            });
+
+            entered.notified().await;
+            let _ = auth_tx.send(false);
+            let outcome = task.await.unwrap();
+            assert_eq!(outcome.reason, "session_revoked");
+
+            let logged = warnings.lock().unwrap();
+            assert!(
+                logged.iter().any(|w| {
+                    w.contains("termination_unconfirmed")
+                        && w.contains("elevated child EPERM; may still be finishing")
+                }),
+                "expected local non-fatal TerminationUnconfirmed diagnostic on revoke (missing_libs_case={missing_libs_case}), got: {logged:?}"
+            );
+
+            let td = td_observed.lock().unwrap().clone().unwrap();
+            assert!(!td.exists(), "temp dir must be cleaned up on bounded exit");
+            assert!(try_acquire_sidecar_commit(&bridge.inner));
+            release_sidecar_commit(&bridge.inner);
+            let _ = auth_tx.send(true);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_access_state_persists_reloads_and_fails_closed_on_malformed_or_insecure_file() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-access-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let caps = Arc::new(StdMutex::new(vec![
+            "remote.desktop.windows.h264.v2".into(),
+            "remote.desktop.input.v1".into(),
+        ]));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            seen.clone(),
+            caps,
+            Arc::new(AtomicUsize::new(0)),
+        ));
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(!bridge.is_paused());
+        assert!(bridge
+            .capabilities()
+            .contains(&"remote.desktop.windows.h264.v2".to_string()));
+
+        let mut cap_rx = bridge.capability_watch().unwrap();
+        bridge.set_paused(true).await.unwrap();
+        assert!(bridge.is_paused());
+        assert!(cap_rx.changed().await.is_ok());
+        assert_eq!(
+            bridge.capabilities(),
+            vec![REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string()]
+        );
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s_blocked"), &out_tx, &auth_rx));
+        let term = out_rx.recv().await.unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term["reason"], REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE);
+        assert_eq!(term["detail"], "access_paused");
+        assert!(seen.lock().unwrap().is_empty(), "worker must not start when paused");
+
+        // Reloading from disk preserves paused=true
+        let bridge_reloaded = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(bridge_reloaded.is_paused());
+
+        // Resume restores worker capabilities
+        bridge_reloaded.set_paused(false).await.unwrap();
+        assert!(!bridge_reloaded.is_paused());
+        assert!(bridge_reloaded
+            .capabilities()
+            .contains(&"remote.desktop.windows.h264.v2".to_string()));
+
+        // Malformed file fails closed
+        let state_path = dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+        fs::write(&state_path, b"{not json").unwrap();
+        let bridge_corrupt = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(bridge_corrupt.is_paused());
+
+        // World-readable file fails closed on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&state_path, br#"{"version":1,"paused":false}"#).unwrap();
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let bridge_insecure = EdgeRemoteDesktopBridge::with_test_launcher(
+                test_cfg(&dir),
+                cred,
+                true,
+                true,
+                launcher,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            );
+            assert!(bridge_insecure.is_paused());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_panel_disconnect_stop_all_traffic_and_ipc_access_state() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-local-ops-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let caps = Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()]));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(
+            DuplexTestLauncher::new(seen, caps, Arc::new(AtomicUsize::new(0)))
+                .with_recorded_commands(recorded.clone()),
+        );
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred,
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("sess_live"), &out_tx, &auth_rx));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !bridge.inner.core.lock().await.active_session_ids().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Simulate worker status + local traffic telemetry frames
+        {
+            let mut core = bridge.inner.core.lock().await;
+            let status_line = json!({
+                "type": crate::remote_desktop::REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_1",
+                "sessionId": "sess_live",
+                "capability": sample_cap(),
+                "mode": "control",
+                "inputEpoch": 1,
+                "state": "direct",
+                "inputEnabled": true,
+                "peerConnected": true
+            })
+            .to_string();
+            assert!(matches!(
+                core.push_inbound_line(&status_line, None),
+                crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(_)
+            ));
+            let traffic_line = json!({
+                "type": crate::remote_desktop::REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
+                "requestId": "req_1",
+                "sessionId": "sess_live",
+                "capability": sample_cap(),
+                "transportId": "peer_1",
+                "bytesSent": 1024,
+                "bytesReceived": 4096
+            })
+            .to_string();
+            assert!(matches!(
+                core.push_inbound_line(&traffic_line, None),
+                crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore
+            ));
+        }
+
+        let snap = bridge.status_snapshot().await;
+        assert_eq!(snap.connections.len(), 1);
+        assert_ne!(snap.connections[0].id, "sess_live");
+        assert_eq!(snap.connections[0].label, "#1");
+        assert_eq!(snap.connections[0].mode, "control");
+        assert_eq!(snap.traffic.total.bytes_sent, 1024);
+        assert_eq!(snap.traffic.total.bytes_received, 4096);
+
+        assert!(!bridge.disconnect("missing_public_id").await.unwrap());
+        let pub_id = snap.connections[0].id.clone();
+        assert!(bridge.disconnect(&pub_id).await.unwrap());
+
+        // DuplexTestLauncher auto-emits TERMINAL on STOP
+        let term = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(msg) = out_rx.recv().await {
+                    if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
+                        break msg;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(term["sessionId"], "sess_live");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bridge.status_snapshot().await.connections.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap_after = bridge.status_snapshot().await;
+        assert!(snap_after.connections.is_empty());
+        assert_eq!(snap_after.traffic.connections.len(), 1);
+        assert!(snap_after.traffic.connections[0].ended_at.is_some());
+
+        // Toggle pause forwards local_access_state to active worker over IPC
+        bridge.set_paused(true).await.unwrap();
+        bridge.set_paused(false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let recs = recorded.lock().unwrap().clone();
+                let has_paused = recs.iter().any(|v| {
+                    v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+                        && v.get("paused").and_then(|p| p.as_bool()) == Some(true)
+                });
+                let has_resumed = recs.iter().any(|v| {
+                    v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+                        && v.get("paused").and_then(|p| p.as_bool()) == Some(false)
+                });
+                if has_paused && has_resumed {
+                    break;
+                }
+                drop(recs);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_set_paused_and_prepare_linearize_without_admitting_session_after_pause() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-pause-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+
+        struct GateWorkerLauncher {
+            inner: DuplexTestLauncher,
+            start_entered: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkerLauncher for GateWorkerLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let start_entered = self.start_entered.clone();
+                let allow_finish = self.allow_finish.clone();
+                let fut = self.inner.start_worker(connection_generation, event_tx);
+                Box::pin(async move {
+                    start_entered.notify_one();
+                    allow_finish.notified().await;
+                    fut.await
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(GateWorkerLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()])),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_recorded_commands(recorded.clone()),
+            start_entered: start_entered.clone(),
+            allow_finish: allow_finish.clone(),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred,
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_race_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        start_entered.notified().await;
+
+        // Pause concurrently while slow worker startup is still in flight
+        bridge.set_paused(true).await.unwrap();
+        allow_finish.notify_one();
+
+        let term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term["sessionId"], "sess_race_1");
+        assert_eq!(term["reason"], REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE);
+        assert_eq!(term["detail"], "access_paused");
+
+        // Fence cleared, zero active sessions, and zero PREPARE forwarded to worker
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.inner.core.lock().await.active_session_ids().is_empty());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let recs = recorded.lock().unwrap().clone();
+        assert!(
+            !recs
+                .iter()
+                .any(|v| v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_MSG_PREPARE)),
+            "worker must not receive PREPARE when pause linearized ahead of track/send: {recs:?}"
+        );
+        assert!(recs.iter().any(|v| {
+            v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+                && v.get("paused").and_then(|p| p.as_bool()) == Some(true)
+        }));
+
+        // Resuming allows subsequent PREPARE to succeed normally
+        bridge.set_paused(false).await.unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_after_resume"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bridge
+                    .inner
+                    .core
+                    .lock()
+                    .await
+                    .active_session_ids()
+                    .contains("sess_after_resume")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_resume_and_worker_install_converge_to_unpaused_worker_state_and_conserve_reservations() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-resume-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+
+        struct GateResumeLauncher {
+            inner: DuplexTestLauncher,
+            start_entered: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkerLauncher for GateResumeLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let start_entered = self.start_entered.clone();
+                let allow_finish = self.allow_finish.clone();
+                let fut = self.inner.start_worker(connection_generation, event_tx);
+                Box::pin(async move {
+                    start_entered.notify_one();
+                    allow_finish.notified().await;
+                    fut.await
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(GateResumeLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()])),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_recorded_commands(recorded.clone()),
+            start_entered: start_entered.clone(),
+            allow_finish: allow_finish.clone(),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred,
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Queue TWO PREPARE items for the same session_id while worker startup is suspended:
+        // prepare_counts["sess_dup"] == 2 initially.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_dup"),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_dup"),
+            &out_tx,
+            &auth_rx,
+        ));
+        start_entered.notified().await;
+        assert_eq!(
+            bridge.inner.fence.lock().unwrap().prepare_counts.get("sess_dup").copied(),
+            Some(2),
+            "both queued PREPAREs must hold independent reservations"
+        );
+
+        // Pause while slow worker start is in flight, then resume right around handle install.
+        bridge.set_paused(true).await.unwrap();
+        let bridge_resume = bridge.clone();
+        let resume_task = tokio::spawn(async move {
+            bridge_resume.set_paused(false).await.unwrap();
+        });
+        allow_finish.notify_one();
+        resume_task.await.unwrap();
+
+        // Wait for both queued items on sess_dup to finish processing.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let remaining = bridge
+                    .inner
+                    .fence
+                    .lock()
+                    .unwrap()
+                    .prepare_counts
+                    .get("sess_dup")
+                    .copied()
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Conservation check: neither item double-decremented nor leaked reservation.
+        assert!(bridge
+            .inner
+            .fence
+            .lock()
+            .unwrap()
+            .prepare_counts
+            .is_empty());
+
+        // Wait briefly for worker pipe reader to record all IPC frames, then check final
+        // local_access_state on the installed worker handle is consistent with !is_paused().
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let recs = recorded.lock().unwrap().clone();
+        let access_states: Vec<bool> = recs
+            .iter()
+            .filter(|v| {
+                v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+            })
+            .filter_map(|v| v.get("paused").and_then(|p| p.as_bool()))
+            .collect();
+        if let Some(&last_state) = access_states.last() {
+            assert!(
+                !last_state,
+                "installed worker must never retain stale paused=true after concurrent resume: {access_states:?}"
+            );
+        }
+
+        // Clean drain of any terminal emitted before resume took effect
+        while out_rx.try_recv().is_ok() {}
+        assert!(!bridge.is_paused());
+
+        // Subsequent PREPARE succeeds cleanly
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_post_resume"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bridge
+                    .inner
+                    .core
+                    .lock()
+                    .await
+                    .active_session_ids()
+                    .contains("sess_post_resume")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sequential_sessions_recycle_idle_worker_on_next_prepare_and_clear_fence() {
+        let dir = std::env::temp_dir().join(format!("rd_br_recycle_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_seq_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m1["sessionId"], "sid_seq_1");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_seq1",
+                "sessionId": "sid_seq_1",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t1["sessionId"], "sid_seq_1");
+
+        // Worker remains warm until next PREPARE or shutdown_for_upgrade.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Next sequential PREPARE recycles the idle worker cleanly and clears pending_cleanups.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_seq_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m2["sessionId"], "sid_seq_2");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_seq2",
+                "sessionId": "sid_seq_2",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_sessions_reuse_single_active_worker_without_recycling() {
+        let dir = std::env::temp_dir().join(format!("rd_br_reuse_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_con_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m1["sessionId"], "sid_con_1");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Concurrent second session shares the live worker without tearing down sid_con_1.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_con_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m2["sessionId"], "sid_con_2");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        assert!(bridge.dispatch_command(
+            "remote_desktop.offer",
+            &json!({
+                "type": "remote_desktop.offer",
+                "requestId": "req_offer_con_1",
+                "sessionId": "sid_con_1",
+                "capability": cap,
+                "sdp": "v=0-offer",
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let ans1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ans1["type"], REMOTE_DESKTOP_MSG_ANSWER);
+        assert_eq!(ans1["sessionId"], "sid_con_1");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_recycle_waits_for_confirmed_worker_exit_before_spawning_and_recovers_after_exit() {
+        let dir = std::env::temp_dir().join(format!("rd_br_stubborn_rec_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (release_tx, release_rx) = watch::channel(false);
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+
+        // Hold only the first worker generation on close so recycle confirmation times out.
+        struct HoldFirstCloseLauncher {
+            inner: DuplexTestLauncher,
+            release_rx: watch::Receiver<bool>,
+        }
+        impl WorkerLauncher for HoldFirstCloseLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                if connection_generation == 1 {
+                    let mut hold = self.inner.clone_with_hold(self.release_rx.clone());
+                    hold.auto_emit_terminal_on_stop = true;
+                    Box::pin(async move {
+                        hold.start_worker(connection_generation, event_tx).await
+                    })
+                } else {
+                    self.inner.start_worker(connection_generation, event_tx)
+                }
+            }
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(HoldFirstCloseLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::clone(&seen_order),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::clone(&spawn_count),
+            ),
+            release_rx,
+        });
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_stub_1",
+                "sessionId": "sid_stub_1",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+
+        // Next PREPARE attempts to recycle gen1 while gen1 refuses to close -> must fail closed
+        // with worker_recycle_timeout and MUST NOT spawn gen2 prematurely.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t2["sessionId"], "sid_stub_2");
+        assert_eq!(t2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(t2["detail"], "worker_recycle_timeout");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        assert!(bridge.is_upgrade_blocked());
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&1));
+
+        // Another PREPARE while gen1 exit is still unconfirmed also stays gated without spawning.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_3"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t3 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t3["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t3["detail"], "worker_cleanup_pending");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Once gen1 confirms exit, background reaper clears pending_cleanups and retry succeeds.
+        let _ = release_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_4"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m4 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m4["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m4["sessionId"], "sid_stub_4");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closed_ipc_handle_without_confirmed_exit_waits_for_exit_before_spawning_next_worker() {
+        let dir = std::env::temp_dir().join(format!("rd_br_closed_noexit_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Install a handle whose IPC is already closed (closed=true), while process exit is
+        // still unconfirmed (exit_rx=false) and WorkerEvent::Disconnected has not taken worker_handle.
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(true));
+        let (closed_tx, closed_rx) = watch::channel(true);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        drop(closed_tx);
+        *bridge.inner.worker_handle.lock().await =
+            Some(WorkerSessionHandle::from_raw_with_close_for_test(
+                cmd_tx,
+                77,
+                None,
+                closed,
+                closed_rx,
+                Some(exit_rx),
+            ));
+        bridge
+            .inner
+            .last_prepare_worker_gen
+            .store(77, Ordering::Release);
+        {
+            let mut core = bridge.inner.core.lock().await;
+            core.track_command(&make_prepare("sid_stale_0"), 77, None, Instant::now())
+                .unwrap();
+            let mut state = bridge.inner.fence.lock().unwrap();
+            state.active_sessions = core.active_session_ids();
+        }
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let terms = [first, second];
+        let stale_term = terms
+            .iter()
+            .find(|m| m["sessionId"] == "sid_stale_0")
+            .expect("stale generation session must be failed on closed-handle cleanup");
+        assert_eq!(stale_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(stale_term["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        let new_term = terms
+            .iter()
+            .find(|m| m["sessionId"] == "sid_closed_1")
+            .expect("incoming PREPARE must fail closed while old process exit is unconfirmed");
+        assert_eq!(new_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(new_term["detail"], "worker_recycle_timeout");
+
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            0,
+            "new worker must not spawn when closed handle has unconfirmed exit"
+        );
+        assert!(
+            bridge.inner.worker_handle.lock().await.is_none(),
+            "closed handle must have been taken for confirmed cleanup"
+        );
+        assert!(
+            bridge.inner.core.lock().await.active_session_ids().is_empty(),
+            "stale generation session must be cleared from core"
+        );
+        assert!(
+            bridge
+                .inner
+                .fence
+                .lock()
+                .unwrap()
+                .pending_cleanups
+                .contains(&77)
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        // Subsequent PREPARE while exit is still unconfirmed must also refuse to spawn.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t2["sessionId"], "sid_closed_2");
+        assert_eq!(t2["detail"], "worker_cleanup_pending");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 0);
+
+        // Once the old worker finally exits, pending_cleanups clears and the next PREPARE spawns.
+        let _ = exit_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_3"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m3 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m3["sessionId"], "sid_closed_3");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_and_terminal_linearize_without_sending_to_recycled_or_reusing_idle_worker() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lin_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let gen1_cmds = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let gen2_cmds = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let gen2_start_entered = Arc::new(tokio::sync::Notify::new());
+        let allow_gen2_start = Arc::new(tokio::sync::Notify::new());
+
+        struct GenTrackingLauncher {
+            inner: DuplexTestLauncher,
+            gen1_cmds: Arc<StdMutex<Vec<Value>>>,
+            gen2_cmds: Arc<StdMutex<Vec<Value>>>,
+            gen2_start_entered: Arc<tokio::sync::Notify>,
+            allow_gen2_start: Arc<tokio::sync::Notify>,
+        }
+        impl WorkerLauncher for GenTrackingLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let mut child = self.inner.clone_with_recorded(if connection_generation == 1 {
+                    Arc::clone(&self.gen1_cmds)
+                } else {
+                    Arc::clone(&self.gen2_cmds)
+                });
+                child.auto_emit_terminal_on_stop = true;
+                if connection_generation == 2 {
+                    let entered = Arc::clone(&self.gen2_start_entered);
+                    let allow = Arc::clone(&self.allow_gen2_start);
+                    Box::pin(async move {
+                        entered.notify_one();
+                        allow.notified().await;
+                        child.start_worker(connection_generation, event_tx).await
+                    })
+                } else {
+                    Box::pin(async move {
+                        child.start_worker(connection_generation, event_tx).await
+                    })
+                }
+            }
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(GenTrackingLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::clone(&spawn_count),
+            ),
+            gen1_cmds: Arc::clone(&gen1_cmds),
+            gen2_cmds: Arc::clone(&gen2_cmds),
+            gen2_start_entered: Arc::clone(&gen2_start_entered),
+            allow_gen2_start: Arc::clone(&allow_gen2_start),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Session s_old runs and finishes on gen 1 -> gen 1 is now warm/idle/dirty.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_old"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m_old = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_old["sessionId"], "s_old");
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_old",
+                "sessionId": "s_old",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t_old = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_old["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert!(bridge.inner.core.lock().await.active_session_ids().is_empty());
+
+        // Dispatch concurrent PREPARE s_new_1 (triggers recycle + slow gen 2 startup)
+        // and immediately dispatch concurrent PREPARE s_new_2 while gen 2 is starting.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_new_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        gen2_start_entered.notified().await;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_new_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        allow_gen2_start.notify_one();
+
+        let mut ready_sids = HashSet::new();
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+            ready_sids.insert(msg["sessionId"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            ready_sids,
+            HashSet::from(["s_new_1".to_string(), "s_new_2".to_string()])
+        );
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            2,
+            "concurrent PREPAREs must share the newly spawned gen2 without spawning gen3"
+        );
+
+        let g1_prepares: Vec<String> = gen1_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == REMOTE_DESKTOP_MSG_PREPARE)
+            .filter_map(|c| c["sessionId"].as_str().map(str::to_string))
+            .collect();
+        let g2_prepares: HashSet<String> = gen2_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == REMOTE_DESKTOP_MSG_PREPARE)
+            .filter_map(|c| c["sessionId"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(g1_prepares, vec!["s_old".to_string()]);
+        assert_eq!(
+            g2_prepares,
+            HashSet::from(["s_new_1".to_string(), "s_new_2".to_string()])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_event_payloads_omit_sensitive_fields_and_bound_tokens() {
+        let oversized_sid = format!("sess_{}\nsecret_cap_leak", "x".repeat(200));
+        let secret_unknown_type = "remote_desktop.secret_type_token_leak";
+        let secret_err = "raw_dynamic_error_secret_token_999";
+        let samples = vec![
+            diag_worker_recycled(1, "idle_prepare"),
+            diag_prepare_sent(2, &oversized_sid),
+            diag_worker_answer(2, "sid_ans"),
+            diag_terminal(Some(2), Some("sid_term"), secret_err, Some(secret_err)),
+            diag_terminal(None, None, "protocol_error", Some("prepare_shape")),
+            diag_validation_rejected(
+                Some(2),
+                "worker_message",
+                Some(secret_unknown_type),
+                "answer_shape",
+            ),
+        ];
+        for payload in &samples {
+            let obj = payload.as_object().unwrap();
+            for forbidden in ["capability", "sdp", "iceServers", "username", "credential", "nonce", "token"] {
+                assert!(!obj.contains_key(forbidden), "must omit sensitive key {forbidden}");
+            }
+            if let Some(sid) = obj.get("sessionId").and_then(|v| v.as_str()) {
+                assert!(sid.chars().count() <= 128);
+                assert!(!sid.contains('\n'));
+            }
+        }
+        let rej_str = samples[5].to_string();
+        assert!(!rej_str.contains("secret_type_token_leak"));
+        assert!(rej_str.contains("unknown_remote_desktop"));
+        assert!(!rej_str.contains("sessionId"));
+
+        let term_secret_str = samples[3].to_string();
+        assert!(!term_secret_str.contains(secret_err));
+        assert!(term_secret_str.contains("terminal_other"));
+        assert!(term_secret_str.contains("worker_error"));
+
+        let term_rejected_str = samples[4].to_string();
+        assert!(!term_rejected_str.contains("sessionId"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_diagnostic_log_records_recycle_lifecycle_and_rejections_without_secrets() {
+        let dir = std::env::temp_dir().join(format!("rd_br_win_diag_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let cap = "secret_cap_token_value_must_never_be_logged";
+        assert_eq!(cap.len(), crate::remote_desktop::REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN);
+        let rejected_sid_secret = "sid_secret_leak_payload_987";
+        let rejected_type_secret = "remote_desktop.secret_type_cmd_leak_654";
+        let mut prep1 = make_prepare("sid_diag_1");
+        prep1["capability"] = json!(cap);
+        prep1["iceServers"] = json!([{
+            "urls": "turn:turn.example.test:3478",
+            "username": "turn_user_secret",
+            "credential": "turn_cred_secret"
+        }]);
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &prep1, &out_tx, &auth_rx));
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+
+        assert!(bridge.dispatch_command(
+            "remote_desktop.offer",
+            &json!({
+                "type": "remote_desktop.offer",
+                "requestId": "req_offer_diag",
+                "sessionId": "sid_diag_1",
+                "capability": cap,
+                "sdp": "v=0-secret-offer-sdp",
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let ans = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(ans["type"], REMOTE_DESKTOP_MSG_ANSWER);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_diag",
+                "sessionId": "sid_diag_1",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+
+        // Rejected malformed PREPARE carrying unverified secret sessionId + cap
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_PREPARE,
+                "requestId": "req_bad_1",
+                "sessionId": rejected_sid_secret,
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+
+        // Rejected unknown command type carrying secret type & sessionId
+        assert!(bridge.dispatch_command(
+            rejected_type_secret,
+            &json!({
+                "type": rejected_type_secret,
+                "requestId": "req_bad_2",
+                "sessionId": rejected_sid_secret,
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let bad2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bad2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(bad2["requestId"], "req_bad_2");
+
+        // Second PREPARE recycles idle worker and logs worker_recycled + prepare_sent
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("sid_diag_2"), &out_tx, &auth_rx));
+        let m2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+
+        let log_path = crate::remote_desktop::windows_session::worker_log_path(&dir);
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        for expected_event in [
+            "\"event\":\"prepare_sent\"",
+            "\"event\":\"answer\"",
+            "\"event\":\"terminal\"",
+            "\"event\":\"validation_rejected\"",
+            "\"event\":\"worker_recycled\"",
+        ] {
+            assert!(log_text.contains(expected_event), "missing {expected_event} in {log_text}");
+        }
+        assert!(log_text.contains("unknown_remote_desktop"));
+        for forbidden_secret in [
+            cap,
+            rejected_sid_secret,
+            rejected_type_secret,
+            "turn_user_secret",
+            "turn_cred_secret",
+            "v=0-secret-offer-sdp",
+            "v=0-answer",
+        ] {
+            assert!(!log_text.contains(forbidden_secret), "secret leaked in {log_text}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

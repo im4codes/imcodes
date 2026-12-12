@@ -8,6 +8,7 @@ import { render, screen, fireEvent, cleanup, waitFor, act, within } from '@testi
 import {
   CLAUDE_CODE_MODEL_IDS,
   CODEX_MODEL_IDS,
+  DEFAULT_CLAUDE_CODE_MODEL_ID,
 } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
@@ -50,7 +51,11 @@ vi.mock('../../src/api.js', () => ({
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   saveSessionSupervisorDefaults: (_serverId: string, _sessionName: string, value: unknown) => saveSupervisorDefaultsMock(value),
   saveSupervisorDefaults: (...args: unknown[]) => saveSupervisorDefaultsMock(...args),
-  getUserPref: () => fetchSupervisorDefaultsMock(),
+  getUserPref: (key?: string) => (
+    key === 'non_developer_mode' || key === 'non_dev_supervision_disabled_sessions'
+      ? Promise.resolve(null)
+      : fetchSupervisorDefaultsMock()
+  ),
   saveUserPref: (_key: string, value: unknown) => saveSupervisorDefaultsMock(value),
   onUserPrefChanged: () => () => undefined,
   fetchSessionIdentityProfile: (...args: unknown[]) => fetchSessionIdentityProfileMock(...args),
@@ -2203,7 +2208,7 @@ describe('SessionSettingsDialog supervision', () => {
 
     // Selected model must have been reset to a Claude default (not a stale Codex model)
     await waitFor(() => {
-      expect(CLAUDE_CODE_MODEL_IDS.includes(modelSelect.value as typeof CLAUDE_CODE_MODEL_IDS[number])).toBe(true);
+      expect(modelSelect.value).toBe(DEFAULT_CLAUDE_CODE_MODEL_ID);
     });
 
     // A provider switch is committed by Save, not a separate /model command.
@@ -2211,7 +2216,32 @@ describe('SessionSettingsDialog supervision', () => {
     expect((applyButton as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: /save/i }));
     await waitFor(() => expect(patchSessionMock).toHaveBeenCalledWith('srv-1', 'deck_proj_brain', {
-      agentType: 'claude-code-sdk', requestedModel: CLAUDE_CODE_MODEL_IDS[0], activeModel: null,
+      agentType: 'claude-code-sdk', requestedModel: DEFAULT_CLAUDE_CODE_MODEL_ID, activeModel: null,
+    }));
+    expect(ws.sendSessionMessage).not.toHaveBeenCalled();
+  });
+
+  it('resets model to DEFAULT_CLAUDE_CODE_MODEL_ID when switching provider to claude-code CLI', async () => {
+    const ws = makeIdentityAckWs();
+    const onClose = vi.fn();
+    render(<SessionSettingsDialog
+      serverId="srv-1" sessionName="deck_proj_brain"
+      label="Brain" description="" cwd="/proj" type="codex-sdk"
+      activeModel={CODEX_MODEL_IDS[0]} requestedModel={CODEX_MODEL_IDS[0]} modelDisplay={CODEX_MODEL_IDS[0]}
+      transportConfig={null} surface="session" ws={ws as any} onClose={onClose}
+    />);
+
+    const typeSelect = screen.getByTestId('session-agent-type') as HTMLSelectElement;
+    changeSelect(typeSelect, 'claude-code');
+
+    const modelSelect = screen.getByLabelText('label') as HTMLSelectElement;
+    await waitFor(() => {
+      expect(modelSelect.value).toBe(DEFAULT_CLAUDE_CODE_MODEL_ID);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /save/i }));
+    await waitFor(() => expect(patchSessionMock).toHaveBeenCalledWith('srv-1', 'deck_proj_brain', {
+      agentType: 'claude-code', requestedModel: DEFAULT_CLAUDE_CODE_MODEL_ID, activeModel: null,
     }));
     expect(ws.sendSessionMessage).not.toHaveBeenCalled();
   });
@@ -2306,5 +2336,87 @@ describe('SessionSettingsDialog supervision', () => {
     fireEvent.input(inputForLabel('label'), { target: { value: 'New Brain' } });
     fireEvent.click(screen.getByRole('button', { name: /save/i }));
     await waitFor(() => expect(patchSessionMock).toHaveBeenLastCalledWith('srv-1', 'deck_proj_brain', { label: 'New Brain' }));
+  });
+
+  it('triggers providerChanged even when surface prop is omitted and sanitizes polluted agy-model preference', async () => {
+    localStorage.setItem('imcodes-agy-model', 'gpt-6-sol');
+    const onSaved = vi.fn();
+    render(<SessionSettingsDialog serverId="srv-1" sessionName="deck_proj_brain" label="Brain" description="" cwd="/proj"
+      type="codex-sdk" activeModel="gpt-6-sol" requestedModel="gpt-6-sol" transportConfig={null}
+      onClose={vi.fn()} onSaved={onSaved} />);
+    changeSelect(screen.getByTestId('session-agent-type'), AGY_SDK_PROVIDER_ID);
+    await waitFor(() => expect((screen.getByLabelText('label') as HTMLSelectElement).value).toBe(AGY_DEFAULT_MODEL_ID));
+    fireEvent.click(screen.getByRole('button', { name: /save/i }));
+    await waitFor(() => expect(patchSessionMock).toHaveBeenCalledWith('srv-1', 'deck_proj_brain', {
+      agentType: AGY_SDK_PROVIDER_ID,
+      requestedModel: AGY_DEFAULT_MODEL_ID,
+      activeModel: null,
+    }));
+  });
+
+  it('keeps shell and script agent options visible and selectable without share restriction', () => {
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-6-sol"
+        requestedModel="gpt-6-sol"
+        transportConfig={null}
+        surface="session"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const select = screen.getByTestId('session-agent-type') as HTMLSelectElement;
+    const shellOption = select.querySelector('option[value="shell"]') as HTMLOptionElement | null;
+    const scriptOption = select.querySelector('option[value="script"]') as HTMLOptionElement | null;
+    expect(shellOption).not.toBeNull();
+    expect(scriptOption).not.toBeNull();
+    expect(shellOption!.disabled).toBe(false);
+    expect(scriptOption!.disabled).toBe(false);
+    expect(select.querySelector('option[value="claude-code"]')).not.toBeNull();
+  });
+
+  it('clears prior nonDeveloperAutoCollaboration override when Developer saves supervision settings with explicit pairEngine', async () => {
+    render(
+      <SessionSettingsDialog
+        surface="supervision"
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel={CODEX_MODEL_IDS[0]}
+        peerAuditSessions={[makePeerAuditSession()]}
+        transportConfig={{
+          supervision: {
+            mode: 'off',
+            pairEngine: 'pairs',
+            nonDeveloperAutoCollaboration: 'off',
+          },
+        }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const saveButton = screen.getByRole('button', { name: /save/i }) as HTMLButtonElement;
+    await waitFor(() => expect(saveButton.disabled).toBe(false));
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(patchSessionMock).toHaveBeenCalled();
+    });
+    const savedPayload = patchSessionMock.mock.calls.at(-1)?.[2] as {
+      transportConfig?: { supervision?: { pairEngine?: string; nonDeveloperAutoCollaboration?: string } };
+    };
+    expect(savedPayload.transportConfig?.supervision?.pairEngine).toBe('pairs');
+    expect(savedPayload.transportConfig?.supervision?.nonDeveloperAutoCollaboration).toBeUndefined();
   });
 });

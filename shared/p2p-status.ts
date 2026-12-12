@@ -196,6 +196,7 @@ export interface P2pRunUpdatePayload {
   execution_attempt?: number | null;
   execution_cycle_current?: number | null;
   execution_cycle_total?: number | null;
+  execution_pair_task_ids?: string[];
   hop_started_at?: number | null;
   initiator_label?: string | null;
   current_target_session?: string | null;

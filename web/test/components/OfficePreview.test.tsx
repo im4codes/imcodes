@@ -60,10 +60,13 @@ vi.mock('pdfjs-dist', () => ({
 // The real SheetJS escapes cell text, but the npm package is frozen at 0.18.5
 // (fixes ship only on the SheetJS CDN), so the component must not depend on it.
 // This mock returns markup verbatim to assert OUR sanitization does the work.
-const xlsxApi = vi.hoisted(() => ({ html: '' }));
+const xlsxApi = vi.hoisted(() => ({
+  html: '',
+  workbook: null as null | { SheetNames: string[]; Sheets: Record<string, unknown> },
+}));
 
 vi.mock('xlsx', () => ({
-  read: () => ({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } }),
+  read: () => xlsxApi.workbook ?? { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': 'A1:B2' } } },
   utils: { sheet_to_html: () => xlsxApi.html },
 }));
 
@@ -226,7 +229,10 @@ describe('OfficePreview PDF worker setup', () => {
 describe('OfficePreview — XLSX sanitization', () => {
   const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-  afterEach(() => { cleanup(); });
+  afterEach(() => {
+    xlsxApi.workbook = null;
+    cleanup();
+  });
 
   it('strips scripts and event handlers from spreadsheet-derived markup', async () => {
     installFetchStub();
@@ -251,6 +257,23 @@ describe('OfficePreview — XLSX sanitization', () => {
 
     await waitFor(() => expect(container.textContent).toContain('hello'));
     expect(container.textContent).toContain('42');
+  });
+
+  it.each([
+    ['zero sheets', { SheetNames: [], Sheets: {} }],
+    ['missing sheet object', { SheetNames: ['Sheet1'], Sheets: {} }],
+    ['whitespace !ref', { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': '   ' } } }],
+    ['malformed !ref', { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': ':B2' } } }],
+  ] as const)('renders empty placeholder instead of throwing on %s', async (_label, wb) => {
+    installFetchStub();
+    xlsxApi.workbook = wb;
+    xlsxApi.html = '<table><tr><td>should-not-render</td></tr></table>';
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { container, getByTestId } = render(<OfficePreview srcUrl="https://example.test/empty" mimeType={XLSX_MIME} path="/tmp/empty.xlsx" />);
+
+    await waitFor(() => expect(getByTestId('xlsx-preview-empty').textContent).toBe('This spreadsheet is empty'));
+    expect(container.textContent).not.toContain('XLSX preview failed');
+    expect(container.textContent).not.toContain('should-not-render');
   });
 });
 
@@ -351,6 +374,56 @@ describe('OfficePreview — Embedded ONLYOFFICE & permission controls', () => {
       ).toBe(true),
     );
   });
+
+  it.each(['close', 'view', 'local', 'pagehide', 'beforeunload'] as const)(
+    'releases exactly one Cloud Docs admission via keepalive on %s',
+    async (exit) => {
+      const docEditor = vi.fn().mockImplementation(() => ({ destroyEditor: vi.fn() }));
+      installOnlyOfficeScriptLoadMock(docEditor);
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/onlyoffice/config')) {
+          const mode = url.includes('mode=view') ? 'view' : 'edit';
+          return Response.json({
+            enabled: true, role: 'editor', allowDownload: true, mode, engine: 'onlyoffice',
+            editorSessionToken: mode === 'edit' ? 'test-editor-session' : undefined,
+            fileUrl: 'https://files.test/notes.md',
+            scriptUrl: 'https://files.test/api.js',
+            config: {
+              documentType: 'word',
+              document: { fileType: 'md', key: 'notes-key', title: 'notes.md', url: 'https://files.test/notes.md' },
+              editorConfig: { mode, user: { id: 'u', name: 'Editor' } },
+            },
+          });
+        }
+        if (url === 'https://files.test/notes.md') return new Response('# Markdown');
+        return Response.json({ ok: true });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const mounted = render(<OfficePreview
+        srcUrl="https://files.test/notes.md" mimeType="text/markdown" path="notes.md"
+        cloudDocId="cdoc_editor_release" initialMode="edit"
+      />);
+      await waitFor(() => expect(docEditor).toHaveBeenCalledOnce());
+      const releases = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/editor-session/release'));
+      expect(releases()).toHaveLength(0);
+      if (exit === 'view') fireEvent.click(mounted.getByTestId('onlyoffice-mode-view'));
+      else if (exit === 'local') fireEvent.click(mounted.getByTestId('onlyoffice-fallback-btn'));
+      else if (exit !== 'close') {
+        fireEvent(window, new Event(exit));
+        fireEvent(window, new Event('pagehide'));
+      }
+      if (exit !== 'close') await waitFor(() => expect(releases()).toHaveLength(1));
+      mounted.unmount();
+      await waitFor(() => expect(releases()).toHaveLength(1));
+      const [url, init] = releases()[0]!;
+      expect(String(url)).toContain('/api/cloud-docs/cdoc_editor_release/editor-session/release');
+      expect(init).toMatchObject({
+        method: 'POST', keepalive: true, body: JSON.stringify({ editorSessionToken: 'test-editor-session' }),
+      });
+    },
+  );
 
   it('automatically falls back to local preview when ONLYOFFICE is disabled on the server', async () => {
     xlsxApi.html = '<table><tr><td>local-fallback-cell</td></tr></table>';
@@ -1631,6 +1704,146 @@ describe('OfficePreview fallback document transitions', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
       window.DocsAPI = origDocsApi;
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('installs zoom guards on ONLYOFFICE wrapper and same-origin editor iframe while preserving inner canvas zoom', async () => {
+    const origDocsApi = window.DocsAPI;
+    let iframeDoc: Document | null = null;
+
+    const api = await import('../../src/api.js');
+    vi.spyOn(api, 'fetchCloudDocOnlyOfficeConfig').mockResolvedValue({
+      enabled: true,
+      role: 'editor',
+      canManageShare: false,
+      allowDownload: true,
+      mode: 'edit',
+      scriptUrl: 'https://onlyoffice.test/web-apps/apps/api/documents/api.js',
+      config: {
+        documentType: 'word',
+        document: { title: 'notes.docx', url: 'https://files.test/notes.docx', fileType: 'docx', key: 'k-zoom-guard' },
+        editorConfig: { mode: 'edit' },
+      },
+    } as unknown as Awaited<ReturnType<typeof api.fetchCloudDocOnlyOfficeConfig>>);
+
+    const scriptSpy = installOnlyOfficeScriptLoadMock(
+      vi.fn((holderId: string) => {
+        const editorHostEl = document.getElementById(holderId);
+        if (editorHostEl) {
+          const iframe = document.createElement('iframe');
+          editorHostEl.appendChild(iframe);
+          iframeDoc = iframe.contentDocument!;
+          iframeDoc.open();
+          iframeDoc.write('<!doctype html><html><body><canvas id="canvas"></canvas></body></html>');
+          iframeDoc.close();
+        }
+        return { destroyEditor: vi.fn() };
+      }),
+    );
+
+    const outerWheel = vi.fn();
+    const outerWrap = document.createElement('div');
+    outerWrap.addEventListener('wheel', outerWheel);
+    document.body.appendChild(outerWrap);
+
+    try {
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const view = render(
+        <OfficePreview
+          cloudDocId="cdoc-zoom-guard"
+          path="notes.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />,
+        { container: outerWrap },
+      );
+
+      const wrapper = await waitFor(() => view.getByTestId('onlyoffice-embedded-wrapper') as HTMLElement);
+      await waitFor(() => expect(iframeDoc?.getElementById('canvas')).toBeTruthy());
+
+      // Outer wrapper blocks Ctrl+wheel propagation
+      const wrapperZoomWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      wrapper.dispatchEvent(wrapperZoomWheel);
+      expect(wrapperZoomWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      // Normal wheel still bubbles
+      const wrapperNormalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 100 });
+      wrapper.dispatchEvent(wrapperNormalWheel);
+      expect(wrapperNormalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+
+      // Same-origin ONLYOFFICE iframe canvas sees defaultPrevented=false first, then iframe guard cancels browser zoom
+      const canvas = iframeDoc!.getElementById('canvas')!;
+      let innerSawPrevented: boolean | null = null;
+      canvas.addEventListener('wheel', (e) => {
+        innerSawPrevented = e.defaultPrevented;
+      });
+      const iframeZoomWheel = new iframeDoc!.defaultView!.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      canvas.dispatchEvent(iframeZoomWheel);
+      expect(innerSawPrevented).toBe(false);
+      expect(iframeZoomWheel.defaultPrevented).toBe(true);
+    } finally {
+      outerWrap.remove();
+      scriptSpy.mockRestore();
+      window.DocsAPI = origDocsApi;
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('installs zoom guard on standalone local OfficePreview even when content mounts asynchronously after delayed fetch', async () => {
+    let resolveFetch!: (val: { ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> }) => void;
+    const delayedFetchPromise = new Promise<{ ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> }>((res) => {
+      resolveFetch = res;
+    });
+    vi.stubGlobal('fetch', vi.fn(() => delayedFetchPromise));
+
+    const outerWheel = vi.fn();
+    const outerWrap = document.createElement('div');
+    outerWrap.addEventListener('wheel', outerWheel);
+    document.body.appendChild(outerWrap);
+
+    try {
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const view = render(
+        <OfficePreview
+          srcUrl="https://example.test/delayed-notes.txt"
+          mimeType="text/plain"
+          path="/docs/delayed-notes.txt"
+        />,
+        { container: outerWrap },
+      );
+
+      // Initially still loading (`data === null`): real preview container has not mounted yet.
+      expect(view.container.textContent).toContain('…');
+
+      // Now complete the async fetch so the local preview DOM root mounts post-initial-render.
+      const encoded = new TextEncoder().encode('hello delayed zoom guard').buffer;
+      resolveFetch({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => encoded,
+      });
+
+      await waitFor(() => expect(view.container.textContent).toContain('hello delayed zoom guard'));
+      const preEl = view.container.querySelector('pre')!;
+
+      const ctrlWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      preEl.dispatchEvent(ctrlWheel);
+      expect(ctrlWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      const normalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 80 });
+      preEl.dispatchEvent(normalWheel);
+      expect(normalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+    } finally {
+      outerWrap.remove();
       vi.restoreAllMocks();
     }
   });

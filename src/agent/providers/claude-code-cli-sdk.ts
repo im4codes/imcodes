@@ -19,7 +19,8 @@ import { buildClaudeAgentEnv } from '../env-isolation.js';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
-import { CLAUDE_CODE_MODEL_IDS } from '../../shared/models/options.js';
+import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
+import { CLAUDE_CODE_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID } from '../../shared/models/options.js';
 
 export const CLAUDE_CODE_CLI_SDK_ID = CLAUDE_CODE_CLI_SDK_AGENT_TYPE;
 export const CLAUDE_CODE_CLI_SDK_ARGS = [
@@ -110,7 +111,7 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
   readonly sessionOwnership = SESSION_OWNERSHIP.LOCAL;
   readonly capabilities: ProviderCapabilities = {
     streaming: true, toolCalling: false, approval: false, sessionRestore: true,
-    multiTurn: true, attachments: false, turnCwd: true,
+    multiTurn: true, attachments: false, sessionSystemPrompt: true, turnCwd: true,
     contextSupport: 'full-normalized-context-injection',
     backgroundSubagentWake: BACKGROUND_SUBAGENT_WAKE_MODES.UNSUPPORTED,
     activeDelegationNotification: 'unsupported',
@@ -143,7 +144,10 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
     this.config = { ...config, binaryPath };
   }
   async listModels(): Promise<ProviderModelList> {
-    return { models: CLAUDE_CODE_MODEL_IDS.map((id) => ({ id })), defaultModel: CLAUDE_CODE_MODEL_IDS[0] };
+    return {
+      models: CLAUDE_CODE_MODEL_IDS.map((id) => ({ id })),
+      defaultModel: CLAUDE_CODE_MODEL_IDS.includes(DEFAULT_CLAUDE_CODE_MODEL_ID) ? DEFAULT_CLAUDE_CODE_MODEL_ID : CLAUDE_CODE_MODEL_IDS[0],
+    };
   }
   async disconnect(): Promise<void> { for (const id of this.sessions.keys()) await this.endSession(id); this.config = null; }
   async createSession(config: SessionConfig): Promise<string> {
@@ -190,7 +194,7 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
   async send(id: string, payload: string | ProviderContextPayload): Promise<void> {
     const s = this.sessions.get(id); if (!s) throw this.error(PROVIDER_ERROR_CODES.PROVIDER_ERROR, `Unknown session ${id}`, false); if (s.busy) throw this.error(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Claude CLI session is already busy', true);
     const normalized = normalizeProviderPayload(payload);
-    const isSlashControl = normalized.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(normalized.userMessage);
     const systemParts = getProviderSystemTextParts(normalized);
     const includeSessionSystemText = !isSlashControl
       && !!systemParts.sessionSystemText

@@ -38,6 +38,7 @@ vi.mock('@simplewebauthn/browser', () => ({
 
 vi.mock('../../src/api.js', () => ({
   apiFetch: (...args: unknown[]) => apiFetchMock(...args),
+  getApiBaseUrl: () => '',
   deletePasskey: (...args: unknown[]) => deletePasskeyMock(...args),
   listPasskeys: (...args: unknown[]) => listPasskeysMock(...args),
   passkeyRegisterBegin: (...args: unknown[]) => passkeyRegisterBeginMock(...args),
@@ -154,32 +155,39 @@ describe('previously uncovered component surfaces', () => {
   });
 
   it('manages passkeys through list, add, delete, and error paths', async () => {
-    const { PasskeyManager } = await import('../../src/components/PasskeyManager.js');
-    listPasskeysMock
-      .mockResolvedValueOnce({
-        credentials: [{
-          id: 'cred-1',
-          deviceName: 'Laptop',
-          createdAt: Date.now(),
-          lastUsedAt: Date.now(),
-        }],
-      })
-      .mockResolvedValue({ credentials: [] });
+    vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
+    try {
+      const { PasskeyManager } = await import('../../src/components/PasskeyManager.js');
+      listPasskeysMock
+        .mockResolvedValueOnce({
+          credentials: [{
+            id: 'cred-1',
+            deviceName: 'Laptop',
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          }],
+        })
+        .mockResolvedValue({ credentials: [] });
 
-    render(<PasskeyManager />);
+      render(<PasskeyManager />);
 
-    expect(await screen.findByText('Laptop')).toBeTruthy();
-    fireEvent.click(screen.getByText('common.delete'));
-    fireEvent.click(screen.getByText('common.confirm'));
-    await waitFor(() => expect(deletePasskeyMock).toHaveBeenCalledWith('cred-1'));
+      expect(await screen.findByText('Laptop')).toBeTruthy();
+      fireEvent.click(screen.getByText('common.delete'));
+      fireEvent.click(screen.getByText('common.confirm'));
+      await waitFor(() => expect(deletePasskeyMock).toHaveBeenCalledWith('cred-1'));
 
-    fireEvent.input(screen.getByPlaceholderText('passkey.device_name_placeholder'), { target: { value: 'Work laptop' } });
-    fireEvent.click(screen.getByText('passkey.add'));
-    await waitFor(() => expect(passkeyRegisterCompleteMock).toHaveBeenCalledWith(
-      'challenge-1',
-      { id: 'credential-response' },
-      'Work laptop',
-    ));
+      fireEvent.input(screen.getByPlaceholderText('passkey.device_name_placeholder'), { target: { value: 'Work laptop' } });
+      fireEvent.click(screen.getByText('passkey.add'));
+      await waitFor(() => expect(passkeyRegisterCompleteMock).toHaveBeenCalledWith(
+        'challenge-1',
+        { id: 'credential-response' },
+        'Work laptop',
+      ));
+    } finally {
+      Reflect.deleteProperty(navigator, 'credentials');
+      vi.unstubAllGlobals();
+    }
   });
 
   it('renders review, audit, split-view, and preview panes', async () => {
@@ -254,10 +262,20 @@ describe('previously uncovered component surfaces', () => {
     render(<GettingStarted keys={[]} onKeyCreated={onKeyCreated} onDeviceAppeared={vi.fn()} />);
     fireEvent.click(screen.getByText('api_key.generate'));
     await waitFor(() => expect(onKeyCreated).toHaveBeenCalled());
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me/keys', {
+      method: 'POST',
+      body: JSON.stringify({ label: 'first-key', scope: 'bind_only' }),
+    });
     fireEvent.click(await screen.findByText('api_key.copy'));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('curl -fsSL https://im.codes/install.sh | bash && imcodes bind'));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('key-1'));
-    expect(document.body.textContent).toContain('npm install -g imcodes');
+    fireEvent.click(screen.getByText('api_key.copy_install_bind_win'));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('irm https://im.codes/install.ps1 | iex; imcodes bind'));
+    fireEvent.click(screen.getByText('api_key.copy_npm_install_bind'));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('npm install -g imcodes && imcodes bind'));
+    expect(document.body.textContent).toContain('--registry=https://mirrors.cloud.tencent.com/npm/');
+    expect(document.querySelector('a[href="http://localhost:3000/api/downloads/latest/desktop-mac"]')).toBeTruthy();
+    expect(document.querySelector('a[href="http://localhost:3000/api/downloads/latest/desktop-win"]')).toBeTruthy();
     cleanup();
 
     const fetchMock = vi.fn(async () => ({
@@ -300,9 +318,9 @@ describe('previously uncovered component surfaces', () => {
     const onStop = vi.fn();
     render(<MobileControls sessions={['one', 'two', 'three']} activeSession="two" onSessionChange={onSessionChange} onSend={onSend} onStop={onStop} />);
     fireEvent.click(screen.getByTitle('one'));
-    fireEvent.input(screen.getByPlaceholderText('Send message…'), { target: { value: ' hello ' } });
-    fireEvent.keyDown(screen.getByPlaceholderText('Send message…'), { key: 'Enter' });
-    fireEvent.click(screen.getByTitle('Stop'));
+    fireEvent.input(screen.getByPlaceholderText('session.send_message_placeholder'), { target: { value: ' hello ' } });
+    fireEvent.keyDown(screen.getByPlaceholderText('session.send_message_placeholder'), { key: 'Enter' });
+    fireEvent.click(screen.getByTitle('session.stop_plain'));
     expect(onSessionChange).toHaveBeenCalledWith('one');
     expect(onSend).toHaveBeenCalledWith('hello');
     expect(onStop).toHaveBeenCalled();

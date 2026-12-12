@@ -14,9 +14,12 @@ import { formatProviderQuotaTitle, type ProviderQuotaMeta } from '@shared/provid
 import { isAuthoritativeUsageContextWindowSource } from '@shared/usage-context-window.js';
 import { CAPACITY_RETRY_ACTIVITY_DETAIL_PREFIX } from '@shared/capacity-retry.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
+import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CodexResetCredits } from './CodexResetCredits.js';
+import { AgyResetCredits } from './AgyResetCredits.js';
 import { CodexCreditBalance } from './CodexCreditBalance.js';
 import type { WsClient } from '../ws-client.js';
 import type { ExecutionCloneLaunchState } from '../hooks/useExecutionCloneLaunch.js';
@@ -100,6 +103,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   const showToolCallsLoaded = showToolCallsPref.loaded;
   const showToolCallsActive = showToolCallsValue !== false;
   const showToolCallsUndecided = showToolCallsLoaded && showToolCallsValue === null;
+  const { enabled: nonDeveloperMode, toggle: toggleNonDeveloperMode } = useNonDeveloperMode();
   const handleShowToolCallsToggle = useCallback(() => {
     // Tri-state click cycle:
     //   undecided → false (Simple; default is already Developer)
@@ -260,8 +264,9 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   const providerQuotaTitle = isGroupedQuota
     ? formatProviderQuotaTitle(quotaMeta, now)
     : undefined;
-  // Reset credits are a codex-account feature (accrued via ChatGPT auth).
+  // Reset credits are a codex-account or AGY-account feature.
   const isCodexSession = agentType === 'codex' || agentType === 'codex-sdk';
+  const isAgySession = agentType === AGY_SDK_PROVIDER_ID || agentType === 'agy';
   const executionCloneFeedbackText = useMemo(() => {
     const feedback = runExecutionClonesFeedback;
     if (!feedback || feedback.phase === 'idle') return null;
@@ -283,8 +288,8 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   }, [runExecutionClonesFeedback, t]);
   const executionCloneFeedbackPhase = runExecutionClonesFeedback?.phase ?? 'idle';
   return (
-    <div class="session-usage-footer" title={tip} data-agent-type={agentType ?? undefined}>
-      {hasContextInfo && (
+    <div class="session-usage-footer" title={nonDeveloperMode ? undefined : tip} data-agent-type={agentType ?? undefined}>
+      {!nonDeveloperMode && hasContextInfo && (
         <div class={`session-ctx-bar${ctxBurning ? ' is-burning' : ''}`}>
           <div class="session-ctx-cache" style={{ width: `${cachePct}%` }} />
           <div class="session-ctx-input" style={{ width: `${newPct}%`, left: `${cachePct}%` }} />
@@ -306,45 +311,49 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           )}
         </div>
       )}
-      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession) && (
-        <div class="session-usage-codex-row">
-          {isCodexSession && wsClient && (
-            <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
-          )}
-          {isCodexSession && wsClient && codexCreditsBalance != null && (
-            <CodexCreditBalance
-              wsClient={wsClient}
-              connected={connected !== false}
-              balance={codexCreditsBalance}
-              unlimited={codexCreditsUnlimited}
-            />
-          )}
-          {(providerQuotaText || showWeeklyAuthPrompt) && (
-            <div class="session-usage-codex-quota">
-              {providerQuotaText && (
-                <ProviderQuotaLine text={providerQuotaText} className={isGroupedQuota ? 'session-usage-codex-line-grouped' : ''} title={providerQuotaTitle} />
-              )}
-              {showWeeklyAuthPrompt && (
-                <button
-                  type="button"
-                  class="session-usage-codex-line session-usage-weekly-authorize"
-                  title={t('session.weekly_quota_authorize_hint')}
-                  onClick={() => {
-                    // Explicit consent before reading the local Claude token — not
-                    // a one-click toggle.
-                    if (typeof window !== 'undefined' && window.confirm(t('session.weekly_quota_confirm'))) {
-                      void weeklyQuotaPref.save(true);
-                    }
-                  }}
-                >
-                  {t('session.weekly_quota_authorize')}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      <div class="session-usage-stats">
+      <div class="session-usage-meta">
+        {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
+          <div class="session-usage-codex-row">
+            {isCodexSession && wsClient && (
+              <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
+            )}
+            {isAgySession && wsClient && (
+              <AgyResetCredits wsClient={wsClient} connected={connected !== false} />
+            )}
+            {isCodexSession && wsClient && codexCreditsBalance != null && (
+              <CodexCreditBalance
+                wsClient={wsClient}
+                connected={connected !== false}
+                balance={codexCreditsBalance}
+                unlimited={codexCreditsUnlimited}
+              />
+            )}
+            {(providerQuotaText || showWeeklyAuthPrompt) && (
+              <div class="session-usage-codex-quota">
+                {providerQuotaText && (
+                  <ProviderQuotaLine text={providerQuotaText} className={isGroupedQuota ? 'session-usage-codex-line-grouped' : ''} title={providerQuotaTitle} />
+                )}
+                {showWeeklyAuthPrompt && (
+                  <button
+                    type="button"
+                    class="session-usage-codex-line session-usage-weekly-authorize"
+                    title={t('session.weekly_quota_authorize_hint')}
+                    onClick={() => {
+                      // Explicit consent before reading the local Claude token — not
+                      // a one-click toggle.
+                      if (typeof window !== 'undefined' && window.confirm(t('session.weekly_quota_confirm'))) {
+                        void weeklyQuotaPref.save(true);
+                      }
+                    }}
+                  >
+                    {t('session.weekly_quota_authorize')}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        <div class="session-usage-stats">
         {showLiveStatus && liveStatusText && liveStatusMode && (
           <span class={`session-live-status-inline ${liveStatusMode}`} title={liveStatusText} aria-label={liveStatusText}>
             <img
@@ -367,7 +376,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           </span>
         )}
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {SHOW_EXECUTION_CLONE_LAUNCHER && onRunExecutionClones && (
+          {!nonDeveloperMode && SHOW_EXECUTION_CLONE_LAUNCHER && onRunExecutionClones && (
             <span class="shortcut-btn-execution-clones-wrapper">
               <button
                 type="button"
@@ -393,52 +402,81 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
               )}
             </span>
           )}
-          <span class="shortcut-btn-tools-wrapper">
-            {/* Undecided-state bubble. Points the user at the wrench so the
-             *  first-run choice surface is obvious even before they scroll
-             *  the chat (where the larger chooser banner lives). The bubble
-             *  unmounts automatically the moment `showToolCallsUndecided`
-             *  flips false — picking either banner button or clicking the
-             *  wrench saves the pref, which clears the undecided state. */}
-            {showToolCallsUndecided && (
-              <span
-                class="shortcut-btn-tools-bubble"
-                role="status"
-                aria-live="polite"
-              >
-                {t('chat.tool_calls_choose_prompt')}
-              </span>
-            )}
-            <button
-              type="button"
-              class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}${showToolCallsUndecided ? ' is-undecided' : ''}`}
-              title={
-                showToolCallsActive
-                  ? t('chat.tool_calls_toggle_hide')
-                  : showToolCallsUndecided
-                    ? t('chat.tool_calls_toggle_undecided')
-                    : t('chat.tool_calls_toggle_show')
-              }
-              aria-label={
-                showToolCallsActive
-                  ? t('chat.tool_calls_toggle_hide')
-                  : t('chat.tool_calls_toggle_show')
-              }
-              aria-pressed={showToolCallsActive}
-              onClick={handleShowToolCallsToggle}
+          <button
+            type="button"
+            data-testid="nondev-mode-toggle"
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDeveloperMode ? ' is-on' : ''}`}
+            aria-pressed={nonDeveloperMode}
+            aria-label={t('non_dev_mode.toggle_aria')}
+            title={t(nonDeveloperMode ? 'non_dev_mode.toggle_off_hint' : 'non_dev_mode.toggle_on_hint')}
+            onClick={toggleNonDeveloperMode}
+          >
+            <svg
+              aria-hidden="true"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
             >
-              🛠
-            </button>
-          </span>
-          {modelLabel && <span class="session-usage-model" title={modelTitle}>{modelLabel}</span>}
-          {hasContextInfo && <span class="session-usage-tokens">{fmt(total)} / {fmt(ctx)} ({pctStr}%)</span>}
+              <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" />
+              <path d={nonDeveloperMode ? 'M2.5 2 13.5 14' : 'M9.5 2.5 6.5 13.5'} />
+            </svg>
+          </button>
+          {!nonDeveloperMode && (
+            <>
+              <span class="shortcut-btn-tools-wrapper">
+                {/* Undecided-state bubble. Points the user at the wrench so the
+                 *  first-run choice surface is obvious even before they scroll
+                 *  the chat (where the larger chooser banner lives). The bubble
+                 *  unmounts automatically the moment `showToolCallsUndecided`
+                 *  flips false — picking either banner button or clicking the
+                 *  wrench saves the pref, which clears the undecided state. */}
+                {showToolCallsUndecided && (
+                  <span
+                    class="shortcut-btn-tools-bubble"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {t('chat.tool_calls_choose_prompt')}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}${showToolCallsUndecided ? ' is-undecided' : ''}`}
+                  title={
+                    showToolCallsActive
+                      ? t('chat.tool_calls_toggle_hide')
+                      : showToolCallsUndecided
+                        ? t('chat.tool_calls_toggle_undecided')
+                        : t('chat.tool_calls_toggle_show')
+                  }
+                  aria-label={
+                    showToolCallsActive
+                      ? t('chat.tool_calls_toggle_hide')
+                      : t('chat.tool_calls_toggle_show')
+                  }
+                  aria-pressed={showToolCallsActive}
+                  onClick={handleShowToolCallsToggle}
+                >
+                  🛠
+                </button>
+              </span>
+              {modelLabel && <span class="session-usage-model" title={modelTitle}>{modelLabel}</span>}
+              {hasContextInfo && <span class="session-usage-tokens">{fmt(total)} / {fmt(ctx)} ({pctStr}%)</span>}
+            </>
+          )}
           {inlineQuotaText && !providerQuotaText && <span class="session-usage-tokens">{inlineQuotaText}</span>}
-          {sessionCost > 0 && (
+          {!nonDeveloperMode && sessionCost > 0 && (
             <span class="session-usage-cost">
               {formatCost(sessionCost)} · wk {formatCost(weeklyCost)} · mo {formatCost(monthlyCost)}
             </span>
           )}
         </span>
+        </div>
       </div>
     </div>
   );

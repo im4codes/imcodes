@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
 import { KeyboardShortcutsSection } from '../src/components/KeyboardShortcutsSection.js';
 import { KEYBOARD_SHORTCUTS_PREF_KEY } from '../src/keyboard-shortcuts.js';
@@ -71,6 +71,8 @@ vi.mock('react-i18next', () => ({
         'settings.shortcuts.actions.subsession_close_all.desc': 'Minimize open windows that support minimizing (sub-sessions, Remote Desktop, Desktop Wall) and close other floating overlays',
         'settings.shortcuts.actions.toggle_task_mode.title': 'Toggle Task Mode / Workspace',
         'settings.shortcuts.actions.toggle_task_mode.desc': 'Switch between Global Task Mode and the main Workspace view',
+        'settings.shortcuts.actions.toggle_remote_desktop.title': 'Toggle Current Server Remote Desktop',
+        'settings.shortcuts.actions.toggle_remote_desktop.desc': 'Open or minimize the active server remote desktop window and return to the workspace',
         'settings.shortcuts.subsession_quick.title': 'Sub-session Quick Shortcuts',
         'settings.shortcuts.subsession_quick.desc': 'Choose modifiers for 1–9 open or minimize.',
         'settings.shortcuts.subsession_quick.open_label': 'Toggle sub-session #',
@@ -84,6 +86,12 @@ vi.mock('react-i18next', () => ({
         'settings.shortcuts.task_pair_split.modifiers_aria': 'Task pair split view shortcut modifier keys',
         'settings.shortcuts.task_pair_split.reset_aria': 'Reset task pair split view shortcut modifiers',
         'settings.shortcuts.task_pair_split.record_aria': 'Record task pair split view shortcut modifier combination',
+        'settings.shortcuts.main_tab_quick.title': 'Main Tab Quick Switch Shortcuts',
+        'settings.shortcuts.main_tab_quick.desc': 'Choose modifiers for 1–9 main tab switch.',
+        'settings.shortcuts.main_tab_quick.open_label': 'Switch to main tab #',
+        'settings.shortcuts.main_tab_quick.modifiers_aria': 'Main tab quick switch shortcut modifier keys',
+        'settings.shortcuts.main_tab_quick.reset_aria': 'Reset main tab quick switch shortcut modifiers',
+        'settings.shortcuts.main_tab_quick.record_aria': 'Record main tab quick switch shortcut modifier combination',
         'settings.shortcuts.mac_voice.title': 'Mac App Inline Voice Input',
         'settings.shortcuts.mac_voice.desc': 'Double-tap modifier key to dictate directly inside composer.',
         'settings.shortcuts.mac_voice.trigger_label': 'Double-tap shortcut',
@@ -139,6 +147,7 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.getByText('Next Tab')).toBeDefined();
     expect(screen.getByText('Return to Main Window')).toBeDefined();
     expect(screen.getByText('Toggle Task Mode / Workspace')).toBeDefined();
+    expect(screen.getByText('Toggle Current Server Remote Desktop')).toBeDefined();
 
     cleanup();
     render(<KeyboardShortcutsSection isMacOverride={true} />);
@@ -158,6 +167,10 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.getByTestId('shortcut-record-toggleTaskMode').textContent).toContain('⇧');
     expect(screen.getByTestId('shortcut-record-toggleTaskMode').textContent).toContain('T');
     expect(screen.getByTestId('shortcut-record-toggleTaskMode-secondary').textContent).toContain('Not set');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('⌃');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('⇧');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('D');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop-secondary').textContent).toContain('Not set');
     // macOS secondary defaults preserve Ctrl+W/S/A/D
     expect(screen.getByTestId('shortcut-record-serverPrev-secondary').textContent).toContain('⌃');
     expect(screen.getByTestId('shortcut-record-serverPrev-secondary').textContent).toContain('W');
@@ -230,6 +243,9 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.getByTestId('shortcut-record-toggleTaskMode').textContent).toContain('Ctrl');
     expect(screen.getByTestId('shortcut-record-toggleTaskMode').textContent).toContain('Shift');
     expect(screen.getByTestId('shortcut-record-toggleTaskMode').textContent).toContain('T');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('Ctrl');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('Shift');
+    expect(screen.getByTestId('shortcut-record-toggleRemoteDesktop').textContent).toContain('D');
     // Windows / Linux secondary defaults are unassigned
     expect(screen.getByTestId('shortcut-record-tabPrev-secondary').textContent).toContain('Not set');
     expect((screen.getByTestId('shortcut-clear-tabPrev-secondary') as HTMLButtonElement).disabled).toBe(true);
@@ -385,34 +401,32 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     const shiftBtn = screen.getByTestId('subsession-mod-shift') as HTMLButtonElement;
     const resetAllBtn = screen.getByTestId('shortcuts-reset-all') as HTMLButtonElement;
 
-    // Default: only Ctrl active, disabled as last modifier, preview shows Ctrl + 1–9 (no static + 0 preview)
-    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(ctrlBtn.disabled).toBe(true);
-    expect(altBtn.getAttribute('aria-pressed')).toBe('false');
+    // Default: only Alt active, disabled as last modifier, preview shows Alt + 1–9 (no static + 0 preview)
+    expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(altBtn.disabled).toBe(true);
+    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('false');
     expect(resetAllBtn.disabled).toBe(true);
     expect(screen.queryByTestId('subsession-mod-reset')).toBeNull();
-    expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('Ctrl');
+    expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('Alt');
     expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('1–9');
     expect(screen.queryByTestId('subsession-quick-preview-close')).toBeNull();
 
-    // Toggle Alt on -> Ctrl + Alt active; now Ctrl is unlocked
-    fireEvent.click(altBtn);
-    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(ctrlBtn.disabled).toBe(false);
+    // Toggle Ctrl on -> Ctrl + Alt active; now Alt is unlocked
+    fireEvent.click(ctrlBtn);
     expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(altBtn.disabled).toBe(false);
+    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
     expect(resetAllBtn.disabled).toBe(false);
     expect(screen.getByTestId('subsession-mod-reset')).toBeTruthy();
 
-    // Uncheck Ctrl -> only Alt active (Alt is now locked last)
-    fireEvent.click(ctrlBtn);
-    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(altBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(altBtn.disabled).toBe(true);
+    // Uncheck Alt -> only Ctrl active (Ctrl is now locked last)
+    fireEvent.click(altBtn);
+    expect(altBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(ctrlBtn.disabled).toBe(true);
 
     // Switch to Ctrl+Shift -> verify preview + persisted preference survive reload
-    fireEvent.click(ctrlBtn);
     fireEvent.click(shiftBtn);
-    fireEvent.click(altBtn);
     expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('Ctrl');
     expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('Shift');
     const stored = JSON.parse(localStorage.getItem(`rcc_sync_${KEYBOARD_SHORTCUTS_PREF_KEY}`) ?? '{}');
@@ -425,9 +439,10 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('⌃');
     expect(screen.getByTestId('subsession-quick-preview-open').textContent).toContain('⇧');
 
-    // Per-section reset restores default Ctrl only
+    // Per-section reset restores default Alt only
     fireEvent.click(screen.getByTestId('subsession-mod-reset'));
-    expect((screen.getByTestId('subsession-mod-ctrl') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('subsession-mod-alt') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('subsession-mod-ctrl').getAttribute('aria-pressed')).toBe('false');
     expect(screen.getByTestId('subsession-mod-shift').getAttribute('aria-pressed')).toBe('false');
     expect(screen.queryByTestId('subsession-mod-reset')).toBeNull();
     expect((screen.getByTestId('shortcuts-reset-all') as HTMLButtonElement).disabled).toBe(true);
@@ -502,6 +517,36 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(toggleTaskBtn.textContent).toContain('T');
     fireEvent.click(screen.getByTestId('shortcut-clear-toggleTaskMode-secondary'));
     expect(toggleTaskSecondaryBtn.textContent).toContain('Not set');
+
+    // Interactive recording, persistence, conflict reassignment, clear & reset on toggleRemoteDesktop
+    const toggleRdBtn = screen.getByTestId('shortcut-record-toggleRemoteDesktop');
+    expect(toggleRdBtn.textContent).toContain('Ctrl');
+    expect(toggleRdBtn.textContent).toContain('Shift');
+    expect(toggleRdBtn.textContent).toContain('D');
+
+    fireEvent.click(toggleRdBtn);
+    expect(toggleRdBtn.getAttribute('data-shortcut-recording')).toBe('true');
+    fireEvent.keyDown(document, { key: 'r', code: 'KeyR', altKey: true });
+    expect(toggleRdBtn.textContent).toContain('Alt');
+    expect(toggleRdBtn.textContent).toContain('R');
+    expect(saveUserPrefMock).toHaveBeenCalledWith(
+      KEYBOARD_SHORTCUTS_PREF_KEY,
+      expect.stringContaining('"toggleRemoteDesktop":"Alt+r"'),
+      expect.anything(),
+    );
+
+    // Assigning Alt+r onto tabNext clears toggleRemoteDesktop primary cleanly (conflict reassignment)
+    fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+    fireEvent.keyDown(document, { key: 'r', code: 'KeyR', altKey: true });
+    expect(toggleRdBtn.textContent).toContain('Not set');
+    fireEvent.click(screen.getByTestId('shortcut-reset-tabNext'));
+
+    fireEvent.click(screen.getByTestId('shortcut-clear-toggleRemoteDesktop'));
+    expect(toggleRdBtn.textContent).toContain('Not set');
+    fireEvent.click(screen.getByTestId('shortcut-reset-toggleRemoteDesktop'));
+    expect(toggleRdBtn.textContent).toContain('Ctrl');
+    expect(toggleRdBtn.textContent).toContain('Shift');
+    expect(toggleRdBtn.textContent).toContain('D');
   });
 
   it('configures Mac inline voice double-tap modifier (Shift/Ctrl/Option/Cmd/Disabled) and persists to keyboard_shortcuts_v1', () => {
@@ -602,10 +647,17 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
       expect.anything(),
     );
 
-    // Setting task-pair split to ['ctrl'] collides with sub-session quick modifiers -> conflict warning on both sections
+    // Setting task-pair split to ['ctrl'] collides with main-tab quick modifiers -> conflict warning on both sections
     fireEvent.click(screen.getByTestId('taskpair-split-mod-record'));
     fireEvent.keyDown(document, { key: 'Control', ctrlKey: true });
     fireEvent.keyUp(document, { key: 'Control', ctrlKey: false });
+    expect(screen.getByTestId('taskpair-split-conflict').textContent).toContain('Main Tab Quick Switch Shortcuts');
+    expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Task Pair Split View Shortcuts');
+
+    // Setting task-pair split to ['alt'] collides with sub-session quick modifiers -> conflict warning on both sections
+    fireEvent.click(screen.getByTestId('taskpair-split-mod-record'));
+    fireEvent.keyDown(document, { key: 'Alt', altKey: true });
+    fireEvent.keyUp(document, { key: 'Alt', altKey: false });
     expect(screen.getByTestId('taskpair-split-conflict').textContent).toContain('Sub-session Quick Shortcuts');
     expect(screen.getByTestId('subsession-quick-conflict').textContent).toContain('Task Pair Split View Shortcuts');
 
@@ -630,5 +682,145 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     // Reset sub-session modifiers clears conflict
     fireEvent.click(screen.getByTestId('subsession-mod-reset'));
     expect(screen.queryByTestId('subsession-quick-conflict')).toBeNull();
+  });
+
+  it('renders main-tab quick switch modifier controls, records custom modifiers, detects conflicts, and resets', () => {
+    render(<KeyboardShortcutsSection isMacOverride={true} />);
+
+    const mainTabSection = screen.getByTestId('maintab-quick-shortcuts-section');
+    expect(mainTabSection).toBeTruthy();
+    expect(screen.getByTestId('maintab-mod-ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect((screen.getByTestId('maintab-mod-ctrl') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('maintab-quick-preview').textContent).toContain('⌃');
+    expect(screen.getByTestId('maintab-quick-preview').textContent).toContain('1–9');
+    expect(screen.queryByTestId('maintab-mod-reset')).toBeNull();
+
+    // Record Ctrl+Alt via recorder button + Digit1 chord
+    fireEvent.click(screen.getByTestId('maintab-mod-record'));
+    expect(mainTabSection.getAttribute('data-shortcut-recording')).toBe('true');
+    fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true, altKey: true });
+    expect(mainTabSection.getAttribute('data-shortcut-recording')).toBeNull();
+    expect(screen.getByTestId('maintab-mod-ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('maintab-mod-alt').getAttribute('aria-pressed')).toBe('true');
+    expect(saveUserPrefMock).toHaveBeenCalledWith(
+      KEYBOARD_SHORTCUTS_PREF_KEY,
+      expect.stringContaining('"mainTabQuickModifiers":["ctrl","alt"]'),
+      expect.anything(),
+    );
+
+    // Colliding with sub-session quick modifiers (Alt) surfaces conflict warning on both sections
+    fireEvent.click(screen.getByTestId('maintab-mod-record'));
+    fireEvent.keyDown(document, { key: 'Alt', altKey: true });
+    fireEvent.keyUp(document, { key: 'Alt', altKey: false });
+    expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Sub-session Quick Shortcuts');
+    expect(screen.getByTestId('subsession-quick-conflict').textContent).toContain('Main Tab Quick Switch Shortcuts');
+
+    // Reset restores ['ctrl'] and clears conflict
+    fireEvent.click(screen.getByTestId('maintab-mod-reset'));
+    expect(screen.getByTestId('maintab-mod-ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
+    expect(screen.queryByTestId('maintab-mod-reset')).toBeNull();
+
+    // Cross-conflict: recording Ctrl+1 in a regular slot (tabNext) must warn on BOTH tabNext and mainTab group,
+    // and recording Alt+1 (Option+1) in tabNext must warn on BOTH tabNext and subSession group;
+    // changing to Ctrl+0 or changing modifiers to Ctrl+Alt clears warnings cleanly.
+    fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+    fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true });
+    expect(screen.getByTestId('shortcut-conflict-tabNext').textContent).toContain('Main Tab Quick Switch Shortcuts');
+    expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Next Tab');
+
+    fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+    fireEvent.keyDown(document, { key: '¡', code: 'Digit1', altKey: true });
+    expect(screen.getByTestId('shortcut-conflict-tabNext').textContent).toContain('Sub-session Quick Shortcuts');
+    expect(screen.getByTestId('subsession-quick-conflict').textContent).toContain('Next Tab');
+    expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+    fireEvent.keyDown(document, { key: '0', code: 'Digit0', ctrlKey: true });
+    expect(screen.queryByTestId('shortcut-conflict-tabNext')).toBeNull();
+    expect(screen.queryByTestId('subsession-quick-conflict')).toBeNull();
+    expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+    fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true });
+    expect(screen.getByTestId('shortcut-conflict-tabNext').textContent).toContain('Main Tab Quick Switch Shortcuts');
+    expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Next Tab');
+
+    fireEvent.click(screen.getByTestId('maintab-mod-record'));
+    fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true, altKey: true });
+    expect(screen.queryByTestId('shortcut-conflict-tabNext')).toBeNull();
+    expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
+  });
+
+  it('arms PC App suppression before entering active recording, releases on exit/unmount, and handles late/cancelled deferred acks safely', async () => {
+    let resolveDeferred!: (value: boolean) => void;
+    const setRecording = vi.fn(() => new Promise<boolean>((resolve) => {
+      resolveDeferred = resolve;
+    }));
+    const runtime = window as unknown as { __IMCODES_PC_APP__?: unknown };
+    const previousBridge = runtime.__IMCODES_PC_APP__;
+    runtime.__IMCODES_PC_APP__ = {
+      isElectron: true,
+      shortcuts: { setRecording },
+    };
+    try {
+      const view = render(<KeyboardShortcutsSection isMacOverride={false} />);
+      setRecording.mockClear();
+
+      // 1. Click single-slot recorder with deferred setRecording(true): UI stays unannounced (no data-shortcut-recording="true") until ack resolves true
+      const slotBtn = screen.getByTestId('shortcut-record-tabNext');
+      fireEvent.click(slotBtn);
+      expect(setRecording).toHaveBeenCalledWith(true);
+      expect(slotBtn.getAttribute('data-shortcut-arming')).toBe('true');
+      expect(slotBtn.getAttribute('data-shortcut-recording')).toBeNull();
+      expect(screen.queryByText('Press shortcut…')).toBeNull();
+
+      // Resolving ack transitions to active recording; recorded chord executes & restores setRecording(false)
+      await act(async () => {
+        resolveDeferred(true);
+      });
+      await waitFor(() => expect(slotBtn.getAttribute('data-shortcut-recording')).toBe('true'));
+      expect(slotBtn.getAttribute('data-shortcut-arming')).toBeNull();
+
+      fireEvent.keyDown(document, { key: 'r', code: 'KeyR', ctrlKey: true });
+      await waitFor(() => expect(slotBtn.getAttribute('data-shortcut-recording')).toBeNull());
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+      expect(slotBtn.textContent).toContain('Ctrl');
+      expect(slotBtn.textContent).toContain('R');
+
+      // 2. Cancel during deferred arming -> late true ack never activates recorder UI and rolls back setRecording(false)
+      setRecording.mockClear();
+      let resolveCancelledAck!: (value: boolean) => void;
+      setRecording.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        resolveCancelledAck = resolve;
+      }));
+      fireEvent.click(screen.getByTestId('subsession-mod-record'));
+      expect(setRecording).toHaveBeenCalledWith(true);
+      expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('subsession-mod-cancel'));
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+
+      await act(async () => {
+        resolveCancelledAck(true);
+      });
+      expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBeNull();
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+
+      // 3. Unmount while modifier recorder is active -> restores setRecording(false)
+      let resolveModAck!: (value: boolean) => void;
+      setRecording.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        resolveModAck = resolve;
+      }));
+      fireEvent.click(screen.getByTestId('subsession-mod-record'));
+      await act(async () => {
+        resolveModAck(true);
+      });
+      await waitFor(() => expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBe('true'));
+      view.unmount();
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+    } finally {
+      runtime.__IMCODES_PC_APP__ = previousBridge;
+    }
   });
 });

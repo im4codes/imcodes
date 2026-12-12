@@ -29,7 +29,7 @@ describe('app Content-Security-Policy', () => {
     expect(policy.get('default-src')).toEqual(["'self'"]);
     expect(policy.get('script-src')).toEqual(["'self'", "'unsafe-inline'"]);
     expect(policy.get('frame-ancestors')).toEqual(["'none'"]);
-    expect(policy.get('connect-src')).toEqual(["'self'", 'wss:', 'ws:', 'https://api.github.com', 'blob:']);
+    expect(policy.get('connect-src')).toEqual(["'self'", 'wss:', 'ws:', 'https://api.github.com', 'https://dl.im.codes', 'blob:']);
   });
 
   it('is the one definition the header is built from, in a stable order', () => {

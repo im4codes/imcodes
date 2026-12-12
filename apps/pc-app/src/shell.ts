@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   BindCoordinator,
@@ -14,7 +15,12 @@ import {
   tPcApp,
   type PcAppLocale,
 } from './i18n.js';
-import { buildAppMenuTemplate, type MenuItemOptionsLike } from './menu.js';
+import {
+  buildAppMenuTemplate,
+  matchPcAppMenuShortcut,
+  type MenuItemOptionsLike,
+  type PcAppBeforeInputEventInput,
+} from './menu.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
   attachWindowSecurityGuards,
@@ -39,18 +45,54 @@ import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
+  createPcAppAuthController,
+  type PcAppAuthController,
+} from './auth-ipc.js';
+import {
+  createPcAppLocalNodeController,
+  type PcAppLocalNodeController,
+  type PcAppLocalNodeControllerDeps,
+} from './local-node-ipc.js';
+import {
+  createPcAppClipboardController,
+  type PcAppClipboardController,
+} from './clipboard-ipc.js';
+import {
+  createPcAppDeepLinkController,
+  type PcAppDeepLinkController,
+  type PcAppDeepLinkSource,
+} from './deep-link.js';
+import {
+  PC_APP_TCP_TUNNEL_CHANNELS,
+  appendLoopbackFrameSrcToCsp,
+  createPcAppTcpTunnelController,
+  type PcAppTcpTunnelController,
+} from './tcp-tunnel-ipc.js';
+import {
   createPcAppDownloadController,
   type PcAppDownloadController,
   type PcAppDownloadSaveDialogResult,
 } from './download-ipc.js';
 import {
   createPcAppVoiceController,
+  type PcAppIpcFrameLike,
   type PcAppIpcInvokeEventLike,
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
 } from './voice-ipc.js';
+import {
+  DEFAULT_PC_APP_CSP,
+  createPcAppWebBundleController,
+  type PcAppWebBundleController,
+  type PcAppWebBundleControllerDeps,
+} from './web-bundle.js';
 
 export const DOCS_HELP_URL = 'https://docs.im.codes';
+
+export const PC_APP_SHORTCUTS_CHANNELS = Object.freeze({
+  setRecording: 'imcodes:pc-shortcuts:set-recording',
+  setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
+} as const);
 
 export interface ShellWindowLike extends TrustedWindowLike {
   on(event: 'closed', listener: () => void): unknown;
@@ -60,19 +102,104 @@ export interface ShellWindowLike extends TrustedWindowLike {
   show?(): void;
   focus?(): void;
   webContents: TrustedWindowLike['webContents'] & SecurityWebContentsLike & {
+    mainFrame?: PcAppIpcFrameLike | null;
     session: SecuritySessionLike & {
       cookies?: CookiesChangeEventLike;
       clearStorageData?(options?: { origin?: string }): Promise<void>;
+      protocol?: {
+        handle(
+          scheme: string,
+          handler: (request: Request) => Response | Promise<Response>,
+        ): void;
+      };
+      fetch?(
+        input: Request | string,
+        init?: RequestInit & { bypassCustomProtocolHandlers?: boolean },
+      ): Promise<Response>;
+      webRequest?: {
+        onHeadersReceived(
+          listener: (
+            details: {
+              url: string;
+              resourceType?: string;
+              responseHeaders?: Record<string, string | string[]>;
+            },
+            callback: (response: { responseHeaders?: Record<string, string | string[]> }) => void,
+          ) => void,
+        ): void;
+      };
     };
     on(event: 'did-navigate', listener: () => void): unknown;
     on(event: 'did-finish-load', listener: () => void): unknown;
     on(event: 'focus', listener: () => void): unknown;
+    on(
+      event: 'before-input-event',
+      listener: (event: { preventDefault(): void }, input: PcAppBeforeInputEventInput) => void,
+    ): unknown;
     reload(): void;
     reloadIgnoringCache(): void;
     toggleDevTools(): void;
+    setIgnoreMenuShortcuts?(ignore: boolean): void;
     executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
     send?(channel: string, ...args: unknown[]): void;
   };
+}
+
+export type ProtocolBypassRequestLike = Request & { initiatorOrigin?: string | null };
+
+/**
+ * Reconstructs a `ses.fetch(..., { bypassCustomProtocolHandlers: true })` request
+ * preserving Chromium's verified `initiatorOrigin` as the `Origin` header.
+ * Electron constructs `protocol.handle` `GlobalRequest` objects with `Origin` missing
+ * and exposes the true page/frame origin on `request.initiatorOrigin` instead.
+ */
+export function buildProtocolBypassRequest(request: ProtocolBypassRequestLike): Request {
+  if (request.headers.has('origin')) {
+    return request;
+  }
+  const initiatorOrigin = request.initiatorOrigin;
+  if (typeof initiatorOrigin !== 'string' || initiatorOrigin.length === 0) {
+    return request;
+  }
+
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD') {
+    return request;
+  }
+
+  let targetOrigin = '';
+  try {
+    targetOrigin = new URL(request.url).origin;
+  } catch {
+    // Malformed URL falls through to method check only.
+  }
+
+  const isNonSafeMethod = method !== 'OPTIONS';
+  const isCrossOriginPreflight = method === 'OPTIONS'
+    && targetOrigin.length > 0
+    && initiatorOrigin !== targetOrigin;
+
+  if (!isNonSafeMethod && !isCrossOriginPreflight) {
+    return request;
+  }
+
+  const headers = new Headers(request.headers);
+  headers.set('origin', initiatorOrigin);
+
+  const init: RequestInit & { duplex?: 'half' } = {
+    method: request.method,
+    headers,
+    credentials: request.credentials,
+    redirect: request.redirect,
+  };
+  if (request.mode !== 'navigate' && request.mode !== 'no-cors') {
+    init.mode = request.mode;
+  }
+  if (request.body !== null && method !== 'GET' && method !== 'HEAD') {
+    init.body = request.body;
+    init.duplex = 'half';
+  }
+  return new Request(request.url, init);
 }
 
 export interface PcAppShellDeps {
@@ -82,6 +209,8 @@ export interface PcAppShellDeps {
   preloadPath?: string;
   ipcMain?: PcAppIpcMainLike;
   autoUpdater?: PcAppAutoUpdaterController | null;
+  writeClipboardText?: (text: string) => Promise<void> | void;
+  readClipboardText?: () => Promise<string> | string;
   voiceDeps?: Partial<
     Pick<
       PcAppVoiceControllerDeps,
@@ -157,6 +286,13 @@ export interface PcAppShellDeps {
       | 'onStateChanged'
     >
   >;
+  localNodeDeps?: Partial<
+    Pick<
+      PcAppLocalNodeControllerDeps,
+      'arch' | 'env' | 'tempRoot' | 'identityPaths' | 'fetchImpl' | 'runCommand' | 'isRoot' | 'pollAttempts' | 'pollIntervalMs'
+    >
+  >;
+  webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
 }
 
@@ -166,11 +302,19 @@ export interface PcAppShellInstance {
   bind: BindCoordinator;
   voice: ReturnType<typeof createPcAppVoiceController>;
   downloads: PcAppDownloadController;
+  clipboard: PcAppClipboardController;
+  deepLink: PcAppDeepLinkController;
+  auth: PcAppAuthController;
+  tcpTunnel: PcAppTcpTunnelController;
+  localNode: PcAppLocalNodeController;
+  webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
+  handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
+  handleExternalArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   showServerPicker: () => Promise<void>;
   addAndSelectServer: (rawUrl: string, label?: string) => Promise<string>;
   selectServer: (origin: string) => Promise<string>;
@@ -192,6 +336,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     lastPersistedLocale ?? normalizePcAppLocale(deps.welcomeLocale ?? Intl.DateTimeFormat().resolvedOptions().locale);
   let mainWindow: ShellWindowLike | null = null;
   const controller = new TrustedOriginController(store, () => mainWindow);
+  let localNodeControllerRef: PcAppLocalNodeController | null = null;
+  let deepLinkControllerRef: PcAppDeepLinkController | null = null;
+  let bypassLocalBundleOnce = false;
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
     ...(deps.bindDeps ?? {}),
@@ -204,7 +351,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       return deps.showMessageBox(win, options);
     },
     showNotification: deps.showNotification ?? (() => {}),
-    onStateChanged: () => rebuildMenu(),
+    onStateChanged: () => {
+      rebuildMenu();
+      localNodeControllerRef?.notifyChanged();
+    },
   });
 
   const openExternalSafely = (url: string) => {
@@ -238,10 +388,108 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  let shortcutRecordingActive = false;
+  type TrustedShortcutWebContentsLike = SecurityWebContentsLike & {
+    mainFrame?: PcAppIpcFrameLike | null;
+    isDestroyed?(): boolean;
+    setIgnoreMenuShortcuts?(ignore: boolean): void;
+    on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  };
+  const trustedWindowWebContents = new Set<TrustedShortcutWebContentsLike>();
+  const remoteDesktopCaptureWebContents = new Set<TrustedShortcutWebContentsLike>();
+  const captureListenersAttached = new WeakSet<TrustedShortcutWebContentsLike>();
+  const syncMenuShortcutSuppression = (wc?: TrustedShortcutWebContentsLike | null) => {
+    const target: TrustedShortcutWebContentsLike | null = wc
+      ?? (mainWindow && !mainWindow.isDestroyed() ? (mainWindow.webContents as TrustedShortcutWebContentsLike) : null);
+    if (!target) return;
+    if (typeof target.isDestroyed === 'function' && target.isDestroyed()) return;
+    const isMain = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === target);
+    const ignored = (isMain && shortcutRecordingActive) || remoteDesktopCaptureWebContents.has(target);
+    try {
+      target.setIgnoreMenuShortcuts?.(ignored);
+    } catch {
+      // Ignore mock or disposed webContents without setIgnoreMenuShortcuts.
+    }
+  };
+  const applyShortcutRecordingState = (active: boolean) => {
+    shortcutRecordingActive = Boolean(active);
+    syncMenuShortcutSuppression();
+  };
+  const applyRemoteDesktopCaptureState = (wc: TrustedShortcutWebContentsLike, active: boolean) => {
+    if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) {
+      remoteDesktopCaptureWebContents.delete(wc);
+      return;
+    }
+    if (active) {
+      remoteDesktopCaptureWebContents.add(wc);
+    } else {
+      remoteDesktopCaptureWebContents.delete(wc);
+    }
+    syncMenuShortcutSuppression(wc);
+  };
+  const resetMenuShortcutSuppression = () => {
+    shortcutRecordingActive = false;
+    const targets = new Set<TrustedShortcutWebContentsLike>(remoteDesktopCaptureWebContents);
+    remoteDesktopCaptureWebContents.clear();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      targets.add(mainWindow.webContents);
+    }
+    for (const target of targets) {
+      syncMenuShortcutSuppression(target);
+    }
+  };
+  const resetWindowMenuShortcutSuppression = (wc: TrustedShortcutWebContentsLike) => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === wc) {
+      shortcutRecordingActive = false;
+    }
+    remoteDesktopCaptureWebContents.delete(wc);
+    syncMenuShortcutSuppression(wc);
+  };
+  const reconcileChildShortcutCapture = () => {
+    const currentTrusted = controller.currentTrustedOrigin();
+    const activeOrigin = controller.getActiveOrigin();
+    const trustedOrigins = store.trustedOrigins();
+    for (const wc of Array.from(trustedWindowWebContents)) {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === wc) {
+        continue;
+      }
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) {
+        trustedWindowWebContents.delete(wc);
+        remoteDesktopCaptureWebContents.delete(wc);
+        continue;
+      }
+      const wcUrl = typeof wc.getURL === 'function' ? wc.getURL() : '';
+      if (!currentTrusted || !activeOrigin || !wcUrl || !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) {
+        remoteDesktopCaptureWebContents.delete(wc);
+        syncMenuShortcutSuppression(wc);
+        trustedWindowWebContents.delete(wc);
+      }
+    }
+  };
+
+  const selectTrustedServer = async (origin: string): Promise<string> => {
+    bypassLocalBundleOnce = false;
+    resetMenuShortcutSuppression();
+    try {
+      webBundle.promotePendingForOrigin(origin);
+    } catch {
+      // Never block server startup/selection on local bundle cache promotion errors.
+    }
+    localNodeControllerRef?.invalidateOriginContext();
+    try {
+      return await controller.selectServer(origin);
+    } finally {
+      localNodeControllerRef?.invalidateOriginContext();
+    }
+  };
+
   const loadWelcomeScreen = async (
     win: ShellWindowLike,
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
+    bypassLocalBundleOnce = false;
+    resetMenuShortcutSuppression();
+    localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -297,15 +545,39 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
+    const pending = deepLinkControllerRef?.peekPending() ?? null;
+    if (pending?.targetOrigin && store.trustedOrigins().has(pending.targetOrigin)) {
+      const attemptNavSeq = controller.getNavSeq();
+      try {
+        await selectTrustedServer(pending.targetOrigin);
+        return;
+      } catch (err) {
+        deepLinkControllerRef?.clearPendingIfSeq(pending.seq);
+        if (controller.getNavSeq() !== attemptNavSeq + 1) {
+          // A newer navigation superseded this startup attempt — never fall back over it.
+          return;
+        }
+        voice.appendLog(`deep-link startup load failed origin=${pending.targetOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
-      await controller.selectServer(lastOrigin);
-      return;
+      const attemptNavSeq = controller.getNavSeq();
+      try {
+        await selectTrustedServer(lastOrigin);
+        return;
+      } catch (err) {
+        if (controller.getNavSeq() !== attemptNavSeq + 1) {
+          return;
+        }
+        voice.appendLog(`startup server load failed origin=${lastOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     await loadWelcomeScreen(win);
   };
 
   const showServerPicker = async () => {
+    deepLinkControllerRef?.clearPending();
     const win = await ensureWindow();
     await loadWelcomeScreen(win);
     rebuildMenu();
@@ -319,14 +591,15 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const input = await promptFn();
     if (!input) return;
     const saved = store.addServer(input.origin, input.label);
-    await controller.selectServer(saved.origin);
+    await selectTrustedServer(saved.origin);
     rebuildMenu();
     void win;
   };
 
   const handleSelectServer = async (origin: string): Promise<string> => {
+    deepLinkControllerRef?.clearPending();
     await ensureWindow();
-    const selected = await controller.selectServer(origin);
+    const selected = await selectTrustedServer(origin);
     rebuildMenu();
     return selected;
   };
@@ -355,7 +628,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wasActive && mainWindow && !mainWindow.isDestroyed()) {
       const next = store.getLastOrigin();
       if (next && store.trustedOrigins().has(next)) {
-        await controller.selectServer(next);
+        await selectTrustedServer(next);
       } else {
         await loadWelcomeScreen(mainWindow);
       }
@@ -389,6 +662,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     void mainWindow.webContents
       .executeJavaScript?.('window.dispatchEvent(new CustomEvent("imcodes:open-settings"))', true)
       ?.catch(() => {});
+  };
+
+  const handleReload = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    bypassLocalBundleOnce = false;
+    const origin = controller.currentTrustedOrigin();
+    if (origin) {
+      try {
+        webBundle.promotePendingForOrigin(origin);
+      } catch {
+        // Never block explicit reload on bundle cache errors.
+      }
+    }
+    mainWindow.webContents.reload();
+  };
+
+  const handleForceReload = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    bypassLocalBundleOnce = true;
+    mainWindow.webContents.reloadIgnoringCache();
+  };
+
+  const handleToggleDevTools = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.toggleDevTools();
   };
 
   const rebuildMenu = () => {
@@ -446,21 +744,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onAddServer: () => void handleAddServer(),
       onSwitchServer: () => void showServerPicker(),
       onRemoveServer: (origin) => void handleRemoveServer(origin),
-      onReload: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.reload();
-        }
-      },
-      onForceReload: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.reloadIgnoringCache();
-        }
-      },
-      onToggleDevTools: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.toggleDevTools();
-        }
-      },
+      onReload: handleReload,
+      onForceReload: handleForceReload,
+      onToggleDevTools: handleToggleDevTools,
       onClearSession: () => void handleClearSession(),
       onBindFallback: () => void handleBindFallback(),
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
@@ -544,10 +830,191 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
     return true;
   };
+  const isTrustedTopLevelWindowSender = (event: PcAppIpcInvokeEventLike): TrustedShortcutWebContentsLike | null => {
+    const sender = event?.sender as TrustedShortcutWebContentsLike | undefined;
+    if (!sender || typeof sender !== 'object') return null;
+    if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) return null;
+    const isMain = Boolean(
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === sender,
+    );
+    if (!isMain && !trustedWindowWebContents.has(sender)) {
+      return null;
+    }
+    if (!controller.currentTrustedOrigin()) return null;
+    const activeOrigin = controller.getActiveOrigin();
+    const trustedOrigins = store.trustedOrigins();
+    if (!activeOrigin || !trustedOrigins.has(activeOrigin)) return null;
+    const wcUrl = typeof sender.getURL === 'function' ? sender.getURL() : '';
+    if (!wcUrl || !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return null;
+
+    const senderFrame = event.senderFrame;
+    if (!senderFrame || typeof senderFrame !== 'object') return null;
+    if (senderFrame.detached === true) return null;
+    if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return null;
+    const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
+    if (!frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return null;
+    if (senderFrame.parent != null) return null;
+    if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return null;
+    let mainFrame: PcAppIpcFrameLike | null | undefined;
+    try {
+      mainFrame = sender.mainFrame;
+    } catch {
+      return null;
+    }
+    if (!mainFrame || senderFrame !== mainFrame) return null;
+    return sender;
+  };
+  const isTrustedMainWindowTopFrameSender = (event: PcAppIpcInvokeEventLike): boolean => {
+    const sender = isTrustedTopLevelWindowSender(event);
+    return Boolean(sender && mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents);
+  };
+  const clipboardController = createPcAppClipboardController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    writeText: deps.writeClipboardText,
+    readText: deps.readClipboardText,
+  });
+  const authController = createPcAppAuthController({
+    isTrustedSender: (event, expectedOrigin) => {
+      if (!isTrustedMainWindowTopFrameSender(event)) return false;
+      if (expectedOrigin && controller.currentTrustedOrigin() !== expectedOrigin) return false;
+      return true;
+    },
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    openExternal: openExternalSafely,
+    focusWindow: async () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized?.()) {
+        mainWindow.restore?.();
+      }
+      mainWindow.show?.();
+      mainWindow.focus?.();
+      deps.focusApp?.();
+    },
+    getLocale: () => activeLocale,
+  });
+  const tcpTunnelController = createPcAppTcpTunnelController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getActiveOrigin: () => controller.getActiveOrigin(),
+    getTrustedOrigins: () => store.trustedOrigins(),
+    onTunnelClosed: (payload) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (!controller.currentTrustedOrigin()) return;
+      try {
+        mainWindow.webContents.send?.(PC_APP_TCP_TUNNEL_CHANNELS.closedEvent, payload);
+      } catch {
+        // ignore destroyed webContents
+      }
+    },
+  });
+  const cspHookedSessions = new WeakSet<object>();
+  const protocolHookedSessions = new WeakSet<object>();
+  const localNodeController = createPcAppLocalNodeController({
+    platform: deps.platform,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    getLocalBoundServerId: (origin) => bind.getBoundServerIdForOrigin(origin),
+    getSessionCookies: async (origin) => {
+      const cookiesApi = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.session.cookies : undefined;
+      if (!cookiesApi) return { sessionValue: null, csrfValue: null };
+      const [sessionList, csrfList] = await Promise.all([
+        cookiesApi.get({ url: origin, name: 'rcc_session' }),
+        cookiesApi.get({ url: origin, name: 'rcc_csrf' }),
+      ]);
+      const sessionCookie = sessionList.find((c) => c.name === 'rcc_session' && Boolean(c.value) && sameOriginNamedCookie(c, origin, 'rcc_session'));
+      const csrfCookie = csrfList.find((c) => c.name === 'rcc_csrf' && Boolean(c.value) && sameOriginNamedCookie(c, origin, 'rcc_csrf'));
+      return {
+        sessionValue: sessionCookie?.value ?? null,
+        csrfValue: csrfCookie?.value ?? null,
+      };
+    },
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    ...(deps.localNodeDeps ?? {}),
+  });
+  localNodeControllerRef = localNodeController;
+  const deepLinkController = createPcAppDeepLinkController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getTrustedOrigins: () => store.trustedOrigins(),
+    getLastOrigin: () => store.getLastOrigin(),
+    getFirstSavedOrigin: () => store.list()[0]?.origin ?? null,
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    getMainWindow: () => mainWindow,
+    focusWindow: () => focusWindow(),
+    selectTrustedServer,
+    onError: (stage, error, origin) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      voice.appendLog(`deep-link stage=${stage} origin=${origin ?? 'none'} error=${msg}`);
+    },
+  });
+  deepLinkControllerRef = deepLinkController;
+  const webBundle = createPcAppWebBundleController({
+    userDataDir: deps.userDataDir,
+    getCurrentOrigin: () => controller.currentTrustedOrigin(),
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    onApplyAndReload: (origin, options) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      let promoted = false;
+      try {
+        promoted = webBundle.promotePendingForOrigin(origin);
+      } catch {
+        promoted = false;
+      }
+      if (!promoted && options?.bypassActiveIfNoPending) {
+        try {
+          webBundle.invalidateActiveForOrigin(origin);
+        } catch {
+          // Ignore cache invalidation write failures; still bypass to live network.
+        }
+        bypassLocalBundleOnce = true;
+        mainWindow.webContents.reloadIgnoringCache();
+        return true;
+      }
+      bypassLocalBundleOnce = false;
+      mainWindow.webContents.reload();
+      return true;
+    },
+    ...(deps.webBundleDeps ?? {}),
+  });
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
+    clipboardController.registerIpc(deps.ipcMain);
+    deepLinkController.registerIpc(deps.ipcMain);
+    authController.registerIpc(deps.ipcMain);
+    tcpTunnelController.registerIpc(deps.ipcMain);
+    localNodeController.registerIpc(deps.ipcMain);
+    webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
+    deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+    deps.ipcMain.handle(
+      PC_APP_SHORTCUTS_CHANNELS.setRecording,
+      async (event: PcAppIpcInvokeEventLike, recording: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event) || typeof recording !== 'boolean') {
+          return false;
+        }
+        applyShortcutRecordingState(recording);
+        return true;
+      },
+    );
+    deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    deps.ipcMain.handle(
+      PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture,
+      async (event: PcAppIpcInvokeEventLike, active: unknown): Promise<boolean> => {
+        const sender = isTrustedTopLevelWindowSender(event);
+        if (!sender || typeof active !== 'boolean') {
+          return false;
+        }
+        applyRemoteDesktopCaptureState(sender, active);
+        return true;
+      },
+    );
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -571,10 +1038,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         : { ...MAIN_WINDOW_WEB_PREFERENCES, backgroundThrottling: false },
     });
     mainWindow = win;
+    // Capture the live WebContents reference before close/destroy because Electron's
+    // BrowserWindow#webContents getter throws "Object has been destroyed" inside 'closed'.
+    const mainWebContents = win.webContents;
 
     attachWindowSecurityGuards({
-      webContents: win.webContents,
-      session: win.webContents.session,
+      webContents: mainWebContents,
+      session: mainWebContents.session,
       getActiveOrigin: () => controller.getActiveOrigin(),
       getTrustedOrigins: () => controller.trustedOrigins(),
       getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
@@ -586,17 +1056,132 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onTrustedMediaPermissionRequest: () => voice.ensureMediaAccessOnWebPermissionRequest(),
       onWebContentsAdded: (wc) => {
         allowedDownloadWebContents.add(wc);
+        const shortcutWc = wc as TrustedShortcutWebContentsLike;
+        trustedWindowWebContents.add(shortcutWc);
+        if (!captureListenersAttached.has(shortcutWc) && shortcutWc !== mainWebContents) {
+          captureListenersAttached.add(shortcutWc);
+          shortcutWc.on?.('did-navigate', () => {
+            applyRemoteDesktopCaptureState(shortcutWc, false);
+          });
+          shortcutWc.on?.('render-process-gone', () => {
+            applyRemoteDesktopCaptureState(shortcutWc, false);
+          });
+        }
       },
       onWebContentsRemoved: (wc) => {
         allowedDownloadWebContents.delete(wc);
+        const shortcutWc = wc as TrustedShortcutWebContentsLike;
+        trustedWindowWebContents.delete(shortcutWc);
+        remoteDesktopCaptureWebContents.delete(shortcutWc);
         void downloads.cleanupWebContents(wc);
       },
       onWebContentsNavigatedAway: (wc) => {
+        applyRemoteDesktopCaptureState(wc as TrustedShortcutWebContentsLike, false);
         void downloads.cleanupWebContents(wc);
       },
       preloadPath: deps.preloadPath,
       externalDocsHosts: deps.externalDocsHosts,
+      isAllowedSubframeUrl: (targetUrl) => tcpTunnelController.isAllowedLoopbackUrl(targetUrl),
     });
+
+    const ses = win.webContents.session;
+    const sesProtocol = ses.protocol;
+    const sesFetch = ses.fetch;
+    if (
+      sesProtocol
+      && typeof sesProtocol.handle === 'function'
+      && typeof sesFetch === 'function'
+      && !protocolHookedSessions.has(ses)
+    ) {
+      protocolHookedSessions.add(ses);
+      const handleProtocolRequest = async (request: Request): Promise<Response> => {
+        const bypass = () =>
+          sesFetch.call(ses, buildProtocolBypassRequest(request as ProtocolBypassRequestLike), {
+            bypassCustomProtocolHandlers: true,
+          });
+        if (bypassLocalBundleOnce) {
+          return bypass();
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return bypass();
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(request.url);
+        } catch {
+          return bypass();
+        }
+        const activeOrigin = controller.getActiveOrigin();
+        const trustedOrigins = store.trustedOrigins();
+        if (!activeOrigin || parsed.origin !== activeOrigin || !trustedOrigins.has(parsed.origin)) {
+          return bypass();
+        }
+        const asset = webBundle.resolveBundleAsset(parsed.origin, parsed.pathname);
+        if (!asset) {
+          return bypass();
+        }
+        try {
+          const data = await readFile(asset.filePath);
+          const headers: Record<string, string> = {
+            'Content-Type': asset.contentType,
+            'Content-Length': String(data.byteLength),
+          };
+          if (asset.isHtml) {
+            headers['Cache-Control'] = 'no-store';
+            headers['X-Frame-Options'] = 'DENY';
+            headers['X-Content-Type-Options'] = 'nosniff';
+            headers['Referrer-Policy'] = 'no-referrer';
+            headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()';
+            headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(
+              asset.cspHeader ?? DEFAULT_PC_APP_CSP,
+            );
+          } else if (asset.isImmutable) {
+            headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+          } else {
+            headers['Cache-Control'] = 'no-cache';
+          }
+          return new Response(request.method === 'HEAD' ? null : new Uint8Array(data), {
+            status: 200,
+            headers,
+          });
+        } catch {
+          return bypass();
+        }
+      };
+      sesProtocol.handle('https', handleProtocolRequest);
+      sesProtocol.handle('http', handleProtocolRequest);
+    }
+
+    if (win.webContents.session.webRequest && !cspHookedSessions.has(win.webContents.session)) {
+      cspHookedSessions.add(win.webContents.session);
+      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+        const headers = details.responseHeaders;
+        const activeOrigin = controller.getActiveOrigin();
+        const trustedOrigins = store.trustedOrigins();
+        const isMainFrame = details.resourceType === undefined || details.resourceType === 'mainFrame';
+        if (
+          !headers
+          || !isMainFrame
+          || !isSameActiveOrigin(details.url, activeOrigin, trustedOrigins)
+        ) {
+          callback({});
+          return;
+        }
+        const nextHeaders: Record<string, string | string[]> = { ...headers };
+        let changed = false;
+        for (const [key, val] of Object.entries(nextHeaders)) {
+          if (key.toLowerCase() !== 'content-security-policy') continue;
+          if (typeof val === 'string') {
+            nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
+            changed = true;
+          } else if (Array.isArray(val) && val.length > 0) {
+            nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
+            changed = true;
+          }
+        }
+        callback(changed ? { responseHeaders: nextHeaders } : {});
+      });
+    }
 
     win.webContents.on('will-navigate', (event, rawTarget) => {
       let parsed: URL;
@@ -624,7 +1209,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
               const label = detected?.origin === origin ? detected.label : undefined;
               store.addServer(origin, label);
             }
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -642,7 +1227,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           try {
             const origin = normalizeServerOrigin(rawUrl);
             store.addServer(origin, cleanLabel);
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -673,31 +1258,109 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
     });
 
+    let altGraphDown = false;
     win.webContents.on('did-navigate', () => {
+      altGraphDown = false;
       controller.notifyDidNavigate();
+      resetWindowMenuShortcutSuppression(mainWebContents);
+      reconcileChildShortcutCapture();
+      deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       if (!controller.currentTrustedOrigin()) {
         void voice.stopListening({ abort: true });
       }
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
+      void authController.dispose('navigation');
+      void tcpTunnelController.closeAll();
+      localNodeController.invalidateOriginContext();
       rebuildMenu();
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
+      altGraphDown = false;
+      resetWindowMenuShortcutSuppression(mainWebContents);
+      reconcileChildShortcutCapture();
+      deepLinkController.clearRendererReady();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void authController.dispose('renderer_gone');
+      void tcpTunnelController.closeAll();
     });
 
     win.webContents.on('did-finish-load', () => {
       const origin = controller.currentTrustedOrigin();
       if (origin) {
+        bypassLocalBundleOnce = false;
         void syncLocaleFromOriginCookies(origin);
+        void webBundle.checkAndStageOrigin(origin).catch(() => {});
       }
+      deepLinkController.onDidFinishLoad(origin);
+      localNodeController.notifyChanged();
     });
 
+    (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
+      'did-fail-load',
+      (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+        if (isMainFrame === false || errorCode === -3) return;
+        const activeOrigin = controller.getActiveOrigin();
+        if (!activeOrigin) return;
+        if (typeof validatedURL === 'string' && validatedURL) {
+          try {
+            if (new URL(validatedURL).origin !== activeOrigin) return;
+          } catch {
+            return;
+          }
+        }
+        bypassLocalBundleOnce = false;
+        if (webBundle.hasActiveBundle(activeOrigin)) {
+          webBundle.invalidateActiveForOrigin(activeOrigin);
+        }
+      },
+    );
+
     win.webContents.on('focus', () => {
+      altGraphDown = false;
       if (win.isDestroyed()) return;
       if (win.isMinimized?.()) {
         win.restore?.();
+      }
+    });
+
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.key === 'AltGraph') {
+        altGraphDown = true;
+        return;
+      }
+      if (input.type === 'keyUp' && (input.key === 'AltGraph' || input.code === 'AltRight' || !input.alt)) {
+        altGraphDown = false;
+        return;
+      }
+      if (shortcutRecordingActive) return;
+      const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive: altGraphDown });
+      if (!action) return;
+      if (action === 'open-settings' && !controller.currentTrustedOrigin()) {
+        return;
+      }
+      event.preventDefault();
+      if (input.isAutoRepeat) return;
+      switch (action) {
+        case 'switch-server':
+          void showServerPicker();
+          break;
+        case 'add-server':
+          void handleAddServer();
+          break;
+        case 'open-settings':
+          (deps.onOpenSettings ?? handleOpenSettings)();
+          break;
+        case 'reload':
+          handleReload();
+          break;
+        case 'force-reload':
+          handleForceReload();
+          break;
+        case 'toggle-devtools':
+          handleToggleDevTools();
+          break;
       }
     });
 
@@ -720,11 +1383,25 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.on('closed', () => {
+      altGraphDown = false;
+      shortcutRecordingActive = false;
+      trustedWindowWebContents.delete(mainWebContents);
+      remoteDesktopCaptureWebContents.delete(mainWebContents);
+      if (mainWindow === win) {
+        for (const wc of Array.from(remoteDesktopCaptureWebContents)) {
+          remoteDesktopCaptureWebContents.delete(wc);
+          syncMenuShortcutSuppression(wc);
+        }
+        trustedWindowWebContents.clear();
+      }
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
+      deepLinkController.clearRendererReady();
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);
+      void authController.dispose();
+      void tcpTunnelController.closeAll();
       allowedDownloadWebContents.clear();
       if (mainWindow === win) {
         mainWindow = null;
@@ -753,18 +1430,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const dispose = async (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
+      deepLinkController.clearPending();
       allowedDownloadWebContents.clear();
       mainWindow = null;
       await Promise.allSettled([
         micTest.dispose(),
         voice.dispose(),
         downloads.dispose(),
+        authController.dispose(),
+        tcpTunnelController.dispose(),
       ]);
       if (deps.ipcMain) {
         voice.unregisterIpc(deps.ipcMain);
         downloads.unregisterIpc(deps.ipcMain);
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
+        clipboardController.unregisterIpc(deps.ipcMain);
+        deepLinkController.unregisterIpc(deps.ipcMain);
+        authController.unregisterIpc(deps.ipcMain);
+        tcpTunnelController.unregisterIpc(deps.ipcMain);
+        localNodeController.unregisterIpc(deps.ipcMain);
+        webBundle.unregisterIpc(deps.ipcMain);
+        deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+        deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
       }
+      resetMenuShortcutSuppression();
+      trustedWindowWebContents.clear();
     })();
     return disposePromise;
   };
@@ -775,16 +1465,25 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     bind,
     voice,
     downloads,
+    clipboard: clipboardController,
+    deepLink: deepLinkController,
+    auth: authController,
+    tcpTunnel: tcpTunnelController,
+    localNode: localNodeController,
+    webBundle,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,
     ensureWindow,
     focusWindow,
+    handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),
+    handleExternalArgv: (argv, source = 'open') => deepLinkController.handleArgv(argv, source),
     showServerPicker,
     addAndSelectServer: async (rawUrl, label) => {
+      deepLinkController.clearPending();
       await ensureWindow();
       const saved = store.addServer(rawUrl, label);
-      const origin = await controller.selectServer(saved.origin);
+      const origin = await selectTrustedServer(saved.origin);
       rebuildMenu();
       return origin;
     },

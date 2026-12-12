@@ -220,8 +220,8 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
         padding: '3px 10px',
         borderRadius: 6,
         cursor: 'pointer',
-        border: `1px solid ${active ? '#475569' : '#1f2937'}`,
-        background: active ? '#1e293b' : 'transparent',
+        border: `1px solid ${active ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.10)'}`,
+        background: active ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
         color: active ? '#f8fafc' : '#94a3b8',
       }}
     >
@@ -280,23 +280,23 @@ function shortName(sessionName: string): string {
 }
 
 const mutedStyle = { color: '#94a3b8', fontSize: 13, padding: 20, textAlign: 'center' } as const;
-const headlineStyle = { background: '#0b1220', border: '1px solid #334155', borderRadius: 8, padding: 12 } as const;
+const headlineStyle = { background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: 8, padding: 12 } as const;
 const sectionTitleStyle = { fontSize: 12, color: '#94a3b8', fontWeight: 600, margin: '14px 0 6px' } as const;
 const rowStyle = {
   display: 'grid',
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: 10,
   alignItems: 'center',
-  border: '1px solid #1f2937',
+  border: '1px solid rgba(255, 255, 255, 0.10)',
   borderRadius: 6,
   padding: '8px 10px',
-  background: '#111827',
+  background: 'rgba(255, 255, 255, 0.04)',
 } as const;
 const breakdownGridStyle = { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 6 } as const;
 const breakdownTileStyle = {
-  border: '1px solid #1f2937',
+  border: '1px solid rgba(255, 255, 255, 0.10)',
   borderRadius: 6,
   padding: '6px 4px',
-  background: '#111827',
+  background: 'rgba(255, 255, 255, 0.04)',
   textAlign: 'center',
 } as const;

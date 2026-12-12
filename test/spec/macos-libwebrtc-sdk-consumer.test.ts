@@ -142,4 +142,81 @@ describe('macOS remote-desktop consumer', () => {
     // and the app-only source says itself that it needs ARC, so no other path can compile it silently wrong
     expect(readSource(`${directory}/aidesk_panel_window.mm`)).toContain('#error "aidesk_panel_window.mm requires Objective-C ARC"');
   });
+
+  it('pins the matching Chromium LLVM Intel host toolchain lock and enforces revision/digest/path checks', async () => {
+    const lock = JSON.parse(readSource('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json')) as {
+      schemaVersion: number;
+      hostOs: string;
+      hostArch: string;
+      clangRevision: string;
+      url: string;
+      sha256: string;
+      size: number;
+    };
+    const arm64Lock = JSON.parse(readSource('native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json')) as {
+      toolchain: { clang: string };
+    };
+    const x64Lock = JSON.parse(readSource('native/macos-remote-desktop/libwebrtc-sdk-x64.lock.json')) as {
+      toolchain: { clang: string };
+    };
+
+    expect(lock.schemaVersion).toBe(1);
+    expect(lock.hostOs).toBe('darwin');
+    expect(lock.hostArch).toBe('x86_64');
+    expect(lock.clangRevision).toBe(arm64Lock.toolchain.clang);
+    expect(lock.clangRevision).toBe(x64Lock.toolchain.clang);
+    expect(lock.sha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect(lock.size).toBeGreaterThan(0);
+
+    expect(consumer).toContain('--host-toolchain-root');
+    expect(consumer).toContain('SDK_CLANG_REVISION="$(read_metadata toolchain.clang)"');
+    expect(consumer).toContain('-B "$TOOLCHAIN_BIN_DIR"');
+
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const {
+      validateLockMetadata,
+      verifyArchiveDigest,
+      validateTarEntries,
+      verifyExtractedToolchain,
+    } = await import('../../scripts/install-chromium-llvm-host-toolchain.mjs');
+
+    expect(validateLockMetadata(lock)).toEqual(lock);
+    expect(() => validateTarEntries(['../bin/clang', 'cr_build_revision'])).toThrow(/Unsafe tar entry/u);
+    expect(() => validateTarEntries(['bin/clang', 'bin/clang', 'bin/lld', 'bin/ld64.lld', 'bin/llvm-ar', 'cr_build_revision'])).toThrow(/Duplicate tar entry/u);
+    expect(() => validateTarEntries(['bin/clang', 'bin/llvm-ar', 'cr_build_revision'])).toThrow(/missing required entry/u);
+    expect(() => validateTarEntries(['./bin/clang', './bin/lld', './bin/ld64.lld', './bin/llvm-ar', './cr_build_revision'])).not.toThrow();
+
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-llvm-tc-test-'));
+    try {
+      const archivePath = join(dir, 'tampered.tar.xz');
+      writeFileSync(archivePath, 'tampered');
+      await expect(verifyArchiveDigest(archivePath, { ...lock, size: 8 })).rejects.toThrow(/sha256 mismatch/u);
+      await expect(verifyArchiveDigest(archivePath, lock)).rejects.toThrow(/size mismatch/u);
+
+      const extracted = join(dir, 'extracted');
+      mkdirSync(join(extracted, 'bin'), { recursive: true });
+      for (const rel of ['bin/clang', 'bin/lld', 'bin/ld64.lld', 'bin/llvm-ar']) {
+        const p = join(extracted, rel);
+        writeFileSync(p, '#!/bin/sh\nexit 0\n');
+        chmodSync(p, 0o755);
+      }
+      writeFileSync(join(extracted, 'cr_build_revision'), 'llvmorg-wrong-rev\n');
+      expect(() => verifyExtractedToolchain(extracted, lock, { checkDarwinMachO: false })).toThrow(/revision mismatch/u);
+
+      writeFileSync(join(extracted, 'cr_build_revision'), `${lock.clangRevision}\n`);
+      expect(() => verifyExtractedToolchain(extracted, lock, {
+        checkDarwinMachO: true,
+        runLipo: () => 'Non-fat file is architecture: arm64',
+      })).toThrow(/does not support x86_64/u);
+
+      expect(verifyExtractedToolchain(extracted, lock, {
+        checkDarwinMachO: true,
+        runLipo: () => 'Non-fat file is architecture: x86_64',
+      })).toEqual({ revision: lock.clangRevision });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

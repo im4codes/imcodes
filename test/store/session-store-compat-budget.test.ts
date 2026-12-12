@@ -14,8 +14,8 @@ vi.mock('../../shared/session-store-compat.js', async (importOriginal) => ({
 }));
 
 import {
-  configureSessionStoreWriteAuthority, flushStore, loadStore, resetSessionStoreAuthorityForTests,
-  upsertSession, waitForCompatExportForTests, waitForSessionStoreSnapshotForTests, type SessionRecord,
+  configureSessionStoreWriteAuthority, drainSessionStoreForTests, flushStore, loadStore, resetSessionStoreAuthorityForTests,
+  upsertSession, waitForCompatExportForTests, type SessionRecord,
 } from '../../src/store/session-store.js';
 import { currentDaemonProcessIdentity } from '../../src/daemon/instance-lock.js';
 import logger from '../../src/util/logger.js';
@@ -36,10 +36,15 @@ beforeEach(async () => {
   await loadStore({ probe: false });
 });
 afterEach(async () => {
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs(); vi.restoreAllMocks();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await drainSessionStoreForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('sessions.json compatibility export budget', () => {

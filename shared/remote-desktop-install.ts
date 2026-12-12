@@ -29,6 +29,14 @@ export const REMOTE_DESKTOP_INSTALLABLE_CAPABILITY = 'remote.desktop.windows.ins
 export const REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY = 'remote.desktop.macos.installable.v1' as const;
 
 /**
+ * Advertised while a controlled node is actively configuring, installing, or
+ * repairing remote desktop components (e.g. headless Linux desktop provisioning,
+ * macOS component install, or missing-worker repair). Distinct from `installable`
+ * so the UI shows "Configuring remote desktop…" instead of a clickable retry button.
+ */
+export const REMOTE_DESKTOP_CONFIGURING_CAPABILITY = 'remote.desktop.configuring.v1' as const;
+
+/**
  * Linux: advertised when remote desktop is installable but passwordless sudo
  * (or root execution) is unavailable, signalling that manual operator elevation
  * is required to install system packages.

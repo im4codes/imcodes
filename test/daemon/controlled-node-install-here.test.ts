@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_ERROR } from '../../shared/remote-desktop-login-screen.js';
 import {
   controlledNodeInstallHereTarget,
@@ -200,9 +202,165 @@ describe('runControlledNodeInstallScriptAsAdmin', () => {
     expect(prompt.args.slice(0, -1).join(' ')).not.toContain('here.sh');
   });
 
-  it('on macOS, reports a cancelled prompt as declined', async () => {
+  it('on macOS, reports a cancelled prompt as declined without logging a failure', async () => {
     const cancelled = Object.assign(new Error('osascript failed'), { stderr: 'execution error: User canceled. (-128)' });
     const { run } = recorder({ '/usr/bin/sudo': new Error('a password is required'), '/usr/bin/osascript': cancelled });
-    expect(await runControlledNodeInstallScriptAsAdmin('darwin', '/tmp/install.sh', run, false)).toBe('declined');
+    const log = { warn: vi.fn() };
+    expect(await runControlledNodeInstallScriptAsAdmin('darwin', '/tmp/install.sh', run, false, log)).toBe('declined');
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('logs strict allowlist failure metadata from real execFile stderr without leaking ticket fields, script body, or raw error text', async () => {
+    const runRealSh: (file: string, args: readonly string[], timeoutMs: number) => Promise<void> = (file, args, timeoutMs) =>
+      new Promise((resolve, reject) => {
+        execFile(file, [...args], { timeout: timeoutMs }, (error, stdout, stderr) => {
+          if (error) reject(Object.assign(error, { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }));
+          else resolve();
+        });
+      });
+
+    // Subprocess writes script text, real ticket= form arg, imcodes_code=, JSON secret, AND known failure tag, exiting 7
+    const failingScriptPath = join(await root(), 'emit-secret-failure.sh');
+    const scriptBody = [
+      '#!/bin/sh',
+      "imcodes_code='REAL_INSTALL_CODE_888'",
+      'printf "IM.codes: installing...\\n"',
+      'echo "imcodes_code=\'REAL_INSTALL_CODE_888\' --data-urlencode ticket=REAL_TICKET_SECRET_999" >&2',
+      'echo \'#!/bin/sh\\nimcodes_install() { curl --data-urlencode "ticket=REAL_TICKET_SECRET_999"; }\' >&2',
+      'echo \'{"enrollToken":"SECRET_ENROLL_TOK","token":"SECRET_NODE_TOK"}\' >&2',
+      'echo "IM.codes: downloaded binary checksum mismatch; refusing to execute." >&2',
+      'exit 7',
+      '',
+    ].join('\n');
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(failingScriptPath, scriptBody, { mode: 0o700 });
+
+    const logKnown = { warn: vi.fn() };
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', failingScriptPath, runRealSh, true, logKnown)).toBe('failed');
+    expect(logKnown.warn).toHaveBeenCalledTimes(1);
+    const [metaKnown, msgKnown] = logKnown.warn.mock.calls[0]!;
+    expect(msgKnown).toMatch(/failed/i);
+    expect(metaKnown).toEqual({
+      platform: 'linux',
+      elevation: 'root',
+      exitCode: 7,
+      errnoCode: null,
+      signal: null,
+      killed: false,
+      installStage: 'checksum_verify',
+      failureCode: 'binary_checksum_mismatch',
+      redeemHttpStatus: null,
+    });
+    const serializedKnown = JSON.stringify(logKnown.warn.mock.calls);
+    for (const forbidden of [
+      'REAL_TICKET_SECRET_999',
+      'REAL_INSTALL_CODE_888',
+      'SECRET_ENROLL_TOK',
+      'SECRET_NODE_TOK',
+      'imcodes_install',
+      'imcodes_code',
+      'ticket=',
+      '#!/bin/sh',
+      'Command failed',
+    ]) {
+      expect(serializedKnown).not.toContain(forbidden);
+    }
+
+    // Also test unrecognized stderr from real subprocess: raw stderr/error.message must STILL never appear
+    const unknownScriptPath = join(await root(), 'emit-unknown-secret.sh');
+    await writeFile(
+      unknownScriptPath,
+      '#!/bin/sh\necho "IM.codes: installing..."\necho "custom secret failure ticket=UNSEEN_TICKET_123 imcodes_code=\'UNSEEN_CODE_456\'" >&2\nexit 19\n',
+      { mode: 0o700 },
+    );
+    const logUnknown = { warn: vi.fn() };
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', unknownScriptPath, runRealSh, true, logUnknown)).toBe('failed');
+    expect(logUnknown.warn).toHaveBeenCalledTimes(1);
+    expect(logUnknown.warn.mock.calls[0]![0]).toEqual({
+      platform: 'linux',
+      elevation: 'root',
+      exitCode: 19,
+      errnoCode: null,
+      signal: null,
+      killed: false,
+      installStage: 'node_install',
+      failureCode: 'unknown_failure',
+      redeemHttpStatus: null,
+    });
+    expect(JSON.stringify(logUnknown.warn.mock.calls)).not.toContain('UNSEEN_TICKET_123');
+    expect(JSON.stringify(logUnknown.warn.mock.calls)).not.toContain('UNSEEN_CODE_456');
+
+    // Also verify enrollment_redeem_failed HTTP status extraction on sudo path
+    const sudoFail = Object.assign(new Error('Command failed: ticket=RAW_S'), {
+      code: 1,
+      stderr: 'imcodes-node: enrollment_redeem_failed:410:secret_payload',
+    });
+    const { run: sudoRun } = recorder({ '/usr/bin/sudo true': 'ok', '/usr/bin/sudo /bin/sh': sudoFail });
+    const logSudo = { warn: vi.fn() };
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', '/tmp/install.sh', sudoRun, false, logSudo)).toBe('failed');
+    expect(logSudo.warn.mock.calls[0]![0]).toEqual({
+      platform: 'linux',
+      elevation: 'sudo',
+      exitCode: 1,
+      errnoCode: null,
+      signal: null,
+      killed: false,
+      installStage: 'node_install',
+      failureCode: 'enrollment_redeem_failed',
+      redeemHttpStatus: 410,
+    });
+    expect(JSON.stringify(logSudo.warn.mock.calls)).not.toContain('RAW_S');
+    expect(JSON.stringify(logSudo.warn.mock.calls)).not.toContain('secret_payload');
+  });
+
+  it.each([
+    ['payload_download', 'payload_download_timeout', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD],
+    ['binary_download', 'binary_download_timeout', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY],
+  ])('diagnoses %s timeouts through sudo without logging subprocess output', async (installStage, failureCode, marker) => {
+    const error = Object.assign(new Error('Command failed: ticket=fixture-ticket'), {
+      code: 1,
+      stderr: `curl: (28) requested imcodes_code=fixture-install-code\n${marker}\n`,
+      stdout: 'IM.codes: downloading...\ntoken=fixture-download-token',
+    });
+    const { run } = recorder({ '/usr/bin/sudo true': 'ok', '/usr/bin/sudo /bin/sh': error });
+    const log = { warn: vi.fn() };
+
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', '/tmp/install.sh', run, false, log)).toBe('failed');
+    expect(log.warn.mock.calls).toEqual([[
+      {
+        platform: 'linux',
+        elevation: 'sudo',
+        exitCode: 1,
+        errnoCode: null,
+        signal: null,
+        killed: false,
+        installStage,
+        failureCode,
+        redeemHttpStatus: null,
+      },
+      'controlled-node install script failed',
+    ]]);
+  });
+
+  it('logs download validation failure strictly via allowlisted fields without leaking installCode', async () => {
+    const log = { warn: vi.fn() };
+    const failure = await installControlledNodeHere({
+      installCode: 'SECRET_INSTALL_CODE_XYZ',
+      platform: 'linux',
+      root: await root(),
+      loadCredential: credential(),
+      fetchImpl: serving('not-a-script', 502) as unknown as typeof fetch,
+      runAsAdmin: async () => 'ok',
+      log,
+    });
+    expect(failure).toBe(REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0]![0]).toEqual({
+      platform: 'linux',
+      installStage: 'script_download',
+      failureCode: 'http_error',
+      httpStatus: 502,
+    });
+    expect(JSON.stringify(log.warn.mock.calls[0])).not.toContain('SECRET_INSTALL_CODE_XYZ');
   });
 });

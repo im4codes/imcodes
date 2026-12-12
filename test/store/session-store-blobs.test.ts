@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   configureSessionStoreWriteAuthority,
+  drainSessionStoreForTests,
   flushStore,
   getSession,
   loadStore,
@@ -66,10 +67,15 @@ beforeEach(async () => {
   resetSessionBlobCachesForTests();
 });
 afterEach(async () => {
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await drainSessionStoreForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('a large field is stored once, not once per record', () => {

@@ -18,7 +18,8 @@ import {
 } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { createUser, createServer } from '../src/db/queries.js';
+import { createUser, createServer, deleteUser } from '../src/db/queries.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
@@ -1647,5 +1648,165 @@ describe('hash discipline', () => {
     expect(hashLinkToken(token)).toBe(expected);
     // A bare digest without domain separation must not match.
     expect(hashLinkToken(token)).not.toBe(createHash('sha256').update(raw).digest('hex'));
+  });
+});
+
+describe('account-bound bootstrap invalidation on account deletion (PostgreSQL)', () => {
+  it('deletes unredeemed bound tickets atomically in deleteUser, refuses deleted-bound rows even on raw DELETE FROM users, and keeps anonymous/pre-migration tickets working in OSS and legacy plugin modes', async () => {
+    const fx = await seedFixture({ endpointRole: 'full' });
+    await db.execute('UPDATE servers SET status = $2, last_heartbeat_at = $3 WHERE id = $1', [fx.serverId, 'online', NOW]);
+    const verifier = await deriveUnattendedPasswordVerifier({
+      password: 'bound-delete-horse-42!',
+      peppers: createServerUnattendedPasswordPepperRing('test-secret-012345678901234567890123456789'),
+    });
+    await db.transaction((tx) => applyUnattendedPasswordMutationTx(tx, {
+      accountSession: fx.session, privacyEpoch: fx.privacy,
+      mutation: { hostId: fx.hostId, action: 'set', requestId: newRequestId() }, material: verifier, now: NOW + 1,
+    }));
+    await endPrivacy(fx);
+    const publicId = (await db.queryOne<{ public_id: string }>(
+      "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'", [fx.hostId],
+    ))!.public_id;
+
+    // 1. User deleted cleanly via deleteUserAtomic -> unredeemed bound bootstrap is deleted atomically
+    const userAtomicId = `u_del_atomic_${randomUUID()}`;
+    await createUser(db, userAtomicId);
+    const keyAtomic = newBrowserProofKey();
+    const issuedAtomic = await issueNodePasswordBootstrap(db, {
+      hostId: fx.hostId,
+      publicNodeId: publicId,
+      credentialGeneration: 1,
+      browserPublicKeySpki: keyAtomic.browserPublicKeySpki,
+      browserKeyThumbprint: keyAtomic.browserKeyThumbprint,
+      actorUserId: userAtomicId,
+      now: NOW + 3,
+      fullEndpointEligible: async () => true,
+      endpointEligible: async () => true,
+    });
+    expect(issuedAtomic?.ok).toBe(true);
+    await deleteUser(db, userAtomicId);
+    const remainingAtomic = await db.queryOne<{ actor_user_id: string | null }>(
+      'SELECT actor_user_id FROM remote_desktop_guest_bootstraps WHERE ticket_hash = $1',
+      [hashBootstrapTicket(issuedAtomic!.bootstrapTicket)],
+    );
+    expect(remainingAtomic).toBeNull();
+    expect(await redeemBootstrapForRoute({
+      db,
+      proof: makeBootstrapProof(issuedAtomic!.bootstrapTicket, keyAtomic),
+      redeemingServerId: fx.serverId,
+      routeGeneration: 701,
+      clientIp: '127.0.0.1',
+      now: NOW + 4,
+    })).toBeNull();
+
+    // 2. Even if deleted by raw SQL (ON DELETE SET NULL leaving actor_user_bound=TRUE, actor_user_id=NULL), redeem refuses even in anonymous-allowing plugin/OSS modes
+    const userRawId = `u_del_raw_${randomUUID()}`;
+    await createUser(db, userRawId);
+    const keyRaw = newBrowserProofKey();
+    const issuedRaw = await issueNodePasswordBootstrap(db, {
+      hostId: fx.hostId,
+      publicNodeId: publicId,
+      credentialGeneration: 1,
+      browserPublicKeySpki: keyRaw.browserPublicKeySpki,
+      browserKeyThumbprint: keyRaw.browserKeyThumbprint,
+      actorUserId: userRawId,
+      now: NOW + 5,
+      fullEndpointEligible: async () => true,
+      endpointEligible: async () => true,
+    });
+    expect(issuedRaw?.ok).toBe(true);
+    await db.execute('DELETE FROM users WHERE id = $1', [userRawId]);
+    const orphanedRow = await db.queryOne<{ actor_user_id: string | null; actor_user_bound: boolean }>(
+      'SELECT actor_user_id, actor_user_bound FROM remote_desktop_guest_bootstraps WHERE ticket_hash = $1',
+      [hashBootstrapTicket(issuedRaw!.bootstrapTicket)],
+    );
+    expect(orphanedRow).toEqual({ actor_user_id: null, actor_user_bound: true });
+
+    try {
+      // Refused in OSS mode (no plugin)
+      expect(await redeemBootstrapForRoute({
+        db,
+        proof: makeBootstrapProof(issuedRaw!.bootstrapTicket, keyRaw),
+        redeemingServerId: fx.serverId,
+        routeGeneration: 702,
+        clientIp: '127.0.0.1',
+        now: NOW + 6,
+      })).toBeNull();
+
+      // Refused even with an active plugin that would permit anonymous shares
+      __setLoadedEnterpriseServerPluginForTests({
+        pluginVersion: '1',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+        resolveSharedContextAuthorization: async () => ({ allowed: false, status: 403, error: 'unused' }),
+        authorizeSharedMemoryMutation: async () => ({ allowed: true }),
+        handleTeamMutation: async () => ({ outcome: 'passthrough' }),
+        enrichTeamList: async (teams) => teams,
+        authorizeServerShareInTx: async () => ({ allowed: true }),
+      } as never);
+      expect(await redeemBootstrapForRoute({
+        db,
+        proof: makeBootstrapProof(issuedRaw!.bootstrapTicket, keyRaw),
+        redeemingServerId: fx.serverId,
+        routeGeneration: 703,
+        clientIp: '127.0.0.1',
+        now: NOW + 7,
+      })).toBeNull();
+
+      // 3. Anonymous / pre-migration row (actor_user_bound = FALSE, actor_user_id = NULL) succeeds in both OSS and legacy plugin modes
+      const anonKeyOSS = newBrowserProofKey();
+      const anonOSS = await issueNodePasswordBootstrap(db, {
+        hostId: fx.hostId,
+        publicNodeId: publicId,
+        credentialGeneration: 1,
+        browserPublicKeySpki: anonKeyOSS.browserPublicKeySpki,
+        browserKeyThumbprint: anonKeyOSS.browserKeyThumbprint,
+        now: NOW + 8,
+        fullEndpointEligible: async () => true,
+        endpointEligible: async () => true,
+      });
+      expect(anonOSS?.ok).toBe(true);
+      __setLoadedEnterpriseServerPluginForTests(null);
+      const admittedOSS = await redeemBootstrapForRoute({
+        db,
+        proof: makeBootstrapProof(anonOSS!.bootstrapTicket, anonKeyOSS),
+        redeemingServerId: fx.serverId,
+        routeGeneration: 704,
+        clientIp: '127.0.0.1',
+        now: NOW + 9,
+      });
+      expect(admittedOSS).not.toBeNull();
+
+      // Legacy plugin lacking P3 authorizeServerShareInTx hook also admits anonymous / pre-migration rows
+      const anonKeyLegacy = newBrowserProofKey();
+      const anonLegacy = await issueNodePasswordBootstrap(db, {
+        hostId: fx.hostId,
+        publicNodeId: publicId,
+        credentialGeneration: 1,
+        browserPublicKeySpki: anonKeyLegacy.browserPublicKeySpki,
+        browserKeyThumbprint: anonKeyLegacy.browserKeyThumbprint,
+        now: NOW + 10,
+        fullEndpointEligible: async () => true,
+        endpointEligible: async () => true,
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        pluginVersion: '1',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+        resolveSharedContextAuthorization: async () => ({ allowed: false, status: 403, error: 'unused' }),
+        authorizeSharedMemoryMutation: async () => ({ allowed: true }),
+        handleTeamMutation: async () => ({ outcome: 'passthrough' }),
+        enrichTeamList: async (teams) => teams,
+      } as never);
+      const admittedLegacy = await redeemBootstrapForRoute({
+        db,
+        proof: makeBootstrapProof(anonLegacy!.bootstrapTicket, anonKeyLegacy),
+        redeemingServerId: fx.serverId,
+        routeGeneration: 705,
+        clientIp: '127.0.0.1',
+        now: NOW + 11,
+      });
+      expect(admittedLegacy).not.toBeNull();
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
   });
 });

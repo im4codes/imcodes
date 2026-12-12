@@ -67,9 +67,9 @@ export type MachineActionGateResult =
   | { ok: true; admission: Extract<MachineActionAdmission, { ok: true }> }
   | {
       ok: false;
-      /** `target_forbidden` or `exec_disabled` on the existing wire (old clients keep understanding it); 429 for the rate limit. */
+      /** `target_forbidden`, `exec_disabled`, or `scoped_auth` on the existing wire (old clients keep understanding it); 429 for the rate limit. */
       status: 403 | 429;
-      wireReason: 'target_forbidden' | 'exec_disabled' | 'target_unavailable';
+      wireReason: 'target_forbidden' | 'exec_disabled' | 'target_unavailable' | 'scoped_auth';
       reason: MachineDenialReason | typeof MACHINE_ACTION_RATE_LIMITED;
     };
 
@@ -108,18 +108,24 @@ export async function gateMachineAction(db: Database, input: MachineActionGateIn
     return {
       ok: false,
       status: 403,
-      wireReason: admission.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED ? 'exec_disabled' : 'target_forbidden',
+      wireReason: admission.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+        ? 'exec_disabled'
+        : admission.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          ? 'scoped_auth'
+          : 'target_forbidden',
       reason: admission.reason,
     };
   }
-  const actorKey = `${input.sourceOwnerUserId}\0${input.targetServerId}`;
-  const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, input.now);
-  const withinDevice = withinActor && deviceBudget.tryHit(input.targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, input.now);
-  if (!withinActor || !withinDevice) {
-    await auditDenial(db, input, MACHINE_ACTION_RATE_LIMITED, admission.delegatedActorUserId
-      ? { accessSource: admission.target.access_source, delegatedActorUserId: admission.delegatedActorUserId }
-      : { accessSource: admission.target.access_source });
-    return { ok: false, status: 429, wireReason: 'target_unavailable', reason: MACHINE_ACTION_RATE_LIMITED };
+  if (!admission.cliControlBypassRateLimit) {
+    const actorKey = `${input.sourceOwnerUserId}\0${input.targetServerId}`;
+    const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, input.now);
+    const withinDevice = withinActor && deviceBudget.tryHit(input.targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, input.now);
+    if (!withinActor || !withinDevice) {
+      await auditDenial(db, input, MACHINE_ACTION_RATE_LIMITED, admission.delegatedActorUserId
+        ? { accessSource: admission.target.access_source, delegatedActorUserId: admission.delegatedActorUserId }
+        : { accessSource: admission.target.access_source });
+      return { ok: false, status: 429, wireReason: 'target_unavailable', reason: MACHINE_ACTION_RATE_LIMITED };
+    }
   }
   return { ok: true, admission };
 }

@@ -73,10 +73,12 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       delete baseEnv.QODER_SKIP_DOWNLOAD;
       delete baseEnv.npm_config_onnxruntime_node_install_cuda;
 
-      // 1. Default CI invocation sets QODER_SKIP_DOWNLOAD=1 and CUDA skip.
+      // 1. Default CI invocation sets QODER_SKIP_DOWNLOAD=1 and CUDA skip without --legacy-peer-deps.
       await execFileAsync(BASH_BIN!, [SCRIPT_PATH, workDir], { env: baseEnv });
       expect(readFileSync(capturePath, 'utf8')).toBe('QODER_SKIP_DOWNLOAD=1\nCUDA=skip\n');
-      expect(readFileSync(argsPath, 'utf8')).toContain('ci\n');
+      const capturedArgs = readFileSync(argsPath, 'utf8');
+      expect(capturedArgs).toContain('ci\n');
+      expect(capturedArgs).not.toContain('--legacy-peer-deps');
 
       // 2. Explicit caller overrides are preserved verbatim.
       await execFileAsync(BASH_BIN!, [SCRIPT_PATH, workDir], {
@@ -89,4 +91,48 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       expect(readFileSync(capturePath, 'utf8')).toBe('QODER_SKIP_DOWNLOAD=0\nCUDA=force\n');
     },
   );
+
+  it('keeps @opencode/core optional Claude peer aligned via package.json overrides so standard npm ci works without dropping locked peers', () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+      overrides?: Record<string, unknown>;
+    };
+    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
+      packages?: Record<string, {
+        version?: string;
+        peer?: boolean;
+        peerDependencies?: Record<string, string>;
+        peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+      }>;
+    };
+
+    expect(pkg.dependencies?.['@anthropic-ai/claude-agent-sdk']).toBeTruthy();
+    expect(pkg.overrides?.['onnxruntime-node']).toBe('1.20.1');
+    expect(pkg.overrides?.['@opencode/core']).toEqual({
+      '@anthropic-ai/claude-agent-sdk': '$@anthropic-ai/claude-agent-sdk',
+    });
+
+    const lockPackages = lock.packages ?? {};
+    const opencodeCoreEntries = Object.entries(lockPackages).filter(
+      ([key]) => key === 'node_modules/@opencode/core' || key.endsWith('/node_modules/@opencode/core'),
+    );
+    expect(opencodeCoreEntries.length).toBeGreaterThanOrEqual(1);
+    for (const [, meta] of opencodeCoreEntries) {
+      if (meta.peerDependencies?.['@anthropic-ai/claude-agent-sdk']) {
+        expect(meta.peerDependenciesMeta?.['@anthropic-ai/claude-agent-sdk']?.optional).toBe(true);
+      }
+    }
+
+    // Required/locked peers that `--legacy-peer-deps` would drop stay present in package-lock.json.
+    for (const requiredLockKey of [
+      'node_modules/@ai-sdk/provider-utils',
+      'node_modules/@ai-sdk/provider-utils/node_modules/@ai-sdk/provider',
+      'node_modules/graphql',
+      'node_modules/redis',
+      'node_modules/web-tree-sitter',
+      'node_modules/@anthropic-ai/claude-agent-sdk',
+    ]) {
+      expect(lockPackages[requiredLockKey]?.version).toBeTruthy();
+    }
+  });
 });

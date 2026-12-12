@@ -21,6 +21,16 @@ function findPinnedRegion(summary: string): { start: number; contentStart: numbe
   };
 }
 
+export function stripPinnedNotesSection(summary: string): string {
+  const region = findPinnedRegion(summary);
+  if (!region) return summary;
+  const before = summary.slice(0, region.start).replace(/\n+$/, '');
+  const after = summary.slice(region.end).replace(/^\n+/, '');
+  if (!before) return after;
+  if (!after) return before;
+  return `${before}\n\n${after}`;
+}
+
 export function redactSummaryPreservingPinned(summary: string, extraPatterns: RegExp[] = []): string {
   const region = findPinnedRegion(summary);
   if (!region) return redactSensitiveText(summary, extraPatterns);

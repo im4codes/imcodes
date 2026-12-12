@@ -392,6 +392,42 @@ describe('DaemonUpgradeCoordinator forced manual upgrades and automatic lifecycl
     expect(sent[0]).toMatchObject({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });
   });
 
+  it('passes force context accurately across request, offline flush, and pending_publication without letting auto masquerade as force', () => {
+    const gate = new DaemonUpgradePublicationGate({
+      fetchImpl: vi.fn(async () => new Response('{}', { status: 404 })) as never,
+      now: () => 1_000,
+    });
+    const readinessCalls: Array<boolean | undefined> = [];
+    const coordinator = new DaemonUpgradeCoordinator(gate);
+    const sent: Record<string, unknown>[] = [];
+    const readyFn = (ctx?: { force?: boolean }) => {
+      readinessCalls.push(ctx?.force);
+      return ctx?.force === true;
+    };
+
+    // 1) Auto request must receive force:false even if force:true is passed on auto, so it stays pending_offline.
+    expect(coordinator.request({
+      ...send(sent, { skipPublicationGate: false, isDaemonReady: readyFn }),
+      source: 'auto',
+      force: true,
+    }).deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+    expect(readinessCalls.at(-1)).toBe(false);
+
+    // 2) Manual force:true passes force:true into request -> enters pending_publication -> flushPending passes force:true -> callback passes force:true.
+    expect(coordinator.request({
+      ...send(sent, { skipPublicationGate: false, isDaemonReady: readyFn }),
+      source: 'manual',
+      force: true,
+    }).deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_PUBLICATION);
+    expect(readinessCalls.at(-1)).toBe(true);
+
+    // flushPending while pending_publication preserves force:true
+    expect(coordinator.flushPending({
+      ...send(sent, { skipPublicationGate: false, isDaemonReady: readyFn }),
+    } as never)?.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_PUBLICATION);
+    expect(readinessCalls.at(-1)).toBe(true);
+  });
+
   it('lets a manual request supersede an automatic command that is already out, instead of answering already_in_progress', () => {
     const coordinator = new DaemonUpgradeCoordinator();
     const sent: Record<string, unknown>[] = [];

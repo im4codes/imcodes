@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { parseSyncedPreference } from '../../../shared/synced-preference.js';
 import { USER_STATUS, type UserStatus } from '../../../shared/user-status.js';
 import type { Database } from './client.js';
@@ -8,10 +9,16 @@ import type {
   ShareTarget,
 } from '../../../shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
-import { NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
-import { deleteTokenUsageFactsForServer } from './token-usage-queries.js';
+import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
+import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
+import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
+import { publishAccountRevocationTx } from '../ws/account-watch.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -21,6 +28,8 @@ export interface DbUser {
   username: string | null;
   password_hash: string | null;
   display_name: string | null;
+  email?: string | null;
+  email_verified_at?: number | null;
   password_must_change: boolean | null;
   is_admin: boolean;
   status: UserStatus;
@@ -42,6 +51,8 @@ export interface DbServer {
   name: string;
   token_hash: string;
   last_heartbeat_at: number | null;
+  last_online_at: number | null;
+  last_offline_at: number | null;
   status: string;
   daemon_version: string | null;
   shared_context_runtime_config?: Record<string, unknown> | string | null;
@@ -56,6 +67,10 @@ export interface DbServer {
    * credentials.
    */
   revoked_at?: number | null;
+  cli_control_enabled?: boolean;
+  cli_control_team_ids?: string[] | null;
+  cli_control_runtime_status?: string | null;
+  remark?: string | null;
 }
 
 export interface DbChannelBinding {
@@ -90,6 +105,8 @@ export interface DbCronJob {
   creator_user_id?: string | null;
   creator_name?: string | null;
   creator_is_shared?: boolean | null;
+  has_pending_delivery?: boolean | null;
+  pending_delivery_status?: string | null;
 }
 
 export interface DbSession {
@@ -119,6 +136,8 @@ export interface DbSession {
 export interface QuickData {
   history: string[];
   sessionHistory?: Record<string, string[]>;
+  historyTimestamps?: Record<string, number>;
+  sessionHistoryTimestamps?: Record<string, Record<string, number>>;
   commands: string[];
   phrases: string[];
 }
@@ -264,6 +283,17 @@ export async function getUserByUsername(db: Database, username: string): Promise
   return db.queryOne<DbUser>('SELECT * FROM users WHERE username = $1', [username]);
 }
 
+export async function getUserByEmail(db: Database, email: string): Promise<DbUser | null> {
+  return db.queryOne<DbUser>('SELECT * FROM users WHERE LOWER(email) = $1', [email.trim().toLowerCase()]);
+}
+
+export async function getUserByVerifiedEmail(db: Database, email: string): Promise<DbUser | null> {
+  return db.queryOne<DbUser>(
+    'SELECT * FROM users WHERE LOWER(email) = $1 AND email_verified_at IS NOT NULL',
+    [email.trim().toLowerCase()],
+  );
+}
+
 export async function listAllUsers(db: Database): Promise<DbUser[]> {
   return db.query<DbUser>('SELECT * FROM users ORDER BY created_at ASC');
 }
@@ -277,6 +307,69 @@ export interface DisabledUserSessionsEnded {
   refreshTokensEnded: number;
   loginNoncesDeleted: number;
   nativeRemoteDesktopSessionsRevoked: number;
+  cronJobsPaused?: number;
+  cronExecutionsCancelled?: number;
+  guestLinksRevoked?: number;
+}
+
+export async function disableUserEndingSessionsTx(
+  tx: Database,
+  userId: string,
+  now: number,
+): Promise<DisabledUserSessionsEnded> {
+  const lockedUser = await tx.queryOne<{ sessions_valid_after: string | number }>(
+    'SELECT sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
+    [userId],
+  );
+  const prevValidAfter = Number(lockedUser?.sessions_valid_after ?? 0) || 0;
+  const nextValidAfter = nextSessionValidAfter(prevValidAfter, now);
+  await tx.execute(
+    'UPDATE users SET status = $1, sessions_valid_after = GREATEST(sessions_valid_after, $2) WHERE id = $3',
+    [USER_STATUS.DISABLED, nextValidAfter, userId],
+  );
+  const keys = await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
+  const refresh = await tx.execute('UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL', [now, userId]);
+  const nonces = await tx.execute('DELETE FROM auth_nonces WHERE user_id = $1', [userId]);
+  const native = await tx.execute('UPDATE remote_desktop_native_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
+
+  let cronJobsPaused = 0;
+  let cronExecutionsCancelled = 0;
+  const cronJobsReg = await tx.queryOne<{ rel?: string | null }>("SELECT to_regclass('cron_jobs') AS rel");
+  if (!cronJobsReg || !('rel' in cronJobsReg) || cronJobsReg.rel !== null) {
+    const cronExecReg = await tx.queryOne<{ rel?: string | null }>("SELECT to_regclass('cron_executions') AS rel");
+    if (!cronExecReg || !('rel' in cronExecReg) || cronExecReg.rel !== null) {
+      const cancelled = await tx.execute(
+        `UPDATE cron_executions
+            SET status = 'cancelled',
+                detail = COALESCE(detail, 'account_disabled')
+          WHERE status IN ('pending_dispatch', 'dispatching', 'sending')
+            AND job_id IN (SELECT id FROM cron_jobs WHERE user_id = $1)`,
+        [userId],
+      );
+      cronExecutionsCancelled = cancelled.changes;
+    }
+    const paused = await tx.execute(
+      `UPDATE cron_jobs
+          SET status = 'paused'
+        WHERE user_id = $1 AND status = 'active'`,
+      [userId],
+    );
+    cronJobsPaused = paused.changes;
+  }
+
+  const guestRevoked = await revokeAllGuestLinksForOwnerTx(tx, userId, now);
+
+  await publishAccountRevocationTx(tx, userId, 'disable', nextValidAfter);
+
+  return {
+    apiKeysRevoked: keys.changes,
+    refreshTokensEnded: refresh.changes,
+    loginNoncesDeleted: nonces.changes,
+    nativeRemoteDesktopSessionsRevoked: native.changes,
+    cronJobsPaused,
+    cronExecutionsCancelled,
+    guestLinksRevoked: guestRevoked.linksRevoked,
+  };
 }
 
 /**
@@ -284,40 +377,231 @@ export interface DisabledUserSessionsEnded {
  * account is off but its sessions are not.
  *  - `users.sessions_valid_after` is stamped: login tokens (stateless JWTs) minted before it are refused even after the account is
  *    enabled again;
- *  - API keys are revoked (revoked_at), refresh tokens used up, pending API-key login nonces deleted, native remote-desktop sessions revoked.
- * Enabling later restores the STATUS only; none of the above is resurrected. Live sockets are closed by the caller (they are per pod).
+ *  - API keys are revoked (revoked_at), refresh tokens used up, pending API-key login nonces deleted, native remote-desktop sessions revoked,
+ *    owned cron jobs paused / queued executions cancelled, and owned RD guest links revoked.
+ * Enabling later restores the STATUS only; none of the above is resurrected. Live sockets are closed by the caller & PG NOTIFY listener.
  */
 export async function disableUserEndingSessions(db: Database, userId: string, now: number): Promise<DisabledUserSessionsEnded> {
-  return db.transaction(async (tx) => {
-    const lockedUser = await tx.queryOne<{ sessions_valid_after: string | number }>(
-      'SELECT sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-      [userId],
-    );
-    const prevValidAfter = Number(lockedUser?.sessions_valid_after ?? 0) || 0;
-    const nextValidAfter = nextSessionValidAfter(prevValidAfter, now);
+  return db.transaction((tx) => disableUserEndingSessionsTx(tx, userId, now));
+}
+
+export class UserDeleteConflictError extends Error {
+  readonly code = 'team_ownership_transfer_required';
+  constructor(public readonly teamId: string) {
+    super(`Cannot delete user while team ${teamId} has remaining non-active members and no active owner candidate`);
+    this.name = 'UserDeleteConflictError';
+  }
+}
+
+async function revokeControlledNodeEnrollmentsForServersTx(
+  tx: Database,
+  serverIds: string[],
+  now = Date.now(),
+): Promise<void> {
+  if (serverIds.length === 0) return;
+  // ON DELETE SET NULL alone violates the legacy redemption check. Revoke
+  // that consumed identity as well: clearing used_at must not rearm its code.
+  // Reusable installers and other installations are not removed.
+  if (serverIds.length === 1) {
     await tx.execute(
-      'UPDATE users SET status = $1, sessions_valid_after = GREATEST(sessions_valid_after, $2) WHERE id = $3',
-      [USER_STATUS.DISABLED, nextValidAfter, userId],
+      `UPDATE controlled_node_enrollments_v2
+          SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
+              revoked_at = COALESCE(revoked_at, $2)
+        WHERE redeemed_server_id = $1`,
+      [serverIds[0], now],
     );
-    const keys = await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
-    const refresh = await tx.execute('UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL', [now, userId]);
-    const nonces = await tx.execute('DELETE FROM auth_nonces WHERE user_id = $1', [userId]);
-    const native = await tx.execute('UPDATE remote_desktop_native_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
-    return {
-      apiKeysRevoked: keys.changes,
-      refreshTokensEnded: refresh.changes,
-      loginNoncesDeleted: nonces.changes,
-      nativeRemoteDesktopSessionsRevoked: native.changes,
-    };
-  });
+    return;
+  }
+  await tx.execute(
+    `UPDATE controlled_node_enrollments_v2
+        SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
+            revoked_at = COALESCE(revoked_at, $2)
+      WHERE redeemed_server_id = ANY($1::text[])`,
+    [serverIds, now],
+  );
+}
+
+/**
+ * Serialize account-deletion transactions so concurrent deletions sharing teams
+ * or cross-account API-key bindings cannot interleave `users`/`teams`/`servers`
+ * locks or FK checks into AB-BA deadlocks (40P01). Must run before any
+ * business row locks in both `admin` and self-delete flows.
+ */
+export async function acquireAccountDeleteLockTx(tx: Database): Promise<void> {
+  await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended('imcodes:account-delete:v1', 0))");
 }
 
 export async function deleteUser(db: Database, userId: string): Promise<void> {
-  // Cascade: revoke all auth artifacts before deleting user
-  await db.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
-  await db.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [Date.now(), userId]);
-  await db.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
-  await db.execute('DELETE FROM users WHERE id = $1', [userId]);
+  await withTransaction(db, async (tx) => {
+    // 0a. Acquire account-delete serializer before ANY business row lock.
+    await acquireAccountDeleteLockTx(tx);
+
+    // 0b. Lock root user row and owned/member parent rows in strict deterministic global order
+    //     (users -> servers -> platform_bots -> capability_items -> teams) so concurrent FK writers
+    //     serialize cleanly and cannot insert orphaned children mid-cleanup or create AB-BA deadlocks.
+    await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const serverRows = await tx.query<{ id: string }>(
+      'SELECT id FROM servers WHERE user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    await tx.query<{ id: string }>(
+      'SELECT id FROM platform_bots WHERE user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    await tx.query<{ id: string }>(
+      'SELECT id FROM capability_items WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    const lockedTeams = await tx.query<{ id: string; owner_id: string }>(
+      `SELECT id, owner_id
+         FROM teams
+        WHERE owner_id = $1
+           OR id IN (SELECT team_id FROM team_members WHERE user_id = $1)
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [userId],
+    );
+
+    // 1. Clear server key-binding back-references (both owned servers and external servers bound with deleted user's API keys)
+    await tx.execute(
+      'UPDATE servers SET bound_with_key_id = NULL WHERE user_id = $1 OR bound_with_key_id IN (SELECT id FROM api_keys WHERE user_id = $1)',
+      [userId],
+    );
+
+    // 2. Delete server-scoped children in topological order for servers owned by this user
+    const serverIds = serverRows.map((r) => r.id);
+    if (serverIds.length > 0) {
+      await tx.execute('DELETE FROM discussion_rounds WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussion_orchestration_runs WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussion_comments WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sub_session_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM session_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM server_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM share_audit_events WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sub_sessions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM channel_bindings WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sessions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute(
+        'DELETE FROM cron_executions WHERE job_id IN (SELECT id FROM cron_jobs WHERE server_id = ANY($1::text[]))',
+        [serverIds],
+      );
+      await tx.execute('DELETE FROM cron_jobs WHERE server_id = ANY($1::text[])', [serverIds]);
+      for (const sid of serverIds) {
+        await deleteTokenUsageFactsForServer(tx, sid);
+      }
+      await revokeControlledNodeEnrollmentsForServersTx(tx, serverIds);
+      await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = ANY($1::text[])', [serverIds]);
+    }
+
+    // 3. Delete cron jobs & bots owned by this user (including channel bindings referencing owned bots on other servers)
+    await tx.execute('DELETE FROM cron_executions WHERE job_id IN (SELECT id FROM cron_jobs WHERE user_id = $1)', [userId]);
+    await tx.execute('DELETE FROM cron_jobs WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM channel_bindings WHERE bot_id IN (SELECT id FROM platform_bots WHERE user_id = $1)', [userId]);
+    await tx.execute('DELETE FROM platform_bots WHERE user_id = $1', [userId]);
+
+    // 4. Delete owned servers (ON DELETE CASCADE cleans up controlled_nodes, machine_groups, RD, document shares, pins, etc.)
+    await tx.execute('DELETE FROM servers WHERE user_id = $1', [userId]);
+
+    // 5. Delete capability tables in topological child-to-parent order (avoids non-cascading FKs to versions/items/operations)
+    await tx.execute('DELETE FROM capability_audit_events WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_confirmations WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_evidence WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_operations WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_bindings WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_blob_tokens WHERE owner_user_id = $1', [userId]);
+    await tx.execute('UPDATE capability_items SET active_version_id = NULL WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_versions WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_tombstones WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_machine_readiness WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_blobs WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_account_revisions WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_items WHERE owner_user_id = $1', [userId]);
+
+    // 6. Delete user-scoped shares and comments created by or targeting this user on surviving servers
+    await tx.execute('DELETE FROM sub_session_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM session_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM server_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM discussion_comments WHERE created_by_user_id = $1', [userId]);
+
+    // 7. Transfer owned teams to an active member (preferring owner/admin) or delete solo teams cleanly;
+    //    refuse when only non-active members remain so ownership is never handed to a disabled/pending account.
+    const ownedTeams = lockedTeams.filter((t) => t.owner_id === userId);
+    for (const team of ownedTeams) {
+      const otherMembers = await tx.query<{ user_id: string; status: string | null }>(
+        `SELECT tm.user_id, u.status
+           FROM team_members tm
+           LEFT JOIN users u ON u.id = tm.user_id
+          WHERE tm.team_id = $1
+            AND tm.user_id <> $2
+          ORDER BY
+            CASE tm.role
+              WHEN 'owner' THEN 0
+              WHEN 'admin' THEN 1
+              ELSE 2
+            END ASC,
+            tm.joined_at ASC
+          FOR UPDATE OF tm`,
+        [team.id, userId],
+      );
+      const activeSuccessor = otherMembers.find((m) => m.status === USER_STATUS.ACTIVE);
+      if (activeSuccessor) {
+        await tx.execute('UPDATE teams SET owner_id = $1 WHERE id = $2', [activeSuccessor.user_id, team.id]);
+        const promoted = await tx.execute(
+          "UPDATE team_members SET role = 'owner' WHERE team_id = $1 AND user_id = $2",
+          [team.id, activeSuccessor.user_id],
+        );
+        if ((promoted.changes ?? 0) !== 1) {
+          throw new Error(`Expected 1 team_members row promoted to owner for team ${team.id}, got ${promoted.changes ?? 0}`);
+        }
+      } else if (otherMembers.length > 0) {
+        throw new UserDeleteConflictError(team.id);
+      } else {
+        await tx.execute('UPDATE servers SET team_id = NULL WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM team_invites WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM team_members WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM teams WHERE id = $1', [team.id]);
+      }
+    }
+    await tx.execute('DELETE FROM team_members WHERE user_id = $1', [userId]);
+
+    // 8. Preserve shared/team/audit records by nulling attribution columns explicitly before deleting user
+    await tx.execute('UPDATE share_audit_events SET actor_user_id = NULL WHERE actor_user_id = $1', [userId]);
+    await tx.execute('UPDATE share_audit_events SET target_user_id = NULL WHERE target_user_id = $1', [userId]);
+    await tx.execute('UPDATE discussion_orchestration_runs SET created_by_user_id = NULL WHERE created_by_user_id = $1', [userId]);
+    await tx.execute('UPDATE team_invites SET invited_by = NULL WHERE invited_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_workspaces SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_repository_aliases SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_project_enrollments SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_project_members SET added_by = NULL WHERE added_by = $1', [userId]);
+    await tx.execute('UPDATE shared_scope_policy_overrides SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_documents SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_document_versions SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_document_bindings SET created_by = NULL WHERE created_by = $1', [userId]);
+
+    // 9. Delete direct user credentials, bindings, preferences, usage facts, and audit rows
+    await tx.execute('DELETE FROM pending_binds WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM platform_identities WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM api_keys WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM passkey_challenges WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM email_verification_codes WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM live_activity_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM user_preferences WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM user_quick_data WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM idempotency_records WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM port_forward_tunnels WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM remote_desktop_guest_bootstraps WHERE actor_user_id = $1 AND redeemed_at IS NULL', [userId]);
+    await deleteTokenUsageFactsForUser(tx, userId);
+    await tx.execute('DELETE FROM audit_log WHERE user_id = $1', [userId]);
+
+    // 10. Delete user row & notify replicas inside the same transaction
+    await tx.execute('DELETE FROM users WHERE id = $1', [userId]);
+    await publishAccountRevocationTx(tx, userId, 'delete');
+  });
 }
 
 export async function countActiveAdmins(db: Database): Promise<number> {
@@ -395,13 +679,13 @@ export async function createServer(
       boundWithKeyId: keyId ?? null,
       createdAt: now,
     });
-    return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
+    return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, last_online_at: null, last_offline_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
   }
   await db.execute(
     'INSERT INTO servers (id, user_id, name, token_hash, status, created_at, bound_with_key_id, node_role) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
     [id, userId, name, tokenHash, 'offline', now, keyId ?? null, nodeRole],
   );
-  return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
+  return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, last_online_at: null, last_offline_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
 }
 
 export async function getServerById(db: Database, id: string): Promise<DbServer | null> {
@@ -528,28 +812,42 @@ export async function updateServerHeartbeat(
   controlledCapabilities?: readonly string[],
   runtimeArch?: string | null,
 ): Promise<void> {
-  // COALESCE, so an older node that does not report one keeps whatever the row
-  // already holds rather than having it erased.
-  if (controlledCapabilities !== undefined) {
-    await db.execute(
-      `UPDATE servers
-          SET last_heartbeat_at = $1, status = $2, daemon_version = COALESCE($3, daemon_version),
-              controlled_capabilities = $4::jsonb, arch = COALESCE($6, arch)
-        WHERE id = $5`,
-      [
-        Date.now(), 'online', daemonVersion ?? null,
-        JSON.stringify(controlledCapabilities), id, runtimeArch ?? null,
-      ],
-    );
-  } else if (daemonVersion) {
-    await db.execute('UPDATE servers SET last_heartbeat_at = $1, status = $2, daemon_version = $3 WHERE id = $4', [Date.now(), 'online', daemonVersion, id]);
-  } else {
-    await db.execute('UPDATE servers SET last_heartbeat_at = $1, status = $2 WHERE id = $3', [Date.now(), 'online', id]);
-  }
+  const heartbeatAt = Date.now();
+  const staleCutoff = heartbeatAt - MACHINE_PRESENCE_STALENESS_MS;
+  // All assignment expressions read the old row. A fresh heartbeat keeps
+  // the start of the current online period; a gap at the presence boundary
+  // starts a new period, even if the slower offline cron has not run yet.
+  // COALESCE keeps metadata from older peers, and the existing heartbeat
+  // guard prevents a delayed older-pod write from replacing newer state.
+  await db.execute(
+    `UPDATE servers SET last_heartbeat_at = $1, status = $2,
+         last_online_at = CASE
+           WHEN status IS DISTINCT FROM $2 OR last_online_at IS NULL
+             OR last_heartbeat_at IS NULL OR last_heartbeat_at <= $7
+           THEN $1 ELSE last_online_at END,
+         daemon_version = COALESCE($3, daemon_version),
+         controlled_capabilities = COALESCE($4::jsonb, controlled_capabilities),
+         arch = COALESCE($6, arch)
+       WHERE id = $5 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)`,
+    [
+      heartbeatAt, 'online',
+      controlledCapabilities !== undefined ? daemonVersion ?? null : daemonVersion || null,
+      controlledCapabilities !== undefined ? JSON.stringify(controlledCapabilities) : null,
+      id, controlledCapabilities !== undefined ? runtimeArch ?? null : null, staleCutoff,
+    ],
+  );
 }
 
-export async function updateServerStatus(db: Database, id: string, status: string): Promise<void> {
-  await db.execute('UPDATE servers SET status = $1 WHERE id = $2', [status, id]);
+export async function updateServerStatus(db: Database, id: string, status: string, nowMs = Date.now()): Promise<void> {
+  await db.execute(
+    `UPDATE servers SET status = $1,
+         last_offline_at = CASE WHEN $1 = 'offline' AND status = 'online'
+           THEN $3 ELSE last_offline_at END,
+         last_online_at = CASE WHEN $1 = 'online' AND (status IS DISTINCT FROM 'online' OR last_online_at IS NULL)
+           THEN $3 ELSE last_online_at END
+       WHERE id = $2`,
+    [status, id, nowMs],
+  );
 }
 
 export async function updateProviderStatus(db: Database, serverId: string, providerId: string, connected: boolean): Promise<void> {
@@ -612,6 +910,14 @@ export async function updateServerName(db: Database, id: string, userId: string,
   return (result.changes ?? 0) > 0;
 }
 
+export async function updateServerRemark(db: Database, id: string, userId: string, remark: string | null): Promise<boolean> {
+  const result = await db.execute(
+    'UPDATE servers SET remark = $1 WHERE id = $2 AND user_id = $3 AND revoked_at IS NULL',
+    [remark, id, userId],
+  );
+  return (result.changes ?? 0) > 0;
+}
+
 export async function updateServerToken(db: Database, id: string, userId: string, tokenHash: string, name: string, keyId?: string): Promise<boolean> {
   const result = await db.execute('UPDATE servers SET token_hash = $1, name = $2, bound_with_key_id = $3 WHERE id = $4 AND user_id = $5', [tokenHash, name, keyId ?? null, id, userId]);
   return (result.changes ?? 0) > 0;
@@ -630,16 +936,7 @@ export async function deleteServer(db: Database, id: string, userId: string): Pr
     await tx.execute('DELETE FROM cron_jobs WHERE server_id = $1', [id]);
     await tx.execute('DELETE FROM channel_bindings WHERE server_id = $1', [id]);
     await tx.execute('DELETE FROM sessions WHERE server_id = $1', [id]);
-    // ON DELETE SET NULL alone violates the legacy redemption check. Revoke
-    // that consumed identity as well: clearing used_at must not rearm its code.
-    // Reusable installers and other installations are not removed.
-    await tx.execute(
-      `UPDATE controlled_node_enrollments_v2
-          SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
-              revoked_at = COALESCE(revoked_at, $2)
-        WHERE redeemed_server_id = $1`,
-      [id, Date.now()],
-    );
+    await revokeControlledNodeEnrollmentsForServersTx(tx, [id]);
     await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = $1', [id]);
     const result = await tx.execute('DELETE FROM servers WHERE id = $1 AND user_id = $2', [id, userId]);
     return result.changes > 0;
@@ -655,14 +952,28 @@ export async function getServersByUserId(db: Database, userId: string): Promise<
   // Through group membership, which lives in its own table because a machine
   // can be in several groups. DISTINCT because matching more than one of them
   // must not list the same machine twice.
-  const teamRows = await db.query<DbServer>(
-    `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
-     JOIN machine_groups mg ON mg.server_id = s.id
-     JOIN team_members tm ON tm.team_id = mg.team_id
-     WHERE tm.user_id = $1 AND s.user_id != $2
-     ORDER BY s.created_at DESC, s.id`,
-    [userId, userId],
-  );
+  let teamRows: DbServer[];
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+    teamRows = allTeamIds.length > 0
+      ? await db.query<DbServer>(
+          `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
+           JOIN machine_groups mg ON mg.server_id = s.id
+           WHERE mg.team_id = ANY($1::text[]) AND s.user_id != $2
+           ORDER BY s.created_at DESC, s.id`,
+          [allTeamIds, userId],
+        )
+      : [];
+  } else {
+    teamRows = await db.query<DbServer>(
+      `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
+       JOIN machine_groups mg ON mg.server_id = s.id
+       JOIN team_members tm ON tm.team_id = mg.team_id
+       WHERE tm.user_id = $1 AND s.user_id != $2
+       ORDER BY s.created_at DESC, s.id`,
+      [userId, userId],
+    );
+  }
 
   const seen = new Set<string>();
   const servers: DbServer[] = [];
@@ -745,6 +1056,20 @@ export async function getDbSessionByName(db: Database, serverId: string, name: s
   );
 }
 
+export interface SessionRowUpdateResult {
+  updated: boolean;
+  transportConfigVersion?: number;
+}
+
+function parseCommittedRowVersion(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 export async function upsertDbSession(
   db: Database,
   id: string,
@@ -787,7 +1112,7 @@ export async function upsertDbSession(
        effort = excluded.effort,
        transport_config = excluded.transport_config,
        service_tier = excluded.service_tier,
-       updated_at = excluded.updated_at`,
+       updated_at = GREATEST(COALESCE(sessions.updated_at, 0) + 1, excluded.updated_at)`,
     [
       id,
       serverId,
@@ -820,14 +1145,14 @@ export async function deleteDbSession(db: Database, serverId: string, name: stri
 
 export async function updateSessionLabel(db: Database, serverId: string, name: string, label: string | null): Promise<void> {
   await db.execute(
-    'UPDATE sessions SET label = $1, updated_at = $2 WHERE server_id = $3 AND name = $4',
+    'UPDATE sessions SET label = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [label, Date.now(), serverId, name],
   );
 }
 
 export async function updateProjectName(db: Database, serverId: string, sessionName: string, projectName: string): Promise<void> {
   await db.execute(
-    'UPDATE sessions SET project_name = $1, updated_at = $2 WHERE server_id = $3 AND name = $4',
+    'UPDATE sessions SET project_name = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [projectName, Date.now(), serverId, sessionName],
   );
 }
@@ -846,7 +1171,7 @@ export async function updateSession(
     serviceTier?: string | null;
     transport_config?: Record<string, unknown> | null;
   },
-): Promise<void> {
+): Promise<SessionRowUpdateResult> {
   const parts: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -858,14 +1183,70 @@ export async function updateSession(
   if ('effort' in fields) { parts.push(`effort = $${idx++}`); vals.push(fields.effort ?? null); }
   if ('serviceTier' in fields) { parts.push(`service_tier = $${idx++}`); vals.push(fields.serviceTier ?? null); }
   if ('transport_config' in fields) { parts.push(`transport_config = $${idx++}::jsonb`); vals.push(JSON.stringify(fields.transport_config ?? {})); }
-  if (parts.length === 0) return;
-  parts.push(`updated_at = $${idx++}`);
+  if (parts.length === 0) return { updated: false };
+  parts.push(`updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $${idx++})`);
   vals.push(Date.now());
   vals.push(serverId, name);
-  await db.execute(
+  if ('transport_config' in fields && typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sessions SET ${parts.join(', ')} WHERE server_id = $${idx++} AND name = $${idx++} RETURNING updated_at`,
+      vals,
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
     `UPDATE sessions SET ${parts.join(', ')} WHERE server_id = $${idx++} AND name = $${idx++}`,
     vals,
   );
+  return { updated: (res.changes ?? 0) > 0 };
+}
+
+/**
+ * Conditionally update `sessions.transport_config` only when neither `updated_at`
+ * nor `transport_config` changed since the caller's read.
+ */
+export async function updateSessionTransportConfigCas(
+  db: Database,
+  serverId: string,
+  name: string,
+  expectedUpdatedAt: number,
+  expectedTransportConfig: Record<string, unknown> | null,
+  nextTransportConfig: Record<string, unknown> | null,
+): Promise<SessionRowUpdateResult> {
+  const nextUpdatedAt = Math.max(Date.now(), (Number.isFinite(expectedUpdatedAt) ? expectedUpdatedAt : 0) + 1);
+  const nextJson = JSON.stringify(nextTransportConfig ?? {});
+  const expectedJson = JSON.stringify(expectedTransportConfig ?? {});
+  if (typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sessions
+       SET transport_config = $1::jsonb, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2)
+       WHERE server_id = $3
+         AND name = $4
+         AND updated_at = $5
+         AND COALESCE(transport_config, '{}'::jsonb) = $6::jsonb
+       RETURNING updated_at`,
+      [nextJson, nextUpdatedAt, serverId, name, expectedUpdatedAt, expectedJson],
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
+    `UPDATE sessions
+     SET transport_config = $1::jsonb, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2)
+     WHERE server_id = $3
+       AND name = $4
+       AND updated_at = $5
+       AND COALESCE(transport_config, '{}'::jsonb) = $6::jsonb`,
+    [nextJson, nextUpdatedAt, serverId, name, expectedUpdatedAt, expectedJson],
+  );
+  return { updated: (res.changes ?? 0) > 0 };
 }
 
 const SESSION_TEXT_TAIL_PG_TRIM_CHARS =
@@ -1410,22 +1791,117 @@ export async function replaceSessionTextTailCache(
 // ── Quick data ────────────────────────────────────────────────────────────
 
 const EMPTY_QUICK_DATA: QuickData = { history: [], sessionHistory: {}, commands: [], phrases: [] };
+export const QUICK_DATA_ABSENT_VERSION = 'v1:absent';
 
-export async function getQuickData(db: Database, userId: string): Promise<QuickData> {
-  const row = await db.queryOne<{ data: string }>('SELECT data FROM user_quick_data WHERE user_id = $1', [userId]);
-  if (!row) return { ...EMPTY_QUICK_DATA };
+export interface QuickDataSnapshotRecord {
+  data: QuickData;
+  version: string;
+}
+
+export function computeQuickDataVersion(rawData: string, updatedAt: number): string {
+  const digest = createHash('sha256').update(`${updatedAt}:${rawData}`).digest('hex').slice(0, 24);
+  return `v1:${digest}`;
+}
+
+function parseQuickDataRow(rawData: string): QuickData {
   try {
-    return JSON.parse(row.data) as QuickData;
+    return JSON.parse(rawData) as QuickData;
   } catch {
     return { ...EMPTY_QUICK_DATA };
   }
 }
 
-export async function upsertQuickData(db: Database, userId: string, data: QuickData): Promise<void> {
+export async function getQuickDataSnapshot(db: Database, userId: string): Promise<QuickDataSnapshotRecord> {
+  const row = await db.queryOne<{ data: string; updated_at: number }>(
+    'SELECT data, updated_at FROM user_quick_data WHERE user_id = $1',
+    [userId],
+  );
+  if (!row) {
+    return { data: { ...EMPTY_QUICK_DATA }, version: QUICK_DATA_ABSENT_VERSION };
+  }
+  const updatedAt = Number(row.updated_at ?? 0);
+  return {
+    data: parseQuickDataRow(row.data),
+    version: computeQuickDataVersion(row.data, updatedAt),
+  };
+}
+
+export async function getQuickData(db: Database, userId: string): Promise<QuickData> {
+  const snapshot = await getQuickDataSnapshot(db, userId);
+  return snapshot.data;
+}
+
+export async function upsertQuickData(db: Database, userId: string, data: QuickData): Promise<{ version: string }> {
+  const nextRaw = JSON.stringify(data);
+  const updatedAt = Date.now();
   await db.execute(
     'INSERT INTO user_quick_data (user_id, data, updated_at) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
-    [userId, JSON.stringify(data), Date.now()],
+    [userId, nextRaw, updatedAt],
   );
+  return { version: computeQuickDataVersion(nextRaw, updatedAt) };
+}
+
+export async function upsertQuickDataConditional(
+  db: Database,
+  userId: string,
+  data: QuickData,
+  expectedVersion: string,
+): Promise<{ ok: true; data: QuickData; version: string } | { ok: false; current: QuickDataSnapshotRecord }> {
+  return db.transaction(async (tx) => {
+    const currentRow = await tx.queryOne<{ data: string; updated_at: number }>(
+      'SELECT data, updated_at FROM user_quick_data WHERE user_id = $1',
+      [userId],
+    );
+    const nextRaw = JSON.stringify(data);
+    if (!currentRow) {
+      if (expectedVersion !== QUICK_DATA_ABSENT_VERSION) {
+        return { ok: false, current: { data: { ...EMPTY_QUICK_DATA }, version: QUICK_DATA_ABSENT_VERSION } };
+      }
+      const nextUpdatedAt = Date.now();
+      const insertRes = await tx.execute(
+        `INSERT INTO user_quick_data (user_id, data, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT(user_id) DO NOTHING`,
+        [userId, nextRaw, nextUpdatedAt],
+      );
+      if ((insertRes.changes ?? 0) === 0) {
+        return { ok: false, current: await getQuickDataSnapshot(tx, userId) };
+      }
+      return {
+        ok: true,
+        data,
+        version: computeQuickDataVersion(nextRaw, nextUpdatedAt),
+      };
+    }
+
+    const currentUpdatedAt = Number(currentRow.updated_at ?? 0);
+    const currentVersion = computeQuickDataVersion(currentRow.data, currentUpdatedAt);
+    if (currentVersion !== expectedVersion) {
+      return {
+        ok: false,
+        current: {
+          data: parseQuickDataRow(currentRow.data),
+          version: currentVersion,
+        },
+      };
+    }
+
+    const nextUpdatedAt = Math.max(Date.now(), currentUpdatedAt + 1);
+    const updateRes = await tx.execute(
+      `UPDATE user_quick_data
+          SET data = $1, updated_at = $2
+        WHERE user_id = $3 AND updated_at = $4 AND data = $5`,
+      [nextRaw, nextUpdatedAt, userId, currentRow.updated_at, currentRow.data],
+    );
+    if ((updateRes.changes ?? 0) === 0) {
+      return { ok: false, current: await getQuickDataSnapshot(tx, userId) };
+    }
+    return {
+      ok: true,
+      data,
+      version: computeQuickDataVersion(nextRaw, nextUpdatedAt),
+    };
+  });
 }
 
 // ── Sub-sessions ──────────────────────────────────────────────────────────
@@ -1465,11 +1941,7 @@ export interface DbSubSession {
   parentRunId?: string;
 }
 
-/**
- * Coerce the `execution_clone_metadata` JSONB column (which the driver may hand
- * back as a parsed object OR a raw JSON string) into a plain record, or null.
- */
-function coerceExecutionCloneMetadata(
+function coerceJsonRecord(
   raw: Record<string, unknown> | string | null | undefined,
 ): Record<string, unknown> | null {
   if (raw == null) return null;
@@ -1485,6 +1957,22 @@ function coerceExecutionCloneMetadata(
   }
   if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
   return null;
+}
+
+/**
+ * Coerce the `execution_clone_metadata` JSONB column (which the driver may hand
+ * back as a parsed object OR a raw JSON string) into a plain record, or null.
+ */
+function coerceExecutionCloneMetadata(
+  raw: Record<string, unknown> | string | null | undefined,
+): Record<string, unknown> | null {
+  return coerceJsonRecord(raw);
+}
+
+export function coerceSubSessionTransportConfig(
+  raw: Record<string, unknown> | string | null | undefined,
+): Record<string, unknown> {
+  return coerceJsonRecord(raw) ?? {};
 }
 
 /**
@@ -1559,6 +2047,136 @@ export async function getSubSessionById(db: Database, id: string, serverId: stri
   );
 }
 
+export async function getSubSessionsByIds(
+  db: Database,
+  serverId: string,
+  ids: readonly string[],
+): Promise<DbSubSession[]> {
+  if (ids.length === 0) return [];
+  const uniqueIds = Array.from(new Set(ids));
+  const placeholders = uniqueIds.map((_, i) => `$${i + 2}`).join(', ');
+  return db.query<DbSubSession>(
+    `SELECT * FROM sub_sessions WHERE server_id = $1 AND id IN (${placeholders})`,
+    [serverId, ...uniqueIds],
+  );
+}
+
+export interface CommittedSubSessionTransport {
+  transportConfig: Record<string, unknown>;
+  transportConfigVersion: number;
+}
+
+export interface UpsertSubSessionResult {
+  row: DbSubSession;
+  confirmedTransport: CommittedSubSessionTransport | null;
+}
+
+export async function upsertSubSessionWithResult(
+  db: Database,
+  id: string,
+  serverId: string,
+  type: string,
+  shellBin: string | null,
+  cwd: string | null,
+  label: string | null,
+  ccSessionId: string | null,
+  geminiSessionId: string | null = null,
+  parentSession: string | null = null,
+  runtimeType: string | null = null,
+  providerId: string | null = null,
+  providerSessionId: string | null = null,
+  description: string | null = null,
+  ccPresetId: string | null = null,
+  requestedModel: string | null = null,
+  activeModel: string | null = null,
+  effort: string | null = null,
+  transportConfig: Record<string, unknown> | null = null,
+  executionCloneMetadata: Record<string, unknown> | null = null,
+): Promise<UpsertSubSessionResult> {
+  const now = Date.now();
+  // Clone-aware identity upsert: when the INCOMING row is an execution clone
+  // (its execution_clone_metadata.kind === 'execution_clone'), the runtime
+  // identity columns are written from EXCLUDED (expected NULL) WITHOUT the
+  // COALESCE fallback to the prior row — so stale identity never survives a
+  // conflict for a clone. Non-clone rows keep the existing COALESCE behavior.
+  // Transport config authority: INSERT initializes newly created rows, while
+  // ON CONFLICT syncs update metadata only and preserve `sub_sessions.transport_config`
+  // unconditionally (explicit writes own existing rows' transport_config).
+  const params: unknown[] = [
+    id,
+    serverId,
+    type,
+    shellBin,
+    cwd,
+    label,
+    ccSessionId,
+    geminiSessionId,
+    parentSession,
+    runtimeType,
+    providerId,
+    providerSessionId,
+    description,
+    now,
+    now,
+    ccPresetId,
+    requestedModel,
+    activeModel,
+    effort,
+    JSON.stringify(transportConfig ?? {}),
+    executionCloneMetadata == null ? null : JSON.stringify(executionCloneMetadata),
+  ];
+  const baseSql = `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21::jsonb)
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata`;
+
+  let committed: DbSubSession | null = null;
+  if (typeof db.queryOne === 'function') {
+    const raw = await db.queryOne<DbSubSession>(`${baseSql} RETURNING *`, params);
+    if (raw && raw.id === id && parseCommittedRowVersion(raw.updated_at) !== undefined) {
+      committed = raw;
+    }
+  } else {
+    await db.execute(baseSql, params);
+  }
+
+  const committedVersion = committed ? parseCommittedRowVersion(committed.updated_at) : undefined;
+  const confirmedTransport: CommittedSubSessionTransport | null = committed && committedVersion !== undefined
+    ? {
+        transportConfig: coerceSubSessionTransportConfig(committed.transport_config),
+        transportConfigVersion: committedVersion,
+      }
+    : null;
+
+  return {
+    row: {
+      id,
+      server_id: serverId,
+      type,
+      shell_bin: shellBin,
+      cwd,
+      label,
+      closed_at: null,
+      cc_session_id: ccSessionId,
+      gemini_session_id: geminiSessionId,
+      parent_session: parentSession,
+      sort_order: committed?.sort_order ?? null,
+      runtime_type: runtimeType,
+      provider_id: providerId,
+      provider_session_id: providerSessionId,
+      description,
+      created_at: committed?.created_at ?? now,
+      updated_at: confirmedTransport?.transportConfigVersion ?? now,
+      cc_preset_id: ccPresetId,
+      requested_model: requestedModel,
+      active_model: activeModel,
+      effort,
+      transport_config: confirmedTransport?.transportConfig ?? (transportConfig ?? {}),
+      execution_clone_metadata: executionCloneMetadata,
+    },
+    confirmedTransport,
+  };
+}
+
 export async function createSubSession(
   db: Database,
   id: string,
@@ -1581,65 +2199,29 @@ export async function createSubSession(
   transportConfig: Record<string, unknown> | null = null,
   executionCloneMetadata: Record<string, unknown> | null = null,
 ): Promise<DbSubSession> {
-  const now = Date.now();
-  // Clone-aware identity upsert: when the INCOMING row is an execution clone
-  // (its execution_clone_metadata.kind === 'execution_clone'), the runtime
-  // identity columns are written from EXCLUDED (expected NULL) WITHOUT the
-  // COALESCE fallback to the prior row — so stale identity never survives a
-  // conflict for a clone. Non-clone rows keep the existing COALESCE behavior.
-  await db.execute(
-    `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
-     VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21::jsonb)
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = EXCLUDED.updated_at, cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
-    [
-      id,
-      serverId,
-      type,
-      shellBin,
-      cwd,
-      label,
-      ccSessionId,
-      geminiSessionId,
-      parentSession,
-      runtimeType,
-      providerId,
-      providerSessionId,
-      description,
-      now,
-      now,
-      ccPresetId,
-      requestedModel,
-      activeModel,
-      effort,
-      JSON.stringify(transportConfig ?? {}),
-      executionCloneMetadata == null ? null : JSON.stringify(executionCloneMetadata),
-    ],
-  );
-  return {
+  const result = await upsertSubSessionWithResult(
+    db,
     id,
-    server_id: serverId,
+    serverId,
     type,
-    shell_bin: shellBin,
+    shellBin,
     cwd,
     label,
-    closed_at: null,
-    cc_session_id: ccSessionId,
-    gemini_session_id: geminiSessionId,
-    parent_session: parentSession,
-    sort_order: null,
-    runtime_type: runtimeType,
-    provider_id: providerId,
-    provider_session_id: providerSessionId,
+    ccSessionId,
+    geminiSessionId,
+    parentSession,
+    runtimeType,
+    providerId,
+    providerSessionId,
     description,
-    created_at: now,
-    updated_at: now,
-    cc_preset_id: ccPresetId,
-    requested_model: requestedModel,
-    active_model: activeModel,
+    ccPresetId,
+    requestedModel,
+    activeModel,
     effort,
-    transport_config: transportConfig ?? {},
-    execution_clone_metadata: executionCloneMetadata,
-  };
+    transportConfig,
+    executionCloneMetadata,
+  );
+  return result.row;
 }
 
 export interface SubSessionBatchUpsertInput {
@@ -1667,8 +2249,9 @@ export interface SubSessionBatchUpsertInput {
 export async function createSubSessionsBatch(
   db: Database,
   rows: SubSessionBatchUpsertInput[],
-): Promise<void> {
-  if (rows.length === 0) return;
+): Promise<Map<string, CommittedSubSessionTransport>> {
+  const confirmedById = new Map<string, CommittedSubSessionTransport>();
+  if (rows.length === 0) return confirmedById;
   // Deduplicate by (id, serverId) keeping the latest entry so PostgreSQL
   // ON CONFLICT DO UPDATE never hits a single-statement duplicate conflict.
   const dedupedMap = new Map<string, SubSessionBatchUpsertInput>();
@@ -1709,12 +2292,29 @@ export async function createSubSessionsBatch(
       r.executionCloneMetadata == null ? null : JSON.stringify(r.executionCloneMetadata),
     );
   }
-  await db.execute(
-    `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
+  const baseSql = `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ${tuples.join(', ')}
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = EXCLUDED.updated_at, cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
-    params,
-  );
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata`;
+
+  if (typeof db.query === 'function') {
+    const returned = await db.query<Pick<DbSubSession, 'id' | 'transport_config' | 'updated_at'>>(
+      `${baseSql} RETURNING id, transport_config, updated_at`,
+      params,
+    );
+    for (const row of returned) {
+      if (typeof row?.id !== 'string' || !row.id) continue;
+      const version = parseCommittedRowVersion(row.updated_at);
+      if (version === undefined) continue;
+      confirmedById.set(row.id, {
+        transportConfig: coerceSubSessionTransportConfig(row.transport_config),
+        transportConfigVersion: version,
+      });
+    }
+    return confirmedById;
+  }
+
+  await db.execute(baseSql, params);
+  return confirmedById;
 }
 
 export async function updateSubSession(
@@ -1722,6 +2322,7 @@ export async function updateSubSession(
   id: string,
   serverId: string,
   fields: {
+    type?: string;
     label?: string | null;
     closed_at?: number | null;
     gemini_session_id?: string | null;
@@ -1734,10 +2335,11 @@ export async function updateSubSession(
     effort?: string | null;
     transport_config?: Record<string, unknown> | null;
   },
-): Promise<void> {
+): Promise<SessionRowUpdateResult> {
   const parts: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
+  if ('type' in fields && typeof fields.type === 'string' && fields.type.trim()) { parts.push(`type = $${idx++}`); vals.push(fields.type.trim()); }
   if ('label' in fields) { parts.push(`label = $${idx++}`); vals.push(fields.label ?? null); }
   if ('closed_at' in fields) { parts.push(`closed_at = $${idx++}`); vals.push(fields.closed_at ?? null); }
   if ('gemini_session_id' in fields) { parts.push(`gemini_session_id = $${idx++}`); vals.push(fields.gemini_session_id ?? null); }
@@ -1749,21 +2351,33 @@ export async function updateSubSession(
   if ('active_model' in fields) { parts.push(`active_model = $${idx++}`); vals.push(fields.active_model ?? null); }
   if ('effort' in fields) { parts.push(`effort = $${idx++}`); vals.push(fields.effort ?? null); }
   if ('transport_config' in fields) { parts.push(`transport_config = $${idx++}::jsonb`); vals.push(JSON.stringify(fields.transport_config ?? {})); }
-  if (parts.length === 0) return;
-  parts.push(`updated_at = $${idx++}`);
+  if (parts.length === 0) return { updated: false };
+  parts.push(`updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $${idx++})`);
   vals.push(Date.now());
   vals.push(id, serverId);
-  await db.execute(
+  if (typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sub_sessions SET ${parts.join(', ')} WHERE id = $${idx++} AND server_id = $${idx++} RETURNING updated_at`,
+      vals,
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
     `UPDATE sub_sessions SET ${parts.join(', ')} WHERE id = $${idx++} AND server_id = $${idx++}`,
     vals,
   );
+  return { updated: (res.changes ?? 0) > 0 };
 }
 
 export async function reorderSubSessions(db: Database, serverId: string, ids: string[]): Promise<void> {
   const now = Date.now();
   for (let i = 0; i < ids.length; i++) {
     await db.execute(
-      'UPDATE sub_sessions SET sort_order = $1, updated_at = $2 WHERE id = $3 AND server_id = $4',
+      'UPDATE sub_sessions SET sort_order = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE id = $3 AND server_id = $4',
       [i, now, ids[i], serverId],
     );
   }
@@ -2183,4 +2797,128 @@ export async function withTransaction<T>(db: Database, fn: (tx: Database) => Pro
   return typeof (db as { transaction?: Database['transaction'] }).transaction === 'function'
     ? db.transaction(fn)
     : fn(db);
+}
+
+export interface ControlledNodeTargetGroupRolloutStatus {
+  targetGroupRedeemReady: boolean;
+  effectiveReady: boolean;
+  updatedAt: number;
+  activeGroupedTickets: number;
+}
+
+export interface SetControlledNodeTargetGroupRolloutResult extends ControlledNodeTargetGroupRolloutStatus {
+  revokedGroupedTickets: number;
+}
+
+/**
+ * Shared rollout gate for grouped controlled-node enrollment tickets (`target_team_id`).
+ *
+ * Precedence:
+ * 1. Explicit kill-switch `CONTROLLED_NODE_TARGET_GROUP_ENABLED=false|0` -> always false.
+ * 2. DB row `target_group_redeem_ready = TRUE` -> true across all upgraded replicas.
+ * 3. Untouched migration row (`updated_at = 0` or missing row) when `CONTROLLED_NODE_TARGET_GROUP_ENABLED`
+ *    is unset / `'true'` / `'1'` (defaults to `'true'`) -> true out-of-the-box for default deploys.
+ * 4. Explicit rollback (`target_group_redeem_ready = FALSE` with `updated_at > 0`) -> false even when
+ *    `CONTROLLED_NODE_TARGET_GROUP_ENABLED` is unset or `'true'`.
+ */
+export async function isControlledNodeTargetGroupRedeemReady(
+  db: Database,
+  env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string },
+  options?: { lockForShare?: boolean },
+): Promise<boolean> {
+  const flag = env?.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim().toLowerCase();
+  if (flag === 'false' || flag === '0') return false;
+  const sql = options?.lockForShare
+    ? 'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1 FOR SHARE'
+    : 'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1';
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(sql);
+  if (row?.target_group_redeem_ready === true) return true;
+  if (Number(row?.updated_at ?? 0) === 0) {
+    return true;
+  }
+  return false;
+}
+
+export async function getControlledNodeTargetGroupRolloutStatus(
+  db: Database,
+  env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string },
+): Promise<ControlledNodeTargetGroupRolloutStatus> {
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(
+    'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1',
+  );
+  const countRow = await db.queryOne<{ count: number | string }>(
+    `SELECT COUNT(*)::int AS count
+       FROM controlled_node_enrollments_v2
+      WHERE target_team_id IS NOT NULL
+        AND revoked_at IS NULL`,
+  );
+  const effectiveReady = await isControlledNodeTargetGroupRedeemReady(db, env);
+  return {
+    targetGroupRedeemReady: row?.target_group_redeem_ready === true,
+    effectiveReady,
+    updatedAt: Number(row?.updated_at ?? 0),
+    activeGroupedTickets: Number(countRow?.count ?? 0),
+  };
+}
+
+export async function setControlledNodeTargetGroupRolloutState(
+  db: Database,
+  params: {
+    ready: boolean;
+    revokeGroupedTickets?: boolean;
+    ifUninitialized?: boolean;
+    now?: number;
+    env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string };
+  },
+): Promise<SetControlledNodeTargetGroupRolloutResult> {
+  // Always record updated_at >= 1 so an explicit enable/rollback distinguishes operator
+  // intent from the untouched migration 135 default row (updated_at = 0).
+  const now = Math.max(1, params.now ?? Date.now());
+  return withTransaction(db, async (tx) => {
+    if (params.ifUninitialized) {
+      await tx.execute(
+        `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+         VALUES (1, $1, $2)
+         ON CONFLICT (id) DO UPDATE
+           SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+               updated_at = EXCLUDED.updated_at
+           WHERE controlled_node_rollout_state.updated_at = 0`,
+        [params.ready, now],
+      );
+    } else {
+      await tx.execute(
+        `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+         VALUES (1, $1, $2)
+         ON CONFLICT (id) DO UPDATE
+           SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+               updated_at = EXCLUDED.updated_at`,
+        [params.ready, now],
+      );
+    }
+    let revokedGroupedTickets = 0;
+    if (!params.ready && params.revokeGroupedTickets) {
+      const revoked = await tx.query<{ id: string }>(
+        `UPDATE controlled_node_enrollments_v2
+            SET revoked_at = $1
+          WHERE target_team_id IS NOT NULL
+            AND revoked_at IS NULL
+          RETURNING id`,
+        [now],
+      );
+      revokedGroupedTickets = revoked.length;
+    }
+    const status = await getControlledNodeTargetGroupRolloutStatus(tx, params.env);
+    return {
+      ...status,
+      revokedGroupedTickets,
+    };
+  });
+}
+
+export async function setControlledNodeTargetGroupRedeemReady(
+  db: Database,
+  ready: boolean,
+  now = Date.now(),
+): Promise<void> {
+  await setControlledNodeTargetGroupRolloutState(db, { ready, now });
 }

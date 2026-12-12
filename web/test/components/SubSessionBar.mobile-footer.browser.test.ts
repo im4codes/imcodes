@@ -153,11 +153,25 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
         { name: 'empty_expanded_no_onNew', baseMaxBySab: { 0: 34, 34: 34 }, inline: true, hasRow: false, props: { subSessions: [], collapsed: false, withOnNew: false, desktopLayoutCapable: false, daemonBadgeState: 'online' } },
       ] as const;
 
+      let currentHtml = '';
+      await page.route('https://imcodes.layout-test/**', (route) =>
+        route.fulfill({ contentType: 'text/html', body: currentHtml }),
+      );
+      // The App always mounts SubSessionBar beneath .layout; the approved
+      // compact glass card and border-straddling badge rules are scoped there.
+      // Apply the same ancestor to both snapshots so the historical budget
+      // measures the actual product layout, not unscoped fallback styles.
+      const loadSnapshot = async (kind: 'base' | 'head', sabPx: number, css: string, bundle: string) => {
+        currentHtml = `<!doctype html><html style="--sab:${sabPx}px;"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${replaceEnvSab(css, sabPx)}</style></head><body style="margin:0;background:#080d16;"><div class="layout"><div id="root" style="position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;"></div></div></body></html>`;
+        await page.goto(`https://imcodes.layout-test/${kind}/${sabPx}`);
+        await page.evaluate(() => { window.localStorage.clear(); });
+        await page.addScriptTag({ content: bundle });
+      };
+
       for (const sab of [0, 34] as const) {
         const baseHeightByName: Record<string, number> = {};
         if (baseBundle && baseCss) {
-          await page.setContent(`<!doctype html><html style="--sab:${sab}px;"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${replaceEnvSab(baseCss, sab)}</style></head><body style="margin:0;background:#080d16;"><div id="root" style="position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;"></div></body></html>`);
-          await page.addScriptTag({ content: baseBundle });
+          await loadSnapshot('base', sab, baseCss, baseBundle);
           for (const item of matrix) {
             await page.evaluate(async (p) => {
               const w = window as unknown as { __mountBar: (props: Record<string, unknown>) => Promise<void> };
@@ -167,8 +181,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           }
         }
 
-        await page.setContent(`<!doctype html><html style="--sab:${sab}px;"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${replaceEnvSab(headCss, sab)}</style></head><body style="margin:0;background:#080d16;"><div id="root" style="position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;"></div></body></html>`);
-        await page.addScriptTag({ content: headBundle });
+        await loadSnapshot('head', sab, headCss, headBundle);
         for (const item of matrix) {
           const baseHeight: number = baseHeightByName[item.name] ?? item.baseMaxBySab[sab];
           await page.evaluate(async (p) => {
@@ -182,6 +195,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
             const row = hasRow ? (document.querySelector('.subsession-row-with-close') as HTMLElement) : null;
             const subBar = hasRow ? (document.querySelector('.subsession-bar') as HTMLElement) : null;
             const footer = document.querySelector('[data-testid="mobile-subsession-footer-status"]') as HTMLElement;
+            const clock = document.querySelector('[data-testid="mobile-subsession-footer-clock"]') as HTMLElement | null;
             const badge = document.querySelector('[data-testid="mobile-subsession-footer-badge"]') as HTMLElement;
             const ver = document.querySelector('[data-testid="mobile-subsession-footer-version"]') as HTMLElement;
             const card = document.querySelector('.subcard') as HTMLElement | null;
@@ -190,34 +204,55 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
             const rr = row?.getBoundingClientRect() ?? null;
             const sbr = subBar?.getBoundingClientRect() ?? null;
             const fr = footer.getBoundingClientRect();
+            const ck = clock?.getBoundingClientRect() ?? null;
             const bg = badge.getBoundingClientRect();
             const vr = ver.getBoundingClientRect();
             const cr = card?.getBoundingClientRect() ?? null;
             const ir = inputArea?.getBoundingClientRect() ?? null;
-            const contentRight = Math.max(bg.right, vr.right);
-            const contentLeft = Math.min(bg.left, vr.left);
-            const contentTop = Math.min(bg.top, vr.top);
-            const contentBottom = Math.max(bg.bottom, vr.bottom);
+            const contentRight = Math.max(ck?.right ?? -Infinity, bg.right, vr.right);
+            const contentLeft = Math.min(ck?.left ?? Infinity, bg.left, vr.left);
+            const contentTop = Math.min(ck?.top ?? Infinity, bg.top, vr.top);
+            const contentBottom = Math.max(ck?.bottom ?? -Infinity, bg.bottom, vr.bottom);
             const seqBadges = Array.from(document.querySelectorAll('.subsession-card-seq'))
               .map((el) => el.getBoundingClientRect());
             const seqMaxBottom = seqBadges.length > 0 ? Math.max(...seqBadges.map((r) => r.bottom)) : null;
-            const toolbarOverlap = Array.from(toolbar.querySelectorAll('button')).some((btn) => {
-              const r = btn.getBoundingClientRect();
-              return r.width > 0 && r.height > 0
-                && !(r.right <= contentLeft + 0.5 || r.left >= contentRight - 0.5 || r.bottom <= contentTop + 0.5 || r.top >= contentBottom - 0.5);
-            });
+            const tbRect = toolbar.getBoundingClientRect();
+            const tbStyle = getComputedStyle(toolbar);
+            const btnRects = Array.from(toolbar.querySelectorAll('button'))
+              .map((btn) => btn.getBoundingClientRect())
+              .filter((r) => r.width > 0 && r.height > 0);
+            const leftBtns = btnRects.filter((r) => r.right <= fr.left + 0.5);
+            const rightBtns = btnRects.filter((r) => r.left >= fr.right - 0.5);
+            const slotLeft = leftBtns.length > 0
+              ? Math.max(...leftBtns.map((r) => r.right))
+              : tbRect.left + (parseFloat(tbStyle.paddingLeft) || 0);
+            const slotRight = rightBtns.length > 0
+              ? Math.min(...rightBtns.map((r) => r.left))
+              : tbRect.right - (parseFloat(tbStyle.paddingRight) || 0);
+            const toolbarOverlap = btnRects.some((r) =>
+              !(r.right <= contentLeft + 0.5 || r.left >= contentRight - 0.5 || r.bottom <= contentTop + 0.5 || r.top >= contentBottom - 0.5),
+            );
             return {
               barHeight: br.height,
+              toolbarPaddingTop: tbStyle.paddingTop,
+              toolbarPaddingBottom: tbStyle.paddingBottom,
+              toolbarGap: tbStyle.gap,
               rowBottom: rr?.bottom ?? null,
               subBarBottom: sbr?.bottom ?? null,
               seqMaxBottom,
               footerContentTop: contentTop,
               footerTop: fr.top,
+              clockMidY: ck ? ck.top + ck.height / 2 : null,
+              clockRight: ck?.right ?? null,
+              clockTimeText: clock?.querySelector('.daemon-local-clock-time')?.textContent?.trim() ?? null,
+              badgeLeft: bg.left,
               badgeMidY: bg.top + bg.height / 2,
               verMidY: vr.top + vr.height / 2,
               badgeRight: bg.right,
               verLeft: vr.left,
-              groupCenterX: (bg.left + vr.right) / 2,
+              verTruncated: vr.scrollWidth > vr.clientWidth,
+              groupCenterX: (contentLeft + contentRight) / 2,
+              slotCenterX: (slotLeft + slotRight) / 2,
               barCenterX: br.left + br.width / 2,
               overflowBar: bar.scrollWidth > bar.clientWidth,
               overflowToolbar: toolbar.scrollWidth > toolbar.clientWidth,
@@ -230,15 +265,25 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           }, item.hasRow);
 
           expect(geom.verText).toBe('v11/14 22:10');
+          expect(geom.verTruncated, `${item.name} sab=${sab} version truncated`).toBe(false);
+          expect(geom.clockTimeText, `${item.name} sab=${sab} clock time`).toMatch(/^\d{2}:\d{2}:\d{2}$/);
           expect(geom.overflowBar, `${item.name} sab=${sab} bar overflow`).toBe(false);
           expect(geom.overflowToolbar, `${item.name} sab=${sab} toolbar overflow`).toBe(false);
           expect(geom.overflowFooter, `${item.name} sab=${sab} footer overflow`).toBe(false);
           expect(geom.toolbarOverlap, `${item.name} sab=${sab} toolbar button overlap`).toBe(false);
           expect(geom.inputClipped, `${item.name} sab=${sab} input clipped`).toBe(false);
+          expect(geom.clockMidY, `${item.name} sab=${sab} clock missing`).not.toBeNull();
+          expect(geom.clockRight, `${item.name} sab=${sab} clockRight missing`).not.toBeNull();
+          expect(Math.abs(geom.clockMidY! - geom.badgeMidY)).toBeLessThanOrEqual(2);
+          expect(geom.clockRight!).toBeLessThan(geom.badgeLeft);
           expect(Math.abs(geom.badgeMidY - geom.verMidY)).toBeLessThanOrEqual(2);
           expect(geom.badgeRight).toBeLessThan(geom.verLeft);
+          expect(geom.toolbarPaddingTop, `${item.name} sab=${sab} compact toolbar top`).toBe('0px');
+          expect(geom.toolbarPaddingBottom, `${item.name} sab=${sab} compact toolbar bottom`).toBe('0px');
+          expect(geom.toolbarGap, `${item.name} sab=${sab} compact toolbar gap`).toBe(item.inline ? '2px' : '6px');
           expect(geom.barHeight, `${item.name} sab=${sab} height`).toBeLessThanOrEqual(baseHeight + 0.01);
-          expect(Math.abs(geom.groupCenterX - geom.barCenterX), `${item.name} sab=${sab} centered`).toBeLessThanOrEqual(2);
+          const expectedCenterX = item.inline ? geom.slotCenterX : geom.barCenterX;
+          expect(Math.abs(geom.groupCenterX - expectedCenterX), `${item.name} sab=${sab} centered`).toBeLessThanOrEqual(2);
 
           if (item.hasRow && geom.rowBottom !== null) {
             expect(geom.footerTop).toBeGreaterThanOrEqual(geom.rowBottom - 0.5);
@@ -277,6 +322,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           openIds: ['sub-1'],
           collapsed: false,
           desktopLayoutCapable: true,
+          desktopLayout: 'horizontal',
           daemonBadgeState: 'online',
         });
       }, subSessions);

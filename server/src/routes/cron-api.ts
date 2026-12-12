@@ -4,7 +4,7 @@ import { Cron } from 'croner';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import type { DbCronJob } from '../db/queries.js';
+import type { DbCronJob, DbSubSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { resolveHttpShareAccessForCoveredSession, resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
@@ -12,16 +12,21 @@ import { listActiveSharesForUser, shareTargetFromSessionName, shareTargetSession
 import { getSubSessionById, isExecutionCloneRow } from '../db/queries.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import {
   CRON_API_AUTH_ERRORS,
   CRON_COMPLETION_POLICY,
   CRON_CONTROL_CONTRACT,
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   LEGACY_CRON_CONTROL_CONTRACT_V1,
   CRON_STATUS,
+  isAllowedExternalCliRestrictedCronAction,
   normalizeCronCompletionPolicy,
   normalizeCronExecutionDetail,
   normalizeCronSendActionForInterval,
   registerCronControlAction,
+  unwrapCronActionForRead,
+  wrapExternalCliRestrictedCronAction,
   type CronAction,
 } from '../../../shared/cron-types.js';
 import {
@@ -32,16 +37,24 @@ import {
 import { MEMORY_MCP_CAPS } from '../../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_SOURCE_FIELDS, stripMemoryMcpSourceProvenance } from '../../../shared/memory-mcp-provenance.js';
 import { P2P_MODE_KEYS } from '../../../shared/p2p-modes.js';
-import { dispatchJobNow, readCronJobAndProvenanceLocked, type CronProvenanceLookup } from '../cron/job-dispatch.js';
+import { dispatchJobNow, readCronJobAndProvenanceLocked, readCronJobProvenance, type CronProvenanceLookup } from '../cron/job-dispatch.js';
+import { checkEnterpriseCronBlocked, isUserEnterpriseManaged } from '../cron/enterprise-cron-gate.js';
 import { WsBridge } from '../ws/bridge.js';
 import { RESOURCE_TOPICS } from '../../../shared/resource-events.js';
 import { AUTHORIZATION_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
+import { CRON_RESTRICTED_ACTOR_EXTERNAL_CLI, CRON_RESTRICTED_ACTOR_HEADER } from '../../../shared/shared-machine-authority.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { normalizeClientTimezone } from '../../../shared/client-timezone.js';
 import { loadRememberedClientTimezone, rememberClientTimezone } from '../util/client-timezone.js';
 
-type CronRouteEnv = { Bindings: Env; Variables: { userId: string; role: string } };
+type CronRouteEnv = { Bindings: Env; Variables: { userId: string; role: string; externalCliRestrictedRoute?: boolean } };
 
 export const cronApiRoutes = new Hono<CronRouteEnv>();
+export const cronRestrictedApiRoutes = new Hono<CronRouteEnv>();
+cronRestrictedApiRoutes.use('*', async (c, next) => {
+  c.set('externalCliRestrictedRoute', true);
+  return next();
+});
 
 const rolePattern = /^(brain|w\d+)$/;
 const sessionNamePattern = /^deck_sub_[a-zA-Z0-9_-]+$/;
@@ -189,11 +202,68 @@ function isWrongPodStickyServer(jobServerId: string, routeServerId: string | nul
   return routeServerId !== null && jobServerId !== routeServerId;
 }
 
+function parsePersistedCronAction(
+  rawAction: string,
+): { wrapped: boolean; validWrapper: boolean; action: z.infer<typeof cronActionSchema> | undefined } {
+  try {
+    const decoded = unwrapCronActionForRead(JSON.parse(rawAction));
+    if (decoded.wrapped && !decoded.validWrapper) {
+      return { wrapped: true, validWrapper: false, action: undefined };
+    }
+    const parsed = cronActionSchema.safeParse(decoded.action);
+    return {
+      wrapped: decoded.wrapped,
+      validWrapper: decoded.validWrapper,
+      action: parsed.success ? parsed.data : undefined,
+    };
+  } catch {
+    return { wrapped: false, validWrapper: false, action: undefined };
+  }
+}
+
+function unwrapCronActionStringForResponse(rawAction: string): string {
+  const parsed = parsePersistedCronAction(rawAction);
+  if (parsed.wrapped && parsed.validWrapper && parsed.action) {
+    return JSON.stringify(parsed.action);
+  }
+  return rawAction;
+}
+
+function serializeCronActionForStorage(action: CronAction, restrictedExternalCli: boolean): string {
+  return JSON.stringify(restrictedExternalCli ? wrapExternalCliRestrictedCronAction(action) : action);
+}
+
+function sanitizeCronExecutionDetailForDisplay(rawDetail: string): string | null {
+  const trimmed = rawDetail.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.triggerKind === 'string' && !('dispatchId' in parsed)) {
+        if (typeof parsed.lastBusyDetail === 'string' && parsed.lastBusyDetail.trim()) {
+          return parsed.lastBusyDetail.trim();
+        }
+        if (parsed.lateCatchUp === true) {
+          return 'late_catch_up';
+        }
+        return null;
+      }
+    } catch { /* fall through to text normalizer */ }
+  }
+  return normalizeCronExecutionDetail(rawDetail);
+}
+
 function normalizeCronExecutionRows<T extends Record<string, unknown>>(rows: T[]): T[] {
   return rows.map((row) => {
-    if (typeof row.detail !== 'string') return row;
-    const detail = normalizeCronExecutionDetail(row.detail);
-    return detail === row.detail ? row : { ...row, detail };
+    let next: T | null = null;
+    if (typeof row.detail === 'string') {
+      const detail = sanitizeCronExecutionDetailForDisplay(row.detail);
+      if (detail !== row.detail) next = { ...row, detail };
+    }
+    if (typeof row.action === 'string') {
+      const unwrappedAction = unwrapCronActionStringForResponse(row.action);
+      if (unwrappedAction !== row.action) next = { ...(next ?? row), action: unwrappedAction };
+    }
+    return next ?? row;
   });
 }
 
@@ -225,13 +295,71 @@ function isDaemonCronRequest(
   return isDaemonServerTokenCronRequest(c, routeServerId);
 }
 
+function wantsExternalCliRestrictedCron(
+  c: Context<CronRouteEnv>,
+  routeServerId: string | null,
+): boolean {
+  return c.get('externalCliRestrictedRoute') === true
+    && isDaemonServerTokenCronRequest(c, routeServerId)
+    && c.req.header(CRON_RESTRICTED_ACTOR_HEADER) === CRON_RESTRICTED_ACTOR_EXTERNAL_CLI;
+}
+
+type CronDaemonContext =
+  | Awaited<ReturnType<typeof resolveDaemonCallerAuthority>>
+  | {
+      ok: false;
+      status: 403;
+      error: 'forbidden';
+      reason: 'external_cli_cron_route_denied' | 'external_cli_cron_requires_restricted_route';
+    };
+
 async function resolveCronDaemonContext(
   c: Context<CronRouteEnv>,
   targetServerId?: string | null,
-) {
-  return await resolveDaemonCallerAuthority(c as unknown as Context<{ Bindings: Env }>, {
+): Promise<CronDaemonContext> {
+  const routeServerId = getPodStickyServerId(c);
+  const isRestrictedRoute = c.get('externalCliRestrictedRoute') === true;
+  if (isRestrictedRoute) {
+    if (!wantsExternalCliRestrictedCron(c, routeServerId)) {
+      return { ok: false, status: 403, error: 'forbidden', reason: 'external_cli_cron_route_denied' };
+    }
+  } else if (c.req.header(CRON_RESTRICTED_ACTOR_HEADER) !== undefined) {
+    return { ok: false, status: 403, error: 'forbidden', reason: 'external_cli_cron_requires_restricted_route' };
+  }
+  const authority = await resolveDaemonCallerAuthority(c as unknown as Context<{ Bindings: Env }>, {
     ...(targetServerId ? { targetServerId, allowOwnerCrossServer: true } : {}),
+    ...(isRestrictedRoute ? { denySharedHostAbsentAuthority: false } : {}),
   });
+  if (isRestrictedRoute) {
+    if (
+      !authority.ok
+      || authority.kind !== 'owner_daemon'
+      || authority.hasTurnAuthority
+      || c.req.header(CRON_RESTRICTED_ACTOR_HEADER) !== CRON_RESTRICTED_ACTOR_EXTERNAL_CLI
+    ) {
+      return !authority.ok
+        ? authority
+        : { ok: false, status: 403, error: 'forbidden', reason: 'external_cli_cron_route_denied' };
+    }
+  }
+  return authority;
+}
+
+function isExternalCliRestrictedAuthority(
+  c: Context<CronRouteEnv>,
+  routeServerId: string | null,
+  authority: CronDaemonContext,
+): boolean {
+  return authority.ok
+    && authority.kind === 'owner_daemon'
+    && !authority.hasTurnAuthority
+    && wantsExternalCliRestrictedCron(c, routeServerId);
+}
+
+function isExternalCliOwnedProvenance(
+  prov: { creator_user_id?: string | null; shared?: boolean | null } | null | undefined,
+): boolean {
+  return prov?.creator_user_id === IMCODES_EXTERNAL_CLI_SENDER;
 }
 
 function pinnedSessionForAuthority(
@@ -391,11 +519,7 @@ async function resolveCronJobScope(
   ) {
     return { ok: false, reason: 'share-direct-surface-denied' };
   }
-  let action: z.infer<typeof cronActionSchema> | undefined;
-  try {
-    const parsed = cronActionSchema.safeParse(JSON.parse(params.job.action));
-    if (parsed.success) action = parsed.data;
-  } catch { /* malformed legacy jobs are never exposed through shared access */ }
+  const action = parsePersistedCronAction(params.job.action).action;
   if (!await cronScopeCoversPayload(c, params.job.server_id, access.scope, {
     targetRole: params.job.target_role,
     targetSessionName: params.job.target_session_name,
@@ -437,12 +561,112 @@ function cronPayloadRoleRefs(payload: {
   return [...refs];
 }
 
+async function batchResolveSessionProjectsByServer(
+  db: Database,
+  rows: ReadonlyArray<{ server_id: string; project_name?: string | null; target_session_name: string | null }>,
+  parsedPayloads: ReadonlyArray<{ targetRole?: string | null; targetSessionName?: string | null; action?: z.infer<typeof cronActionSchema> }>,
+  scope: CronScope,
+): Promise<Map<string, Map<string, string | null>>> {
+  const byServer = new Map<string, Map<string, string | null>>();
+  if (rows.length === 0 || !scope.shared || scope.sharedTargetKind === 'server' || scope.sharedTargetKind === 'subsession' || !scope.projectName) {
+    return byServer;
+  }
+
+  const refsByServer = new Map<string, Set<string>>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (row.project_name !== scope.projectName) continue;
+    const payload = parsedPayloads[i]!;
+    let set = refsByServer.get(row.server_id);
+    const addRef = (sessionName: string | null | undefined) => {
+      if (!sessionName) return;
+      if (!set) {
+        set = new Set<string>();
+        refsByServer.set(row.server_id, set);
+      }
+      set.add(sessionName);
+    };
+    addRef(payload.targetSessionName);
+    for (const ref of cronPayloadSessionRefs(payload)) {
+      addRef(ref);
+    }
+  }
+
+  for (const [serverId, sessionNames] of refsByServer) {
+    const resolved = new Map<string, string | null>();
+    byServer.set(serverId, resolved);
+    const subTargets = new Map<string, string>(); // sessionName -> subSessionId
+    const mainNames = new Set<string>();
+    for (const sessionName of sessionNames) {
+      const target = shareTargetFromSessionName(serverId, sessionName);
+      if (!target) {
+        resolved.set(sessionName, null);
+        continue;
+      }
+      if (target.kind === 'subsession') {
+        subTargets.set(sessionName, target.subSessionId);
+      } else if (target.kind === 'main') {
+        mainNames.add(target.sessionName);
+      } else {
+        resolved.set(sessionName, null);
+      }
+    }
+
+    const activeSubsById = new Map<string, DbSubSession>();
+    const uniqueSubIds = [...new Set(subTargets.values())];
+    if (uniqueSubIds.length > 0) {
+      const placeholders = uniqueSubIds.map((_, idx) => `$${idx + 2}`).join(', ');
+      const subRows = await db.query<DbSubSession>(
+        `SELECT * FROM sub_sessions WHERE server_id = $1 AND id IN (${placeholders})`,
+        [serverId, ...uniqueSubIds],
+      );
+      for (const child of subRows) {
+        if (child.closed_at === null && !isExecutionCloneRow(child) && child.parent_session) {
+          activeSubsById.set(child.id, child);
+          mainNames.add(child.parent_session);
+        }
+      }
+    }
+
+    const mainProjectMap = new Map<string, string>();
+    const uniqueMainNames = [...mainNames];
+    if (uniqueMainNames.length > 0) {
+      const placeholders = uniqueMainNames.map((_, idx) => `$${idx + 2}`).join(', ');
+      const sessionRows = await db.query<{ name: string; project_name: string }>(
+        `SELECT name, project_name FROM sessions WHERE server_id = $1 AND name IN (${placeholders})`,
+        [serverId, ...uniqueMainNames],
+      );
+      for (const row of sessionRows) {
+        mainProjectMap.set(row.name, row.project_name);
+      }
+    }
+
+    for (const sessionName of sessionNames) {
+      if (resolved.has(sessionName)) continue;
+      const subId = subTargets.get(sessionName);
+      if (subId !== undefined) {
+        const child = activeSubsById.get(subId);
+        resolved.set(sessionName, child?.parent_session ? (mainProjectMap.get(child.parent_session) ?? null) : null);
+      } else {
+        resolved.set(sessionName, mainProjectMap.get(sessionName) ?? null);
+      }
+    }
+  }
+
+  return byServer;
+}
+
 async function sessionBelongsToProject(
   db: Database,
   serverId: string,
   sessionName: string,
   projectName: string,
+  resolvedSessionsByServer?: ReadonlyMap<string, ReadonlyMap<string, string | null>>,
 ): Promise<boolean> {
+  const preResolved = resolvedSessionsByServer?.get(serverId);
+  if (preResolved && preResolved.has(sessionName)) {
+    return preResolved.get(sessionName) === projectName;
+  }
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target) return false;
   if (target.kind === 'subsession') {
@@ -473,6 +697,7 @@ async function cronScopeCoversPayload(
   payload: { targetRole?: string | null; targetSessionName?: string | null; action?: z.infer<typeof cronActionSchema> },
   pinnedSessionName?: string | null,
   db: Database = c.env.DB,
+  resolvedSessionsByServer?: ReadonlyMap<string, ReadonlyMap<string, string | null>>,
 ): Promise<boolean> {
   if (pinnedSessionName && !pinnedSessionCoversPayload(pinnedSessionName, payload)) {
     return false;
@@ -509,7 +734,7 @@ async function cronScopeCoversPayload(
   }
 
   if (payload.targetSessionName) {
-    if (!await sessionBelongsToProject(db, serverId, payload.targetSessionName, scope.projectName)) {
+    if (!await sessionBelongsToProject(db, serverId, payload.targetSessionName, scope.projectName, resolvedSessionsByServer)) {
       return false;
     }
   } else if (payload.targetRole) {
@@ -523,7 +748,7 @@ async function cronScopeCoversPayload(
 
   const sessionRefs = cronPayloadSessionRefs(payload);
   for (const name of sessionRefs) {
-    if (!await sessionBelongsToProject(db, serverId, name, scope.projectName)) {
+    if (!await sessionBelongsToProject(db, serverId, name, scope.projectName, resolvedSessionsByServer)) {
       return false;
     }
   }
@@ -589,19 +814,25 @@ async function filterCronRowsForSharedScope<T extends {
   action: string;
 }>(c: Context<CronRouteEnv>, scope: CronScope, rows: T[], pinnedSessionName?: string | null): Promise<T[]> {
   if (!scope.shared && !pinnedSessionName) return rows;
+  if (rows.length === 0) return [];
   if (scope.shared && scope.sharedTargetKind !== 'server' && !scope.projectName) return [];
-  const checks = await Promise.all(rows.map(async (row) => {
+  const payloads = rows.map((row) => ({
+    targetRole: row.target_role,
+    targetSessionName: row.target_session_name,
+    action: parsePersistedCronAction(row.action).action,
+  }));
+  const resolvedSessionsByServer = await batchResolveSessionProjectsByServer(c.env.DB, rows, payloads, scope);
+  const checks = await Promise.all(rows.map(async (row, index) => {
     if (scope.shared && scope.sharedTargetKind !== 'server' && row.project_name !== scope.projectName) return false;
-    let action: z.infer<typeof cronActionSchema> | undefined;
-    try {
-      const parsed = cronActionSchema.safeParse(JSON.parse(row.action));
-      if (parsed.success) action = parsed.data;
-    } catch { /* malformed legacy rows remain hidden from shared access */ }
-    return await cronScopeCoversPayload(c, row.server_id, scope, {
-      targetRole: row.target_role,
-      targetSessionName: row.target_session_name,
-      action,
-    }, pinnedSessionName);
+    return await cronScopeCoversPayload(
+      c,
+      row.server_id,
+      scope,
+      payloads[index]!,
+      pinnedSessionName,
+      c.env.DB,
+      resolvedSessionsByServer,
+    );
   }));
   return rows.filter((_, index) => checks[index]);
 }
@@ -656,8 +887,9 @@ function validateCronExpr(cronExpr: string, timezone?: string) {
   );
 }
 
+function registerCronApiRoutes(router: Hono<CronRouteEnv>): void {
 // GET /api/cron — list user's cron jobs, optionally filtered by server/project
-cronApiRoutes.get('/', requireCronAuth(), async (c) => {
+router.get('/', requireCronAuth(), async (c) => {
   const routeServerId = getPodStickyServerId(c);
   const requestedServerId = routeServerId ?? c.req.query('serverId') ?? null;
   const authority = await resolveCronDaemonContext(c, requestedServerId);
@@ -676,6 +908,7 @@ cronApiRoutes.get('/', requireCronAuth(), async (c) => {
   // A whole-server share is intentionally unscoped, but an explicit project
   // query still narrows the list. Session-scoped shares must use their
   // resolved project instead of trusting a forged query value.
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
   const queryProjectName = access.scope.sharedTargetKind === 'server'
     ? projectName
     : access.scope.projectName;
@@ -690,18 +923,62 @@ cronApiRoutes.get('/', requireCronAuth(), async (c) => {
       WHERE j.user_id = $1
         AND ($2::text IS NULL OR j.server_id = $2)
         AND ($3::text IS NULL OR j.project_name = $3)
+        AND ($4::text IS NULL OR p.creator_user_id = $4)
       ORDER BY j.created_at DESC`,
     [
       access.scope.ownerUserId,
       serverId,
       queryProjectName,
+      externalCliRestricted ? IMCODES_EXTERNAL_CLI_SENDER : null,
     ],
   );
-  return c.json({ jobs: await filterCronRowsForSharedScope(c, access.scope, jobs, pinnedSessionName) });
+  const scopedJobs = await filterCronRowsForSharedScope(c, access.scope, jobs, pinnedSessionName);
+  const visibleScopedJobs = externalCliRestricted
+    ? scopedJobs.filter((job) => isExternalCliOwnedProvenance({
+        creator_user_id: (job as { creator_user_id?: string | null }).creator_user_id,
+      }))
+    : scopedJobs;
+  const pendingStatusByJob = new Map<string, string>();
+  const pendingEligibleStatuses = new Set(['pending_dispatch', 'dispatching', 'sending', 'awaiting_retry']);
+  const pendingReceiptStates = new Set(['awaiting_receipt', 'accepted']);
+  if (visibleScopedJobs.length > 0) {
+    const visibleJobIds = visibleScopedJobs.map((job) => job.id);
+    const pendingRows = await c.env.DB.query<{ job_id?: string; status?: string; receipt_state?: string | null }>(
+      `SELECT DISTINCT ON (e.job_id) e.job_id, e.status, e.receipt_state
+         FROM cron_executions e
+        WHERE e.job_id = ANY($1::text[])
+          AND (
+            e.status IN ('pending_dispatch', 'dispatching', 'sending', 'awaiting_retry')
+            OR (e.status = 'dispatched' AND e.receipt_state IN ('awaiting_receipt', 'accepted'))
+          )
+        ORDER BY e.job_id, e.created_at DESC`,
+      [visibleJobIds],
+    ).catch(() => []);
+    for (const row of pendingRows) {
+      if (typeof row.job_id !== 'string' || typeof row.status !== 'string' || pendingStatusByJob.has(row.job_id)) {
+        continue;
+      }
+      if (pendingEligibleStatuses.has(row.status)) {
+        pendingStatusByJob.set(row.job_id, row.status);
+      } else if (row.status === 'dispatched' && typeof row.receipt_state === 'string' && pendingReceiptStates.has(row.receipt_state)) {
+        pendingStatusByJob.set(row.job_id, row.receipt_state);
+      }
+    }
+  }
+  const filteredJobs = visibleScopedJobs.map((job) => {
+    const pendingStatus = pendingStatusByJob.get(job.id) ?? job.pending_delivery_status ?? null;
+    return {
+      ...job,
+      has_pending_delivery: Boolean(pendingStatus ?? job.has_pending_delivery),
+      pending_delivery_status: pendingStatus,
+      action: unwrapCronActionStringForResponse(job.action),
+    };
+  });
+  return c.json({ jobs: filteredJobs });
 });
 
 // POST /api/cron — create a cron job
-cronApiRoutes.post('/', requireCronAuth(), async (c) => {
+router.post('/', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const userId = preAuthority.actorUserId;
@@ -727,9 +1004,16 @@ cronApiRoutes.post('/', requireCronAuth(), async (c) => {
   const authority = await resolveCronDaemonContext(c, serverId);
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
   const isDaemonReq = isDaemonCronRequest(c, routeServerId, authority.kind);
   const isAgentCaller = authority.isDaemon || isDaemonReq;
+  if (await isUserEnterpriseManaged(c.env.DB, authority.actorUserId)) {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
   const unboundAction = normalizeCronActionForPersistence(action, isDaemonReq);
+  if (externalCliRestricted && !isAllowedExternalCliRestrictedCronAction(unboundAction)) {
+    return c.json({ error: 'forbidden', reason: 'external_cli_cron_action_not_allowed' }, 403);
+  }
 
   const access = await resolveCronScope(c, {
     serverId,
@@ -739,6 +1023,14 @@ cronApiRoutes.post('/', requireCronAuth(), async (c) => {
     pinnedSessionName,
   });
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
+  const targetEnterpriseBlock = await checkEnterpriseCronBlocked(c.env.DB, {
+    actorUserId: authority.actorUserId,
+    jobOwnerUserId: access.scope.ownerUserId,
+    serverId,
+  });
+  if (targetEnterpriseBlock.blocked) {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
   if (!await cronScopeCoversPayload(c, serverId, access.scope, { targetRole, targetSessionName, action }, pinnedSessionName)) {
     return c.json({ error: 'forbidden', reason: 'share-direct-surface-denied' }, 403);
   }
@@ -776,22 +1068,41 @@ cronApiRoutes.post('/', requireCronAuth(), async (c) => {
     validation.intervalMs,
   );
 
-  const requiresProvenance = access.scope.shared || authority.kind === 'participant_daemon' || authority.actorUserId !== access.scope.ownerUserId;
-  await runCronWriteTx(c.env.DB, async (tx) => {
+  const storedAction = serializeCronActionForStorage(persistedAction, externalCliRestricted);
+
+  const requiresProvenance = externalCliRestricted || access.scope.shared || authority.kind === 'participant_daemon' || authority.actorUserId !== access.scope.ownerUserId;
+  const provenanceCreatorUserId = externalCliRestricted ? IMCODES_EXTERNAL_CLI_SENDER : authority.actorUserId;
+  // Every non-owner provenance row (shared participants AND external_cli) sets shared=TRUE
+  // so older schedulers that do not understand IMCODES_EXTERNAL_CLI_SENDER fail closed
+  // (`{ authorized: false }`) instead of elevating it to owner authority.
+  const provenanceShared = true;
+  const createTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<'ok' | 'enterprise_disabled'> => {
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: authority.actorUserId,
+      jobOwnerUserId: access.scope.ownerUserId,
+      serverId,
+    });
+    if (enterpriseBlock.blocked) {
+      return 'enterprise_disabled';
+    }
     await tx.execute(
       `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, target_session_name, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)`,
-      [id, serverId, access.scope.ownerUserId, name, cronExpr, access.scope.projectName ?? projectName, targetRole, targetSessionName ?? null, JSON.stringify(persistedAction), timezone ?? null, CRON_STATUS.ACTIVE, validation.nextRunAt, expiresAt ?? null, completionPolicy, now],
+      [id, serverId, access.scope.ownerUserId, name, cronExpr, access.scope.projectName ?? projectName, targetRole, targetSessionName ?? null, storedAction, timezone ?? null, CRON_STATUS.ACTIVE, validation.nextRunAt, expiresAt ?? null, completionPolicy, now],
     );
     if (requiresProvenance) {
       await tx.execute(
         `INSERT INTO cron_job_provenance (job_id, creator_user_id, server_id, project_name, shared, created_at)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (job_id) DO NOTHING`,
-        [id, authority.actorUserId, serverId, access.scope.projectName ?? projectName ?? null, true, now],
+        [id, provenanceCreatorUserId, serverId, access.scope.projectName ?? projectName ?? null, provenanceShared, now],
       );
     }
+    return 'ok';
   });
+  if (createTxResult === 'enterprise_disabled') {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
 
   await logAudit({ userId: authority.actorUserId, action: 'cron.create', details: { id, name, cronExpr, projectName: access.scope.projectName ?? projectName } }, c.env.DB);
   // Notify open browser views (incl. crons created externally via MCP) to refetch.
@@ -814,7 +1125,7 @@ cronApiRoutes.post('/', requireCronAuth(), async (c) => {
 });
 
 // PUT /api/cron/:id — update a cron job
-cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
+router.put('/:id', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const userId = preAuthority.actorUserId;
@@ -834,6 +1145,7 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
   const authority = await resolveCronDaemonContext(c, initialJob.server_id);
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
   const isDaemonReq = isDaemonCronRequest(c, routeServerId, authority.kind);
   const isAgentCaller = authority.isDaemon || isDaemonReq;
   const forceFlag = c.req.query('force') === 'true';
@@ -843,6 +1155,7 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
     | { kind: 'not_found' }
     | { kind: 'conflict' }
     | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' }
     | { kind: 'force_required'; completionPolicy: string }
     | { kind: 'invalid_expr'; error: string; minIntervalMinutes?: number; message?: string }
     | { kind: 'short_interval_reason_required'; error: 'cron_short_interval_reason_required'; thresholdMinutes: number; message: string }
@@ -860,8 +1173,12 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
       'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
       [jobId],
     );
+    const lockedIsExternalCli = isExternalCliOwnedProvenance(lockedProv);
     if (lockedJob.server_id !== initialJob.server_id || lockedJob.user_id !== initialJob.user_id) {
       return { kind: 'conflict' };
+    }
+    if (externalCliRestricted && !lockedIsExternalCli) {
+      return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
     }
 
     const access = await resolveCronJobScope(c, {
@@ -872,14 +1189,22 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
       db: tx,
     });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: authority.actorUserId,
+      jobOwnerUserId: lockedJob.user_id,
+      creatorUserId: lockedProv?.creator_user_id,
+      serverId: lockedJob.server_id,
+    });
+    if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
 
     const updates = { ...parsed.data };
     if (access.scope.shared) updates.projectName = access.scope.projectName ?? undefined;
-    let existingAction: z.infer<typeof cronActionSchema> | undefined;
-    try {
-      const parsedExisting = cronActionSchema.safeParse(JSON.parse(lockedJob.action));
-      if (parsedExisting.success) existingAction = parsedExisting.data;
-    } catch { /* invalid legacy action remains non-editable through a shared scope */ }
+    const existingParsed = parsePersistedCronAction(lockedJob.action);
+    const existingAction = existingParsed.action;
+    const restrictAsExternalCli = externalCliRestricted || lockedIsExternalCli;
+    if (restrictAsExternalCli && !isAllowedExternalCliRestrictedCronAction(updates.action ?? existingAction)) {
+      return { kind: 'forbidden', reason: 'external_cli_cron_action_not_allowed' };
+    }
     if (!await cronScopeCoversPayload(c, lockedJob.server_id, access.scope, {
       targetRole: updates.targetRole !== undefined ? updates.targetRole : lockedJob.target_role,
       targetSessionName: updates.targetSessionName !== undefined ? updates.targetSessionName : lockedJob.target_session_name,
@@ -946,9 +1271,9 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
 
     if (updates.action === undefined && existingAction && existingAction.type !== 'p2p') {
       const normalizedExistingAction = normalizeCronSendActionForInterval(existingAction, effectiveIntervalMs);
-      if (normalizedExistingAction !== existingAction) {
+      if (normalizedExistingAction !== existingAction || (restrictAsExternalCli && !existingParsed.wrapped)) {
         sets.push(`action = $${idx++}`);
-        vals.push(JSON.stringify(normalizedExistingAction));
+        vals.push(serializeCronActionForStorage(normalizedExistingAction, restrictAsExternalCli));
       }
     }
 
@@ -972,7 +1297,7 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
         effectiveIntervalMs,
       );
       sets.push(`action = $${idx++}`);
-      vals.push(JSON.stringify(normalizedAction));
+      vals.push(serializeCronActionForStorage(normalizedAction, restrictAsExternalCli));
     }
     if (updates.timezone !== undefined) { sets.push(`timezone = $${idx++}`); vals.push(updates.timezone); }
     if (updates.expiresAt !== undefined) { sets.push(`expires_at = $${idx++}`); vals.push(updates.expiresAt); }
@@ -994,7 +1319,16 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
     }
 
     const isSharedOrNonOwner = access.scope.shared || authority.kind === 'participant_daemon' || authority.actorUserId !== access.scope.ownerUserId;
-    if (isSharedOrNonOwner) {
+    if (externalCliRestricted || lockedIsExternalCli) {
+      // External-CLI restricted provenance (`creator_user_id = IMCODES_EXTERNAL_CLI_SENDER, shared = TRUE`)
+      // is an upper bound on this job and must survive owner/participant maintenance edits.
+      if (lockedIsExternalCli && (!lockedProv?.shared || updates.projectName !== undefined)) {
+        await tx.execute(
+          'UPDATE cron_job_provenance SET shared = TRUE, project_name = COALESCE($1, project_name) WHERE job_id = $2',
+          [updates.projectName ?? null, jobId],
+        );
+      }
+    } else if (isSharedOrNonOwner) {
       await tx.execute(
         `INSERT INTO cron_job_provenance (job_id, creator_user_id, server_id, project_name, shared, created_at)
          VALUES ($1, $2, $3, $4, TRUE, $5)
@@ -1017,6 +1351,7 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   if (txResult.kind === 'force_required') {
     return c.json({
       error: 'cron_force_required',
@@ -1060,7 +1395,7 @@ cronApiRoutes.put('/:id', requireCronAuth(), async (c) => {
 });
 
 // PATCH /api/cron/:id/status — pause/resume (only active ↔ paused)
-cronApiRoutes.patch('/:id/status', requireCronAuth(), async (c) => {
+router.patch('/:id/status', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const routeServerId = getPodStickyServerId(c);
@@ -1081,12 +1416,14 @@ cronApiRoutes.patch('/:id/status', requireCronAuth(), async (c) => {
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const userId = authority.actorUserId;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
 
   type StatusTxResult =
     | { kind: 'ok'; serverId: string }
     | { kind: 'not_found' }
     | { kind: 'conflict' }
     | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' }
     | { kind: 'cannot_resume'; currentStatus: string };
 
   const txResult: StatusTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<StatusTxResult> => {
@@ -1095,8 +1432,24 @@ cronApiRoutes.patch('/:id/status', requireCronAuth(), async (c) => {
       [jobId],
     );
     if (!lockedJob || isWrongPodStickyServer(lockedJob.server_id, routeServerId)) return { kind: 'not_found' };
+    const lockedProv = await tx.queryOne<{ creator_user_id?: string; shared?: boolean }>(
+      'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
+      [jobId],
+    );
+    if (externalCliRestricted && !isExternalCliOwnedProvenance(lockedProv)) {
+      return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
+    }
     const access = await resolveCronJobScope(c, { userId, job: lockedJob, mode: 'write', pinnedSessionName, db: tx });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
+    if (newStatus === CRON_STATUS.ACTIVE) {
+      const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+        actorUserId: userId,
+        jobOwnerUserId: lockedJob.user_id,
+        creatorUserId: lockedProv?.creator_user_id,
+        serverId: lockedJob.server_id,
+      });
+      if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
+    }
     if (newStatus === CRON_STATUS.ACTIVE && lockedJob.status !== CRON_STATUS.PAUSED) {
       return { kind: 'cannot_resume', currentStatus: lockedJob.status };
     }
@@ -1111,6 +1464,7 @@ cronApiRoutes.patch('/:id/status', requireCronAuth(), async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   if (txResult.kind === 'cannot_resume') return c.json({ error: 'cannot_resume', currentStatus: txResult.currentStatus }, 400);
 
   await logAudit({ userId, action: 'cron.status', details: { id: jobId, status: newStatus } }, c.env.DB);
@@ -1119,7 +1473,7 @@ cronApiRoutes.patch('/:id/status', requireCronAuth(), async (c) => {
 });
 
 // DELETE /api/cron/:id — delete a cron job
-cronApiRoutes.delete('/:id', requireCronAuth(), async (c) => {
+router.delete('/:id', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const routeServerId = getPodStickyServerId(c);
@@ -1135,6 +1489,7 @@ cronApiRoutes.delete('/:id', requireCronAuth(), async (c) => {
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const userId = authority.actorUserId;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
   const isDaemonReq = isDaemonCronRequest(c, routeServerId, authority.kind);
   const force = c.req.query('force') === 'true';
 
@@ -1151,6 +1506,15 @@ cronApiRoutes.delete('/:id', requireCronAuth(), async (c) => {
       [jobId],
     );
     if (!lockedJob || isWrongPodStickyServer(lockedJob.server_id, routeServerId)) return { kind: 'not_found' };
+    if (externalCliRestricted) {
+      const lockedProv = await tx.queryOne<{ creator_user_id?: string; shared?: boolean }>(
+        'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
+        [jobId],
+      );
+      if (!isExternalCliOwnedProvenance(lockedProv)) {
+        return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
+      }
+    }
     const access = await resolveCronJobScope(c, { userId, job: lockedJob, mode: 'write', pinnedSessionName, db: tx });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
     const completionPolicy = normalizeCronCompletionPolicy(lockedJob.completion_policy);
@@ -1190,7 +1554,7 @@ cronApiRoutes.delete('/:id', requireCronAuth(), async (c) => {
 });
 
 // POST /api/cron/:id/trigger — immediately dispatch a cron job
-cronApiRoutes.post('/:id/trigger', requireCronAuth(), async (c) => {
+router.post('/:id/trigger', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const routeServerId = getPodStickyServerId(c);
@@ -1207,12 +1571,14 @@ cronApiRoutes.post('/:id/trigger', requireCronAuth(), async (c) => {
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const userId = authority.actorUserId;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
 
   type TriggerTxResult =
-    | { kind: 'ok'; job: DbCronJob; provenance: CronProvenanceLookup }
+    | { kind: 'ok'; job: DbCronJob; provenance: CronProvenanceLookup; triggerActorUserId?: string }
     | { kind: 'not_found' }
     | { kind: 'conflict' }
-    | { kind: 'forbidden'; reason: string };
+    | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' };
 
   const txResult: TriggerTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<TriggerTxResult> => {
     const locked = await readCronJobAndProvenanceLocked(tx, jobId);
@@ -1227,6 +1593,9 @@ cronApiRoutes.post('/:id/trigger', requireCronAuth(), async (c) => {
     if (locked.job.server_id !== initialJob.server_id || locked.job.user_id !== initialJob.user_id) {
       return { kind: 'conflict' };
     }
+    if (externalCliRestricted && !isExternalCliOwnedProvenance(locked.provenance.row)) {
+      return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
+    }
 
     const access = await resolveCronJobScope(c, {
       userId,
@@ -1236,26 +1605,43 @@ cronApiRoutes.post('/:id/trigger', requireCronAuth(), async (c) => {
       db: tx,
     });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
-    const isSharedTrigger = access.scope.shared
+    const lockedIsExternalCli = isExternalCliOwnedProvenance(locked.provenance.row);
+    const isSharedTrigger = !externalCliRestricted && !lockedIsExternalCli && (
+      access.scope.shared
       || authority.kind === 'participant_daemon'
-      || authority.actorUserId !== locked.job.user_id;
-    const effectiveProvenance: CronProvenanceLookup = isSharedTrigger
-      ? { ok: true, row: { creator_user_id: authority.actorUserId, shared: true } }
-      : locked.provenance;
-    return { kind: 'ok', job: locked.job, provenance: effectiveProvenance };
+      || authority.actorUserId !== locked.job.user_id
+    );
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: userId,
+      jobOwnerUserId: locked.job.user_id,
+      creatorUserId: locked.provenance.row?.creator_user_id,
+      serverId: locked.job.server_id,
+    });
+    if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
+    return {
+      kind: 'ok',
+      job: locked.job,
+      provenance: locked.provenance,
+      ...(isSharedTrigger ? { triggerActorUserId: authority.actorUserId } : {}),
+    };
   });
 
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
 
   try {
     await dispatchJobNow(c.env, txResult.job, {
       skipReload: true,
       verifiedProvenance: txResult.provenance,
+      ...(txResult.triggerActorUserId ? { triggerActorUserId: txResult.triggerActorUserId } : {}),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (msg === CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR) {
+      return c.json({ error: msg }, 403);
+    }
     return c.json({ error: msg }, 400);
   }
 
@@ -1265,7 +1651,7 @@ cronApiRoutes.post('/:id/trigger', requireCronAuth(), async (c) => {
 
 // GET /api/cron/executions — cross-job execution list
 // mode=latest: most recent execution per job; mode=all: all executions sorted by time
-cronApiRoutes.get('/executions', requireCronAuth(), async (c) => {
+router.get('/executions', requireCronAuth(), async (c) => {
   const mode = c.req.query('mode') || 'all';
   const routeServerId = getPodStickyServerId(c);
   const requestedServerId = routeServerId ?? c.req.query('serverId') ?? null;
@@ -1276,18 +1662,26 @@ cronApiRoutes.get('/executions', requireCronAuth(), async (c) => {
     ?? (authority.kind === 'participant_daemon' ? authority.sourceServerId : null);
   const requestedProjectName = c.req.query('projectName') || null;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
-  const limitParam = parseInt(c.req.query('limit') || '50', 10);
-  const limit = Math.min(Math.max(1, limitParam), 200);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
+  const limit = clampIntLimit(c.req.query('limit'), 50, 1, 200);
   const access = serverId
     ? await resolveCronScope(c, { serverId, userId, requestedProjectName, mode: 'read', pinnedSessionName })
     : { ok: true as const, scope: { ownerUserId: userId, projectName: requestedProjectName, shared: false, sharedSessionName: null, sharedTargetKind: null } };
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
 
+  const filterExternalCliExecutions = <T extends Record<string, unknown>>(rows: T[]): T[] => (
+    externalCliRestricted
+      ? rows.filter((row) => isExternalCliOwnedProvenance({
+          creator_user_id: (row as { creator_user_id?: string | null }).creator_user_id,
+        }))
+      : rows
+  );
+
   if (mode === 'latest') {
     // One row per job: most recent execution with job info
     const rows = await c.env.DB.query(
       `SELECT DISTINCT ON (j.id)
-         e.id, e.job_id, e.status, e.detail, e.created_at,
+         e.id, e.job_id, e.status, e.receipt_state, e.detail, e.created_at,
          j.name AS job_name, j.server_id, j.project_name, j.cron_expr, j.target_role, j.target_session_name, j.action,
          COALESCE(p.creator_user_id, j.user_id) AS creator_user_id,
          COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.username), '')) AS creator_name,
@@ -1299,16 +1693,24 @@ cronApiRoutes.get('/executions', requireCronAuth(), async (c) => {
        WHERE j.user_id = $1
          AND ($2::text IS NULL OR j.server_id = $2)
          AND ($3::text IS NULL OR j.project_name = $3)
+         AND ($4::text IS NULL OR p.creator_user_id = $4)
        ORDER BY j.id, e.created_at DESC`,
-      [access.scope.ownerUserId, serverId, access.scope.projectName],
+      [
+        access.scope.ownerUserId,
+        serverId,
+        access.scope.projectName,
+        externalCliRestricted ? IMCODES_EXTERNAL_CLI_SENDER : null,
+      ],
     );
-    const visibleRows = await filterCronRowsForSharedScope(c, access.scope, rows as Array<DbCronJob & Record<string, unknown>>, pinnedSessionName);
+    const visibleRows = filterExternalCliExecutions(
+      await filterCronRowsForSharedScope(c, access.scope, rows as Array<DbCronJob & Record<string, unknown>>, pinnedSessionName),
+    );
     return c.json({ executions: normalizeCronExecutionRows(visibleRows) });
   }
 
   // mode=all: all executions sorted by time
   const rows = await c.env.DB.query(
-    `SELECT e.id, e.job_id, e.status, e.detail, e.created_at,
+    `SELECT e.id, e.job_id, e.status, e.receipt_state, e.detail, e.created_at,
        j.name AS job_name, j.server_id, j.project_name, j.cron_expr, j.target_role, j.target_session_name, j.action,
        COALESCE(p.creator_user_id, j.user_id) AS creator_user_id,
        COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.username), '')) AS creator_name,
@@ -1320,22 +1722,31 @@ cronApiRoutes.get('/executions', requireCronAuth(), async (c) => {
      WHERE j.user_id = $1
        AND ($2::text IS NULL OR j.server_id = $2)
        AND ($3::text IS NULL OR j.project_name = $3)
+       AND ($5::text IS NULL OR p.creator_user_id = $5)
      ORDER BY e.created_at DESC
      LIMIT $4`,
-    [access.scope.ownerUserId, serverId, access.scope.projectName, limit],
+    [
+      access.scope.ownerUserId,
+      serverId,
+      access.scope.projectName,
+      limit,
+      externalCliRestricted ? IMCODES_EXTERNAL_CLI_SENDER : null,
+    ],
   );
-  const visibleRows = await filterCronRowsForSharedScope(c, access.scope, rows as Array<DbCronJob & Record<string, unknown>>, pinnedSessionName);
+  const visibleRows = filterExternalCliExecutions(
+    await filterCronRowsForSharedScope(c, access.scope, rows as Array<DbCronJob & Record<string, unknown>>, pinnedSessionName),
+  );
   return c.json({ executions: normalizeCronExecutionRows(visibleRows) });
 });
 
 // GET /api/cron/:id/executions — execution history for a cron job
-cronApiRoutes.get('/:id/executions', requireCronAuth(), async (c) => {
+router.get('/:id/executions', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
   if (!preAuthority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, preAuthority);
   const routeServerId = getPodStickyServerId(c);
   const jobId = c.req.param('id');
-  const limitParam = parseInt(c.req.query('limit') || '20', 10);
-  const limit = Math.min(Math.max(1, limitParam), 100);
+  if (!jobId) return c.json({ error: 'not_found' }, 404);
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
 
   const job = await c.env.DB.queryOne<DbCronJob>(
     'SELECT * FROM cron_jobs WHERE id = $1',
@@ -1347,13 +1758,26 @@ cronApiRoutes.get('/:id/executions', requireCronAuth(), async (c) => {
   if (!authority.ok) return daemonScopeFailure(c as unknown as Context<{ Bindings: Env }>, authority);
   const userId = authority.actorUserId;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
+  const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
+
+  if (externalCliRestricted) {
+    const prov = await readCronJobProvenance(c.env.DB, jobId);
+    if (!prov.ok) return c.json({ error: 'cron_provenance_read_failed' }, 500);
+    if (!isExternalCliOwnedProvenance(prov.row)) {
+      return c.json({ error: 'forbidden', reason: 'external_cli_cron_scope_denied' }, 403);
+    }
+  }
 
   const access = await resolveCronJobScope(c, { userId, job, mode: 'read', pinnedSessionName });
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
 
   const executions = await c.env.DB.query(
-    'SELECT id, status, detail, created_at FROM cron_executions WHERE job_id = $1 ORDER BY created_at DESC LIMIT $2',
+    'SELECT id, status, receipt_state, detail, created_at FROM cron_executions WHERE job_id = $1 ORDER BY created_at DESC LIMIT $2',
     [jobId, limit],
   );
   return c.json({ executions: normalizeCronExecutionRows(executions as Array<Record<string, unknown>>) });
 });
+}
+
+registerCronApiRoutes(cronApiRoutes);
+registerCronApiRoutes(cronRestrictedApiRoutes);

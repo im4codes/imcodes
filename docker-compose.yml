@@ -31,15 +31,26 @@ services:
       TRUSTED_PROXIES: "127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
       GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
       GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      OFFICE_ENGINE: "${OFFICE_ENGINE:-}"
       ONLYOFFICE_ENABLED: "${ONLYOFFICE_ENABLED:-true}"
       ONLYOFFICE_JWT_SECRET: "${ONLYOFFICE_JWT_SECRET:-}"
       ONLYOFFICE_PUBLIC_URL: "${ONLYOFFICE_PUBLIC_URL:-https://${DOMAIN}/onlyoffice}"
       ONLYOFFICE_INTERNAL_URL: "${ONLYOFFICE_INTERNAL_URL:-http://onlyoffice:80}"
+      COLLABORA_ENABLED: "${COLLABORA_ENABLED:-false}"
+      COLLABORA_PUBLIC_URL: "${COLLABORA_PUBLIC_URL:-https://${DOMAIN}/collabora}"
+      COLLABORA_INTERNAL_URL: "${COLLABORA_INTERNAL_URL:-http://collabora:9980}"
+      COLLABORA_WOPI_SECRET: "${COLLABORA_WOPI_SECRET:-}"
+      COLLABORA_WOPI_HOST_URL: "${COLLABORA_WOPI_HOST_URL:-}"
+      COLLABORA_WOPI_INTERNAL_HOST: "${COLLABORA_WOPI_INTERNAL_HOST:-0.0.0.0}"
+      COLLABORA_WOPI_INTERNAL_PORT: "${COLLABORA_WOPI_INTERNAL_PORT:-19139}"
       # Point retention at the named volume below. Unset, the store defaults to
       # <IMCODES_NODE_EXE_DIR>/versions, which lives in the image and is lost on
       # every image replacement.
       IMCODES_NODE_EXE_VERSION_DIR: /var/lib/imcodes/node-exe-versions
       IMCODES_CLOUD_DOCS_DIR: /var/lib/imcodes/cloud-docs
+      # Single-instance Compose default enables controlled-node group auto-assignment once migrated.
+      # Multi-replica deployments should leave this unset during rolling updates and activate via admin/CLI after old replicas exit.
+      CONTROLLED_NODE_TARGET_GROUP_ENABLED: "${CONTROLLED_NODE_TARGET_GROUP_ENABLED:-true}"
       # Other public https origins of THIS deployment (a proxy domain next to DOMAIN), comma separated. Controlled nodes
       # learn them from their authenticated connection and fall back to them when the address they were enrolled with is
       # blocked. A node sends its credential to every listed origin it connects to, so every listed origin MUST reach this

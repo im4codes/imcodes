@@ -13,6 +13,8 @@ import {
 
 export const CONTROLLED_NODE_INSTALL_SUBCOMMAND = 'install' as const;
 export const CONTROLLED_NODE_ENROLL_STDIN_FLAG = '--enroll-stdin' as const;
+export const CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG = '--with-remote-desktop' as const;
+export const CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV = 'IMCODES_INSTALL_REMOTE_DESKTOP' as const;
 
 export const CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH = '/v2/install-payload' as const;
 export const CONTROLLED_NODE_INSTALL_PAYLOAD_PATH = `/api/enroll${CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH}` as const;
@@ -23,6 +25,11 @@ export const CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH = `/api/enroll${CONTROLLED_
 export const CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM = 'token' as const;
 export const CONTROLLED_NODE_INSTALL_TICKET_FIELD = 'ticket' as const;
 
+export const CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE = {
+  PAYLOAD: 'IM.codes: enrollment payload download timed out.',
+  BINARY: 'IM.codes: binary download timed out.',
+} as const;
+
 export const CONTROLLED_NODE_ENROLL_STDIN_MAX_BYTES = ENROLLMENT_BLOB_MAX_BODY_BYTES;
 export const CONTROLLED_NODE_ENROLL_TOKEN_MAX_BYTES = 4096;
 export const CONTROLLED_NODE_SERVER_URL_MAX_CHARS = 512;
@@ -32,6 +39,8 @@ export const CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_DOMAIN = 'imcodes-install-
 
 export interface ControlledNodeInstallPayloadResponse {
   artifactUrl: string;
+  filename?: string;
+  fallbackArtifactUrls?: string[];
   sha256: string;
   sizeBytes: number;
   abiProfile: ControlledNodeAbiProfile;
@@ -44,6 +53,7 @@ const ENROLLMENT_PAYLOAD_KEYS = new Set([
   'enrollToken',
   'abiProfile',
   'ownerName',
+  'withRemoteDesktop',
 ]);
 
 function normalizeEnrollmentServerOrigin(raw: unknown): string | null {
@@ -94,9 +104,13 @@ export function validateEnrollmentPayload(raw: unknown): EnvelopeValidation<Enro
   if (r.ownerName !== undefined && typeof r.ownerName !== 'string') {
     return { ok: false, error: 'invalid_ownerName' };
   }
+  if (r.withRemoteDesktop !== undefined && typeof r.withRemoteDesktop !== 'boolean') {
+    return { ok: false, error: 'invalid_withRemoteDesktop' };
+  }
   const ownerName = typeof r.ownerName === 'string'
     ? sanitizeEnrollmentOwnerName(r.ownerName)
     : '';
+  const withRemoteDesktop = r.withRemoteDesktop === true;
   return {
     ok: true,
     value: {
@@ -104,6 +118,7 @@ export function validateEnrollmentPayload(raw: unknown): EnvelopeValidation<Enro
       enrollToken: r.enrollToken,
       ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
       ...(ownerName ? { ownerName } : {}),
+      ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     },
   };
 }

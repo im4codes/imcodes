@@ -1,0 +1,2001 @@
+use crate::config::{
+    current_pid, now_epoch_ms, EdgeConfig, CONTROLLED_NODE_HEALTH_LEASE_FILE,
+    CONTROLLED_NODE_LIVENESS_LEASE_FILE, SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
+};
+#[allow(unused_imports)]
+use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
+use crate::enrollment::atomic_write_compact_json;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseRecord {
+    pub version: u32,
+    pub pid: u32,
+    pub updated_at: u64,
+}
+
+pub fn write_health_lease(cfg: &EdgeConfig) -> Result<(), String> {
+    let record = LeaseRecord {
+        version: 1,
+        pid: current_pid(),
+        updated_at: now_epoch_ms(),
+    };
+    atomic_write_compact_json(&cfg.health_lease_path(), &record)
+}
+
+pub fn write_liveness_lease(cfg: &EdgeConfig) -> Result<(), String> {
+    let record = LeaseRecord {
+        version: 1,
+        pid: current_pid(),
+        updated_at: now_epoch_ms(),
+    };
+    atomic_write_compact_json(&cfg.liveness_lease_path(), &record)
+}
+
+#[allow(dead_code)]
+pub fn render_linux_systemd_unit(bin_path: &Path, credential_path: &Path, state_dir: &Path) -> String {
+    let bin = bin_path.display();
+    let cred = credential_path.display();
+    let state = state_dir.display();
+    format!(
+        "[Unit]\n\
+Description=IM.codes Agent\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={bin} --headless --credential {cred} --state-dir {state}\n\
+Restart=always\n\
+RestartSec=5\n\
+WatchdogSec=180\n\
+NotifyAccess=all\n\
+KillMode=process\n\
+MemoryAccounting=yes\n\
+MemoryHigh=1G\n\
+MemoryMax=2G\n\
+TasksMax=512\n\
+OOMPolicy=continue\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_systemd_notify_to(socket: &str, payload: &str) -> Result<(), String> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let trimmed = socket.trim();
+    if trimmed.is_empty() {
+        return Err("empty_notify_socket".to_string());
+    }
+    let sock = UnixDatagram::unbound().map_err(|e| format!("sd_notify_socket:{e}"))?;
+    let addr = if let Some(abstract_name) = trimmed.strip_prefix('@') {
+        SocketAddr::from_abstract_name(abstract_name.as_bytes())
+            .map_err(|e| format!("sd_notify_abstract:{e}"))?
+    } else {
+        SocketAddr::from_pathname(Path::new(trimmed))
+            .map_err(|e| format!("sd_notify_path:{e}"))?
+    };
+    sock.send_to_addr(payload.as_bytes(), &addr)
+        .map_err(|e| format!("sd_notify_send:{e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn send_systemd_notify_to(_socket: &str, _payload: &str) -> Result<(), String> {
+    Ok(())
+}
+
+pub const ENV_UPGRADE_PROBE: &str = "IMCODES_EDGE_UPGRADE_PROBE";
+
+pub fn is_upgrade_probe_process() -> bool {
+    std::env::var_os(ENV_UPGRADE_PROBE).is_some_and(|v| v == "1")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_systemd_unit_from_cgroup(cgroup_content: &str) -> Option<(String, bool)> {
+    for line in cgroup_content.lines() {
+        let Some((_, path)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let service_seg = path
+            .split('/')
+            .rev()
+            .find(|seg| seg.ends_with(".service"))?;
+        let is_user = path.contains("/user.slice/") || path.contains("/user@");
+        return Some((service_seg.to_string(), is_user));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_systemd_main_pid_unit() -> Option<(String, bool)> {
+    if is_upgrade_probe_process() {
+        return None;
+    }
+    let has_invocation = std::env::var_os("INVOCATION_ID")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !has_invocation {
+        return None;
+    }
+    let has_notify = std::env::var_os("NOTIFY_SOCKET")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_watchdog = std::env::var_os("WATCHDOG_USEC")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let cgroup_unit = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| parse_systemd_unit_from_cgroup(&s));
+    let (unit_name, is_user) = match cgroup_unit {
+        Some((u, user)) => (u, user),
+        None if has_notify || has_watchdog => {
+            (SERVICE_LINUX_UNIT.to_string(), !crate::config::is_effective_root())
+        }
+        None => return None,
+    };
+
+    let mut cmd = std::process::Command::new("systemctl");
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(["show", "-p", "MainPID", "--value", &unit_name])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let main_pid = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if main_pid != 0 && main_pid == current_pid() {
+        Some((unit_name, is_user))
+    } else {
+        None
+    }
+}
+
+pub fn notify_systemd_state(payload: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        if current_systemd_main_pid_unit().is_none() {
+            return;
+        }
+        if let Some(sock) = std::env::var_os("NOTIFY_SOCKET") {
+            let sock_str = sock.to_string_lossy();
+            if !sock_str.trim().is_empty() {
+                let _ = send_systemd_notify_to(&sock_str, payload);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = payload;
+}
+
+pub fn notify_systemd_ready() {
+    notify_systemd_state("READY=1");
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn compute_watchdog_interval(watchdog_usec: &str) -> Option<Duration> {
+    let usec = watchdog_usec.trim().parse::<u64>().ok()?;
+    if usec == 0 {
+        return None;
+    }
+    let half = (usec / 2).clamp(1_000_000, 60_000_000);
+    Some(Duration::from_micros(half))
+}
+
+pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    #[cfg(target_os = "linux")]
+    {
+        if current_systemd_main_pid_unit().is_none() {
+            return;
+        }
+        let notify_sock = std::env::var("NOTIFY_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let watchdog_interval = std::env::var("WATCHDOG_USEC")
+            .ok()
+            .and_then(|v| compute_watchdog_interval(&v));
+        if notify_sock.is_none() || watchdog_interval.is_none() {
+            return;
+        }
+        let interval = watchdog_interval.unwrap();
+        notify_systemd_state("WATCHDOG=1");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        notify_systemd_state("WATCHDOG=1");
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &mut shutdown_rx;
+}
+
+pub fn is_running_under_linux_systemd() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        current_systemd_main_pid_unit().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SYSTEMD_HARDENING_DEFAULTS: &[(&str, &str)] = &[
+    ("MemoryAccounting", "MemoryAccounting=yes"),
+    ("MemoryHigh", "MemoryHigh=1G"),
+    ("MemoryMax", "MemoryMax=2G"),
+    ("TasksMax", "TasksMax=512"),
+    ("OOMPolicy", "OOMPolicy=continue"),
+];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_edge_owned_systemd_unit(unit_content: &str) -> bool {
+    let mut section = "";
+    for line in unit_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            if section.eq_ignore_ascii_case("[Unit]")
+                && k.eq_ignore_ascii_case("Description")
+                && (v == "IM.codes Edge Controlled Node" || v == "IM.codes Agent")
+            {
+                return true;
+            }
+            if section.eq_ignore_ascii_case("[Service]") && k.eq_ignore_ascii_case("ExecStart") {
+                if v.contains("imcodes-edge")
+                    || (v.contains("--headless")
+                        && v.contains("--credential")
+                        && v.contains("--state-dir"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inserts or updates `KillMode=process` and default cgroup memory/task hardening directives
+/// inside an existing IM.codes edge `[Service]` section without overwriting operator-customized
+/// hardening values.
+/// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
+    patch_systemd_unit_with_ownership(unit_content, false)
+}
+
+/// Hardens a systemd unit whose running `MainPID` was already verified to be this `imcodes-edge`
+/// process (`current_systemd_main_pid_unit()`), even when `ExecStart` or `Description` was
+/// customized by the operator (e.g. `/usr/local/libexec/edge-ctl`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn patch_verified_owned_systemd_unit(unit_content: &str) -> Option<String> {
+    patch_systemd_unit_with_ownership(unit_content, true)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -> Option<String> {
+    if !verified_owned && !is_edge_owned_systemd_unit(unit_content) {
+        return None;
+    }
+    let mut lines: Vec<String> = unit_content.lines().map(|l| l.to_string()).collect();
+    let mut in_service = false;
+    let mut service_seen = false;
+    let mut service_end_idx = None;
+    let mut kill_mode_idx = None;
+    let mut kill_mode_is_process = false;
+    let mut seen_hardening = [false; 5];
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_service {
+                service_end_idx = Some(idx);
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("[Service]") {
+                in_service = true;
+                service_seen = true;
+            }
+            continue;
+        }
+        if in_service {
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let k = key.trim();
+                if k.eq_ignore_ascii_case("KillMode") {
+                    kill_mode_idx = Some(idx);
+                    kill_mode_is_process = val.trim().eq_ignore_ascii_case("process");
+                } else {
+                    for (slot, (directive_key, _)) in SYSTEMD_HARDENING_DEFAULTS.iter().enumerate() {
+                        if k.eq_ignore_ascii_case(directive_key) {
+                            seen_hardening[slot] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !service_seen {
+        return None;
+    }
+
+    let missing_hardening: Vec<String> = SYSTEMD_HARDENING_DEFAULTS
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, (_, line))| (!seen_hardening[slot]).then(|| (*line).to_string()))
+        .collect();
+
+    if kill_mode_is_process && missing_hardening.is_empty() {
+        return None;
+    }
+
+    let mut insertions: Vec<String> = Vec::new();
+    if let Some(idx) = kill_mode_idx {
+        if !kill_mode_is_process {
+            lines[idx] = "KillMode=process".to_string();
+        }
+    } else {
+        insertions.push("KillMode=process".to_string());
+    }
+    insertions.extend(missing_hardening);
+
+    if !insertions.is_empty() {
+        let insert_at = service_end_idx.unwrap_or(lines.len());
+        let mut back = insert_at;
+        while back > 0 && lines[back - 1].trim().is_empty() {
+            back -= 1;
+        }
+        lines.splice(back..back, insertions);
+    }
+
+    let mut out = lines.join("\n");
+    if unit_content.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_systemd_unit_fragment_path(
+    unit_name: &str,
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> Result<PathBuf, String> {
+    let mut cmd = std::process::Command::new(systemctl_bin);
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(["show", "-p", "FragmentPath", "--value", unit_name])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("systemctl_show_fragment_path:{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "systemctl_show_fragment_path_failed:{}:{stderr}",
+            out.status
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() || raw == "/dev/null" {
+        return Err("missing_fragment_path".to_string());
+    }
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() {
+        return Err(format!("non_absolute_fragment_path:{raw}"));
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ensure_linux_systemd_unit_hardened_for_verified_unit(
+    unit_name: &str,
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> Result<bool, String> {
+    let path = resolve_systemd_unit_fragment_path(unit_name, is_user, systemctl_bin)?;
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("read_fragment_path:{}:{e}", path.display()))?;
+    let Some(updated) = patch_verified_owned_systemd_unit(&content) else {
+        return Ok(false);
+    };
+    crate::enrollment::atomic_write_bytes(&path, updated.as_bytes(), false)
+        .map_err(|e| format!("write_fragment_path:{}:{e}", path.display()))?;
+    run_systemctl_cmd(systemctl_bin, is_user, &["daemon-reload"])?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_systemd_kill_mode_process() {
+    let Some((unit_name, is_user)) = current_systemd_main_pid_unit() else {
+        return;
+    };
+    if let Err(reason) = ensure_linux_systemd_unit_hardened_for_verified_unit(
+        &unit_name,
+        is_user,
+        Path::new("systemctl"),
+    ) {
+        eprintln!(
+            "imcodes-edge: skipping runtime systemd hardening for {unit_name}: {reason}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn ensure_linux_systemd_kill_mode_process() {}
+
+pub fn render_macos_launch_daemon_plist(
+    bin_path: &Path,
+    credential_path: &Path,
+    state_dir: &Path,
+) -> String {
+    let bin = xml_escape(&bin_path.display().to_string());
+    let cred = xml_escape(&credential_path.display().to_string());
+    let state = xml_escape(&state_dir.display().to_string());
+    let stdout_log = xml_escape(&state_dir.join("edge-node.log").display().to_string());
+    let stderr_log = xml_escape(&state_dir.join("edge-node.err.log").display().to_string());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{SERVICE_MACOS_LABEL}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{bin}</string>\n\
+    <string>--headless</string>\n\
+    <string>--credential</string>\n\
+    <string>{cred}</string>\n\
+    <string>--state-dir</string>\n\
+    <string>{state}</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+  <key>KeepAlive</key>\n\
+  <true/>\n\
+  <key>StandardOutPath</key>\n\
+  <string>{stdout_log}</string>\n\
+  <key>StandardErrorPath</key>\n\
+  <string>{stderr_log}</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_windows_scheduled_task_xml(
+    bin_path: &Path,
+    credential_path: &Path,
+    state_dir: &Path,
+) -> String {
+    let bin = xml_escape(&bin_path.display().to_string());
+    let args = xml_escape(&format!(
+        "--headless --credential \"{}\" --state-dir \"{}\"",
+        credential_path.display(),
+        state_dir.display()
+    ));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <URI>\\{SERVICE_WINDOWS_TASK}</URI>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <BootTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </BootTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <RestartOnFailure>\r\n\
+      <Interval>PT1M</Interval>\r\n\
+      <Count>999</Count>\r\n\
+    </RestartOnFailure>\r\n\
+    <Enabled>true</Enabled>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{bin}</Command>\r\n\
+      <Arguments>{args}</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+#[allow(dead_code)]
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.push(0xFF);
+    out.push(0xFE);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE: &str = "health-watchdog-state.json";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_STALE_MS: u64 = 180_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_CONFIRM_MS: u64 = 45_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_RESUME_GAP_MS: u64 = 120_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS: i128 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum WatchdogHealthReason {
+    Healthy,
+    LeaseMissing,
+    LeaseInvalid,
+    LeaseFuture,
+    LeasePidMissing,
+    LeaseStale,
+}
+
+impl WatchdogHealthReason {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::LeaseMissing => "lease_missing",
+            Self::LeaseInvalid => "lease_invalid",
+            Self::LeaseFuture => "lease_future",
+            Self::LeasePidMissing => "lease_pid_missing",
+            Self::LeaseStale => "lease_stale",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MacosWatchdogResult {
+    pub healthy: bool,
+    pub restarted: bool,
+    pub reason: WatchdogHealthReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct WatchdogStateFile {
+    version: u32,
+    failure_since: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    reason: String,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum LeaseReading {
+    Missing,
+    Invalid,
+    Lease(LeaseRecord),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_lease_file(path: &Path) -> LeaseReading {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LeaseReading::Missing,
+        Err(_) => return LeaseReading::Invalid,
+    };
+    match serde_json::from_slice::<LeaseRecord>(&bytes) {
+        Ok(rec) if rec.version == 1 && rec.pid > 0 => LeaseReading::Lease(rec),
+        _ => LeaseReading::Invalid,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_watchdog_state(path: &Path) -> Option<WatchdogStateFile> {
+    let bytes = fs::read(path).ok()?;
+    let st = serde_json::from_slice::<WatchdogStateFile>(&bytes).ok()?;
+    if st.version == 1 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn unix_process_exists(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn unix_process_exists(_pid: u32) -> bool {
+    false
+}
+
+/// Evaluates `liveness-lease.json` and `health-lease.json` using the exact confirmation,
+/// clock-discontinuity, and stale thresholds of `src/node/health-lease.ts`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn evaluate_macos_health_watchdog_with<P, R>(
+    state_dir: &Path,
+    now_ms: u64,
+    stale_ms: u64,
+    confirm_ms: u64,
+    resume_gap_ms: u64,
+    mut process_exists: P,
+    mut restart_service: R,
+) -> Result<MacosWatchdogResult, String>
+where
+    P: FnMut(u32) -> bool,
+    R: FnMut() -> Result<(), String>,
+{
+    let state_path = state_dir.join(CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE);
+    let readings = [
+        read_lease_file(&state_dir.join(CONTROLLED_NODE_LIVENESS_LEASE_FILE)),
+        read_lease_file(&state_dir.join(CONTROLLED_NODE_HEALTH_LEASE_FILE)),
+    ];
+
+    struct Judged<'a> {
+        reading: &'a LeaseReading,
+        age_ms: i128,
+        pid_alive: bool,
+    }
+
+    let judged: Vec<Judged<'_>> = readings
+        .iter()
+        .map(|reading| match reading {
+            LeaseReading::Lease(lease) => Judged {
+                reading,
+                age_ms: i128::from(now_ms) - i128::from(lease.updated_at),
+                pid_alive: process_exists(lease.pid),
+            },
+            _ => Judged {
+                reading,
+                age_ms: i128::MAX,
+                pid_alive: false,
+            },
+        })
+        .collect();
+
+    if judged.iter().any(|entry| {
+        matches!(entry.reading, LeaseReading::Lease(_))
+            && entry.pid_alive
+            && entry.age_ms >= -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS
+            && entry.age_ms <= i128::from(stale_ms)
+    }) {
+        let _ = fs::remove_file(&state_path);
+        return Ok(MacosWatchdogResult {
+            healthy: true,
+            restarted: false,
+            reason: WatchdogHealthReason::Healthy,
+        });
+    }
+
+    let primary = judged
+        .iter()
+        .find(|e| matches!(e.reading, LeaseReading::Lease(_)))
+        .or_else(|| judged.iter().find(|e| matches!(e.reading, LeaseReading::Invalid)));
+
+    let mut reason = WatchdogHealthReason::LeaseMissing;
+    let mut pid_alive = false;
+    let mut observed_pid: Option<u32> = None;
+
+    if let Some(entry) = primary {
+        match entry.reading {
+            LeaseReading::Invalid => reason = WatchdogHealthReason::LeaseInvalid,
+            LeaseReading::Lease(lease) => {
+                pid_alive = entry.pid_alive;
+                observed_pid = Some(lease.pid);
+                if entry.age_ms < -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS {
+                    reason = WatchdogHealthReason::LeaseFuture;
+                } else if !entry.pid_alive {
+                    reason = WatchdogHealthReason::LeasePidMissing;
+                } else {
+                    reason = WatchdogHealthReason::LeaseStale;
+                }
+            }
+            LeaseReading::Missing => {}
+        }
+    }
+
+    let previous_state = read_watchdog_state(&state_path);
+    let mut failure_since = previous_state
+        .as_ref()
+        .map_or(now_ms, |prev| prev.failure_since.min(now_ms));
+
+    let stale_live_process =
+        reason == WatchdogHealthReason::LeaseStale && pid_alive && observed_pid.is_some();
+    let mut decisive_stale_process = false;
+    let mut clock_discontinuity = false;
+
+    if stale_live_process {
+        let obs_gap_ms = previous_state
+            .as_ref()
+            .and_then(|p| p.observed_at)
+            .map(|prev_obs| i128::from(now_ms) - i128::from(prev_obs));
+        clock_discontinuity = obs_gap_ms.is_some_and(|gap| {
+            gap < -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS || gap > i128::from(resume_gap_ms)
+        });
+        if clock_discontinuity {
+            failure_since = now_ms;
+        } else if let (Some(prev), Some(gap), Some(cur_pid)) =
+            (previous_state.as_ref(), obs_gap_ms, observed_pid)
+        {
+            if prev.reason == WatchdogHealthReason::LeaseStale.as_str()
+                && prev.pid == Some(cur_pid)
+                && gap >= i128::from(confirm_ms)
+            {
+                decisive_stale_process = true;
+            }
+        }
+    }
+
+    let should_restart = decisive_stale_process
+        || (!clock_discontinuity && now_ms.saturating_sub(failure_since) >= stale_ms);
+
+    let next_state = WatchdogStateFile {
+        version: 1,
+        failure_since,
+        observed_at: Some(now_ms),
+        pid: observed_pid,
+        reason: reason.as_str().to_string(),
+    };
+    atomic_write_compact_json(&state_path, &next_state)?;
+
+    if !should_restart {
+        return Ok(MacosWatchdogResult {
+            healthy: false,
+            restarted: false,
+            reason,
+        });
+    }
+
+    restart_service()?;
+    let _ = fs::remove_file(&state_path);
+    Ok(MacosWatchdogResult {
+        healthy: false,
+        restarted: true,
+        reason,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_macos_health_watchdog(state_dir: &Path) -> Result<MacosWatchdogResult, String> {
+    let target = format!("system/{SERVICE_MACOS_LABEL}");
+    evaluate_macos_health_watchdog_with(
+        state_dir,
+        now_epoch_ms(),
+        CONTROLLED_NODE_HEALTH_STALE_MS,
+        CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+        CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+        unix_process_exists,
+        || {
+            let output = std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|e| format!("launchctl_kickstart_exec:{e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!(
+                    "launchctl_kickstart_failed:{}:{stderr}",
+                    output.status
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(all(unix, target_os = "macos"), allow(dead_code))]
+fn run_systemctl_cmd(systemctl_bin: &Path, is_user: bool, args: &[&str]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(systemctl_bin);
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("systemctl_{}:{e}", args.join("_")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "systemctl_{}_failed:{}:{}",
+            args.join("_"),
+            output.status,
+            stderr
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SystemdUnitState {
+    enabled: bool,
+    active: bool,
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn query_systemd_unit_flag(
+    systemctl_bin: &Path,
+    is_user: bool,
+    subcommand: &str,
+    unit: &str,
+) -> Result<bool, String> {
+    let mut cmd = std::process::Command::new(systemctl_bin);
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args([subcommand, unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("systemctl_{subcommand}_{unit}:{e}"))?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let state = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    Ok(!matches!(
+        state.as_str(),
+        "disabled" | "masked" | "masked-runtime" | "inactive" | "failed" | "not-found"
+    ))
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn query_systemd_unit_state(
+    systemctl_bin: &Path,
+    is_user: bool,
+    unit: &str,
+) -> Result<SystemdUnitState, String> {
+    Ok(SystemdUnitState {
+        enabled: query_systemd_unit_flag(systemctl_bin, is_user, "is-enabled", unit)?,
+        active: query_systemd_unit_flag(systemctl_bin, is_user, "is-active", unit)?,
+    })
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn restore_systemd_unit_state(
+    systemctl_bin: &Path,
+    is_user: bool,
+    unit: &str,
+    target: SystemdUnitState,
+) -> Result<(), String> {
+    match (target.enabled, target.active) {
+        (true, true) => run_systemctl_cmd(systemctl_bin, is_user, &["enable", "--now", unit]),
+        (true, false) => {
+            if query_systemd_unit_flag(systemctl_bin, is_user, "is-active", unit)? {
+                run_systemctl_cmd(systemctl_bin, is_user, &["stop", unit])?;
+            }
+            run_systemctl_cmd(systemctl_bin, is_user, &["enable", unit])
+        }
+        (false, true) => {
+            if query_systemd_unit_flag(systemctl_bin, is_user, "is-enabled", unit)? {
+                run_systemctl_cmd(systemctl_bin, is_user, &["disable", unit])?;
+            }
+            run_systemctl_cmd(systemctl_bin, is_user, &["start", unit])
+        }
+        (false, false) => run_systemctl_cmd(systemctl_bin, is_user, &["disable", "--now", unit]),
+    }
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn fail_with_rollback(primary: String, rollback_errors: Vec<String>) -> String {
+    if rollback_errors.is_empty() {
+        primary
+    } else {
+        format!("{primary}; rollback_errors: {}", rollback_errors.join("; "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn rollback_linux_service_migration(
+    unit_path: &Path,
+    legacy_path: &Path,
+    prev_unit: Option<&[u8]>,
+    prev_new_state: SystemdUnitState,
+    new_activation_attempted: bool,
+    legacy_backup: Option<&[u8]>,
+    prev_legacy_state: Option<SystemdUnitState>,
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if new_activation_attempted && prev_unit.is_none() {
+        if let Err(e) =
+            restore_systemd_unit_state(systemctl_bin, is_user, SERVICE_LINUX_UNIT, prev_new_state)
+        {
+            errors.push(format!("rollback_new_state:{e}"));
+        }
+    }
+
+    match prev_unit {
+        Some(bytes) => {
+            if let Err(e) = fs::write(unit_path, bytes) {
+                errors.push(format!("restore_unit_file:{e}"));
+            }
+        }
+        None => {
+            if let Err(e) = fs::remove_file(unit_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("remove_unit_file:{e}"));
+                }
+            }
+        }
+    }
+
+    if let Some(legacy_bytes) = legacy_backup {
+        if let Err(e) = fs::write(legacy_path, legacy_bytes) {
+            errors.push(format!("restore_legacy_file:{e}"));
+        }
+    }
+
+    if let Err(e) = run_systemctl_cmd(systemctl_bin, is_user, &["daemon-reload"]) {
+        errors.push(format!("rollback_daemon_reload:{e}"));
+    }
+
+    if new_activation_attempted && prev_unit.is_some() {
+        if let Err(e) =
+            restore_systemd_unit_state(systemctl_bin, is_user, SERVICE_LINUX_UNIT, prev_new_state)
+        {
+            errors.push(format!("rollback_new_state:{e}"));
+        }
+    }
+
+    if let (Some(_), Some(legacy_state)) = (legacy_backup, prev_legacy_state) {
+        if let Err(e) = restore_systemd_unit_state(
+            systemctl_bin,
+            is_user,
+            LEGACY_SERVICE_LINUX_UNIT,
+            legacy_state,
+        ) {
+            errors.push(format!("rollback_legacy_state:{e}"));
+        }
+    }
+    errors
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn install_linux_service_unit_with(
+    cfg: &EdgeConfig,
+    bin_path: &Path,
+    service_dir_override: Option<&Path>,
+    register_with_os: bool,
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> Result<PathBuf, String> {
+    let dir = service_dir_override.map(PathBuf::from).unwrap_or_else(|| {
+        if !is_user {
+            PathBuf::from("/etc/systemd/system")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join(".config")
+                .join("systemd")
+                .join("user")
+        } else {
+            cfg.state_dir.clone()
+        }
+    });
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir_service:{e}"))?;
+    let unit_path = dir.join(SERVICE_LINUX_UNIT);
+    let legacy_path = dir.join(LEGACY_SERVICE_LINUX_UNIT);
+    let unit = render_linux_systemd_unit(bin_path, &cfg.credential_path, &cfg.state_dir);
+
+    if !register_with_os {
+        fs::write(&unit_path, &unit).map_err(|e| format!("write_systemd:{e}"))?;
+        return Ok(unit_path);
+    }
+
+    let prev_unit = fs::read(&unit_path).ok();
+    let legacy_backup = fs::read(&legacy_path).ok().filter(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        is_edge_owned_systemd_unit(&text)
+    });
+    let prev_new_state = if prev_unit.is_some() {
+        query_systemd_unit_state(systemctl_bin, is_user, SERVICE_LINUX_UNIT)?
+    } else {
+        SystemdUnitState::default()
+    };
+    let prev_legacy_state = if legacy_backup.is_some() {
+        Some(query_systemd_unit_state(
+            systemctl_bin,
+            is_user,
+            LEGACY_SERVICE_LINUX_UNIT,
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(legacy_state) = prev_legacy_state {
+        if let Err(e) = run_systemctl_cmd(
+            systemctl_bin,
+            is_user,
+            &["disable", "--now", LEGACY_SERVICE_LINUX_UNIT],
+        ) {
+            let mut rollback_errors = Vec::new();
+            if let Err(comp_err) = restore_systemd_unit_state(
+                systemctl_bin,
+                is_user,
+                LEGACY_SERVICE_LINUX_UNIT,
+                legacy_state,
+            ) {
+                rollback_errors.push(format!("rollback_legacy_state:{comp_err}"));
+            }
+            return Err(fail_with_rollback(e, rollback_errors));
+        }
+        if let Err(e) = fs::remove_file(&legacy_path) {
+            let mut rollback_errors = Vec::new();
+            if let Err(comp_err) = restore_systemd_unit_state(
+                systemctl_bin,
+                is_user,
+                LEGACY_SERVICE_LINUX_UNIT,
+                legacy_state,
+            ) {
+                rollback_errors.push(format!("rollback_legacy_state:{comp_err}"));
+            }
+            return Err(fail_with_rollback(
+                format!("remove_legacy_systemd:{e}"),
+                rollback_errors,
+            ));
+        }
+    }
+
+    if let Err(e) = fs::write(&unit_path, &unit) {
+        let rollback_errors = rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            prev_new_state,
+            false,
+            legacy_backup.as_deref(),
+            prev_legacy_state,
+            is_user,
+            systemctl_bin,
+        );
+        return Err(fail_with_rollback(
+            format!("write_systemd:{e}"),
+            rollback_errors,
+        ));
+    }
+
+    if let Err(e) = run_systemctl_cmd(systemctl_bin, is_user, &["daemon-reload"]) {
+        let rollback_errors = rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            prev_new_state,
+            false,
+            legacy_backup.as_deref(),
+            prev_legacy_state,
+            is_user,
+            systemctl_bin,
+        );
+        return Err(fail_with_rollback(e, rollback_errors));
+    }
+
+    if let Err(e) = run_systemctl_cmd(
+        systemctl_bin,
+        is_user,
+        &["enable", "--now", SERVICE_LINUX_UNIT],
+    ) {
+        let rollback_errors = rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            prev_new_state,
+            true,
+            legacy_backup.as_deref(),
+            prev_legacy_state,
+            is_user,
+            systemctl_bin,
+        );
+        return Err(fail_with_rollback(e, rollback_errors));
+    }
+
+    Ok(unit_path)
+}
+
+/// Writes the OS service definition to `service_dir` (or OS default if None). Does not execute
+/// privileged system reload commands when `register_with_os == false`.
+pub fn install_service_definition(
+    cfg: &EdgeConfig,
+    bin_path: &Path,
+    service_dir_override: Option<&Path>,
+    register_with_os: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let dir = service_dir_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.state_dir.clone());
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir_service:{e}"))?;
+        let xml_path = dir.join(format!("{SERVICE_WINDOWS_TASK}.xml"));
+        let xml = render_windows_scheduled_task_xml(bin_path, &cfg.credential_path, &cfg.state_dir);
+        fs::write(&xml_path, encode_utf16le_bom(&xml)).map_err(|e| format!("write_task_xml:{e}"))?;
+        if register_with_os {
+            let status = std::process::Command::new("schtasks")
+                .args([
+                    "/Create",
+                    "/TN",
+                    SERVICE_WINDOWS_TASK,
+                    "/XML",
+                    &xml_path.to_string_lossy(),
+                    "/F",
+                ])
+                .status()
+                .map_err(|e| format!("schtasks_create:{e}"))?;
+            if !status.success() {
+                return Err(format!("schtasks_failed:{}", status));
+            }
+            let _ = std::process::Command::new("schtasks")
+                .args(["/Run", "/TN", SERVICE_WINDOWS_TASK])
+                .status();
+        }
+        Ok(xml_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir = service_dir_override.map(PathBuf::from).unwrap_or_else(|| {
+            if crate::config::is_effective_root() {
+                PathBuf::from("/Library/LaunchDaemons")
+            } else if let Some(home) = std::env::var_os("HOME") {
+                PathBuf::from(home).join("Library").join("LaunchAgents")
+            } else {
+                cfg.state_dir.clone()
+            }
+        });
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir_service:{e}"))?;
+        let plist_path = dir.join(format!("{SERVICE_MACOS_LABEL}.plist"));
+        let plist = render_macos_launch_daemon_plist(bin_path, &cfg.credential_path, &cfg.state_dir);
+        fs::write(&plist_path, plist).map_err(|e| format!("write_plist:{e}"))?;
+        if register_with_os {
+            let _ = std::process::Command::new("launchctl")
+                .args(["load", "-w", &plist_path.to_string_lossy()])
+                .status();
+        }
+        Ok(plist_path)
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        install_linux_service_unit_with(
+            cfg,
+            bin_path,
+            service_dir_override,
+            register_with_os,
+            !crate::config::is_effective_root(),
+            Path::new("systemctl"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_credential_path;
+    use uuid::Uuid;
+
+    #[test]
+    fn renders_all_three_os_service_manifests_faithfully() {
+        let bin = PathBuf::from("/opt/imcodes/imcodes-edge");
+        let cred = PathBuf::from("/etc/imcodes/node/credential.json");
+        let state = PathBuf::from("/etc/imcodes/node");
+
+        let unit = render_linux_systemd_unit(&bin, &cred, &state);
+        assert!(unit.contains("Type=simple"));
+        assert!(unit.contains("WatchdogSec=180"));
+        assert!(unit.contains("NotifyAccess=all"));
+        assert!(unit.contains("ExecStart=/opt/imcodes/imcodes-edge --headless --credential /etc/imcodes/node/credential.json"));
+
+        let plist = render_macos_launch_daemon_plist(&bin, &cred, &state);
+        assert!(plist.contains(&format!("<string>{SERVICE_MACOS_LABEL}</string>")));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+
+        let xml = render_windows_scheduled_task_xml(
+            Path::new(r"C:\ProgramData\IM.codes\imcodes-edge.exe"),
+            Path::new(r"C:\ProgramData\IM.codes\node\credential.json"),
+            Path::new(r"C:\ProgramData\IM.codes\node"),
+        );
+        assert!(xml.contains(&format!("\\{SERVICE_WINDOWS_TASK}")));
+        let utf16 = encode_utf16le_bom(&xml);
+        assert_eq!(&utf16[0..2], &[0xFF, 0xFE]);
+    }
+
+    #[test]
+    fn writes_atomic_health_and_liveness_leases() {
+        let dir = std::env::temp_dir().join(format!("imcodes_lease_test_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        write_health_lease(&cfg).unwrap();
+        write_liveness_lease(&cfg).unwrap();
+        let h_raw = fs::read_to_string(cfg.health_lease_path()).unwrap();
+        let l_raw = fs::read_to_string(cfg.liveness_lease_path()).unwrap();
+        for raw in [&h_raw, &l_raw] {
+            assert!(raw.ends_with('\n'));
+            let trimmed = raw.trim_end_matches('\n');
+            assert!(!trimmed.contains('\n'), "lease must be single-line compact JSON: {raw}");
+            assert!(!trimmed.contains(": "), "lease must omit spaces after colons for legacy sed: {raw}");
+            assert!(trimmed.contains("\"version\":1"), "missing compact version: {raw}");
+            assert!(
+                trimmed.contains(&format!("\"pid\":{}", current_pid())),
+                "missing compact pid: {raw}"
+            );
+            assert!(trimmed.contains("\"updatedAt\":"), "missing compact updatedAt: {raw}");
+        }
+        #[cfg(unix)]
+        {
+            for path in [cfg.health_lease_path(), cfg.liveness_lease_path()] {
+                let p = path.to_string_lossy().to_string();
+                let pid_out = std::process::Command::new("sed")
+                    .args(["-n", r#"s/.*"pid":\([0-9][0-9]*\).*/\1/p"#, &p])
+                    .output()
+                    .unwrap();
+                assert!(pid_out.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&pid_out.stdout).trim(),
+                    current_pid().to_string()
+                );
+                let at_out = std::process::Command::new("sed")
+                    .args(["-n", r#"s/.*"updatedAt":\([0-9][0-9]*\).*/\1/p"#, &p])
+                    .output()
+                    .unwrap();
+                assert!(at_out.status.success());
+                assert!(!String::from_utf8_lossy(&at_out.stdout).trim().is_empty());
+            }
+        }
+        let h: serde_json::Value = serde_json::from_str(&h_raw).unwrap();
+        let l: serde_json::Value = serde_json::from_str(&l_raw).unwrap();
+        assert_eq!(h["version"], 1);
+        assert_eq!(l["version"], 1);
+        assert_eq!(h["pid"], current_pid());
+        assert_eq!(l["pid"], current_pid());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_systemd_unit_includes_kill_mode_process_and_patches_legacy_units() {
+        assert_eq!(SERVICE_LINUX_UNIT, "edge-ctl.service");
+        assert_eq!(LEGACY_SERVICE_LINUX_UNIT, "imcodes-node.service");
+        let unit = render_linux_systemd_unit(
+            Path::new("/usr/local/bin/imcodes-edge"),
+            Path::new("/var/lib/imcodes/credential.json"),
+            Path::new("/var/lib/imcodes"),
+        );
+        assert!(unit.contains("Description=IM.codes Agent\n"));
+        assert!(unit.contains("KillMode=process\n"));
+        assert!(unit.contains("MemoryAccounting=yes\n"));
+        assert!(unit.contains("MemoryHigh=1G\n"));
+        assert!(unit.contains("MemoryMax=2G\n"));
+        assert!(unit.contains("TasksMax=512\n"));
+        assert!(unit.contains("OOMPolicy=continue\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&unit).is_none());
+
+        let legacy = "[Unit]\nDescription=IM.codes Edge Controlled Node\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nRestart=always\nWatchdogSec=180\nNotifyAccess=all\n\n[Install]\nWantedBy=multi-user.target\n";
+        let patched = patch_systemd_unit_kill_mode_process(legacy).expect("legacy unit patched");
+        assert!(patched.contains("KillMode=process\n"));
+        assert!(patched.contains("MemoryAccounting=yes\n"));
+        assert!(patched.contains("MemoryHigh=1G\n"));
+        assert!(patched.contains("MemoryMax=2G\n"));
+        assert!(patched.contains("TasksMax=512\n"));
+        assert!(patched.contains("OOMPolicy=continue\n"));
+        assert!(patched.contains("\n[Install]\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&patched).is_none());
+
+        // Preserves operator-customized hardening overrides on Description=IM.codes Agent units
+        let customized = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nKillMode=process\nMemoryMax=4G\nTasksMax=1024\n\n[Install]\nWantedBy=multi-user.target\n";
+        let patched_custom =
+            patch_systemd_unit_kill_mode_process(customized).expect("missing hardening directives appended");
+        assert!(patched_custom.contains("MemoryMax=4G\n"));
+        assert!(patched_custom.contains("TasksMax=1024\n"));
+        assert!(!patched_custom.contains("MemoryMax=2G\n"));
+        assert!(!patched_custom.contains("TasksMax=512\n"));
+        assert!(patched_custom.contains("MemoryAccounting=yes\n"));
+        assert!(patched_custom.contains("MemoryHigh=1G\n"));
+        assert!(patched_custom.contains("OOMPolicy=continue\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&patched_custom).is_none());
+
+        assert!(is_edge_owned_systemd_unit(legacy));
+        assert!(is_edge_owned_systemd_unit(customized));
+        let unrelated = "[Unit]\nDescription=Other\n[Service]\nExecStart=/bin/true\n";
+        assert!(!is_edge_owned_systemd_unit(unrelated));
+        assert!(patch_systemd_unit_kill_mode_process(unrelated).is_none());
+    }
+
+    #[test]
+    fn watchdog_interval_uses_half_and_clamps_bounds() {
+        assert_eq!(compute_watchdog_interval("0"), None);
+        assert_eq!(compute_watchdog_interval("bad"), None);
+        assert_eq!(
+            compute_watchdog_interval("180000000"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            compute_watchdog_interval("30000000"),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            compute_watchdog_interval("500000"),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sd_notify_sends_ready_and_watchdog_over_unix_datagram() {
+        use std::os::unix::net::UnixDatagram;
+        let _dir_guard = crate::remote_desktop::ipc::ShortUdsTestDir::new(16);
+        let dir = _dir_guard.path();
+        let sock_path = dir.join("notify.sock");
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let sock_str = sock_path.to_string_lossy().to_string();
+        send_systemd_notify_to(&sock_str, "READY=1").unwrap();
+        send_systemd_notify_to(&sock_str, "WATCHDOG=1").unwrap();
+
+        let mut buf = [0u8; 64];
+        let n1 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"READY=1");
+        let n2 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"WATCHDOG=1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_parser_extracts_leaf_service_and_scope() {
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/system.slice/edge-ctl.service\n"),
+            Some(("edge-ctl.service".to_string(), false))
+        );
+        assert_eq!(
+            parse_systemd_unit_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/imcodes-node.service\n"
+            ),
+            Some(("imcodes-node.service".to_string(), true))
+        );
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            None
+        );
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[test]
+    fn install_service_definition_writes_edge_ctl_unit_without_touching_os_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("imcodes_svc_install_{}", Uuid::new_v4()));
+        let svc_dir = dir.join("systemd");
+        fs::create_dir_all(&svc_dir).unwrap();
+        let legacy_path = svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&legacy_path, "[Unit]\nDescription=IM.codes Edge Controlled Node\n").unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(PathBuf::from("/usr/local/bin/imcodes-edge")),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let installed = install_service_definition(
+            &cfg,
+            Path::new("/usr/local/bin/imcodes-edge"),
+            Some(&svc_dir),
+            false,
+        )
+        .unwrap();
+        assert_eq!(installed, svc_dir.join("edge-ctl.service"));
+        let content = fs::read_to_string(&installed).unwrap();
+        assert!(content.contains("Description=IM.codes Agent\n"));
+        assert!(content.contains("MemoryMax=2G\n"));
+        // register_with_os=false must not invoke systemctl or remove legacy units
+        assert!(legacy_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_stateful_mock_systemctl(
+        dir: &Path,
+        log_path: &Path,
+        state_dir: &Path,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(state_dir).unwrap();
+        let script = dir.join("mock-systemctl");
+        let body = format!(
+            "#!/bin/sh
+printf '%s\\n' \"$*\" >> \"{log}\"
+STATE_DIR=\"{state}\"
+if [ \"${{1:-}}\" = \"--user\" ]; then
+  shift
+fi
+CMD=\"${{1:-}}\"
+shift || true
+
+check_fail() {{
+  if [ -f \"$STATE_DIR/fail.$1\" ]; then
+    echo \"simulated failure on $1\" >&2
+    return 1
+  fi
+  return 0
+}}
+
+case \"$CMD\" in
+  daemon-reload)
+    check_fail \"daemon-reload\" || exit 1
+    exit 0
+    ;;
+  show)
+    unit=\"\"
+    for arg in \"$@\"; do
+      unit=\"$arg\"
+    done
+    if [ -f \"$STATE_DIR/$unit.fragment\" ]; then
+      cat \"$STATE_DIR/$unit.fragment\"
+    fi
+    exit 0
+    ;;
+  is-enabled)
+    unit=\"$1\"
+    if [ -f \"$STATE_DIR/$unit.enabled\" ]; then
+      echo \"enabled\"
+      exit 0
+    fi
+    echo \"disabled\"
+    exit 1
+    ;;
+  is-active)
+    unit=\"$1\"
+    if [ -f \"$STATE_DIR/$unit.active\" ]; then
+      echo \"active\"
+      exit 0
+    fi
+    echo \"inactive\"
+    exit 3
+    ;;
+  disable)
+    now=0
+    if [ \"${{1:-}}\" = \"--now\" ]; then
+      now=1
+      shift
+    fi
+    unit=\"$1\"
+    check_fail \"disable:$unit\" || exit 1
+    rm -f \"$STATE_DIR/$unit.enabled\"
+    if [ \"$now\" -eq 1 ]; then
+      check_fail \"stop:$unit\" || exit 1
+      rm -f \"$STATE_DIR/$unit.active\"
+    fi
+    exit 0
+    ;;
+  stop)
+    unit=\"$1\"
+    check_fail \"stop:$unit\" || exit 1
+    rm -f \"$STATE_DIR/$unit.active\"
+    exit 0
+    ;;
+  enable)
+    now=0
+    if [ \"${{1:-}}\" = \"--now\" ]; then
+      now=1
+      shift
+    fi
+    unit=\"$1\"
+    check_fail \"enable:$unit\" || exit 1
+    : > \"$STATE_DIR/$unit.enabled\"
+    if [ \"$now\" -eq 1 ]; then
+      check_fail \"start:$unit\" || exit 1
+      : > \"$STATE_DIR/$unit.active\"
+    fi
+    exit 0
+    ;;
+  start)
+    unit=\"$1\"
+    check_fail \"start:$unit\" || exit 1
+    : > \"$STATE_DIR/$unit.active\"
+    exit 0
+    ;;
+esac
+exit 0
+",
+            log = log_path.display(),
+            state = state_dir.display(),
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_unit_detection_excludes_nodejs_controlled_node_and_accepts_custom_rust_paths() {
+        let nodejs_unit = "[Unit]\nDescription=IM.codes controlled node\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/var/lib/imcodes-node/imcodes-node\nRestart=on-failure\n";
+        assert!(!is_edge_owned_systemd_unit(nodejs_unit));
+        assert!(patch_systemd_unit_kill_mode_process(nodejs_unit).is_none());
+
+        let custom_rust_unit = "[Unit]\nDescription=Custom Agent Label\n\n[Service]\nExecStart=/opt/custom/my-agent --headless --credential /c --state-dir /s\n";
+        assert!(is_edge_owned_systemd_unit(custom_rust_unit));
+        assert!(patch_systemd_unit_kill_mode_process(custom_rust_unit).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_verified_owned_systemd_unit_hardens_custom_exec_start_and_description() {
+        let custom_unit = "[Unit]\nDescription=Custom Edge Ctl Service\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/libexec/edge-ctl --config /var/lib/edge-ctl/config.json\nMemoryMax=4G\n\n[Install]\nWantedBy=multi-user.target\n";
+        // Strict unverified patcher keeps unrelated/unknown units untouched.
+        assert!(patch_systemd_unit_kill_mode_process(custom_unit).is_none());
+
+        // MainPID-verified runtime helper resolves systemd's actual FragmentPath (even outside
+        // /etc/systemd/system or XDG dirs), hardens custom ExecStart/Description, & reloads.
+        let dir = std::env::temp_dir().join(format!("imcodes_verified_unit_{}", Uuid::new_v4()));
+        let non_default_dir = dir.join("usr/lib/systemd/system");
+        fs::create_dir_all(&non_default_dir).unwrap();
+        let unit_file = non_default_dir.join("custom-edge-ctl.service");
+        fs::write(&unit_file, custom_unit).unwrap();
+
+        let state_dir = dir.join("ctl_state");
+        let log = dir.join("ctl.log");
+        let ctl = write_stateful_mock_systemctl(&dir, &log, &state_dir);
+        fs::write(
+            state_dir.join("custom-edge-ctl.service.fragment"),
+            format!("{}\n", unit_file.display()),
+        )
+        .unwrap();
+
+        assert!(ensure_linux_systemd_unit_hardened_for_verified_unit(
+            "custom-edge-ctl.service",
+            false,
+            &ctl,
+        )
+        .unwrap());
+        let hardened = fs::read_to_string(&unit_file).unwrap();
+        assert!(hardened.contains("KillMode=process\n"));
+        assert!(hardened.contains("MemoryAccounting=yes\n"));
+        assert!(hardened.contains("MemoryHigh=1G\n"));
+        assert!(hardened.contains("MemoryMax=4G\n"));
+        assert!(!hardened.contains("MemoryMax=2G\n"));
+        assert!(hardened.contains("TasksMax=512\n"));
+        assert!(hardened.contains("OOMPolicy=continue\n"));
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert!(log_text.contains("show -p FragmentPath --value custom-edge-ctl.service"));
+        assert!(log_text.contains("daemon-reload"));
+
+        // Idempotent second call returns Ok(false) without another reload.
+        let reload_count_before = log_text.matches("daemon-reload").count();
+        assert!(!ensure_linux_systemd_unit_hardened_for_verified_unit(
+            "custom-edge-ctl.service",
+            false,
+            &ctl,
+        )
+        .unwrap());
+        assert_eq!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .matches("daemon-reload")
+                .count(),
+            reload_count_before
+        );
+
+        // Missing FragmentPath fails with an explicit skip reason rather than mutating guessed paths.
+        let skip_err = ensure_linux_systemd_unit_hardened_for_verified_unit(
+            "missing-fragment.service",
+            true,
+            &ctl,
+        )
+        .unwrap_err();
+        assert_eq!(skip_err, "missing_fragment_path");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_migration_registers_edge_ctl_preserves_nodejs_and_rolls_back_on_failure() {
+        let dir = std::env::temp_dir().join(format!("imcodes_mig_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(PathBuf::from("/opt/imcodes/imcodes-edge")),
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        // 1. Existing legacy Node.js imcodes-node.service MUST be preserved untouched.
+        let node_svc_dir = dir.join("node_svc");
+        fs::create_dir_all(&node_svc_dir).unwrap();
+        let node_legacy_path = node_svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        let node_legacy_body = "[Unit]\nDescription=IM.codes controlled node\n\n[Service]\nExecStart=/var/lib/imcodes-node/imcodes-node\n";
+        fs::write(&node_legacy_path, node_legacy_body).unwrap();
+        let node_log = dir.join("node.log");
+        let node_state = dir.join("node_state");
+        let node_ctl = write_stateful_mock_systemctl(&dir, &node_log, &node_state);
+        fs::write(node_state.join("imcodes-node.service.enabled"), "").unwrap();
+        fs::write(node_state.join("imcodes-node.service.active"), "").unwrap();
+        let res_node = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&node_svc_dir),
+            true,
+            false,
+            &node_ctl,
+        )
+        .unwrap();
+        assert_eq!(res_node, node_svc_dir.join("edge-ctl.service"));
+        assert_eq!(fs::read_to_string(&node_legacy_path).unwrap(), node_legacy_body);
+        assert!(node_state.join("imcodes-node.service.enabled").exists());
+        assert!(node_state.join("imcodes-node.service.active").exists());
+        assert!(node_state.join("edge-ctl.service.enabled").exists());
+        assert!(node_state.join("edge-ctl.service.active").exists());
+        let calls_node = fs::read_to_string(&node_log).unwrap();
+        assert!(!calls_node.contains("imcodes-node.service"));
+        assert!(calls_node.contains("enable --now edge-ctl.service"));
+
+        // 2. Existing legacy Rust imcodes-node.service migrates cleanly to edge-ctl.service.
+        let rust_svc_dir = dir.join("rust_svc");
+        fs::create_dir_all(&rust_svc_dir).unwrap();
+        let rust_legacy_path = rust_svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        let rust_legacy_body = "[Unit]\nDescription=IM.codes Edge Controlled Node\n\n[Service]\nExecStart=/opt/custom/agent --headless --credential /c --state-dir /s\n";
+        fs::write(&rust_legacy_path, rust_legacy_body).unwrap();
+        let rust_log = dir.join("rust.log");
+        let rust_state = dir.join("rust_state");
+        let rust_ctl = write_stateful_mock_systemctl(&dir, &rust_log, &rust_state);
+        fs::write(rust_state.join("imcodes-node.service.enabled"), "").unwrap();
+        fs::write(rust_state.join("imcodes-node.service.active"), "").unwrap();
+        install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&rust_svc_dir),
+            true,
+            true,
+            &rust_ctl,
+        )
+        .unwrap();
+        assert!(!rust_legacy_path.exists());
+        assert!(rust_svc_dir.join("edge-ctl.service").exists());
+        assert!(!rust_state.join("imcodes-node.service.enabled").exists());
+        assert!(!rust_state.join("imcodes-node.service.active").exists());
+        assert!(rust_state.join("edge-ctl.service.enabled").exists());
+        assert!(rust_state.join("edge-ctl.service.active").exists());
+        let calls_raw = fs::read_to_string(&rust_log).unwrap();
+        assert!(calls_raw.contains("--user disable --now imcodes-node.service"));
+        assert!(calls_raw.contains("--user daemon-reload"));
+        assert!(calls_raw.contains("--user enable --now edge-ctl.service"));
+
+        // 3. Partial failure during `disable --now imcodes-node.service` (disable succeeds, stop fails)
+        //    MUST compensate by re-enabling legacy unit and NOT deleting it or starting edge-ctl.service.
+        let fail_dis_dir = dir.join("fail_disable");
+        fs::create_dir_all(&fail_dis_dir).unwrap();
+        let fail_dis_legacy = fail_dis_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&fail_dis_legacy, rust_legacy_body).unwrap();
+        let fail_dis_log = dir.join("fail_dis.log");
+        let fail_dis_state = dir.join("fail_dis_state");
+        let fail_dis_ctl = write_stateful_mock_systemctl(&dir, &fail_dis_log, &fail_dis_state);
+        fs::write(fail_dis_state.join("imcodes-node.service.enabled"), "").unwrap();
+        fs::write(fail_dis_state.join("imcodes-node.service.active"), "").unwrap();
+        fs::write(fail_dis_state.join("fail.stop:imcodes-node.service"), "").unwrap();
+        let err_dis = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&fail_dis_dir),
+            true,
+            false,
+            &fail_dis_ctl,
+        )
+        .unwrap_err();
+        assert!(err_dis.contains("systemctl_disable_--now_imcodes-node.service_failed"));
+        assert!(fail_dis_legacy.exists());
+        assert!(!fail_dis_dir.join("edge-ctl.service").exists());
+        assert!(fail_dis_state.join("imcodes-node.service.enabled").exists());
+        assert!(fail_dis_state.join("imcodes-node.service.active").exists());
+        assert!(!fail_dis_state.join("edge-ctl.service.enabled").exists());
+        assert!(!fail_dis_state.join("edge-ctl.service.active").exists());
+
+        // 4. Partial failure during `enable --now edge-ctl.service` (enable succeeds, start fails)
+        //    MUST undo edge-ctl enable symlink AND restore legacy unit to its exact prior state (enabled=true, active=false).
+        let fail_en_dir = dir.join("fail_enable");
+        fs::create_dir_all(&fail_en_dir).unwrap();
+        let fail_en_legacy = fail_en_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&fail_en_legacy, rust_legacy_body).unwrap();
+        let fail_en_log = dir.join("fail_en.log");
+        let fail_en_state = dir.join("fail_en_state");
+        let fail_en_ctl = write_stateful_mock_systemctl(&dir, &fail_en_log, &fail_en_state);
+        fs::write(fail_en_state.join("imcodes-node.service.enabled"), "").unwrap();
+        fs::write(fail_en_state.join("fail.start:edge-ctl.service"), "").unwrap();
+        let err_en = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&fail_en_dir),
+            true,
+            false,
+            &fail_en_ctl,
+        )
+        .unwrap_err();
+        assert!(err_en.contains("systemctl_enable_--now_edge-ctl.service_failed"));
+        assert!(!fail_en_dir.join("edge-ctl.service").exists());
+        assert!(!fail_en_state.join("edge-ctl.service.enabled").exists());
+        assert!(!fail_en_state.join("edge-ctl.service.active").exists());
+        assert_eq!(fs::read_to_string(&fail_en_legacy).unwrap(), rust_legacy_body);
+        assert!(fail_en_state.join("imcodes-node.service.enabled").exists());
+        assert!(!fail_en_state.join("imcodes-node.service.active").exists());
+        let rollback_calls = fs::read_to_string(&fail_en_log).unwrap();
+        assert!(rollback_calls.contains("disable --now edge-ctl.service"));
+        assert!(rollback_calls.contains("enable imcodes-node.service"));
+
+        // 5. Rollback compensation failures MUST be surfaced, never swallowed.
+        let fail_rb_dir = dir.join("fail_rollback");
+        fs::create_dir_all(&fail_rb_dir).unwrap();
+        fs::write(fail_rb_dir.join(LEGACY_SERVICE_LINUX_UNIT), rust_legacy_body).unwrap();
+        let fail_rb_log = dir.join("fail_rb.log");
+        let fail_rb_state = dir.join("fail_rb_state");
+        let fail_rb_ctl = write_stateful_mock_systemctl(&dir, &fail_rb_log, &fail_rb_state);
+        fs::write(fail_rb_state.join("imcodes-node.service.enabled"), "").unwrap();
+        fs::write(fail_rb_state.join("imcodes-node.service.active"), "").unwrap();
+        fs::write(fail_rb_state.join("fail.start:edge-ctl.service"), "").unwrap();
+        fs::write(fail_rb_state.join("fail.enable:imcodes-node.service"), "").unwrap();
+        let err_rb = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&fail_rb_dir),
+            true,
+            false,
+            &fail_rb_ctl,
+        )
+        .unwrap_err();
+        assert!(err_rb.contains("systemctl_enable_--now_edge-ctl.service_failed"));
+        assert!(err_rb.contains("rollback_errors:"));
+        assert!(err_rb.contains("rollback_legacy_state:"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_health_watchdog_respects_liveness_grace_sleep_jump_and_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_edge_wd_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let liveness_path = dir.join(CONTROLLED_NODE_LIVENESS_LEASE_FILE);
+        let health_path = dir.join(CONTROLLED_NODE_HEALTH_LEASE_FILE);
+        let state_path = dir.join(CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE);
+
+        // 1. Fresh liveness-lease with dead/absent health-lease -> healthy + clears watchdog state
+        atomic_write_compact_json(&state_path, &serde_json::json!({ "version": 1, "failureSince": 1000, "reason": "lease_missing" })).unwrap();
+        atomic_write_compact_json(
+            &liveness_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 4242,
+                updated_at: 1_000_000,
+            },
+        )
+        .unwrap();
+        let mut restarts = 0usize;
+        let r1 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_030_000,
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r1,
+            MacosWatchdogResult {
+                healthy: true,
+                restarted: false,
+                reason: WatchdogHealthReason::Healthy,
+            }
+        );
+        assert_eq!(restarts, 0);
+        assert!(!state_path.exists());
+
+        // 2. Live stale PID: first check starts grace window, < confirm_ms keeps waiting, >= confirm_ms restarts
+        atomic_write_compact_json(
+            &liveness_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 4242,
+                updated_at: 1_000_000,
+            },
+        )
+        .unwrap();
+        let r2 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_200_000, // age 200_000 > 180_000 stale
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r2,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: false,
+                reason: WatchdogHealthReason::LeaseStale,
+            }
+        );
+        assert_eq!(restarts, 0);
+        assert!(state_path.exists());
+
+        // Sleep/wake clock jump (> 120_000ms gap since previous observation) resets failure_since instead of restarting
+        let r3 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_350_000, // obs_gap = 150_000 > 120_000
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!r3.restarted);
+        assert_eq!(restarts, 0);
+
+        // Next poll after confirm window (50_000ms >= 45_000ms) with normal gap triggers restart & deletes state
+        let r4 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_400_000, // obs_gap = 50_000 (45_000 <= 50_000 <= 120_000)
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r4,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: true,
+                reason: WatchdogHealthReason::LeaseStale,
+            }
+        );
+        assert_eq!(restarts, 1);
+        assert!(!state_path.exists());
+
+        // 3. Health-lease fallback + future timestamp grace
+        let _ = fs::remove_file(&liveness_path);
+        atomic_write_compact_json(
+            &health_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 5151,
+                updated_at: 2_000_000,
+            },
+        )
+        .unwrap();
+        let r5 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_900_000, // age = -100_000 < -60_000 => lease_future
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 5151,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r5,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: false,
+                reason: WatchdogHealthReason::LeaseFuture,
+            }
+        );
+        assert_eq!(restarts, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

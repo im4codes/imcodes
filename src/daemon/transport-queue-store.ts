@@ -1,4 +1,10 @@
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import {
+  buildTargetMachinePreamble,
+  extractTargetMachineNodeIdFromPreamble,
+  extractTargetMachinePreamble,
+} from '../../shared/machine-reference.js';
+import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { matchTaskPairNudgeTarget, TASK_PAIR_NUDGE_ID_PREFIX } from '../../shared/task-pair.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -23,8 +29,11 @@ import {
 } from '../../shared/transport-queue-types.js';
 import { transportQueueStaleThresholdMs } from '../../shared/transport-queue-types.js';
 import { buildQueueProjectionEntry } from '../../shared/transport-queue-privacy.js';
+import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
+const AUTHORITY_ISSUE_SEQ_FIELD = 'authorityIssueSeq' as const;
 import { resolveTransportConversationKey } from '../agent/transport-resume-opts.js';
 import { getSession } from '../store/session-store.js';
+import { finalizeSqliteLegacyScrub } from '../store/sqlite-secure-scrub.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 
@@ -43,6 +52,8 @@ const QUEUE_CANCELLATION_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 /** How long an accepted session.send commandId is remembered across restarts. */
 export const SESSION_COMMAND_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_COMMAND_LEDGER_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+/** How long provider deliveryId -> provider messageId bindings are kept for restart dedup. */
+export const PROVIDER_DELIVERY_MESSAGE_ID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Number of durable sweeps allowed before an ownerless queue is terminally dropped. */
 export const MAX_ORPHAN_QUEUE_RESTORE_ATTEMPTS = 3;
@@ -113,6 +124,7 @@ export interface EnqueueTransportQueueEntryInput {
   activityGeneration?: number | string;
   replacesClientMessageId?: string;
   privateMaterialJson?: string;
+  authorityIssueSeq?: number;
   supervisionReference?: QueueSupervisionReference;
 }
 
@@ -284,11 +296,30 @@ function parseStoredEntry(row: Record<string, unknown>): QueueStoredEntry {
   };
 }
 
+interface RamQueueAuthorities {
+  ownerMachineAuthority?: string;
+  sharedMachineAuthority?: string;
+  authorityIssueSeq?: number;
+}
+
+export interface ProviderDeliveryMessageIdBindingInput {
+  sessionName?: string;
+  providerId: string;
+  providerSessionId: string;
+  deliveryId: string;
+}
+
 export class TransportQueueStore {
   private readonly db: DatabaseSyncInstance;
   private readonly ownsDb: boolean;
   private closed = false;
   private lastSessionCommandPruneAt = 0;
+  private lastProviderDeliveryPruneAt = 0;
+  /**
+   * Both owner and participant machine authority JWTs stay strictly in daemon RAM
+   * (never persisted to SQLite). Keyed by session + message id + normalized recipient identity.
+   */
+  private readonly memoryAuthorities = new Map<string, RamQueueAuthorities>();
 
   constructor(options: TransportQueueStoreOptions = {}) {
     if (options.database) {
@@ -307,6 +338,7 @@ export class TransportQueueStore {
   }
 
   close(): void {
+    this.memoryAuthorities.clear();
     if (this.ownsDb && !this.closed) this.db.close();
     this.closed = true;
   }
@@ -315,7 +347,9 @@ export class TransportQueueStore {
     const boundedBusyTimeout = Math.max(0, Math.min(60_000, Math.floor(busyTimeoutMs)));
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = ${boundedBusyTimeout};
+      PRAGMA secure_delete = ON;
 
       CREATE TABLE IF NOT EXISTS queue_meta (
         session_name TEXT PRIMARY KEY,
@@ -420,10 +454,201 @@ export class TransportQueueStore {
       );
       CREATE INDEX IF NOT EXISTS idx_session_command_ledger_created_at
         ON session_command_ledger (created_at);
+
+      CREATE TABLE IF NOT EXISTS queue_security_migrations (
+        name TEXT PRIMARY KEY,
+        completed_at INTEGER NOT NULL
+      );
+
+      -- Durable mapping from stable outbound deliveryId -> provider-specific messageId
+      -- (for providers whose wire messageID embeds monotonic timestamps rather than fixed hashes).
+      CREATE TABLE IF NOT EXISTS provider_delivery_message_ids (
+        provider_id TEXT NOT NULL,
+        provider_session_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (provider_id, provider_session_id, delivery_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_provider_delivery_message_ids_updated_at
+        ON provider_delivery_message_ids (updated_at);
     `);
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
     this.migrateDeliveryConversationColumn();
+    this.migrateCronDispatchLedgerColumns();
+    this.scrubPersistedAuthorities();
+  }
+
+  private isFileBackedDb(): boolean {
+    const rows = this.db.prepare('PRAGMA database_list').all() as Array<{ name?: string; file?: string }>;
+    const main = rows.find((r) => r.name === 'main');
+    return typeof main?.file === 'string' && main.file.trim().length > 0;
+  }
+
+  private authorityKey(
+    sessionName: string,
+    clientMessageId: string,
+    recipient: QueueRecipientIdentity | null | undefined,
+  ): string {
+    return `${sessionName}\u0000${clientMessageId}\u0000${recipient?.sessionInstanceId ?? ''}\u0000${recipient?.runtimeEpoch ?? ''}`;
+  }
+
+  private applyAdoptedPrivateMemoryActions(
+    sessionName: string,
+    recipient: QueueRecipientIdentity,
+    actions: {
+      deletedLegacyPrivateIds: ReadonlySet<string>;
+      migratedLegacyPrivateIds: ReadonlySet<string>;
+      rotatedSameInstancePrivateIds: ReadonlySet<string>;
+    },
+  ): void {
+    for (const clientMessageId of actions.deletedLegacyPrivateIds) {
+      // Clear ONLY the deleted legacy (null/null) authority entry; same-instance rotated rows retain theirs.
+      this.memoryAuthorities.delete(this.authorityKey(sessionName, clientMessageId, null));
+    }
+    if (actions.migratedLegacyPrivateIds.size > 0) {
+      this.migrateMemoryAuthorities(sessionName, recipient, {
+        clientMessageIds: actions.migratedLegacyPrivateIds,
+        matchLegacy: true,
+      });
+    }
+    if (actions.rotatedSameInstancePrivateIds.size > 0) {
+      this.migrateMemoryAuthorities(sessionName, recipient, {
+        clientMessageIds: actions.rotatedSameInstancePrivateIds,
+        matchSameInstanceDifferentEpoch: true,
+      });
+    }
+  }
+
+  scrubAllMemoryAuthorities(): void {
+    this.memoryAuthorities.clear();
+  }
+
+  private clearMemoryAuthorities(sessionName: string, clientMessageId?: string): void {
+    const prefix = clientMessageId
+      ? `${sessionName}\u0000${clientMessageId}\u0000`
+      : `${sessionName}\u0000`;
+    for (const key of this.memoryAuthorities.keys()) {
+      if (key.startsWith(prefix)) this.memoryAuthorities.delete(key);
+    }
+  }
+
+  private migrateMemoryAuthorities(
+    sessionName: string,
+    toRecipient: QueueRecipientIdentity,
+    options: {
+      fromRecipient?: QueueRecipientIdentity | null;
+      clientMessageIds?: ReadonlySet<string>;
+      matchLegacy?: boolean;
+      matchSameInstanceDifferentEpoch?: boolean;
+    } = {},
+  ): void {
+    const prefix = `${sessionName}\u0000`;
+    const updates: Array<{ oldKey: string; newKey: string; value: RamQueueAuthorities }> = [];
+    for (const [key, value] of this.memoryAuthorities.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      const parts = key.slice(prefix.length).split('\u0000');
+      if (parts.length < 3) continue;
+      const clientMessageId = parts[0]!;
+      const inst = parts[1]!;
+      const epoch = parts.slice(2).join('\u0000');
+      if (options.clientMessageIds && !options.clientMessageIds.has(clientMessageId)) continue;
+      const exactFromMatch = options.fromRecipient !== undefined
+        && inst === (options.fromRecipient?.sessionInstanceId ?? '')
+        && epoch === (options.fromRecipient?.runtimeEpoch ?? '');
+      const legacyMatch = options.matchLegacy === true && inst === '' && epoch === '';
+      const sameInstEpochMatch = options.matchSameInstanceDifferentEpoch === true
+        && inst === toRecipient.sessionInstanceId
+        && epoch !== ''
+        && epoch !== toRecipient.runtimeEpoch;
+      if (!exactFromMatch && !legacyMatch && !sameInstEpochMatch) continue;
+      const newKey = this.authorityKey(sessionName, clientMessageId, toRecipient);
+      if (newKey !== key) updates.push({ oldKey: key, newKey, value });
+    }
+    for (const item of updates) {
+      this.memoryAuthorities.delete(item.oldKey);
+      this.memoryAuthorities.set(item.newKey, item.value);
+    }
+  }
+
+  private extractAuthoritiesForRam(
+    materialJson: string,
+    extraAuthorityIssueSeq?: number,
+  ): { sanitizedJson: string; authorities?: RamQueueAuthorities } {
+    try {
+      const parsed = JSON.parse(materialJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && (OWNER_MACHINE_AUTHORITY_FIELD in parsed
+          || SHARED_MACHINE_AUTHORITY_FIELD in parsed
+          || AUTHORITY_ISSUE_SEQ_FIELD in parsed
+          || (typeof extraAuthorityIssueSeq === 'number' && Number.isFinite(extraAuthorityIssueSeq)))) {
+        const authorities: RamQueueAuthorities = {};
+        const rawOwner = parsed[OWNER_MACHINE_AUTHORITY_FIELD];
+        if (typeof rawOwner === 'string' && rawOwner.trim()) {
+          authorities.ownerMachineAuthority = rawOwner.trim();
+        }
+        const rawShared = parsed[SHARED_MACHINE_AUTHORITY_FIELD];
+        if (typeof rawShared === 'string' && rawShared.trim()) {
+          authorities.sharedMachineAuthority = rawShared.trim();
+        }
+        const rawSeq = typeof extraAuthorityIssueSeq === 'number' && Number.isFinite(extraAuthorityIssueSeq)
+          ? extraAuthorityIssueSeq
+          : (typeof parsed[AUTHORITY_ISSUE_SEQ_FIELD] === 'number' && Number.isFinite(parsed[AUTHORITY_ISSUE_SEQ_FIELD])
+              ? parsed[AUTHORITY_ISSUE_SEQ_FIELD]
+              : undefined);
+        const hasToken = Boolean(authorities.ownerMachineAuthority || authorities.sharedMachineAuthority);
+        if (hasToken && rawSeq !== undefined) {
+          authorities.authorityIssueSeq = rawSeq;
+        }
+        delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
+        delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
+        delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+        return { sanitizedJson: JSON.stringify(parsed), ...(hasToken ? { authorities } : {}) };
+      }
+    } catch {
+      // Leave unparseable payloads untouched.
+    }
+    return { sanitizedJson: materialJson };
+  }
+
+  private scrubPersistedAuthorities(): void {
+    const scrubKey = 'authority_ram_only_scrub_v1';
+    const done = Boolean(this.db.prepare('SELECT 1 FROM queue_security_migrations WHERE name = ?').get(scrubKey));
+    const rows = this.db.prepare(`
+      SELECT session_name AS sessionName, client_message_id AS clientMessageId, material_json AS materialJson
+      FROM queue_private_material
+      WHERE material_json LIKE ? OR material_json LIKE ?
+    `).all(`%${OWNER_MACHINE_AUTHORITY_FIELD}%`, `%${SHARED_MACHINE_AUTHORITY_FIELD}%`) as Array<{
+      sessionName: string;
+      clientMessageId: string;
+      materialJson: string;
+    }>;
+    let scrubbedCount = 0;
+    for (const row of rows) {
+      const extracted = this.extractAuthoritiesForRam(row.materialJson);
+      if (extracted.sanitizedJson !== row.materialJson) {
+        const res = this.db.prepare(`
+          UPDATE queue_private_material SET material_json = ?
+          WHERE session_name = ? AND client_message_id = ?
+        `).run(extracted.sanitizedJson, row.sessionName, row.clientMessageId);
+        scrubbedCount += Number(res.changes ?? 0);
+      }
+    }
+    finalizeSqliteLegacyScrub({
+      db: this.db,
+      isFileBacked: this.isFileBackedDb(),
+      scrubbedRows: scrubbedCount,
+      alreadyCompleted: done,
+      markCompleted: () => {
+        this.db.prepare(`
+          INSERT OR REPLACE INTO queue_security_migrations (name, completed_at) VALUES (?, ?)
+        `).run(scrubKey, Date.now());
+      },
+      clearCompleted: () => {
+        this.db.prepare('DELETE FROM queue_security_migrations WHERE name = ?').run(scrubKey);
+      },
+    });
   }
 
   /** Atomically accept one server cron occurrence; retries are no-ops. */
@@ -432,11 +657,81 @@ export class TransportQueueStore {
     const executionId = executionIdInput.trim();
     if (!jobId || !executionId) return true;
     const result = this.db.prepare(`
-      INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at)
-      VALUES (?, ?, ?)
+      INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at, state, detail, updated_at)
+      VALUES (?, ?, ?, 'accepted', NULL, ?)
       ON CONFLICT (job_id, execution_id) DO NOTHING
-    `).run(jobId, executionId, now);
+    `).run(jobId, executionId, now, now);
     return Number(result.changes ?? 0) === 1;
+  }
+
+  /** Inspect durable ledger status (`accepted` | `delivered` | `failed`) for duplicate/recovery probes. */
+  getCronDispatchRecord(
+    jobIdInput: string,
+    executionIdInput: string,
+  ): { state: 'accepted' | 'delivered' | 'failed'; detail: string | null } | null {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return null;
+    const row = this.db.prepare(
+      'SELECT state, detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+    ).get(jobId, executionId) as { state?: unknown; detail?: unknown } | undefined;
+    if (!row) return null;
+    const rawState = typeof row.state === 'string' ? row.state : 'accepted';
+    const state = rawState === 'delivered' || rawState === 'failed' ? rawState : 'accepted';
+    return {
+      state,
+      detail: typeof row.detail === 'string' ? row.detail : null,
+    };
+  }
+
+  /** Mark an accepted cron execution as actually delivered to its target session/workflow. */
+  markCronDispatchDelivered(
+    jobIdInput: string,
+    executionIdInput: string,
+    detail?: string | null,
+    now = Date.now(),
+  ): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare(`
+      UPDATE cron_dispatch_ledger
+         SET state = 'delivered',
+             detail = COALESCE(?, detail),
+             updated_at = ?
+       WHERE job_id = ? AND execution_id = ?
+    `).run(detail ?? null, now, jobId, executionId);
+  }
+
+  /** Mark an un-delivered cron execution as permanently failed (never clobbering an already-delivered row). */
+  markCronDispatchFailed(
+    jobIdInput: string,
+    executionIdInput: string,
+    detail?: string | null,
+    now = Date.now(),
+  ): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare(`
+      UPDATE cron_dispatch_ledger
+         SET state = 'failed',
+             detail = COALESCE(?, detail),
+             updated_at = ?
+       WHERE job_id = ? AND execution_id = ? AND state = 'accepted'
+    `).run(detail ?? null, now, jobId, executionId);
+  }
+
+  /**
+   * Release an unexecuted dispatch claim when skipped before any side effect
+   * (e.g. `onlyWhenIdle` -> `skipped_busy`), so a server-initiated retry with the same
+   * executionId can execute once the target becomes idle. Never removes a delivered row.
+   */
+  releaseCronDispatch(jobIdInput: string, executionIdInput: string): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare("DELETE FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ? AND state = 'accepted'").run(jobId, executionId);
   }
 
   /**
@@ -464,6 +759,48 @@ export class TransportQueueStore {
   }
 
   /**
+   * Look up a durably bound provider wire messageId for a stable deliveryId.
+   * Leading `sessionName` lets the incognito store proxy route private sessions to `:memory:`.
+   */
+  readProviderDeliveryMessageId(input: ProviderDeliveryMessageIdBindingInput): string | null {
+    const providerId = input.providerId.trim();
+    const providerSessionId = input.providerSessionId.trim();
+    const deliveryId = input.deliveryId.trim();
+    if (!providerId || !providerSessionId || !deliveryId) return null;
+    const row = this.db.prepare(`
+      SELECT message_id AS messageId
+      FROM provider_delivery_message_ids
+      WHERE provider_id = ? AND provider_session_id = ? AND delivery_id = ?
+      LIMIT 1
+    `).get(providerId, providerSessionId, deliveryId) as { messageId?: unknown } | undefined;
+    return typeof row?.messageId === 'string' && row.messageId.trim() ? row.messageId.trim() : null;
+  }
+
+  /** Persist a binding from `(providerId, providerSessionId, deliveryId)` to wire `messageId`. */
+  writeProviderDeliveryMessageId(
+    input: ProviderDeliveryMessageIdBindingInput & { messageId: string; now?: number },
+  ): void {
+    const providerId = input.providerId.trim();
+    const providerSessionId = input.providerSessionId.trim();
+    const deliveryId = input.deliveryId.trim();
+    const messageId = input.messageId.trim();
+    if (!providerId || !providerSessionId || !deliveryId || !messageId) return;
+    const now = input.now ?? Date.now();
+    if (now - this.lastProviderDeliveryPruneAt >= SESSION_COMMAND_LEDGER_PRUNE_INTERVAL_MS) {
+      this.lastProviderDeliveryPruneAt = now;
+      this.db.prepare('DELETE FROM provider_delivery_message_ids WHERE updated_at < ?')
+        .run(now - PROVIDER_DELIVERY_MESSAGE_ID_TTL_MS);
+    }
+    this.db.prepare(`
+      INSERT INTO provider_delivery_message_ids (provider_id, provider_session_id, delivery_id, message_id, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (provider_id, provider_session_id, delivery_id) DO UPDATE SET
+        message_id = excluded.message_id,
+        updated_at = excluded.updated_at
+    `).run(providerId, providerSessionId, deliveryId, messageId, now);
+  }
+
+  /**
    * Tombstones written before conversation stamping carry NULL: proof that a
    * message was delivered, never proof of WHICH provider conversation holds it.
    */
@@ -471,6 +808,20 @@ export class TransportQueueStore {
     const columns = this.db.prepare('PRAGMA table_info(queue_delivery_tombstones)').all() as { name?: unknown }[];
     if (!columns.some((column) => String(column.name ?? '') === 'provider_conversation_key')) {
       this.db.exec('ALTER TABLE queue_delivery_tombstones ADD COLUMN provider_conversation_key TEXT');
+    }
+  }
+
+  private migrateCronDispatchLedgerColumns(): void {
+    const columns = this.db.prepare('PRAGMA table_info(cron_dispatch_ledger)').all() as { name?: unknown }[];
+    const names = new Set(columns.map((column) => String(column.name ?? '')));
+    if (!names.has('state')) {
+      this.db.exec("ALTER TABLE cron_dispatch_ledger ADD COLUMN state TEXT NOT NULL DEFAULT 'accepted'");
+    }
+    if (!names.has('detail')) {
+      this.db.exec('ALTER TABLE cron_dispatch_ledger ADD COLUMN detail TEXT');
+    }
+    if (!names.has('updated_at')) {
+      this.db.exec('ALTER TABLE cron_dispatch_ledger ADD COLUMN updated_at INTEGER');
     }
   }
 
@@ -568,6 +919,7 @@ export class TransportQueueStore {
   }
 
   private deleteSessionQueueStateRows(sessionName: string): Omit<DiscardTransportQueueStateResult, 'rebound'> {
+    this.clearMemoryAuthorities(sessionName);
     return {
       queueEntries: Number(this.db.prepare('DELETE FROM queue_entries WHERE session_name = ?').run(sessionName).changes ?? 0),
       privateMaterials: Number(this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ?').run(sessionName).changes ?? 0),
@@ -770,19 +1122,28 @@ export class TransportQueueStore {
         recipient?.sessionInstanceId ?? null,
         recipient?.runtimeEpoch ?? null,
       );
+      let extractedAuthorities: RamQueueAuthorities | undefined;
       if (input.privateMaterialJson !== undefined) {
+        const extracted = this.extractAuthoritiesForRam(input.privateMaterialJson, input.authorityIssueSeq);
+        extractedAuthorities = extracted.authorities;
         this.db.prepare(`
           INSERT OR REPLACE INTO queue_private_material (
             session_name, client_message_id, material_json, updated_at,
             recipient_session_instance_id, recipient_runtime_epoch
           ) VALUES (?, ?, ?, ?, ?, ?)
         `).run(
-          sessionName, clientMessageId, input.privateMaterialJson, now,
+          sessionName, clientMessageId, extracted.sanitizedJson, now,
           recipient?.sessionInstanceId ?? null, recipient?.runtimeEpoch ?? null,
         );
       }
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      if (evictClientMessageId) this.clearMemoryAuthorities(sessionName, evictClientMessageId);
+      if (input.privateMaterialJson !== undefined) {
+        const ramKey = this.authorityKey(sessionName, clientMessageId, recipient);
+        if (extractedAuthorities) this.memoryAuthorities.set(ramKey, extractedAuthorities);
+        else this.memoryAuthorities.delete(ramKey);
+      }
       return {
         queueSnapshot: this.readSnapshot(sessionName, 'enqueue', version),
         ...(evictClientMessageId ? { dropSnapshot: this.readSnapshot(sessionName, 'drop', { ...version, dropReason: 'capacity_evicted' }) } : {}),
@@ -939,7 +1300,7 @@ export class TransportQueueStore {
      * Freshly computed dispatch material for the NEW text. Absent ⇒ the edit
      * references no alias and the entry is delivered verbatim.
      */
-    replacement?: { providerText?: string; aliasAudit?: unknown },
+    replacement?: { providerText?: string; aliasAudit?: unknown; targetMachineNodeId?: string; messagePreamble?: string },
   ): QueueSnapshot {
     const sessionName = normalizeSessionName(sessionNameInput);
     const clientMessageId = requireNonEmpty(clientMessageIdInput.trim(), 'clientMessageId');
@@ -977,7 +1338,7 @@ export class TransportQueueStore {
     clientMessageId: string,
     text: string,
     now: number,
-    replacement?: { providerText?: string; aliasAudit?: unknown },
+    replacement?: { providerText?: string; aliasAudit?: unknown; targetMachineNodeId?: string; messagePreamble?: string },
   ): void {
     const row = this.db.prepare(`
       SELECT material_json AS materialJson
@@ -995,15 +1356,29 @@ export class TransportQueueStore {
       this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, clientMessageId);
       return;
     }
+    const existingPreamble = typeof parsed.messagePreamble === 'string' ? parsed.messagePreamble : undefined;
+    const existingRawNodeId = typeof parsed.targetMachineNodeId === 'string' ? parsed.targetMachineNodeId.trim() : '';
+    const existingTargetNodeId = (isControlledNodeId(existingRawNodeId) ? existingRawNodeId : undefined)
+      ?? extractTargetMachineNodeIdFromPreamble(existingPreamble);
+    const existingTargetPreamble = extractTargetMachinePreamble(existingPreamble);
+
     // Always drop the previous expansion first: it belongs to the old text, and
     // a restart before re-delivery must never rehydrate that secret. Anything
-    // written back below was computed from the NEW text.
+    // written back below was computed from the NEW text or preserved target.
     delete parsed.providerText;
     delete parsed.messagePreamble;
     delete parsed.aliasAudit;
+    delete parsed.targetMachineNodeId;
+    this.stripRamAuthorityFields(parsed);
     parsed.text = text;
     if (replacement?.providerText != null) parsed.providerText = replacement.providerText;
     if (replacement?.aliasAudit) parsed.aliasAudit = replacement.aliasAudit;
+    const nextTargetNodeId = replacement?.targetMachineNodeId ?? existingTargetNodeId;
+    const nextTargetPreamble = extractTargetMachinePreamble(replacement?.messagePreamble)
+      ?? existingTargetPreamble
+      ?? (nextTargetNodeId ? buildTargetMachinePreamble({ nodeId: nextTargetNodeId }) : undefined);
+    if (nextTargetNodeId) parsed.targetMachineNodeId = nextTargetNodeId;
+    if (nextTargetPreamble) parsed.messagePreamble = nextTargetPreamble;
     // This row was selected above, so update it in place. SQLite REPLACE is a
     // delete+insert and would reset its recipient columns to NULL, splitting an
     // otherwise owner-bound queue and making the fail-closed projection hide
@@ -1119,27 +1494,58 @@ export class TransportQueueStore {
   ): string | undefined {
     const sessionName = normalizeSessionName(sessionNameInput);
     const clientMessageId = requireNonEmpty(clientMessageIdInput.trim(), 'clientMessageId');
-    const gate = this.recipientPredicate(normalizeQueueRecipient(recipient));
+    const normalizedRecipient = normalizeQueueRecipient(recipient);
+    const gate = this.recipientPredicate(normalizedRecipient);
     const row = this.db.prepare(`
       SELECT material_json AS materialJson
       FROM queue_private_material
       WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}
     `).get(sessionName, clientMessageId, ...gate.params) as { materialJson?: string } | undefined;
-    return readString(row?.materialJson);
+    const raw = readString(row?.materialJson);
+    if (!raw) return undefined;
+    const ramAuthorities = this.memoryAuthorities.get(this.authorityKey(sessionName, clientMessageId, normalizedRecipient));
+    if (!ramAuthorities) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (ramAuthorities.ownerMachineAuthority) parsed[OWNER_MACHINE_AUTHORITY_FIELD] = ramAuthorities.ownerMachineAuthority;
+        if (ramAuthorities.sharedMachineAuthority) parsed[SHARED_MACHINE_AUTHORITY_FIELD] = ramAuthorities.sharedMachineAuthority;
+        if (typeof ramAuthorities.authorityIssueSeq === 'number') {
+          parsed[AUTHORITY_ISSUE_SEQ_FIELD] = ramAuthorities.authorityIssueSeq;
+        }
+        return JSON.stringify(parsed);
+      }
+    } catch {
+      // Ignore corrupt material JSON.
+    }
+    return raw;
   }
 
-  /** Projection-only policy change after a definitive native refusal. */
-  markAppendFallback(
-    sessionName: string, clientMessageId: string, reason: TransportAppendFallbackReason,
-    recipient: QueueRecipientIdentity | null = null,
+  private stripRamAuthorityFields(parsed: Record<string, unknown>): void {
+    delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
+    delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
+    delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+  }
+
+  private updatePrivateDispatchPolicy(
+    sessionName: string,
+    clientMessageId: string,
+    recipient: QueueRecipientIdentity | null,
+    mutate: (parsed: Record<string, unknown>) => boolean,
   ): void {
     const gate = this.recipientPredicate(normalizeQueueRecipient(recipient));
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const material = this.readPrivateDispatchMaterial(sessionName, clientMessageId, recipient);
+      const row = this.db.prepare(`
+        SELECT material_json AS materialJson
+        FROM queue_private_material
+        WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}
+      `).get(sessionName, clientMessageId, ...gate.params) as { materialJson?: string } | undefined;
+      const material = readString(row?.materialJson);
       const parsed = material ? JSON.parse(material) as Record<string, unknown> : undefined;
-      if (parsed && parsed.appendFallbackReason !== reason) {
-        parsed.appendFallbackReason = reason;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && mutate(parsed)) {
+        // Defense in depth: RAM-only authority JWTs and sequence counters must never reach SQLite disk.
+        this.stripRamAuthorityFields(parsed);
         this.db.prepare(`UPDATE queue_private_material SET material_json = ? WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}`)
           .run(JSON.stringify(parsed), sessionName, clientMessageId, ...gate.params);
         this.bumpVersion(sessionName);
@@ -1149,6 +1555,39 @@ export class TransportQueueStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /** Projection-only policy change after a definitive native refusal. */
+  markAppendFallback(
+    sessionName: string, clientMessageId: string, reason: TransportAppendFallbackReason,
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      if (parsed.appendFallbackReason === reason) return false;
+      parsed.appendFallbackReason = reason;
+      return true;
+    });
+  }
+
+  /**
+   * Downgrade a queued entry in place to ordinary FIFO after an active-turn
+   * interactive question blocks its append boundary, preserving its id,
+   * ordinal position, authorities, and deduplication tombstones.
+   */
+  markAskQuestionDeferred(
+    sessionName: string,
+    clientMessageId: string,
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      if (parsed.askQuestionBlocked === true && parsed.deliveryMode === undefined && parsed.activeTurnDeliveryKind === undefined) {
+        return false;
+      }
+      parsed.askQuestionBlocked = true;
+      delete parsed.deliveryMode;
+      delete parsed.activeTurnDeliveryKind;
+      return true;
+    });
   }
 
   /**
@@ -1272,6 +1711,7 @@ export class TransportQueueStore {
       }
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      for (const id of finalized) this.clearMemoryAuthorities(sessionName, id);
       const deliveryFacts = finalized.map((clientMessageId): QueueDeliveryFact => ({
         type: 'transport.queue.delivery',
         sessionName,
@@ -1568,6 +2008,7 @@ export class TransportQueueStore {
       this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, clientMessageId);
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      this.clearMemoryAuthorities(sessionName, clientMessageId);
       return this.readSnapshot(sessionName, 'delete', version);
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1697,6 +2138,7 @@ export class TransportQueueStore {
         .run(sessionName, clientMessageId, ...gate.params);
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      this.clearMemoryAuthorities(sessionName, clientMessageId);
       return this.readSnapshot(sessionName, 'drop', { ...version, dropReason });
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1753,6 +2195,7 @@ export class TransportQueueStore {
       );
 
       let removed = 0;
+      const removedIds: string[] = [];
       for (const row of candidates) {
         const clientMessageId = readString(row.clientMessageId);
         const commandId = readString(row.commandId);
@@ -1772,12 +2215,14 @@ export class TransportQueueStore {
         const changes = Number(deleteEntry.run(sessionName, clientMessageId).changes ?? 0);
         if (changes > 0) {
           deletePrivateMaterial.run(sessionName, clientMessageId);
+          removedIds.push(clientMessageId);
           removed += changes;
         }
       }
 
       const version = removed > 0 ? this.bumpVersion(sessionName, now) : undefined;
       this.db.exec('COMMIT');
+      for (const id of removedIds) this.clearMemoryAuthorities(sessionName, id);
       return {
         removed,
         snapshot: version
@@ -1868,6 +2313,7 @@ export class TransportQueueStore {
       `).run(sessionName, clientMessageId, now, caller?.sessionInstanceId ?? null, caller?.runtimeEpoch ?? null);
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      this.clearMemoryAuthorities(sessionName, clientMessageId);
       return { status: 'accepted', snapshot: this.readSnapshot(sessionName, 'cancel', { ...version, dropReason: 'user_cleared' }) };
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -2003,6 +2449,9 @@ export class TransportQueueStore {
 
       let migrated = 0;
       let purged = 0;
+      const deletedLegacyPrivateIds = new Set<string>();
+      const migratedLegacyPrivateIds = new Set<string>();
+      const rotatedSameInstancePrivateIds = new Set<string>();
       for (const message of recoverableMessages) {
         const stale = Number(message.oldestAt) < sessionCreatedAt;
         for (const table of tables) {
@@ -2033,9 +2482,19 @@ export class TransportQueueStore {
             recipient.sessionInstanceId,
             recipient.runtimeEpoch,
           );
-          if (stale) purged += Number(legacyResult.changes ?? 0);
-          else migrated += Number(legacyResult.changes ?? 0);
-          migrated += Number(rotated.changes ?? 0);
+          const legacyChanges = Number(legacyResult.changes ?? 0);
+          const rotatedChanges = Number(rotated.changes ?? 0);
+          if (stale) purged += legacyChanges;
+          else migrated += legacyChanges;
+          migrated += rotatedChanges;
+
+          if (table.name === 'queue_private_material') {
+            if (stale && legacyChanges > 0) deletedLegacyPrivateIds.add(message.clientMessageId);
+            else if (!stale && legacyChanges > 0) migratedLegacyPrivateIds.add(message.clientMessageId);
+            if (rotatedChanges > 0) rotatedSameInstancePrivateIds.add(message.clientMessageId);
+          } else if (table.name === 'queue_entries' && stale && legacyChanges > 0) {
+            deletedLegacyPrivateIds.add(message.clientMessageId);
+          }
         }
       }
 
@@ -2056,6 +2515,11 @@ export class TransportQueueStore {
           `).run(Date.now(), sessionName);
         }
         this.db.exec('COMMIT');
+        this.applyAdoptedPrivateMemoryActions(sessionName, recipient, {
+          deletedLegacyPrivateIds,
+          migratedLegacyPrivateIds,
+          rotatedSameInstancePrivateIds,
+        });
         return { status: 'pending', migrated, ...(purged > 0 ? { purged } : {}) };
       }
 
@@ -2074,6 +2538,11 @@ export class TransportQueueStore {
         `).run(Date.now(), sessionName);
       }
       this.db.exec('COMMIT');
+      this.applyAdoptedPrivateMemoryActions(sessionName, recipient, {
+        deletedLegacyPrivateIds,
+        migratedLegacyPrivateIds,
+        rotatedSameInstancePrivateIds,
+      });
       return {
         status: !metaIsCaller || migrated > 0 || purged > 0 ? 'adopted' : 'already_bound',
         migrated,
@@ -2168,6 +2637,10 @@ export class TransportQueueStore {
           AND recipient_runtime_epoch IS NULL
       `).run(recipient.sessionInstanceId, recipient.runtimeEpoch, now, sessionName);
       this.db.exec('COMMIT');
+      this.migrateMemoryAuthorities(sessionName, recipient, {
+        clientMessageIds: new Set(expected),
+        matchLegacy: true,
+      });
       return true;
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -2250,6 +2723,7 @@ export class TransportQueueStore {
         WHERE session_name = ? AND recipient_session_instance_id = ? AND recipient_runtime_epoch = ?
       `).run(next.sessionInstanceId, next.runtimeEpoch, now, sessionName, previous.sessionInstanceId, previous.runtimeEpoch);
       this.db.exec('COMMIT');
+      this.migrateMemoryAuthorities(sessionName, next, { fromRecipient: previous });
       return true;
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -2376,6 +2850,7 @@ export class TransportQueueStore {
       this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ?').run(sessionName);
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
+      this.clearMemoryAuthorities(sessionName);
       return this.readSnapshot(sessionName, 'drop_all', { ...version, dropReason });
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -2419,6 +2894,7 @@ export class TransportQueueStore {
           updated_at = excluded.updated_at
       `).run(sessionName, queueEpoch, queueAuthorityId, now);
       this.db.exec('COMMIT');
+      this.clearMemoryAuthorities(sessionName);
       return this.readSnapshot(sessionName, 'reset', {
         ...this.ensureMeta(sessionName, now),
         resetReason,
@@ -2667,6 +3143,11 @@ export function getTransportQueueStore(): TransportQueueStore {
     },
   });
   return routedStore;
+}
+
+export function scrubLoadedTransportQueueMemoryAuthorities(): void {
+  singleton?.scrubAllMemoryAuthorities();
+  privateStore?.scrubAllMemoryAuthorities();
 }
 
 export function resetTransportQueueStoreForTests(): void {

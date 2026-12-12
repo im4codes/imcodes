@@ -1234,7 +1234,7 @@ describe('Watch routes', () => {
     await expect(res.json()).resolves.toEqual({ error: 'timeline_timeout' });
   });
 
-  it('POST /api/server/:id/session/send keeps commandId passthrough', async () => {
+  it('POST /api/server/:id/session/send keeps commandId passthrough and stamps the authenticated userId', async () => {
     const app = await buildTestApp();
     const res = await app.request('/api/server/srv-1/session/send', {
       method: 'POST',
@@ -1244,12 +1244,14 @@ describe('Watch routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get(IMCODES_POD_HEADER)).toBe('pod-a');
-    expect(mockSendToDaemon).toHaveBeenCalledWith(JSON.stringify({
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(mockSendToDaemon.mock.calls[0]?.[0]))).toEqual({
       type: 'session.send',
       sessionName: 'deck_proj_brain',
       text: 'hello',
       commandId: 'cmd-1',
-    }));
+      userId: 'user-1',
+    });
   });
 
   it('live send/history routes expose the same pod identity header', async () => {

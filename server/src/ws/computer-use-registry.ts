@@ -56,7 +56,7 @@ export function cancelPendingComputerUse(correlationId: string): boolean {
   return true;
 }
 
-export function abandonComputerUsePriorGenerations(targetServerId: string, keepGeneration: number): number {
+function abandonComputerUse(targetServerId: string, keepGeneration?: number): number {
   let abandoned = 0;
   for (const [id, entry] of pending) {
     if (entry.targetServerId === targetServerId && entry.generation !== keepGeneration) {
@@ -67,4 +67,13 @@ export function abandonComputerUsePriorGenerations(targetServerId: string, keepG
     }
   }
   return abandoned;
+}
+
+export function abandonComputerUsePriorGenerations(targetServerId: string, keepGeneration: number): number {
+  return abandonComputerUse(targetServerId, keepGeneration);
+}
+
+/** Abandon every already-dispatched request when the owner's execution switch goes off. */
+export function abandonAllComputerUseForTarget(targetServerId: string): number {
+  return abandonComputerUse(targetServerId);
 }

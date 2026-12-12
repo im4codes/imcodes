@@ -40,6 +40,7 @@ export const DAEMON_USER_NOTICE_CODE = {
   TRANSPORT_RECOVERING: 'transport_recovering',
   TRANSPORT_AUTO_RESTART_FAILED: 'transport_auto_restart_failed',
   TRANSPORT_RESTORE_UNBOUND: 'transport_restore_unbound',
+  AGY_RESUME_UNAVAILABLE: 'agy_resume_unavailable',
   QUEUED_MESSAGES_EXPIRED: 'queued_messages_expired',
   STALE_DELEGATION_MESSAGES_EXPIRED: 'stale_delegation_messages_expired',
   QUEUED_MESSAGES_FAILED: 'queued_messages_failed',
@@ -64,6 +65,7 @@ export const DAEMON_USER_NOTICE_CODE = {
   COMPACT_FAILED: 'compact_failed',
   SESSION_INLINE_ERROR: 'session_inline_error',
   TURN_STOPPED_FOR_QUEUE: 'turn_stopped_for_queue',
+  WELCOME_OPENCODE_FREE_MODEL: 'welcome_opencode_free_model',
 } as const;
 
 export type DaemonUserNoticeCode = typeof DAEMON_USER_NOTICE_CODE[keyof typeof DAEMON_USER_NOTICE_CODE];
@@ -109,6 +111,7 @@ export const DAEMON_USER_NOTICE_PARAM_KEYS: Readonly<Partial<Record<DaemonUserNo
   [DAEMON_USER_NOTICE_CODE.MESSAGE_SEND_FAILED]: ['detail'],
   [DAEMON_USER_NOTICE_CODE.COMPACT_FAILED]: ['detail'],
   [DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR]: ['detail'],
+  [DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL]: ['model'],
 };
 
 const MAX_PARAM_LENGTH = 80;
@@ -229,6 +232,8 @@ export function formatDaemonUserNoticeEnglish(
       return 'Automatic provider restart failed. Restart the session manually to recover.';
     case DAEMON_USER_NOTICE_CODE.TRANSPORT_RESTORE_UNBOUND:
       return "This session can't be restored automatically (there is no durable provider conversation to resume). Your message stays queued; relaunch the session to deliver it.";
+    case DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE:
+      return 'This Antigravity session cannot auto-resume (no saved native conversation id). Use /handoff or Start over to start a new conversation.';
     case DAEMON_USER_NOTICE_CODE.QUEUED_MESSAGES_EXPIRED:
       return `${numberParam(params, 'count')} queued message(s) expired after ${numberParam(params, 'minutes')} minutes. Send them again.`;
     case DAEMON_USER_NOTICE_CODE.STALE_DELEGATION_MESSAGES_EXPIRED:
@@ -277,6 +282,8 @@ export function formatDaemonUserNoticeEnglish(
       return 'The session reported an error.';
     case DAEMON_USER_NOTICE_CODE.TURN_STOPPED_FOR_QUEUE:
       return 'Stopped previous turn — sending queued message(s).';
+    case DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL:
+      return `Using free starter model (${stringParam(params, 'model')}, third-party service; inputs may be used to improve models) — avoid sensitive code; purchase OpenCode credits/plan at https://opencode.ai or switch to your own SDK/model below anytime.`;
   }
 }
 

@@ -1,5 +1,5 @@
 import { listMachineDirectories } from './api/machines.js';
-import { ApiError } from './api.js';
+import { ApiError, resolveExplicitTargetAccountScope } from './api.js';
 import type { FsListDirOptions, ServerMessage, WsClient } from './ws-client.js';
 
 type MessageListener = (message: ServerMessage) => void;
@@ -19,7 +19,10 @@ export class MachineDirectoryWsAdapter {
    * an older node anyway, but never sending it keeps an older server (which
    * rejects a body with extra fields) working too.
    */
-  constructor(private readonly serverId: string, private readonly options: { supportsQuery?: boolean } = {}) {}
+  constructor(
+    private readonly serverId: string,
+    private readonly options: { supportsQuery?: boolean; accountUserId?: string | null } = {},
+  ) {}
 
   /**
    * Hand this to components that want a `WsClient`.
@@ -61,7 +64,14 @@ export class MachineDirectoryWsAdapter {
     const controller = new AbortController();
     this.controllers.add(controller);
     const query = this.options.supportsQuery ? options?.query : undefined;
-    void listMachineDirectories(this.serverId, path, controller.signal, query).then((result) => {
+    const accountScope = resolveExplicitTargetAccountScope(this.options.accountUserId);
+    void listMachineDirectories(
+      this.serverId,
+      path,
+      controller.signal,
+      query,
+      ...(accountScope ? [accountScope] : []),
+    ).then((result) => {
       this.emit({
         type: 'fs.ls_response',
         requestId,

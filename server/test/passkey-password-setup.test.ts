@@ -393,7 +393,7 @@ describe('passkey password setup', () => {
 
     const completeRes = await app.request('/api/auth/passkey/register/complete', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeader, 'Content-Type': 'application/json' },
       body: JSON.stringify({ challengeId, response: { id: 'new-cred' }, deviceName: 'iPhone' }),
     });
 

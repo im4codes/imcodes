@@ -3,6 +3,7 @@ import { getPanePids } from './tmux.js';
 import type { SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
 import { execFileOffMain as execFileAsync } from '../util/exec-helper.js';
+import { rustPtyHost } from '../daemon/rust-pty-host.js';
 
 const SAFE_IMCODES_SESSION_RE = /^deck_[a-zA-Z0-9_-]+$/;
 
@@ -63,6 +64,9 @@ function shouldKillChildProcesses(record: SessionRecord): boolean {
 export async function killSessionProcesses(sessionName: string): Promise<void> {
   if (!SAFE_IMCODES_SESSION_RE.test(sessionName)) {
     logger.warn({ sessionName }, 'Rejected invalid session name in killSessionProcesses');
+    return;
+  }
+  if (rustPtyHost.hasSession(sessionName)) {
     return;
   }
   try {

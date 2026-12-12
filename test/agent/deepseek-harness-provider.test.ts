@@ -26,6 +26,8 @@ vi.mock('../../src/agent/providers/deepseek-harness/runtime.js', async (importOr
 });
 
 import { DeepseekHarnessProvider } from '../../src/agent/providers/deepseek-harness.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { dispatchSharedContextSend } from '../../src/agent/transport-runtime-assembly.js';
 import {
   DSH_AGENT_DEFAULT_MODEL_ROW_ID,
   DSH_BRIDGE_COMMAND,
@@ -43,8 +45,11 @@ import {
   DSH_DISABLED_ROW_IDS,
   DSH_MCP_CLIENT_PACKAGE,
   DSH_MEMORY_MCP_ROW_ID,
+  DSH_NATIVE_AGENT_ROW_IDS,
+  DSH_SANDBOX_POLICY_ROW_ID,
 } from '../../src/agent/providers/deepseek-harness/runtime.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
+import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
 import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../shared/agent-message.js';
 
 /** Fake `dsh` child: stdout is the bridge's event stream, stdin captures commands. */
@@ -355,41 +360,202 @@ describe('DeepseekHarnessProvider', () => {
     expect(errors).toHaveLength(0);
   });
 
-  it('maps tool lifecycle and backfills the name onto the result', async () => {
+  it('propagates role=tool tool/result frames from the bridge plugin through provider callbacks without duplication', async () => {
     const sessionId = await startSession();
-    await provider.send(sessionId, 'run a tool');
+    await provider.send(sessionId, 'run tool');
     child.emitEvent({
       type: DSH_BRIDGE_EVENT.TOOL, id: 'call_1', name: 'bash',
       status: DSH_BRIDGE_TOOL_STATUS.RUNNING, input: { command: 'echo hi' },
     });
-    // tool/result carries no tool name in the harness payload.
     child.emitEvent({
       type: DSH_BRIDGE_EVENT.TOOL, id: 'call_1', name: '',
       status: DSH_BRIDGE_TOOL_STATUS.COMPLETE, output: 'hi\n',
     });
+    child.emitEvent({
+      type: DSH_BRIDGE_EVENT.TOOL, id: 'call_2', name: 'bash',
+      status: DSH_BRIDGE_TOOL_STATUS.RUNNING,
+    });
+    child.emitEvent({
+      type: DSH_BRIDGE_EVENT.TOOL, id: 'call_2', name: '',
+      status: DSH_BRIDGE_TOOL_STATUS.ERROR, output: 'denied',
+    });
     await flush();
 
-    expect(tools).toHaveLength(2);
+    expect(tools).toHaveLength(4);
     expect(tools[0].tool).toMatchObject({ id: 'call_1', name: 'bash', status: 'running', input: { command: 'echo hi' } });
     expect(tools[1].tool).toMatchObject({ id: 'call_1', name: 'bash', status: 'complete', output: 'hi\n' });
+    expect(tools[2].tool).toMatchObject({ id: 'call_2', name: 'bash', status: 'running' });
+    expect(tools[3].tool).toMatchObject({ id: 'call_2', name: 'bash', status: 'error', output: 'denied' });
   });
 
-  it('forwards usage and attaches it to the completion metadata', async () => {
+  it('syncs usage model to SessionInfo and echoes the same model onto completion metadata', async () => {
+    const sessionInfos: Array<Record<string, unknown>> = [];
+    provider.onSessionInfo((_s, info) => { sessionInfos.push(info as Record<string, unknown>); });
     const sessionId = await startSession();
     await provider.send(sessionId, 'hi');
     child.emitEvent({
-      type: DSH_BRIDGE_EVENT.USAGE, inputTokens: 100, outputTokens: 20, cacheReadTokens: 4608,
+      type: DSH_BRIDGE_EVENT.USAGE,
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 4608,
+      cacheWriteTokens: 512,
+      contextWindow: 131_072,
+      model: 'minimax-m3',
+      finalized: true,
     });
     child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'done' });
     child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
     await flush();
 
+    expect(sessionInfos.some((i) => i.model === 'minimax-m3')).toBe(true);
     expect(usages[0]).toMatchObject({
-      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 4608 },
+      model: 'minimax-m3',
+      finalized: true,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 4608,
+        cache_creation_input_tokens: 512,
+        model_context_window: 131_072,
+      },
     });
     expect(completions[0].message.metadata).toMatchObject({
-      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 4608 },
+      model: 'minimax-m3',
+      usage: {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 4608,
+        cache_creation_input_tokens: 512,
+        model_context_window: 131_072,
+      },
     });
+    expect(usages[0].messageId).toBe(completions[0].message.id);
+  });
+
+  it('re-injects sessionSystemText after committed compaction even if the turn then fails', async () => {
+    const sessionId = await startSession();
+    await provider.send(sessionId, {
+      context: { sessionSystemText: 'IDENTITY_CONTRACT' },
+      assembledMessage: 'turn 1',
+      sessionSystemText: 'IDENTITY_CONTRACT',
+    } as never);
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'ok' });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+    await flush();
+
+    // Turn 2: compaction commits, then the turn fails before completion.
+    await provider.send(sessionId, {
+      context: { sessionSystemText: 'IDENTITY_CONTRACT' },
+      assembledMessage: 'turn 2',
+      sessionSystemText: 'IDENTITY_CONTRACT',
+    } as never);
+    expect(String((child.commands().at(-1) as { text?: string })?.text)).not.toContain('IDENTITY_CONTRACT');
+    expect(String((child.commands().at(-1) as { text?: string })?.text)).toContain('turn 2');
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.ERROR, message: 'upstream failed' });
+    await flush();
+
+    // Turn 3 must re-inject IDENTITY_CONTRACT because Turn 2 compacted cleanly before failing.
+    await provider.send(sessionId, {
+      context: { sessionSystemText: 'IDENTITY_CONTRACT' },
+      assembledMessage: 'turn 3',
+      sessionSystemText: 'IDENTITY_CONTRACT',
+    } as never);
+    expect(String((child.commands().at(-1) as { text?: string })?.text)).toContain('IDENTITY_CONTRACT');
+  });
+
+  it('tracks compacting status and clears it on compaction end or child exit', async () => {
+    const sessionId = await startSession();
+    const statuses: Array<{ status: string | null; label?: string | null }> = [];
+    provider.onStatus((_s, st) => { statuses.push(st as { status: string | null; label?: string | null }); });
+
+    await provider.send(sessionId, 'hi');
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+    child.emit('exit', 1, null);
+    await flush();
+
+    expect(statuses).toEqual([
+      { status: 'working', label: null },
+      { status: 'compacting', label: 'Compacting conversation...' },
+      { status: null, label: null, compactionOutcome: 'failed' },
+      { status: 'compacting', label: 'Compacting conversation...' },
+      { status: null, label: null },
+    ]);
+  });
+
+  it('distinguishes failed summary vs committed compaction across TransportSessionRuntime completion, error, and cancel', async () => {
+    const runtime = new TransportSessionRuntime(provider, 'deck_dsh_runtime_compaction');
+    const refreshSpy = vi.spyOn(provider, 'refreshSessionSystemText');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_dsh_runtime_compaction',
+        sessionName: 'deck_dsh_runtime_compaction',
+        identityPrompt: 'CONTRACT_SURVIVES',
+      });
+
+      // Turn 1: initial turn establishes baseline injected identity.
+      runtime.send('turn 1', 'm1');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(1), { timeout: 2_000 });
+      expect((child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string })?.text).toContain('CONTRACT_SURVIVES');
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'ok-1' });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+
+      // Turn 2: compaction starts, summary fails (committed omitted), then normal reply completes -> MUST NOT refresh!
+      runtime.send('turn 2', 'm2');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(2), { timeout: 2_000 });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'ok-2' });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+      expect(refreshSpy).not.toHaveBeenCalled();
+
+      // Turn 3: confirms Turn 2 did NOT invalidate runtime/provider caches (no redundant re-injection),
+      // then commits compaction cleanly and completes normally -> reinjectAfterCompaction fires.
+      runtime.send('turn 3', 'm3');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(3), { timeout: 2_000 });
+      expect((child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string })?.text).not.toContain('CONTRACT_SURVIVES');
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'ok-3' });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+      // Turn 4: receives full re-injection, then compaction commits and the turn FAILS -> runtime caches still invalidate!
+      refreshSpy.mockClear();
+      runtime.send('turn 4', 'm4');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(4), { timeout: 2_000 });
+      expect((child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string })?.text).toContain('CONTRACT_SURVIVES');
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.ERROR, message: 'turn failed' });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+      // Called once on committed compaction end + once by runtime.reinjectAfterCompaction in clearActiveDispatchOwner.
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+      // Turn 5: receives full re-injection after Turn 4 failure, then commits compaction and gets CANCELLED -> still invalidates!
+      refreshSpy.mockClear();
+      runtime.send('turn 5', 'm5');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(5), { timeout: 2_000 });
+      expect((child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string })?.text).toContain('CONTRACT_SURVIVES');
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+      await flush();
+      await runtime.cancel();
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+      // Turn 6: receives full re-injection again after Turn 5 cancel.
+      runtime.send('turn 6', 'm6');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(6), { timeout: 2_000 });
+      expect((child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string })?.text).toContain('CONTRACT_SURVIVES');
+    } finally {
+      await runtime.kill();
+    }
   });
 
   it('reports a failed turn as a recoverable provider error, not a completion', async () => {
@@ -479,6 +645,27 @@ describe('DeepseekHarnessProvider', () => {
     expect(env[DSH_BRIDGE_RESUME_ENV]).toBeUndefined();
   });
 
+  it('passes effective child DSH_PERMISSION_MODE to the overlay without leaking full env', async () => {
+    vi.stubEnv('DSH_PERMISSION_MODE', 'danger-full-access');
+    const sessionId = await startSession({ env: { DSH_PERMISSION_MODE: 'read-only', SECRET_TOKEN: 'keep-out' } });
+    await provider.send(sessionId, 'hi');
+    await flush();
+
+    expect(writeDshOverlayMock).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'read-only' }));
+    const overlayCall = writeDshOverlayMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(overlayCall.env).toBeUndefined();
+    const childEnv = (spawnMock.mock.calls[0][2] as { env: Record<string, string> }).env;
+    expect(childEnv.DSH_PERMISSION_MODE).toBe('read-only');
+
+    const overlayRows = buildDshOverlay({ permissionMode: 'read-only' });
+    expect(overlayRows).toContainEqual({
+      id: DSH_SANDBOX_POLICY_ROW_ID,
+      inject: [],
+      config: { mode: 'read-only' },
+    });
+    expect(JSON.stringify(overlayRows)).not.toContain('keep-out');
+  });
+
   it('ignores non-protocol stdout without disturbing the stream', async () => {
     const sessionId = await startSession();
     await provider.send(sessionId, 'hi');
@@ -526,7 +713,7 @@ describe('DeepseekHarnessProvider', () => {
     });
     const sessionId = await startSession();
     await expect(provider.send(sessionId, 'hi')).rejects.toThrow(
-      /npm install -g @deepseek-ai\/dsh@0\.1\.0-rc\.7/,
+      /npm install -g @deepseek-ai\/dsh@0\.2\.2-rc\.5/,
     );
 
     const healthy = new FakeChild();
@@ -544,13 +731,16 @@ describe('DeepseekHarnessProvider', () => {
     await flush();
     const stale = child;
 
-    // Detach and swap in a live replacement, as a model switch does.
+    // Force child error so stale is detached and replaced cleanly on the next send.
+    stale.emit('error', new Error('stale child dropped'));
+    await flush();
+    errors.length = 0;
+
     const replacement = new FakeChild();
     spawnMock.mockImplementation(() => {
       setImmediate(() => replacement.emitEvent(readyFrame()));
       return replacement;
     });
-    provider.setSessionAgentId(sessionId, 'other-model');
     await provider.send(sessionId, 'after switch');
     await flush();
     errors.length = 0;
@@ -604,10 +794,20 @@ describe('DeepseekHarnessProvider', () => {
 });
 
 describe('buildDshOverlay', () => {
-  it('disables the one-shot harness rows and mounts the bridge by absolute path', () => {
+  it('disables the one-shot harness rows, decouples sandbox-policy, and mounts the bridge by absolute path', () => {
     const rows = buildDshOverlay({});
     for (const id of DSH_DISABLED_ROW_IDS) {
       expect(rows).toContainEqual({ id, disabled: true });
+    }
+    expect(rows).toContainEqual({
+      id: DSH_SANDBOX_POLICY_ROW_ID,
+      inject: [],
+      config: { mode: 'workspace-write' },
+    });
+    const fencedRows = buildDshOverlay({ nativeAgentsFenced: true });
+    expect(DSH_NATIVE_AGENT_ROW_IDS).toContain('tool-agent-team');
+    for (const id of DSH_NATIVE_AGENT_ROW_IDS) {
+      expect(fencedRows).toContainEqual({ id, disabled: true });
     }
     const insert = rows.find((row) => row.insert)?.insert?.slice(-1)[0];
     expect(insert?.name).toMatch(/deepseek-harness\/bridge\.js$/);
@@ -679,5 +879,281 @@ describe('buildDshOverlay', () => {
       model: 'MiniMax-M.27',
     });
     expect(JSON.stringify(rows)).not.toContain('sk-test-key');
+  });
+
+  it('registers all deduped preset availableModels and openai-completions protocol for openai authType', () => {
+    const rows = buildDshOverlay({
+      llm: {
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        authType: 'openai',
+        availableModels: ['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3', 'glm-5.3-flash'],
+        baseUrl: 'https://open.example.com/v1',
+        apiKey: 'sk-openai-secret',
+        contextWindow: 1_000_000,
+      },
+    });
+    const adapterRow = rows.find((row) => row.id === DSH_LLM_PI_AI_ROW_ID);
+    expect(adapterRow?.config).toEqual({
+      providers: {
+        'glm5.3': {
+          api: 'openai-completions',
+          baseURL: 'https://open.example.com/v1',
+          apiKeyEnv: DSH_PROVIDER_API_KEY_ENV,
+          models: [
+            { id: 'glm-5.3-flash', contextWindow: 1_000_000 },
+            { id: 'glm-5.3-flashx', contextWindow: 1_000_000 },
+            { id: 'glm-5.3', contextWindow: 1_000_000 },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(rows)).not.toContain('sk-openai-secret');
+  });
+});
+
+describe('DeepseekHarnessProvider /compact and preset models', () => {
+  let provider: DeepseekHarnessProvider;
+  let child: FakeChild;
+  let completions: Array<{ sessionId: string; message: AgentMessage }>;
+  let errors: Array<{ sessionId: string; error: { code: string; message: string; recoverable: boolean } }>;
+  let sessionInfos: Array<{ sessionId: string; info: Record<string, unknown> }>;
+
+  beforeEach(async () => {
+    spawnMock.mockReset();
+    writeDshOverlayMock.mockClear();
+    child = new FakeChild();
+    spawnMock.mockImplementation(() => {
+      setImmediate(() => child.emitEvent({
+        type: DSH_BRIDGE_EVENT.READY,
+        sessionId: 'dsh-compact-1',
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        resumed: false,
+      }));
+      return child;
+    });
+    provider = new DeepseekHarnessProvider();
+    completions = [];
+    errors = [];
+    sessionInfos = [];
+    provider.onComplete((sessionId, message) => completions.push({ sessionId, message }));
+    provider.onError((sessionId, error) => errors.push({ sessionId, error }));
+    provider.onSessionInfo((sessionId, info) => sessionInfos.push({ sessionId, info: info as Record<string, unknown> }));
+    await provider.connect({});
+  });
+
+  afterEach(async () => {
+    await provider.disconnect();
+  });
+
+  it('resolves /compact immediately on stdin write and settles commit, failure, and cancel asynchronously via events', async () => {
+    expect(provider.capabilities.compact).toMatchObject({
+      execution: 'sdk-rpc',
+      verified: true,
+      reassertsSessionSystemText: true,
+    });
+    const sessionId = await provider.createSession({
+      sessionKey: 'dsh-compact-route',
+      cwd: '/tmp/project',
+      agentId: 'glm-5.3-flash',
+      llm: {
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-5.3-flashx'],
+      },
+    });
+    expect(await provider.listModels()).toEqual({
+      models: [
+        { id: 'glm5.3/glm-5.3-flash', name: 'glm5.3 · glm-5.3-flash' },
+        { id: 'glm5.3/glm-5.3-flashx', name: 'glm5.3 · glm-5.3-flashx' },
+      ],
+      isAuthenticated: true,
+    });
+
+    await provider.send(sessionId, '/compact');
+    expect(child.commands().some((c) => c.type === DSH_BRIDGE_COMMAND.COMPACT)).toBe(true);
+    expect(child.commands().some((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toBe(false);
+    expect(completions).toHaveLength(0);
+
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACT_RESULT, ok: true, committed: true, shadowedCount: 4, shadowedTokenCount: 1200 });
+    await flush();
+    expect(completions.at(-1)?.message).toMatchObject({
+      kind: 'system',
+      role: 'system',
+      metadata: expect.objectContaining({
+        [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
+        shadowedCount: 4,
+        shadowedTokenCount: 1200,
+      }),
+    });
+
+    await provider.send(sessionId, '/compact');
+    expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.COMPACT)).toHaveLength(2);
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACT_RESULT, ok: false, message: 'No compactable history yet.' });
+    await flush();
+    expect(errors.at(-1)?.error).toMatchObject({
+      code: 'PROVIDER_ERROR',
+      message: 'dsh compact failed: No compactable history yet.',
+      recoverable: true,
+    });
+
+    await provider.send(sessionId, '/compact');
+    expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.COMPACT)).toHaveLength(3);
+    const stopPromise = provider.cancelAndWait(sessionId);
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACT_RESULT, ok: false, cancelled: true, message: 'aborted' });
+    await expect(stopPromise).resolves.toBeUndefined();
+    expect(errors.at(-1)?.error).toMatchObject({
+      code: 'CANCELLED',
+      message: 'Turn cancelled',
+      recoverable: true,
+    });
+  });
+
+  it('does not trip sendProviderWithTimeout when slow /compact settles after the admission window', async () => {
+    const sid = await provider.createSession({
+      sessionKey: 'dsh-direct-compact-timeout',
+      sessionName: 'deck_dsh_direct_compact',
+      cwd: '/tmp/project',
+      agentId: 'glm-5.3-flash',
+    });
+    const dispatched = await dispatchSharedContextSend(provider, sid, {
+      userMessage: '/compact',
+      namespace: { scope: 'personal', projectId: 'p1' },
+    }, { sendTimeoutMs: 40 });
+    expect(dispatched.disposition).toBe('sent');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(errors).toHaveLength(0);
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACT_RESULT, ok: true, committed: true });
+    await flush();
+    expect(completions.at(-1)?.message.metadata?.[SESSION_CONTROL_METADATA_COMMAND_FIELD]).toBe('compact');
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_dsh_slow_compact');
+    try {
+      await runtime.initialize({
+        sessionKey: 'dsh-slow-compact-route',
+        sessionName: 'deck_dsh_slow_compact',
+        identityPrompt: 'IDENTITY_AFTER_COMPACT',
+      });
+
+      runtime.send('turn 1', 'm1');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(1), { timeout: 2_000 });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'ready' });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+
+      runtime.send('/compact', 'm-compact');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.COMPACT)).toHaveLength(2), { timeout: 2_000 });
+      await new Promise((resolve) => setTimeout(resolve, 90));
+
+      expect(runtime.getStatus()).toBe('thinking');
+      expect(errors).toHaveLength(0);
+
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACTING, active: false, committed: true });
+      child.emitEvent({ type: DSH_BRIDGE_EVENT.COMPACT_RESULT, ok: true, committed: true, shadowedCount: 2, shadowedTokenCount: 400 });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+      expect(completions.at(-1)?.message.metadata?.[SESSION_CONTROL_METADATA_COMMAND_FIELD]).toBe('compact');
+
+      runtime.send('turn 2', 'm2');
+      await vi.waitFor(() => expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(2), { timeout: 2_000 });
+      const secondPrompt = child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT).at(-1) as { text?: string } | undefined;
+      expect(secondPrompt?.text).toContain('IDENTITY_AFTER_COMPACT');
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('switches model in-process via SET_MODEL when idle and defers busy switch until after active turn on the same child', async () => {
+    const sessionId = await provider.createSession({
+      sessionKey: 'dsh-switch-route',
+      cwd: '/tmp/project',
+      agentId: 'glm-5.3-flash',
+      llm: {
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-5.3-flashx'],
+      },
+    });
+    await provider.send(sessionId, 'hi');
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+    await flush();
+
+    // Idle live child: sends SET_MODEL in-process on the exact same child without respawn.
+    provider.setSessionAgentId(sessionId, 'glm5.3/glm-5.3-flashx');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(child.killed).toBe(false);
+    expect(child.commands().at(-1)).toEqual({
+      type: DSH_BRIDGE_COMMAND.SET_MODEL,
+      provider: 'glm5.3',
+      model: 'glm-5.3-flashx',
+    });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.MODEL_SELECTED, provider: 'glm5.3', model: 'glm-5.3-flashx' });
+    await flush();
+    expect(sessionInfos.at(-1)?.info).toMatchObject({ model: 'glm-5.3-flashx' });
+
+    // Busy active turn: switching mid-turn must NOT interrupt the turn or kill/respawn child.
+    await provider.send(sessionId, 'busy turn on flashx');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const cmdsBeforeBusySwitch = child.commands().length;
+    provider.setSessionAgentId(sessionId, 'glm5.3/glm-5.3-flash');
+    expect(child.killed).toBe(false);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(child.commands()).toHaveLength(cmdsBeforeBusySwitch);
+
+    // Current active turn finishes cleanly on existing model without terminal errors.
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.DELTA, text: 'busy-done' });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'busy-done' });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+    await flush();
+    expect(errors).toHaveLength(0);
+    expect(completions.at(-1)?.message.content).toBe('busy-done');
+
+    // Next turn flushes deferred SET_MODEL before PROMPT on the SAME child and preserves resumeId.
+    await provider.send(sessionId, 'next turn after busy switch');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const tail = child.commands().slice(cmdsBeforeBusySwitch);
+    expect(tail).toEqual([
+      { type: DSH_BRIDGE_COMMAND.SET_MODEL, provider: 'glm5.3', model: 'glm-5.3-flash' },
+      expect.objectContaining({ type: DSH_BRIDGE_COMMAND.PROMPT }),
+    ]);
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.MODEL_SELECTED, provider: 'glm5.3', model: 'glm-5.3-flash' });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.USAGE, inputTokens: 10, outputTokens: 5, model: 'glm-5.3-flash', finalized: true });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.MESSAGE, text: 'on-flash' });
+    child.emitEvent({ type: DSH_BRIDGE_EVENT.TURN_END, reason: DSH_BRIDGE_TURN_REASON.COMPLETED });
+    await flush();
+    expect(completions.at(-1)?.message.metadata?.model).toBe('glm-5.3-flash');
+  });
+
+  it('captures setSessionAgentId updates made during suspended writeDshOverlay for the first spawn and prompt', async () => {
+    let releaseOverlay!: (path: string) => void;
+    writeDshOverlayMock.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { releaseOverlay = resolve; }),
+    );
+    const sessionId = await provider.createSession({
+      sessionKey: 'dsh-overlay-race',
+      cwd: '/tmp/project',
+      agentId: 'glm5.3/glm-5.3-flash',
+      llm: {
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-4.5-air'],
+      },
+    });
+
+    const firstSend = provider.send(sessionId, 'first prompt during overlay boot');
+    await vi.waitFor(() => expect(writeDshOverlayMock).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+
+    // User switches model while child is null and writeDshOverlay is still suspended.
+    provider.setSessionAgentId(sessionId, 'glm5.3/glm-4.5-air');
+    releaseOverlay('/tmp/overlay-race.patch.json');
+    await firstSend;
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const spawnEnv = spawnMock.mock.calls[0]?.[2]?.env as Record<string, string> | undefined;
+    expect(spawnEnv?.[DSH_BRIDGE_MODEL_ENV]).toBe('glm-4.5-air');
+    expect(child.commands().filter((c) => c.type === DSH_BRIDGE_COMMAND.PROMPT)).toHaveLength(1);
   });
 });

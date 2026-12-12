@@ -276,4 +276,154 @@ describe('WsBridge — link-restore resync must not push', () => {
       data: expect.objectContaining({ session: 'deck_sub_manual2' }),
     }), expect.anything());
   });
+
+  it('permanently suppresses pair/execution-clone deck_sub_* notifications on session.error and ask.question while forwarding regular sub-sessions to dispatchPush', async () => {
+    const { dispatchPush } = await import('../src/routes/push.js');
+    const db = {
+      queryOne: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM servers')) return { user_id: 'u1', name: 'srv', token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null };
+        if (sql.includes('FROM sub_sessions')) {
+          const subId = params?.[0];
+          if (subId === 'dbclone1') {
+            return {
+              id: 'dbclone1',
+              server_id: serverId,
+              type: 'codex-sdk',
+              execution_clone_metadata: { kind: 'execution_clone' },
+            };
+          }
+          return {
+            id: String(subId ?? 'manual2'),
+            server_id: serverId,
+            type: 'codex-sdk',
+            execution_clone_metadata: null,
+          };
+        }
+        return { token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null };
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db as never, {} as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'tok' }));
+    await flush();
+
+    // Auto-created clone suppressed on session.error and ask.question
+    daemon.emit('message', JSON.stringify({
+      type: 'session.error',
+      session: 'deck_sub_dbclone1',
+      error: 'Clone error',
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-clone-ask-1',
+        sessionId: 'deck_sub_dbclone1',
+        ts: Date.now(),
+        seq: 2,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-clone-ask-1',
+          questions: [{ question: 'Clone question?' }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dispatchPush).not.toHaveBeenCalled();
+
+    // Regular manual sub-session reaches dispatchPush for both session.error and ask.question
+    const dispatchEventPushSpy = vi.spyOn(bridge as unknown as { dispatchEventPush: (...a: unknown[]) => Promise<void> }, 'dispatchEventPush');
+    daemon.emit('message', JSON.stringify({
+      type: 'session.error',
+      session: 'deck_sub_manual2',
+      error: 'Manual sub error',
+    }));
+    await flush();
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-manual-ask-1',
+        sessionId: 'deck_sub_manual2',
+        ts: Date.now(),
+        seq: 3,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-manual-ask-1',
+          questions: [{ question: 'Manual sub question?' }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(dispatchEventPushSpy).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(dispatchPush).mock.calls.map((c) => c[0]?.data)).toEqual([
+      expect.objectContaining({ session: 'deck_sub_manual2', type: 'session.error' }),
+      expect.objectContaining({ session: 'deck_sub_manual2', type: 'ask.question' }),
+    ]);
+
+    // Stale or suppressPush ask.question on auto-created sub-session does NOT record pendingQuestions
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pair-auto-ask-suppressed',
+        sessionId: 'deck_sub_pair_custom_2',
+        ts: Date.now(),
+        seq: 5,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pair-ask-suppressed',
+          questions: [{ question: 'Replayed pair question?' }],
+          [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        },
+      },
+    }));
+    await flush();
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_custom_2')).toBeUndefined();
+
+    // Auto-created pair/clone ask.question STILL preserves pendingQuestions + suppressedAuto metadata when fresh
+    // (including non-clone pair sub-sessions running before permission state) so silent Live Activity
+    // content-state keeps waiting counts accurate without triggering alerts.
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'pair_custom_1',
+      sessionType: 'codex-sdk',
+      parentSession: SESSION,
+      state: 'running',
+      pairCreatedMetadata: { autoCreated: true, source: 'pair_create', createdBy: SESSION, reason: 'explicit_create', createdAt: 1 },
+    }));
+    await flush();
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pair-auto-ask-1',
+        sessionId: 'deck_sub_pair_custom_1',
+        ts: Date.now(),
+        seq: 4,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pair-ask-1',
+          questions: [{ question: 'Internal pair question?' }],
+        },
+      },
+    }));
+    await flush();
+    const laSnap = bridge.getLiveActivitySessionsSnapshot();
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_custom_1')).toMatchObject({
+      sessionName: 'deck_sub_pair_custom_1',
+      suppressedAuto: true,
+    });
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_manual2')).toMatchObject({
+      sessionName: 'deck_sub_manual2',
+    });
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_manual2')?.suppressedAuto).toBeUndefined();
+  });
 });

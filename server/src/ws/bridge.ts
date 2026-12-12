@@ -1,3 +1,19 @@
+import {
+  cancelLiveActivityRotationForUser,
+  cancelPendingLiveActivityTimers,
+  clearPendingLiveActivityWait,
+  clearPendingLiveActivityWaitsForServer,
+  recordPendingLiveActivityWait,
+  registerLiveActivityBridgeProvider,
+  scheduleLiveActivityStateUpdate,
+  type BridgeLiveActivityServerSnapshot,
+} from '../services/live-activity-push.js';
+import {
+  cleanStrictLiveActivityDetail,
+  sliceUtf16Safe,
+  type LiveActivityDetailKind,
+} from '../../../shared/live-activity.js';
+import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
 import { R2_RELAY_MSG } from '../../../shared/r2-relay.js';
 import {
   isIncognitoSession,
@@ -9,7 +25,9 @@ import {
 import { withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
 import {
-  CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILE_FIELD, normalizeControlledNodeAbiProfile, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 /**
@@ -27,7 +45,8 @@ import {
  */
 
 import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
-import { buildCronExecutionResultUpdate } from '../cron/execution-result.js';
+import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import { applyCronExecutionResult } from '../cron/execution-result.js';
 import {
   CONTROLLED_NODE_ACK_SERVER_URLS_FIELD,
   CONTROLLED_NODE_PUBLIC_URLS_ENV,
@@ -35,22 +54,66 @@ import {
 } from '../../../shared/controlled-node-endpoints.js';
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
+import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
 import { ControlledBrowserReadGate } from './controlled-browser-read-gate.js';
 import { DaemonRequestTracker } from './daemon-request-tracker.js';
 import { CommandAckOriginRouter } from './command-ack-origin-router.js';
+import { MachineTerminalRouter } from './machine-terminal-router.js';
+import {
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
+  MACHINE_TERMINAL_ERROR,
+  MACHINE_TERMINAL_LIMITS,
+  MACHINE_TERMINAL_MSG,
+  type MachineTerminalErrorCode,
+} from '../../../shared/machine-terminal.js';
 import WebSocket, { type RawData } from 'ws';
 import { CLOCK_SYNC_FIELD } from '../../../shared/clock-sync.js';
 import { performance } from 'node:perf_hooks';
 import { randomUUID, createHash } from 'node:crypto';
 import type { Database } from '../db/client.js';
+import { getPodIdentity } from '../util/pod-identity.js';
+import { DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON, daemonPodRebalancer } from './daemon-pod-rebalance.js';
 import type { Env } from '../env.js';
 import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
-import { issueOwnerMachineAuthorityForSession, issueSharedMachineAuthorityForSession } from '../share/shared-machine-authority.js';
-import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD, SHARE_PROCESS_INPUT_COMMANDS } from '../../../shared/shared-machine-authority.js';
-import { resolveServerRole } from '../security/authorization.js';
+import {
+  hasActiveParticipantGrantForTree,
+  isTokenHashParticipantGrant,
+  isTurnAuthorityGrantActive,
+  issueOwnerMachineAuthorityForSession,
+  issueSharedMachineAuthorityForSession,
+  resolveOwnerRefreshEligibility,
+  revokeAllTurnAuthorityGrantsForServer,
+  revokeOwnerTurnAuthorityHashIfPresent,
+  revokeTurnAuthorityGrantByHash,
+  revokeTurnAuthorityGrantByToken,
+} from '../share/shared-machine-authority.js';
+import {
+  OWNER_MACHINE_AUTHORITY_FIELD,
+  SHARED_MACHINE_AUTHORITY_FIELD,
+  SHARE_PROCESS_INPUT_COMMANDS,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  isTurnAuthorityRefreshRequestMessage,
+  isTurnAuthorityRevokeMessage,
+  type TurnAuthorityRefreshRequestMessage,
+  type TurnAuthorityRefreshResponseMessage,
+} from '../../../shared/shared-machine-authority.js';
+import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  matchesCompanionFilter,
+  tryVerifyCompanionAuthorization,
+  type CompanionCredentialRecord,
+  type CompanionProvenance,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
+import { isEffectiveTeamMembershipPluginActive } from '../security/effective-team-membership.js';
+import { isSharedOrContributedServer } from '../security/server-share-boundary.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
+import type { CliControlRuntimeStatus } from '../../../shared/cli-control.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../../shared/terminal-protocol.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
 import {
@@ -93,7 +156,7 @@ import {
   normalizeCapabilityMcpDefinition,
 } from '../../../shared/capability-management.js';
 import { issueCapabilityBlobAccess } from '../services/capability-package-storage.js';
-import { CRON_MSG, normalizeCronExecutionDetail } from '../../../shared/cron-types.js';
+import { CRON_DELIVERY_LEDGER_CAPABILITY_V2, CRON_MSG, normalizeCronExecutionDetail } from '../../../shared/cron-types.js';
 import {
   abandonPriorGenerations,
   cancelPendingExec,
@@ -121,12 +184,22 @@ import {
   type NodeRole,
 } from '../../../shared/remote-exec.js';
 import { validateComputerUseResultFrame } from '../../../shared/computer-use.js';
-import { RESOURCE_EVENT_MSG, type ResourceTopic } from '../../../shared/resource-events.js';
+import { RESOURCE_EVENT_MSG, RESOURCE_TOPICS, type ResourceTopic } from '../../../shared/resource-events.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { PEER_AUDIT_COMMAND_ERRORS, PEER_AUDIT_MESSAGES } from '../../../shared/peer-audit.js';
+import {
+  AGY_BANKED_RESETS_DAEMON_MSG,
+  AGY_BANKED_RESETS_ERROR,
+  AGY_BANKED_RESETS_MSG,
+  AGY_BANKED_RESETS_REQUEST_TYPES,
+  AGY_BANKED_RESETS_RESPONSE_TYPES,
+  AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS,
+} from '../../../shared/agy-banked-resets.js';
 import { PeerAuditUnicastRouter } from './peer-audit-unicast-router.js';
 import { DirectFileTransferRouter } from './direct-file-transfer-router.js';
 import { RemoteDesktopRouter } from './remote-desktop-router.js';
+import { defaultPortForwardRouter } from './port-forward-router.js';
+import { PORT_FORWARD_LIMITS, PORT_FORWARD_MSG } from '../../../shared/port-forward.js';
 import type {
   RemoteDesktopGuestDeliveryResult,
   RemoteDesktopGuestOutboxAuthorityMatch,
@@ -226,6 +299,7 @@ import { readDatabaseClock } from '../services/remote-desktop-guest-due-worker.j
 import { isRemoteDesktopFeatureEnabled } from '../../../shared/remote-desktop-feature.js';
 import { resolveRemoteDesktopSessionProfile } from '../../../shared/remote-desktop-platform.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
@@ -272,6 +346,14 @@ import {
   isMemoryManagementResponseType,
 } from '../../../shared/memory-ws.js';
 import { SESSION_IDENTITY_WS, SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS } from '../../../shared/session-identity-ws.js';
+import { getLoadedEnterpriseServerPlugin, notifyEnterpriseTaskPairSummaryUpdated } from '../enterprise-host.js';
+import type { EffectiveUserIdentityPayload, TaskPairAuditEventContext } from '../enterprise-contract.js';
+import {
+  ENTERPRISE_DELEGATION_MSG,
+  parseEnterpriseDelegationReceiptPayload,
+  type EnterpriseDelegationPayload,
+  type EnterpriseDelegationReceipt,
+} from '../../../shared/enterprise-delegation.js';
 import {
   getSessionIdentityProfile as getServerSessionIdentityProfile,
   upsertSessionIdentityProfile as upsertServerSessionIdentityProfile,
@@ -282,6 +364,11 @@ import {
 } from '../db/session-identity-queries.js';
 import { sessionIdentitySessionKey } from '../../../shared/session-identity.js';
 import { normalizeSessionIdentityContent, sessionIdentityContentLength } from '../../../shared/session-identity.js';
+import {
+  buildSupervisorDefaultsChangedFrame,
+  readEffectiveServerSupervisionDefaults,
+  withOwnerSupervisionPrefsTransaction,
+} from '../util/supervision-defaults-sync.js';
 import {
   MEMORY_MANAGEMENT_CONTEXT_FIELD,
   type AuthenticatedMemoryManagementContext,
@@ -325,32 +412,40 @@ import {
   COMMAND_ACK_ORIGIN_TTL_MS,
   type AckFailureReason,
 } from '../../../shared/ack-protocol.js';
-import { ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
 import {
-  PREVIEW_BINARY_FRAME,
-  PREVIEW_ERROR,
-  PREVIEW_LIMITS,
-  PREVIEW_MSG,
-  PREVIEW_TERMINAL_OUTCOME,
-  packPreviewBinaryFrame,
-  packPreviewWsFrame,
-  parsePreviewBinaryFrame,
-  parsePreviewWsFrame,
-  type PreviewErrorMessage,
-  type PreviewResponseStartMessage,
-  type PreviewWsCloseMessage,
-  type PreviewWsErrorMessage,
-  type PreviewWsOpenedMessage,
-} from '../../../shared/preview-types.js';
-import { isStreamingResponse } from '../../../shared/preview-stream-policy.js';
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+} from '../../../shared/ask-answer.js';
+import {
+  TCP_TUNNEL_DAEMON_MAGIC,
+  TCP_TUNNEL_LIMITS,
+  TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
+  isTcpTunnelDrainedClose,
+  packClientTcpTunnelCloseAbortFrame,
+  packClientTcpTunnelFrame,
+  packDaemonTcpTunnelCloseAbortFrame,
+  packDaemonTcpTunnelFrame,
+  packDaemonTcpTunnelOpenFrame,
+  parseClientTcpTunnelFrame,
+  parseDaemonTcpTunnelFrame,
+} from '../../../shared/local-tcp-tunnel.js';
+import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { LocalWebPreviewRegistry, setPreviewActiveRelayHook, setPreviewEvictedHook } from '../preview/registry.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, createSubSession, createSubSessionsBatch, getSubSessionById, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
   SUBSESSION_SYNC_BATCH_MSG,
 } from '../../../shared/scale-limits.js';
+import {
+  DEFAULT_SESSION_RESTART_TIMEOUT_MS,
+  type AppliedSessionRestartState,
+  type SessionRestartRelayResult,
+} from '../../../shared/session-restart-contract.js';
 import {
   activateCapabilityVersion,
   advanceCapabilityOperation,
@@ -395,6 +490,9 @@ import { logAudit } from '../security/audit.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import {
+  ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
+  ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
+  ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   PUSH_TIMELINE_EVENT_MAX_AGE_MS,
   TIMELINE_SUPPRESS_PUSH_FIELD,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -407,15 +505,25 @@ import {
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
 import {
+  buildDefaultAskQuestionAnswer,
+  normalizeAskQuestionsPayload,
+} from '../../../shared/ask-question-normalize.js';
+import {
   TASK_PAIR_TIMELINE_EVENT,
   SUBSESSION_NAME_PREFIX,
+  isAppliedVerdict,
   isAutoCreatedSubSessionName,
+  type TaskPairVerdictJudgement,
 } from '../../../shared/task-pair.js';
 import { TASK_PAIR_CLOSE_MSG } from '../../../shared/task-pair-close.js';
 import { TASK_PAIR_BRIEF_MSG } from '../../../shared/task-pair-brief.js';
+import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-resolve.js';
 import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   isGlobalTaskTerminalStatus,
+  normalizeGlobalTaskAuditSummary,
+  normalizeGlobalTaskSchedulingSummary,
+  type GlobalTaskSummaryRow,
 } from '../../../shared/global-task-mode.js';
 import {
   upsertGlobalTaskSummariesBatchChanges,
@@ -423,6 +531,16 @@ import {
   type GlobalTaskSummaryUpsertInput,
 } from '../db/global-task-summaries.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
+import { pushStreamHub } from '../services/push-stream-hub.js';
+
+function isSuppressedOrStaleTimelineEvent(
+  payload: Record<string, unknown> | undefined,
+  eventTs: number | undefined,
+  now = Date.now(),
+): boolean {
+  if (payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return true;
+  return typeof eventTs === 'number' && Number.isFinite(eventTs) && now - eventTs > PUSH_TIMELINE_EVENT_MAX_AGE_MS;
+}
 import {
   adaptSharedContextRuntimeConfigForSupportedBackends,
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
@@ -452,7 +570,7 @@ import {
   CONTROLLED_NODE_UPGRADE_WAIT_REASON,
   controlledNodeUpgradeRetryDelayMs,
   controlledNodeUpgradeStaggerMs,
-  isDaemonUpgradeAvailable,
+  isControlledNodeUpgradeOrBridgeAvailable,
   isDaemonAutoUpgradeAvailable,
   isDaemonAutoUpgradeDisabledByEnv,
   isRetryableDaemonUpgradeBlockReason,
@@ -482,8 +600,8 @@ import {
 } from '../../../shared/p2p-workflow-constants.js';
 import { DaemonUpgradeCoordinator, type RequestDaemonUpgradeResult } from './daemon-upgrade-coordinator.js';
 import {
-  checkControlledNodeUpgradeArtifactAvailability,
-  type ControlledNodeUpgradeArtifactAvailability,
+  resolveControlledNodeUpgradeArtifactAvailability,
+  type ControlledNodeResolvedUpgradeArtifactAvailability,
 } from '../services/controlled-node-artifact-catalog.js';
 import type { DaemonUpgradeSource } from '../../../shared/daemon-upgrade.js';
 import {
@@ -494,6 +612,7 @@ import {
   DAEMON_CONNECTION_DUEL_WINDOW_MS,
 } from '../../../shared/daemon-auth.js';
 import {
+  SHARE_LIFECYCLE_ACTOR_COMMANDS,
   SHARE_REASONS,
   buildSharedActorEnvelope,
   commandSessionName,
@@ -506,8 +625,10 @@ import {
   type EffectiveCoverage,
   type ShareCoverageResolver,
   type ShareCommandDecision,
+  type ShareLifecycleTargetContext,
   type ShareReason,
   type ShareScopedSocketState,
+  type ShareSubSessionRecordLookup,
   type ShareTarget,
 } from './share-policy.js';
 import {
@@ -598,13 +719,19 @@ import type { QueueSnapshot } from '../../../shared/transport-queue-types.js';
 
 const AUTH_TIMEOUT_MS = 5000;
 const MAX_QUEUE_SIZE = 100;
+export const DAEMON_QUEUE_MAX_SIZE = MAX_QUEUE_SIZE;
+export const DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE = 200;
+export type AutoBootstrapStartOutcome = 'sent' | 'queued' | 'rejected';
+const AUTO_BOOTSTRAP_DELIVERED_TTL_MS = 5 * 60 * 1000;
+const AUTO_BOOTSTRAP_DELIVERED_MAX = 1_000;
+const AUTO_BOOTSTRAP_VERIFY_RETRY_MS = 250;
 /**
  * A command buffered while the daemon was unreachable is only meaningful for a
  * short outage. Replaying it after a long one re-executes an intent the user
  * has long since moved past (a stale `/model`, edit, delete...), so it is
  * dropped instead of delivered on the next authentication.
  */
-const DAEMON_QUEUE_REPLAY_MAX_AGE_MS = 10 * 60 * 1000;
+export const DAEMON_QUEUE_REPLAY_MAX_AGE_MS = 10 * 60 * 1000;
 const DAEMON_UPGRADE_BLOCKED_FAILURE_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DAEMON_UPGRADE_BLOCKED_FAILURE_DEDUP_MAX = 1_000;
 const LEGACY_UPGRADE_RESCUE_RETRY_BASE_MS = 60_000;
@@ -1327,12 +1454,6 @@ function parseRawFrameSession(data: Buffer): string | null {
   return data.subarray(3, 3 + nameLen).toString('utf8');
 }
 
-type PreviewStartPayload = {
-  status: number;
-  statusText?: string;
-  headers: Record<string, string | string[]>;
-};
-
 export interface WatchRecentTextRow {
   eventId: string;
   type: 'user.message' | 'assistant.text' | 'session.error';
@@ -1372,54 +1493,6 @@ interface DaemonP2pWorkflowCapabilities {
   receivedAt: number;
 }
 
-type PendingPreviewRequest = {
-  /**
-   * Owning preview. Added (run 8a975732-23a P0.4.4) so the in-flight HTTP
-   * concurrency floor can attribute per-preview counts and so cleanup×relay
-   * (P1.4) can map a request to its preview. A pending request IS an in-flight
-   * slot: it is created when the proxy decides to forward upstream and removed
-   * on any terminal (complete/fail/abort/rejectAllPending).
-   */
-  previewId: string;
-  readable: ReadableStream<Uint8Array>;
-  controller: ReadableStreamDefaultController<Uint8Array> | null;
-  started: boolean;
-  terminalOutcome: string | null;
-  responseBytes: number;
-  /**
-   * Decided ONCE at RESPONSE_START via the shared `isStreamingResponse`
-   * predicate (run 8a975732-23a P1.1/P1.2). A streaming response is EXEMPT from
-   * the cumulative `MAX_RESPONSE_BYTES` cap and instead bounded by the
-   * unconsumed-buffer high-watermark below.
-   */
-  streaming: boolean;
-  /**
-   * Unconsumed (received-but-not-yet-delivered-to-consumer) bytes — the total
-   * byte size of `pendingChunks` (run 8a975732-23a P1.2 / N1 fix 394c114e-11f).
-   * Tracked explicitly in BYTES (MUST NOT use `controller.desiredSize` as a byte
-   * measure). Incremented when the daemon pushes a chunk; decremented when a chunk
-   * is actually handed off to the stream in `flushPreviewChunksToStream`
-   * (demand-driven) — NOT on the `pull` callback cadence, which under-fires under
-   * backlog (HWM=1: `pull` only fires when desiredSize>0) and would over-count →
-   * false LIMIT_EXCEEDED on a healthy bursty stream. When it exceeds
-   * `MAX_PREVIEW_STREAM_BUFFER_BYTES` the stream is deterministically closed.
-   */
-  unconsumedBytes: number;
-  /**
-   * External FIFO of received-but-undelivered chunks. The daemon push path
-   * appends here (NOT directly to the ReadableStream's internal queue); the
-   * stream's `pull` and the push path drain from here via
-   * `flushPreviewChunksToStream`, keeping `unconsumedBytes` 1:1 with actual
-   * consumer demand. At most ~1 chunk may sit pre-buffered in the stream's
-   * internal queue (HWM=1) → effective memory bound = cap + one max chunk.
-   */
-  pendingChunks: Uint8Array[];
-  timer: ReturnType<typeof setTimeout>;
-  timerMode: 'start' | 'idle';
-  resolveStart: (payload: PreviewStartPayload) => void;
-  rejectStart: (err: Error) => void;
-};
-
 type PendingP2pWorkflowRequest = {
   socket: WebSocket;
   timer: ReturnType<typeof setTimeout>;
@@ -1439,19 +1512,57 @@ interface SessionGroupCloneCachedEvent {
   createdAt: number;
 }
 
-// ── WS tunnel state ───────────────────────────────────────────────────────────
+interface TcpTunnelRuntimeLimits {
+  maxTunnelsPerUser: number;
+  maxTunnelsPerBridge: number;
+  idleTimeoutMs: number;
+  maxLifetimeMs: number;
+  bridgeWsHighWaterBytes: number;
+  bridgeWsHardCapBytes: number;
+  daemonAbortFlushTimeoutMs: number;
+}
 
-interface WsTunnelState {
-  /** The browser-side WebSocket for this tunnel. */
-  browserWs: WebSocket;
-  previewId: string;
-  idleTimer: ReturnType<typeof setTimeout> | null;
-  openTimer: ReturnType<typeof setTimeout> | null;
-  state: 'pending' | 'active';
-  /** Messages queued while waiting for preview.ws.opened. */
-  messageQueue: Buffer[];
-  queueBytes: number;
+export interface PendingTcpTunnelRegistration {
+  userId: string;
+  sessionEpoch: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
+  revoked: boolean;
+  revokedHttpStatus: '401 Unauthorized' | '403 Forbidden' | '503 Service Unavailable';
+  revokedBody?: string;
+  revokedCloseCode: number;
+  revokedReason: string;
+}
+
+type TcpTunnelFramePriority = 'normal' | 'close';
+
+interface TcpTunnelSessionState {
+  ws: WebSocket;
+  userId: string;
+  port: number;
+  sessionEpoch: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
+  daemonGeneration: number;
   createdAt: number;
+  lastActivityAt: number;
+  closed: boolean;
+  pausedUplink: boolean;
+  uplinkDrainTimer: ReturnType<typeof setTimeout> | null;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
+  connToStream: Map<number, number>;
+  drainingStreams: Set<number>;
+}
+
+interface TcpTunnelStreamState {
+  streamId: number;
+  connId: number;
+  session: TcpTunnelSessionState;
+  clientFin: boolean;
+  daemonFin: boolean;
+  finCompleted: boolean;
+  pendingAbort?: boolean;
+  pendingAbortDeadlineAt?: number;
 }
 
 type PendingHttpTimelineRequest = {
@@ -2144,7 +2255,7 @@ const SHARE_INPUT_AUTHORITY_REUSE_MS = 30_000;
 /** Share-command audit rows that may be waiting to be written; beyond it new ones are dropped and counted. */
 const SHARE_AUDIT_MAX_PENDING = 500;
 /** Throttle periodic heartbeat DB writes well below MACHINE_PRESENCE_STALENESS_MS (90s) and cron timeout (10m). */
-const HEARTBEAT_DB_WRITE_INTERVAL_MS = 45_000;
+const HEARTBEAT_DB_WRITE_INTERVAL_MS = 30_000;
 /** Long fallback interval for cross-pod capability sync checks on heartbeat when no operations are active. */
 const CAPABILITY_HEARTBEAT_FALLBACK_INTERVAL_MS = 60_000;
 /** Cache controlled-node hostId resolution within a connection generation before periodic fallback recheck. */
@@ -2254,7 +2365,7 @@ function heartbeatAckWithClock(
   const sentAt = heartbeat[CLOCK_SYNC_FIELD.SENT_AT];
   return {
     type: 'heartbeat_ack',
-    ...(abiProfile === CONTROLLED_NODE_ABI_GLIBC217 ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
+    ...(abiProfile && abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
     ...(publicUrls && publicUrls.length > 0 ? { [CONTROLLED_NODE_ACK_SERVER_URLS_FIELD]: publicUrls } : {}),
     ...(controlledNodeId && serverId
       ? { [CONTROLLED_NODE_ACK_NODE_ID_FIELD]: controlledNodeId, [CONTROLLED_NODE_ACK_SERVER_ID_FIELD]: serverId }
@@ -2292,6 +2403,8 @@ export class WsBridge {
    * stuck in acquiring.
    */
   private capabilityInbound: Promise<unknown> = Promise.resolve();
+  private enterpriseNotificationQueue: Promise<void> = Promise.resolve();
+  private globalTaskIngestQueue: Promise<void> = Promise.resolve();
 
   private pendingCapabilityManage = new Map<string, {
     ownerUserId: string;
@@ -2315,18 +2428,51 @@ export class WsBridge {
   /** DB-authoritative role of the connected daemon (controlled nodes are a restricted surface). */
   private daemonNodeRole: NodeRole = NODE_ROLE.FULL;
   private authenticated = false;
+  private daemonAuthenticatedAt = 0;
+  private rebalanceClosedWs = new WeakSet<WebSocket>();
   /** Current daemon generation has completed durable route reconciliation. */
+  getCliControlRuntimeStatus(): CliControlRuntimeStatus | null {
+    return this.cliControlRuntimeStatus;
+  }
+
+  setCliControlRuntimeStatus(status: CliControlRuntimeStatus | null): void {
+    this.cliControlRuntimeStatus = status;
+  }
+
+  private persistCliControlRuntimeStatus(status: CliControlRuntimeStatus): void {
+    if (!this.db || this.daemonNodeRole !== NODE_ROLE.FULL) return;
+    void this.db.execute(
+      `UPDATE servers
+          SET cli_control_runtime_status = CASE
+            WHEN COALESCE(cli_control_enabled, FALSE) THEN $2
+            ELSE 'disabled'
+          END
+        WHERE id = $1`,
+      [this.serverId, status],
+    ).catch((err) => {
+      logger.warn({ err, serverId: this.serverId, status }, 'Failed to persist CLI control runtime status');
+    });
+  }
+
   private remoteDesktopAuthorityReadyGeneration: number | null = null;
   private daemonVersion: string | null = null;
+  private cliControlRuntimeStatus: CliControlRuntimeStatus | null = null;
+  private taskPairEngineEnvDisabled = false;
   private supportedSharedContextRuntimeBackends: readonly string[] | null = null;
   private daemonControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
   private daemonControlledOs: ControlledNodeOs | null = null;
   private daemonControlledArch: string | null = null;
   private controlledNodeArtifactAvailable = true;
   private controlledNodeArtifactUnavailableReason: string | null = null;
+  private controlledNodeArtifactTargetVersion: string | null = null;
+  private controlledNodeBridgedToEdge = false;
+  private controlledAbiPromotionSeq = 0;
+  private controlledAbiPromotionCommitSeq = 0;
+  private controlledAbiPromotionPromise: Promise<void> | null = null;
   /** The authenticated controlled node's public ID (from `servers.node_id`), sent back in its heartbeat acks. */
   private daemonControlledNodeId: ControlledNodeId | null = null;
   private daemonOwnerUserId: string | null = null;
+  private lastUserIdentityPublishAttemptPushed = 0;
   private serverName: string | null = null;
   private lastCapabilityRevisionSent = 0;
   private capabilitySyncInitialized = false;
@@ -2343,15 +2489,22 @@ export class WsBridge {
     promise: Promise<void>;
   } | null = null;
   private lastHeartbeatDbWriteAt = 0;
+  private lastHeartbeatReceivedAt = 0;
   private lastHeartbeatDbVersion: string | null = null;
   private lastHeartbeatDbGeneration: number | null = null;
+  private lastHeartbeatDbCapabilitiesGeneration: number | null = null;
   private lastHeartbeatDbStatus: 'online' | 'offline' | null = null;
+  private controlledNodeRuntimeArch: string | null = null;
 
   private resetHeartbeatDbPersistenceState(status: 'online' | 'offline' | null = null): void {
     this.lastHeartbeatDbWriteAt = 0;
     this.lastHeartbeatDbVersion = null;
     this.lastHeartbeatDbGeneration = null;
+    this.lastHeartbeatDbCapabilitiesGeneration = null;
     this.lastHeartbeatDbStatus = status;
+    if (status === 'offline' || status === null) {
+      this.lastHeartbeatReceivedAt = 0;
+    }
   }
 
   private persistHeartbeatIfDue(
@@ -2368,40 +2521,58 @@ export class WsBridge {
     const normalizedVersion = typeof daemonVersion === 'string' ? daemonVersion : null;
     const now = Date.now();
     const force = options?.force === true;
+    const needsControlledCapabilitiesPersist = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.lastHeartbeatDbCapabilitiesGeneration !== connectionGeneration;
+    const controlledCapabilities = options?.controlledCapabilities
+      ?? (needsControlledCapabilitiesPersist ? [...this.controlledNodeCapabilities] : undefined);
+    const runtimeArch = options?.runtimeArch !== undefined
+      ? options.runtimeArch
+      : (needsControlledCapabilitiesPersist ? this.controlledNodeRuntimeArch : undefined);
     const isDue = force
       || this.lastHeartbeatDbStatus !== 'online'
       || this.lastHeartbeatDbGeneration !== connectionGeneration
       || this.lastHeartbeatDbVersion !== normalizedVersion
       || this.lastHeartbeatDbWriteAt <= 0
+      || needsControlledCapabilitiesPersist
       || (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
     if (!isDue) return;
 
     const prevWriteAt = this.lastHeartbeatDbWriteAt;
     const prevVersion = this.lastHeartbeatDbVersion;
     const prevGeneration = this.lastHeartbeatDbGeneration;
+    const prevCapabilitiesGeneration = this.lastHeartbeatDbCapabilitiesGeneration;
     const prevStatus = this.lastHeartbeatDbStatus;
 
     this.lastHeartbeatDbWriteAt = now;
     this.lastHeartbeatDbVersion = normalizedVersion;
     this.lastHeartbeatDbGeneration = connectionGeneration;
+    if (controlledCapabilities !== undefined) {
+      this.lastHeartbeatDbCapabilitiesGeneration = connectionGeneration;
+    }
     this.lastHeartbeatDbStatus = 'online';
 
-    const writePromise = options?.controlledCapabilities !== undefined || options?.runtimeArch !== undefined
+    const writePromise = controlledCapabilities !== undefined || runtimeArch !== undefined
       ? updateServerHeartbeat(
           db,
           this.serverId,
           normalizedVersion,
-          options?.controlledCapabilities,
-          options?.runtimeArch,
+          controlledCapabilities,
+          runtimeArch,
         )
       : updateServerHeartbeat(db, this.serverId, normalizedVersion);
 
     writePromise.catch((err) => {
-      if (this.daemonGeneration === connectionGeneration && this.lastHeartbeatDbWriteAt === now) {
-        this.lastHeartbeatDbWriteAt = prevWriteAt;
-        this.lastHeartbeatDbVersion = prevVersion;
-        this.lastHeartbeatDbGeneration = prevGeneration;
-        this.lastHeartbeatDbStatus = prevStatus;
+      if (this.daemonGeneration === connectionGeneration) {
+        if (this.lastHeartbeatDbWriteAt === now) {
+          this.lastHeartbeatDbWriteAt = prevWriteAt;
+          this.lastHeartbeatDbVersion = prevVersion;
+          this.lastHeartbeatDbGeneration = prevGeneration;
+          this.lastHeartbeatDbStatus = prevStatus;
+        }
+        if (controlledCapabilities !== undefined
+          && this.lastHeartbeatDbCapabilitiesGeneration === connectionGeneration) {
+          this.lastHeartbeatDbCapabilitiesGeneration = prevCapabilitiesGeneration;
+        }
       }
       logger.error({ err }, options?.logLabel ?? 'Failed to update heartbeat');
     });
@@ -2527,16 +2698,39 @@ export class WsBridge {
     db: Database,
     connectionGeneration: number,
   ): void {
+    this.lastHeartbeatReceivedAt = Date.now();
     const hbVersion = typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion;
     if (typeof hbVersion === 'string') this.daemonVersion = hbVersion;
     this.persistHeartbeatIfDue(db, connectionGeneration, hbVersion);
-    try { ws.send(JSON.stringify(heartbeatAckWithClock(
-      msg,
-      this.daemonControlledNodeId,
-      this.serverId,
-      this.daemonNodeRole === NODE_ROLE.CONTROLLED ? controlledNodeAdvertisedUrls() : undefined,
-      this.daemonControlledAbiProfile,
-    ))); } catch { /* ignore */ }
+    let ackSent = false;
+    try {
+      ws.send(JSON.stringify(heartbeatAckWithClock(
+        msg,
+        this.daemonControlledNodeId,
+        this.serverId,
+        this.daemonNodeRole === NODE_ROLE.CONTROLLED ? controlledNodeAdvertisedUrls() : undefined,
+        this.daemonControlledAbiProfile,
+      )));
+      ackSent = true;
+    } catch { /* ignore */ }
+    if (ackSent && this.daemonWs === ws && this.daemonGeneration === connectionGeneration) {
+      const firstHeartbeatAck = this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration;
+      this.controlledNodeHeartbeatAckedGeneration = connectionGeneration;
+      if (
+        firstHeartbeatAck
+        && this.authenticated
+        && this.authPromise === null
+      ) {
+        setImmediate(() => {
+          if (
+            this.daemonWs !== ws
+            || this.daemonGeneration !== connectionGeneration
+            || !this.authenticated
+          ) return;
+          this.flushPendingDaemonUpgrade(ws);
+        });
+      }
+    }
     void this.sendRemoteDesktopNodeContext(db, ws, connectionGeneration);
   }
 
@@ -2659,6 +2853,7 @@ export class WsBridge {
     restartAttempts: number;
     restartInFlight: boolean;
     restartTimer: ReturnType<typeof setTimeout> | null;
+    restartDeferredWhileBusy?: boolean;
   } | null = null;
   /** Restart backoff for the legacy Windows restart-nudge, kept outside
    *  `legacyUpgradeRescuePreparation` so it survives that per-generation
@@ -2699,7 +2894,18 @@ export class WsBridge {
    */
   private consoleSubscriptions = new Map<WebSocket, Map<string, { subscriptionId: string; projectName: string; coordinatorSessionName: string }>>();
   private mobileSockets = new Set<WebSocket>();
-  private queue: Array<{ message: string; queuedAt: number }> = [];
+  private queue: Array<{
+    message: string;
+    queuedAt: number;
+    autoBootstrapSubSessionId?: string;
+    cancelled?: boolean;
+  }> = [];
+  private deferredAutoBootstrapStarts = new Map<string, { message: string; queuedAt: number }>();
+  private verifyingAutoBootstrapStarts = new Map<string, number>();
+  private pendingExpiredAutoBootstrapCleanupIds = new Set<string>();
+  private deliveredAutoBootstrapStarts = new Map<string, number>();
+  private cancelledAutoBootstrapIds = new Set<string>();
+  private autoBootstrapVerifyRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Audit fix (78-server reconnect-storm investigation, 2026-05-11) —
@@ -2736,6 +2942,22 @@ export class WsBridge {
   private upgradeBlockedSyncRequiredGeneration: number | null = null;
   /** Connection generation whose persisted blocker replay has completed. */
   private upgradeBlockedSyncCompleteGeneration: number | null = null;
+  /** Connection generation whose controlled-node heartbeat_ack has been sent on the wire. */
+  private controlledNodeHeartbeatAckedGeneration = 0;
+  private daemonSupportsRestartResponse = false;
+  private daemonSupportsCloudDocSummaryAck = false;
+  private sessionDbMutationChains = new Map<string, Promise<void>>();
+  private sessionRestartEpochs = new Map<string, number>();
+  private committedSessionRestartEpochs = new Map<string, number>();
+  private lastObservedSubSessionRuntimeEpoch = new Map<string, string>();
+  private supersededSubSessionRuntimeEpochs = new Map<string, Set<string>>();
+  private pendingRestartEntries = new Map<string, {
+    sessionName: string;
+    epoch: number;
+    timedOut: boolean;
+    persistApplied?: (applied: AppliedSessionRestartState) => Promise<void>;
+    cleanupTimer: ReturnType<typeof setTimeout>;
+  }>();
   private seenUpgradeBlockedFailures = new Map<string, number>();
   private browserRateLimiter = new MemoryRateLimiter();
   /** Per share socket, per lane: the tail of the ordered command chain and how many wait in it. */
@@ -2769,13 +2991,22 @@ export class WsBridge {
 
   /** browser socket → userId (for session ownership checks) */
   private browserUserIds = new Map<WebSocket, string>();
+  /** browser socket → user's sessions_valid_after epoch at connection time */
+  private browserSessionEpochs = new Map<WebSocket, number>();
+  /** browser socket → companion credential provenance when connected as a companion */
+  private browserCompanionProvenance = new Map<WebSocket, CompanionCredentialRecord>();
   /** Sockets admitted through Owner/Participant controlled-machine access. */
   private controlledTargetBrowserSockets = new Set<WebSocket>();
+  /** Non-owner standard FULL sockets admitted via machine-group membership. */
+  private standardGroupBrowserSockets = new Set<WebSocket>();
   private readonly controlledBrowserReads: ControlledBrowserReadGate;
   /** browser socket → live share-scoped authorization state */
   private browserShareStates = new Map<WebSocket, ShareScopedSocketState>();
   private shareCoverageResolver: ShareCoverageResolver = resolveShareCoverageFromDb;
   private sessionRuntimeTypes = new Map<string, 'process' | 'transport' | 'unknown'>();
+  private sessionAgentTypes = new Map<string, { agentType: string | null; cachedAt: number }>();
+  private sessionAgentTypeInvalidated = new Set<string>();
+  private sessionAgentTypeEpoch = 0;
   private activeDispatchIds = new Map<string, string>();
 
   /** db reference for session ownership checks */
@@ -2785,6 +3016,11 @@ export class WsBridge {
   private providerStatus = new Map<string, boolean>();
   /** Cached advanced P2P capabilities for the current authenticated daemon socket. */
   private daemonP2pWorkflowCapabilities: DaemonP2pWorkflowCapabilities | null = null;
+  private pendingPreAuthDaemonHello: {
+    ws: WebSocket;
+    generation: number;
+    msg: Record<string, unknown>;
+  } | null = null;
   /** Strict auth-advertised capability versions for a CONTROLLED node socket. */
   private controlledNodeCapabilities = new Set<ControlledNodeCapability>();
   /** Latest sanitized OpenSpec Auto Deliver projections; protocol routing waits for shared message constants. */
@@ -2831,6 +3067,26 @@ export class WsBridge {
    * sender that isn't subscribed to the session. See CommandAckOriginRouter.
    */
   private readonly commandAckOrigins = new CommandAckOriginRouter(COMMAND_ACK_ORIGIN_TTL_MS);
+  private readonly pendingLiveActivityQuestions = new Map<string, {
+    sessionName: string;
+    header?: string;
+    question?: string;
+    suppressedAuto?: boolean;
+    updatedAt: number;
+  }>();
+  private readonly pendingRestAskAnswers = new Map<string, {
+    token: symbol;
+    generation: number;
+    sessionName: string;
+    toolUseId: string;
+    actorKey: string;
+    answer: string;
+    waiters: Set<(result: {
+      status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+      error?: string;
+      delivery?: string;
+    }) => void>;
+  }>();
 
   private readonly peerAuditRouter: PeerAuditUnicastRouter = new PeerAuditUnicastRouter(
     undefined,
@@ -2993,10 +3249,64 @@ export class WsBridge {
       if (!db || !env) return;
       void notifyRemoteDesktopAutoUnlock(db, env, event);
     },
+    onIdle: () => this.scheduleAutoUpgradeFlushAtIdleBoundary(),
+    now: () => Date.now(),
+  });
+
+  /** Interactive controlled-node PTY sessions; single-cast per owning browser socket. */
+  private readonly machineTerminalRouter = new MachineTerminalRouter({
+    serverId: () => this.serverId,
+    database: () => this.db,
+    daemonAvailable: () => Boolean(
+      this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.daemonWs?.readyState === WebSocket.OPEN,
+    ),
+    daemonSupportsTerminal: () => (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.hasDaemonCapability(MACHINE_TERMINAL_CAPABILITY)
+    ),
+    daemonSupportsTerminalReattach: () => (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.hasDaemonCapability(MACHINE_TERMINAL_REATTACH_CAPABILITY)
+    ),
+    daemonGeneration: () => this.daemonGeneration,
+    sendDaemon: (message, generation) => this.trySendMachineTerminal(message, generation),
+    sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
+    browserBufferedBytes: (socket) => (
+      typeof socket.bufferedAmount === 'number' && Number.isFinite(socket.bufferedAmount)
+        ? socket.bufferedAmount
+        : 0
+    ),
+    daemonBufferedBytes: () => (
+      this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number' && Number.isFinite(this.daemonWs.bufferedAmount)
+        ? this.daemonWs.bufferedAmount
+        : 0
+    ),
+    audit: (event, fields) => {
+      incrementCounter('machine_terminal.session_event', { event });
+      const db = this.db;
+      if (!db) return;
+      const { userId, serverId, ...details } = fields;
+      void logAudit({
+        userId: typeof userId === 'string' ? userId : undefined,
+        serverId: typeof serverId === 'string' ? serverId : this.serverId,
+        action: event,
+        details,
+      }, db);
+    },
   });
 
   /** Per-request memory management pending map — routes sensitive admin responses via requestId unicast. */
   private pendingMemoryManagementRequests = new Map<string, { socket: WebSocket; timer: ReturnType<typeof setTimeout> }>();
+  /** Timed, daemon-generation-bound unicast routes for owner-only AGY banked reset responses. */
+  private pendingAgyBankedResetsRequests = new Map<string, {
+    socket: WebSocket;
+    responseType: string;
+    requestId: string;
+    daemonGeneration: number;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   /** Per-request HTTP timeline/history relay pending map. */
   private pendingHttpTimelineRequests = new Map<string, PendingHttpTimelineRequest>();
@@ -3017,6 +3327,18 @@ export class WsBridge {
 
   /** Lightweight per-session hot cache for Watch first-paint text. */
   private recentTextBySession = new Map<string, WatchRecentTextRow[]>();
+  /** Latest completed (non-streaming) live main-session text for Live Activity detail. */
+  private liveActivityCompletedTextBySession = new Map<string, { eventId: string; text: string; ts: number; detailKind: 'user_prompt' | 'reply' }>();
+  /** Latest active streaming assistant text per working main session (>= 12 chars). */
+  private liveActivityStreamingTextBySession = new Map<string, { eventId: string; text: string; ts: number }>();
+  /** Epoch ms of last Live Activity push triggered by a streaming reply chunk per main session. */
+  private liveActivityLastStreamingPushAtBySession = new Map<string, number>();
+  /** Start timestamp (epoch ms) per currently working/waiting non-incognito main session. */
+  private liveActivityStartedAtBySession = new Map<string, number>();
+  /** Streaming/automation eventIds stored in recentTextBySession that must never leak to Live Activity. */
+  private liveActivityExcludedRecentEventIds = new Map<string, Set<string>>();
+  /** Latest terminal timeline timestamp per main session to fence stale pre-idle Live Activity replays. */
+  private liveActivityLastTerminalTsBySession = new Map<string, number>();
   /** Content-bearing timeline events discarded because nobody was subscribed. */
   private timelineNoSubscriberDrops = 0;
   private lastTimelineNoSubscriberLogAt = 0;
@@ -3080,27 +3402,14 @@ export class WsBridge {
    * reply: owner-only reads and changes of the machine's agent configuration.
    */
   private readonly machineConfigRequests = new DaemonRequestTracker();
+  private readonly cloudDocSummaryAckRequests = new DaemonRequestTracker();
 
-  private pendingPreviewRequests = new Map<string, PendingPreviewRequest>();
-
-  /** Active preview WS tunnels: wsId → WsTunnelState */
-  private previewWsTunnels = new Map<string, WsTunnelState>();
-
-  /**
-   * Deferred preview WS upgrades awaiting the upstream subprotocol (run
-   * 8a975732-23a P1.5.1). The HTTP upgrade handshake is held open until the
-   * daemon reports the upstream-negotiated subprotocol via `WS_OPENED.protocol`,
-   * so the proxy can echo it in the `Sec-WebSocket-Protocol` handshake response
-   * and the browser's `WebSocket.protocol` reads the correct value end-to-end.
-   * On `WS_OPENED` we call `completeUpgrade(protocol)` to finish the handshake.
-   */
-  private pendingPreviewWsUpgrades = new Map<string, {
-    previewId: string;
-    /** Completes the held-open handshake selecting `protocol`; resolves the upgraded browser socket, null on failure. */
-    completeUpgrade: (protocol: string | undefined) => Promise<WebSocket | null>;
-    /** Open timeout guarding against a daemon that never replies WS_OPENED/WS_ERROR. */
-    openTimer: ReturnType<typeof setTimeout>;
-  }>();
+  private readonly pendingTcpTunnelRegistrations = new Set<PendingTcpTunnelRegistration>();
+  private readonly tcpTunnelSessions = new Set<TcpTunnelSessionState>();
+  private readonly tcpTunnelStreams = new Map<number, TcpTunnelStreamState>();
+  private pendingDaemonAbortTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextTcpTunnelStreamId = 1;
+  private tcpTunnelLimitsOverride: Partial<TcpTunnelRuntimeLimits> | null = null;
 
   /**
    * Per-session subscription reference counts derived from browser sockets.
@@ -3113,6 +3422,8 @@ export class WsBridge {
    * Used to ignore stale async subscribe callbacks when a later subscribe/unsubscribe wins.
    */
   private terminalSubscriptionRevisions = new Map<WebSocket, Map<string, number>>();
+  /** In-flight async ownership/addBrowserSessionSubscription promises keyed by (ws, session). */
+  private pendingTerminalSubscribes = new Map<WebSocket, Map<string, Promise<void>>>();
 
   /**
    * Per-(session, browser) forwarding queues.
@@ -3120,6 +3431,13 @@ export class WsBridge {
    * session → browser → queue
    */
   private terminalQueues = new Map<string, Map<WebSocket, TerminalForwardQueue>>();
+  /** Pending unicast terminal.raw_replay requests mapped by bridge-allocated requestId. */
+  private pendingTerminalReplayRequests = new Map<string, {
+    socket: WebSocket;
+    sessionName: string;
+    clientRequestId?: string;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   // ── Command ack reliability (see shared/ack-protocol.ts) ────────────────
   /** commandId → inflight state; sticky-pod makes this authoritative per daemon. */
@@ -3152,18 +3470,6 @@ export class WsBridge {
       // Don't keep the process alive just for cleanup
       cleanupSweepHandle.unref?.();
     }
-    // Tell the registry which previews still have a live relay so its idle
-    // cleanup skips them (run 8a975732-23a P1.4). Installed once; routes to the
-    // owning bridge instance by serverId. Idempotent re-install is harmless.
-    setPreviewActiveRelayHook((serverId, previewId) =>
-      WsBridge.instances.get(serverId)?.hasActivePreviewRelay(previewId) ?? false,
-    );
-    // When the registry evicts a preview (idle or hard-lifetime), tear down any
-    // relay that survived the race — abort pending HTTP relays + close WS
-    // tunnels deterministically (P1.4.2). Routes to the owning bridge instance.
-    setPreviewEvictedHook((serverId, previewId) =>
-      WsBridge.instances.get(serverId)?.terminatePreviewRelaysForPreview(previewId),
-    );
   }
 
   private static shareSweepBridges = new Set<WsBridge>();
@@ -3241,6 +3547,12 @@ export class WsBridge {
     return WsBridge.instances.get(serverId);
   }
 
+  static {
+    defaultPortForwardRouter.configure({
+      lookupBridge: (serverId) => WsBridge.find(serverId),
+    });
+  }
+
   /** Update cached server display name when renamed via HTTP API. */
   setServerName(name: string): void {
     const trimmed = name.trim();
@@ -3267,11 +3579,15 @@ export class WsBridge {
    * clear any stale failed/deferred/available upgrade state if the running
    * server image intentionally omits that platform's executable bundle.
    */
-  syncControlledNodeArtifactAvailability(availability: ControlledNodeUpgradeArtifactAvailability): void {
+  syncControlledNodeArtifactAvailability(availability: ControlledNodeResolvedUpgradeArtifactAvailability): void {
     this.controlledNodeArtifactAvailable = availability.available;
     this.controlledNodeArtifactUnavailableReason = availability.available
       ? null
       : (availability.reason ?? 'executable_not_built');
+    this.controlledNodeArtifactTargetVersion = availability.available
+      ? (availability.targetVersion ?? null)
+      : null;
+    this.controlledNodeBridgedToEdge = availability.available && Boolean(availability.bridgedToEdge);
     if (!availability.available && this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.clearControlledNodeUnavailableUpgradeState();
     }
@@ -3359,6 +3675,46 @@ export class WsBridge {
 
   static getAll(): Map<string, WsBridge> {
     return WsBridge.instances;
+  }
+
+  static getEarliestConnectedDaemonAt(): number | null {
+    let earliest: number | null = null;
+    for (const bridge of WsBridge.getAll().values()) {
+      if (!bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      const connectedAt = bridge.daemonAuthenticatedAt;
+      if (connectedAt > 0 && (earliest === null || connectedAt < earliest)) {
+        earliest = connectedAt;
+      }
+    }
+    return earliest;
+  }
+
+  private static liveActivityProviderRegistered = false;
+
+  static ensureLiveActivityBridgeProvider(): void {
+    if (WsBridge.liveActivityProviderRegistered) return;
+    WsBridge.liveActivityProviderRegistered = true;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (_userId, allowedServerIds) => {
+        const snapshots: BridgeLiveActivityServerSnapshot[] = [];
+        for (const bridge of WsBridge.getAll().values()) {
+          if (!bridge.isAuthenticated) continue;
+          const snap = bridge.getLiveActivitySessionsSnapshot();
+          if (!allowedServerIds.has(snap.serverId)) continue;
+          snapshots.push(snap);
+        }
+        return snapshots;
+      },
+      hasActiveMobileSocketForUser: (userId) => WsBridge.hasActiveMobileSocketForUser(userId),
+    });
+  }
+
+  static hasActiveMobileSocketForUser(userId: string): boolean {
+    for (const bridge of WsBridge.getAll().values()) {
+      if (bridge.getUserPushSocketPresence(userId).hasMobileSocket) return true;
+    }
+    return false;
   }
 
   timelineQueueStatsForTests(ws: WebSocket): { bytes: number; pending: number; pendingGaps: number } {
@@ -4708,8 +5064,8 @@ export class WsBridge {
       logger.warn({ requestId, serverId: this.serverId, type: msg.type }, 'WsBridge: duplicate timeline request id replaced');
     }
     const timer = setTimeout(() => {
-      this.removeTimelineRequestGroupMember(requestId);
-      this.cancelDaemonTimelineRequest(requestId);
+      const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+      if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
     }, TIMELINE_PENDING_UNICAST_TIMEOUT_MS);
     timer.unref?.();
     const sessionName = optionalString(msg.sessionName);
@@ -4727,7 +5083,12 @@ export class WsBridge {
     });
   }
 
-  private removeTimelineRequestGroupMember(requestId: string): void {
+  /**
+   * Removes one caller from a timeline deduplication group. Returns the canonical
+   * daemon requestId only when no surviving aliases remain and upstream cancellation
+   * is needed (or returns `requestId` for non-deduplicated requests).
+   */
+  private leaveTimelineRequestGroupMember(requestId: string): string | null {
     const pending = this.pendingTimelineRequests.get(requestId);
     if (pending) {
       clearTimeout(pending.timer);
@@ -4742,34 +5103,25 @@ export class WsBridge {
       this.pendingHttpTimelineRequests.delete(requestId);
     }
     const key = this.timelineRequestKeys.get(requestId);
-    if (!key) return;
-    this.timelineRequestKeys.delete(requestId);
+    if (!key) return requestId;
     const aliases = this.timelineRequestAliases.get(key);
-    if (this.timelineInFlightByKey.get(key) === requestId) {
-      this.timelineInFlightByKey.delete(key);
-      for (const alias of aliases ?? []) {
-        if (alias === requestId) continue;
-        const aliasPending = this.pendingTimelineRequests.get(alias);
-        if (aliasPending) {
-          clearTimeout(aliasPending.timer);
-          this.pendingTimelineRequests.delete(alias);
-        }
-        const aliasHttp = this.pendingHttpTimelineRequests.get(alias);
-        if (aliasHttp) {
-          clearTimeout(aliasHttp.timer);
-          if (aliasHttp.abortSignal && aliasHttp.abortHandler) aliasHttp.abortSignal.removeEventListener('abort', aliasHttp.abortHandler);
-          this.pendingHttpTimelineRequests.delete(alias);
-        }
-        this.timelineRequestKeys.delete(alias);
-      }
-      this.timelineRequestAliases.delete(key);
-      return;
+    const canonical = this.timelineInFlightByKey.get(key);
+    if (!aliases || !canonical) {
+      this.timelineRequestKeys.delete(requestId);
+      return requestId;
     }
-    aliases?.delete(requestId);
-    if (!aliases || aliases.size === 0) {
+    aliases.delete(requestId);
+    if (requestId !== canonical) {
+      this.timelineRequestKeys.delete(requestId);
+    }
+    if (aliases.size === 0) {
       this.timelineRequestAliases.delete(key);
       this.timelineInFlightByKey.delete(key);
+      this.timelineRequestKeys.delete(canonical);
+      this.timelineRequestKeys.delete(requestId);
+      return canonical;
     }
+    return null;
   }
 
   /**
@@ -5066,18 +5418,10 @@ export class WsBridge {
       }
     }
     this.pruneCanceledTimelineDataPlaneJobs();
-    for (const [requestId, pending] of this.pendingTimelineRequests) {
+    for (const [requestId, pending] of [...this.pendingTimelineRequests]) {
       if (pending.socket !== ws) continue;
-      const key = this.timelineRequestKeys.get(requestId);
-      if (key) {
-        this.timelineRequestKeys.delete(requestId);
-        const aliases = this.timelineRequestAliases.get(key);
-        aliases?.delete(requestId);
-        if (aliases?.size === 0) {
-          this.timelineRequestAliases.delete(key);
-          this.timelineInFlightByKey.delete(key);
-        }
-      }
+      const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+      if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
     }
   }
 
@@ -5575,6 +5919,7 @@ export class WsBridge {
         msg = { ...msg, requestIds: [...aliases] };
         this.timelineInFlightByKey.delete(key);
         this.timelineRequestAliases.delete(key);
+        this.timelineRequestKeys.delete(primaryRequestId);
         for (const alias of aliases) this.timelineRequestKeys.delete(alias);
       }
     }
@@ -6133,6 +6478,7 @@ export class WsBridge {
       userId,
       role: authorization.role,
       serverId: this.serverId,
+      ...(this.daemonOwnerUserId ? { isServerOwner: this.daemonOwnerUserId === userId } : {}),
       requestId,
       source: 'server_bridge',
       boundProjects: authorization.boundProjects,
@@ -6179,7 +6525,17 @@ export class WsBridge {
       // generation's request waiters before swapping `daemonWs`; otherwise the
       // old socket's identity-guarded close handler cannot see or drain them.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
-      try { this.daemonWs.close(1001, 'replaced'); } catch { /* ignore */ }
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
+      defaultPortForwardRouter.onDaemonDisconnected(this.serverId, replacedGeneration);
+      revokeAllTurnAuthorityGrantsForServer(this.serverId);
+      const oldWs = this.daemonWs;
+      this.authenticated = false;
+      this.closeAllTcpTunnels(1001, 'daemon_replaced');
+      this.clearPendingDaemonTunnelAbortsForGeneration(replacedGeneration);
+      try { oldWs.close(1001, 'replaced'); } catch { /* ignore */ }
     }
     this.daemonWs = ws;
     // A test double or abrupt transport can emit `close` synchronously while
@@ -6193,6 +6549,7 @@ export class WsBridge {
     // stale result to a new waiter (10.6).
     this.daemonGeneration++;
     const connectionGeneration = this.daemonGeneration;
+    this.lastSentCronExecutionByJob.clear();
     // `daemon.hello.helloEpoch` is process-local and restarts from one after a
     // daemon upgrade.  Scope the cached capability advertisement to this exact
     // transport generation: when a replacement socket closes asynchronously,
@@ -6201,16 +6558,21 @@ export class WsBridge {
     // process's lower hello epoch look stale forever, leaving browsers on the
     // pre-upgrade capability snapshot even though the new daemon is healthy.
     this.daemonP2pWorkflowCapabilities = null;
+    this.pendingPreAuthDaemonHello = null;
     this.remoteDesktopAuthorityReadyGeneration = null;
     this.directFileTransferRouter.setDaemonGeneration(connectionGeneration);
     this.remoteDesktopRouter.setDaemonGeneration(connectionGeneration);
+    this.machineTerminalRouter.setDaemonGeneration(connectionGeneration);
     abandonPriorGenerations(this.serverId, this.daemonGeneration);
     // Invalidate every pending peer-audit response route: the prior daemon
     // is gone, and any reply that arrives for it must not be delivered to a
     // browser that has since reconnected.
     this.peerAuditRouter.setDaemonGeneration(this.daemonGeneration);
+    this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
+    this.resolvePendingRestAskAnswersOffline(this.daemonGeneration);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
+    this.daemonAuthenticatedAt = 0;
     this.lastCapabilityRevisionSent = 0;
     this.capabilitySyncInitialized = false;
     this.lastCapabilityHeartbeatRefreshAt = 0;
@@ -6227,6 +6589,9 @@ export class WsBridge {
     this.credentialPromise = null;
     this.upgradeBlockedSyncRequiredGeneration = null;
     this.upgradeBlockedSyncCompleteGeneration = null;
+    this.controlledNodeHeartbeatAckedGeneration = 0;
+    this.daemonSupportsRestartResponse = false;
+    this.daemonSupportsCloudDocSummaryAck = false;
     this.supportedSharedContextRuntimeBackends = null;
 
     // Auth timeout
@@ -6283,6 +6648,14 @@ export class WsBridge {
           return;
         }
       }
+      if (
+        msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO
+        && this.authPromise
+        && !this.authenticated
+      ) {
+        this.pendingPreAuthDaemonHello = { ws, generation: connectionGeneration, msg };
+        return;
+      }
       if (this.authPromise) {
         const pendingAuth = this.authPromise;
         try { await pendingAuth; } catch { /* ignore — closed below */ }
@@ -6331,6 +6704,15 @@ export class WsBridge {
           }
         };
 
+        if (this.controlledAbiPromotionPromise) {
+          await this.controlledAbiPromotionPromise;
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+        }
+        const authStartPromotionSeq = this.controlledAbiPromotionSeq;
+        const authStartPromotionCommitSeq = this.controlledAbiPromotionCommitSeq;
         const tokenHash = sha256Hex(msg.token);
         const lookupStartedAt = Date.now();
         let server: {
@@ -6419,23 +6801,183 @@ export class WsBridge {
           return;
         }
 
-        if (server.node_role === NODE_ROLE.CONTROLLED) {
-          const storedProfile = normalizeControlledNodeAbiProfile(server.abi_profile);
+        const resolvedRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
+        const resolvedControlledCapabilities = resolvedRole === NODE_ROLE.CONTROLLED
+          ? parseAdvertisedControlledNodeCapabilities(msg.capabilities)
+          : { ok: true as const, value: [] as const };
+        if (!resolvedControlledCapabilities.ok && resolvedRole === NODE_ROLE.CONTROLLED) {
+          // Wait until ABI validation runs before emitting capability close if ABI is already invalid.
+        }
+        let resolvedControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
+        if (resolvedRole === NODE_ROLE.CONTROLLED) {
+          if (
+            this.controlledAbiPromotionPromise
+            || this.controlledAbiPromotionSeq !== authStartPromotionSeq
+            || this.controlledAbiPromotionCommitSeq !== authStartPromotionCommitSeq
+          ) {
+            if (this.controlledAbiPromotionPromise) {
+              await this.controlledAbiPromotionPromise;
+              if (!isCurrentAuthConnection()) {
+                finishLocalAuth();
+                return;
+              }
+            }
+            const freshRow = await db.queryOne<{
+              node_role?: string | null;
+              abi_profile?: unknown;
+              revoked_at?: unknown;
+            }>(
+              'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+              [this.serverId],
+            ).catch(() => null);
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+            if (!freshRow || freshRow.revoked_at != null) {
+              ws.close(4003, 'revoked');
+              finishLocalAuth();
+              return;
+            }
+            if (freshRow.node_role !== NODE_ROLE.CONTROLLED) {
+              ws.close(4002, 'abi_profile_mismatch');
+              finishLocalAuth();
+              return;
+            }
+            server.abi_profile = freshRow.abi_profile;
+          }
+          const rawStoredProfile = server.abi_profile;
+          const storedProfile = rawStoredProfile === null || rawStoredProfile === undefined
+            ? CONTROLLED_NODE_ABI_MODERN
+            : normalizeControlledNodeAbiProfile(rawStoredProfile);
           const advertisedProfile = normalizeControlledNodeAbiProfile(msg[CONTROLLED_NODE_ABI_PROFILE_FIELD]);
-          if (!storedProfile || advertisedProfile !== storedProfile) {
+          if (!storedProfile || !advertisedProfile) {
             ws.close(4002, 'abi_profile_mismatch');
             finishLocalAuth();
             return;
           }
-          this.daemonControlledAbiProfile = storedProfile;
-        } else {
-          this.daemonControlledAbiProfile = CONTROLLED_NODE_ABI_MODERN;
+          const needsEdgePromotion = advertisedProfile === CONTROLLED_NODE_ABI_EDGE
+            && storedProfile !== CONTROLLED_NODE_ABI_EDGE;
+          if (!needsEdgePromotion && advertisedProfile !== storedProfile) {
+            ws.close(4002, 'abi_profile_mismatch');
+            finishLocalAuth();
+            return;
+          }
+          // Validate the entire controlled auth contract before persisting an
+          // ABI profile promotion in DB so rejected frames never mutate state.
+          if (!resolvedControlledCapabilities.ok) {
+            logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected: invalid capabilities');
+            ws.close(4002, 'invalid_capabilities');
+            finishLocalAuth();
+            return;
+          }
+          if (needsEdgePromotion) {
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+            this.controlledAbiPromotionSeq += 1;
+            let resolvePromotion!: () => void;
+            const promotionLock = new Promise<void>((res) => { resolvePromotion = res; });
+            this.controlledAbiPromotionPromise = promotionLock;
+            try {
+              let promotionResult: { changes: number };
+              try {
+                promotionResult = await db.execute(
+                  `UPDATE servers
+                      SET abi_profile = $2
+                    WHERE id = $1
+                      AND node_role = $3
+                      AND (abi_profile IS NULL OR abi_profile IN ($4, $5))
+                      AND revoked_at IS NULL`,
+                  [
+                    this.serverId,
+                    CONTROLLED_NODE_ABI_EDGE,
+                    NODE_ROLE.CONTROLLED,
+                    CONTROLLED_NODE_ABI_MODERN,
+                    CONTROLLED_NODE_ABI_GLIBC217,
+                  ],
+                );
+              } catch (err) {
+                if (!isCurrentAuthConnection()) {
+                  finishLocalAuth();
+                  return;
+                }
+                logger.warn({ err, serverId: this.serverId }, 'Controlled daemon auth aborted: failed to persist edge abi_profile promotion');
+                ws.close(1011, 'auth_error');
+                finishLocalAuth();
+                return;
+              }
+              let promotionCommitted = promotionResult.changes === 1;
+              if (!promotionCommitted) {
+                const freshRow = await db.queryOne<{
+                  node_role?: string | null;
+                  abi_profile?: unknown;
+                  revoked_at?: unknown;
+                }>(
+                  'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                  [this.serverId],
+                ).catch(() => null);
+                if (
+                  freshRow
+                  && freshRow.revoked_at == null
+                  && freshRow.node_role === NODE_ROLE.CONTROLLED
+                  && normalizeControlledNodeAbiProfile(freshRow.abi_profile) === CONTROLLED_NODE_ABI_EDGE
+                ) {
+                  promotionCommitted = true;
+                }
+              }
+              if (promotionCommitted) {
+                this.controlledAbiPromotionCommitSeq += 1;
+              }
+              if (!isCurrentAuthConnection()) {
+                if (
+                  promotionCommitted
+                  && this.daemonWs
+                  && this.daemonWs !== ws
+                  && this.authenticated
+                  && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+                  && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE
+                ) {
+                  logger.warn({ serverId: this.serverId }, 'Closing incompatible legacy controlled connection after overlapping edge promotion');
+                  try { this.daemonWs.close(4002, 'abi_profile_mismatch'); } catch { /* already closing */ }
+                }
+                finishLocalAuth();
+                return;
+              }
+              if (!promotionCommitted) {
+                logger.warn({ serverId: this.serverId }, 'Controlled daemon auth aborted: edge abi_profile promotion rejected by authoritative row');
+                ws.close(4002, 'abi_profile_mismatch');
+                finishLocalAuth();
+                return;
+              }
+              server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
+              resolvedControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
+            } finally {
+              if (this.controlledAbiPromotionPromise === promotionLock) {
+                this.controlledAbiPromotionPromise = null;
+              }
+              resolvePromotion();
+            }
+          } else {
+            resolvedControlledAbiProfile = storedProfile;
+          }
         }
+        if (!isCurrentAuthConnection()) {
+          finishLocalAuth();
+          return;
+        }
+        const validatedControlledCapabilities = resolvedControlledCapabilities.ok ? resolvedControlledCapabilities.value : [];
         // node_role is authoritative from the DB; any client-declared `nodeRole`
         // in the auth frame is IGNORED (10.2). A controlled node's WS is only a
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
-        this.daemonNodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
+        this.daemonNodeRole = resolvedRole;
+        this.daemonControlledAbiProfile = resolvedControlledAbiProfile;
+        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+          this.closeAllTcpTunnels(1008, 'controlled_node_denied');
+        }
         this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
+        this.lastUserIdentityPublishAttemptPushed = 0;
         this.serverName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
         this.daemonControlledOs = this.daemonNodeRole === NODE_ROLE.CONTROLLED
           && typeof server.os === 'string'
@@ -6451,6 +6993,8 @@ export class WsBridge {
           : null;
         this.controlledNodeArtifactAvailable = true;
         this.controlledNodeArtifactUnavailableReason = null;
+        this.controlledNodeArtifactTargetVersion = null;
+        this.controlledNodeBridgedToEdge = false;
         this.daemonControlledNodeId = this.daemonNodeRole === NODE_ROLE.CONTROLLED ? parseControlledNodeId(server.node_id) : null;
         const supportsUpgradeBlockedSync = this.daemonNodeRole === NODE_ROLE.FULL
           && msg[DAEMON_UPGRADE_BLOCKED_SYNC_PROTOCOL.AUTH_REVISION_FIELD]
@@ -6461,16 +7005,11 @@ export class WsBridge {
         this.upgradeBlockedSyncCompleteGeneration = supportsUpgradeBlockedSync
           ? null
           : connectionGeneration;
-        const controlledCapabilities = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-          ? parseAdvertisedControlledNodeCapabilities(msg.capabilities)
-          : { ok: true as const, value: [] };
-        if (!controlledCapabilities.ok) {
-          logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected: invalid capabilities');
-          ws.close(4002, 'invalid_capabilities');
-          finishLocalAuth();
-          return;
-        }
-        this.controlledNodeCapabilities = new Set(controlledCapabilities.value);
+        this.daemonSupportsRestartResponse = this.daemonNodeRole === NODE_ROLE.FULL
+          && msg.supportsSessionRestartResponse === true;
+        this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL
+          && msg.supportsCloudDocSummaryAck === true;
+        this.controlledNodeCapabilities = new Set(validatedControlledCapabilities);
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           const persistedStatus = typeof server.controlled_upgrade_status === 'string'
             && Object.values(CONTROLLED_NODE_UPGRADE_STATUS).includes(
@@ -6506,7 +7045,10 @@ export class WsBridge {
             : null;
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
+        this.clearAutoBootstrapVerifyRetryTimer();
         this.authenticated = true;
+        this.daemonAuthenticatedAt = Date.now();
+        defaultPortForwardRouter.onDaemonConnected(this.serverId, connectionGeneration);
         this.daemonVersion = typeof msg.daemonVersion === 'string' ? msg.daemonVersion : null;
         const advertisedRuntimeBackends = Array.isArray(msg[SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.AUTH_BACKENDS_FIELD])
           ? (msg[SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.AUTH_BACKENDS_FIELD] as unknown[])
@@ -6518,6 +7060,12 @@ export class WsBridge {
           ? advertisedRuntimeBackends
           : [...LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS];
         this.recentTextBySession.clear();
+        this.liveActivityCompletedTextBySession.clear();
+        this.liveActivityStreamingTextBySession.clear();
+        this.liveActivityLastStreamingPushAtBySession.clear();
+        this.liveActivityStartedAtBySession.clear();
+        this.liveActivityExcludedRecentEventIds.clear();
+        this.liveActivityLastTerminalTsBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -6528,9 +7076,13 @@ export class WsBridge {
         this.incognitoSubSessionMetadata.clear();
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
+        this.resolvePendingRestAskAnswersOffline();
+        this.pendingLiveActivityQuestions.clear();
+        clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
+        this.invalidateSessionAgentTypeCache();
         this.hasActiveMainSessionSnapshot = false;
         // This connection's own credentials are verified: a controlled node's heartbeat may be acknowledged now.
         let activeRemoteDesktopRoutes: RemoteDesktopActiveRouteSummary[] = [];
@@ -6590,22 +7142,26 @@ export class WsBridge {
         }
         onAuthenticated?.();
 
+        this.lastHeartbeatReceivedAt = Date.now();
+        this.controlledNodeRuntimeArch = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && typeof msg.runtimeArch === 'string'
+          && isControlledNodeArch(msg.runtimeArch)
+          ? msg.runtimeArch
+          : null;
         this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
           controlledCapabilities: this.daemonNodeRole === NODE_ROLE.CONTROLLED ? [...this.controlledNodeCapabilities] : undefined,
           // Validated before it is stored: this column is read by artifact
           // selection, and an unrecognised value is worse than the stale one
           // it would replace.
-          runtimeArch: typeof msg.runtimeArch === 'string' && isControlledNodeArch(msg.runtimeArch)
-            ? msg.runtimeArch
-            : null,
+          runtimeArch: this.controlledNodeRuntimeArch,
           logLabel: 'Failed to update heartbeat on auth',
         });
         const postAuthTasks: Array<Promise<void>> = [];
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
             postAuthTasks.push((async () => {
-              const availability = await checkControlledNodeUpgradeArtifactAvailability({
+              const availability = await resolveControlledNodeUpgradeArtifactAvailability({
                 os: this.daemonControlledOs,
                 arch: this.daemonControlledArch,
                 abiProfile: this.daemonControlledAbiProfile,
@@ -6623,6 +7179,28 @@ export class WsBridge {
           const authUserId = server.user_id;
           postAuthTasks.push((async () => {
             try {
+              const [cliRow, sharedHost] = await Promise.all([
+                db.queryOne<{ cli_control_enabled?: boolean | null; revoked_at?: number | null }>(
+                  'SELECT COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                  [this.serverId],
+                ),
+                isSharedOrContributedServer(db, this.serverId),
+              ]);
+              if (!isCurrentAuthConnection()) return;
+              const cliEnabled = Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true);
+              this.cliControlRuntimeStatus = cliEnabled ? 'unconfirmed' : 'disabled';
+              this.persistCliControlRuntimeStatus(this.cliControlRuntimeStatus);
+              this.sendToDaemon(JSON.stringify({
+                type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+                enabled: cliEnabled,
+                sharedHost,
+              }));
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId }, 'failed to push CLI control policy on daemon auth');
+            }
+          })());
+          postAuthTasks.push((async () => {
+            try {
               const memoryFeatureFlags = await this.readUserMemoryFeatureFlags(authUserId);
               if (!isCurrentAuthConnection()) return;
               this.sendMemoryFeatureConfigApply(memoryFeatureFlags);
@@ -6630,21 +7208,36 @@ export class WsBridge {
               logger.warn({ err, serverId: this.serverId }, 'failed to push global memory feature config on daemon auth');
             }
           })());
-          // USER-scope identity content lives on the server; push it now
-          // instead of the daemon polling for it (owner rule,
-          // tsk_cd_identity_daemon_storage). Unconditional: this event is
-          // rare (one per connect) and the content is capped at 100k chars,
-          // so no need for hash comparison here -- a reconnecting daemon
-          // with a stale copy gets the current one either way.
           postAuthTasks.push((async () => {
             try {
-              const userProfile = await getServerSessionIdentityProfile(db, authUserId, 'user', '');
+              const resolution = await withOwnerSupervisionPrefsTransaction(db, authUserId, async (tx) => (
+                readEffectiveServerSupervisionDefaults(tx, authUserId, this.serverId)
+              ));
               if (!isCurrentAuthConnection()) return;
-              if (userProfile && userProfile.content) this.sendSessionIdentityUserPush(userProfile);
+              this.sendToDaemon(buildSupervisorDefaultsChangedFrame(resolution.defaults, resolution.revision));
             } catch (err) {
-              logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
+              logger.warn({ err, serverId: this.serverId }, 'failed to push supervision defaults on daemon auth');
             }
           })());
+          // USER-scope identity content lives on the server; push it now
+          // instead of the daemon polling for it (owner rule,
+          // tsk_cd_identity_daemon_storage). When no enterprise compose hook
+          // is active, read the fast personal DB row inside postAuthTasks;
+          // when an enterprise compose hook is active, run it detached after
+          // finishLocalAuth() so a slow/hanging plugin hook never blocks auth.
+          if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function') {
+            postAuthTasks.push((async () => {
+              try {
+                const userProfile = await getServerSessionIdentityProfile(db, authUserId, 'user', '');
+                if (!isCurrentAuthConnection()) return;
+                if (userProfile && userProfile.content) {
+                  this.sendSessionIdentityUserPush(userProfile);
+                }
+              } catch (err) {
+                logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
+              }
+            })());
+          }
         }
         if (this.daemonNodeRole === NODE_ROLE.FULL) {
           postAuthTasks.push((async () => {
@@ -6665,26 +7258,96 @@ export class WsBridge {
             return;
           }
         }
-        this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
+        if (
+          this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE
+          && (
+            this.controlledAbiPromotionPromise
+            || this.controlledAbiPromotionSeq !== authStartPromotionSeq
+            || this.controlledAbiPromotionCommitSeq !== authStartPromotionCommitSeq
+          )
+        ) {
+          if (this.controlledAbiPromotionPromise) {
+            await this.controlledAbiPromotionPromise;
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+          }
+          const reconciledRow = await db.queryOne<{
+            node_role?: string | null;
+            abi_profile?: unknown;
+            revoked_at?: unknown;
+          }>(
+            'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+            [this.serverId],
+          ).catch(() => null);
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+          const reconciledAbi = normalizeControlledNodeAbiProfile(reconciledRow?.abi_profile);
+          if (
+            !reconciledRow
+            || reconciledRow.revoked_at != null
+            || reconciledRow.node_role !== NODE_ROLE.CONTROLLED
+            || reconciledAbi === CONTROLLED_NODE_ABI_EDGE
+          ) {
+            logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected after overlapping ABI promotion');
+            ws.close(4002, 'abi_profile_mismatch');
+            finishLocalAuth();
+            return;
+          }
+        }
+        this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion, {
+          migrationPending: this.isLegacyControlledBridgeMigrationPending(),
+        });
         this.flushPendingDaemonUpgrade(ws);
 
-        // Controlled nodes are passive workers and may converge automatically
-        // at this authenticated, live-socket boundary. Full daemons retain the
-        // operator-confirmed/manual policy and never enter this path.
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
-          this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
-        }
-
         // Replay queued messages, skipping terminal.subscribe/unsubscribe — refs replay below is authoritative
+        const queuedBatch = this.queue;
+        this.queue = [];
+        const deferredBatch = [...this.deferredAutoBootstrapStarts.entries()].map(([subId, entry]) => ({
+          subId,
+          message: entry.message,
+          queuedAt: entry.queuedAt,
+        }));
+        this.deferredAutoBootstrapStarts.clear();
+        this.clearAutoBootstrapVerifyRetryTimer();
         const replayNow = Date.now();
         let staleDropped = 0;
-        for (const { message: queued, queuedAt } of this.queue) {
+        const replayedSubSessionStartIds = new Set<string>();
+        const autoBootstrapEntriesToVerify: Array<{ subId: string; message: string; queuedAt: number }> = [];
+        const seenAutoBootstrapIds = new Set<string>();
+        const expiredAutoBootstrapIds = new Set<string>();
+        for (const item of queuedBatch) {
           try {
-            if (replayNow - queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+            if (item.cancelled) continue;
+            if (item.autoBootstrapSubSessionId) {
+              const subId = item.autoBootstrapSubSessionId;
+              if (this.cancelledAutoBootstrapIds.has(subId)) continue;
+              if (replayNow - item.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+                staleDropped += 1;
+                expiredAutoBootstrapIds.add(subId);
+                continue;
+              }
+              if (!seenAutoBootstrapIds.has(subId)) {
+                seenAutoBootstrapIds.add(subId);
+                autoBootstrapEntriesToVerify.push({ subId, message: item.message, queuedAt: item.queuedAt });
+              }
+              continue;
+            }
+            if (replayNow - item.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
               staleDropped += 1;
               continue;
             }
-            const parsed = JSON.parse(queued) as { type?: string; commandId?: unknown };
+            const parsed = JSON.parse(item.message) as { type?: string; id?: unknown; commandId?: unknown };
+            if (parsed.type === 'subsession.start' && typeof parsed.id === 'string') {
+              const subId = parsed.id;
+              if (this.cancelledAutoBootstrapIds.has(subId)) continue;
+              if (replayedSubSessionStartIds.has(subId)) continue;
+              replayedSubSessionStartIds.add(subId);
+            }
             // A session.send still tracked as inflight is replayed (once, with the
             // bridge-retry marker) by replayInflightToDaemon below; sending the raw
             // copy here as well delivered the same command twice.
@@ -6697,21 +7360,52 @@ export class WsBridge {
             if (parsed.type === DAEMON_COMMAND_TYPES.COMPUTER_USE) continue;
             if (parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
               || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
-              || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL) continue;
-              if (parsed.type === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
-                this.requestDaemonUpgrade({
-                  targetVersion: (parsed as { targetVersion?: unknown }).targetVersion,
-                  source: 'replay',
-                  isStillCurrent: () => this.daemonWs === ws && this.authenticated,
-                });
-                continue;
-              }
-              ws.send(this.adaptOutgoingDaemonMessage(queued));
+              || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL
+              || parsed.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED) continue;
+            if (parsed.type === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
+              this.requestDaemonUpgrade({
+                targetVersion: (parsed as { targetVersion?: unknown }).targetVersion,
+                source: 'replay',
+                isStillCurrent: () => this.daemonWs === ws && this.authenticated,
+              });
+              continue;
+            }
+            ws.send(this.adaptOutgoingDaemonMessage(item.message));
           } catch { /* ignore */ }
         }
-        this.queue = [];
+        for (const deferred of deferredBatch) {
+          if (this.cancelledAutoBootstrapIds.has(deferred.subId)) continue;
+          if (replayNow - deferred.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+            staleDropped += 1;
+            expiredAutoBootstrapIds.add(deferred.subId);
+            continue;
+          }
+          if (!seenAutoBootstrapIds.has(deferred.subId)) {
+            seenAutoBootstrapIds.add(deferred.subId);
+            autoBootstrapEntriesToVerify.push(deferred);
+          }
+        }
         if (staleDropped > 0) {
           logger.warn({ serverId: this.serverId, staleDropped }, 'Dropped stale queued daemon commands instead of replaying them');
+        }
+        for (const expiredSubId of expiredAutoBootstrapIds) {
+          this.pendingExpiredAutoBootstrapCleanupIds.add(expiredSubId);
+        }
+        for (const pendingCleanupId of [...this.pendingExpiredAutoBootstrapCleanupIds]) {
+          await this.cleanupExpiredAutoBootstrapPlaceholder(db, pendingCleanupId);
+        }
+        if (autoBootstrapEntriesToVerify.length > 0) {
+          const stillConnected = await this.verifyAndDispatchAutoBootstrapEntries(
+            ws,
+            db,
+            autoBootstrapEntriesToVerify,
+            replayedSubSessionStartIds,
+            isCurrentAuthConnection,
+          );
+          if (!stillConnected) {
+            finishLocalAuth();
+            return;
+          }
         }
 
         this.broadcastToBrowsers(JSON.stringify({ type: DAEMON_MSG.RECONNECTED }));
@@ -6735,6 +7429,21 @@ export class WsBridge {
           this.graceTimer = null;
         }
         this.daemonOfflineAnnounced = false;
+        if (
+          this.pendingPreAuthDaemonHello
+          && this.pendingPreAuthDaemonHello.ws === ws
+          && this.pendingPreAuthDaemonHello.generation === connectionGeneration
+          && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+        ) {
+          const helloMsg = this.pendingPreAuthDaemonHello.msg;
+          this.pendingPreAuthDaemonHello = null;
+          this.handleDaemonP2pWorkflowHello(helloMsg);
+          try {
+            ws.send(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
+          } catch { /* ignore */ }
+        } else {
+          this.pendingPreAuthDaemonHello = null;
+        }
         await this.replayInflightToDaemon(ws, connectionGeneration);
         if (!isCurrentAuthConnection()) {
           finishLocalAuth();
@@ -6754,6 +7463,14 @@ export class WsBridge {
         // will resume past their `await this.authPromise` and observe
         // `this.authenticated === true`.
         finishLocalAuth();
+        if (
+          this.daemonNodeRole === NODE_ROLE.FULL
+          && typeof server.user_id === 'string'
+          && server.user_id.trim()
+          && typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
+        ) {
+          void this.syncEffectiveUserIdentityOnConnect(db, server.user_id, ws, connectionGeneration);
+        }
         // Do not arm an auto-upgrade timer until the auth turn has fully
         // yielded. daemon.upgrade_blocked is sent immediately after auth by a
         // reconnecting daemon, and its handler was waiting on authPromise. A
@@ -6779,7 +7496,13 @@ export class WsBridge {
         // upgrade) still flushes immediately on a full daemon.
         const staggerTimer = setTimeout(() => runPostAuthUpgrade(true), controlledNodeUpgradeStaggerMs(this.serverId));
         (staggerTimer as { unref?: () => void }).unref?.();
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+        if (
+          this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || (
+            this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
+            && this.controlledNodeHeartbeatAckedGeneration === connectionGeneration
+          )
+        ) {
           setImmediate(() => runPostAuthUpgrade(false));
         }
         return;
@@ -6848,6 +7571,12 @@ export class WsBridge {
         }
       }
       if (this.remoteDesktopRouter.handleDaemon(msg, connectionGeneration)) {
+        return;
+      }
+      if (this.machineTerminalRouter.handleDaemon(msg, connectionGeneration)) {
+        return;
+      }
+      if (defaultPortForwardRouter.handleDaemonMessage(this.serverId, connectionGeneration, msg)) {
         return;
       }
 
@@ -7072,11 +7801,51 @@ export class WsBridge {
         return;
       }
 
+      if (msg.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE) {
+        if (isTurnAuthorityRevokeMessage(msg)) {
+          revokeTurnAuthorityGrantByHash(this.serverId, msg.rootSessionName, msg.tokenHash);
+        }
+        return;
+      }
+
+      if (msg.type === DAEMON_MSG.TURN_AUTHORITY_REFRESH) {
+        if (
+          this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+          && isTurnAuthorityRefreshRequestMessage(msg)
+        ) {
+          void this.handleTurnAuthorityRefreshRequest(ws, connectionGeneration, msg);
+        }
+        return;
+      }
+
+      if (msg.type === DAEMON_MSG.CLI_CONTROL_STATUS) {
+        if (
+          this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+          && (
+            msg.status === 'disabled'
+            || msg.status === 'active'
+            || msg.status === 'stale'
+            || msg.status === 'unconfirmed'
+          )
+        ) {
+          this.cliControlRuntimeStatus = msg.status;
+          this.persistCliControlRuntimeStatus(msg.status);
+        }
+        return;
+      }
+
       if (msg.type === DAEMON_MSG.UPGRADE_BLOCKED) {
         if (!this.handleDaemonUpgradeBlocked(msg, ws)) return;
       }
 
       if (msg.type === 'heartbeat') {
+        this.lastHeartbeatReceivedAt = Date.now();
         const heartbeatDaemonVersion = typeof msg.daemonVersion === 'string'
           ? msg.daemonVersion
           : this.daemonVersion;
@@ -7089,6 +7858,32 @@ export class WsBridge {
         });
       }
 
+      if (msg.type === ENTERPRISE_DELEGATION_MSG.RECEIPT) {
+        if (
+          db
+          && this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+        ) {
+          const userId = this.daemonOwnerUserId?.trim() || '';
+          const parsed = userId ? parseEnterpriseDelegationReceiptPayload(msg) : null;
+          if (parsed && getLoadedEnterpriseServerPlugin()?.onDelegationReceipt) {
+            const receiptSnapshot: EnterpriseDelegationReceipt = Object.freeze({
+              ...parsed,
+              serverId: this.serverId,
+              userId,
+              receivedAt: Date.now(),
+            });
+            this.enqueueEnterpriseNotification(
+              () => this.handleEnterpriseDelegationReceipt(db, receiptSnapshot),
+              'Enterprise delegation receipt handling failed',
+            );
+          }
+        }
+        return;
+      }
+
       if (msg.type === GLOBAL_TASK_FLEET_SNAPSHOT_MSG) {
         if (db) {
           void this.ingestGlobalTaskFleetSnapshot(db, msg).catch((err) =>
@@ -7098,18 +7893,27 @@ export class WsBridge {
         return;
       }
 
-      if (msg.type === 'session.error') {
-        this.rollbackIncognitoSubSessionsOnDaemonError(msg);
-      }
+      const rolledBackIncognito = msg.type === 'session.error'
+        ? this.rollbackIncognitoSubSessionsOnDaemonError(msg)
+        : false;
 
       this.relayToBrowsers(msg);
 
       // Push notifications for key events
       const eventForPrivacy = msg.event as { sessionId?: unknown; payload?: unknown } | undefined;
-      const sessionHint = eventForPrivacy?.sessionId ?? msg.session ?? msg.sessionName
+      const sessionHint = eventForPrivacy?.sessionId ?? msg.sessionName ?? msg.session
         ?? (typeof msg.id === 'string' && msg.id ? `deck_sub_${msg.id}` : undefined);
-      const privateSession = isIncognitoSession(eventForPrivacy?.payload)
-        || (sessionHint ? this.incognitoSessions.has(String(sessionHint)) : false);
+      const projectHint = typeof msg.project === 'string' && msg.project ? msg.project : undefined;
+      const sessionHintStr = sessionHint ? String(sessionHint) : undefined;
+      const privateSession = rolledBackIncognito
+        || isIncognitoSession(msg)
+        || isIncognitoSession(eventForPrivacy?.payload)
+        || (sessionHintStr
+          ? (this.incognitoSessions.has(sessionHintStr)
+            || this.pendingIncognitoSubSessionStarts.has(sessionHintStr)
+            || this.rejectedIncognitoSubSessions.has(sessionHintStr))
+          : false)
+        || (projectHint ? this.incognitoSessions.has(projectHint) : false);
       if (db && !privateSession) {
         void this.ingestGlobalTaskFrame(db, msg).catch((err) =>
           logger.warn({ err, serverId: this.serverId }, 'Global task frame ingest failed'),
@@ -7129,19 +7933,24 @@ export class WsBridge {
         if (pushType === TIMELINE_MESSAGES.EVENT) {
           const event = (msg as Record<string, unknown>).event as Record<string, unknown> | undefined;
           if (event?.type === 'ask.question') {
+            const payload = event.payload && typeof event.payload === 'object'
+              ? (event.payload as Record<string, unknown>)
+              : {};
+            const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
+            if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
             this.dispatchEventPush(db, env, {
               type: 'ask.question',
               session: event.sessionId ?? '',
               eventId: event.eventId,
               eventTs: event.ts,
-              ...event.payload as Record<string, unknown>,
+              ...payload,
             }).catch((err) => logger.error({ err }, 'Push dispatch failed'));
           }
           // session.state idle from timeline (covers all agent types: CC, codex, gemini)
           if (event?.type === 'session.state' && (event.payload as Record<string, unknown>)?.state === 'idle') {
             const payload = event.payload as Record<string, unknown>;
             const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
-            if (payload[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return;
+            if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
             // A daemon link-restore resync re-states every session's CURRENT
             // state so browsers stop rendering a stale "working" spinner. It is
             // a re-announcement, never a fresh completion, so it must not push:
@@ -7156,7 +7965,6 @@ export class WsBridge {
             // daemon-only fix leaves every not-yet-updated daemon still storming
             // until it happens to update. This makes a server deploy sufficient.
             if (isServerLinkResyncStatePayload(payload)) return;
-            if (eventTs && Date.now() - eventTs > PUSH_TIMELINE_EVENT_MAX_AGE_MS) return;
             this.scheduleIdleEventPush(db, env, {
               type: 'session.idle',
               session: event.sessionId ?? '',
@@ -7186,6 +7994,9 @@ export class WsBridge {
         const wasControlled = this.daemonNodeRole === NODE_ROLE.CONTROLLED;
         this.daemonWs = null;
         this.authenticated = false;
+        this.daemonAuthenticatedAt = 0;
+        this.taskPairEngineEnvDisabled = false;
+        this.clearAutoBootstrapVerifyRetryTimer();
         // Audit fix (78-server reconnect-storm) — drop the auth promise
         // so the next reconnect's message handlers don't await a stale
         // pending promise. If auth was still in flight when the socket
@@ -7195,8 +8006,19 @@ export class WsBridge {
         this.credentialPromise = null;
         this.upgradeBlockedSyncRequiredGeneration = null;
         this.upgradeBlockedSyncCompleteGeneration = null;
+        this.controlledNodeHeartbeatAckedGeneration = 0;
+        this.cliControlRuntimeStatus = null;
+        if (!wasControlled) {
+          this.persistCliControlRuntimeStatus('unconfirmed');
+        }
         this.supportedSharedContextRuntimeBackends = null;
         this.recentTextBySession.clear();
+        this.liveActivityCompletedTextBySession.clear();
+        this.liveActivityStreamingTextBySession.clear();
+        this.liveActivityLastStreamingPushAtBySession.clear();
+        this.liveActivityStartedAtBySession.clear();
+        this.liveActivityExcludedRecentEventIds.clear();
+        this.liveActivityLastTerminalTsBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -7207,30 +8029,45 @@ export class WsBridge {
         this.incognitoSubSessionMetadata.clear();
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
+        this.resolvePendingRestAskAnswersOffline();
+        this.pendingLiveActivityQuestions.clear();
+        clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
+        this.invalidateSessionAgentTypeCache();
         this.hasActiveMainSessionSnapshot = false;
         this.clearAutoUpgradeRetryTimer();
         this.rejectAllPendingFileTransfers('daemon_disconnected');
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
         this.rejectAllPendingMemorySourcesRequests('daemon_disconnected');
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
-        this.rejectAllPendingPreviewRequests('daemon_disconnected');
         this.rejectAllPendingOpenSpecAutoDeliverRequests('daemon_offline');
-        // Close all preview WS tunnels — daemon is gone
-        this.closeAllPreviewWsTunnels(1001, 'daemon disconnected');
+        this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
+        defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
+        revokeAllTurnAuthorityGrantsForServer(this.serverId);
+        // Close all L4 TCP tunnel sessions — daemon is gone
+        this.closeAllTcpTunnels(1001, 'daemon_disconnected');
+        this.clearPendingDaemonTunnelAbortsForGeneration(connectionGeneration);
         // Clear provider statuses — daemon is gone, providers are unreachable
         for (const [providerId] of this.providerStatus) {
           this.broadcastToBrowsers(JSON.stringify({ type: TRANSPORT_MSG.PROVIDER_STATUS, providerId, connected: false }));
         }
         this.providerStatus.clear();
         this.daemonP2pWorkflowCapabilities = null;
+    this.pendingPreAuthDaemonHello = null;
         this.controlledNodeCapabilities.clear();
+        this.controlledNodeRuntimeArch = null;
         this.daemonControlledOs = null;
         this.daemonControlledArch = null;
         this.daemonControlledNodeId = null;
         this.controlledNodeArtifactAvailable = true;
         this.controlledNodeArtifactUnavailableReason = null;
+        this.controlledNodeArtifactTargetVersion = null;
+        this.controlledNodeBridgedToEdge = false;
         this.daemonOwnerUserId = null;
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
@@ -7238,7 +8075,8 @@ export class WsBridge {
         this.remoteDesktopNodeContextCache = null;
         this.remoteDesktopNodeContextLastUnavailableGeneration = null;
         this.remoteDesktopNodeContextInFlight = null;
-        this.resetHeartbeatDbPersistenceState('offline');
+        const isRebalanceClose = this.rebalanceClosedWs.delete(ws);
+        this.resetHeartbeatDbPersistenceState(isRebalanceClose ? null : 'offline');
         if (disconnectedOwnerUserId) {
           this.failDisconnectedCapabilityOperations(db, disconnectedOwnerUserId);
         }
@@ -7249,16 +8087,23 @@ export class WsBridge {
           connectionGeneration,
         ).catch(() => {});
         this.remoteDesktopRouter.suspendDaemonGeneration(connectionGeneration);
+        this.machineTerminalRouter.suspendDaemonGeneration(connectionGeneration);
         this.openspecAutoDeliverProjectionCache.clearActive();
         this.broadcastToBrowsers(JSON.stringify({ type: DAEMON_MSG.DISCONNECTED }));
-        void clearProviderStatus(db, this.serverId).catch(() => {});
-        updateServerStatus(db, this.serverId, 'offline').catch((err) =>
-          logger.error({ err }, 'Failed to mark server offline'),
-        );
-        if (!wasControlled) {
-          void globalTaskHub.notifyServerState(db, this.serverId, false).catch((err) =>
-            logger.warn({ err, serverId: this.serverId }, 'Global task server offline notify failed'),
+        // Rebalance closes clean only Pod A's local socket state: never emit
+        // shared offline/provider-clear writes or global offline notifications
+        // that could race ahead of/behind the target pod's reconnect. If the
+        // daemon never reconnects anywhere, health-check marks it offline.
+        if (!isRebalanceClose) {
+          void clearProviderStatus(db, this.serverId).catch(() => {});
+          updateServerStatus(db, this.serverId, 'offline').catch((err) =>
+            logger.error({ err }, 'Failed to mark server offline'),
           );
+          if (!wasControlled) {
+            void globalTaskHub.notifyServerState(db, this.serverId, false).catch((err) =>
+              logger.warn({ err, serverId: this.serverId }, 'Global task server offline notify failed'),
+            );
+          }
         }
 
         // ── Ack reliability: start grace window, don't yet announce offline ──
@@ -7281,7 +8126,10 @@ export class WsBridge {
       this.rejectAllPendingFileTransfers('daemon_error');
       this.rejectAllPendingMemorySourcesRequests('daemon_error');
       this.rejectAllPendingHttpTimelineRequests('daemon_error');
-      this.rejectAllPendingPreviewRequests('daemon_error');
+      this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
+      defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
+      this.closeAllTcpTunnels(1001, 'daemon_error');
+      this.clearPendingDaemonTunnelAbortsForGeneration(connectionGeneration);
     });
   }
 
@@ -7300,6 +8148,8 @@ export class WsBridge {
       target: ShareTarget;
       snapshot: EffectiveCoverage;
       isMobile?: boolean;
+      sessionEpoch?: number;
+      companion?: CompanionCredentialRecord;
     },
   ): void {
     const effectiveTarget = options.snapshot.serverParticipantAuthority === true
@@ -7319,7 +8169,7 @@ export class WsBridge {
       coveredProjectDirs,
     });
     this.syncShareSweepRegistration();
-    this.handleBrowserConnection(ws, userId, db, options.isMobile ?? false);
+    this.handleBrowserConnection(ws, userId, db, options.isMobile ?? false, false, options.sessionEpoch ?? 0, false, options.companion);
     void this.refreshShareActorDisplayName(ws);
     void this.refreshShareCoveredSessions(ws);
   }
@@ -7358,17 +8208,41 @@ export class WsBridge {
     }
   }
 
-  /** Distributed authority is unavailable/stopped: fence controlled reads synchronously; FULL paths are untouched. */
+  /**
+   * Distributed authority is unavailable/stopped: fence controlled reads synchronously,
+   * and when hierarchical team-membership hooks are active, also fence team-dependent
+   * standard FULL sockets while preserving owner, explicit share, and public paths.
+   */
   failClosedMachineGroupAccess(): void {
     this.controlledBrowserReads.invalidateAll();
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED);
+      this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+    }
+    if (isEffectiveTeamMembershipPluginActive()) {
+      for (const ws of [...this.standardGroupBrowserSockets]) {
+        if (this.browserShareStates.has(ws) || this.controlledTargetBrowserSockets.has(ws)) continue;
+        this.cleanupBrowserSocket(ws);
+        try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
+      }
+      this.revokePendingTcpTunnelRegistrations(
+        () => true,
+        '403 Forbidden',
+        1008,
+        'machine_group_authority_unavailable',
+      );
+      this.closeAllTcpTunnels(1008, 'machine_group_authority_unavailable');
     }
   }
 
   /** A node's group association changed: revoke lost reads immediately, preserving other live coverage. */
   async revalidateMachineGroupAccess(): Promise<void> {
-    await Promise.all([this.controlledBrowserReads.revalidate(), this.remoteDesktopRouter.revalidateUser()]);
+    await Promise.all([
+      this.controlledBrowserReads.revalidate(),
+      this.remoteDesktopRouter.revalidateUser(),
+      this.machineTerminalRouter.revalidateUser(),
+      this.revalidateTcpTunnelSessions(),
+    ]);
   }
 
   async revalidateShareSocketsForUser(userId: string): Promise<void> {
@@ -7378,14 +8252,67 @@ export class WsBridge {
     // not ordinary shared-tab sockets. Revalidate them independently so a
     // Viewer downgrade/revoke ends only that user's peers immediately.
     const remoteDesktopRevalidation = this.remoteDesktopRouter.revalidateUser(userId);
+    const machineTerminalRevalidation = this.machineTerminalRouter.revalidateUser(userId);
     const sockets = [...this.browserShareStates]
       .filter(([, state]) => state.userId === userId)
       .map(([ws]) => ws);
     await Promise.all([
       remoteDesktopRevalidation,
+      machineTerminalRevalidation,
       this.controlledBrowserReads.revalidate(userId),
+      this.revalidateTcpTunnelSessions(userId),
       ...sockets.map((ws) => this.revalidateShareSocket(ws)),
     ]);
+  }
+
+  /**
+   * Revalidate ordinary non-share FULL browser sockets against live server WS access.
+   * Used only on machine-group invalidation when hierarchical team membership hooks are active.
+   * On DB lookup failure, fences every affected user's candidate sockets before rethrowing so
+   * stale sockets cannot keep receiving broadcasts and durable invalidation is never receipted.
+   */
+  async revalidateStandardBrowserSockets(userId?: string, dbOverride?: Database): Promise<void> {
+    const activeDb = dbOverride ?? this.db;
+    if (!activeDb) return;
+    const candidates: Array<{ ws: WebSocket; userId: string }> = [];
+    for (const ws of this.browserSockets) {
+      if (this.browserShareStates.has(ws)) continue;
+      if (this.controlledTargetBrowserSockets.has(ws)) continue;
+      const socketUserId = this.browserUserIds.get(ws)?.trim();
+      if (!socketUserId) continue;
+      if (userId && socketUserId !== userId) continue;
+      candidates.push({ ws, userId: socketUserId });
+    }
+    if (candidates.length === 0) return;
+    const uniqueUsers = [...new Set(candidates.map((entry) => entry.userId))];
+    let firstFailure: unknown = null;
+    for (const uid of uniqueUsers) {
+      let access: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
+      try {
+        access = await resolveServerWebSocketAccess(activeDb, this.serverId, uid);
+      } catch (err) {
+        logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed; fencing candidate sockets');
+        if (firstFailure === null) firstFailure = err;
+        for (const entry of candidates) {
+          if (entry.userId !== uid) continue;
+          if (this.browserUserIds.get(entry.ws) !== uid) continue;
+          this.cleanupBrowserSocket(entry.ws);
+          try { entry.ws.close(1008, 'machine_group_revalidation_failed'); } catch { /* ignore */ }
+        }
+        continue;
+      }
+      if (access) continue;
+      for (const entry of candidates) {
+        if (entry.userId !== uid) continue;
+        if (this.browserUserIds.get(entry.ws) !== uid) continue;
+        this.cleanupBrowserSocket(entry.ws);
+        try { entry.ws.close(1008, 'machine_group_revoked'); } catch { /* ignore */ }
+      }
+    }
+    if (firstFailure !== null) {
+      throw firstFailure;
+    }
+    await this.revalidateTcpTunnelSessions(userId, activeDb);
   }
 
   remoteDesktopSessionsForUser(userId: string) {
@@ -7400,6 +8327,12 @@ export class WsBridge {
     reason: RemoteDesktopTerminalReason = REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR,
   ): void {
     this.remoteDesktopRouter.stopAll(reason);
+  }
+
+  stopAllMachineTerminals(
+    reason: MachineTerminalErrorCode | string = MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED,
+  ): void {
+    this.machineTerminalRouter.stopAll(reason);
   }
 
   /**
@@ -7504,13 +8437,16 @@ export class WsBridge {
     this.shareCoverageEpoch += 1;
     if (target.kind === 'main') {
       this.invalidateSessionOwnershipCache(target.sessionName);
+      this.invalidateSessionAgentTypeCache(target.sessionName);
       this.activeMainSessions.delete(target.sessionName);
     } else if (target.kind === 'subsession') {
       const subName = `deck_sub_${target.subSessionId}`;
       this.invalidateSessionOwnershipCache(subName);
+      this.invalidateSessionAgentTypeCache(subName);
       this.activeSubSessions.delete(subName);
     } else if (target.kind === 'server') {
       this.invalidateSessionOwnershipCache();
+      this.invalidateSessionAgentTypeCache();
     }
     const sockets = [...this.browserShareStates]
       .filter(([, state]) => (
@@ -7526,14 +8462,32 @@ export class WsBridge {
     db: Database,
     isMobile = false,
     controlledTarget = false,
+    sessionEpoch = 0,
+    standardGroupAuthorized = false,
+    companion?: CompanionCredentialRecord,
   ): void {
+    const isStandardGroupSocket = !controlledTarget && !this.browserShareStates.has(ws) && standardGroupAuthorized;
+    if (isStandardGroupSocket && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(db)) {
+      try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
+      return;
+    }
     this.db = db;
     this.browserSockets.add(ws);
-    if (isMobile) this.mobileSockets.add(ws);
+    if (isMobile) {
+      this.mobileSockets.add(ws);
+      cancelLiveActivityRotationForUser(userId);
+    }
     this.browserSubscriptions.set(ws, new Map());
     this.transportSubscriptions.set(ws, new Set());
     this.timelineSubscriptions.set(ws, new Map());
     this.browserUserIds.set(ws, userId);
+    this.browserSessionEpochs.set(ws, sessionEpoch);
+    if (companion) {
+      this.browserCompanionProvenance.set(ws, companion);
+    }
+    if (isStandardGroupSocket) {
+      this.standardGroupBrowserSockets.add(ws);
+    }
     if (controlledTarget) {
       this.controlledTargetBrowserSockets.add(ws);
       this.controlledBrowserReads.register(ws, userId);
@@ -7606,6 +8560,7 @@ export class WsBridge {
     }
 
     const processBrowserMessage = async (data: unknown): Promise<void> => {
+      if (!this.browserUserIds.has(ws)) return;
       let raw = (data as Buffer).toString();
       if (Buffer.byteLength(raw, 'utf8') > MAX_BROWSER_PAYLOAD) {
         logger.warn({ serverId: this.serverId }, 'Browser message too large — dropped');
@@ -7712,6 +8667,12 @@ export class WsBridge {
       if (!browserMessageType) {
         return;
       }
+      // Preferences are private to the authenticated sender, including
+      // ordinary server-group member sockets and queued/replayed sends.
+      if (browserMessageType === 'session.send' && userId) {
+        msg = { ...msg, userId };
+        raw = JSON.stringify(msg);
+      }
 
       // Clamp browser-controlled history page sizes before the daemon or
       // bridge can retain the request. This applies to every ingress path,
@@ -7754,8 +8715,17 @@ export class WsBridge {
         await this.remoteDesktopRouter.handleBrowser(ws, userId, msg);
         return;
       }
+      if (this.machineTerminalRouter.handlesType(browserMessageType)) {
+        await this.machineTerminalRouter.handleBrowser(ws, userId, msg);
+        return;
+      }
       if (this.controlledTargetBrowserSockets.has(ws)) {
         incrementCounter('remote_desktop.controlled_browser_non_remote_drop', { type: browserMessageType });
+        return;
+      }
+
+      if (AGY_BANKED_RESETS_REQUEST_TYPES.has(browserMessageType)) {
+        this.handleAgyBankedResetsBrowserMessage(ws, userId, msg);
         return;
       }
 
@@ -7806,12 +8776,22 @@ export class WsBridge {
           return;
         }
         if (browserMessageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
+          const shareState = this.browserShareStates.get(ws);
+          let rows = sessionName
+            ? this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName)
+            : this.openspecAutoDeliverProjectionCache.getAllListRows();
+          if (shareState) {
+            rows = rows.filter((row) =>
+              shareStateCoversSession(shareState, row.owningMainSessionName)
+              || (row.launchedFromSessionName ? shareStateCoversSession(shareState, row.launchedFromSessionName) : false)
+              || (row.targetImplementationSessionName ? shareStateCoversSession(shareState, row.targetImplementationSessionName) : false),
+            );
+          }
           safeSend(ws, JSON.stringify({
             type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
             requestId: msg.requestId,
-            rows: sessionName
-              ? this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName)
-              : this.openspecAutoDeliverProjectionCache.getAllListRows(),
+            rows,
+            authoritative: true,
           }));
           return;
         }
@@ -7991,18 +8971,72 @@ export class WsBridge {
         const sessionName = msg.session;
         const rawMode = typeof msg.raw === 'boolean' ? msg.raw : true;
         const revision = this.bumpTerminalSubscriptionRevision(ws, sessionName);
-        void this.verifySessionOwnershipWithSubSessionRetry(sessionName).then((allowed) => {
-          if (!allowed) {
-            logger.warn({ serverId: this.serverId, sessionName }, 'terminal.subscribe: session not owned by this server — rejected');
-            return;
-          }
-          if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
-          this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
-        });
+        let socketPendingSubs = this.pendingTerminalSubscribes.get(ws);
+        if (!socketPendingSubs) {
+          socketPendingSubs = new Map();
+          this.pendingTerminalSubscribes.set(ws, socketPendingSubs);
+        }
+        const subPromise = this.verifySessionOwnershipWithSubSessionRetry(sessionName)
+          .then((allowed) => {
+            if (!allowed) {
+              logger.warn({ serverId: this.serverId, sessionName }, 'terminal.subscribe: session not owned by this server — rejected');
+              return;
+            }
+            if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
+            this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
+          })
+          .finally(() => {
+            const currentMap = this.pendingTerminalSubscribes.get(ws);
+            if (currentMap?.get(sessionName) === subPromise) {
+              currentMap.delete(sessionName);
+              if (currentMap.size === 0) this.pendingTerminalSubscribes.delete(ws);
+            }
+          });
+        socketPendingSubs.set(sessionName, subPromise);
         return;
       } else if (msg.type === 'terminal.unsubscribe' && typeof msg.session === 'string') {
         this.removeBrowserSessionSubscription(ws, msg.session);
         return; // forwarding handled inside (only on 1→0)
+      }
+
+      if (msg.type === 'terminal.snapshot_request' && typeof msg.sessionName === 'string') {
+        const sessionName = msg.sessionName;
+        if (shareState && !shareStateCoversSession(shareState, sessionName)) {
+          return;
+        }
+        const clientRequestId = typeof msg.requestId === 'string' && msg.requestId.trim()
+          ? msg.requestId.trim()
+          : undefined;
+        const pendingSub = this.pendingTerminalSubscribes.get(ws)?.get(sessionName);
+        void (async () => {
+          if (pendingSub) {
+            await pendingSub.catch(() => {});
+          }
+          const allowed = await this.verifySessionOwnershipWithSubSessionRetry(sessionName);
+          if (!allowed) {
+            logger.warn({ serverId: this.serverId, sessionName }, 'terminal.snapshot_request: session not owned by this server — rejected');
+            return;
+          }
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const shareNow = this.browserShareStates.get(ws);
+          if (shareNow && !shareStateCoversSession(shareNow, sessionName)) return;
+          const bridgeRequestId = `trr_${randomHex(12)}`;
+          const timer = setTimeout(() => {
+            this.pendingTerminalReplayRequests.delete(bridgeRequestId);
+          }, 15_000);
+          this.pendingTerminalReplayRequests.set(bridgeRequestId, {
+            socket: ws,
+            sessionName,
+            ...(clientRequestId ? { clientRequestId } : {}),
+            timer,
+          });
+          this.sendToDaemon(JSON.stringify({
+            ...msg,
+            sessionName,
+            requestId: bridgeRequestId,
+          }));
+        })();
+        return;
       }
 
       // Track transport (chat) subscriptions for session-scoped transport event delivery
@@ -8046,35 +9080,66 @@ export class WsBridge {
         return;
       }
 
-      if (!shareState && (browserMessageType === 'session.send' || SHARE_PROCESS_INPUT_COMMANDS.has(browserMessageType))) {
+      const isOwnerTurnCommand = this.isTurnAuthorityCommandType(browserMessageType);
+      if (!shareState && (isOwnerTurnCommand || SHARE_PROCESS_INPUT_COMMANDS.has(browserMessageType))) {
         const targetSession = typeof msg.sessionName === 'string'
           ? msg.sessionName.trim()
           : (typeof msg.session === 'string' ? msg.session.trim() : '');
         const capturedMsg = msg;
         const capturedRaw = raw;
         await this.enqueueOwnerCommand(ws, async () => {
+          const commandId = typeof capturedMsg.commandId === 'string' ? capturedMsg.commandId : '';
+          const isTrackedAckTurn = isOwnerTurnCommand && commandId.length > 0 && targetSession.length > 0;
+          if (isTrackedAckTurn && this.inflightCommands.has(commandId)) {
+            return;
+          }
+          if (isTrackedAckTurn && !this.isDaemonConnected()) {
+            if (capturedMsg.type === ASK_ANSWER_COMMAND) {
+              this.commandAckOrigins.record(commandId, ws);
+            }
+            this.handleOutboundSessionSend(ws, commandId, targetSession, capturedRaw);
+            return;
+          }
+          if (!isTrackedAckTurn && !this.isDaemonConnected()) {
+            this.sendToDaemon(capturedRaw);
+            return;
+          }
           let stampedMsg = capturedMsg;
           let stampedRaw = capturedRaw;
           if (targetSession && this.db && this.directFileTransferTicketSigningKey && userId) {
-            const token = browserMessageType === 'session.send'
-              ? await issueOwnerMachineAuthorityForSession(this.db, {
-                  actorUserId: userId,
-                  sourceServerId: this.serverId,
-                  sessionName: targetSession,
-                  projectName: this.activeMainSessions.get(targetSession)?.project,
-                  actionId: typeof capturedMsg.commandId === 'string' && capturedMsg.commandId
-                    ? capturedMsg.commandId
-                    : `owner-send-${randomHex(8)}`,
-                  signingKey: this.directFileTransferTicketSigningKey,
-                })
-              : await this.ownerInputMachineAuthority(ws, userId, targetSession);
-            if (token) {
-              stampedMsg = { ...capturedMsg, [OWNER_MACHINE_AUTHORITY_FIELD]: token };
-              stampedRaw = JSON.stringify(stampedMsg);
+            const actionId = commandId || `${browserMessageType === ASK_ANSWER_COMMAND ? 'owner-ask' : 'owner-send'}-${randomHex(8)}`;
+            const maxAttempts = !isTrackedAckTurn && isOwnerTurnCommand ? 2 : 1;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              const expectedWs = this.daemonWs;
+              const expectedGen = this.daemonConnectionGeneration();
+              if (!expectedWs || !this.isDaemonConnected()) break;
+              const token = isOwnerTurnCommand
+                ? await this.mintOwnerTurnAuthority(userId, targetSession, actionId, { ws: expectedWs, generation: expectedGen })
+                : await this.ownerInputMachineAuthority(ws, userId, targetSession);
+              if (token) {
+                if (!this.isDaemonConnected() || this.daemonWs !== expectedWs || this.daemonConnectionGeneration() !== expectedGen) {
+                  revokeTurnAuthorityGrantByToken(this.serverId, token);
+                } else {
+                  stampedMsg = { ...capturedMsg, [OWNER_MACHINE_AUTHORITY_FIELD]: token };
+                  stampedRaw = JSON.stringify(stampedMsg);
+                  break;
+                }
+              } else if (
+                !this.isDaemonConnected()
+                || this.daemonWs !== expectedWs
+                || this.daemonConnectionGeneration() !== expectedGen
+              ) {
+                continue;
+              } else {
+                break;
+              }
             }
           }
-          if (stampedMsg.type === 'session.send' && typeof stampedMsg.commandId === 'string' && targetSession) {
-            this.handleOutboundSessionSend(ws, stampedMsg.commandId, targetSession, stampedRaw);
+          if (isTrackedAckTurn) {
+            if (stampedMsg.type === ASK_ANSWER_COMMAND) {
+              this.commandAckOrigins.record(commandId, ws);
+            }
+            this.handleOutboundSessionSend(ws, commandId, targetSession, stampedRaw);
             return;
           }
           this.sendToDaemon(stampedRaw);
@@ -8190,6 +9255,7 @@ export class WsBridge {
             session: subSessionName,
             sessionName: subSessionName,
             ...(parentSession ? { project: parentSession } : {}),
+            incognito: true,
             message: SESSION_INCOGNITO_UNSUPPORTED,
           });
           this.broadcastToBrowsers(errorFrame);
@@ -8224,6 +9290,9 @@ export class WsBridge {
           label: subLabel ?? null,
           parentSession: parentSession ?? null,
           state: 'starting',
+          ...(typeof msg.ccPresetId === 'string'
+            ? { ccPresetId: msg.ccPresetId }
+            : (typeof msg.ccPreset === 'string' ? { ccPresetId: msg.ccPreset } : {})),
           requestedModel: typeof msg.requestedModel === 'string'
             ? msg.requestedModel
             : (typeof msg.model === 'string' ? msg.model : null),
@@ -8348,7 +9417,7 @@ export class WsBridge {
     // DB for each one: the socket's coverage serves them until it is older than
     // the TTL or a grant changed (epoch). Anything not fresh is re-resolved
     // from the DB (single flight), and a failed re-resolution denies.
-    const current = this.shareCoverageIsFresh(state)
+    let current = this.shareCoverageIsFresh(state)
       ? state
       : await this.refreshShareCoverage(ws, state);
     if (!current) {
@@ -8364,30 +9433,89 @@ export class WsBridge {
         closeSocket: true,
       };
     }
+    const msgType = typeof msg.type === 'string' ? msg.type : '';
     const sessionName = commandSessionName(msg);
     // Only a cancel depends on the runtime type, so a keystroke never waits on it.
     const runtimeType = sessionName && msg.type === DAEMON_COMMAND_TYPES.SESSION_CANCEL
       ? await this.resolveSessionRuntimeType(sessionName)
       : 'unknown';
+    const lifecycleContext = SHARE_LIFECYCLE_ACTOR_COMMANDS.has(msgType)
+      ? await this.resolveShareLifecycleTargetContext(msg)
+      : undefined;
+    // If HTTP POST /sub-sessions persisted a child under a covered parent within the 5s coverage TTL,
+    // refresh authoritative live coverage once so valid `subsession.start` / `subsession.restart` sees it
+    // while still filtering execution clones, closed rows, and revoked grants via resolveCoveredSessionNames.
+    if (
+      (msgType === 'subsession.start' || msgType === 'subsession.restart')
+      && lifecycleContext?.subSessionRecord?.exists
+      && !lifecycleContext.subSessionRecord.lookupFailed
+      && !lifecycleContext.subSessionRecord.incognito
+      && lifecycleContext.subSessionRecord.parentSession
+      && shareStateCoversSession(current, lifecycleContext.subSessionRecord.parentSession)
+    ) {
+      const targetSubSession = msgType === 'subsession.start'
+        ? (typeof msg.id === 'string' && msg.id.trim() && !msg.id.trim().startsWith('deck_sub_')
+          ? `deck_sub_${msg.id.trim()}`
+          : null)
+        : (typeof msg.sessionName === 'string' && msg.sessionName.trim().startsWith('deck_sub_')
+          ? msg.sessionName.trim()
+          : null);
+      if (targetSubSession && !shareStateCoversSession(current, targetSubSession)) {
+        const refreshed = await this.refreshShareCoverage(ws, current);
+        if (!refreshed) {
+          const decision: ShareCommandDecision = {
+            allowed: false,
+            reason: this.shareStateLooksExpired(current) ? SHARE_REASONS.EXPIRED : SHARE_REASONS.REVOKED,
+            closeSocket: true,
+          };
+          this.queueShareCommandAudit(current, msg, decision);
+          return decision;
+        }
+        current = refreshed;
+      }
+    }
     const decision = evaluateShareCommand({
       msg,
       state: current,
       now: shareClockNow(),
       runtimeType,
       activeDispatchId: sessionName ? this.activeDispatchIds.get(sessionName) ?? null : null,
+      lifecycleContext,
     });
-    if (decision.allowed && sessionName && msg.type === 'session.send' && decision.stampedMessage) {
-      const actor = decision.stampedMessage.sharedActor as SharedActorEnvelope | undefined;
-      const token = actor ? await this.issueShareMachineAuthority(actor, sessionName) : null;
-      if (!token) {
-        const denied: ShareCommandDecision = { allowed: false, reason: SHARE_REASONS.TARGET_UNAVAILABLE };
-        this.queueShareCommandAudit(current, msg, denied);
-        return denied;
+    const effectiveSessionName = (
+      SHARE_LIFECYCLE_ACTOR_COMMANDS.has(msgType)
+      && decision.allowed
+      && decision.stampedMessage
+        ? commandSessionName(decision.stampedMessage)
+        : null
+    ) ?? sessionName;
+    if (decision.allowed && effectiveSessionName) {
+      const rateLimitReason = this.evaluateShareScopedRateLimit(current, msg, effectiveSessionName, shareClockNow());
+      if (rateLimitReason) {
+        const rateLimitedDecision: ShareCommandDecision = { allowed: false, reason: rateLimitReason };
+        this.queueShareCommandAudit(current, msg, rateLimitedDecision);
+        return rateLimitedDecision;
       }
-      decision.stampedMessage = {
-        ...decision.stampedMessage,
-        [SHARED_MACHINE_AUTHORITY_FIELD]: token,
-      };
+    }
+    const isTurnCommand = typeof msg.type === 'string' && this.isTurnAuthorityCommandType(msg.type);
+    const isDuplicateInflight = isTurnCommand
+      && typeof msg.commandId === 'string'
+      && this.inflightCommands.has(msg.commandId);
+    if (decision.allowed && sessionName && isTurnCommand && decision.stampedMessage && !isDuplicateInflight) {
+      const daemonGraceOrHandshake = !this.isDaemonConnected() && Boolean(this.graceTimer || this.daemonWs);
+      if (!daemonGraceOrHandshake) {
+        const actor = decision.stampedMessage.sharedActor as SharedActorEnvelope | undefined;
+        const token = actor ? await this.issueShareMachineAuthority(actor, sessionName) : null;
+        if (!token) {
+          const denied: ShareCommandDecision = { allowed: false, reason: SHARE_REASONS.TARGET_UNAVAILABLE };
+          this.queueShareCommandAudit(current, msg, denied);
+          return denied;
+        }
+        decision.stampedMessage = {
+          ...decision.stampedMessage,
+          [SHARED_MACHINE_AUTHORITY_FIELD]: token,
+        };
+      }
     } else if (decision.allowed && sessionName && typeof msg.type === 'string'
       && SHARE_PROCESS_INPUT_COMMANDS.has(msg.type) && decision.stampedMessage) {
       // Keystrokes are never refused for want of a token (ESC/Ctrl-C must keep
@@ -8399,14 +9527,6 @@ export class WsBridge {
         decision.stampedMessage = { ...decision.stampedMessage, [SHARED_MACHINE_AUTHORITY_FIELD]: token };
       }
     }
-    if (decision.allowed && sessionName) {
-      const rateLimitReason = this.evaluateShareScopedRateLimit(current, msg, sessionName, shareClockNow());
-      if (rateLimitReason) {
-        const rateLimitedDecision: ShareCommandDecision = { allowed: false, reason: rateLimitReason };
-        this.queueShareCommandAudit(current, msg, rateLimitedDecision);
-        return rateLimitedDecision;
-      }
-    }
     this.queueShareCommandAudit(current, msg, decision);
     return decision;
   }
@@ -8414,14 +9534,140 @@ export class WsBridge {
   private async issueShareMachineAuthority(actor: SharedActorEnvelope, sessionName: string): Promise<string | null> {
     const signingKey = this.directFileTransferTicketSigningKey;
     if (!signingKey || !this.db) return null;
-    return issueSharedMachineAuthorityForSession(this.db, {
-      actorUserId: actor.actorUserId,
-      sourceServerId: this.serverId,
-      sessionName,
-      shareTarget: actor.snapshot.target,
-      actionId: actor.actionId,
-      signingKey,
-    });
+    if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
+    const expectedWs = this.daemonWs;
+    const expectedGen = this.daemonConnectionGeneration();
+    const isSameLiveConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === expectedWs
+      && this.daemonConnectionGeneration() === expectedGen
+    );
+    let token: string | null = null;
+    try {
+      token = await issueSharedMachineAuthorityForSession(this.db, {
+        actorUserId: actor.actorUserId,
+        sourceServerId: this.serverId,
+        sessionName,
+        shareTarget: actor.snapshot.target,
+        actionId: actor.actionId,
+        signingKey,
+        shouldCommit: isSameLiveConnection,
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to mint share machine authority');
+      return null;
+    }
+    if (token && !isSameLiveConnection()) {
+      revokeTurnAuthorityGrantByToken(this.serverId, token);
+      return null;
+    }
+    return token;
+  }
+
+  private async handleTurnAuthorityRefreshRequest(
+    ws: WebSocket,
+    connectionGeneration: number,
+    msg: TurnAuthorityRefreshRequestMessage,
+  ): Promise<void> {
+    const isSameSocket = (): boolean => (
+      this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && ws.readyState === 1 /* WebSocket.OPEN */
+    );
+    const sendReply = (payload: Omit<TurnAuthorityRefreshResponseMessage, 'type' | 'requestId'>): void => {
+      if (!isSameSocket()) return;
+      try {
+        ws.send(JSON.stringify({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: msg.requestId,
+          ...payload,
+        } satisfies TurnAuthorityRefreshResponseMessage));
+      } catch {
+        // Ignore send errors on closing sockets; daemon request times out cleanly.
+      }
+    };
+    if (
+      !this.db
+      || !this.daemonOwnerUserId
+      || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)
+    ) {
+      sendReply({ ok: false, reason: 'unavailable' });
+      return;
+    }
+    let eligibility: Awaited<ReturnType<typeof resolveOwnerRefreshEligibility>>;
+    try {
+      eligibility = await resolveOwnerRefreshEligibility(this.db, {
+        serverId: this.serverId,
+        ownerUserId: this.daemonOwnerUserId,
+        sessionName: msg.sessionName,
+        staleTokenHash: msg.staleTokenHash,
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName: msg.sessionName }, 'Failed to verify owner turn authority refresh');
+      sendReply({ ok: false, reason: 'unavailable' });
+      return;
+    }
+    if (!eligibility.ok) {
+      sendReply({ ok: false, reason: eligibility.reason });
+      return;
+    }
+    if (
+      hasActiveParticipantGrantForTree(this.serverId, eligibility.rootSessionName)
+      || (msg.staleTokenHash && isTokenHashParticipantGrant(this.serverId, msg.staleTokenHash))
+    ) {
+      sendReply({ ok: false, reason: 'participant_turn_forbidden' });
+      return;
+    }
+    if (!isSameSocket()) {
+      return;
+    }
+    if (msg.staleTokenHash) {
+      revokeOwnerTurnAuthorityHashIfPresent(this.serverId, eligibility.rootSessionName, msg.staleTokenHash);
+    }
+    sendReply({ ok: true, mode: eligibility.mode });
+  }
+
+  private async mintOwnerTurnAuthority(
+    userId: string,
+    sessionName: string,
+    actionId: string,
+    expectedConnection?: { ws: WebSocket; generation: number } | null,
+  ): Promise<string | null> {
+    if (!this.db || !this.directFileTransferTicketSigningKey || !sessionName || !userId) return null;
+    if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
+    const bound = expectedConnection ?? (
+      this.daemonWs
+        ? { ws: this.daemonWs, generation: this.daemonGeneration }
+        : null
+    );
+    if (!bound || this.daemonWs !== bound.ws || this.daemonGeneration !== bound.generation) return null;
+    const isSameBoundConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === bound.ws
+      && this.daemonConnectionGeneration() === bound.generation
+    );
+    let token: string | null = null;
+    try {
+      token = await issueOwnerMachineAuthorityForSession(this.db, {
+        actorUserId: userId,
+        sourceServerId: this.serverId,
+        sessionName,
+        projectName: this.activeMainSessions.get(sessionName)?.project,
+        actionId,
+        signingKey: this.directFileTransferTicketSigningKey,
+        shouldCommit: isSameBoundConnection,
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to mint owner machine authority');
+      return null;
+    }
+    if (token && !isSameBoundConnection()) {
+      revokeTurnAuthorityGrantByToken(this.serverId, token);
+      return null;
+    }
+    return token;
   }
 
   /** Per socket+session token for a participant's keystrokes; see SHARE_INPUT_AUTHORITY_REUSE_MS. */
@@ -8430,6 +9676,7 @@ export class WsBridge {
     actor: SharedActorEnvelope,
     sessionName: string,
   ): Promise<string | null> {
+    if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
     let perSession = this.shareInputAuthorityTokens.get(ws);
     if (!perSession) {
       perSession = new Map();
@@ -8437,10 +9684,16 @@ export class WsBridge {
     }
     const cached = perSession.get(sessionName);
     const now = shareClockNow();
-    // A clock that went backwards never extends the window. A failed mint is
-    // remembered for the window too (token null): a session the server cannot
-    // bind must not turn every keystroke into a DB read.
-    if (cached && now >= cached.at && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS) return cached.token;
+    // A clock that went backwards never extends the window, and a grant that was
+    // revoked or replaced on the server is never re-issued from cache. A failed
+    // mint is remembered for the window (token null): a session the server
+    // cannot bind must not turn every keystroke into a DB read.
+    if (
+      cached
+      && now >= cached.at
+      && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS
+      && (cached.token === null || isTurnAuthorityGrantActive(cached.token, now))
+    ) return cached.token;
     const inFlight = this.shareInputAuthorityMints.get(ws)?.get(sessionName);
     if (inFlight) return inFlight;
     const run = this.issueShareMachineAuthority(actor, sessionName)
@@ -8475,6 +9728,7 @@ export class WsBridge {
     sessionName: string,
   ): Promise<string | null> {
     if (!this.db || !this.directFileTransferTicketSigningKey) return null;
+    if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
     let perSession = this.ownerInputAuthorityTokens.get(ws);
     if (!perSession) {
       perSession = new Map();
@@ -8482,11 +9736,23 @@ export class WsBridge {
     }
     const cached = perSession.get(sessionName);
     const now = shareClockNow();
-    if (cached && now >= cached.at && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS) return cached.token;
+    if (
+      cached
+      && now >= cached.at
+      && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS
+      && (cached.token === null || isTurnAuthorityGrantActive(cached.token, now))
+    ) return cached.token;
     const inFlight = this.ownerInputAuthorityMints.get(ws)?.get(sessionName);
     if (inFlight) return inFlight;
     const db = this.db;
     const signingKey = this.directFileTransferTicketSigningKey;
+    const expectedWs = this.daemonWs;
+    const expectedGen = this.daemonConnectionGeneration();
+    const isSameInputConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === expectedWs
+      && this.daemonConnectionGeneration() === expectedGen
+    );
     const run = issueOwnerMachineAuthorityForSession(db, {
       actorUserId: userId,
       sourceServerId: this.serverId,
@@ -8494,9 +9760,14 @@ export class WsBridge {
       actionId: `owner-input-${randomHex(8)}`,
       signingKey,
       now,
+      shouldCommit: isSameInputConnection,
     })
       .catch(() => null)
       .then((token) => {
+        if (token && !isSameInputConnection()) {
+          revokeTurnAuthorityGrantByToken(this.serverId, token);
+          return null;
+        }
         perSession.set(sessionName, { token, at: shareClockNow() });
         return token;
       })
@@ -8745,13 +10016,13 @@ export class WsBridge {
     now: number,
   ): ShareReason | null {
     const type = typeof msg.type === 'string' ? msg.type : '';
-    if (type !== 'session.send'
+    if (!this.isTurnAuthorityCommandType(type)
       && type !== 'subsession.set_model'
       && type !== TRANSPORT_MSG.LIST_MODELS
       && type !== DAEMON_COMMAND_TYPES.SESSION_CANCEL) return null;
     const commandId = typeof msg.commandId === 'string' ? msg.commandId.trim() : '';
     if (commandId && this.inflightCommands.has(commandId)) return null;
-    if (type === 'session.send' || type === 'subsession.set_model' || type === TRANSPORT_MSG.LIST_MODELS) {
+    if (this.isTurnAuthorityCommandType(type) || type === 'subsession.set_model' || type === TRANSPORT_MSG.LIST_MODELS) {
       const pending = [...this.inflightCommands.values()].filter((entry) => (
         entry.share?.userId === state.userId
         && entry.sessionName === sessionName
@@ -9034,6 +10305,172 @@ export class WsBridge {
     try { ws.close(1008, reason); } catch { /* ignore */ }
   }
 
+  invalidateSessionAgentTypeCache(sessionName?: string): void {
+    this.sessionAgentTypeEpoch += 1;
+    if (sessionName !== undefined) {
+      this.sessionAgentTypes.delete(sessionName);
+      this.sessionAgentTypeInvalidated.add(sessionName);
+      return;
+    }
+    this.sessionAgentTypes.clear();
+    this.sessionAgentTypeInvalidated.clear();
+  }
+
+  private setCachedSessionAgentType(sessionName: string, agentType: string | null): void {
+    this.sessionAgentTypeEpoch += 1;
+    this.sessionAgentTypeInvalidated.delete(sessionName);
+    if (agentType) {
+      this.sessionAgentTypes.set(sessionName, { agentType, cachedAt: shareClockNow() });
+    } else {
+      this.sessionAgentTypes.delete(sessionName);
+    }
+  }
+
+  private resolveCachedSessionAgentType(sessionName: string): { hit: true; agentType: string | null } | { hit: false } {
+    if (this.sessionAgentTypeInvalidated.has(sessionName)) return { hit: false };
+    const cached = this.sessionAgentTypes.get(sessionName);
+    if (cached && shareClockNow() - cached.cachedAt <= SHARE_HOT_PATH_COVERAGE_TTL_MS) {
+      return { hit: true, agentType: cached.agentType };
+    }
+    const activeMain = this.activeMainSessions.get(sessionName);
+    if (activeMain?.agentType) return { hit: true, agentType: activeMain.agentType };
+    const activeSub = this.activeSubSessions.get(sessionName);
+    if (activeSub?.agentType) return { hit: true, agentType: activeSub.agentType };
+    return { hit: false };
+  }
+
+  getLiveSubSessionCloneState(subSessionName: string): { known: true; state: string; agentType: string | null } | { known: false } {
+    const live = this.activeSubSessions.get(subSessionName);
+    if (!live) return { known: false };
+    return { known: true, state: live.state ?? 'unknown', agentType: live.agentType ?? null };
+  }
+
+  private async resolveShareSubSessionRecord(subSessionName: string): Promise<ShareSubSessionRecordLookup> {
+    const rawId = subSessionName.match(/^deck_sub_([A-Za-z0-9_-]+)$/)?.[1]
+      ?? (subSessionName.startsWith('deck_sub_') ? subSessionName.slice('deck_sub_'.length) : null);
+    if (!rawId) return { exists: false, parentSession: null };
+
+    const norm = (value: unknown): string | null => (
+      typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+    );
+    const liveSub = this.activeSubSessions.get(subSessionName);
+    const liveIncogMeta = this.incognitoSubSessionMetadata.get(subSessionName);
+    const pendingIncog = this.pendingIncognitoSubSessionStarts.get(subSessionName);
+    const incognito = this.incognitoSessions.has(subSessionName)
+      || Boolean(liveIncogMeta)
+      || Boolean(pendingIncog);
+    const liveParent = norm(liveSub?.parentSession) ?? norm(liveIncogMeta?.parentSession);
+
+    let dbFound = false;
+    let dbParent: string | null = null;
+    let lookupFailed = false;
+    if (this.db) {
+      try {
+        const row = await this.db.queryOne<{ id?: string | null; parent_session?: string | null }>(
+          'SELECT id, parent_session FROM sub_sessions WHERE id = $1 AND server_id = $2 LIMIT 1',
+          [rawId, this.serverId],
+        );
+        if (row) {
+          dbFound = true;
+          dbParent = norm(row.parent_session);
+        }
+      } catch {
+        lookupFailed = true;
+      }
+    }
+
+    const exists = Boolean(liveSub || liveIncogMeta || pendingIncog || incognito || dbFound);
+    const parentConflict = liveParent !== null && dbParent !== null && liveParent !== dbParent;
+    const parentSession = parentConflict ? null : (liveParent ?? dbParent);
+    return {
+      exists,
+      parentSession,
+      ...(incognito ? { incognito: true } : {}),
+      ...(lookupFailed ? { lookupFailed: true } : {}),
+    };
+  }
+
+  private async resolveShareLifecycleTargetContext(
+    msg: Record<string, unknown>,
+  ): Promise<ShareLifecycleTargetContext> {
+    const type = typeof msg.type === 'string' ? msg.type : '';
+    const norm = (value: unknown): string | null => (
+      typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+    );
+    if (type === 'subsession.start') {
+      const rawId = norm(msg.id);
+      const claimedParent = norm(msg.parentSession);
+      const parentIncognito = claimedParent ? this.incognitoSessions.has(claimedParent) : false;
+      if (!rawId || rawId.startsWith('deck_sub_')) {
+        return {
+          subSessionRecord: { exists: false, parentSession: null },
+          ...(parentIncognito ? { parentIncognito: true } : {}),
+        };
+      }
+      const subSessionRecord = await this.resolveShareSubSessionRecord(`deck_sub_${rawId}`);
+      return {
+        subSessionRecord,
+        ...(parentIncognito ? { parentIncognito: true } : {}),
+      };
+    }
+    if (type === 'session.start') {
+      const project = norm(msg.project);
+      if (project) {
+        const canonicalMain = mainSessionNameForProjectSlug(sanitizeProjectName(project));
+        if (this.incognitoSessions.has(canonicalMain)) {
+          return { targetIncognito: true };
+        }
+      }
+      return {};
+    }
+    if (type === 'subsession.restart' || type === 'session.restart') {
+      const sessionName = norm(msg.sessionName);
+      if (sessionName && sessionName.startsWith('deck_sub_')) {
+        const subSessionRecord = await this.resolveShareSubSessionRecord(sessionName);
+        return { subSessionRecord };
+      }
+      if (sessionName && this.incognitoSessions.has(sessionName)) {
+        return { targetIncognito: true };
+      }
+    }
+    return {};
+  }
+
+  async resolveSessionAgentType(sessionName: string): Promise<string | null> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cached = this.resolveCachedSessionAgentType(sessionName);
+      if (cached.hit) return cached.agentType;
+      if (!this.db) return null;
+      const epochBefore = this.sessionAgentTypeEpoch;
+      try {
+        const subSessionId = sessionName.match(/^deck_sub_([A-Za-z0-9_-]+)$/)?.[1];
+        const row = subSessionId
+          ? await this.db.queryOne<{ agent_type: string | null }>(
+            'SELECT type AS agent_type FROM sub_sessions WHERE server_id = $1 AND id = $2 LIMIT 1',
+            [this.serverId, subSessionId],
+          )
+          : await this.db.queryOne<{ agent_type: string | null }>(
+            'SELECT agent_type FROM sessions WHERE server_id = $1 AND name = $2 LIMIT 1',
+            [this.serverId, sessionName],
+          );
+        const agentType = typeof row?.agent_type === 'string' && row.agent_type.trim() ? row.agent_type.trim() : null;
+        if (this.sessionAgentTypeEpoch === epochBefore) {
+          this.sessionAgentTypeInvalidated.delete(sessionName);
+          this.sessionAgentTypes.set(sessionName, { agentType, cachedAt: shareClockNow() });
+          return agentType;
+        }
+        // A newer live sync or invalidation arrived while this DB query was in
+        // flight; prefer any fresh live/cached snapshot and otherwise retry.
+        const refreshed = this.resolveCachedSessionAgentType(sessionName);
+        if (refreshed.hit) return refreshed.agentType;
+      } catch {
+        return null;
+      }
+    }
+    const finalCached = this.resolveCachedSessionAgentType(sessionName);
+    return finalCached.hit ? finalCached.agentType : null;
+  }
+
   private async resolveSessionRuntimeType(sessionName: string): Promise<'process' | 'transport' | 'unknown'> {
     const cached = this.sessionRuntimeTypes.get(sessionName);
     if (cached) return cached;
@@ -9083,13 +10520,151 @@ export class WsBridge {
     }
   }
 
-  private updateAuthoritativeSessionState(sessionName: string, state: string): void {
+  private clearPendingLiveActivityQuestionState(sessionName: string): boolean {
+    const bridgeCleared = this.pendingLiveActivityQuestions.delete(sessionName);
+    const serviceCleared = clearPendingLiveActivityWait(this.serverId, sessionName);
+    return bridgeCleared || serviceCleared;
+  }
+
+  private maybeScheduleLiveActivityUpdate(): void {
+    WsBridge.ensureLiveActivityBridgeProvider();
+    if (this.disposed || !this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
+    if (!this.db || !this.pushEnv || !this.daemonOwnerUserId) return;
+    if (this.getUserPushSocketPresence(this.daemonOwnerUserId).hasMobileSocket) return;
+    scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId);
+  }
+
+  private clearLiveActivitySessionTracking(sessionName: string, clearCompleted = false): void {
+    this.liveActivityStartedAtBySession.delete(sessionName);
+    this.liveActivityStreamingTextBySession.delete(sessionName);
+    this.liveActivityLastStreamingPushAtBySession.delete(sessionName);
+    if (clearCompleted) {
+      this.liveActivityCompletedTextBySession.delete(sessionName);
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
+      this.liveActivityLastTerminalTsBySession.delete(sessionName);
+      this.recentTextBySession.delete(sessionName);
+    }
+  }
+
+  private resolveLiveActivityMainSessionDetail(
+    sessionName: string,
+  ): { detail: string; detailKind?: LiveActivityDetailKind } | undefined {
+    const completed = this.liveActivityCompletedTextBySession.get(sessionName);
+    const stream = this.liveActivityStreamingTextBySession.get(sessionName);
+    if (stream && (!completed || stream.ts >= completed.ts)) {
+      return { detail: stream.text, detailKind: 'reply' };
+    }
+    if (completed) {
+      return { detail: completed.text, detailKind: completed.detailKind };
+    }
+    const rows = this.recentTextBySession.get(sessionName);
+    if (!rows || rows.length === 0) return undefined;
+    const excluded = this.liveActivityExcludedRecentEventIds.get(sessionName);
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      if (excluded?.has(row.eventId)) continue;
+      const cleaned = cleanStrictLiveActivityDetail(row.text);
+      if (cleaned) {
+        return {
+          detail: cleaned,
+          detailKind: row.type === 'user.message' ? 'user_prompt' : 'reply',
+        };
+      }
+    }
+    return undefined;
+  }
+
+  getLiveActivitySessionsSnapshot(): BridgeLiveActivityServerSnapshot {
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      return { serverId: this.serverId, mainSessions: [], subSessions: [] };
+    }
+    const mainSessions: BridgeLiveActivityServerSnapshot['mainSessions'] = [];
+    for (const session of this.activeMainSessions.values()) {
+      if (this.incognitoSessions.has(session.name)) continue;
+      const resolvedDetail = this.resolveLiveActivityMainSessionDetail(session.name);
+      const startedAt = this.liveActivityStartedAtBySession.get(session.name);
+      mainSessions.push({
+        name: session.name,
+        label: session.label ?? null,
+        project: session.project || null,
+        agentType: session.agentType || null,
+        state: session.state,
+        ...(resolvedDetail ? { detail: resolvedDetail.detail, ...(resolvedDetail.detailKind ? { detailKind: resolvedDetail.detailKind } : {}) } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+      });
+    }
+    const subSessions: BridgeLiveActivityServerSnapshot['subSessions'] = [];
+    for (const sub of this.activeSubSessions.values()) {
+      if (sub.isExecutionClone) continue;
+      if (this.incognitoSessions.has(sub.name) || (sub.parentSession && this.incognitoSessions.has(sub.parentSession))) {
+        continue;
+      }
+      subSessions.push({
+        serverId: this.serverId,
+        sessionName: sub.name,
+        label: sub.label ?? null,
+        type: sub.agentType ?? null,
+        state: sub.state,
+        parentSession: sub.parentSession ?? null,
+        ...(sub.isAutoCreatedPairSession || isAutoCreatedSubSessionName(sub.name) ? { suppressedAuto: true } : {}),
+      });
+    }
+    const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
+    for (const q of this.pendingLiveActivityQuestions.values()) {
+      if (this.incognitoSessions.has(q.sessionName)) continue;
+      const suppressedAuto = Boolean(q.suppressedAuto || this.isSuppressedIdlePushSession(q.sessionName));
+      pendingQuestions.push({
+        serverId: this.serverId,
+        sessionName: q.sessionName,
+        ...(suppressedAuto ? { suppressedAuto: true } : {}),
+        ...(q.header || q.question
+          ? {
+              questions: [
+                {
+                  ...(q.header ? { header: q.header } : {}),
+                  ...(q.question ? { question: q.question } : {}),
+                },
+              ],
+            }
+          : {}),
+      });
+    }
+    return {
+      serverId: this.serverId,
+      mainSessions,
+      subSessions,
+      pendingQuestions,
+    };
+  }
+
+  private updateAuthoritativeSessionState(
+    sessionName: string,
+    state: string,
+    suppressLiveActivity = false,
+  ): void {
     const main = this.activeMainSessions.get(sessionName);
-    if (main) this.activeMainSessions.set(sessionName, { ...main, state });
+    const prevState = main?.state ?? this.activeSubSessions.get(sessionName)?.state;
+    if (main) {
+      this.activeMainSessions.set(sessionName, { ...main, state });
+      if (!this.incognitoSessions.has(sessionName)) {
+        if (isWorkingSessionState(state) || state === 'permission') {
+          if (!suppressLiveActivity && !this.liveActivityStartedAtBySession.has(sessionName)) {
+            this.liveActivityStartedAtBySession.set(sessionName, Date.now());
+          }
+        } else {
+          this.clearLiveActivitySessionTracking(sessionName);
+        }
+      } else {
+        this.clearLiveActivitySessionTracking(sessionName, true);
+      }
+    }
     const sub = this.activeSubSessions.get(sessionName);
     if (sub) this.activeSubSessions.set(sessionName, { ...sub, state });
     if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(sessionName);
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
+    if (!suppressLiveActivity && prevState !== state && !this.incognitoSessions.has(sessionName)) {
+      this.maybeScheduleLiveActivityUpdate();
+    }
   }
 
   private hasAuthoritativeBusySession(): boolean {
@@ -9118,38 +10693,90 @@ export class WsBridge {
    * spaced by DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS. The daemon then decides
    * again; a still-busy daemon simply answers another block receipt.
    */
+  private hasActiveRemoteDesktopSessions(): boolean {
+    return this.remoteDesktopRouter?.hasActiveSessions?.() === true;
+  }
+
   private scheduleAutoUpgradeFlushAtIdleBoundary(): void {
     if (!this.authenticated || !this.daemonWs) return;
     if (this.daemonNodeRole === NODE_ROLE.FULL) {
-      if (this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
-        || !this.autoUpgradeReason
-        || !isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
+      if (this.hasAuthoritativeBusySession() || this.hasActiveRemoteDesktopSessions()) return;
+      const pendingSnap = this.daemonUpgradeCoordinator.snapshot();
+      // A settle/recovery hold for an automatic upgrade ends by the daemon's clock,
+      // not at a session or RD idle edge: its own timer asks again.
+      if (
+        this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+        && this.autoUpgradeReason !== null
+        && isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
+        && pendingSnap?.source !== DAEMON_UPGRADE_SOURCE.MANUAL
+      ) {
+        return;
+      }
+      const hasCoordinatorPending = pendingSnap?.status === 'pending_offline'
+        || pendingSnap?.status === 'pending_publication';
+      const isDeferredRetry = this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+        && this.autoUpgradeReason !== null
+        && isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
         // A settle/recovery hold ends by the daemon's clock, not at an idle edge: its own timer asks again.
-        || isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
-        || this.hasAuthoritativeBusySession()) return;
+        && !isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason);
+      if (!isDeferredRetry && !hasCoordinatorPending) return;
+      const hasRetryTimer = this.autoUpgradeRetryTimer !== null;
       const last = this.autoUpgradeLastAttemptAt;
-      if (last !== null && Date.now() - last < DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS) return;
+      if (hasRetryTimer && last !== null && Date.now() - last < DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS) return;
       const fullWs = this.daemonWs;
       const fullGeneration = this.daemonGeneration;
       setImmediate(() => {
         if (this.daemonWs !== fullWs
           || this.daemonGeneration !== fullGeneration
           || !this.authenticated
-          || this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
-          || this.hasAuthoritativeBusySession()) return;
-        this.maybeAutoUpgradeDaemon();
-        this.flushPendingDaemonUpgrade(fullWs);
+          || this.hasAuthoritativeBusySession()
+          || this.hasActiveRemoteDesktopSessions()) return;
+        const snapNow = this.daemonUpgradeCoordinator.snapshot();
+        if (
+          this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+          && this.autoUpgradeReason !== null
+          && isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
+          && snapNow?.source !== DAEMON_UPGRADE_SOURCE.MANUAL
+        ) {
+          return;
+        }
+        const stillCoordinatorPending = snapNow?.status === 'pending_offline'
+          || snapNow?.status === 'pending_publication';
+        const stillDeferredRetry = this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+          && this.autoUpgradeReason !== null
+          && isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
+          && !isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason);
+        if (!stillDeferredRetry && !stillCoordinatorPending) return;
+        if (snapNow?.source === DAEMON_UPGRADE_SOURCE.MANUAL && stillCoordinatorPending) {
+          this.flushPendingDaemonUpgrade(fullWs);
+        } else {
+          this.maybeAutoUpgradeDaemon();
+          this.flushPendingDaemonUpgrade(fullWs);
+        }
       });
       return;
     }
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED || this.activeDispatchIds.size > 0) return;
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      || this.hasAuthoritativeBusySession()
+      || this.hasActiveRemoteDesktopSessions()) return;
     const ws = this.daemonWs;
     const generation = this.daemonGeneration;
     setImmediate(() => {
       if (this.daemonWs !== ws
         || this.daemonGeneration !== generation
         || !this.authenticated
-        || this.activeDispatchIds.size > 0) return;
+        || this.hasAuthoritativeBusySession()
+        || this.hasActiveRemoteDesktopSessions()) return;
+      if (
+        this.legacyUpgradeRescuePreparation?.restartDeferredWhileBusy
+        && this.legacyUpgradeRescuePreparedGeneration === generation
+        && this.legacyUpgradeRescuePreparation.preparedRescueId
+        && !this.legacyUpgradeRescuePreparation.restartInFlight
+        && !this.legacyUpgradeRescuePreparation.restartTimer
+        && this.canPrepareWindowsUpgradeRescue()
+      ) {
+        this.ensureLegacyWindowsUpgradeRestart(ws);
+      }
       this.flushPendingDaemonUpgrade(ws);
     });
   }
@@ -9182,12 +10809,12 @@ export class WsBridge {
     }
 
     const db = this.db;
-    const userId = this.browserUserIds.get(ws)?.trim();
+    const shareState = this.browserShareStates.get(ws);
+    const userId = (this.browserUserIds.get(ws) ?? shareState?.userId)?.trim();
     if (!db || !userId) {
       sendError('forbidden');
       return;
     }
-    const shareState = this.browserShareStates.get(ws);
 
     const role = await resolveServerRole(db, this.serverId, userId);
     if (role !== 'owner' && role !== 'admin') {
@@ -9702,35 +11329,6 @@ export class WsBridge {
       return;
     }
 
-    // ── Preview WS tunnel control messages ──────────────────────────────────
-    if (type === PREVIEW_MSG.WS_OPENED) {
-      this.resolvePreviewWsOpened(msg as unknown as PreviewWsOpenedMessage);
-      return;
-    }
-    if (type === PREVIEW_MSG.WS_ERROR) {
-      this.handlePreviewWsError(msg as unknown as PreviewWsErrorMessage);
-      return;
-    }
-    if (type === PREVIEW_MSG.WS_CLOSE) {
-      this.handlePreviewWsClose(msg as unknown as PreviewWsCloseMessage);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.RESPONSE_START) {
-      this.resolvePreviewStart(msg as unknown as PreviewResponseStartMessage);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.RESPONSE_END) {
-      this.completePreviewRequest((msg.requestId as string | undefined) ?? '', PREVIEW_TERMINAL_OUTCOME.RESPONSE_END);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.ERROR) {
-      this.failPreviewRequest(msg as unknown as PreviewErrorMessage);
-      return;
-    }
-
     if (isMemoryManagementResponseType(type)) {
       const requestId = msg.requestId as string | undefined;
       const pending = requestId ? this.pendingMemoryManagementRequests.get(requestId) : undefined;
@@ -9773,6 +11371,10 @@ export class WsBridge {
     // ── fs.write_response: single-cast back to requesting browser ────────────
     if (type === 'fs.write_response') {
       this.forwardPendingFsRoute('fs.write', msg.requestId as string | undefined, msg);
+      if (msg.status === 'ok' && typeof msg.path === 'string' && msg.path.trim()) {
+        const cleanPath = msg.path.replace(/\\/g, '/').trim();
+        void globalTaskHub.notifyServerDocUpdated(this.db ?? null, this.serverId, cleanPath).catch(() => {});
+      }
       return;
     }
 
@@ -9859,9 +11461,43 @@ export class WsBridge {
     if (type === AGENT_SKILLS_MSG.LIST_RESPONSE || type === AGENT_SKILLS_MSG.RUN_RESPONSE
       || type === AGENT_MCP_MSG.LIST_RESPONSE || type === AGENT_MCP_MSG.RUN_RESPONSE
       || type === TASK_PAIR_CLOSE_MSG.RESPONSE
-      || type === TASK_PAIR_BRIEF_MSG.RESPONSE) {
+      || type === TASK_PAIR_BRIEF_MSG.RESPONSE
+      || type === SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
       if (requestId) this.machineConfigRequests.resolve(requestId, msg);
+      return;
+    }
+
+    if (type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK) {
+      this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL;
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+      if (requestId) this.cloudDocSummaryAckRequests.resolve(requestId, msg);
+      return;
+    }
+
+    if (type === 'session.restart_response' || type === 'subsession.restart_response') {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+      if (requestId) {
+        const pending = this.pendingRestartEntries.get(requestId);
+        const resolvedSyncWaiter = this.machineConfigRequests.resolve(requestId, msg);
+        if (!resolvedSyncWaiter && pending?.timedOut) {
+          clearTimeout(pending.cleanupTimer);
+          this.pendingRestartEntries.delete(requestId);
+          const applied = this.parseAppliedRestartState(msg.applied);
+          const previousRuntimeEpoch = typeof msg.previousRuntimeEpoch === 'string' && msg.previousRuntimeEpoch
+            ? msg.previousRuntimeEpoch
+            : null;
+          if (msg.ok === true && applied) {
+            void this.commitAuthoritativeRestart(
+              pending.sessionName,
+              pending.epoch,
+              applied,
+              pending.persistApplied,
+              previousRuntimeEpoch,
+            ).catch((err) => logger.warn({ err, sessionName: pending.sessionName }, 'Failed to commit late restart response'));
+          }
+        }
+      }
       return;
     }
 
@@ -9873,6 +11509,27 @@ export class WsBridge {
         return;
       }
       this.sendToSessionSubscribers(sessionName, JSON.stringify({ ...msg, type: 'terminal.diff' }));
+      return;
+    }
+
+    if (type === 'terminal.raw_replay') {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : '';
+      if (!requestId || !sessionName) return;
+      const pending = this.pendingTerminalReplayRequests.get(requestId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingTerminalReplayRequests.delete(requestId);
+      if (pending.sessionName !== sessionName) return;
+      if (pending.socket.readyState !== WebSocket.OPEN) return;
+      const payload = JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName,
+        data: typeof msg.data === 'string' ? msg.data : '',
+        ...(pending.clientRequestId ? { requestId: pending.clientRequestId } : {}),
+      });
+      if (!this.canShareSocketReceiveSession(pending.socket, sessionName, payload)) return;
+      safeSend(pending.socket, payload);
       return;
     }
 
@@ -9890,13 +11547,22 @@ export class WsBridge {
       if (typeof msg.session === 'string' && msg.session
         && (msg.event === 'stopped' || msg.event === 'deleted' || msg.event === 'removed' || msg.event === 'closed')) {
         this.invalidateSessionOwnershipCache(msg.session);
+        this.invalidateSessionAgentTypeCache(msg.session);
+        const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
           this.activeMainSessions.delete(msg.session);
+          this.clearLiveActivitySessionTracking(msg.session, true);
         }
         if (msg.event === 'stopped') {
           this.incognitoSessions.delete(msg.session);
           this.recentTextBySession.delete(msg.session);
+          this.clearLiveActivitySessionTracking(msg.session, true);
         }
+        if (hadPendingQuestion) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
+      } else if (typeof msg.session === 'string' && msg.session && msg.event === 'started') {
+        this.invalidateSessionAgentTypeCache(msg.session);
       }
       this.broadcastToBrowsers(JSON.stringify({ ...msg, type: 'session.event' }));
       return;
@@ -9909,6 +11575,7 @@ export class WsBridge {
             else this.incognitoSessions.delete(session.name);
           }
         }
+        this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
         this.replaceActiveMainSessions(msg.sessions);
         this.pruneMainSessionRecentText(msg.sessions);
         const sessions = Array.isArray(msg.sessions)
@@ -9938,7 +11605,10 @@ export class WsBridge {
         logger.warn({ serverId: this.serverId }, 'timeline event missing sessionId - discarded');
         return;
       }
-      if (isIncognitoSession(rawEvent.payload)) this.incognitoSessions.add(sessionId);
+      if (isIncognitoSession(rawEvent.payload)) {
+        this.incognitoSessions.add(sessionId);
+        this.clearLiveActivitySessionTracking(sessionId, true);
+      }
       if (rawEvent.type !== 'session.state' || (rawEvent.payload as Record<string, unknown> | undefined)?.state !== 'error') {
         this.markIncognitoSubSessionStarted(sessionId);
       }
@@ -9948,12 +11618,81 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
+          if (!isPrivate && this.clearPendingLiveActivityQuestionState(sessionId)) {
+            this.maybeScheduleLiveActivityUpdate();
+          }
+        }
+        if (rawEvent.type === 'ask.question' && !isPrivate) {
+          const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
+            ? (rawEvent.payload as Record<string, unknown>)
+            : {};
+          const eventTs = typeof rawEvent.ts === 'number' ? rawEvent.ts : undefined;
+          if (!isSuppressedOrStaleTimelineEvent(payload, eventTs)) {
+            const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
+            const questionBody = this.extractAskQuestionBody(payload) || undefined;
+            const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
+              ? (payload.questions[0] as Record<string, unknown>)
+              : undefined;
+            const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
+              ? firstQuestion.header.trim()
+              : undefined;
+            this.pendingLiveActivityQuestions.set(sessionId, {
+              sessionName: sessionId,
+              ...(header ? { header } : {}),
+              ...(questionBody ? { question: questionBody } : {}),
+              ...(suppressedAuto ? { suppressedAuto: true } : {}),
+              updatedAt: Date.now(),
+            });
+            while (this.pendingLiveActivityQuestions.size > 256) {
+              const oldest = this.pendingLiveActivityQuestions.keys().next().value;
+              if (oldest === undefined) break;
+              this.pendingLiveActivityQuestions.delete(oldest);
+            }
+            recordPendingLiveActivityWait(this.serverId, sessionId, {
+              ...(header ? { header } : {}),
+              ...(questionBody ? { question: questionBody } : {}),
+              ...(suppressedAuto ? { suppressedAuto: true } : {}),
+            });
+          }
         }
         if (rawEvent.type === 'session.state') {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
-          if (typeof payload?.state === 'string') this.updateAuthoritativeSessionState(sessionId, payload.state);
+          if (typeof payload?.state === 'string') {
+            const isTerminalState = payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error';
+            const isActiveState = isWorkingSessionState(payload.state) || payload.state === 'permission';
+            const prevTerm = this.liveActivityLastTerminalTsBySession.get(sessionId);
+            const hasFiniteTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts);
+            const stateTs = hasFiniteTs ? (rawEvent.ts as number) : Date.now();
+            const staleActiveBeforeTerminal =
+              !isPrivate
+              && isActiveState
+              && prevTerm !== undefined
+              && hasFiniteTs
+              && stateTs < prevTerm;
+            const hadPendingQuestion = !isPrivate && isTerminalState
+              ? this.clearPendingLiveActivityQuestionState(sessionId)
+              : false;
+            if (!isPrivate && isTerminalState && (prevTerm === undefined || stateTs > prevTerm)) {
+              this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
+            }
+            if (!staleActiveBeforeTerminal) {
+              this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
+            }
+            if (hadPendingQuestion) {
+              this.maybeScheduleLiveActivityUpdate();
+            }
+          }
         }
         this.ingestRecentTextFromTimelineEvent(rawEvent);
+        const liveDetailUpdated = !isPrivate && this.ingestLiveActivityDetailFromTimelineEvent(rawEvent);
+        const mainSession = this.activeMainSessions.get(sessionId);
+        if (
+          liveDetailUpdated
+          && mainSession
+          && (isWorkingSessionState(mainSession.state) || mainSession.state === 'permission')
+        ) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
         if (this.db && !isPrivate) {
           void scheduleSessionTextTailCacheEvent(
             this.db,
@@ -9991,8 +11730,13 @@ export class WsBridge {
       const status = typeof msg.status === 'string' ? msg.status : '';
       if (commandId) {
         // Dedup replayed acks from daemon outbox flush (sticky-pod keeps this
-        // LRU authoritative within a pod lifetime).
-        if (this.seenCommandAcks.has(commandId) && !this.inflightCommands.has(commandId)) {
+        // LRU authoritative within a pod lifetime), unless a REST waiter is
+        // actively awaiting this commandId (e.g. concurrent/retried submission).
+        if (
+          this.seenCommandAcks.has(commandId)
+          && !this.inflightCommands.has(commandId)
+          && !this.pendingRestAskAnswers.has(commandId)
+        ) {
           logger.debug({ serverId: this.serverId, commandId }, 'command.ack dedup — dropping replay');
           return;
         }
@@ -10000,6 +11744,33 @@ export class WsBridge {
         this.clearInflightOnAck(commandId);
         if ((status === 'error' || status === 'conflict') && this.activeDispatchIds.get(sessionName) === commandId) {
           this.activeDispatchIds.delete(sessionName);
+        }
+        const restWaiter = this.pendingRestAskAnswers.get(commandId);
+        if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {
+          if (this.pendingRestAskAnswers.get(commandId)?.token === restWaiter.token) {
+            this.pendingRestAskAnswers.delete(commandId);
+          }
+          const ackResult = (status === 'accepted' || status === 'accepted_legacy')
+            ? {
+                status: 'accepted' as const,
+                ...(typeof msg.delivery === 'string' && msg.delivery ? { delivery: msg.delivery } : {}),
+              }
+            : {
+                status: 'rejected' as const,
+                error: typeof msg.error === 'string' && msg.error ? msg.error : 'ask_answer_rejected',
+              };
+          const listeners = [...restWaiter.waiters];
+          restWaiter.waiters.clear();
+          for (const listener of listeners) {
+            listener(ackResult);
+          }
+          if (!this.commandAckOrigins.take(commandId)) {
+            this.sendJsonToSessionSubscribers(sessionName, JSON.stringify({
+              ...msg,
+              activeDispatchId: this.activeDispatchIds.get(sessionName) ?? null,
+            }));
+          }
+          return;
         }
       }
       // Control-plane: bypass the PTY queue. command.ack drives the UI
@@ -10052,74 +11823,146 @@ export class WsBridge {
       // behind PTY frames so the browser spinner clears in lockstep with
       // the push.
       if (type === 'session.idle') {
+        const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(sessionName);
         this.updateAuthoritativeSessionState(sessionName, 'idle');
+        if (hadPendingQuestion) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
       }
       this.sendJsonToSessionSubscribers(sessionName, JSON.stringify(msg));
       return;
     }
 
     // ── Sub-session sync: daemon creates sub-sessions → persist to DB ────────
-    if ((type === 'subsession.sync' || type === SUBSESSION_SYNC_BATCH_MSG) && this.db) {
-      const db = this.db;
-      const rawItems = type === SUBSESSION_SYNC_BATCH_MSG
+    if (type === 'subsession.sync' || type === SUBSESSION_SYNC_BATCH_MSG) {
+      const isBatch = type === SUBSESSION_SYNC_BATCH_MSG;
+      const rawItems = isBatch
         ? (Array.isArray(msg.items) ? msg.items.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object') : [])
         : [msg];
-      const acceptedItems: Record<string, unknown>[] = [];
-      for (const item of rawItems) {
-        if (isIncognitoSession(item) || (typeof item.id === 'string' && this.incognitoSessions.has(`deck_sub_${item.id}`))) {
-          this.registerInMemoryIncognitoSubSession(item);
+      const eligibleItems = rawItems.flatMap((item) => {
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        if (!id) return [];
+        const sessionName = `deck_sub_${id}`;
+        if (isKnownTestSessionLike({
+          name: sessionName,
+          cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
+          parentSession: typeof item.parentSession === 'string' ? item.parentSession : undefined,
+        })) {
+          return [];
+        }
+        return [{ item, sessionName }];
+      });
+      if (eligibleItems.length === 0) return;
+
+      // Handle incognito sync immediately in memory — works even without Postgres
+      // (`this.db`) and never queues a Postgres sub_sessions mutation.
+      const nonIncognitoItems: Array<{ item: Record<string, unknown>; sessionName: string }> = [];
+      for (const entry of eligibleItems) {
+        if (isIncognitoSession(entry.item) || this.incognitoSessions.has(entry.sessionName)) {
+          if (this.isSupersededSubSessionSync(entry.sessionName, entry.item)) {
+            logger.debug({ id: entry.item.id, runtimeEpoch: entry.item.runtimeEpoch }, 'Ignoring superseded incognito subsession sync after restart commit');
+            continue;
+          }
+          this.registerInMemoryIncognitoSubSession(entry.item);
+          if (typeof entry.item.runtimeEpoch === 'string' && entry.item.runtimeEpoch) {
+            this.lastObservedSubSessionRuntimeEpoch.set(entry.sessionName, entry.item.runtimeEpoch);
+          }
           continue;
         }
-        if (this.registerActiveSubSessionFromSync(item)) acceptedItems.push(item);
+        nonIncognitoItems.push(entry);
       }
-      if (acceptedItems.length === 0) return;
+      if (nonIncognitoItems.length === 0 || !this.db) return;
+      const db = this.db;
 
-      if (type === 'subsession.sync') {
-        const single = acceptedItems[0];
-        void (async () => {
-          const resolved = await this.resolveSubSessionSyncItem(db, single);
-          if (!resolved) {
-            logger.warn({ id: single.id }, 'Skipping sub-session DB sync without sessionType');
+      void this.runSerializedMultiSessionDbMutation(
+        nonIncognitoItems.map((entry) => entry.sessionName),
+        async () => {
+          const acceptedItems: Array<{ item: Record<string, unknown>; sessionName: string }> = [];
+          for (const { item, sessionName } of nonIncognitoItems) {
+            if (this.isSupersededSubSessionSync(sessionName, item)) {
+              logger.debug({ id: item.id, runtimeEpoch: item.runtimeEpoch }, 'Ignoring superseded subsession sync after restart commit');
+              continue;
+            }
+            acceptedItems.push({ item, sessionName });
+          }
+          if (acceptedItems.length === 0) return;
+
+          if (!isBatch) {
+            const single = acceptedItems[0]!;
+            const resolved = await this.resolveSubSessionSyncItem(db, single.item);
+            if (!resolved) {
+              logger.warn({ id: single.item.id }, 'Skipping sub-session DB sync without sessionType');
+              return;
+            }
+            this.registerActiveSubSessionFromSync(single.item);
+            const upsertResult = await upsertSubSessionWithResult(
+              db,
+              resolved.row.id,
+              this.serverId,
+              resolved.row.type,
+              resolved.row.shellBin,
+              resolved.row.cwd,
+              resolved.row.label,
+              resolved.row.ccSessionId,
+              resolved.row.geminiSessionId ?? null,
+              resolved.row.parentSession ?? null,
+              resolved.row.runtimeType ?? null,
+              resolved.row.providerId ?? null,
+              resolved.row.providerSessionId ?? null,
+              resolved.row.description ?? null,
+              resolved.row.ccPresetId ?? null,
+              resolved.row.requestedModel ?? null,
+              resolved.row.activeModel ?? null,
+              resolved.row.effort ?? null,
+              resolved.row.transportConfig ?? null,
+              resolved.row.executionCloneMetadata ?? null,
+            );
+            const confirmedTransport = upsertResult.confirmedTransport;
+            if (Object.keys(resolved.explicitClearFields).length > 0) {
+              await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+            }
+            if (confirmedTransport) {
+              resolved.frame.transportConfig = confirmedTransport.transportConfig;
+              resolved.frame.transportConfigVersion = confirmedTransport.transportConfigVersion;
+            }
+            if (typeof single.item.runtimeEpoch === 'string' && single.item.runtimeEpoch) {
+              this.lastObservedSubSessionRuntimeEpoch.set(single.sessionName, single.item.runtimeEpoch);
+            }
+            this.setCachedSessionAgentType(single.sessionName, resolved.row.type);
+            await this.refreshAllNonServerShareCoveredSessions();
+            this.broadcastToBrowsers(JSON.stringify(resolved.frame));
             return;
           }
-          await createSubSession(
-            db,
-            resolved.row.id,
-            this.serverId,
-            resolved.row.type,
-            resolved.row.shellBin,
-            resolved.row.cwd,
-            resolved.row.label,
-            resolved.row.ccSessionId,
-            resolved.row.geminiSessionId ?? null,
-            resolved.row.parentSession ?? null,
-            resolved.row.runtimeType ?? null,
-            resolved.row.providerId ?? null,
-            resolved.row.providerSessionId ?? null,
-            resolved.row.description ?? null,
-            resolved.row.ccPresetId ?? null,
-            resolved.row.requestedModel ?? null,
-            resolved.row.activeModel ?? null,
-            resolved.row.effort ?? null,
-            resolved.row.transportConfig ?? null,
-            resolved.row.executionCloneMetadata ?? null,
-          );
-          await this.refreshAllNonServerShareCoveredSessions();
-          this.broadcastToBrowsers(JSON.stringify(resolved.frame));
-        })().catch((e) => logger.error({ err: e, id: single.id }, 'Failed to sync sub-session to DB'));
-        return;
-      }
 
-      void (async () => {
-        const resolved = (await Promise.all(acceptedItems.map((item) => this.resolveSubSessionSyncItem(db, item))))
-          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-        for (let i = 0; i < resolved.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
-          const chunk = resolved.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
-          await createSubSessionsBatch(db, chunk.map((entry) => entry.row));
-          await this.refreshAllNonServerShareCoveredSessions();
-          this.broadcastSubsessionCreatedBatch(chunk.map((entry) => entry.frame));
-        }
-      })().catch((e) => logger.error({ err: e, count: acceptedItems.length }, 'Failed to batch sync sub-sessions to DB'));
+          const resolvedPairs = (await Promise.all(
+            acceptedItems.map(async ({ item, sessionName }) => {
+              const resolved = await this.resolveSubSessionSyncItem(db, item);
+              return resolved ? { item, sessionName, resolved } : null;
+            }),
+          )).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+          for (let i = 0; i < resolvedPairs.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
+            const chunk = resolvedPairs.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
+            const confirmedById = await createSubSessionsBatch(db, chunk.map((entry) => entry.resolved.row));
+            for (const entry of chunk) {
+              this.registerActiveSubSessionFromSync(entry.item);
+              const confirmed = confirmedById.get(entry.resolved.row.id);
+              if (Object.keys(entry.resolved.explicitClearFields).length > 0) {
+                await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
+              }
+              if (confirmed) {
+                entry.resolved.frame.transportConfig = confirmed.transportConfig;
+                entry.resolved.frame.transportConfigVersion = confirmed.transportConfigVersion;
+              }
+              if (typeof entry.item.runtimeEpoch === 'string' && entry.item.runtimeEpoch) {
+                this.lastObservedSubSessionRuntimeEpoch.set(entry.sessionName, entry.item.runtimeEpoch);
+              }
+              this.setCachedSessionAgentType(entry.sessionName, entry.resolved.row.type);
+            }
+            await this.refreshAllNonServerShareCoveredSessions();
+            this.broadcastSubsessionCreatedBatch(chunk.map((entry) => entry.resolved.frame));
+          }
+        },
+      ).catch((e) => logger.error({ err: e, count: eligibleItems.length, type }, 'Failed to sync sub-sessions to DB'));
       return;
     }
     if (type === 'subsession.update_gemini_id' && this.db) {
@@ -10215,6 +12058,7 @@ export class WsBridge {
             this.recentTextBySession.delete(sessionName);
             this.activeSubSessions.delete(sessionName);
             this.invalidateSessionOwnershipCache(sessionName);
+            this.invalidateSessionAgentTypeCache(sessionName);
             this.broadcastToBrowsers(JSON.stringify({ type: 'subsession.removed', id, sessionName: msg.sessionName }));
             // Revoke the grants as well, not just the live sockets. Closing
             // masks coverage (`targetExists` needs `closed_at IS NULL`) but the
@@ -10240,31 +12084,38 @@ export class WsBridge {
 
     // ── Cron→P2P linking: update execution detail with discussion ID ──────
     if (type === 'cron.p2p_linked' && this.db) {
-      const { jobId, discussionId } = msg as { jobId: string; discussionId: string };
-      if (jobId && discussionId) {
-        const update = buildCronExecutionResultUpdate({
-          authenticatedServerId: this.serverId, jobId, detail: `p2p:${discussionId}`,
-        });
-        if (update) void this.db.execute(update.sql, update.params).catch(() => {});
-      }
+      const { jobId, executionId, discussionId } = msg as { jobId: string; executionId?: string; discussionId: string };
       this.broadcastToBrowsers(JSON.stringify({ type: 'cron.p2p_linked', jobId, discussionId }));
+      if (jobId && discussionId) {
+        this.dispatchCronReceiptUpdate({
+          jobId,
+          ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
+          detail: `p2p:${discussionId}`,
+        });
+      }
       return;
     }
 
     // ── Cron command result: update execution detail with agent response ──
     if (type === CRON_MSG.COMMAND_RESULT && this.db) {
-      const { jobId, executionId, detail, status } = msg as { jobId: string; executionId?: string; detail: string; status?: string };
-      if (jobId && detail) {
+      const { jobId, executionId, detail, status, ledgerState } = msg as {
+        jobId: string;
+        executionId?: string;
+        detail?: string;
+        status?: string;
+        ledgerState?: 'accepted' | 'delivered' | 'failed';
+      };
+      if (jobId && (detail || status || ledgerState)) {
         // Accept results from independently-upgraded older daemons without
         // persisting their newline-joined cumulative streaming snapshots.
-        const update = buildCronExecutionResultUpdate({
-          authenticatedServerId: this.serverId,
+        this.dispatchCronReceiptUpdate({
           jobId,
-          ...(executionId ? { executionId } : {}),
+          ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           ...(status ? { status } : {}),
-          detail: normalizeCronExecutionDetail(detail.slice(0, 4000)),
+          ...(ledgerState ? { ledgerState } : {}),
+          supportsRetryableBusy: this.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2),
+          detail: normalizeCronExecutionDetail((detail ?? '').slice(0, 4000)),
         });
-        if (update) void this.db.execute(update.sql, update.params).catch(() => {});
       }
       return;
     }
@@ -10344,6 +12195,7 @@ export class WsBridge {
     // until the next full frame. It goes out as its own frame instead.
     if (type === 'heartbeat' && !hasAnyDaemonSystemStats(msg) && hasDaemonLiveness(msg)) {
       if (typeof msg.daemonVersion === 'string') this.daemonVersion = msg.daemonVersion;
+      this.syncDaemonAutoUpgradeLiveOptOut(msg);
       this.broadcastToBrowsers(JSON.stringify({
         type: DAEMON_LIVENESS_MSG,
         daemonVersion: typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion,
@@ -10353,6 +12205,7 @@ export class WsBridge {
     }
     if (type === DAEMON_STATS_MSG || (type === 'heartbeat' && hasAnyDaemonSystemStats(msg))) {
       if (typeof msg.daemonVersion === 'string') this.daemonVersion = msg.daemonVersion;
+      this.syncDaemonAutoUpgradeLiveOptOut(msg);
       this.broadcastToBrowsers(JSON.stringify({
         type: DAEMON_STATS_MSG,
         daemonVersion: typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion,
@@ -10446,6 +12299,13 @@ export class WsBridge {
       if (resolved && resolved.socket.readyState === WebSocket.OPEN) {
         safeSend(resolved.socket, JSON.stringify(msg));
       }
+      return;
+    }
+
+    // AGY banked quota resets: route ONLY to the originating owner socket via
+    // daemon-generation-bound timed unicast. Never fall through to broadcast.
+    if (AGY_BANKED_RESETS_RESPONSE_TYPES.has(type)) {
+      this.handleAgyBankedResetsDaemonResponse(msg);
       return;
     }
 
@@ -10559,15 +12419,28 @@ export class WsBridge {
       sessionType: agentType ?? null,
       runtimeType: runtimeType ?? null,
       providerId: typeof item.providerId === 'string' ? item.providerId : (runtimeType === 'transport' ? (agentType ?? null) : null),
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
       cwd: typeof item.cwd === 'string' ? item.cwd : null,
       label: typeof item.label === 'string' ? item.label : null,
       parentSession: typeof item.parentSession === 'string' ? item.parentSession : null,
       state: typeof item.state === 'string' ? item.state : null,
+      ...(item.description !== undefined ? { description: item.description } : {}),
+      ...(item.ccPresetId !== undefined ? { ccPresetId: item.ccPresetId } : {}),
       ...(item.sessionInstanceId !== undefined ? { sessionInstanceId: item.sessionInstanceId } : {}),
       ...(item.runtimeEpoch !== undefined ? { runtimeEpoch: item.runtimeEpoch } : {}),
       ...(item.requestedModel !== undefined ? { requestedModel: item.requestedModel } : {}),
       ...(item.activeModel !== undefined ? { activeModel: item.activeModel } : {}),
       ...(item.modelDisplay !== undefined ? { modelDisplay: item.modelDisplay } : {}),
+      ...(item.codexAvailableModels !== undefined ? { codexAvailableModels: item.codexAvailableModels } : {}),
+      ...(item.qwenModel !== undefined ? { qwenModel: item.qwenModel } : {}),
+      ...(item.qwenAuthType !== undefined ? { qwenAuthType: item.qwenAuthType } : {}),
+      ...(item.qwenAuthLimit !== undefined ? { qwenAuthLimit: item.qwenAuthLimit } : {}),
+      ...(item.qwenAvailableModels !== undefined ? { qwenAvailableModels: item.qwenAvailableModels } : {}),
+      ...(item.codexCreditsBalance !== undefined ? { codexCreditsBalance: item.codexCreditsBalance } : {}),
+      ...(item.codexCreditsHasCredits !== undefined ? { codexCreditsHasCredits: item.codexCreditsHasCredits } : {}),
+      ...(item.codexCreditsUnlimited !== undefined ? { codexCreditsUnlimited: item.codexCreditsUnlimited } : {}),
       ...(item.planLabel !== undefined ? { planLabel: item.planLabel } : {}),
       ...(item.quotaLabel !== undefined ? { quotaLabel: item.quotaLabel } : {}),
       ...(item.quotaUsageLabel !== undefined ? { quotaUsageLabel: item.quotaUsageLabel } : {}),
@@ -10595,6 +12468,7 @@ export class WsBridge {
     this.recentTextBySession.delete(canonicalName);
     this.activeDispatchIds.delete(canonicalName);
     this.sessionRuntimeTypes.delete(canonicalName);
+    this.invalidateSessionAgentTypeCache(canonicalName);
     for (const [ws, subs] of this.timelineSubscriptions) {
       subs.delete(canonicalName);
       this.clearTimelineLatestValueFingerprints(ws, canonicalName);
@@ -10615,21 +12489,27 @@ export class WsBridge {
     }
   }
 
-  private rollbackIncognitoSubSessionsOnDaemonError(msg: Record<string, unknown>): void {
+  private rollbackIncognitoSubSessionsOnDaemonError(msg: Record<string, unknown>): boolean {
     const errorId = typeof msg.id === 'string' && msg.id ? msg.id : '';
     const rawSession = typeof msg.sessionName === 'string' && msg.sessionName
       ? msg.sessionName
       : (typeof msg.session === 'string' && msg.session ? msg.session : '');
     const targetSession = rawSession || (errorId ? `deck_sub_${errorId}` : '');
+    const projectSession = typeof msg.project === 'string' && msg.project ? msg.project : '';
     const messageText = typeof msg.message === 'string' ? msg.message : '';
     if (targetSession) {
+      const wasIncognito = isIncognitoSession(msg)
+        || this.pendingIncognitoSubSessionStarts.has(targetSession)
+        || this.incognitoSessions.has(targetSession)
+        || this.rejectedIncognitoSubSessions.has(targetSession)
+        || (projectSession ? this.incognitoSessions.has(projectSession) : false);
       if (
         this.pendingIncognitoSubSessionStarts.has(targetSession)
         || (this.incognitoSessions.has(targetSession) && messageText === SESSION_INCOGNITO_UNSUPPORTED)
       ) {
         this.cleanupIncognitoSubSession(targetSession, errorId || undefined);
       }
-      return;
+      return wasIncognito;
     }
     if (
       this.pendingIncognitoSubSessionStarts.size > 0
@@ -10638,24 +12518,14 @@ export class WsBridge {
       for (const [subName, pending] of [...this.pendingIncognitoSubSessionStarts]) {
         this.cleanupIncognitoSubSession(subName, pending.id);
       }
+      return true;
     }
+    return isIncognitoSession(msg) || (projectSession ? this.incognitoSessions.has(projectSession) : false);
   }
 
   private routeBinaryFrame(data: Buffer): void {
-    // WS_DATA frames (type 0x04) are handled separately — parsePreviewBinaryFrame returns null for them.
-    if (data.length > 0 && data[0] === PREVIEW_BINARY_FRAME.WS_DATA) {
-      const wsFrame = parsePreviewWsFrame(data);
-      if (wsFrame) {
-        this.relayWsDataToBrowser(wsFrame.wsId, wsFrame.isBinary, wsFrame.payload);
-      } else {
-        logger.warn({ serverId: this.serverId }, 'Binary frame: malformed WS_DATA frame');
-      }
-      return;
-    }
-
-    const previewFrame = parsePreviewBinaryFrame(data);
-    if (previewFrame && previewFrame.frameType === PREVIEW_BINARY_FRAME.RESPONSE_BODY) {
-      this.pushPreviewResponseChunk(previewFrame.requestId, previewFrame.payload);
+    if (data.length > 0 && data[0] === TCP_TUNNEL_DAEMON_MAGIC) {
+      this.handleDaemonTcpTunnelFrame(data);
       return;
     }
 
@@ -10671,20 +12541,43 @@ export class WsBridge {
     return Array.from(this.activeMainSessions.values());
   }
 
+  /**
+   * Live main-session rows safe to project onto shared/public surfaces (excludes
+   * any session marked incognito in this bridge instance).
+   */
+  getPublicActiveMainSessions(): WatchActiveMainSessionRow[] {
+    return Array.from(this.activeMainSessions.values())
+      .filter((session) => !this.incognitoSessions.has(session.name));
+  }
+
+  isIncognitoSessionName(sessionName: string): boolean {
+    return this.incognitoSessions.has(sessionName);
+  }
+
   hasReceivedActiveMainSessionSnapshot(): boolean {
     return this.hasActiveMainSessionSnapshot;
   }
 
   private replaceActiveMainSessions(rawSessions: unknown): void {
+    const prevDigest = [...this.activeMainSessions.values()]
+      .filter((s) => !this.incognitoSessions.has(s.name))
+      .map((s) => `${s.name}:${s.state}`)
+      .sort()
+      .join('|');
     this.activeMainSessions.clear();
     this.mainIdentityProjectKeys.clear();
     this.hasActiveMainSessionSnapshot = true;
     if (!Array.isArray(rawSessions)) {
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
+      this.liveActivityStartedAtBySession.clear();
+      this.liveActivityStreamingTextBySession.clear();
+      this.liveActivityLastStreamingPushAtBySession.clear();
       this.scheduleAutoUpgradeFlushAtIdleBoundary();
+      if (prevDigest !== '') this.maybeScheduleLiveActivityUpdate();
       return;
     }
+    const nowMs = Date.now();
     for (const item of rawSessions) {
       if (!item || typeof item !== 'object') continue;
       const row = item as Record<string, unknown>;
@@ -10703,11 +12596,38 @@ export class WsBridge {
       if (!name) continue;
       this.activeMainSessions.set(name, { name, project, projectDir, state, agentType, runtimeType, label });
       this.sessionRuntimeTypes.set(name, this.normalizeRuntimeType(runtimeType));
+      this.setCachedSessionAgentType(name, agentType || null);
       if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(name);
+      if (this.incognitoSessions.has(name)) {
+        this.clearLiveActivitySessionTracking(name, true);
+      } else if (isWorkingSessionState(state) || state === 'permission') {
+        if (!this.liveActivityStartedAtBySession.has(name)) {
+          this.liveActivityStartedAtBySession.set(name, nowMs);
+        }
+      } else {
+        this.clearLiveActivitySessionTracking(name);
+      }
+    }
+    for (const sessionName of [...this.liveActivityStartedAtBySession.keys()]) {
+      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
+        this.liveActivityStartedAtBySession.delete(sessionName);
+      }
+    }
+    for (const sessionName of [...this.liveActivityStreamingTextBySession.keys()]) {
+      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
+        this.liveActivityStreamingTextBySession.delete(sessionName);
+        this.liveActivityLastStreamingPushAtBySession.delete(sessionName);
+      }
     }
     this.pruneSessionOwnershipCacheToActive(this.activeMainSessions);
     this.syncCoveredProjectDirsAcrossShareSockets();
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
+    const nextDigest = [...this.activeMainSessions.values()]
+      .filter((s) => !this.incognitoSessions.has(s.name))
+      .map((s) => `${s.name}:${s.state}`)
+      .sort()
+      .join('|');
+    if (prevDigest !== nextDigest) this.maybeScheduleLiveActivityUpdate();
   }
 
   private pruneMainSessionRecentText(rawSessions: unknown): void {
@@ -10722,6 +12642,128 @@ export class WsBridge {
       if (sessionName.startsWith('deck_sub_')) continue;
       if (!activeMainSessions.has(sessionName)) this.recentTextBySession.delete(sessionName);
     }
+    for (const sessionName of this.liveActivityCompletedTextBySession.keys()) {
+      if (!activeMainSessions.has(sessionName)) this.liveActivityCompletedTextBySession.delete(sessionName);
+    }
+    for (const sessionName of this.liveActivityExcludedRecentEventIds.keys()) {
+      if (!activeMainSessions.has(sessionName)) this.liveActivityExcludedRecentEventIds.delete(sessionName);
+    }
+  }
+
+  private syncLiveActivityExcludedRecentIdsForSession(
+    sessionName: string,
+    updates?: ReadonlyArray<{ eventId: string; excluded: boolean }>,
+  ): void {
+    if (!sessionName || sessionName.startsWith(SUBSESSION_NAME_PREFIX)) return;
+    const retainedRows = this.recentTextBySession.get(sessionName);
+    if (!retainedRows || retainedRows.length === 0) {
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
+      return;
+    }
+    const retainedIds = new Set(retainedRows.map((row) => row.eventId));
+    const excludedSet = new Set(
+      [...(this.liveActivityExcludedRecentEventIds.get(sessionName) ?? [])].filter((id) => retainedIds.has(id)),
+    );
+    if (updates) {
+      for (const entry of updates) {
+        if (!entry.eventId || !retainedIds.has(entry.eventId)) continue;
+        if (entry.excluded) excludedSet.add(entry.eventId);
+        else excludedSet.delete(entry.eventId);
+      }
+    }
+    if (excludedSet.size > 0) {
+      this.liveActivityExcludedRecentEventIds.set(sessionName, excludedSet);
+    } else {
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
+    }
+  }
+
+  private ingestLiveActivityDetailFromTimelineEvent(rawEvent: Record<string, unknown>): boolean {
+    const sessionId = rawEvent.sessionId;
+    const eventType = rawEvent.type;
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.startsWith(SUBSESSION_NAME_PREFIX)) return false;
+    if (isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId)) return false;
+    const payload = rawEvent.payload as Record<string, unknown> | undefined;
+    if (payload?.automation === true) return false;
+    const isStreaming = payload?.streaming === true;
+    const rawTs = rawEvent.ts;
+    if (typeof rawTs !== 'number' || !Number.isFinite(rawTs)) return false;
+    const lastTerminalTs = this.liveActivityLastTerminalTsBySession.get(sessionId);
+    if (lastTerminalTs !== undefined && rawTs < lastTerminalTs) return false;
+    const isWithinPushWindow = Date.now() - rawTs <= 5 * 60 * 1000;
+    const rawEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
+      ? rawEvent.eventId.trim()
+      : `${String(eventType)}:${rawTs}`;
+
+    const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
+    const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+
+    if (eventType === 'assistant.text' && isStreaming) {
+      const mainSession = this.activeMainSessions.get(sessionId);
+      if (!mainSession || (!isWorkingSessionState(mainSession.state) && mainSession.state !== 'permission')) {
+        return false;
+      }
+      const detail = cleanStrictLiveActivityDetail(payload?.text);
+      if (!detail || detail.length < 12) return false;
+      if (prevCompleted) {
+        if (rawTs < prevCompleted.ts) return false;
+        if (prevCompleted.detailKind === 'reply' && rawTs <= prevCompleted.ts) return false;
+      }
+      if (prevStream) {
+        if (rawTs < prevStream.ts) return false;
+        if (prevStream.text === detail && rawTs <= prevStream.ts) return false;
+      }
+      const prevResolved = this.resolveLiveActivityMainSessionDetail(sessionId);
+      const transitionedFromPrompt = !prevResolved || prevResolved.detailKind !== 'reply';
+      this.liveActivityStreamingTextBySession.set(sessionId, {
+        eventId: rawEventId,
+        text: detail,
+        ts: rawTs,
+      });
+      if (!isWithinPushWindow) return false;
+      const nowMs = Date.now();
+      if (transitionedFromPrompt) {
+        this.liveActivityLastStreamingPushAtBySession.set(sessionId, nowMs);
+        return true;
+      }
+      const lastPushAt = this.liveActivityLastStreamingPushAtBySession.get(sessionId) ?? 0;
+      if (nowMs - lastPushAt >= 2500) {
+        this.liveActivityLastStreamingPushAtBySession.set(sessionId, nowMs);
+        return true;
+      }
+      return false;
+    }
+
+    if (isStreaming) return false;
+
+    if (eventType === 'user.message' || eventType === 'assistant.text') {
+      const detail = cleanStrictLiveActivityDetail(payload?.text);
+      if (!detail) return false;
+      const detailKind: 'user_prompt' | 'reply' = eventType === 'user.message' ? 'user_prompt' : 'reply';
+      if (prevCompleted && rawTs < prevCompleted.ts) return false;
+      if (prevStream && rawTs < prevStream.ts) return false;
+      if (
+        prevCompleted
+        && prevCompleted.eventId === rawEventId
+        && prevCompleted.text === detail
+        && prevCompleted.detailKind === detailKind
+        && prevCompleted.ts === rawTs
+        && !prevStream
+      ) {
+        return false;
+      }
+      this.liveActivityCompletedTextBySession.set(sessionId, {
+        eventId: rawEventId,
+        text: detail,
+        ts: rawTs,
+        detailKind,
+      });
+      this.liveActivityStreamingTextBySession.delete(sessionId);
+      this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
+      return isWithinPushWindow;
+    }
+
+    return false;
   }
 
   private ingestRecentTextFromTimelineEvent(rawEvent: Record<string, unknown>): void {
@@ -10730,9 +12772,12 @@ export class WsBridge {
     if (isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId)) return;
     const row = recentTextRowFromTimelineEvent(rawEvent);
     if (!row) return;
+    const payload = rawEvent.payload as Record<string, unknown> | undefined;
+    const excluded = payload?.streaming === true || payload?.automation === true;
     const rows = this.recentTextBySession.get(sessionId);
     if (!rows || rows.length === 0) {
       this.recentTextBySession.set(sessionId, [row]);
+      this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
       return;
     }
     const last = rows[rows.length - 1]!;
@@ -10749,10 +12794,12 @@ export class WsBridge {
           ? [...rows.slice(rows.length - WATCH_RECENT_TEXT_CAP + 1), row]
           : [...rows, row];
         this.recentTextBySession.set(sessionId, next);
+        this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
         return;
       }
     }
     this.recentTextBySession.set(sessionId, mergeRecentTextRows([...rows, row]));
+    this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
   }
 
   private sendToSessionSubscribers(sessionName: string, data: string | Buffer): void {
@@ -11509,12 +13556,42 @@ export class WsBridge {
     }
   }
 
+  private scheduleLiveActivityBackgroundHandoff(userId: string): void {
+    WsBridge.ensureLiveActivityBridgeProvider();
+    let targetDb: Database | null = null;
+    let targetEnv: Env | null = null;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.disposed || !bridge.authenticated) continue;
+      if (bridge.daemonOwnerUserId === userId && bridge.db && bridge.pushEnv) {
+        targetDb = bridge.db;
+        targetEnv = bridge.pushEnv;
+        break;
+      }
+    }
+    if (!targetDb || !targetEnv) {
+      if (!this.disposed && this.db && this.pushEnv) {
+        targetDb = this.db;
+        targetEnv = this.pushEnv;
+      }
+    }
+    if (!targetDb || !targetEnv) return;
+    scheduleLiveActivityStateUpdate(targetDb, targetEnv, userId, { reason: 'handoff' });
+  }
+
   private cleanupBrowserSocket(ws: WebSocket): void {
+    const wasMobile = this.mobileSockets.has(ws);
+    const socketUserId = this.browserUserIds.get(ws);
     this.releaseBrowserConsoleSubscriptions(ws);
     this.browserSockets.delete(ws);
     this.mobileSockets.delete(ws);
     this.browserUserIds.delete(ws);
+    if (wasMobile && socketUserId && !this.disposed && !WsBridge.hasActiveMobileSocketForUser(socketUserId)) {
+      this.scheduleLiveActivityBackgroundHandoff(socketUserId);
+    }
+    this.browserSessionEpochs.delete(ws);
+    this.browserCompanionProvenance.delete(ws);
     this.controlledTargetBrowserSockets.delete(ws);
+    this.standardGroupBrowserSockets.delete(ws);
     this.controlledBrowserReads.remove(ws);
     this.browserShareStates.delete(ws);
     this.syncShareSweepRegistration();
@@ -11527,6 +13604,7 @@ export class WsBridge {
     }
     this.browserSubscriptions.delete(ws);
     this.terminalSubscriptionRevisions.delete(ws);
+    this.pendingTerminalSubscribes.delete(ws);
     this.transportSubscriptionRevisions.delete(ws);
     this.transportSubscriptions.delete(ws);
     this.timelineSubscriptions.delete(ws);
@@ -11541,16 +13619,21 @@ export class WsBridge {
       clearTimeout(pending.timer);
       this.pendingRepoRequests.delete(requestId);
     }
+    for (const [requestId, pending] of this.pendingTerminalReplayRequests) {
+      if (pending.socket !== ws) continue;
+      clearTimeout(pending.timer);
+      this.pendingTerminalReplayRequests.delete(requestId);
+    }
     this.peerAuditRouter.dropSocket(ws);
     this.commandAckOrigins.dropSocket(ws);
     this.directFileTransferRouter.dropSocket(ws);
     this.remoteDesktopRouter.dropSocket(ws);
+    this.machineTerminalRouter.dropSocket(ws);
     // Clean up pending timeline requests for this socket
-    for (const [reqId, pending] of this.pendingTimelineRequests) {
+    for (const [reqId, pending] of [...this.pendingTimelineRequests]) {
       if (pending.socket === ws) {
-        clearTimeout(pending.timer);
-        this.pendingTimelineRequests.delete(reqId);
-        this.cancelDaemonTimelineRequest(reqId);
+        const cancelId = this.leaveTimelineRequestGroupMember(reqId);
+        if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
       }
     }
     for (const [reqId, pending] of this.pendingMemoryManagementRequests) {
@@ -11564,6 +13647,176 @@ export class WsBridge {
         clearTimeout(pending.timer);
         this.pendingP2pWorkflowRequests.delete(reqId);
       }
+    }
+    for (const [key, pending] of this.pendingAgyBankedResetsRequests) {
+      if (pending.socket === ws) {
+        clearTimeout(pending.timer);
+        this.pendingAgyBankedResetsRequests.delete(key);
+      }
+    }
+  }
+
+  private agyBankedResetsRouteKey(responseType: string, requestId: string): string {
+    return `${responseType}\u0000${requestId}`;
+  }
+
+  private rejectAllPendingAgyBankedResetsRequests(errorCode: string): void {
+    for (const [key, pending] of this.pendingAgyBankedResetsRequests) {
+      clearTimeout(pending.timer);
+      this.pendingAgyBankedResetsRequests.delete(key);
+      if (pending.socket.readyState === WebSocket.OPEN) {
+        safeSend(pending.socket, JSON.stringify({
+          type: pending.responseType,
+          requestId: pending.requestId,
+          ok: false,
+          error: errorCode,
+        }));
+      }
+    }
+  }
+
+  private handleAgyBankedResetsBrowserMessage(
+    ws: WebSocket,
+    userId: string,
+    msg: Record<string, unknown>,
+  ): void {
+    const reqType = typeof msg.type === 'string' ? msg.type : '';
+    const responseType = reqType === AGY_BANKED_RESETS_MSG.LIST
+      ? AGY_BANKED_RESETS_MSG.LIST_RESPONSE
+      : reqType === AGY_BANKED_RESETS_MSG.CONSUME
+        ? AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE
+        : null;
+
+    const sendUnicastReject = (error: string): void => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (responseType) {
+        safeSend(ws, JSON.stringify({
+          type: responseType,
+          requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+          ok: false,
+          error,
+        }));
+      } else {
+        safeSend(ws, JSON.stringify({
+          type: 'error',
+          code: error,
+          originalType: reqType,
+        }));
+      }
+    };
+
+    const explicitNonOwner = this.browserShareStates.has(ws)
+      || this.standardGroupBrowserSockets.has(ws)
+      || this.controlledTargetBrowserSockets.has(ws)
+      || this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      || (typeof userId !== 'string' || !userId)
+      || Boolean(this.daemonOwnerUserId && userId !== this.daemonOwnerUserId);
+    if (explicitNonOwner) {
+      incrementCounter('agy_resets.bridge.unauthorized_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.UNAUTHORIZED);
+      return;
+    }
+
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN || !this.daemonOwnerUserId || userId !== this.daemonOwnerUserId) {
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+      return;
+    }
+
+    if (!responseType) {
+      // SET_OPT_IN: owner-only, never buffered when offline, strict boolean check.
+      if (typeof msg.enabled !== 'boolean') {
+        sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+        return;
+      }
+      try {
+        this.daemonWs.send(JSON.stringify({ ...msg, type: AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN }));
+      } catch {
+        sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+      }
+      return;
+    }
+
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+    if (!requestId || requestId.length > 256) {
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+      return;
+    }
+
+    const key = this.agyBankedResetsRouteKey(responseType, requestId);
+    if (this.pendingAgyBankedResetsRequests.has(key)) {
+      incrementCounter('agy_resets.bridge.duplicate_route_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+      return;
+    }
+    if (this.pendingAgyBankedResetsRequests.size >= 1024) {
+      incrementCounter('agy_resets.bridge.global_cap_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.REQUEST_FAILED);
+      return;
+    }
+    let perSocket = 0;
+    for (const pending of this.pendingAgyBankedResetsRequests.values()) {
+      if (pending.socket === ws) perSocket += 1;
+    }
+    if (perSocket >= 32) {
+      incrementCounter('agy_resets.bridge.per_socket_cap_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.REQUEST_FAILED);
+      return;
+    }
+
+    const daemonGeneration = this.daemonGeneration;
+    const timer = setTimeout(() => {
+      const current = this.pendingAgyBankedResetsRequests.get(key);
+      if (current && current.daemonGeneration === daemonGeneration) {
+        this.pendingAgyBankedResetsRequests.delete(key);
+        incrementCounter('agy_resets.bridge.route_expired', { type: responseType });
+      }
+    }, AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS);
+    timer.unref?.();
+
+    this.pendingAgyBankedResetsRequests.set(key, {
+      socket: ws,
+      responseType,
+      requestId,
+      daemonGeneration,
+      timer,
+    });
+
+    const daemonType = reqType === AGY_BANKED_RESETS_MSG.LIST
+      ? AGY_BANKED_RESETS_DAEMON_MSG.LIST
+      : AGY_BANKED_RESETS_DAEMON_MSG.CONSUME;
+    try {
+      this.daemonWs.send(JSON.stringify({ ...msg, type: daemonType }));
+    } catch {
+      const pending = this.pendingAgyBankedResetsRequests.get(key);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingAgyBankedResetsRequests.delete(key);
+      }
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+    }
+  }
+
+  private handleAgyBankedResetsDaemonResponse(msg: Record<string, unknown>): void {
+    const responseType = typeof msg.type === 'string' ? msg.type : '';
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+    if (!responseType || !requestId) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'missing_request_id' });
+      return;
+    }
+    const key = this.agyBankedResetsRouteKey(responseType, requestId);
+    const pending = this.pendingAgyBankedResetsRequests.get(key);
+    if (!pending) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'no_route' });
+      return;
+    }
+    clearTimeout(pending.timer);
+    this.pendingAgyBankedResetsRequests.delete(key);
+    if (pending.daemonGeneration !== this.daemonGeneration) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'generation_mismatch' });
+      return;
+    }
+    if (pending.socket.readyState === WebSocket.OPEN) {
+      safeSend(pending.socket, JSON.stringify(msg));
     }
   }
 
@@ -11788,6 +14041,7 @@ export class WsBridge {
       });
       if (subIdentityProjectKey) this.subIdentityProjectKeys.set(subSessionName, subIdentityProjectKey);
       this.sessionRuntimeTypes.set(subSessionName, this.normalizeRuntimeType(runtimeType));
+      this.setCachedSessionAgentType(subSessionName, agentType ?? null);
       if (typeof msg.state === 'string') this.updateAuthoritativeSessionState(subSessionName, msg.state);
     }
     return true;
@@ -11796,7 +14050,11 @@ export class WsBridge {
   private async resolveSubSessionSyncItem(
     db: Database,
     msg: Record<string, unknown>,
-  ): Promise<{ row: import('../db/queries.js').SubSessionBatchUpsertInput; frame: Record<string, unknown> } | null> {
+  ): Promise<{
+    row: import('../db/queries.js').SubSessionBatchUpsertInput;
+    frame: Record<string, unknown>;
+    explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null };
+  } | null> {
     if (typeof msg.id !== 'string' || !msg.id) return null;
     const requestedType = typeof msg.sessionType === 'string' && msg.sessionType.trim()
       ? msg.sessionType.trim()
@@ -11823,7 +14081,12 @@ export class WsBridge {
         }
       : {};
     const activeModel = ((msg.activeModel as string) || (msg.modelDisplay as string)) || null;
+    const explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null } = {};
+    if ('ccPresetId' in msg && msg.ccPresetId == null) explicitClearFields.cc_preset_id = null;
+    if ('requestedModel' in msg && msg.requestedModel == null) explicitClearFields.requested_model = null;
+    if ('activeModel' in msg && activeModel == null) explicitClearFields.active_model = null;
     return {
+      explicitClearFields,
       row: {
         id: msg.id,
         serverId: this.serverId,
@@ -11845,6 +14108,8 @@ export class WsBridge {
         transportConfig: (msg.transportConfig as Record<string, unknown>) || null,
         executionCloneMetadata,
       },
+      // Transport config and its monotonic version are attached strictly from the DB
+      // RETURNING result after commit — never copied unconfirmed from the raw sync msg.
       frame: {
         type: 'subsession.created',
         id: msg.id,
@@ -11862,7 +14127,6 @@ export class WsBridge {
         requestedModel: msg.requestedModel || null,
         activeModel: msg.activeModel || msg.modelDisplay || null,
         effort: msg.effort || null,
-        transportConfig: msg.transportConfig || null,
         supervisionHeartbeat: msg.supervisionHeartbeat || null,
         ...queueRelay,
         ...executionCloneProjection,
@@ -11947,7 +14211,28 @@ export class WsBridge {
     if (!state) return originalJson;
     if (!msg) return null;
     const filtered = filterShareDaemonMessage(msg, state);
-    return filtered ? JSON.stringify(filtered) : null;
+    if (!filtered) return null;
+    if (filtered.type === 'subsession.created' || filtered.type === 'subsession.removed') {
+      const subId = typeof filtered.id === 'string' ? filtered.id.trim() : '';
+      const subName = typeof filtered.sessionName === 'string' && filtered.sessionName.trim()
+        ? filtered.sessionName.trim()
+        : (subId ? `deck_sub_${subId}` : '');
+      if (
+        isIncognitoSession(msg)
+        || (subName && (this.incognitoSessions.has(subName) || this.rejectedIncognitoSubSessions.has(subName)))
+      ) {
+        return null;
+      }
+    }
+    if (filtered.type === 'session_list' && Array.isArray(filtered.sessions) && this.incognitoSessions.size > 0) {
+      const publicSessions = filtered.sessions.filter((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const name = (item as Record<string, unknown>).name;
+        return typeof name === 'string' && !this.incognitoSessions.has(name);
+      });
+      return JSON.stringify({ ...filtered, sessions: publicSessions });
+    }
+    return JSON.stringify(filtered);
   }
 
   // ── Ack reliability helpers ────────────────────────────────────────────
@@ -11970,7 +14255,7 @@ export class WsBridge {
       return;
     }
 
-    if (this.isDaemonConnected()) {
+    if (this.isDaemonConnected() && this.daemonWs) {
       const entry: InflightCommand = {
         commandId,
         sessionName,
@@ -11983,7 +14268,8 @@ export class WsBridge {
         share: this.inflightShareMetadata(ws),
       };
       this.inflightCommands.set(commandId, entry);
-      void this.dispatchInflightToDaemon(entry, false);
+      const expectedConnection = { ws: this.daemonWs, generation: this.daemonGeneration };
+      void this.dispatchInflightToDaemon(entry, false, expectedConnection);
       this.startAckHousekeepingIfNeeded();
       return;
     }
@@ -12019,6 +14305,9 @@ export class WsBridge {
     }
 
     // Fully offline (no daemon WS, no grace window): fail fast.
+    if (this.db) {
+      daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
+    }
     this.emitInflightFailure({
       commandId,
       sessionName,
@@ -12051,34 +14340,160 @@ export class WsBridge {
     }
   }
 
+  private settleAbortedInflightDispatch(entry: InflightCommand): void {
+    const active = this.inflightCommands.get(entry.commandId);
+    if (active !== entry || entry.state === 'acked') return;
+    if (this.isDaemonConnected()) {
+      return;
+    }
+    if (this.graceTimer || this.daemonWs) {
+      if (entry.timeoutTimer) {
+        clearTimeout(entry.timeoutTimer);
+        entry.timeoutTimer = null;
+      }
+      entry.state = 'buffered';
+      return;
+    }
+    this.emitInflightFailure(entry, entry.share ? SHARE_REASONS.TARGET_UNAVAILABLE : ACK_FAILURE_DAEMON_OFFLINE);
+    this.removeInflight(entry.commandId);
+  }
+
   private async dispatchInflightToDaemon(
     entry: InflightCommand,
     markBridgeRetry: boolean,
     expectedConnection?: { ws: WebSocket; generation: number },
   ): Promise<void> {
-    if (
-      expectedConnection
-      && (
-        this.daemonWs !== expectedConnection.ws
-        || this.daemonGeneration !== expectedConnection.generation
-      )
-    ) return;
-    if (!await this.revalidateInflightShareCommand(entry)) return;
-    // Share revalidation can await DB/coverage work. If auth was replaced while
-    // it was pending, leave the entry for the new generation's replay rather
-    // than sending it through the replacement socket from a stale auth flow.
-    if (
-      expectedConnection
-      && (
-        this.daemonWs !== expectedConnection.ws
-        || this.daemonGeneration !== expectedConnection.generation
-      )
-    ) return;
+    const boundConnection = expectedConnection ?? (
+      this.daemonWs
+        ? { ws: this.daemonWs, generation: this.daemonGeneration }
+        : null
+    );
+    const isBoundConnectionAlive = (): boolean => (
+      boundConnection !== null
+      && this.isDaemonConnected()
+      && this.daemonWs === boundConnection.ws
+      && this.daemonGeneration === boundConnection.generation
+    );
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
+    }
+    let shareStillValid = false;
+    try {
+      shareStillValid = await this.revalidateInflightShareCommand(entry);
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, commandId: entry.commandId, sessionName: entry.sessionName }, 'revalidateInflightShareCommand failed');
+      if (!isBoundConnectionAlive()) {
+        this.settleAbortedInflightDispatch(entry);
+        return;
+      }
+      this.emitInflightFailure(entry, SHARE_REASONS.TARGET_UNAVAILABLE);
+      this.removeInflight(entry.commandId);
+      return;
+    }
+    if (!shareStillValid) return;
+    // Share revalidation can await DB/coverage work. If auth was replaced or dropped
+    // while it was pending, leave the entry for the new generation's replay rather
+    // than sending it through a stale or replacement socket.
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
+    }
+    let effectiveRawPayload = entry.rawPayload;
+    const isRetryDispatch = markBridgeRetry || entry.dispatchAttempts > 0;
+    const inflightType = this.rawPayloadType(effectiveRawPayload);
+    if (this.isTurnAuthorityCommandType(inflightType)) {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const candidate = JSON.parse(effectiveRawPayload) as unknown;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON payload fallback
+      }
+      if (!parsed && entry.share) {
+        this.emitInflightFailure(entry, SHARE_REASONS.TARGET_UNAVAILABLE);
+        this.removeInflight(entry.commandId);
+        return;
+      }
+      if (parsed) {
+        if (entry.share) {
+          const actor = parsed.sharedActor as SharedActorEnvelope | undefined;
+          const existingToken = typeof parsed[SHARED_MACHINE_AUTHORITY_FIELD] === 'string'
+            ? String(parsed[SHARED_MACHINE_AUTHORITY_FIELD])
+            : null;
+          if (isRetryDispatch) {
+            // An ACK-timeout retry or post-dispatch replay must NEVER mint or replace
+            // the tree's newer turn grant: reuse a still-live grant or strip stale tokens.
+            if (existingToken && !isTurnAuthorityGrantActive(existingToken, shareClockNow())) {
+              const { [SHARED_MACHINE_AUTHORITY_FIELD]: _stale, ...withoutToken } = parsed;
+              effectiveRawPayload = JSON.stringify(withoutToken);
+              entry.rawPayload = effectiveRawPayload;
+            }
+          } else if (!existingToken || !isTurnAuthorityGrantActive(existingToken, shareClockNow())) {
+            let minted: string | null = null;
+            try {
+              minted = actor ? await this.issueShareMachineAuthority(actor, entry.sessionName) : null;
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId, commandId: entry.commandId, sessionName: entry.sessionName }, 'issueShareMachineAuthority threw during inflight dispatch');
+              minted = null;
+            }
+            if (!isBoundConnectionAlive()) {
+              if (minted) revokeTurnAuthorityGrantByToken(this.serverId, minted);
+              this.settleAbortedInflightDispatch(entry);
+              return;
+            }
+            if (!minted) {
+              this.emitInflightFailure(entry, SHARE_REASONS.TARGET_UNAVAILABLE);
+              this.removeInflight(entry.commandId);
+              return;
+            }
+            effectiveRawPayload = JSON.stringify({ ...parsed, [SHARED_MACHINE_AUTHORITY_FIELD]: minted });
+            entry.rawPayload = effectiveRawPayload;
+          }
+        } else {
+          const existingOwnerToken = typeof parsed[OWNER_MACHINE_AUTHORITY_FIELD] === 'string'
+            ? String(parsed[OWNER_MACHINE_AUTHORITY_FIELD])
+            : null;
+          if (isRetryDispatch) {
+            if (existingOwnerToken && !isTurnAuthorityGrantActive(existingOwnerToken, shareClockNow())) {
+              const { [OWNER_MACHINE_AUTHORITY_FIELD]: _staleOwner, ...withoutOwnerToken } = parsed;
+              effectiveRawPayload = JSON.stringify(withoutOwnerToken);
+              entry.rawPayload = effectiveRawPayload;
+            }
+          } else if (!existingOwnerToken || !isTurnAuthorityGrantActive(existingOwnerToken, shareClockNow())) {
+            const ownerUserId = this.daemonOwnerUserId;
+            if (ownerUserId) {
+              const mintedOwner = await this.mintOwnerTurnAuthority(
+                ownerUserId,
+                entry.sessionName,
+                entry.commandId,
+                boundConnection,
+              );
+              if (!isBoundConnectionAlive()) {
+                if (mintedOwner) revokeTurnAuthorityGrantByToken(this.serverId, mintedOwner);
+                this.settleAbortedInflightDispatch(entry);
+                return;
+              }
+              if (mintedOwner) {
+                effectiveRawPayload = JSON.stringify({ ...parsed, [OWNER_MACHINE_AUTHORITY_FIELD]: mintedOwner });
+                entry.rawPayload = effectiveRawPayload;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
+    }
     const rawPayload = markBridgeRetry
-      ? this.withBridgeRetryMarker(entry.rawPayload, entry.dispatchAttempts + 1)
-      : entry.rawPayload;
+      ? this.withBridgeRetryMarker(effectiveRawPayload, entry.dispatchAttempts + 1)
+      : effectiveRawPayload;
     this.sendToDaemon(rawPayload);
-    if (this.rawPayloadType(entry.rawPayload) === 'session.send') {
+    if (!isRetryDispatch && this.rawPayloadType(entry.rawPayload) === 'session.send') {
       this.activeDispatchIds.set(entry.sessionName, entry.commandId);
     }
     entry.dispatchAttempts += 1;
@@ -12162,6 +14577,10 @@ export class WsBridge {
     }
   }
 
+  private isTurnAuthorityCommandType(type: string | null | undefined): boolean {
+    return type === 'session.send' || type === ASK_ANSWER_COMMAND;
+  }
+
   private rawPayloadType(rawPayload: string): string | null {
     try {
       const parsed = JSON.parse(rawPayload) as Record<string, unknown>;
@@ -12193,7 +14612,7 @@ export class WsBridge {
     const entry = this.inflightCommands.get(commandId);
     if (!entry) return;
     if (entry.state === 'acked') return;
-    if (this.isDaemonConnected() && entry.dispatchAttempts <= ACK_TIMEOUT_RETRY_LIMIT) {
+    if (this.isDaemonConnected() && this.daemonWs && entry.dispatchAttempts <= ACK_TIMEOUT_RETRY_LIMIT) {
       logger.warn(
         {
           serverId: this.serverId,
@@ -12204,7 +14623,8 @@ export class WsBridge {
         },
         'command.ack timeout — retrying reliable session command',
       );
-      void this.dispatchInflightToDaemon(entry, true);
+      const expectedConnection = { ws: this.daemonWs, generation: this.daemonGeneration };
+      void this.dispatchInflightToDaemon(entry, true, expectedConnection);
       return;
     }
     if (!this.isDaemonConnected() && this.graceTimer) {
@@ -12344,6 +14764,10 @@ export class WsBridge {
 
   private handleDaemonUpgradeBlocked(msg: Record<string, unknown>, ws: WebSocket): boolean {
     const serverVersion = process.env.APP_VERSION;
+    const expectedTargetVersion = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? serverVersion)
+      : serverVersion;
+    const migrationPending = this.isLegacyControlledBridgeMigrationPending();
     const failureId = typeof msg.failureId === 'string' && msg.failureId.length > 0 && msg.failureId.length <= 128
       ? msg.failureId
       : null;
@@ -12352,8 +14776,13 @@ export class WsBridge {
       ? msg.upgradeId
       : null;
     const blockedReason = typeof msg.reason === 'string' ? msg.reason : 'unknown';
-    if (!serverVersion || serverVersion === '0.0.0' || !this.daemonVersion || this.daemonVersion === serverVersion) {
-      if (failureId) {
+    if (
+      !expectedTargetVersion
+      || expectedTargetVersion === '0.0.0'
+      || !this.daemonVersion
+      || (this.daemonVersion === expectedTargetVersion && !migrationPending)
+    ) {
+      if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
         this.sendDaemonUpgradeBlockedAck(
           ws,
           failureId,
@@ -12365,7 +14794,7 @@ export class WsBridge {
     if (
       msg.reason === DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED
       && failedTargetVersion
-      && failedTargetVersion !== serverVersion
+      && failedTargetVersion !== expectedTargetVersion
     ) {
       this.sendDaemonUpgradeBlockedAck(
         ws,
@@ -12376,7 +14805,7 @@ export class WsBridge {
     }
 
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-      const targetVersion = failedTargetVersion ?? serverVersion;
+      const targetVersion = failedTargetVersion ?? expectedTargetVersion;
       if (!isRetryableDaemonUpgradeBlockReason(blockedReason)) {
         // `install_failed` AND every other node-reported reason (download,
         // checksum, disk space, ...): the node gave up on this attempt. Leaving
@@ -12395,7 +14824,7 @@ export class WsBridge {
         );
       }
     } else {
-      const handled = this.handleFullDaemonUpgradeBlocked(blockedReason, failedTargetVersion ?? serverVersion, msg);
+      const handled = this.handleFullDaemonUpgradeBlocked(blockedReason, failedTargetVersion ?? expectedTargetVersion, msg);
       if (handled === 'absorbed') {
         // An automatic attempt the daemon held back for its own reasons is
         // server-managed (retry/backoff) and shown on the status card; it is
@@ -12433,6 +14862,8 @@ export class WsBridge {
     const duplicate = failureId ? this.hasSeenUpgradeBlockedFailure(failureId) : false;
     if (failureId) {
       this.rememberUpgradeBlockedFailure(failureId);
+    }
+    if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
       this.sendDaemonUpgradeBlockedAck(
         ws,
         failureId,
@@ -12539,6 +14970,12 @@ export class WsBridge {
    * safely act through its own busy gates and answers with a block receipt
    * that handleDaemonUpgradeBlocked turns into a bounded retry.
    */
+  private isLegacyControlledBridgeMigrationPending(): boolean {
+    return this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeBridgedToEdge
+      && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE;
+  }
+
   private maybeAutoUpgradeDaemon(now = Date.now()): RequestDaemonUpgradeResult | null {
     if (!this.authenticated) return null;
     this.releaseManualUpgradeSentToEarlierConnection();
@@ -12548,7 +14985,9 @@ export class WsBridge {
       this.logAutoUpgradeWait(process.env.APP_VERSION ?? null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.DISABLED_BY_ENV);
       return null;
     }
-    const targetVersion = process.env.APP_VERSION;
+    const targetVersion = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? process.env.APP_VERSION)
+      : process.env.APP_VERSION;
     if (!targetVersion || targetVersion === '0.0.0') {
       this.logAutoUpgradeWait(null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.SERVER_VERSION_UNKNOWN);
       return null;
@@ -12575,13 +15014,17 @@ export class WsBridge {
       return null;
     }
     // A full daemon is only moved automatically along its own release channel;
-    // a controlled node keeps converging to the server's exact version.
+    // a controlled node converges to the verified artifact target version,
+    // including equal-version TS -> Rust edge migration when bridged.
+    const isLegacyControlledBridgeEligible = this.isLegacyControlledBridgeMigrationPending();
     const upgradeApplies = this.daemonNodeRole === NODE_ROLE.FULL
       ? isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
-      : isDaemonUpgradeAvailable(this.daemonVersion, targetVersion);
+      : isControlledNodeUpgradeOrBridgeAvailable(this.daemonVersion, targetVersion, isLegacyControlledBridgeEligible);
     if (!upgradeApplies) {
       this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
-      this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
+      this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion, {
+        migrationPending: isLegacyControlledBridgeEligible,
+      });
       this.resetAutoUpgradeAttempts(null);
       return null;
     }
@@ -12720,6 +15163,55 @@ export class WsBridge {
     this.scheduleAutoUpgradeRetry(retryInMs);
   }
 
+  /**
+   * Synchronize the server's per-connection auto-upgrade latch with live
+   * `autoUpgradeEnabled` telemetry from the daemon so `imcodes config
+   * auto-upgrade off|on` takes effect on the same WebSocket without a restart
+   * or reconnect. Legacy daemons omit `autoUpgradeEnabled`, preserving the
+   * connection-scoped latch until reconnect.
+   */
+  private syncDaemonAutoUpgradeLiveOptOut(msg: Record<string, unknown>): void {
+    if (this.daemonNodeRole !== NODE_ROLE.FULL) return;
+    if (typeof msg.autoUpgradeEnabled !== 'boolean') return;
+
+    if (msg.autoUpgradeEnabled === false) {
+      const wasLatched = this.autoUpgradeDisabledOnDaemon;
+      this.autoUpgradeDisabledOnDaemon = true;
+      this.clearAutoUpgradeRetryTimer();
+      const targetVersion = process.env.APP_VERSION;
+      if (
+        !wasLatched
+        && !isDaemonAutoUpgradeDisabledByEnv()
+        && this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+        && this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.FAILED
+        && targetVersion
+        && targetVersion !== '0.0.0'
+        && isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
+      ) {
+        this.setAutoUpgradeState(
+          CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          targetVersion,
+          DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+        );
+      }
+      return;
+    }
+
+    if (!this.autoUpgradeDisabledOnDaemon) return;
+    this.autoUpgradeDisabledOnDaemon = false;
+    this.lastLoggedAutoUpgradeWait = null;
+    if (
+      this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+      && this.autoUpgradeReason === DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED
+    ) {
+      this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
+    }
+    this.maybeAutoUpgradeDaemon();
+    if (this.daemonWs && this.authenticated) {
+      this.flushPendingDaemonUpgrade(this.daemonWs);
+    }
+  }
+
   private scheduleAutoUpgradeRetry(delayMs: number): void {
     if (this.autoUpgradeRetryTimer || !this.daemonWs) return;
     const ws = this.daemonWs;
@@ -12741,11 +15233,11 @@ export class WsBridge {
     failureId: string | null,
     disposition: DaemonUpgradeBlockedAckDisposition,
   ): void {
-    if (!failureId) return;
+    if (!failureId && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return;
     try {
       ws.send(JSON.stringify({
         type: DAEMON_MSG.UPGRADE_BLOCKED_ACK,
-        failureId,
+        ...(failureId ? { failureId } : {}),
         disposition,
       }));
     } catch {
@@ -12823,13 +15315,16 @@ export class WsBridge {
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
       this.legacyUpgradeRestartThrottle = null;
     }
+    const targetVersion = input.targetVersion === undefined && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? undefined)
+      : input.targetVersion;
     const preRequestSnapshot = this.daemonUpgradeCoordinator.snapshot();
     const result = this.daemonUpgradeCoordinator.request({
-      targetVersion: input.targetVersion,
+      targetVersion,
       source: requestSource,
       force: input.force === true,
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
-      isDaemonReady: () => this.isDaemonReadyForUpgrade(),
+      isDaemonReady: (context) => this.isDaemonReadyForUpgrade(context),
       isStillCurrent: input.isStillCurrent,
       send: (message) => {
         this.noteAutoUpgradeSent(message);
@@ -12857,7 +15352,11 @@ export class WsBridge {
             ? CONTROLLED_NODE_UPGRADE_STATUS.FAILED
             : CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
         result.targetVersion ?? this.autoUpgradeTargetVersion,
-        result.reason ?? null,
+        result.reason ?? (
+          result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE
+            ? this.daemonUpgradeNotReadyReason({ force: input.force === true })
+            : null
+        ),
       );
     }
     if (
@@ -12903,7 +15402,7 @@ export class WsBridge {
     }
     const result = this.daemonUpgradeCoordinator.flushPending({
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
-      isDaemonReady: () => this.isDaemonReadyForUpgrade(),
+      isDaemonReady: (context) => this.isDaemonReadyForUpgrade(context),
       isStillCurrent: () => this.daemonWs === ws && this.authenticated,
       send: (message) => {
         this.noteAutoUpgradeSent(message);
@@ -12949,8 +15448,8 @@ export class WsBridge {
     return result;
   }
 
-  private isDaemonReadyForUpgrade(): boolean {
-    return this.daemonUpgradeNotReadyReason() === null;
+  private isDaemonReadyForUpgrade(options?: { force?: boolean }): boolean {
+    return this.daemonUpgradeNotReadyReason(options) === null;
   }
 
   /**
@@ -12961,14 +15460,27 @@ export class WsBridge {
    * upgrade back. Requiring a snapshot kept every controlled node deferred
    * forever, with no reason shown.
    */
-  private daemonUpgradeNotReadyReason(): string | null {
+  private daemonUpgradeNotReadyReason(options?: { force?: boolean }): string | null {
     if (!this.daemonWs || !this.authenticated || this.authPromise !== null) {
       return CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_NOT_READY;
     }
     const syncReady = this.upgradeBlockedSyncRequiredGeneration !== this.daemonGeneration
       || this.upgradeBlockedSyncCompleteGeneration === this.daemonGeneration;
     if (!syncReady) return CONTROLLED_NODE_UPGRADE_WAIT_REASON.BLOCKED_SYNC_PENDING;
+    if (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
+      && this.controlledNodeHeartbeatAckedGeneration !== this.daemonGeneration
+    ) {
+      return CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING;
+    }
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && this.hasAuthoritativeBusySession()) {
+      return DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY;
+    }
+    if (
+      this.hasActiveRemoteDesktopSessions()
+      && !(this.daemonNodeRole === NODE_ROLE.FULL && options?.force === true)
+    ) {
       return DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY;
     }
     if (this.needsLegacyWindowsUpgradeRescue()) return CONTROLLED_NODE_UPGRADE_WAIT_REASON.LEGACY_RESCUE_PENDING;
@@ -12987,6 +15499,9 @@ export class WsBridge {
 
   private needsLegacyWindowsUpgradeRescue(): boolean {
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !this.controlledNodeArtifactAvailable) {
+      return false;
+    }
+    if (this.hasActiveRemoteDesktopSessions()) {
       return false;
     }
     return (this.requiresLegacyWindowsUpgradeRescue()
@@ -13212,12 +15727,27 @@ export class WsBridge {
 
     const targetVersion = process.env.APP_VERSION;
     if (!targetVersion || targetVersion === '0.0.0') return;
+    if (this.hasActiveRemoteDesktopSessions()) {
+      state.restartDeferredWhileBusy = true;
+      this.setAutoUpgradeState(
+        CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        targetVersion,
+        DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      );
+      this.logAutoUpgradeWait(targetVersion, DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY);
+      return;
+    }
+    state.restartDeferredWhileBusy = false;
 
     // A node that disconnects every time the restart command runs starts a
     // brand new generation on each reconnect; `state` above was just rebuilt
     // from scratch for that generation, so its own restartAttempts cannot
     // carry a backoff across the disconnect. `legacyUpgradeRestartThrottle`
     // is the persistent, cross-generation source of truth for that backoff.
+    const previousRestartThrottle = this.legacyUpgradeRestartThrottle
+      ? { ...this.legacyUpgradeRestartThrottle }
+      : null;
+    const previousStateRestartAttempts = state.restartAttempts;
     const { attempts, waitMs } = resolveLegacyWindowsUpgradeRestartAttempt(
       this.legacyUpgradeRestartThrottle,
       targetVersion,
@@ -13304,6 +15834,27 @@ export class WsBridge {
         || !this.authenticated
         || this.legacyUpgradeRescuePreparedGeneration !== generation
       ) throw new Error('legacy_upgrade_restart_generation_changed_before_dispatch');
+      if (this.hasActiveRemoteDesktopSessions()) {
+        this.legacyUpgradeRestartThrottle = previousRestartThrottle;
+        state.restartAttempts = previousStateRestartAttempts;
+        state.restartInFlight = false;
+        state.restartDeferredWhileBusy = true;
+        this.setAutoUpgradeState(
+          CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          targetVersion,
+          DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+        );
+        this.logAutoUpgradeWait(targetVersion, DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY);
+        void this.persistLegacyUpgradeRescueAudit(CONTROLLED_NODE_UPGRADE_RESCUE_AUDIT_ACTION.RESTART_RESULT, {
+          generation,
+          rescueId: state.preparedRescueId,
+          restartId,
+          attempt: previousStateRestartAttempts,
+          outcome: 'deferred',
+          reason: 'remote_desktop_busy',
+        }).catch((auditError) => logger.error({ auditError, serverId: this.serverId }, 'Legacy upgrade restart result audit failed'));
+        return;
+      }
       // Idempotent: a retry in the same generation (or a daemon.upgrade re-sent to the still-latched
       // node meanwhile) is put back to `pending_offline` again, never an error.
       if (this.daemonUpgradeCoordinator.prepareForLatchRescueRestart() === 'blocked') {
@@ -13398,7 +15949,98 @@ export class WsBridge {
    */
   collectLiveUserIds(into: Set<string>): void {
     for (const userId of this.browserUserIds.values()) into.add(userId);
+    for (const session of this.tcpTunnelSessions) into.add(session.userId);
+    for (const pending of this.pendingTcpTunnelRegistrations) into.add(pending.userId);
     if (this.daemonWs && this.daemonOwnerUserId) into.add(this.daemonOwnerUserId);
+  }
+
+  collectLiveCompanionConnections(): LiveCompanionConnectionEntry[] {
+    const out: LiveCompanionConnectionEntry[] = [];
+    for (const [ws, record] of this.browserCompanionProvenance) {
+      const targetUserId = this.browserUserIds.get(ws);
+      if (!targetUserId) continue;
+      out.push({
+        targetUserId,
+        provenance: record.provenance,
+        ...(record.targetIssuedAt !== undefined ? { targetIssuedAt: record.targetIssuedAt } : {}),
+      });
+    }
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      if (pending.revoked || !pending.companion) continue;
+      out.push({
+        targetUserId: pending.userId,
+        provenance: pending.companion,
+        ...(pending.targetIssuedAt !== undefined ? { targetIssuedAt: pending.targetIssuedAt } : {}),
+      });
+    }
+    for (const session of this.tcpTunnelSessions) {
+      if (session.closed || !session.companion) continue;
+      out.push({
+        targetUserId: session.userId,
+        provenance: session.companion,
+        ...(session.targetIssuedAt !== undefined ? { targetIssuedAt: session.targetIssuedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Selectively close only live browser, share, pending/active TCP tunnel WS connections that were
+   * derived from companion credentials matching `filter`. Never touches the target user's native
+   * sessions or daemon connections.
+   */
+  closeCompanionSockets(filter: CompanionWsFilter, reason = COMPANION_REVOKED_WS_REASON): number {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => matchesCompanionFilter(
+        p.companion ? { provenance: p.companion, targetIssuedAt: p.targetIssuedAt } : null,
+        p.userId,
+        filter,
+      ),
+      '403 Forbidden',
+      ACCOUNT_WS_CLOSE_CODE,
+      reason,
+    );
+    let closed = 0;
+    for (const [ws, record] of [...this.browserCompanionProvenance]) {
+      const userId = this.browserUserIds.get(ws);
+      if (!matchesCompanionFilter(record, userId, filter)) continue;
+      closed += 1;
+      this.cleanupBrowserSocket(ws);
+      try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!session.companion) continue;
+      if (!matchesCompanionFilter(
+        { provenance: session.companion, targetIssuedAt: session.targetIssuedAt },
+        session.userId,
+        filter,
+      )) {
+        continue;
+      }
+      closed += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
+    }
+    if (closed > 0) {
+      this.maybeCleanup();
+    }
+    return closed;
+  }
+
+  closeTcpTunnelsForUsers(userIds: ReadonlySet<string>, code: number, reason: string): number {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => userIds.has(p.userId),
+      code === ACCOUNT_WS_CLOSE_CODE && reason === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED ? '403 Forbidden' : '401 Unauthorized',
+      code,
+      reason,
+      reason === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED ? JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }) : undefined,
+    );
+    let closed = 0;
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!userIds.has(session.userId)) continue;
+      closed += 1;
+      this.closeTcpTunnelSession(session, code, reason);
+    }
+    return closed;
   }
 
   /**
@@ -13406,19 +16048,67 @@ export class WsBridge {
    * Close code 4003 with the account's error code as the reason (the same code a revoked credential gets, which clients back off on).
    */
   closeConnectionsOfUsers(userIds: ReadonlySet<string>, reason: string): { browserSockets: number; daemon: boolean } {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => userIds.has(p.userId),
+      '401 Unauthorized',
+      ACCOUNT_WS_CLOSE_CODE,
+      reason,
+    );
     let browserSockets = 0;
     for (const [ws, userId] of [...this.browserUserIds]) {
       if (!userIds.has(userId)) continue;
       browserSockets += 1;
+      this.cleanupBrowserSocket(ws);
       try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!userIds.has(session.userId)) continue;
+      browserSockets += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
     }
     const daemon = Boolean(this.daemonWs && this.daemonOwnerUserId && userIds.has(this.daemonOwnerUserId));
     if (daemon) this.kickDaemon({ code: ACCOUNT_WS_CLOSE_CODE, reason });
     return { browserSockets, daemon };
   }
 
-  /** Force-close the daemon WebSocket. Use after token rotation to evict the stale connection. */
-  kickDaemon(close: { code: number; reason: string } = { code: 4001, reason: 'token_rotated' }): void {
+  /**
+   * Close browser sockets whose session epoch precedes `userValidAfter.get(userId)` (e.g. password reset/change),
+   * while preserving independent daemon connections.
+   */
+  closeBrowserSocketsForSessionReset(userValidAfter: ReadonlyMap<string, number>, reason = 'session_revoked'): number {
+    let closed = 0;
+    for (const [ws, userId] of [...this.browserUserIds]) {
+      const minValidAfter = userValidAfter.get(userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      const socketEpoch = this.browserSessionEpochs.get(ws) ?? 0;
+      if (socketEpoch >= minValidAfter) continue;
+      closed += 1;
+      this.cleanupBrowserSocket(ws);
+      try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      const minValidAfter = userValidAfter.get(pending.userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      if (pending.sessionEpoch >= minValidAfter) continue;
+      if (!pending.revoked) {
+        pending.revoked = true;
+        pending.revokedHttpStatus = '401 Unauthorized';
+        pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+        pending.revokedReason = reason;
+      }
+    }
+    for (const session of [...this.tcpTunnelSessions]) {
+      const minValidAfter = userValidAfter.get(session.userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      if (session.sessionEpoch >= minValidAfter) continue;
+      closed += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
+    }
+    return closed;
+  }
+
+  /** Force-close the daemon WebSocket. Use after token rotation to evict the stale connection, or `terminate: true` to hard-drop congested/broken sockets without waiting on close handshakes. */
+  kickDaemon(close: { code: number; reason: string; terminate?: boolean } = { code: 4001, reason: 'token_rotated' }): void {
     if (this.daemonWs) {
       if (this.db) {
         void remoteDesktopConsentCancellation.daemonDisconnected(
@@ -13430,17 +16120,35 @@ export class WsBridge {
       if (this.db && this.daemonOwnerUserId) {
         this.failDisconnectedCapabilityOperations(this.db, this.daemonOwnerUserId);
       }
-      // Production WebSocket close is asynchronous. Drain request waiters before
-      // clearing the socket identity, or the guarded close handler cannot do it.
+      const closingWs = this.daemonWs;
+      const closingGeneration = this.daemonGeneration;
+      // Production WebSocket close is asynchronous. Drain request waiters and clear daemon socket identity
+      // before closing tunnel sessions so abort paths never re-enter kickDaemon on send errors.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
-      try { this.daemonWs.close(close.code, close.reason); } catch { /* ignore */ }
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
       this.daemonWs = null;
       this.authenticated = false;
+      this.taskPairEngineEnvDisabled = false;
+      this.closeAllTcpTunnels(close.code, close.reason);
+      this.clearPendingDaemonTunnelAbortsForGeneration(closingGeneration);
+      if (close.terminate && typeof (closingWs as { terminate?: () => void }).terminate === 'function') {
+        try { (closingWs as { terminate: () => void }).terminate(); } catch { /* ignore */ }
+      } else {
+        try { closingWs.close(close.code, close.reason); } catch { /* ignore */ }
+      }
+      this.clearAutoBootstrapVerifyRetryTimer();
       this.authPromise = null;
       this.credentialPromise = null;
       this.upgradeBlockedSyncRequiredGeneration = null;
       this.upgradeBlockedSyncCompleteGeneration = null;
+      this.controlledNodeHeartbeatAckedGeneration = 0;
+      this.cliControlRuntimeStatus = null;
+      this.persistCliControlRuntimeStatus('unconfirmed');
       this.daemonP2pWorkflowCapabilities = null;
+    this.pendingPreAuthDaemonHello = null;
       this.supportedSharedContextRuntimeBackends = null;
       this.controlledNodeCapabilities.clear();
       this.daemonControlledOs = null;
@@ -13451,6 +16159,11 @@ export class WsBridge {
       this.controlledNodeArtifactUnavailableReason = null;
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
+      if (close.code === 1001) {
+        this.machineTerminalRouter.suspendDaemonGeneration(closingGeneration);
+      } else {
+        this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+      }
     }
   }
 
@@ -13470,6 +16183,27 @@ export class WsBridge {
       return 'sent';
     } catch (err) {
       logger.error({ serverId: this.serverId, err }, 'Failed to send MACHINE_EXEC');
+      return 'send_failed';
+    }
+  }
+
+  /**
+   * Non-queueing, generation- and capability-bound send for conditional FS mutations and their
+   * companion stat/cleanup frames so stale frames never replay or hit a replacement daemon socket.
+   */
+  trySendGenerationBoundToDaemon(
+    frameJson: string,
+    expectedGeneration: number,
+    requiredCapability?: string,
+  ): 'sent' | 'offline' | 'generation_changed' | 'unsupported' | 'send_failed' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
+    if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
+    if (requiredCapability && !this.hasDaemonCapability(requiredCapability)) return 'unsupported';
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(frameJson));
+      return 'sent';
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed to send generation-bound daemon FS frame');
       return 'send_failed';
     }
   }
@@ -13516,16 +16250,25 @@ export class WsBridge {
   }
 
   /** Request same-version worker repair without queueing or replaying it. */
-  tryInstallControlledNodeRemoteDesktopWorker(expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
+  tryInstallControlledNodeRemoteDesktopWorker(
+    expectedGeneration: number,
+  ): 'sent' | 'already_configuring' | 'not_installable' | 'offline' | 'generation_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     // Either platform's install offer. Checking only the Windows capability
     // refused the request from a macOS node that had just advertised it could
     // install -- the browser showed the button, the node was ready to act, and
     // the relay in between dropped it.
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-      || !(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
-        || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) return 'offline';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
+      || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) {
+      if (this.hasDaemonCapability(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
+        && !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)
+        && resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) === null) {
+        return 'already_configuring';
+      }
+      return 'not_installable';
+    }
     try {
       this.daemonWs.send(JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
       return 'sent';
@@ -13605,6 +16348,50 @@ export class WsBridge {
       return true;
     } catch {
       incrementCounter('remote_desktop.signaling_send_failed', { type: String(message.type ?? 'unknown') });
+      return false;
+    }
+  }
+
+  /** Interactive terminal frames are capability-gated, generation-bound, and never queued. */
+  private trySendMachineTerminal(message: Record<string, unknown>, expectedGeneration: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (this.daemonGeneration !== expectedGeneration
+      || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      || !this.hasDaemonCapability(MACHINE_TERMINAL_CAPABILITY)) {
+      return false;
+    }
+    // Reserve headroom for `machine.terminal.close` so teardown still reaches the daemon
+    // even when input/resize/open are blocked under congestion.
+    if ((message.type === MACHINE_TERMINAL_MSG.INPUT
+      || message.type === MACHINE_TERMINAL_MSG.RESIZE
+      || message.type === MACHINE_TERMINAL_MSG.OPEN
+      || message.type === MACHINE_TERMINAL_MSG.ATTACH)
+      && typeof this.daemonWs.bufferedAmount === 'number'
+      && this.daemonWs.bufferedAmount >= MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES * 2) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(message));
+      return true;
+    } catch {
+      incrementCounter('machine_terminal.signaling_send_failed', { type: String(message.type ?? 'unknown') });
+      return false;
+    }
+  }
+
+  /** Port-forward control and encrypted relay frames are live-socket bound and never queued. */
+  trySendPortForward(message: Record<string, unknown>, expectedGeneration?: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) return false;
+    if (message.type === PORT_FORWARD_MSG.RELAY_FRAME
+      && typeof this.daemonWs.bufferedAmount === 'number'
+      && this.daemonWs.bufferedAmount >= PORT_FORWARD_LIMITS.RELAY_WS_HARD_CAP_BYTES) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(message));
+      return true;
+    } catch {
       return false;
     }
   }
@@ -13859,7 +16646,7 @@ export class WsBridge {
     }
   }
 
-  sendToDaemon(message: string): void {
+  sendToDaemon(message: string): boolean {
     const parsed = this.parseJsonObject(message);
     const parsedType = parsed?.type;
     if (parsedType === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
@@ -13867,7 +16654,7 @@ export class WsBridge {
         targetVersion: parsed?.targetVersion,
         source: 'manual',
       });
-      return;
+      return true;
     }
     // MACHINE_EXEC / COMPUTER_USE are dispatched ONLY via generation-bound,
     // non-queueing methods. They must NEVER traverse this generic path (which queues
@@ -13889,23 +16676,900 @@ export class WsBridge {
       || parsedType === FILE_TRANSFER_MSG.MACOS_OPEN_FULL_DISK_ACCESS
       || parsedType === MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST
       || parsedType === MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST
+      || parsedType === ENTERPRISE_DELEGATION_MSG.DELEGATION
       || (typeof parsedType === 'string' && parsedType.startsWith('remote_desktop.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('management_privacy.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('capability.'))
+      || (typeof parsedType === 'string' && parsedType.startsWith('port_forward.'))
+      || ((parsedType === 'fs.write' || parsedType === 'fs.rename') && parsed?.requireExisting === true)
     ) {
       logger.warn({ serverId: this.serverId, type: parsedType }, 'Dropped control command sent via generic sendToDaemon');
-      return;
+      return false;
     }
-    if (this.daemonWs && this.authenticated) {
+    if (
+      parsedType === 'subsession.start'
+      && typeof parsed?.id === 'string'
+      && (this.hasQueuedAutoBootstrapStart(parsed.id) || this.hasRecentDeliveredAutoBootstrapStart(parsed.id))
+    ) {
+      return true;
+    }
+    if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
       try {
         this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+        return true;
       } catch (err) {
         logger.error({ serverId: this.serverId, err }, 'Failed to send to daemon');
+        return false;
       }
     } else {
+      if (parsedType === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED) {
+        return false;
+      }
+      if (this.db) {
+        daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
+      }
       if (this.queue.length < MAX_QUEUE_SIZE) {
         this.queue.push({ message, queuedAt: Date.now() });
       }
+      return false;
+    }
+  }
+
+  private clearAutoBootstrapVerifyRetryTimer(): void {
+    if (this.autoBootstrapVerifyRetryTimer) {
+      clearTimeout(this.autoBootstrapVerifyRetryTimer);
+      this.autoBootstrapVerifyRetryTimer = null;
+    }
+  }
+
+  private enqueueDeferredAutoBootstrapStartAndWake(subId: string, message: string, queuedAt: number): void {
+    if (
+      this.cancelledAutoBootstrapIds.has(subId)
+      || this.hasRecentDeliveredAutoBootstrapStart(subId)
+    ) {
+      return;
+    }
+    if (Date.now() - queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+      this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+      return;
+    }
+    if (!this.deferredAutoBootstrapStarts.has(subId)) {
+      this.deferredAutoBootstrapStarts.set(subId, { message, queuedAt });
+    }
+    this.wakeDeferredAutoBootstrapVerification();
+  }
+
+  private wakeDeferredAutoBootstrapVerification(): void {
+    if (
+      this.deferredAutoBootstrapStarts.size > 0
+      && this.daemonWs
+      && this.authenticated
+      && this.daemonWs.readyState === WebSocket.OPEN
+      && this.db
+    ) {
+      this.scheduleAutoBootstrapVerifyRetry(this.daemonWs, this.db);
+    }
+  }
+
+  private scheduleAutoBootstrapVerifyRetry(ws: WebSocket, db: Database): void {
+    if (this.autoBootstrapVerifyRetryTimer || this.deferredAutoBootstrapStarts.size === 0) return;
+    if (this.daemonWs !== ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) return;
+    const expectedGeneration = this.daemonGeneration;
+    this.autoBootstrapVerifyRetryTimer = setTimeout(() => {
+      this.autoBootstrapVerifyRetryTimer = null;
+      if (this.daemonWs !== ws || !this.authenticated || this.daemonGeneration !== expectedGeneration || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (this.deferredAutoBootstrapStarts.size === 0) return;
+      const entries = [...this.deferredAutoBootstrapStarts.entries()].map(([subId, entry]) => ({
+        subId,
+        message: entry.message,
+        queuedAt: entry.queuedAt,
+      }));
+      this.deferredAutoBootstrapStarts.clear();
+      void this.verifyAndDispatchAutoBootstrapEntries(
+        ws,
+        db,
+        entries,
+        new Set<string>(),
+        () => this.daemonWs === ws && this.authenticated && this.daemonGeneration === expectedGeneration && ws.readyState === WebSocket.OPEN,
+      ).catch((err) => {
+        logger.warn({ serverId: this.serverId, err }, 'Failed deferred auto-bootstrap verification retry');
+      });
+    }, AUTO_BOOTSTRAP_VERIFY_RETRY_MS);
+    this.autoBootstrapVerifyRetryTimer.unref?.();
+  }
+
+  private async cleanupExpiredAutoBootstrapPlaceholder(db: Database | null, subId: string): Promise<void> {
+    if (
+      this.cancelledAutoBootstrapIds.has(subId)
+      || this.hasRecentDeliveredAutoBootstrapStart(subId)
+      || this.hasQueuedAutoBootstrapStart(subId)
+    ) {
+      this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
+      return;
+    }
+    this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+    if (!db) return;
+    try {
+      const row = await getSubSessionById(db, subId, this.serverId);
+      if (!row || row.closed_at != null) {
+        this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
+        return;
+      }
+      if (
+        this.cancelledAutoBootstrapIds.has(subId)
+        || this.hasRecentDeliveredAutoBootstrapStart(subId)
+        || this.hasQueuedAutoBootstrapStart(subId)
+      ) {
+        this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
+        return;
+      }
+      await deleteSubSession(db, subId, this.serverId);
+      this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
+    } catch (err) {
+      logger.warn({ serverId: this.serverId, subId, err }, 'Failed cleaning up expired unstarted auto-bootstrap sub-session placeholder');
+    }
+  }
+
+  isPendingExpiredAutoBootstrapCleanup(subSessionId: string): boolean {
+    return this.pendingExpiredAutoBootstrapCleanupIds.has(subSessionId);
+  }
+
+  clearPendingExpiredAutoBootstrapCleanup(subSessionId: string): void {
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(subSessionId);
+    this.maybeCleanup();
+  }
+
+  async sweepExpiredAutoBootstrapStarts(now = Date.now()): Promise<number> {
+    const expiredSubIds = new Set<string>();
+    const keptQueue: typeof this.queue = [];
+    for (const item of this.queue) {
+      if (!item.cancelled && item.autoBootstrapSubSessionId && now - item.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+        item.cancelled = true;
+        expiredSubIds.add(item.autoBootstrapSubSessionId);
+        continue;
+      }
+      keptQueue.push(item);
+    }
+    if (keptQueue.length !== this.queue.length) {
+      this.queue = keptQueue;
+    }
+    for (const [subId, entry] of this.deferredAutoBootstrapStarts) {
+      if (now - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+        this.deferredAutoBootstrapStarts.delete(subId);
+        expiredSubIds.add(subId);
+      }
+    }
+    for (const subId of expiredSubIds) {
+      this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+    }
+    const pendingCleanupIds = [...this.pendingExpiredAutoBootstrapCleanupIds];
+    try {
+      for (const subId of pendingCleanupIds) {
+        await this.cleanupExpiredAutoBootstrapPlaceholder(this.db, subId);
+      }
+    } finally {
+      this.maybeCleanup();
+    }
+    return pendingCleanupIds.length;
+  }
+
+  private async verifyAndDispatchAutoBootstrapEntries(
+    ws: WebSocket,
+    db: Database,
+    entries: Array<{ subId: string; message: string; queuedAt: number }>,
+    replayedSubSessionStartIds: Set<string>,
+    isCurrentAuthConnection: () => boolean,
+  ): Promise<boolean> {
+    if (!this.db) {
+      this.db = db;
+    }
+    const unsettledIndexes = new Set<number>();
+    const settleVerifyingEntry = (index: number) => {
+      if (!unsettledIndexes.delete(index)) return;
+      const subId = entries[index]!.subId;
+      const nextCount = (this.verifyingAutoBootstrapStarts.get(subId) ?? 0) - 1;
+      if (nextCount <= 0) {
+        this.verifyingAutoBootstrapStarts.delete(subId);
+      } else {
+        this.verifyingAutoBootstrapStarts.set(subId, nextCount);
+      }
+    };
+    entries.forEach((entry, index) => {
+      unsettledIndexes.add(index);
+      this.verifyingAutoBootstrapStarts.set(entry.subId, (this.verifyingAutoBootstrapStarts.get(entry.subId) ?? 0) + 1);
+    });
+    const handoffRemainderOnDisconnect = async (startIndex: number) => {
+      const expiredRemainder: string[] = [];
+      for (let j = startIndex; j < entries.length; j += 1) {
+        const rem = entries[j]!;
+        settleVerifyingEntry(j);
+        if (this.cancelledAutoBootstrapIds.has(rem.subId) || this.hasRecentDeliveredAutoBootstrapStart(rem.subId)) continue;
+        if (Date.now() - rem.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          this.pendingExpiredAutoBootstrapCleanupIds.add(rem.subId);
+          expiredRemainder.push(rem.subId);
+        } else {
+          this.enqueueDeferredAutoBootstrapStartAndWake(rem.subId, rem.message, rem.queuedAt);
+        }
+      }
+      for (const subId of expiredRemainder) {
+        await this.cleanupExpiredAutoBootstrapPlaceholder(db, subId);
+      }
+    };
+    try {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        if (!isCurrentAuthConnection()) {
+          await handoffRemainderOnDisconnect(i);
+          return false;
+        }
+        if (this.cancelledAutoBootstrapIds.has(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (replayedSubSessionStartIds.has(entry.subId) || this.hasRecentDeliveredAutoBootstrapStart(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          settleVerifyingEntry(i);
+          await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+          continue;
+        }
+
+        let row: Awaited<ReturnType<typeof getSubSessionById>> | undefined;
+        try {
+          row = await getSubSessionById(db, entry.subId, this.serverId);
+        } catch (err) {
+          logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'DB check failed verifying queued auto-bootstrap start; retaining for retry');
+          settleVerifyingEntry(i);
+          if (!this.cancelledAutoBootstrapIds.has(entry.subId)) {
+            if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+              await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+            } else {
+              this.enqueueDeferredAutoBootstrapStartAndWake(entry.subId, entry.message, entry.queuedAt);
+            }
+          }
+          continue;
+        }
+
+        if (!isCurrentAuthConnection()) {
+          await handoffRemainderOnDisconnect(i);
+          return false;
+        }
+
+        if (this.cancelledAutoBootstrapIds.has(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (!row || row.closed_at != null) {
+          // Row was deleted or closed while daemon was offline — do not send start frame.
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          settleVerifyingEntry(i);
+          await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+          continue;
+        }
+
+        try {
+          ws.send(this.adaptOutgoingDaemonMessage(entry.message));
+          replayedSubSessionStartIds.add(entry.subId);
+          this.recordDeliveredAutoBootstrapStart(entry.subId);
+          this.pendingExpiredAutoBootstrapCleanupIds.delete(entry.subId);
+          settleVerifyingEntry(i);
+        } catch (err) {
+          logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'Failed sending verified auto-bootstrap start frame; retaining for retry');
+          settleVerifyingEntry(i);
+          if (!this.cancelledAutoBootstrapIds.has(entry.subId)) {
+            if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+              await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+            } else {
+              this.enqueueDeferredAutoBootstrapStartAndWake(entry.subId, entry.message, entry.queuedAt);
+            }
+          }
+        }
+      }
+      if (this.deferredAutoBootstrapStarts.size > 0 && isCurrentAuthConnection()) {
+        this.scheduleAutoBootstrapVerifyRetry(ws, db);
+      }
+      return true;
+    } finally {
+      for (const index of [...unsettledIndexes]) {
+        settleVerifyingEntry(index);
+      }
+      this.wakeDeferredAutoBootstrapVerification();
+      this.maybeCleanup();
+    }
+  }
+
+  private recordDeliveredAutoBootstrapStart(subSessionId: string): void {
+    const now = Date.now();
+    if (this.deliveredAutoBootstrapStarts.size >= AUTO_BOOTSTRAP_DELIVERED_MAX) {
+      for (const [id, ts] of this.deliveredAutoBootstrapStarts) {
+        if (now - ts > AUTO_BOOTSTRAP_DELIVERED_TTL_MS) {
+          this.deliveredAutoBootstrapStarts.delete(id);
+        }
+      }
+    }
+    this.deliveredAutoBootstrapStarts.set(subSessionId, now);
+  }
+
+  private hasRecentDeliveredAutoBootstrapStart(subSessionId: string): boolean {
+    const ts = this.deliveredAutoBootstrapStarts.get(subSessionId);
+    if (ts === undefined) return false;
+    if (Date.now() - ts > AUTO_BOOTSTRAP_DELIVERED_TTL_MS) {
+      this.deliveredAutoBootstrapStarts.delete(subSessionId);
+      return false;
+    }
+    return true;
+  }
+
+  hasQueuedAutoBootstrapStart(subSessionId: string): boolean {
+    return this.queue.some((item) => !item.cancelled && item.autoBootstrapSubSessionId === subSessionId)
+      || this.deferredAutoBootstrapStarts.has(subSessionId)
+      || this.verifyingAutoBootstrapStarts.has(subSessionId);
+  }
+
+  private hasPendingAutoBootstrapWork(): boolean {
+    return this.queue.some((item) => !item.cancelled && Boolean(item.autoBootstrapSubSessionId))
+      || this.deferredAutoBootstrapStarts.size > 0
+      || this.verifyingAutoBootstrapStarts.size > 0
+      || this.pendingExpiredAutoBootstrapCleanupIds.size > 0;
+  }
+
+  clearAutoBootstrapStartState(subSessionId: string): void {
+    this.cancelledAutoBootstrapIds.add(subSessionId);
+    if (this.cancelledAutoBootstrapIds.size > 2_000) {
+      const oldest = this.cancelledAutoBootstrapIds.values().next().value;
+      if (oldest) this.cancelledAutoBootstrapIds.delete(oldest);
+    }
+    for (const item of this.queue) {
+      if (item.autoBootstrapSubSessionId === subSessionId) {
+        item.cancelled = true;
+      }
+    }
+    this.queue = this.queue.filter((item) => item.autoBootstrapSubSessionId !== subSessionId);
+    this.deferredAutoBootstrapStarts.delete(subSessionId);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(subSessionId);
+    this.deliveredAutoBootstrapStarts.delete(subSessionId);
+    this.maybeCleanup();
+  }
+
+  forceRegisterDeferredAutoBootstrapStart(
+    sub: {
+      id: string;
+      type: string;
+      shellBin?: string | null;
+      cwd?: string | null;
+      ccSessionId?: string | null;
+      parentSession?: string | null;
+    },
+    db?: Database,
+  ): void {
+    if (db && !this.db) {
+      this.db = db;
+    }
+    this.cancelledAutoBootstrapIds.delete(sub.id);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(sub.id);
+    const payload = JSON.stringify({
+      type: 'subsession.start',
+      id: sub.id,
+      sessionType: sub.type,
+      ...(sub.shellBin ? { shellBin: sub.shellBin } : {}),
+      ...(sub.cwd ? { cwd: sub.cwd } : {}),
+      ...(sub.ccSessionId ? { ccSessionId: sub.ccSessionId } : {}),
+      ...(sub.parentSession ? { parentSession: sub.parentSession } : {}),
+    });
+    if (!this.hasQueuedAutoBootstrapStart(sub.id) && !this.hasRecentDeliveredAutoBootstrapStart(sub.id)) {
+      this.enqueueDeferredAutoBootstrapStartAndWake(sub.id, payload, Date.now());
+    } else {
+      this.wakeDeferredAutoBootstrapVerification();
+    }
+  }
+
+  dispatchAutoBootstrapSubSessionStart(
+    sub: {
+      id: string;
+      type: string;
+      shellBin?: string | null;
+      cwd?: string | null;
+      ccSessionId?: string | null;
+      parentSession?: string | null;
+    },
+    options?: { allowDeferWhenQueueFull?: boolean; db?: Database },
+  ): AutoBootstrapStartOutcome {
+    if (options?.db && !this.db) {
+      this.db = options.db;
+    }
+    this.cancelledAutoBootstrapIds.delete(sub.id);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(sub.id);
+    const payload = JSON.stringify({
+      type: 'subsession.start',
+      id: sub.id,
+      sessionType: sub.type,
+      ...(sub.shellBin ? { shellBin: sub.shellBin } : {}),
+      ...(sub.cwd ? { cwd: sub.cwd } : {}),
+      ...(sub.ccSessionId ? { ccSessionId: sub.ccSessionId } : {}),
+      ...(sub.parentSession ? { parentSession: sub.parentSession } : {}),
+    });
+    if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
+      try {
+        this.daemonWs.send(this.adaptOutgoingDaemonMessage(payload));
+        this.deferredAutoBootstrapStarts.delete(sub.id);
+        this.recordDeliveredAutoBootstrapStart(sub.id);
+        return 'sent';
+      } catch (err) {
+        logger.error({ serverId: this.serverId, err }, 'Failed to send auto-bootstrap subsession.start to daemon');
+        return 'rejected';
+      }
+    }
+    if (this.db) {
+      daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
+    }
+    if (this.hasQueuedAutoBootstrapStart(sub.id)) {
+      return 'queued';
+    }
+    if (this.queue.length < MAX_QUEUE_SIZE) {
+      this.queue.push({ message: payload, queuedAt: Date.now(), autoBootstrapSubSessionId: sub.id });
+      return 'queued';
+    }
+    if (
+      options?.allowDeferWhenQueueFull !== false
+      && this.deferredAutoBootstrapStarts.size < DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE
+    ) {
+      this.deferredAutoBootstrapStarts.set(sub.id, { message: payload, queuedAt: Date.now() });
+      return 'queued';
+    }
+    return 'rejected';
+  }
+
+  private resolvePendingRestAskAnswersOffline(keepGeneration?: number): void {
+    for (const [commandId, entry] of this.pendingRestAskAnswers.entries()) {
+      if (keepGeneration !== undefined && entry.generation === keepGeneration) continue;
+      if (this.pendingRestAskAnswers.get(commandId)?.token === entry.token) {
+        this.pendingRestAskAnswers.delete(commandId);
+      }
+      const listeners = [...entry.waiters];
+      entry.waiters.clear();
+      for (const listener of listeners) {
+        listener({ status: 'offline' });
+      }
+    }
+  }
+
+  /**
+   * Dispatch a REST `ask.answer` strictly on the live daemon connection (never
+   * offline-queued) and await its generation-bound `command.ack` up to `timeoutMs`.
+   * Rejects daemons missing strict question-binding ack capabilities and
+   * serializes/deduplicates concurrent submissions sharing the same `commandId`.
+   */
+  async dispatchAskAnswerAndAwaitAck(
+    payload: Record<string, unknown>,
+    opts?: { timeoutMs?: number; actorUserId?: string },
+  ): Promise<{
+    status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+    error?: string;
+    delivery?: string;
+  }> {
+    const ws = this.daemonWs;
+    const generation = this.daemonGeneration;
+    if (!ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) {
+      return { status: 'offline' };
+    }
+
+    if (
+      !this.daemonP2pWorkflowCapabilities
+      || !this.hasDaemonCapability(ASK_ANSWER_ACK_CAPABILITY_V1)
+      || !this.hasDaemonCapability(ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1)
+    ) {
+      return { status: 'rejected', error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED };
+    }
+
+    const sessionName = typeof payload.sessionName === 'string' ? payload.sessionName : '';
+    const commandId = typeof payload.commandId === 'string' ? payload.commandId.trim() : '';
+    const toolUseId = typeof payload.toolUseId === 'string' ? payload.toolUseId.trim() : '';
+    const answer = typeof payload.answer === 'string' ? payload.answer : '';
+    const sharedActor = payload.sharedActor as { actorUserId?: unknown } | undefined;
+    const actorKey = typeof sharedActor?.actorUserId === 'string' && sharedActor.actorUserId
+      ? `share:${sharedActor.actorUserId}`
+      : (typeof opts?.actorUserId === 'string' && opts.actorUserId ? `user:${opts.actorUserId}` : 'owner');
+    if (!commandId || !sessionName || !toolUseId) {
+      return { status: 'rejected', error: 'invalid_ask_answer_command' };
+    }
+
+    const boundedMs = Math.max(50, Math.min(opts?.timeoutMs ?? 10_000, 30_000));
+    const existing = this.pendingRestAskAnswers.get(commandId);
+    if (existing) {
+      if (
+        existing.generation !== generation
+        || existing.sessionName !== sessionName
+        || existing.toolUseId !== toolUseId
+        || existing.actorKey !== actorKey
+        || existing.answer !== answer
+      ) {
+        return { status: 'rejected', error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT };
+      }
+      // Legitimate concurrent retry for the exact same in-flight submission: join the existing entry.
+      return await new Promise((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onResult = (result: {
+          status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+          error?: string;
+          delivery?: string;
+        }) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          existing.waiters.delete(onResult);
+          if (existing.waiters.size === 0 && this.pendingRestAskAnswers.get(commandId)?.token === existing.token) {
+            this.pendingRestAskAnswers.delete(commandId);
+          }
+          resolve(result);
+        };
+        timer = setTimeout(() => onResult({ status: 'timeout' }), boundedMs);
+        timer.unref?.();
+        existing.waiters.add(onResult);
+      });
+    }
+
+    const message = JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload });
+    const entryToken = Symbol(`ask-answer-${commandId}`);
+    const entry = {
+      token: entryToken,
+      generation,
+      sessionName,
+      toolUseId,
+      actorKey,
+      answer,
+      waiters: new Set<(result: {
+        status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+        error?: string;
+        delivery?: string;
+      }) => void>(),
+    };
+    this.pendingRestAskAnswers.set(commandId, entry);
+
+    const settleEntry = (result: {
+      status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+      error?: string;
+      delivery?: string;
+    }) => {
+      if (this.pendingRestAskAnswers.get(commandId)?.token === entryToken) {
+        this.pendingRestAskAnswers.delete(commandId);
+      }
+      const listeners = [...entry.waiters];
+      entry.waiters.clear();
+      for (const listener of listeners) {
+        listener(result);
+      }
+    };
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onResult = (result: {
+        status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+        error?: string;
+        delivery?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        entry.waiters.delete(onResult);
+        if (entry.waiters.size === 0 && this.pendingRestAskAnswers.get(commandId)?.token === entryToken) {
+          this.pendingRestAskAnswers.delete(commandId);
+        }
+        resolve(result);
+      };
+      timer = setTimeout(() => onResult({ status: 'timeout' }), boundedMs);
+      timer.unref?.();
+      entry.waiters.add(onResult);
+
+      const adapted = this.adaptOutgoingDaemonMessage(message);
+      const started = safeSend(ws, adapted, (err) => {
+        if (err) {
+          logger.warn({ serverId: this.serverId, commandId, err }, 'ask.answer live WS send failed');
+          settleEntry({ status: 'send_failed' });
+        } else if (this.daemonWs !== ws || this.daemonGeneration !== generation || ws.readyState !== WebSocket.OPEN) {
+          settleEntry({ status: 'offline' });
+        }
+      });
+      if (!started) {
+        settleEntry({ status: 'send_failed' });
+      }
+    });
+  }
+
+  /**
+   * Non-queueing live-socket send distinguishing definite non-delivery (`'not_sent'`) from
+   * in-doubt outcomes (`'uncertain'`) where bytes were already handed to `ws.send` and the
+   * write callback timed out or closed without an explicit write error.
+   */
+  async sendToDaemonLiveWithOutcome(
+    message: string,
+    timeoutMs = 5_000,
+  ): Promise<'sent' | 'not_sent' | 'uncertain'> {
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      try {
+        return this.sendToDaemon(message) === true ? 'sent' : 'not_sent';
+      } catch (err) {
+        logger.error({ serverId: this.serverId, err }, 'Failed live send to daemon');
+        return 'not_sent';
+      }
+    }
+    const ws = this.daemonWs;
+    const expectedGeneration = this.daemonGeneration;
+    if (!ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) {
+      return 'not_sent';
+    }
+    const adapted = this.adaptOutgoingDaemonMessage(message);
+    return new Promise<'sent' | 'not_sent' | 'uncertain'>((resolve) => {
+      let settled = false;
+      const onCloseOrError = () => {
+        // Yield a microtask so synchronous/queued write-error callbacks win as definite 'not_sent'.
+        queueMicrotask(() => finish('uncertain'));
+      };
+      const boundedMs = Math.max(10, Math.min(timeoutMs, 30_000));
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (outcome: 'sent' | 'not_sent' | 'uncertain') => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (typeof (ws as { off?: unknown }).off === 'function') {
+          (ws as { off: (ev: string, fn: () => void) => void }).off('close', onCloseOrError);
+          (ws as { off: (ev: string, fn: () => void) => void }).off('error', onCloseOrError);
+        } else if (typeof (ws as { removeListener?: unknown }).removeListener === 'function') {
+          (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('close', onCloseOrError);
+          (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('error', onCloseOrError);
+        }
+        resolve(outcome);
+      };
+      if (typeof (ws as { once?: unknown }).once === 'function') {
+        (ws as { once: (ev: string, fn: () => void) => void }).once('close', onCloseOrError);
+        (ws as { once: (ev: string, fn: () => void) => void }).once('error', onCloseOrError);
+      }
+      timer = setTimeout(() => finish('uncertain'), boundedMs);
+      const started = safeSend(ws, adapted, (err) => {
+        if (err) {
+          logger.error({ serverId: this.serverId, err }, 'Async write failed on daemon WS');
+          finish('not_sent');
+          return;
+        }
+        if (this.daemonWs !== ws || this.daemonGeneration !== expectedGeneration || ws.readyState !== WebSocket.OPEN) {
+          finish('uncertain');
+          return;
+        }
+        finish('sent');
+      });
+      if (!started) {
+        finish('not_sent');
+      }
+    });
+  }
+
+  /** Boolean convenience wrapper preserving bounded retry semantics for config pushes. */
+  async sendToDaemonLiveAsync(message: string, timeoutMs = 5_000): Promise<boolean> {
+    return (await this.sendToDaemonLiveWithOutcome(message, timeoutMs)) === 'sent';
+  }
+
+  private readonly pendingCronSettlements = new Map<string, Set<{
+    executionId: string;
+    wsSent: boolean;
+    promise: Promise<void>;
+    resolve: () => void;
+  }>>();
+  private readonly lastSentCronExecutionByJob = new Map<string, { generation: number; executionId: string }>();
+  private static readonly MAX_LAST_SENT_CRON_JOBS = 1000;
+
+  /**
+   * Track an in-flight cron dispatch whose DB settlement (`sending -> dispatched` or rollback)
+   * has not finished yet, binding `executionId` when the WS frame actually went out so a fast
+   * legacy job-only daemon receipt never falls back onto an older execution on settle failure or cancel.
+   */
+  beginCronDispatchSettlement(jobId: string, executionId = ''): () => void {
+    if (!jobId) return () => {};
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const entry = { executionId, wsSent: false, promise, resolve };
+    let set = this.pendingCronSettlements.get(jobId);
+    if (!set) {
+      set = new Set();
+      this.pendingCronSettlements.set(jobId, set);
+    }
+    set.add(entry);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const current = this.pendingCronSettlements.get(jobId);
+      if (current) {
+        current.delete(entry);
+        if (current.size === 0) {
+          this.pendingCronSettlements.delete(jobId);
+        }
+      }
+      resolve();
+    };
+  }
+
+  private setLastSentCronExecution(jobId: string, executionId: string, generation: number): { generation: number; executionId: string } | undefined {
+    const prev = this.lastSentCronExecutionByJob.get(jobId);
+    this.lastSentCronExecutionByJob.delete(jobId);
+    this.lastSentCronExecutionByJob.set(jobId, { generation, executionId });
+    while (this.lastSentCronExecutionByJob.size > WsBridge.MAX_LAST_SENT_CRON_JOBS) {
+      const oldest = this.lastSentCronExecutionByJob.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSentCronExecutionByJob.delete(oldest);
+    }
+    return prev;
+  }
+
+  private restoreLastSentCronExecution(jobId: string, prev: { generation: number; executionId: string } | undefined): void {
+    this.lastSentCronExecutionByJob.delete(jobId);
+    if (prev) {
+      this.lastSentCronExecutionByJob.set(jobId, prev);
+    }
+  }
+
+  private markCronDispatchWsSent(jobId: string, executionId: string, sent: boolean): void {
+    const current = this.pendingCronSettlements.get(jobId);
+    if (!current || !executionId) return;
+    for (const entry of current) {
+      if (entry.executionId === executionId) {
+        entry.wsSent = sent;
+      }
+    }
+  }
+
+  private parseCronDispatchMeta(message: string): { jobId: string; executionId: string } | null {
+    const parsed = this.parseJsonObject(message);
+    if (!parsed || parsed.type !== CRON_MSG.DISPATCH) return null;
+    if (typeof parsed.jobId !== 'string' || !parsed.jobId) return null;
+    if (typeof parsed.executionId !== 'string' || !parsed.executionId) return null;
+    return { jobId: parsed.jobId, executionId: parsed.executionId };
+  }
+
+  private dispatchCronReceiptUpdate(input: {
+    jobId: string;
+    executionId?: string;
+    status?: string;
+    ledgerState?: 'accepted' | 'delivered' | 'failed';
+    supportsRetryableBusy?: boolean;
+    detail: string;
+  }): void {
+    const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
+    const executeUpdate = (resolvedExecutionId?: string) => {
+      if (!this.db) return;
+      void applyCronExecutionResult(this.db, {
+        authenticatedServerId: this.serverId,
+        jobId: input.jobId,
+        ...(resolvedExecutionId ? { executionId: resolvedExecutionId } : {}),
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.ledgerState ? { ledgerState: input.ledgerState } : {}),
+        ...(input.supportsRetryableBusy !== undefined ? { supportsRetryableBusy: input.supportsRetryableBusy } : {}),
+        detail: input.detail,
+      }).then((outcome) => {
+        if (outcome.stateChanged) {
+          WsBridge.publishResourceChanged(this.serverId, RESOURCE_TOPICS.cron, { action: 'execution_update' });
+        }
+      }).catch(() => {});
+    };
+    if (execId) {
+      executeUpdate(execId);
+      return;
+    }
+    const connGen = this.daemonGeneration;
+    const arrivalRecord = this.lastSentCronExecutionByJob.get(input.jobId);
+    const arrivalExecutionId = arrivalRecord && arrivalRecord.generation === connGen
+      ? arrivalRecord.executionId
+      : undefined;
+    const active = this.pendingCronSettlements.get(input.jobId);
+    if (arrivalExecutionId) {
+      // Target the latest actually-sent executionId on this connection generation exclusively;
+      // wait ONLY if that exact executionId still has an in-flight DB settlement (never an older A).
+      const ownPending = active
+        ? [...active].filter((entry) => entry.executionId === arrivalExecutionId)
+        : [];
+      if (ownPending.length > 0) {
+        void Promise.allSettled(ownPending.map((entry) => entry.promise)).then(() => {
+          executeUpdate(arrivalExecutionId);
+        }).catch(() => {});
+        return;
+      }
+      executeUpdate(arrivalExecutionId);
+      return;
+    }
+    if (active && active.size > 0) {
+      const snapshot = [...active];
+      void Promise.allSettled(snapshot.map((entry) => entry.promise)).then(() => {
+        const sentInSnapshot = [...snapshot].reverse().find((entry) => entry.wsSent && entry.executionId)?.executionId;
+        executeUpdate(sentInSnapshot);
+      }).catch(() => {});
+      return;
+    }
+    executeUpdate(undefined);
+  }
+
+  /**
+   * Strict non-queueing WS send for durable outbox dispatchers (such as ACL invalidations).
+   * Throws immediately when no authenticated open socket is present or `socket.send()` fails,
+   * so outbox rows remain unacknowledged for retry instead of silently succeeding.
+   */
+  sendToDaemonStrict(message: string): void {
+    const parsed = this.parseJsonObject(message);
+    const parsedType = parsed?.type;
+    if (
+      parsedType === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC
+      || parsedType === DAEMON_COMMAND_TYPES.COMPUTER_USE
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL
+      || (typeof parsedType === 'string' && parsedType.startsWith('remote_desktop.'))
+    ) {
+      throw new Error(`disallowed_strict_control_command:${String(parsedType)}`);
+    }
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      this.sendToDaemon(message);
+      return;
+    }
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      throw new Error(`daemon_ws_not_open:${this.serverId}`);
+    }
+    this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+  }
+
+  /**
+   * Immediate non-queueing cron dispatch helper.
+   * Unlike generic `sendToDaemon`, refuses disconnected sockets, generation
+   * mismatches, and underlying socket write failures without enqueueing into
+   * the reconnect queue, so the PG outbox can roll back to `pending_dispatch`.
+   */
+  sendCronDispatchNow(message: string, expectedGeneration?: number): boolean {
+    const meta = this.parseCronDispatchMeta(message);
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      const prev = meta ? this.setLastSentCronExecution(meta.jobId, meta.executionId, this.daemonGeneration) : undefined;
+      if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
+      try {
+        const res = this.sendToDaemon(message) as unknown;
+        if (res === false && meta) {
+          this.restoreLastSentCronExecution(meta.jobId, prev);
+          this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+        }
+        return res !== false;
+      } catch {
+        if (meta) {
+          this.restoreLastSentCronExecution(meta.jobId, prev);
+          this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+        }
+        return false;
+      }
+    }
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
+      return false;
+    }
+    const prev = meta ? this.setLastSentCronExecution(meta.jobId, meta.executionId, this.daemonGeneration) : undefined;
+    if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+      return true;
+    } catch (err) {
+      if (meta) {
+        this.restoreLastSentCronExecution(meta.jobId, prev);
+        this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+      }
+      logger.warn({ serverId: this.serverId, err }, 'Failed to send immediate cron dispatch to daemon');
+      return false;
     }
   }
 
@@ -13971,9 +17635,11 @@ export class WsBridge {
   }
 
   private isBrowserForbiddenDaemonCommandType(type: string): boolean {
-    // Agent-skills, agent-MCP, and capability requests change what runs on the machine; they
-    // come only from the owner-checked routes, never straight from a browser.
+    // Agent-skills, agent-MCP, capability, and authoritative server-pushed supervision
+    // config commands alter daemon runtime state or policy; they originate only from
+    // authenticated server routes/sync, never straight from a browser socket.
     return type === DAEMON_COMMAND_TYPES.SERVER_DELETE
+      || type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED
       || type.startsWith('daemon.')
       || type.startsWith('capability.')
       || type.startsWith(AGENT_SKILLS_MESSAGE_PREFIX)
@@ -14018,8 +17684,8 @@ export class WsBridge {
         const current = this.pendingHttpTimelineRequests.get(requestId) ?? pending;
         this.settlePendingHttpTimelineRequest(requestId, current, () => reject(new Error('timeout')));
         this.pruneCanceledTimelineDataPlaneJobs();
-        this.removeTimelineRequestGroupMember(requestId);
-        this.cancelDaemonTimelineRequest(requestId);
+        const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+        if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
       }, timeoutMs);
       timer.unref?.();
 
@@ -14032,8 +17698,8 @@ export class WsBridge {
           });
           this.settlePendingHttpTimelineRequest(requestId, pending, () => reject(new Error(TIMELINE_REQUEST_ERROR_REASONS.REQUEST_CANCELED)));
           this.pruneCanceledTimelineDataPlaneJobs();
-          this.removeTimelineRequestGroupMember(requestId);
-          this.cancelDaemonTimelineRequest(requestId);
+          const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+          if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
         };
         params.abortSignal.addEventListener('abort', pending.abortHandler, { once: true });
       }
@@ -14050,7 +17716,7 @@ export class WsBridge {
         this.settlePendingHttpTimelineRequest(requestId, current, () => {
           reject(err instanceof Error ? err : new Error(String(err)));
         });
-        this.removeTimelineRequestGroupMember(requestId);
+        this.leaveTimelineRequestGroupMember(requestId);
       }
     });
   }
@@ -14075,14 +17741,25 @@ export class WsBridge {
       timeoutMs,
     }).then((response) => {
       const events = Array.isArray(response.events) ? response.events : [];
+      const provenanceUpdates: Array<{ eventId: string; excluded: boolean; ts: number }> = [];
       const rows = mergeRecentTextRows(
         events
           .filter((event): event is Record<string, unknown> => !!event && typeof event === 'object')
-          .map((event) => recentTextRowFromTimelineEvent(event))
+          .map((event) => {
+            if (isIncognitoSession(event.payload)) return null;
+            const row = recentTextRowFromTimelineEvent(event);
+            if (!row) return null;
+            const payload = event.payload as Record<string, unknown> | undefined;
+            const excluded = payload?.streaming === true || payload?.automation === true;
+            provenanceUpdates.push({ eventId: row.eventId, excluded, ts: row.ts });
+            return row;
+          })
           .filter((row): row is WatchRecentTextRow => row !== null),
       );
       if (rows.length > 0) {
         this.recentTextBySession.set(sessionName, rows);
+        provenanceUpdates.sort((a, b) => a.ts - b.ts);
+        this.syncLiveActivityExcludedRecentIdsForSession(sessionName, provenanceUpdates);
       }
       return rows.map((row) => ({ ...row }));
     }).catch(() => []).finally(() => {
@@ -14093,162 +17770,866 @@ export class WsBridge {
     return backfill;
   }
 
-  /**
-   * Register an in-flight preview HTTP relay and forward the response back as a
-   * ReadableStream. The pending entry IS the in-flight slot (run 8a975732-23a
-   * P0.4): callers MUST check `tryReservePreviewInflight(previewId)` BEFORE
-   * calling this (the proxy "decides to forward upstream" only after passing the
-   * concurrency floor). The slot is released on any terminal
-   * (complete/fail/abort/rejectAllPending) — all of which delete the pending
-   * entry.
-   *
-   * The stream uses an explicit unconsumed-byte counter (NOT desiredSize) so a
-   * streaming response with a slow consumer is deterministically closed once the
-   * server-side unconsumed buffer exceeds `MAX_PREVIEW_STREAM_BUFFER_BYTES`
-   * (P1.2). `previewId` lets cleanup×relay (P1.4) treat live relays as non-idle.
-   */
-  createPreviewRelay(
-    requestId: string,
-    previewId: string,
-    timeoutMs = PREVIEW_LIMITS.RESPONSE_START_TIMEOUT_MS,
-  ): {
-    start: Promise<PreviewStartPayload & { body: ReadableStream<Uint8Array> }>;
-    abort: (reason?: string) => void;
-  } {
-    if (!this.isDaemonConnected()) {
-      throw new Error(PREVIEW_ERROR.DAEMON_OFFLINE);
-    }
-
-    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
-    let resolveStart!: (payload: PreviewStartPayload & { body: ReadableStream<Uint8Array> }) => void;
-    let rejectStart!: (err: Error) => void;
-
-    const readable = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        controllerRef = controller;
-      },
-      pull: () => {
-        // Demand signal: the consumer read, freeing internal-queue room. Deliver
-        // from our external `pendingChunks` FIFO (decrementing unconsumedBytes 1:1
-        // as each chunk is handed off) — NOT a per-`pull` chunkSizes shift, which
-        // under-fires under backlog. See flushPreviewChunksToStream.
-        this.flushPreviewChunksToStream(requestId);
-      },
-      cancel: () => {
-        this.abortPreviewRequest(requestId, PREVIEW_ERROR.ABORTED, true);
-      },
-    });
-
-    const start = new Promise<PreviewStartPayload & { body: ReadableStream<Uint8Array> }>((resolve, reject) => {
-      resolveStart = resolve;
-      rejectStart = reject;
-    });
-
-    const timer = setTimeout(() => {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.TIMEOUT,
-        message: 'preview relay response start timeout',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.TIMEOUT,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.TIMEOUT });
-    }, timeoutMs);
-
-    this.pendingPreviewRequests.set(requestId, {
-      previewId,
-      readable,
-      controller: controllerRef,
-      started: false,
-      terminalOutcome: null,
-      responseBytes: 0,
-      streaming: false,
-      unconsumedBytes: 0,
-      pendingChunks: [],
-      timer,
-      timerMode: 'start',
-      resolveStart: (payload) => resolveStart({ ...payload, body: readable }),
-      rejectStart,
-    });
-
-    return {
-      start,
-      abort: (reason) => this.abortPreviewRequest(requestId, reason ?? PREVIEW_ERROR.ABORTED, true),
-    };
-  }
-
-  /**
-   * Deliver buffered chunks from the external `pendingChunks` FIFO into the
-   * ReadableStream, decrementing `unconsumedBytes` 1:1 as each chunk is handed
-   * off — the demand-driven replacement for the broken per-`pull` decrement
-   * (N1 / audit 394c114e-11f). Stops on backpressure (`desiredSize <= 0`) so at
-   * most ~1 chunk sits pre-buffered in the stream's internal queue (HWM=1).
-   * Re-invoked from both the stream's `pull` (a consumer read) and the daemon
-   * push path (to satisfy an already-parked read for the just-arrived chunk).
-   */
-  private flushPreviewChunksToStream(requestId: string): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || !pending.controller || pending.terminalOutcome) return;
-    while (pending.pendingChunks.length > 0) {
-      const desired = pending.controller.desiredSize;
-      if (desired !== null && desired <= 0) break; // internal queue full → wait for next pull
-      const chunk = pending.pendingChunks.shift()!;
-      pending.unconsumedBytes = Math.max(0, pending.unconsumedBytes - chunk.byteLength);
-      pending.controller.enqueue(chunk);
-    }
-  }
-
-  /**
-   * In-flight HTTP concurrency floor (run 8a975732-23a P0.4). Returns true if a
-   * new request for `previewId` is allowed to be forwarded upstream (both the
-   * per-preview and per-server in-flight ceilings have headroom). Pure read — it
-   * does NOT reserve; the reservation happens implicitly when `createPreviewRelay`
-   * adds the pending entry. Callers reject with
-   * `PREVIEW_INFLIGHT_REJECT_HTTP_STATUS` (503) + `PREVIEW_ERROR.INFLIGHT_LIMIT`
-   * when this returns false. WS tunnels are NOT counted here.
-   *
-   * In-flight invariant (run 8a975732-23a A28): EVERY terminal —
-   * `completePreviewRequest` / `failPreviewRequest` / `abortPreviewRequest` /
-   * `rejectAllPendingPreviewRequests` / `terminatePreviewRelaysForPreview` —
-   * deletes the pending entry, so this Map's membership is exact and no stale
-   * terminal entry can inflate the count (count → 0 once all settle).
-   */
-  canAcceptPreviewInflight(previewId: string): boolean {
-    if (this.pendingPreviewRequests.size >= PREVIEW_LIMITS.MAX_INFLIGHT_PREVIEW_HTTP_PER_SERVER) return false;
-    let perPreview = 0;
-    for (const pending of this.pendingPreviewRequests.values()) {
-      if (pending.previewId === previewId) perPreview += 1;
-    }
-    return perPreview < PREVIEW_LIMITS.MAX_INFLIGHT_PREVIEW_HTTP_PER_PREVIEW;
-  }
-
-  /**
-   * Whether `previewId` currently has any live relay — an in-flight HTTP request
-   * OR an active/pending WS tunnel. Used by registry cleanup to skip live
-   * previews (run 8a975732-23a P1.4.1).
-   */
-  hasActivePreviewRelay(previewId: string): boolean {
-    for (const pending of this.pendingPreviewRequests.values()) {
-      if (pending.previewId === previewId && !pending.terminalOutcome) return true;
-    }
-    for (const tunnel of this.previewWsTunnels.values()) {
-      if (tunnel.previewId === previewId) return true;
-    }
-    return false;
-  }
-
-  sendPreviewControl(message: Record<string, unknown>): void {
-    this.sendToDaemon(JSON.stringify(message));
-  }
-
   /** Current daemon connection generation (binds pending MACHINE_EXEC results). */
   daemonConnectionGeneration(): number {
     return this.daemonGeneration;
   }
 
-  sendPreviewRequestBodyChunk(requestId: string, payload: Uint8Array): void {
-    if (!this.daemonWs || !this.authenticated) throw new Error(PREVIEW_ERROR.DAEMON_OFFLINE);
-    this.daemonWs.send(packPreviewBinaryFrame(PREVIEW_BINARY_FRAME.REQUEST_BODY, requestId, payload));
+  // ── L4 TCP Tunnel Multiplexer ──────────────────────────────────────────────
+
+  private getTcpTunnelLimits(): TcpTunnelRuntimeLimits {
+    return {
+      maxTunnelsPerUser: this.tcpTunnelLimitsOverride?.maxTunnelsPerUser ?? TCP_TUNNEL_LIMITS.MAX_TUNNELS_PER_USER_PER_BRIDGE,
+      maxTunnelsPerBridge: this.tcpTunnelLimitsOverride?.maxTunnelsPerBridge ?? TCP_TUNNEL_LIMITS.MAX_TUNNELS_PER_BRIDGE,
+      idleTimeoutMs: this.tcpTunnelLimitsOverride?.idleTimeoutMs ?? TCP_TUNNEL_LIMITS.IDLE_TIMEOUT_MS,
+      maxLifetimeMs: this.tcpTunnelLimitsOverride?.maxLifetimeMs ?? TCP_TUNNEL_LIMITS.MAX_LIFETIME_MS,
+      bridgeWsHighWaterBytes: this.tcpTunnelLimitsOverride?.bridgeWsHighWaterBytes ?? TCP_TUNNEL_LIMITS.MAX_BRIDGE_WS_BUFFERED_BYTES,
+      bridgeWsHardCapBytes: this.tcpTunnelLimitsOverride?.bridgeWsHardCapBytes ?? TCP_TUNNEL_LIMITS.MAX_BRIDGE_WS_HARD_CAP_BYTES,
+      daemonAbortFlushTimeoutMs: this.tcpTunnelLimitsOverride?.daemonAbortFlushTimeoutMs ?? 150,
+    };
+  }
+
+  setTcpTunnelLimitsForTests(limits: Partial<TcpTunnelRuntimeLimits> | null): void {
+    this.tcpTunnelLimitsOverride = limits ? { ...limits } : null;
+  }
+
+  isControlledNode(): boolean {
+    return this.daemonNodeRole === NODE_ROLE.CONTROLLED;
+  }
+
+  getActiveTcpTunnelCountForUser(userId: string): number {
+    let count = 0;
+    for (const session of this.tcpTunnelSessions) {
+      if (!session.closed && session.userId === userId) count += 1;
+    }
+    return count;
+  }
+
+  hasTcpTunnelCapacity(userId: string): boolean {
+    const limits = this.getTcpTunnelLimits();
+    if (this.tcpTunnelSessions.size >= limits.maxTunnelsPerBridge) return false;
+    return this.getActiveTcpTunnelCountForUser(userId) < limits.maxTunnelsPerUser;
+  }
+
+  private allocateTcpTunnelStreamId(): number {
+    for (let attempts = 0; attempts < 1024; attempts++) {
+      const id = this.nextTcpTunnelStreamId;
+      this.nextTcpTunnelStreamId = this.nextTcpTunnelStreamId >= 0xffff_ffff ? 1 : this.nextTcpTunnelStreamId + 1;
+      if (id !== 0 && !this.tcpTunnelStreams.has(id)) return id;
+    }
+    return 0;
+  }
+
+  beginPendingTcpTunnelRegistration(
+    userId: string,
+    sessionEpoch: number,
+    companion?: CompanionProvenance,
+    targetIssuedAt?: number,
+  ): PendingTcpTunnelRegistration {
+    const pending: PendingTcpTunnelRegistration = {
+      userId,
+      sessionEpoch,
+      ...(companion ? { companion } : {}),
+      ...(targetIssuedAt !== undefined ? { targetIssuedAt } : {}),
+      revoked: false,
+      revokedHttpStatus: '401 Unauthorized',
+      revokedCloseCode: ACCOUNT_WS_CLOSE_CODE,
+      revokedReason: 'session_revoked',
+    };
+    this.pendingTcpTunnelRegistrations.add(pending);
+    return pending;
+  }
+
+  endPendingTcpTunnelRegistration(pending: PendingTcpTunnelRegistration): void {
+    if (this.pendingTcpTunnelRegistrations.delete(pending)) {
+      this.maybeCleanup();
+    }
+  }
+
+  hasPendingTcpTunnelRegistrations(): boolean {
+    return this.pendingTcpTunnelRegistrations.size > 0;
+  }
+
+  private revokePendingTcpTunnelRegistrations(
+    predicate: (pending: PendingTcpTunnelRegistration) => boolean,
+    httpStatus: PendingTcpTunnelRegistration['revokedHttpStatus'],
+    closeCode: number,
+    reason: string,
+    body?: string,
+  ): void {
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      if (pending.revoked || !predicate(pending)) continue;
+      pending.revoked = true;
+      pending.revokedHttpStatus = httpStatus;
+      pending.revokedCloseCode = closeCode;
+      pending.revokedReason = reason;
+      if (body !== undefined) pending.revokedBody = body;
+    }
+  }
+
+  private getEffectiveTcpFrameBudget(limits: TcpTunnelRuntimeLimits, priority: TcpTunnelFramePriority): number {
+    if (priority === 'close') return limits.bridgeWsHardCapBytes;
+    const headroom = Math.min(TCP_TUNNEL_LIMITS.CLOSE_HEADROOM_BYTES, Math.floor(limits.bridgeWsHardCapBytes / 4));
+    return Math.max(0, limits.bridgeWsHardCapBytes - headroom);
+  }
+
+  private sendClientTcpFrame(
+    session: TcpTunnelSessionState,
+    frame: Uint8Array,
+    priority: TcpTunnelFramePriority = 'normal',
+  ): boolean {
+    if (session.ws.readyState !== WebSocket.OPEN) return false;
+    const limits = this.getTcpTunnelLimits();
+    const buffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
+    const budget = this.getEffectiveTcpFrameBudget(limits, priority);
+    if (buffered + frame.byteLength > budget) {
+      if (!session.closed) {
+        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+      }
+      return false;
+    }
+    try {
+      session.ws.send(frame);
+      return true;
+    } catch {
+      this.cleanupTcpTunnelSession(session);
+      return false;
+    }
+  }
+
+  private trySendDaemonTcpFrameBudgeted(
+    session: TcpTunnelSessionState | null,
+    frame: Uint8Array,
+    priority: TcpTunnelFramePriority = 'normal',
+    expectedGeneration?: number,
+  ): 'sent' | 'saturated' | 'send_failed' | 'offline' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      return 'offline';
+    }
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
+      return 'offline';
+    }
+    const limits = this.getTcpTunnelLimits();
+    const daemonBuffered = typeof this.daemonWs.bufferedAmount === 'number' ? this.daemonWs.bufferedAmount : 0;
+    const budget = this.getEffectiveTcpFrameBudget(limits, priority);
+    if (daemonBuffered + frame.byteLength > budget) {
+      if (session && !session.closed) {
+        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+      }
+      return 'saturated';
+    }
+    if (
+      session
+      && !session.closed
+      && priority === 'normal'
+      && daemonBuffered >= limits.bridgeWsHighWaterBytes
+      && !session.pausedUplink
+      && typeof (session.ws as { pause?: () => void }).pause === 'function'
+    ) {
+      session.pausedUplink = true;
+      try {
+        (session.ws as { pause?: () => void }).pause?.();
+      } catch {
+        // ignore
+      }
+      this.scheduleTcpTunnelUplinkResume(session);
+    }
+    try {
+      this.daemonWs.send(frame);
+      return 'sent';
+    } catch (err) {
+      logger.warn({ serverId: this.serverId, err }, 'Failed to send daemon tcp-tunnel frame');
+      return 'send_failed';
+    }
+  }
+
+  private clearPendingDaemonAbortTimer(): void {
+    if (this.pendingDaemonAbortTimer) {
+      clearTimeout(this.pendingDaemonAbortTimer);
+      this.pendingDaemonAbortTimer = null;
+    }
+  }
+
+  private clearPendingDaemonTunnelAbortsForGeneration(generation?: number): void {
+    this.clearPendingDaemonAbortTimer();
+    for (const [streamId, stream] of [...this.tcpTunnelStreams]) {
+      if (stream.pendingAbort && (generation === undefined || stream.session.daemonGeneration === generation)) {
+        this.tcpTunnelStreams.delete(streamId);
+      }
+    }
+    if (!this.disposed) {
+      this.maybeCleanup();
+    }
+  }
+
+  private schedulePendingDaemonAbortFlush(): void {
+    if (this.pendingDaemonAbortTimer) return;
+    let minDelay = 10;
+    const now = Date.now();
+    for (const stream of this.tcpTunnelStreams.values()) {
+      if (!stream.pendingAbort || stream.pendingAbortDeadlineAt === undefined) continue;
+      minDelay = Math.min(minDelay, Math.max(1, stream.pendingAbortDeadlineAt - now));
+    }
+    const timer = setTimeout(() => {
+      this.pendingDaemonAbortTimer = null;
+      this.flushPendingDaemonTunnelAborts();
+    }, minDelay);
+    timer.unref?.();
+    this.pendingDaemonAbortTimer = timer;
+  }
+
+  private flushPendingDaemonTunnelAborts(): void {
+    this.clearPendingDaemonAbortTimer();
+    const now = Date.now();
+    let hasRemaining = false;
+    for (const [streamId, stream] of [...this.tcpTunnelStreams]) {
+      if (!stream.pendingAbort) continue;
+      const gen = stream.session.daemonGeneration;
+      if (!this.isDaemonConnected() || gen !== this.daemonGeneration || this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        this.tcpTunnelStreams.delete(streamId);
+        continue;
+      }
+      const res = this.trySendDaemonTcpFrameBudgeted(
+        null,
+        packDaemonTcpTunnelCloseAbortFrame(streamId),
+        'close',
+        gen,
+      );
+      if (res === 'sent' || res === 'offline') {
+        this.tcpTunnelStreams.delete(streamId);
+        continue;
+      }
+      if (res === 'send_failed' || now >= (stream.pendingAbortDeadlineAt ?? 0)) {
+        this.kickDaemon({
+          code: 1001,
+          reason: res === 'send_failed' ? 'tunnel_abort_send_failed' : 'tunnel_abort_backpressure',
+          terminate: true,
+        });
+        return;
+      }
+      hasRemaining = true;
+    }
+    if (hasRemaining) {
+      this.schedulePendingDaemonAbortFlush();
+    } else {
+      this.maybeCleanup();
+    }
+  }
+
+  private abortOrDeferDaemonStream(stream: TcpTunnelStreamState, session: TcpTunnelSessionState): void {
+    if (session.connToStream.get(stream.connId) === stream.streamId) {
+      session.connToStream.delete(stream.connId);
+    }
+    session.drainingStreams.delete(stream.streamId);
+    const canNotifyDaemon =
+      this.isDaemonConnected()
+      && session.daemonGeneration === this.daemonGeneration
+      && this.daemonNodeRole !== NODE_ROLE.CONTROLLED;
+    if (!canNotifyDaemon) {
+      this.tcpTunnelStreams.delete(stream.streamId);
+      return;
+    }
+    const res = this.trySendDaemonTcpFrameBudgeted(
+      null,
+      packDaemonTcpTunnelCloseAbortFrame(stream.streamId),
+      'close',
+      session.daemonGeneration,
+    );
+    if (res === 'sent' || res === 'offline') {
+      this.tcpTunnelStreams.delete(stream.streamId);
+      return;
+    }
+    if (res === 'send_failed') {
+      this.tcpTunnelStreams.delete(stream.streamId);
+      this.kickDaemon({ code: 1001, reason: 'tunnel_abort_send_failed', terminate: true });
+      return;
+    }
+    // Queue saturated: preserve termination ownership on the exact stream until ABORT sends or daemon generation is closed.
+    stream.pendingAbort = true;
+    stream.finCompleted = true;
+    if (stream.pendingAbortDeadlineAt === undefined) {
+      stream.pendingAbortDeadlineAt = Date.now() + this.getTcpTunnelLimits().daemonAbortFlushTimeoutMs;
+    }
+    this.tcpTunnelStreams.set(stream.streamId, stream);
+    this.schedulePendingDaemonAbortFlush();
+  }
+
+  private moveStreamToDraining(stream: TcpTunnelStreamState): void {
+    if (stream.finCompleted) return;
+    stream.finCompleted = true;
+    if (stream.session.connToStream.get(stream.connId) === stream.streamId) {
+      stream.session.connToStream.delete(stream.connId);
+    }
+    stream.session.drainingStreams.add(stream.streamId);
+  }
+
+  private releaseStreamCompletely(stream: TcpTunnelStreamState): void {
+    if (stream.session.connToStream.get(stream.connId) === stream.streamId) {
+      stream.session.connToStream.delete(stream.connId);
+    }
+    stream.session.drainingStreams.delete(stream.streamId);
+    this.tcpTunnelStreams.delete(stream.streamId);
+  }
+
+  private armTcpTunnelSessionExpiryTimer(session: TcpTunnelSessionState): void {
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = null;
+    }
+    if (session.closed) return;
+    const limits = this.getTcpTunnelLimits();
+    const now = Date.now();
+    const idleDeadline = session.lastActivityAt + limits.idleTimeoutMs;
+    const lifeDeadline = session.createdAt + limits.maxLifetimeMs;
+    const nextDeadline = Math.min(idleDeadline, lifeDeadline);
+    const delayMs = Math.max(1, nextDeadline - now);
+    const reason = lifeDeadline <= idleDeadline ? 'tunnel_max_lifetime' : 'tunnel_idle_timeout';
+    const timer = setTimeout(() => {
+      session.expiryTimer = null;
+      if (session.closed) return;
+      const current = Date.now();
+      const latestLimits = this.getTcpTunnelLimits();
+      if (current - session.createdAt >= latestLimits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        return;
+      }
+      if (current - session.lastActivityAt >= latestLimits.idleTimeoutMs) {
+        this.closeTcpTunnelSession(session, 1000, reason);
+        return;
+      }
+      this.armTcpTunnelSessionExpiryTimer(session);
+    }, delayMs);
+    timer.unref?.();
+    session.expiryTimer = timer;
+  }
+
+  private scheduleTcpTunnelUplinkResume(session: TcpTunnelSessionState): void {
+    if (session.closed || session.uplinkDrainTimer) return;
+    const timer = setTimeout(() => {
+      session.uplinkDrainTimer = null;
+      if (session.closed) return;
+      const limits = this.getTcpTunnelLimits();
+      const resumeAt = Math.floor(limits.bridgeWsHighWaterBytes / 2);
+      const daemonBuffered = this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number'
+        ? this.daemonWs.bufferedAmount
+        : 0;
+      if (daemonBuffered < resumeAt) {
+        session.pausedUplink = false;
+        try {
+          (session.ws as { resume?: () => void }).resume?.();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.scheduleTcpTunnelUplinkResume(session);
+    }, 20);
+    timer.unref?.();
+    session.uplinkDrainTimer = timer;
+  }
+
+  private isSessionActiveForCurrentDaemon(session: TcpTunnelSessionState): boolean {
+    return (
+      !session.closed
+      && this.tcpTunnelSessions.has(session)
+      && session.ws.readyState === WebSocket.OPEN
+      && this.isDaemonConnected()
+      && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      && session.daemonGeneration === this.daemonGeneration
+    );
+  }
+
+  registerTcpTunnelSession(
+    ws: WebSocket,
+    userId: string,
+    port: number,
+    sessionEpoch: number,
+    db?: Database,
+    pendingRegistration?: PendingTcpTunnelRegistration,
+    companion?: CompanionProvenance,
+    targetIssuedAt?: number,
+  ): void {
+    if (db && !this.db) this.db = db;
+    if (pendingRegistration?.revoked) {
+      try { ws.close(pendingRegistration.revokedCloseCode, pendingRegistration.revokedReason); } catch { /* ignore */ }
+      return;
+    }
+    if (!this.isDaemonConnected()) {
+      try { ws.close(1001, 'daemon_disconnected'); } catch { /* ignore */ }
+      return;
+    }
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      try { ws.close(1008, 'controlled_node_denied'); } catch { /* ignore */ }
+      return;
+    }
+    if (!this.hasTcpTunnelCapacity(userId)) {
+      try { ws.close(1008, 'tunnel_limit_exceeded'); } catch { /* ignore */ }
+      return;
+    }
+
+    const effectiveCompanion = companion ?? pendingRegistration?.companion;
+    const effectiveTargetIssuedAt = targetIssuedAt ?? pendingRegistration?.targetIssuedAt;
+    const now = Date.now();
+    const session: TcpTunnelSessionState = {
+      ws,
+      userId,
+      port,
+      sessionEpoch,
+      ...(effectiveCompanion ? { companion: effectiveCompanion } : {}),
+      ...(effectiveTargetIssuedAt !== undefined ? { targetIssuedAt: effectiveTargetIssuedAt } : {}),
+      daemonGeneration: this.daemonGeneration,
+      createdAt: now,
+      lastActivityAt: now,
+      closed: false,
+      pausedUplink: false,
+      uplinkDrainTimer: null,
+      expiryTimer: null,
+      connToStream: new Map(),
+      drainingStreams: new Set(),
+    };
+    this.tcpTunnelSessions.add(session);
+    this.armTcpTunnelSessionExpiryTimer(session);
+
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (session.closed || !this.tcpTunnelSessions.has(session) || session.ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (!this.isDaemonConnected() || session.daemonGeneration !== this.daemonGeneration) {
+        this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+        return;
+      }
+      if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        this.closeTcpTunnelSession(session, 1008, 'controlled_node_denied');
+        return;
+      }
+
+      const limits = this.getTcpTunnelLimits();
+      const msgNow = Date.now();
+      if (msgNow - session.createdAt >= limits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        return;
+      }
+      session.lastActivityAt = msgNow;
+      if (!session.expiryTimer) {
+        this.armTcpTunnelSessionExpiryTimer(session);
+      }
+
+      if (!isBinary) {
+        this.closeTcpTunnelSession(session, 1008, 'binary_required');
+        return;
+      }
+      const raw = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
+      const parsed = parseClientTcpTunnelFrame(raw);
+      if (!parsed) {
+        this.closeTcpTunnelSession(session, 1008, 'invalid_tunnel_frame');
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.PING) {
+        this.sendClientTcpFrame(session, packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), 'normal');
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.PONG) {
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.OPENED) {
+        this.closeTcpTunnelSession(session, 1008, 'invalid_tunnel_op');
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.OPEN) {
+        if (!this.isSessionActiveForCurrentDaemon(session)) {
+          this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+          return;
+        }
+        if (session.connToStream.has(parsed.connId)) {
+          return;
+        }
+        if (
+          (session.connToStream.size + session.drainingStreams.size) >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION
+          || this.tcpTunnelStreams.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_BRIDGE
+        ) {
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(parsed.connId), 'close');
+          return;
+        }
+        const streamId = this.allocateTcpTunnelStreamId();
+        if (streamId === 0) {
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(parsed.connId), 'close');
+          return;
+        }
+        session.connToStream.set(parsed.connId, streamId);
+        this.tcpTunnelStreams.set(streamId, {
+          streamId,
+          connId: parsed.connId,
+          session,
+          clientFin: false,
+          daemonFin: false,
+          finCompleted: false,
+        });
+        const openSend = this.trySendDaemonTcpFrameBudgeted(
+          session,
+          packDaemonTcpTunnelOpenFrame(streamId, session.port),
+          'normal',
+          session.daemonGeneration,
+        );
+        if (openSend !== 'sent') {
+          if (session.connToStream.get(parsed.connId) === streamId) {
+            session.connToStream.delete(parsed.connId);
+          }
+          this.tcpTunnelStreams.delete(streamId);
+          if (openSend === 'send_failed') {
+            this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
+          } else if (!session.closed) {
+            this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+          }
+        }
+        return;
+      }
+
+      const streamId = session.connToStream.get(parsed.connId);
+      if (streamId === undefined) return;
+      const stream = this.tcpTunnelStreams.get(streamId);
+      if (!stream || stream.finCompleted || stream.pendingAbort) return;
+
+      if (parsed.op === TCP_TUNNEL_OP.DATA) {
+        if (stream.clientFin) return;
+        const daemonFrame = packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload);
+        const dataSend = this.trySendDaemonTcpFrameBudgeted(session, daemonFrame, 'normal', session.daemonGeneration);
+        if (dataSend === 'send_failed') {
+          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
+        }
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
+        if (isTcpTunnelAbortClose(parsed.payload)) {
+          this.abortOrDeferDaemonStream(stream, session);
+          return;
+        }
+        if (stream.clientFin) return;
+        stream.clientFin = true;
+        const finSend = this.trySendDaemonTcpFrameBudgeted(
+          session,
+          packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE),
+          'close',
+          session.daemonGeneration,
+        );
+        if (finSend === 'send_failed') {
+          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
+          return;
+        }
+        if (finSend === 'saturated') {
+          if (!session.closed) {
+            this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+          }
+          return;
+        }
+        if (stream.daemonFin) {
+          this.moveStreamToDraining(stream);
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      this.cleanupTcpTunnelSession(session);
+    });
+
+    ws.on('error', () => {
+      this.cleanupTcpTunnelSession(session);
+    });
+  }
+
+  private handleDaemonTcpTunnelFrame(data: Buffer): void {
+    const parsed = parseDaemonTcpTunnelFrame(data);
+    if (!parsed) return;
+    if (parsed.op === TCP_TUNNEL_OP.PING) {
+      const pongSend = this.trySendDaemonTcpFrameBudgeted(null, packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), 'normal', this.daemonGeneration);
+      if (pongSend === 'send_failed') {
+        this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
+      }
+      return;
+    }
+    if (parsed.op === TCP_TUNNEL_OP.PONG || parsed.op === TCP_TUNNEL_OP.OPEN) {
+      return;
+    }
+
+    const stream = this.tcpTunnelStreams.get(parsed.streamId);
+    if (!stream) return;
+    const session = stream.session;
+    if (stream.pendingAbort) {
+      if (parsed.op === TCP_TUNNEL_OP.CLOSE && (isTcpTunnelAbortClose(parsed.payload) || isTcpTunnelDrainedClose(parsed.payload))) {
+        this.releaseStreamCompletely(stream);
+        this.maybeCleanup();
+      } else {
+        this.flushPendingDaemonTunnelAborts();
+      }
+      return;
+    }
+    if (!this.isSessionActiveForCurrentDaemon(session)) {
+      return;
+    }
+
+    const limits = this.getTcpTunnelLimits();
+    const now = Date.now();
+    if (now - session.createdAt >= limits.maxLifetimeMs) {
+      this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+      return;
+    }
+    session.lastActivityAt = now;
+    if (!session.expiryTimer) {
+      this.armTcpTunnelSessionExpiryTimer(session);
+    }
+
+    if (parsed.op === TCP_TUNNEL_OP.OPENED) {
+      if (stream.finCompleted) return;
+      this.sendClientTcpFrame(session, packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.OPENED), 'normal');
+      return;
+    }
+
+    if (parsed.op === TCP_TUNNEL_OP.DATA) {
+      if (stream.daemonFin || stream.finCompleted) return;
+      const clientFrame = packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload);
+      this.sendClientTcpFrame(session, clientFrame, 'normal');
+      return;
+    }
+
+    if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
+      const isAbort = isTcpTunnelAbortClose(parsed.payload);
+      const isDrained = isTcpTunnelDrainedClose(parsed.payload);
+      if (isAbort) {
+        const wasFinCompleted = stream.finCompleted;
+        this.releaseStreamCompletely(stream);
+        if (!wasFinCompleted) {
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(stream.connId), 'close');
+        }
+        return;
+      }
+      if (isDrained) {
+        this.releaseStreamCompletely(stream);
+        return;
+      }
+      if (stream.daemonFin || stream.finCompleted) return;
+      stream.daemonFin = true;
+      if (stream.clientFin) {
+        this.moveStreamToDraining(stream);
+      }
+      this.sendClientTcpFrame(session, packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE), 'close');
+    }
+  }
+
+  private cleanupTcpTunnelSession(session: TcpTunnelSessionState): void {
+    const wasRegistered = this.tcpTunnelSessions.delete(session);
+    if (session.closed && !wasRegistered) return;
+    session.closed = true;
+    if (session.uplinkDrainTimer) {
+      clearTimeout(session.uplinkDrainTimer);
+      session.uplinkDrainTimer = null;
+    }
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = null;
+    }
+    if (session.pausedUplink) {
+      session.pausedUplink = false;
+      try {
+        (session.ws as { resume?: () => void }).resume?.();
+      } catch {
+        // ignore
+      }
+    }
+    const activeAndDraining = new Set<number>([
+      ...session.connToStream.values(),
+      ...session.drainingStreams,
+    ]);
+    for (const streamId of activeAndDraining) {
+      const stream = this.tcpTunnelStreams.get(streamId);
+      if (stream) {
+        this.abortOrDeferDaemonStream(stream, session);
+      }
+    }
+    session.connToStream.clear();
+    session.drainingStreams.clear();
+    this.maybeCleanup();
+  }
+
+  private closeTcpTunnelSession(session: TcpTunnelSessionState, code: number, reason: string): void {
+    this.cleanupTcpTunnelSession(session);
+    try {
+      session.ws.close(code, reason);
+    } catch {
+      // ignore already closed
+    }
+  }
+
+  private closeAllTcpTunnels(code: number, reason: string): void {
+    this.revokePendingTcpTunnelRegistrations(
+      () => true,
+      code === 1008 ? '403 Forbidden' : '503 Service Unavailable',
+      code,
+      reason,
+    );
+    for (const session of [...this.tcpTunnelSessions]) {
+      this.closeTcpTunnelSession(session, code, reason);
+    }
+  }
+
+  async revalidateTcpTunnelSessions(userId?: string, dbOverride?: Database): Promise<number> {
+    const activeDb = dbOverride ?? this.db;
+    if (!activeDb) return 0;
+    const candidates = [...this.tcpTunnelSessions].filter((s) => !s.closed && (!userId || s.userId === userId));
+    const pendingCandidates = [...this.pendingTcpTunnelRegistrations].filter((p) => !p.revoked && (!userId || p.userId === userId));
+    if (candidates.length === 0 && pendingCandidates.length === 0) return 0;
+
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      this.revokePendingTcpTunnelRegistrations(
+        (p) => !userId || p.userId === userId,
+        '403 Forbidden',
+        1008,
+        'controlled_node_denied',
+      );
+      for (const session of candidates) {
+        this.closeTcpTunnelSession(session, 1008, 'controlled_node_denied');
+      }
+      return candidates.length;
+    }
+
+    let closedCount = 0;
+    const uniqueUsers = [...new Set([...candidates.map((s) => s.userId), ...pendingCandidates.map((p) => p.userId)])];
+    for (const uid of uniqueUsers) {
+      const survivingPendingCompanions: PendingTcpTunnelRegistration[] = [];
+      const survivingSessionCompanions: TcpTunnelSessionState[] = [];
+      try {
+        const userAccess = await loadUserAccess(activeDb, uid);
+        const decision = evaluateUserAccess(userAccess);
+        const tunnelAccess = await resolveStandardServerTunnelAccess(activeDb, {
+          serverId: this.serverId,
+          userId: uid,
+        });
+        for (const pending of pendingCandidates) {
+          if (pending.userId !== uid || pending.revoked) continue;
+          if (!decision.ok) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '401 Unauthorized';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = decision.code;
+          } else if (userAccess?.passwordMustChange) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED;
+            pending.revokedBody = JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+          } else if (userAccess && userAccess.sessionsValidAfter > pending.sessionEpoch) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '401 Unauthorized';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = 'session_revoked';
+          } else if (!tunnelAccess.ok) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = 1008;
+            pending.revokedReason = 'access_revoked';
+          } else if (pending.companion) {
+            survivingPendingCompanions.push(pending);
+          }
+        }
+        for (const session of candidates) {
+          if (session.userId !== uid || session.closed) continue;
+          if (!decision.ok) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, decision.code);
+          } else if (userAccess?.passwordMustChange) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+          } else if (userAccess && userAccess.sessionsValidAfter > session.sessionEpoch) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, 'session_revoked');
+          } else if (!tunnelAccess.ok) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, 1008, 'access_revoked');
+          } else if (session.companion) {
+            survivingSessionCompanions.push(session);
+          }
+        }
+      } catch {
+        for (const pending of pendingCandidates) {
+          if (pending.userId === uid && !pending.revoked) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = 1008;
+            pending.revokedReason = 'revalidation_failed';
+          }
+        }
+        for (const session of candidates) {
+          if (session.userId === uid && !session.closed) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, 1008, 'revalidation_failed');
+          }
+        }
+        continue;
+      }
+
+      if (survivingPendingCompanions.length === 0 && survivingSessionCompanions.length === 0) {
+        continue;
+      }
+
+      // Companion-specific authorization checks run isolated per credential so an unexpected error on one
+      // companion provenance fails closed only for that derived connection and never collateralizes native
+      // user tunnels or unrelated companion parents.
+      const companionVerdictCache = new Map<string, Promise<boolean>>();
+      const checkCompanionAllowed = (companion: CompanionProvenance, targetIssuedAt?: number): Promise<boolean> => {
+        const key = [
+          companion.parentUserId,
+          companion.source,
+          companion.slotFamilyHash ?? '',
+          companion.parentIat ?? '',
+          targetIssuedAt ?? '',
+        ].join('\0');
+        let cached = companionVerdictCache.get(key);
+        if (!cached) {
+          cached = tryVerifyCompanionAuthorization(activeDb, {
+            targetUserId: uid,
+            ...companion,
+            ...(targetIssuedAt !== undefined ? { targetIat: targetIssuedAt } : {}),
+          }).then((res) => res.ok);
+          companionVerdictCache.set(key, cached);
+        }
+        return cached;
+      };
+
+      for (const pending of survivingPendingCompanions) {
+        if (pending.revoked || !pending.companion) continue;
+        const allowed = await checkCompanionAllowed(pending.companion, pending.targetIssuedAt);
+        if (!allowed && !pending.revoked) {
+          pending.revoked = true;
+          pending.revokedHttpStatus = '403 Forbidden';
+          pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+          pending.revokedReason = COMPANION_REVOKED_WS_REASON;
+        }
+      }
+      for (const session of survivingSessionCompanions) {
+        if (session.closed || !session.companion) continue;
+        const allowed = await checkCompanionAllowed(session.companion, session.targetIssuedAt);
+        if (!allowed && !session.closed) {
+          closedCount += 1;
+          this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON);
+        }
+      }
+    }
+    return closedCount;
+  }
+
+  getActiveTcpTunnelSessionCount(): number {
+    return this.tcpTunnelSessions.size;
+  }
+
+  getActiveTcpTunnelStreamCount(): number {
+    return this.tcpTunnelStreams.size;
   }
 
   // ── File transfer correlation ──────────────────────────────────────────────
@@ -14256,6 +18637,59 @@ export class WsBridge {
   /** Returns true if the daemon WebSocket is connected and authenticated. */
   isDaemonConnected(): boolean {
     return !!(this.daemonWs && this.authenticated);
+  }
+
+  /** Returns true when the connected daemon reported IMCODES_TASK_PAIR_ENGINE=legacy. */
+  isTaskPairEngineEnvDisabled(): boolean {
+    return this.taskPairEngineEnvDisabled;
+  }
+
+  /**
+   * Close a live daemon WebSocket cleanly with 1012 (pod_rebalance) so the
+   * daemon reconnects through ingress to its current consistent-hash pod.
+   * Returns true if a sufficiently aged daemon connection was closed.
+   */
+  rebalanceDaemonConnection(
+    minConnectionAgeMs = 5_000,
+    requesterPodId?: string,
+    now = Date.now(),
+  ): boolean {
+    const ws = this.daemonWs;
+    if (!ws || !this.authenticated || this.daemonAuthenticatedAt <= 0) {
+      return false;
+    }
+    const ageMs = now - this.daemonAuthenticatedAt;
+    if (ageMs < minConnectionAgeMs) {
+      return false;
+    }
+    logger.info(
+      {
+        serverId: this.serverId,
+        podId: getPodIdentity(),
+        requesterPodId: requesterPodId ?? null,
+        connectionAgeMs: ageMs,
+        closeCode: DAEMON_REBALANCE_WS_CLOSE_CODE,
+        closeReason: DAEMON_REBALANCE_WS_CLOSE_REASON,
+      },
+      'Closing daemon WS for pod rebalance',
+    );
+    try {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        this.rebalanceClosedWs.add(ws);
+        ws.close(DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON);
+        return true;
+      }
+    } catch (err) {
+      this.rebalanceClosedWs.delete(ws);
+      logger.warn({ serverId: this.serverId, err }, 'Failed closing daemon WS during rebalance');
+    }
+    return false;
+  }
+
+  /** Returns latest known heartbeat timestamp for an active daemon connection. */
+  getLastHeartbeatAt(): number {
+    if (!this.isDaemonConnected()) return 0;
+    return Math.max(this.lastHeartbeatReceivedAt, this.lastHeartbeatDbWriteAt);
   }
 
   private isRemoteDesktopGuestOutboxTargetAvailable(): boolean {
@@ -14387,7 +18821,18 @@ export class WsBridge {
    * correlated reply. Rejects with 'daemon_offline' when the WS is not
    * authenticated, 'timeout' on slow daemons.
    */
-  sendMemorySourcesRequest(requestId: string, projectionId: string, expectedProjectId: string, timeoutMs: number): Promise<Record<string, unknown>> {
+  sendMemorySourcesRequest(
+    requestId: string,
+    projectionId: string,
+    expectedProjectId: string,
+    timeoutMs: number,
+    expectedMeta?: {
+      expectedScope?: string | null;
+      expectedUserId?: string | null;
+      expectedEnterpriseId?: string | null;
+      expectedWorkspaceId?: string | null;
+    },
+  ): Promise<Record<string, unknown>> {
     if (!this.isDaemonConnected()) {
       return Promise.reject(new Error('daemon_offline'));
     }
@@ -14401,6 +18846,10 @@ export class WsBridge {
         // also tell it our expected serverId so its log can flag mis-
         // routing when present.
         expectedServerId: this.serverId,
+        ...(expectedMeta?.expectedScope ? { expectedScope: expectedMeta.expectedScope } : {}),
+        ...(expectedMeta?.expectedUserId ? { expectedUserId: expectedMeta.expectedUserId } : {}),
+        ...(expectedMeta?.expectedEnterpriseId ? { expectedEnterpriseId: expectedMeta.expectedEnterpriseId } : {}),
+        ...(expectedMeta?.expectedWorkspaceId ? { expectedWorkspaceId: expectedMeta.expectedWorkspaceId } : {}),
       }));
     });
   }
@@ -14418,6 +18867,210 @@ export class WsBridge {
     });
   }
 
+  private runSerializedSessionDbMutation<T>(sessionName: string, fn: () => Promise<T>): Promise<T> {
+    const key = sessionName || '__global__';
+    const prev = this.sessionDbMutationChains.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    const tail = run.then(() => undefined, () => undefined);
+    this.sessionDbMutationChains.set(key, tail);
+    void tail.finally(() => {
+      if (this.sessionDbMutationChains.get(key) === tail) {
+        this.sessionDbMutationChains.delete(key);
+      }
+    });
+    return run;
+  }
+
+  private runSerializedMultiSessionDbMutation<T>(sessionNames: string[], fn: () => Promise<T>): Promise<T> {
+    const uniqueSorted = [...new Set(sessionNames.filter(Boolean))].sort();
+    if (uniqueSorted.length === 0) return fn();
+    const prevs = uniqueSorted.map((key) => this.sessionDbMutationChains.get(key) ?? Promise.resolve());
+    const run = Promise.all(prevs.map((prev) => prev.catch(() => undefined))).then(() => fn());
+    const tail = run.then(() => undefined, () => undefined);
+    for (const key of uniqueSorted) {
+      this.sessionDbMutationChains.set(key, tail);
+    }
+    void tail.finally(() => {
+      for (const key of uniqueSorted) {
+        if (this.sessionDbMutationChains.get(key) === tail) {
+          this.sessionDbMutationChains.delete(key);
+        }
+      }
+    });
+    return run;
+  }
+
+  private isSupersededSubSessionSync(sessionName: string, msg: Record<string, unknown>): boolean {
+    const runtimeEpoch = typeof msg.runtimeEpoch === 'string' ? msg.runtimeEpoch : '';
+    if (!runtimeEpoch) {
+      // If a modern restart already committed on this session with a known runtimeEpoch,
+      // reject any subsequent sync that lacks runtimeEpoch (pre-epoch / deferred snapshot).
+      return (this.committedSessionRestartEpochs.get(sessionName) ?? 0) > 0
+        && this.lastObservedSubSessionRuntimeEpoch.has(sessionName);
+    }
+    return this.supersededSubSessionRuntimeEpochs.get(sessionName)?.has(runtimeEpoch) === true;
+  }
+
+  private parseAppliedRestartState(raw: unknown): AppliedSessionRestartState | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.agentType !== 'string' || !obj.agentType.trim()) return null;
+    const strOrNull = (val: unknown): string | null =>
+      (typeof val === 'string' && val.length > 0 ? val : null);
+    const recOrNull = (val: unknown): Record<string, unknown> | null =>
+      (val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null);
+    return {
+      agentType: obj.agentType.trim(),
+      ccPreset: strOrNull(obj.ccPreset),
+      requestedModel: strOrNull(obj.requestedModel),
+      activeModel: strOrNull(obj.activeModel),
+      modelDisplay: strOrNull(obj.modelDisplay),
+      runtimeType: strOrNull(obj.runtimeType),
+      providerId: strOrNull(obj.providerId),
+      cwd: strOrNull(obj.cwd),
+      label: strOrNull(obj.label),
+      description: strOrNull(obj.description),
+      effort: strOrNull(obj.effort),
+      transportConfig: recOrNull(obj.transportConfig),
+      runtimeEpoch: strOrNull(obj.runtimeEpoch),
+    };
+  }
+
+  private markRuntimeEpochSuperseded(sessionName: string, epoch: string | null | undefined, currentEpoch: string | null | undefined): void {
+    if (!epoch || epoch === currentEpoch) return;
+    let set = this.supersededSubSessionRuntimeEpochs.get(sessionName);
+    if (!set) {
+      set = new Set<string>();
+      this.supersededSubSessionRuntimeEpochs.set(sessionName, set);
+    }
+    set.add(epoch);
+    if (set.size > 20) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }
+
+  private async commitAuthoritativeRestart(
+    sessionName: string,
+    restartEpoch: number,
+    applied: AppliedSessionRestartState | null,
+    persistApplied?: (applied: AppliedSessionRestartState) => Promise<void>,
+    previousRuntimeEpoch?: string | null,
+  ): Promise<'committed' | 'superseded'> {
+    return this.runSerializedSessionDbMutation(sessionName, async () => {
+      const lastCommittedEpoch = sessionName
+        ? (this.committedSessionRestartEpochs.get(sessionName) ?? 0)
+        : 0;
+      if (sessionName && restartEpoch <= lastCommittedEpoch) {
+        return 'superseded';
+      }
+      if (applied && persistApplied) {
+        await persistApplied(applied);
+      }
+      if (sessionName) {
+        this.committedSessionRestartEpochs.set(sessionName, restartEpoch);
+        const currentEpoch = applied?.runtimeEpoch ?? null;
+        if (previousRuntimeEpoch) {
+          this.markRuntimeEpochSuperseded(sessionName, previousRuntimeEpoch, currentEpoch);
+        }
+        if (currentEpoch) {
+          const prevEpoch = this.lastObservedSubSessionRuntimeEpoch.get(sessionName);
+          this.markRuntimeEpochSuperseded(sessionName, prevEpoch, currentEpoch);
+          this.lastObservedSubSessionRuntimeEpoch.set(sessionName, currentEpoch);
+        }
+        if (applied) {
+          this.setCachedSessionAgentType(sessionName, applied.agentType);
+        }
+      }
+      return 'committed';
+    });
+  }
+
+  /**
+   * Relay `session.restart` or `subsession.restart` and await daemon confirmation
+   * when the connected daemon advertises `supportsSessionRestartResponse`.
+   * Falls back to fire-and-forget `sendToDaemon` for older daemons (version skew).
+   */
+  async sendSessionRestartCommand(
+    frame: Record<string, unknown>,
+    options?: {
+      timeoutMs?: number;
+      persistApplied?: (applied: AppliedSessionRestartState) => Promise<void>;
+    },
+  ): Promise<SessionRestartRelayResult> {
+    if (!this.daemonSupportsRestartResponse) {
+      this.sendToDaemon(JSON.stringify(frame));
+      return { status: 'legacy_sent' };
+    }
+    const sessionName = typeof frame.sessionName === 'string' ? frame.sessionName : '';
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_SESSION_RESTART_TIMEOUT_MS;
+    const requestId = randomUUID();
+    const restartEpoch = (this.sessionRestartEpochs.get(sessionName) ?? 0) + 1;
+    if (sessionName) this.sessionRestartEpochs.set(sessionName, restartEpoch);
+    const deadlineAt = Date.now() + timeoutMs;
+    const cleanupTimer = setTimeout(() => {
+      this.pendingRestartEntries.delete(requestId);
+    }, Math.max(timeoutMs + 120_000, 120_000));
+    cleanupTimer.unref?.();
+    this.pendingRestartEntries.set(requestId, {
+      sessionName,
+      epoch: restartEpoch,
+      timedOut: false,
+      persistApplied: options?.persistApplied,
+      cleanupTimer,
+    });
+
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.sendMachineConfigRequest(
+        { ...frame, requestId, deadlineAt, restartEpoch },
+        timeoutMs,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const pending = this.pendingRestartEntries.get(requestId);
+      if (message === 'timeout' && pending && this.isDaemonConnected()) {
+        pending.timedOut = true;
+        return { status: 'pending', requestId, restartEpoch };
+      }
+      if (pending) {
+        clearTimeout(pending.cleanupTimer);
+        this.pendingRestartEntries.delete(requestId);
+      }
+      throw err;
+    }
+
+    const pending = this.pendingRestartEntries.get(requestId);
+    if (pending) {
+      clearTimeout(pending.cleanupTimer);
+      this.pendingRestartEntries.delete(requestId);
+    }
+    if (reply.ok !== true) {
+      const error = typeof reply.error === 'string' && reply.error.trim()
+        ? reply.error.trim()
+        : 'relaunch_rejected';
+      const errorCode = typeof reply.errorCode === 'string' && reply.errorCode.trim()
+        ? reply.errorCode.trim()
+        : undefined;
+      return { status: 'rejected', error, ...(errorCode ? { errorCode } : {}) };
+    }
+    const applied = this.parseAppliedRestartState(reply.applied);
+    const previousRuntimeEpoch = typeof reply.previousRuntimeEpoch === 'string' && reply.previousRuntimeEpoch
+      ? reply.previousRuntimeEpoch
+      : null;
+    const outcome = await this.commitAuthoritativeRestart(
+      sessionName,
+      restartEpoch,
+      applied,
+      options?.persistApplied,
+      previousRuntimeEpoch,
+    );
+    if (outcome === 'superseded') {
+      return { status: 'superseded' };
+    }
+    return { status: 'committed', applied };
+  }
+
   /**
    * Try to resolve a pending memory.get_sources request.
    * Returns true if a matching pending request was found and resolved.
@@ -14432,7 +19085,12 @@ export class WsBridge {
   private rejectAllPendingMemorySourcesRequests(reason: string): void {
     this.memorySourcesRequests.rejectAll(reason);
     this.machineConfigRequests.rejectAll(reason);
+    this.cloudDocSummaryAckRequests.rejectAll(reason);
     this.sessionIdentityRequests.rejectAll(reason);
+    for (const [, pending] of this.pendingRestartEntries) {
+      clearTimeout(pending.cleanupTimer);
+    }
+    this.pendingRestartEntries.clear();
   }
 
   // ── PROJECT/SESSION identity: daemon is the sole content owner ─────────
@@ -14466,7 +19124,7 @@ export class WsBridge {
   }
 
   /** USER-scope content lives on the server; push it to this daemon over WS (never HTTP-polled). */
-  private sendSessionIdentityUserPush(profile: { content: string; contentHash: string; revision: number; updatedAt: number }): void {
+  private sendSessionIdentityUserPush(profile: EffectiveUserIdentityPayload): void {
     this.sendToDaemon(JSON.stringify({
       type: SESSION_IDENTITY_WS.PUSH,
       scope: 'user',
@@ -14474,6 +19132,14 @@ export class WsBridge {
       contentHash: profile.contentHash,
       revision: profile.revision,
       updatedAt: profile.updatedAt,
+      ...(Array.isArray(profile.authorizedSessionNames) ? { authorizedSessionNames: profile.authorizedSessionNames } : {}),
+      ...(typeof profile.aclEpoch === 'number' ? { aclEpoch: profile.aclEpoch } : {}),
+      ...(typeof profile.protectedCloudDocsOverlay === 'string'
+        ? { protectedCloudDocsOverlay: profile.protectedCloudDocsOverlay }
+        : {}),
+      ...(Array.isArray(profile.protectedCloudDocEntries)
+        ? { protectedCloudDocEntries: profile.protectedCloudDocEntries }
+        : {}),
     }));
   }
 
@@ -14487,18 +19153,500 @@ export class WsBridge {
    * right now gets the current content on its next connect instead (see
    * handleDaemonConnection).
    */
+  private static userIdentityStates = new Map<string, {
+    nextOpSeq: number;
+    latestValidOpSeq: number;
+    committedStateSeq: number;
+    publishAttemptSeq: number;
+    latestSucceededPublishAttemptSeq: number;
+    dbQueue: Promise<void>;
+  }>();
+
+  private static getUserIdentityState(userId: string) {
+    let state = WsBridge.userIdentityStates.get(userId);
+    if (!state) {
+      state = {
+        nextOpSeq: 0,
+        latestValidOpSeq: 0,
+        committedStateSeq: 0,
+        publishAttemptSeq: 0,
+        latestSucceededPublishAttemptSeq: 0,
+        dbQueue: Promise.resolve(),
+      };
+      WsBridge.userIdentityStates.set(userId, state);
+    }
+    return state;
+  }
+
+  /** Allocate a monotonic arrival sequence for an incoming user-identity mutation/report. */
+  static nextUserIdentityOpSeq(userId: string): number {
+    const state = WsBridge.getUserIdentityState(userId);
+    state.nextOpSeq += 1;
+    return state.nextOpSeq;
+  }
+
+  /** True only when a newer-arriving valid operation (larger opSeq) has already succeeded. */
+  static isUserIdentityOpSuperseded(userId: string, opSeq: number): boolean {
+    return WsBridge.getUserIdentityState(userId).latestValidOpSeq > opSeq;
+  }
+
+  static getUserIdentityCommittedSeq(userId: string): number {
+    return WsBridge.getUserIdentityState(userId).committedStateSeq;
+  }
+
+  /** Record a valid completed operation (e.g. no-op clear) without invalidating already-committed publishes. */
+  static markUserIdentityValidOp(userId: string, opSeq: number): void {
+    const state = WsBridge.getUserIdentityState(userId);
+    if (opSeq > state.latestValidOpSeq) {
+      state.latestValidOpSeq = opSeq;
+    }
+  }
+
+  /** Advance both valid-operation watermark and committed-state sequence ONLY after a real DB mutation succeeded. */
+  static commitUserIdentityMutation(userId: string, opSeq: number): number {
+    const state = WsBridge.getUserIdentityState(userId);
+    if (opSeq > state.latestValidOpSeq) {
+      state.latestValidOpSeq = opSeq;
+    }
+    state.committedStateSeq += 1;
+    return state.committedStateSeq;
+  }
+
+  /** Serialize fast DB mutations for one user without holding the queue across slow plugin hooks. */
+  static async withUserIdentityDbMutation<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const state = WsBridge.getUserIdentityState(userId);
+    const prev = state.dbQueue;
+    let release!: () => void;
+    state.dbQueue = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  static async resolveEffectiveUserIdentity(
+    db: Database,
+    userId: string,
+    preloadedPersonal?: EffectiveUserIdentityPayload | null,
+  ): Promise<EffectiveUserIdentityPayload | null> {
+    const personal = preloadedPersonal !== undefined
+      ? preloadedPersonal
+      : await getServerSessionIdentityProfile(db, userId, 'user', '');
+    const personalPayload: EffectiveUserIdentityPayload | null = personal && personal.content
+      ? {
+          content: personal.content,
+          contentHash: personal.contentHash,
+          revision: personal.revision,
+          updatedAt: personal.updatedAt,
+        }
+      : null;
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.composeEffectiveUserIdentity === 'function') {
+      const composed = await plugin.composeEffectiveUserIdentity(db, userId, personalPayload);
+      return composed && composed.content ? composed : null;
+    }
+    return personalPayload;
+  }
+
+  static async pushEffectiveUserIdentityToOnlineDaemons(
+    db: Database,
+    userId: string,
+    opts?: {
+      preloadedPersonal?: EffectiveUserIdentityPayload | null;
+      excludeServerId?: string;
+      expectedCommittedSeq?: number;
+      resolveExcludeServerId?: (effective: EffectiveUserIdentityPayload | null) => string | undefined;
+    },
+  ): Promise<void> {
+    const state = WsBridge.getUserIdentityState(userId);
+    if (opts?.expectedCommittedSeq !== undefined && state.committedStateSeq !== opts.expectedCommittedSeq) {
+      return;
+    }
+    const targetCommittedSeq = opts?.expectedCommittedSeq ?? state.committedStateSeq;
+    const myAttemptSeq = ++state.publishAttemptSeq;
+    const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId, opts?.preloadedPersonal);
+    if (state.committedStateSeq !== targetCommittedSeq) {
+      return;
+    }
+    if (myAttemptSeq < state.latestSucceededPublishAttemptSeq) {
+      return;
+    }
+    state.latestSucceededPublishAttemptSeq = myAttemptSeq;
+    const excludeServerId = opts?.resolveExcludeServerId
+      ? opts.resolveExcludeServerId(effective)
+      : opts?.excludeServerId;
+    await WsBridge.broadcastEffectiveUserIdentity(userId, effective, myAttemptSeq, excludeServerId);
+  }
+
   static async pushSessionIdentityUserToOnlineDaemonsForUser(
     userId: string,
     profile: { content: string; contentHash: string; revision: number; updatedAt: number },
     excludeServerId?: string,
   ): Promise<void> {
-    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendSessionIdentityUserPush(profile), excludeServerId);
+    const state = WsBridge.getUserIdentityState(userId);
+    const myAttemptSeq = ++state.publishAttemptSeq;
+    state.latestSucceededPublishAttemptSeq = myAttemptSeq;
+    await WsBridge.broadcastEffectiveUserIdentity(userId, profile, myAttemptSeq, excludeServerId);
   }
 
   static async pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId: string, excludeServerId?: string): Promise<void> {
-    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
-      type: SESSION_IDENTITY_WS.PUSH, scope: 'user', deleted: true,
-    })), excludeServerId);
+    const state = WsBridge.getUserIdentityState(userId);
+    const myAttemptSeq = ++state.publishAttemptSeq;
+    state.latestSucceededPublishAttemptSeq = myAttemptSeq;
+    await WsBridge.broadcastEffectiveUserIdentity(userId, null, myAttemptSeq, excludeServerId);
+  }
+
+  private static async broadcastEffectiveUserIdentity(
+    userId: string,
+    effective: EffectiveUserIdentityPayload | null,
+    publishAttemptSeq: number,
+    excludeServerId?: string,
+  ): Promise<void> {
+    const send = (bridge: WsBridge) => {
+      if (effective && effective.content) {
+        bridge.sendSessionIdentityUserPush(effective);
+      } else {
+        bridge.sendToDaemon(JSON.stringify({
+          type: SESSION_IDENTITY_WS.PUSH,
+          scope: 'user',
+          deleted: true,
+        }));
+      }
+    };
+    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => {
+      if (publishAttemptSeq > 0) {
+        if (bridge.lastUserIdentityPublishAttemptPushed > publishAttemptSeq) return;
+        bridge.lastUserIdentityPublishAttemptPushed = publishAttemptSeq;
+      }
+      send(bridge);
+    }, excludeServerId);
+  }
+
+  static async broadcastToUserDaemonsStrict(
+    userId: string,
+    event: string,
+    data: unknown,
+  ): Promise<number> {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    let firstError: unknown = null;
+    for (const bridge of WsBridge.getAll().values()) {
+      if (!bridge.authenticated || !bridge.daemonWs || !bridge.db) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      if (bridge.daemonOwnerUserId !== userId) continue;
+      try {
+        if (typeof bridge.sendToDaemonStrict === 'function') {
+          bridge.sendToDaemonStrict(serialized);
+        } else {
+          bridge.sendToDaemon(serialized);
+        }
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId: bridge.serverId }, 'Strict ACL broadcast to user daemon failed');
+        if (firstError === null) firstError = error;
+      }
+    }
+    if (firstError !== null) throw firstError;
+    return sent;
+  }
+
+  static async deliverEnterpriseDelegationToDaemon(
+    _db: Database,
+    params: {
+      serverId: string;
+      sessionName: string;
+      delegation: EnterpriseDelegationPayload;
+    },
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const serverId = typeof params.serverId === 'string' ? params.serverId.trim() : '';
+    const sessionName = typeof params.sessionName === 'string' ? params.sessionName.trim() : '';
+    const dispatchId = typeof params.delegation?.dispatchId === 'string' ? params.delegation.dispatchId.trim() : '';
+    if (!serverId || !sessionName || !dispatchId) {
+      return { ok: false, reason: 'invalid_delegation_target' };
+    }
+    const bridge = WsBridge.instances.get(serverId);
+    if (!bridge || !bridge.authenticated || !bridge.daemonWs || bridge.daemonWs.readyState !== WebSocket.OPEN) {
+      return { ok: false, reason: 'daemon_offline' };
+    }
+    if (bridge.daemonNodeRole !== NODE_ROLE.FULL) {
+      return { ok: false, reason: 'daemon_not_full' };
+    }
+    try {
+      bridge.sendToDaemonStrict(JSON.stringify({
+        type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+        sessionName,
+        delegation: params.delegation,
+      }));
+      return { ok: true };
+    } catch (err) {
+      logger.warn({ err, serverId, sessionName, dispatchId }, 'Failed to deliver enterprise delegation to daemon');
+      return { ok: false, reason: 'send_failed' };
+    }
+  }
+
+  static broadcastToServerDaemonsStrict(
+    serverIds: Iterable<string>,
+    event: string,
+    data: unknown,
+  ): number {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    let firstError: unknown = null;
+    const seen = new Set<string>();
+    const allBridges = WsBridge.getAll();
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = allBridges.get(serverId);
+      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      try {
+        if (typeof bridge.sendToDaemonStrict === 'function') {
+          bridge.sendToDaemonStrict(serialized);
+        } else {
+          bridge.sendToDaemon(serialized);
+        }
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId }, 'Strict ACL broadcast to server daemon failed');
+        if (firstError === null) firstError = error;
+      }
+    }
+    if (firstError !== null) throw firstError;
+    return sent;
+  }
+
+  static async broadcastToUserDaemons(
+    userId: string,
+    event: string,
+    data: unknown,
+  ): Promise<void> {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => {
+      bridge.sendToDaemon(serialized);
+    });
+  }
+
+  /**
+   * Broadcast an account-scoped frame ONLY to open browser sockets authenticated
+   * as `userId` (including owner, shared-session participant, and controlled sockets).
+   * Strictly checks `browserUserIds.get(ws) === userId` to prevent cross-user leakage.
+   */
+  static broadcastToUserBrowsers(
+    userId: string,
+    payload: Record<string, unknown>,
+    bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  ): number {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return 0;
+    const serialized = JSON.stringify(payload);
+    let sent = 0;
+    for (const bridge of bridges) {
+      for (const ws of bridge.browserSockets) {
+        if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (safeSend(ws, serialized)) sent += 1;
+      }
+    }
+    return sent;
+  }
+
+  static broadcastToServerDaemons(
+    serverIds: Iterable<string>,
+    event: string,
+    data: unknown,
+  ): number {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    const seen = new Set<string>();
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = WsBridge.instances.get(serverId);
+      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      try {
+        bridge.sendToDaemon(serialized);
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId }, 'failed to broadcast event to server daemon');
+      }
+    }
+    return sent;
+  }
+
+  supportsCloudDocSummaryAck(): boolean {
+    return this.isFullDaemonConnected() && this.daemonSupportsCloudDocSummaryAck;
+  }
+
+  async sendCloudDocSummaryWithOutcome(
+    serializedFrame: string,
+    requestId: string,
+    timeoutMs = 5_000,
+  ): Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'> {
+    if (!this.isFullDaemonConnected()) return 'not_sent';
+    let ackSettled = false;
+    const ackPromise = this.cloudDocSummaryAckRequests
+      .request(requestId, timeoutMs, () => {})
+      .then((msg) => {
+        ackSettled = true;
+        return msg;
+      })
+      .catch(() => null);
+
+    const writeOutcome = await this.sendToDaemonLiveWithOutcome(serializedFrame, timeoutMs);
+    if (writeOutcome !== 'sent') {
+      if (!ackSettled) {
+        this.cloudDocSummaryAckRequests.resolve(requestId, { __aborted: true });
+      }
+      const maybeAck = await ackPromise;
+      if (maybeAck && maybeAck.__aborted !== true) {
+        if (maybeAck.accepted === true) return 'sent';
+        return maybeAck.reason === 'queue_full' ? 'queue_full' : 'rejected';
+      }
+      return writeOutcome;
+    }
+
+    const ack = await ackPromise;
+    if (!ack || ack.__aborted === true) {
+      return 'uncertain';
+    }
+    if (ack.accepted === true) return 'sent';
+    return ack.reason === 'queue_full' ? 'queue_full' : 'rejected';
+  }
+
+  static async sendToOneOnlineUserDaemon(
+    serverIds: Iterable<string>,
+    event: string,
+    dataOrBuilder: Record<string, unknown> | ((serverId: string) => Record<string, unknown>),
+    options?: {
+      findBridge?: (serverId: string) => {
+        isFullDaemonConnected?: () => boolean;
+        supportsCloudDocSummaryAck?: () => boolean;
+        authenticated?: boolean;
+        daemonWs?: { readyState?: number } | unknown;
+        daemonNodeRole?: string;
+        sendCloudDocSummaryWithOutcome?: (
+          serializedFrame: string,
+          requestId: string,
+          timeoutMs?: number,
+        ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
+        sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
+        sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
+        sendToDaemon?: (message: string) => boolean;
+      } | undefined;
+      onAttemptFailed?: (serverId: string, reason?: 'not_sent' | 'queue_full' | 'rejected') => void;
+      onOutcome?: (outcome: { status: 'sent' | 'not_sent' | 'uncertain' | 'queue_full'; serverId?: string }) => void;
+      timeoutMs?: number;
+      awaitSummaryAck?: boolean;
+      requireSummaryAck?: boolean;
+    },
+  ): Promise<string | null> {
+    const lookup = options?.findBridge ?? ((id: string) => WsBridge.instances.get(id));
+    const seen = new Set<string>();
+    let sawQueueFull = false;
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = lookup(serverId);
+      if (!bridge) continue;
+      const br = bridge as {
+        isFullDaemonConnected?: () => boolean;
+        supportsCloudDocSummaryAck?: () => boolean;
+        authenticated?: boolean;
+        daemonWs?: { readyState?: number } | null;
+        daemonNodeRole?: string;
+        sendCloudDocSummaryWithOutcome?: (
+          serializedFrame: string,
+          requestId: string,
+          timeoutMs?: number,
+        ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
+        sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
+        sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
+        sendToDaemon?: (message: string) => boolean;
+      };
+      const isOnlineFull = typeof br.isFullDaemonConnected === 'function'
+        ? br.isFullDaemonConnected()
+        : Boolean(
+          br.authenticated
+          && br.daemonWs
+          && br.daemonWs.readyState === WebSocket.OPEN
+          && br.daemonNodeRole === NODE_ROLE.FULL,
+        );
+      if (!isOnlineFull) continue;
+      if (
+        event === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST
+        && options?.requireSummaryAck === true
+        && (br.supportsCloudDocSummaryAck?.() !== true || typeof br.sendCloudDocSummaryWithOutcome !== 'function')
+      ) {
+        options?.onAttemptFailed?.(serverId, 'not_sent');
+        continue;
+      }
+      const useSummaryAck = event === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST
+        && options?.awaitSummaryAck !== false
+        && typeof br.sendCloudDocSummaryWithOutcome === 'function'
+        && br.supportsCloudDocSummaryAck?.() === true;
+      const sendOutcomeFn = typeof br.sendToDaemonLiveWithOutcome === 'function'
+        ? (msg: string) => br.sendToDaemonLiveWithOutcome!(msg, options?.timeoutMs)
+        : (typeof br.sendToDaemonLiveAsync === 'function'
+          ? async (msg: string) => ((await br.sendToDaemonLiveAsync!(msg, options?.timeoutMs)) ? 'sent' as const : 'not_sent' as const)
+          : (typeof br.sendToDaemon === 'function'
+            ? async (msg: string) => (br.sendToDaemon!(msg) === true ? 'sent' as const : 'not_sent' as const)
+            : null));
+      if (!useSummaryAck && !sendOutcomeFn) continue;
+      try {
+        const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
+        if (useSummaryAck) {
+          const requestId = typeof data.requestId === 'string' && data.requestId ? data.requestId : randomUUID();
+          const serialized = JSON.stringify({ ...data, requestId, type: event });
+          const outcome = await br.sendCloudDocSummaryWithOutcome!(serialized, requestId, options?.timeoutMs);
+          if (outcome === 'sent') {
+            options?.onOutcome?.({ status: 'sent', serverId });
+            return serverId;
+          }
+          if (outcome === 'uncertain') {
+            options?.onOutcome?.({ status: 'uncertain', serverId });
+            return null;
+          }
+          if (outcome === 'queue_full') {
+            sawQueueFull = true;
+          }
+          options?.onAttemptFailed?.(serverId, outcome === 'queue_full' ? 'queue_full' : outcome === 'rejected' ? 'rejected' : 'not_sent');
+          continue;
+        }
+        const serialized = JSON.stringify({ ...data, type: event });
+        const outcome = await sendOutcomeFn!(serialized);
+        if (outcome === 'sent') {
+          options?.onOutcome?.({ status: 'sent', serverId });
+          return serverId;
+        }
+        if (outcome === 'uncertain') {
+          // Bytes were already handed to the socket and might still arrive: stop candidate traversal.
+          options?.onOutcome?.({ status: 'uncertain', serverId });
+          return null;
+        }
+        options?.onAttemptFailed?.(serverId, 'not_sent');
+      } catch (error) {
+        options?.onAttemptFailed?.(serverId, 'not_sent');
+        logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
+      }
+    }
+    options?.onOutcome?.({ status: sawQueueFull ? 'queue_full' : 'not_sent' });
+    return null;
   }
 
   private static async broadcastSessionIdentityUserPush(
@@ -14510,6 +19658,7 @@ export class WsBridge {
     await Promise.all(entries.map(async (bridge) => {
       if (bridge.serverId === excludeServerId) return;
       if (!bridge.authenticated || !bridge.daemonWs || !bridge.db) return;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) return;
       if (bridge.daemonOwnerUserId !== userId) return;
       try {
         send(bridge);
@@ -14517,6 +19666,60 @@ export class WsBridge {
         logger.warn({ err: error, serverId: bridge.serverId }, 'failed to push user identity to daemon');
       }
     }));
+  }
+
+  private async syncEffectiveUserIdentityOnConnect(
+    db: Database,
+    userId: string,
+    ws: WebSocket,
+    connectionGeneration: number,
+  ): Promise<void> {
+    const isStillActive = () =>
+      this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && this.db === db;
+
+    if (!isStillActive()) return;
+    const state = WsBridge.getUserIdentityState(userId);
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (this.lastUserIdentityPublishAttemptPushed > 0) {
+          return;
+        }
+        const startCommittedSeq = state.committedStateSeq;
+        const startSucceededPublishSeq = state.latestSucceededPublishAttemptSeq;
+        const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId);
+        if (!isStillActive()) return;
+
+        // End waiting only when THIS connection actually received a live broadcast push.
+        if (this.lastUserIdentityPublishAttemptPushed > 0) {
+          return;
+        }
+
+        // If committed DB state or latest succeeded broadcast changed while we awaited without hitting this socket, retry cleanly.
+        if (
+          state.committedStateSeq !== startCommittedSeq
+          || state.latestSucceededPublishAttemptSeq !== startSucceededPublishSeq
+        ) {
+          continue;
+        }
+
+        if (effective && effective.content) {
+          this.sendSessionIdentityUserPush(effective);
+        } else if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
+          this.sendToDaemon(JSON.stringify({
+            type: SESSION_IDENTITY_WS.PUSH,
+            scope: 'user',
+            deleted: true,
+          }));
+        }
+        return;
+      }
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
+    }
   }
 
   /**
@@ -14558,21 +19761,123 @@ export class WsBridge {
     const userId = this.daemonOwnerUserId;
     if (!userId || !this.db) return;
     try {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      const hasCompose = typeof plugin?.composeEffectiveUserIdentity === 'function';
+      const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
       if (msg.deleted === true) {
-        await deleteServerSessionIdentityProfile(this.db, userId, 'user', '');
-        await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId, this.serverId);
+        const myOpSeq = WsBridge.nextUserIdentityOpSeq(userId);
+        const { superseded, committedSeq, seqAfterLock } = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+          if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
+            return { superseded: true as const, committedSeq: null as number | null, seqAfterLock: 0 };
+          }
+          const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
+          if (outcome === 'deleted') {
+            const seq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+            return { superseded: false as const, committedSeq: seq, seqAfterLock: seq };
+          }
+          WsBridge.markUserIdentityValidOp(userId, myOpSeq);
+          return {
+            superseded: false as const,
+            committedSeq: null as number | null,
+            seqAfterLock: WsBridge.getUserIdentityCommittedSeq(userId),
+          };
+        });
+        if (superseded) return;
+        if (hasCompose) {
+          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+            preloadedPersonal: null,
+            expectedCommittedSeq: committedSeq ?? seqAfterLock,
+            // Do not exclude the reporting daemon so remaining org identity is restored immediately.
+            resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
+          });
+          return;
+        }
+        if (committedSeq !== null) {
+          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+            preloadedPersonal: null,
+            expectedCommittedSeq: committedSeq,
+            excludeServerId: this.serverId,
+          });
+          return;
+        }
+        // No-plugin MCP clear when DB row is already absent: restore open-source broadcast
+        // (excluding sender) so siblings drop local cache, without displacing any newer commit.
+        if (WsBridge.getUserIdentityCommittedSeq(userId) === seqAfterLock) {
+          await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
+            type: SESSION_IDENTITY_WS.PUSH,
+            scope: 'user',
+            deleted: true,
+          })), this.serverId);
+        }
         return;
       }
       if (typeof msg.content !== 'string') return;
-      const content = normalizeSessionIdentityContent(msg.content);
-      const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-      const result = await upsertServerSessionIdentityProfile(this.db, {
-        userId, scope: 'user', scopeKey: '', content, contentHash,
-        source: msg.source === 'web' ? 'web' : 'mcp',
-        sourceFile: typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined,
+      const myOpSeq = WsBridge.nextUserIdentityOpSeq(userId);
+      const rawContent = msg.content;
+      const rawHash = createHash('sha256').update(rawContent, 'utf8').digest('hex');
+      const normalizedInput = hasNormalize
+        ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, rawContent)
+        : rawContent;
+      if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) return;
+      const content = normalizeSessionIdentityContent(normalizedInput);
+      const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined;
+      const source = msg.source === 'web' ? 'web' : 'mcp';
+
+      if (hasCompose || hasNormalize) {
+        const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+          if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
+            return { aborted: true as const };
+          }
+          if (content.length === 0) {
+            const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
+            if (outcome === 'deleted') {
+              const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+              return { aborted: false as const, personalPayload: null as EffectiveUserIdentityPayload | null, committedSeq };
+            }
+            WsBridge.markUserIdentityValidOp(userId, myOpSeq);
+            return {
+              aborted: false as const,
+              personalPayload: null as EffectiveUserIdentityPayload | null,
+              committedSeq: WsBridge.getUserIdentityCommittedSeq(userId),
+            };
+          }
+          const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+          const result = await upsertServerSessionIdentityProfile(this.db!, {
+            userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+          });
+          if (result === 'revision_conflict') {
+            return { aborted: true as const };
+          }
+          const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+          return { aborted: false as const, personalPayload: result as EffectiveUserIdentityPayload, committedSeq };
+        });
+        if (dbResult.aborted) return;
+        await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+          preloadedPersonal: dbResult.personalPayload,
+          expectedCommittedSeq: dbResult.committedSeq,
+          resolveExcludeServerId: (effective) => {
+            if (effective && effective.content) {
+              const senderMatches = effective.content === rawContent && effective.contentHash === rawHash;
+              return senderMatches ? this.serverId : undefined;
+            }
+            return rawContent.length === 0 ? this.serverId : undefined;
+          },
+        });
+        return;
+      }
+
+      const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+        if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) return null;
+        const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+        const result = await upsertServerSessionIdentityProfile(this.db!, {
+          userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+        });
+        if (result === 'revision_conflict') return null;
+        const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+        return { row: result, committedSeq };
       });
-      if (result === 'revision_conflict') return;
-      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, result, this.serverId);
+      if (!dbResult || WsBridge.getUserIdentityCommittedSeq(userId) !== dbResult.committedSeq) return;
+      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, dbResult.row, this.serverId);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
     }
@@ -14647,612 +19952,24 @@ export class WsBridge {
     }
   }
 
-  private resolvePreviewStart(msg: PreviewResponseStartMessage): void {
-    const pending = this.pendingPreviewRequests.get(msg.requestId);
-    if (!pending || pending.terminalOutcome) return;
-    if (pending.started) return;
-    pending.started = true;
-    // Classify ONCE at RESPONSE_START via the SAME shared predicate the daemon
-    // uses (run 8a975732-23a P1.1) so the two sides can never disagree (no
-    // one-side-exempt/one-side-abort half-truncation). Streaming → exempt from
-    // the cumulative MAX_RESPONSE_BYTES cap; bounded instead by stream-idle +
-    // the unconsumed-buffer high-watermark.
-    pending.streaming = isStreamingResponse(msg.headers);
-    this.resetPreviewTimeout(msg.requestId, PREVIEW_LIMITS.STREAM_IDLE_TIMEOUT_MS, 'idle');
-    pending.resolveStart({
-      status: msg.status,
-      statusText: msg.statusText,
-      headers: msg.headers,
-    });
-  }
-
-  private pushPreviewResponseChunk(requestId: string, chunk: Buffer): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    if (!pending.started || !pending.controller) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.INVALID_REQUEST,
-        message: 'preview response body arrived before response start',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.ERROR,
-      });
-      return;
-    }
-
-    pending.responseBytes += chunk.length;
-    // Non-streaming responses keep the cumulative byte-cap protection. Streaming
-    // responses (SSE / ndjson / chunked non-JSON) are EXEMPT (P1.2.1).
-    if (!pending.streaming && pending.responseBytes > PREVIEW_LIMITS.MAX_RESPONSE_BYTES) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.LIMIT_EXCEEDED,
-        message: 'preview response exceeded max bytes',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.LIMIT_EXCEEDED,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.LIMIT_EXCEEDED });
-      return;
-    }
-
-    // Unconsumed-buffer high-watermark (P1.2.2). Measured in BYTES via an
-    // explicit counter — NOT controller.desiredSize. A slow consumer + fast
-    // stream that lets unconsumed bytes exceed MAX_PREVIEW_STREAM_BUFFER_BYTES
-    // is deterministically closed (emit terminal, not silent).
-    // Buffer in the EXTERNAL FIFO (NOT directly into the ReadableStream's internal
-    // queue) so unconsumedBytes accounting stays 1:1 with actual consumer demand
-    // (N1 fix / 394c114e-11f). The cap is checked on the explicit byte counter.
-    pending.unconsumedBytes += chunk.length;
-    pending.pendingChunks.push(chunk);
-    if (pending.unconsumedBytes > PREVIEW_LIMITS.MAX_PREVIEW_STREAM_BUFFER_BYTES) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.LIMIT_EXCEEDED,
-        message: 'preview stream unconsumed buffer exceeded high-watermark',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.LIMIT_EXCEEDED,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.LIMIT_EXCEEDED });
-      return;
-    }
-
-    this.resetPreviewTimeout(requestId, PREVIEW_LIMITS.STREAM_IDLE_TIMEOUT_MS, 'idle');
-    // Slide the preview TTL while a stream is actively delivering data, so a
-    // long-lived SSE (> preview_session_idle) is not idle-evicted (P1.3.2).
-    // touch() is clamped by the absolute lifetime hard ceiling.
-    LocalWebPreviewRegistry.get(this.serverId).touch(pending.previewId);
-    // Deliver to the consumer (drains pendingChunks subject to backpressure),
-    // satisfying an already-parked read for this just-arrived chunk.
-    this.flushPreviewChunksToStream(requestId);
-  }
-
-  private resetPreviewTimeout(requestId: string, timeoutMs: number, mode: 'start' | 'idle'): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    clearTimeout(pending.timer);
-    pending.timerMode = mode;
-    pending.timer = setTimeout(() => {
-      const active = this.pendingPreviewRequests.get(requestId);
-      if (!active || active.terminalOutcome) return;
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.TIMEOUT,
-        message: mode === 'start' ? 'preview relay response start timeout' : 'preview relay stream idle timeout',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.TIMEOUT,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.TIMEOUT });
-    }, timeoutMs);
-  }
-
-  private completePreviewRequest(requestId: string, outcome: string): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = outcome;
-    clearTimeout(pending.timer);
-    if (!pending.started) {
-      pending.rejectStart(new Error(outcome));
-    } else if (pending.controller) {
-      // Drain any still-buffered chunks into the stream BEFORE closing, so a
-      // RESPONSE_END that races ahead of a slow consumer does not drop queued data
-      // (N1 metering fix — chunks live in pendingChunks, not the internal queue).
-      for (const chunk of pending.pendingChunks) {
-        pending.unconsumedBytes = Math.max(0, pending.unconsumedBytes - chunk.byteLength);
-        pending.controller.enqueue(chunk);
+  sweepStaleTunnels(now = Date.now()): void {
+    const limits = this.getTcpTunnelLimits();
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (session.ws.readyState !== WebSocket.OPEN) {
+        this.cleanupTcpTunnelSession(session);
+        continue;
       }
-      pending.pendingChunks = [];
-      pending.controller.close();
-    }
-    this.pendingPreviewRequests.delete(requestId);
-  }
-
-  private failPreviewRequest(msg: PreviewErrorMessage): void {
-    const pending = this.pendingPreviewRequests.get(msg.requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = msg.terminalOutcome ?? PREVIEW_TERMINAL_OUTCOME.ERROR;
-    clearTimeout(pending.timer);
-    const error = new Error(msg.message || msg.code);
-    if (!pending.started) pending.rejectStart(error);
-    else pending.controller?.error(error);
-    this.pendingPreviewRequests.delete(msg.requestId);
-    logger.warn({
-      serverId: this.serverId,
-      requestId: msg.requestId,
-      code: msg.code,
-      message: msg.message,
-    }, 'Preview relay failed');
-  }
-
-  private abortPreviewRequest(requestId: string, reason: string, propagate: boolean): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = PREVIEW_TERMINAL_OUTCOME.ABORTED;
-    clearTimeout(pending.timer);
-    const error = new Error(reason);
-    if (!pending.started) pending.rejectStart(error);
-    else pending.controller?.error(error);
-    this.pendingPreviewRequests.delete(requestId);
-    if (propagate) this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason });
-  }
-
-  private rejectAllPendingPreviewRequests(reason: string): void {
-    for (const requestId of this.pendingPreviewRequests.keys()) {
-      this.abortPreviewRequest(requestId, reason, false);
-    }
-  }
-
-  /**
-   * Tear down every relay belonging to `previewId` (run 8a975732-23a P1.4.2).
-   * Called when the registry evicts the preview (idle/hard-lifetime) so the
-   * client always sees a deterministic terminal: pending HTTP relays are aborted
-   * (and the abort is propagated to the daemon so the upstream fetch stops), and
-   * all WS tunnels for the preview are closed (NON-silent). MUST NOT leave a
-   * half-dead SSE or silently 404 a freshly-requested sub-resource.
-   */
-  terminatePreviewRelaysForPreview(previewId: string): void {
-    for (const [requestId, pending] of [...this.pendingPreviewRequests]) {
-      if (pending.previewId !== previewId) continue;
-      this.abortPreviewRequest(requestId, PREVIEW_ERROR.PREVIEW_EXPIRED, true);
-    }
-    this.closeAllPreviewWsForPreview(previewId);
-  }
-
-  // ── Preview WS Tunnel ──────────────────────────────────────────────────────
-
-  /**
-   * Begin a preview WS tunnel with a DEFERRED browser handshake (run
-   * 8a975732-23a P1.5.1). Sends `preview.ws.open` to the daemon and holds the
-   * browser HTTP upgrade open until the daemon reports the upstream-negotiated
-   * subprotocol via `WS_OPENED.protocol`. Only then do we complete the handshake
-   * (echoing that protocol) and promote to an active tunnel — so the browser's
-   * `WebSocket.protocol` matches the upstream end-to-end. On WS_ERROR / open
-   * timeout the handshake is failed without ever upgrading.
-   *
-   * `completeUpgrade(protocol)` MUST perform `wss.handleUpgrade(...)` selecting
-   * `protocol` and resolve the upgraded `WebSocket` (or null on failure).
-   */
-  beginPreviewWsTunnel(args: {
-    wsId: string;
-    previewId: string;
-    port: number;
-    path: string;
-    headers: Record<string, string>;
-    protocols: string[];
-    completeUpgrade: (protocol: string | undefined) => Promise<WebSocket | null>;
-  }): void {
-    const { wsId, previewId, port, path, headers, protocols, completeUpgrade } = args;
-    const openTimer = setTimeout(() => {
-      const pending = this.pendingPreviewWsUpgrades.get(wsId);
-      if (!pending) return;
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      logger.warn({ serverId: this.serverId, wsId, previewId }, 'Preview WS tunnel open timeout (deferred upgrade)');
-      // Fail the handshake without upgrading. completeUpgrade(undefined) is the
-      // caller's signal to reject the socket (it returns null and destroys it).
-      void pending.completeUpgrade(undefined).catch(() => null);
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'open timeout' });
-      this.maybeCleanup();
-    }, PREVIEW_LIMITS.WS_OPEN_TIMEOUT_MS);
-    openTimer.unref?.();
-
-    this.pendingPreviewWsUpgrades.set(wsId, { previewId, completeUpgrade, openTimer });
-
-    this.sendPreviewControl({
-      type: PREVIEW_MSG.WS_OPEN,
-      wsId,
-      previewId,
-      port,
-      path,
-      headers,
-      protocols,
-    });
-  }
-
-  /**
-   * Create a new WS tunnel in pending state.
-   * Sends preview.ws.open to daemon and starts open timeout timer.
-   */
-  createPreviewWsTunnel(
-    wsId: string,
-    previewId: string,
-    port: number,
-    path: string,
-    browserWs: WebSocket,
-    headers: Record<string, string>,
-    protocols: string[],
-  ): void {
-    const openTimer = setTimeout(() => {
-      const tunnel = this.previewWsTunnels.get(wsId);
-      if (!tunnel) return;
-      logger.warn({ serverId: this.serverId, wsId, previewId }, 'Preview WS tunnel open timeout');
-      try { tunnel.browserWs.close(1001, 'open timeout'); } catch { /* ignore */ }
-      this.cleanupTunnel(wsId);
-    }, PREVIEW_LIMITS.WS_OPEN_TIMEOUT_MS);
-
-    const tunnel: WsTunnelState = {
-      browserWs,
-      previewId,
-      idleTimer: null,
-      openTimer,
-      state: 'pending',
-      messageQueue: [],
-      queueBytes: 0,
-      createdAt: Date.now(),
-    };
-    this.previewWsTunnels.set(wsId, tunnel);
-
-    // Wire browser WS events
-    browserWs.on('message', (data: Buffer | string, isBinary: boolean) => {
-      this.handleBrowserWsTunnelMessage(wsId, data, isBinary);
-    });
-
-    browserWs.on('close', (code: number, reason: Buffer) => {
-      this.handleBrowserWsTunnelClose(wsId, code, reason.toString());
-    });
-
-    browserWs.on('error', () => {
-      this.handleBrowserWsTunnelClose(wsId, 1011, 'error');
-    });
-
-    // Send preview.ws.open to daemon
-    this.sendPreviewControl({
-      type: PREVIEW_MSG.WS_OPEN,
-      wsId,
-      previewId,
-      port,
-      path,
-      headers,
-      protocols,
-    });
-  }
-
-  /**
-   * Adopt an already-upgraded browser socket into an ACTIVE tunnel (run
-   * 8a975732-23a P1.5.1, deferred-upgrade path). The handshake has already been
-   * completed by the caller with the upstream-negotiated `protocol`, and the
-   * daemon's upstream WS is already open, so there is no pending state and no
-   * message queue to flush — we start the idle timer and relay immediately.
-   */
-  private adoptActivePreviewWsTunnel(
-    wsId: string,
-    previewId: string,
-    browserWs: WebSocket,
-    protocol: string | undefined,
-  ): void {
-    const tunnel: WsTunnelState = {
-      browserWs,
-      previewId,
-      idleTimer: null,
-      openTimer: null,
-      state: 'active',
-      messageQueue: [],
-      queueBytes: 0,
-      createdAt: Date.now(),
-    };
-    this.previewWsTunnels.set(wsId, tunnel);
-
-    browserWs.on('message', (data: Buffer | string, isBinary: boolean) => {
-      this.handleBrowserWsTunnelMessage(wsId, data, isBinary);
-    });
-    browserWs.on('close', (code: number, reason: Buffer) => {
-      this.handleBrowserWsTunnelClose(wsId, code, reason.toString());
-    });
-    browserWs.on('error', () => {
-      this.handleBrowserWsTunnelClose(wsId, 1011, 'error');
-    });
-
-    this.resetWsTunnelIdleTimer(wsId);
-    logger.info({ serverId: this.serverId, wsId, previewId, protocol }, 'Preview WS tunnel active (deferred upgrade)');
-  }
-
-  /**
-   * Called when daemon sends preview.ws.opened.
-   * Transitions tunnel to active state, flushes queued messages.
-   */
-  private resolvePreviewWsOpened(msg: PreviewWsOpenedMessage): void {
-    // Deferred-upgrade path (P1.5.1): complete the held-open browser handshake
-    // echoing the upstream-negotiated subprotocol, then promote to an active
-    // tunnel. The browser's WebSocket.protocol now matches the upstream.
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      this.pendingPreviewWsUpgrades.delete(msg.wsId);
-      clearTimeout(deferred.openTimer);
-      void deferred.completeUpgrade(msg.protocol).then((browserWs) => {
-        if (!browserWs) {
-          // Handshake failed after WS_OPENED — tell daemon to close upstream.
-          this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId: msg.wsId, code: 1011, reason: 'handshake failed' });
-          return;
-        }
-        this.adoptActivePreviewWsTunnel(msg.wsId, deferred.previewId, browserWs, msg.protocol);
-      }).catch((err) => {
-        logger.warn({ serverId: this.serverId, wsId: msg.wsId, err }, 'Preview WS deferred upgrade failed');
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId: msg.wsId, code: 1011, reason: 'handshake failed' });
-      });
-      return;
-    }
-
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-
-    // Cancel open timeout
-    if (tunnel.openTimer) {
-      clearTimeout(tunnel.openTimer);
-      tunnel.openTimer = null;
-    }
-
-    tunnel.state = 'active';
-
-    // Flush queued messages to daemon
-    for (const queued of tunnel.messageQueue) {
-      const isBinary = (queued[0] & 0x01) !== 0;
-      const payload = queued.subarray(1);
-      if (this.daemonWs && this.authenticated) {
-        try {
-          this.daemonWs.send(packPreviewWsFrame(msg.wsId, isBinary, payload));
-        } catch (err) {
-          logger.warn({ serverId: this.serverId, wsId: msg.wsId, err }, 'Failed to flush queued WS message to daemon');
-        }
+      if (now - session.createdAt >= limits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        continue;
+      }
+      if (now - session.lastActivityAt >= limits.idleTimeoutMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_idle_timeout');
       }
     }
-    tunnel.messageQueue = [];
-    tunnel.queueBytes = 0;
-
-    // Start idle timer
-    this.resetWsTunnelIdleTimer(msg.wsId);
-
-    logger.info({ serverId: this.serverId, wsId: msg.wsId, previewId: tunnel.previewId, protocol: msg.protocol }, 'Preview WS tunnel active');
-  }
-
-  /**
-   * Called when daemon sends preview.ws.error.
-   * Closes browser WS with 1011 and cleans up.
-   */
-  private handlePreviewWsError(msg: PreviewWsErrorMessage): void {
-    // Deferred-upgrade path: daemon rejected the upstream upgrade before
-    // WS_OPENED. Fail the held-open browser handshake without upgrading.
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      this.pendingPreviewWsUpgrades.delete(msg.wsId);
-      clearTimeout(deferred.openTimer);
-      logger.warn({ serverId: this.serverId, wsId: msg.wsId, error: msg.error }, 'Preview WS upstream error before upgrade');
-      void deferred.completeUpgrade(undefined).catch(() => null);
-      this.maybeCleanup();
-      return;
-    }
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-    logger.warn({ serverId: this.serverId, wsId: msg.wsId, error: msg.error }, 'Preview WS tunnel error from daemon');
-    try { tunnel.browserWs.close(1011, 'upstream error'); } catch { /* ignore */ }
-    this.cleanupTunnel(msg.wsId);
-  }
-
-  /**
-   * Called when daemon sends preview.ws.close.
-   * Forwards close frame to browser WS and cleans up.
-   */
-  private handlePreviewWsClose(msg: PreviewWsCloseMessage): void {
-    // Deferred-upgrade path: daemon closed the upstream before WS_OPENED.
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      this.pendingPreviewWsUpgrades.delete(msg.wsId);
-      clearTimeout(deferred.openTimer);
-      void deferred.completeUpgrade(undefined).catch(() => null);
-      this.maybeCleanup();
-      return;
-    }
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-    try { tunnel.browserWs.close(msg.code, msg.reason); } catch { /* ignore */ }
-    this.cleanupTunnel(msg.wsId);
-  }
-
-  /**
-   * Relay a WS_DATA frame from daemon to the browser WS.
-   */
-  private relayWsDataToBrowser(wsId: string, isBinary: boolean, payload: Buffer): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel || tunnel.state !== 'active') return;
-
-    // Enforce max message size
-    if (payload.length > PREVIEW_LIMITS.MAX_WS_MESSAGE_BYTES) {
-      logger.warn({ serverId: this.serverId, wsId, size: payload.length }, 'Preview WS: daemon→browser message too large — closing with 1009');
-      try { tunnel.browserWs.close(1009, 'message too large'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1009, reason: 'message too large' });
-      this.cleanupTunnel(wsId);
-      return;
-    }
-
-    this.resetWsTunnelIdleTimer(wsId);
-    LocalWebPreviewRegistry.get(this.serverId).touch(tunnel.previewId);
-
-    try {
-      tunnel.browserWs.send(payload, { binary: isBinary });
-    } catch (err) {
-      logger.warn({ serverId: this.serverId, wsId, err }, 'Failed to relay WS_DATA to browser');
-    }
-  }
-
-  /**
-   * Handle message from browser on a WS tunnel connection.
-   */
-  private handleBrowserWsTunnelMessage(wsId: string, data: Buffer | string, isBinary: boolean): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-
-    const payload = Buffer.isBuffer(data) ? data : Buffer.from(data as string);
-
-    // Enforce max message size
-    if (payload.length > PREVIEW_LIMITS.MAX_WS_MESSAGE_BYTES) {
-      logger.warn({ serverId: this.serverId, wsId, size: payload.length }, 'Preview WS: browser→daemon message too large — closing with 1009');
-      try { tunnel.browserWs.close(1009, 'message too large'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1009, reason: 'message too large' });
-      this.cleanupTunnel(wsId);
-      return;
-    }
-
-    if (tunnel.state === 'pending') {
-      // Queue message while waiting for preview.ws.opened
-      // Encode binary flag in first byte: 1=binary, 0=text
-      const flagByte = Buffer.allocUnsafe(1);
-      flagByte[0] = isBinary ? 1 : 0;
-      const entry = Buffer.concat([flagByte, payload]);
-      const newBytes = tunnel.queueBytes + entry.length;
-
-      if (newBytes > PREVIEW_LIMITS.MAX_WS_PENDING_QUEUE_BYTES) {
-        logger.warn({ serverId: this.serverId, wsId }, 'Preview WS: pending queue overflow — closing with 1008');
-        try { tunnel.browserWs.close(1008, 'policy violation'); } catch { /* ignore */ }
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1008, reason: 'policy violation' });
-        this.cleanupTunnel(wsId);
-        return;
-      }
-
-      tunnel.messageQueue.push(entry);
-      tunnel.queueBytes = newBytes;
-      return;
-    }
-
-    // Active state — relay to daemon
-    this.resetWsTunnelIdleTimer(wsId);
-    LocalWebPreviewRegistry.get(this.serverId).touch(tunnel.previewId);
-
-    if (this.daemonWs && this.authenticated) {
-      try {
-        this.daemonWs.send(packPreviewWsFrame(wsId, isBinary, payload));
-      } catch (err) {
-        logger.warn({ serverId: this.serverId, wsId, err }, 'Failed to relay browser WS message to daemon');
-      }
-    }
-  }
-
-  /**
-   * Handle browser-side WS close on a tunnel connection.
-   * Notifies daemon and cleans up.
-   */
-  private handleBrowserWsTunnelClose(wsId: string, code: number, reason: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code, reason });
-    this.cleanupTunnel(wsId);
-  }
-
-  /**
-   * Close all WS tunnels for a given previewId.
-   * Called when the preview expires or is stopped.
-   */
-  closeAllPreviewWsForPreview(previewId: string): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      if (tunnel.previewId !== previewId) continue;
-      try { tunnel.browserWs.close(1001, 'preview closed'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'preview closed' });
-      this.cleanupTunnel(wsId);
-    }
-    // Also fail any deferred upgrades still awaiting WS_OPENED for this preview.
-    for (const [wsId, pending] of [...this.pendingPreviewWsUpgrades]) {
-      if (pending.previewId !== previewId) continue;
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      clearTimeout(pending.openTimer);
-      void pending.completeUpgrade(undefined).catch(() => null);
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'preview closed' });
-    }
-  }
-
-  /**
-   * Close all WS tunnels. Called on daemon disconnect.
-   */
-  private closeAllPreviewWsTunnels(code: number, reason: string): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      try { tunnel.browserWs.close(code, reason); } catch { /* ignore */ }
-      this.cleanupTunnel(wsId);
-    }
-    // Fail any deferred upgrades — the daemon is gone, so the upstream can never open.
-    for (const [wsId, pending] of [...this.pendingPreviewWsUpgrades]) {
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      clearTimeout(pending.openTimer);
-      void pending.completeUpgrade(undefined).catch(() => null);
-    }
-  }
-
-  /**
-   * Clean up a single tunnel entry (timers, map removal).
-   * Does NOT close the browserWs or send preview.ws.close — callers handle that.
-   */
-  private cleanupTunnel(wsId: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    if (tunnel.idleTimer) { clearTimeout(tunnel.idleTimer); tunnel.idleTimer = null; }
-    if (tunnel.openTimer) { clearTimeout(tunnel.openTimer); tunnel.openTimer = null; }
-    this.previewWsTunnels.delete(wsId);
-    this.maybeCleanup();
-  }
-
-  /**
-   * Reset (or start) the idle timer for a tunnel.
-   */
-  private resetWsTunnelIdleTimer(wsId: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    if (tunnel.idleTimer) clearTimeout(tunnel.idleTimer);
-    tunnel.idleTimer = setTimeout(() => {
-      const t = this.previewWsTunnels.get(wsId);
-      if (!t) return;
-      logger.info({ serverId: this.serverId, wsId, previewId: t.previewId }, 'Preview WS tunnel idle timeout — closing with 1000');
-      try { t.browserWs.close(1000, 'idle timeout'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1000, reason: 'idle timeout' });
-      this.cleanupTunnel(wsId);
-    }, PREVIEW_LIMITS.WS_IDLE_TIMEOUT_MS);
-  }
-
-  /**
-   * Periodic cleanup: remove tunnel entries where browser WS is no longer open.
-   * Defense-in-depth against missed close events.
-   */
-  sweepStaleTunnels(): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      if (tunnel.browserWs.readyState !== WebSocket.OPEN) {
-        logger.info({ serverId: this.serverId, wsId }, 'Preview WS tunnel sweep: removing stale entry');
-        this.cleanupTunnel(wsId);
-      }
-    }
-  }
-
-  /**
-   * Count WS tunnels for a given previewId (active + deferred-upgrade pending).
-   * Used by the upgrade handler to enforce `MAX_WS_PER_PREVIEW`; pending upgrades
-   * are counted so a flood of simultaneous handshakes can't bypass the ceiling.
-   */
-  getPreviewWsCount(previewId: string): number {
-    let count = 0;
-    for (const tunnel of this.previewWsTunnels.values()) {
-      if (tunnel.previewId === previewId) count++;
-    }
-    for (const pending of this.pendingPreviewWsUpgrades.values()) {
-      if (pending.previewId === previewId) count++;
-    }
-    return count;
-  }
-
-  /** Total WS tunnel count across all previews (active + deferred-upgrade pending). */
-  getServerWsCount(): number {
-    return this.previewWsTunnels.size + this.pendingPreviewWsUpgrades.size;
+    void this.sweepExpiredAutoBootstrapStarts().catch((err) => {
+      logger.warn({ serverId: this.serverId, err }, 'Failed sweeping expired auto-bootstrap starts');
+    });
   }
 
   // ── Push notifications ──────────────────────────────────────────────────────
@@ -15441,15 +20158,20 @@ export class WsBridge {
     for (const key of markerKeys) {
       const marker = msg[key];
       if (typeof marker === 'string' && marker.trim()) {
-        return `${eventType}:${sessionName}:marker:${marker.trim()}`;
+        const rawMarker = marker.trim();
+        const candidate = `${eventType}:${sessionName}:marker:${rawMarker}`;
+        return Buffer.byteLength(candidate, 'utf8') <= 128
+          ? candidate
+          : `${eventType}:${sessionName}:marker:${sha256Hex(rawMarker).slice(0, 32)}`;
       }
     }
     if (assistantEventId) return `${eventType}:${sessionName}:assistant:${assistantEventId}`;
     const eventTs = msg.eventTs ?? msg.ts;
+    const bodyDigest = sha256Hex(body).slice(0, 24);
     if (typeof eventTs === 'number' && Number.isFinite(eventTs)) {
-      return `${eventType}:${sessionName}:ts:${eventTs}:${body}`;
+      return `${eventType}:${sessionName}:ts:${eventTs}:${bodyDigest}`;
     }
-    return `${eventType}:${sessionName}:body:${body}`;
+    return `${eventType}:${sessionName}:body:${bodyDigest}`;
   }
 
   private wasPushDelivered(key: string, now: number): boolean {
@@ -15480,14 +20202,51 @@ export class WsBridge {
     return { hasMobileSocket, hasDesktopSocket };
   }
 
+  private buildSocketPushSuppressionFlags(
+    userId: string,
+    presence?: { hasMobileSocket: boolean; hasDesktopSocket: boolean },
+    eventType?: string,
+  ): {
+    suppressTokenPush?: boolean;
+    suppressDesktopPush?: boolean;
+    suppressStreamPush: false;
+  } {
+    const { hasMobileSocket, hasDesktopSocket } = presence ?? this.getUserPushSocketPresence(userId);
+    // Critical ask.question prompts must still reach APNs even while a mobile WS
+    // is connected (in-app foreground HUD or lingering socket during screen lock).
+    const allowMobileTokenPush = eventType === 'ask.question';
+    return {
+      ...(hasMobileSocket && !allowMobileTokenPush ? { suppressTokenPush: true } : {}),
+      ...(hasMobileSocket && !hasDesktopSocket ? { suppressDesktopPush: true } : {}),
+      suppressStreamPush: false,
+    };
+  }
+
   private async dispatchEventPush(db: Database, env: Env, msg: Record<string, unknown>): Promise<void> {
+    if (msg[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return;
     const server = this.daemonOwnerUserId && this.serverName
       ? { user_id: this.daemonOwnerUserId, name: this.serverName }
       : await db.queryOne<{ user_id: string; name: string }>('SELECT user_id, name FROM servers WHERE id = $1', [this.serverId]);
     if (!server) return;
 
+    const sessionName = String(msg.session ?? msg.sessionId ?? '');
+    const eventType = String(msg.type ?? '');
     const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
-    if (hasMobileSocket && !hasDesktopSocket) return;
+    if (
+      eventType !== 'ask.question'
+      && hasMobileSocket
+      && !hasDesktopSocket
+      && !pushStreamHub.hasSubscribers(server.user_id)
+      && !globalTaskHub.isPgListening()
+    ) {
+      return;
+    }
+
+    const suppressionFlags = this.buildSocketPushSuppressionFlags(
+      server.user_id,
+      { hasMobileSocket, hasDesktopSocket },
+      eventType,
+    );
 
     const { dispatchPush } = await import('../routes/push.js').catch((err) => {
       logger.error({ err }, 'Failed to import push module — push notifications disabled');
@@ -15495,8 +20254,12 @@ export class WsBridge {
     });
     if (!dispatchPush) return;
 
-    const sessionName = String(msg.session ?? msg.sessionId ?? '');
-    const eventType = String(msg.type ?? '');
+    if (this.isSuppressedIdlePushSession(sessionName)) return;
+    if (sessionName.startsWith(SUBSESSION_NAME_PREFIX)) {
+      const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
+      const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
+      if (subRow && isExecutionCloneRow(subRow)) return;
+    }
     const daemonLabel = msg.label ? String(msg.label) : undefined;
     const daemonParentLabel = msg.parentLabel ? String(msg.parentLabel) : undefined;
     const daemonProject = msg.project ? String(msg.project) : undefined;
@@ -15511,14 +20274,9 @@ export class WsBridge {
     let body: string;
     let assistantEventId: string | undefined;
     let pushType: PushNotificationType;
+    const extraPushData: Record<string, string> = {};
     switch (eventType) {
       case 'session.idle': {
-        if (this.isSuppressedIdlePushSession(sessionName)) return;
-        if (sessionName.startsWith(SUBSESSION_NAME_PREFIX)) {
-          const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
-          const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
-          if (subRow && isExecutionCloneRow(subRow)) return;
-        }
         title = titleParts.join(' · ');
         ({ text: body, eventId: assistantEventId } = this.resolveLatestAssistantForPush(sessionName, daemonLastText));
         body = body || 'Task complete — ready for input';
@@ -15530,11 +20288,42 @@ export class WsBridge {
         body = `Error: ${String(msg.error ?? 'unknown')}`;
         pushType = PUSH_NOTIFICATION_TYPE_SESSION_ERROR;
         break;
-      case 'ask.question':
+      case 'ask.question': {
         title = titleParts.join(' · ');
-        body = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
+        const baseQuestionBody = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
+        const rawToolUseId = typeof msg.toolUseId === 'string' ? msg.toolUseId.trim() : '';
+        const hasValidToolUseId = rawToolUseId.length > 0 && rawToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
+        const normalizedQuestions = normalizeAskQuestionsPayload(
+          Array.isArray(msg.questions)
+            ? msg.questions
+            : (typeof msg.question === 'string' ? [msg] : []),
+        );
+        const defaultRec = hasValidToolUseId ? buildDefaultAskQuestionAnswer(normalizedQuestions) : null;
+        extraPushData.userId = server.user_id;
+        if (typeof env.SERVER_URL === 'string' && env.SERVER_URL.trim()) {
+          try {
+            extraPushData.serverOrigin = new URL(env.SERVER_URL.trim()).origin;
+          } catch { /* ignore invalid SERVER_URL */ }
+        }
+        if (hasValidToolUseId) {
+          extraPushData.interactive = '1';
+          extraPushData.toolUseId = rawToolUseId;
+        }
+        if (defaultRec) {
+          const recLabel = defaultRec.summaryLabel.slice(0, ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS);
+          body = recLabel && !baseQuestionBody.includes(recLabel)
+            ? `${baseQuestionBody}\n推荐: ${recLabel}`
+            : baseQuestionBody;
+          if (Buffer.byteLength(defaultRec.answer, 'utf8') <= ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES) {
+            extraPushData.recommendedAnswer = defaultRec.answer;
+            if (recLabel) extraPushData.recommendedLabel = recLabel;
+          }
+        } else {
+          body = baseQuestionBody;
+        }
         pushType = PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
         break;
+      }
       default:
         return;
     }
@@ -15546,6 +20335,9 @@ export class WsBridge {
     // cannot both increment badge_count. A dispatch attempt is intentionally
     // retained as delivered even when a provider later rejects it: dispatchPush
     // owns token cleanup and badge semantics for that attempt.
+    const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
+    const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
+
     this.inFlightPushKeys.add(pushKey);
     try {
       await dispatchPush({
@@ -15555,8 +20347,15 @@ export class WsBridge {
         body,
         type: pushType,
         eventId: pushKey,
-        ...(hasMobileSocket ? { suppressMobilePush: true } : {}),
-        data: { serverId: this.serverId, session: sessionName, type: eventType },
+        ...suppressionFlags,
+        ...(eventType === 'ask.question' && hasMobileSocket ? { preserveIosTokenPushOnMobileForeground: true } : {}),
+        data: {
+          serverId: this.serverId,
+          ...(boundedServerName ? { serverName: boundedServerName } : {}),
+          session: sessionName,
+          type: eventType,
+          ...extraPushData,
+        },
       }, env);
       this.deliveredPushKeys.set(pushKey, now);
     } finally {
@@ -15576,15 +20375,6 @@ export class WsBridge {
       ? { user_id: this.daemonOwnerUserId, name: this.serverName }
       : await db.queryOne<{ user_id: string; name: string }>('SELECT user_id, name FROM servers WHERE id = $1', [this.serverId]);
     if (!server) return;
-
-    const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
-    if (hasMobileSocket && !hasDesktopSocket) return;
-
-    const { dispatchPush } = await import('../routes/push.js').catch((err) => {
-      logger.error({ err }, 'Failed to import push module — push notifications disabled');
-      return { dispatchPush: null };
-    });
-    if (!dispatchPush) return;
 
     const taskId = String(payload.taskId ?? '');
     if (!taskId) return;
@@ -15606,7 +20396,28 @@ export class WsBridge {
       unusual,
       scheduling,
     });
-    if (!notifType) return;
+    if (!notifType) {
+      const v = (verb ?? '').toUpperCase();
+      const s = (toStatus ?? '').toLowerCase();
+      if (v === 'REWORK' || s === 'rework') {
+        // Keep Live Activity synchronized silently when REWORK suppresses alert push notifications.
+        this.maybeScheduleLiveActivityUpdate();
+      }
+      return;
+    }
+
+    const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
+    if (hasMobileSocket && !hasDesktopSocket && !pushStreamHub.hasSubscribers(server.user_id) && !globalTaskHub.isPgListening()) {
+      return;
+    }
+
+    const suppressionFlags = this.buildSocketPushSuppressionFlags(server.user_id, { hasMobileSocket, hasDesktopSocket });
+
+    const { dispatchPush } = await import('../routes/push.js').catch((err) => {
+      logger.error({ err }, 'Failed to import push module — push notifications disabled');
+      return { dispatchPush: null };
+    });
+    if (!dispatchPush) return;
 
     const taskTitle = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : taskId;
     const titleParts = [server.name, taskTitle];
@@ -15616,13 +20427,11 @@ export class WsBridge {
     if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE) {
       body = `任务完成 (DONE) · ${taskTitle}`;
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED) {
-      body = `任务暂停 / 等待决策 (PAUSED) · ${taskTitle}`;
+      body = `任务暂停 (PAUSED) · ${taskTitle}`;
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT) {
       const v = (verb ?? '').toUpperCase();
       const s = (toStatus ?? '').toLowerCase();
-      if (v === 'REWORK' || s === 'rework') {
-        body = `任务返工 (REWORK) · ${taskTitle}`;
-      } else if (v === 'PASS' || s === 'passed') {
+      if (v === 'PASS' || s === 'passed') {
         body = `任务审计通过 (PASS) · ${taskTitle}`;
       } else {
         body = `任务审计中 (READY_FOR_AUDIT) · ${taskTitle}`;
@@ -15639,11 +20448,7 @@ export class WsBridge {
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT) {
       const v = (verb ?? '').toUpperCase();
       const s = (toStatus ?? '').toLowerCase();
-      const stage = (v === 'REWORK' || s === 'rework')
-        ? 'rework'
-        : (v === 'PASS' || s === 'passed')
-          ? 'pass'
-          : 'ready';
+      const stage = (v === 'PASS' || s === 'passed') ? 'pass' : 'ready';
       transitionIdentity = `audit_${stage}:${round}`;
     }
 
@@ -15651,6 +20456,9 @@ export class WsBridge {
     const pushKey = `task_pair:${taskId}:${notifType}:${transitionIdentity}`;
     const now = Date.now();
     if (this.wasPushDelivered(pushKey, now)) return;
+
+    const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
+    const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
 
     this.inFlightPushKeys.add(pushKey);
     try {
@@ -15661,9 +20469,10 @@ export class WsBridge {
         body,
         type: notifType,
         eventId: pushKey,
-        ...(hasMobileSocket ? { suppressMobilePush: true } : {}),
+        ...suppressionFlags,
         data: {
           serverId: this.serverId,
+          ...(boundedServerName ? { serverName: boundedServerName } : {}),
           ...(sessionName ? { session: sessionName } : {}),
           taskId,
           type: notifType,
@@ -15698,18 +20507,23 @@ export class WsBridge {
   }
 
   private maybeCleanup(): void {
+    if (this.disposed) return;
     if (
       !this.daemonWs
       && !this.graceTimer
       && this.browserSockets.size === 0
-      && this.previewWsTunnels.size === 0
-      && this.pendingPreviewWsUpgrades.size === 0
+      && this.tcpTunnelSessions.size === 0
+      && this.pendingTcpTunnelRegistrations.size === 0
+      && this.tcpTunnelStreams.size === 0
+      && !this.hasPendingAutoBootstrapWork()
     ) {
       this.dispose();
     }
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.browserRateLimiter.stop();
     this.browserDataReadRateLimiter.stop();
     if (this.ackHousekeepingTimer) {
@@ -15724,8 +20538,18 @@ export class WsBridge {
       clearTimeout(this.authTimer);
       this.authTimer = null;
     }
+    this.clearAutoBootstrapVerifyRetryTimer();
+    this.verifyingAutoBootstrapStarts.clear();
+    this.pendingExpiredAutoBootstrapCleanupIds.clear();
     this.clearAutoUpgradeRetryTimer();
     this.clearPendingIdlePushes();
+    this.closeAllTcpTunnels(1001, 'bridge_disposed');
+    this.clearPendingDaemonTunnelAbortsForGeneration();
+    for (const pending of this.pendingTerminalReplayRequests.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingTerminalReplayRequests.clear();
+    this.tcpTunnelLimitsOverride = null;
     this.resetHeartbeatDbPersistenceState(null);
     this.lastCapabilityHeartbeatRefreshAt = 0;
     this.activeCapabilityOperations.clear();
@@ -15737,9 +20561,12 @@ export class WsBridge {
     WsBridge.instances.delete(this.serverId);
     WsBridge.shareSweepBridges.delete(this);
     WsBridge.syncShareExpirySweepTimer();
-    if (WsBridge.instances.size === 0 && cleanupSweepHandle) {
-      clearInterval(cleanupSweepHandle);
-      cleanupSweepHandle = null;
+    if (WsBridge.instances.size === 0) {
+      cancelPendingLiveActivityTimers();
+      if (cleanupSweepHandle) {
+        clearInterval(cleanupSweepHandle);
+        cleanupSweepHandle = null;
+      }
     }
   }
 
@@ -15750,6 +20577,8 @@ export class WsBridge {
     WsBridge.instances.clear();
     WsBridge.shareSweepBridges.clear();
     WsBridge.stopShareExpirySweepTimer();
+    WsBridge.liveActivityProviderRegistered = false;
+    cancelPendingLiveActivityTimers();
     if (cleanupSweepHandle) {
       clearInterval(cleanupSweepHandle);
       cleanupSweepHandle = null;
@@ -15762,6 +20591,15 @@ export class WsBridge {
 
   get isAuthenticated(): boolean {
     return this.authenticated;
+  }
+
+  isFullDaemonConnected(): boolean {
+    return Boolean(
+      this.daemonWs
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && this.daemonWs.readyState === WebSocket.OPEN,
+    );
   }
 
   getSupportedSharedContextRuntimeBackends(): readonly string[] | null {
@@ -15814,8 +20652,11 @@ export class WsBridge {
     messageType: string,
   ): Promise<{ ok: true } | { ok: false }> {
     if (!sessionName) {
-      return messageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST
-        && !this.browserShareStates.has(ws)
+      if (messageType !== OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
+        return { ok: false };
+      }
+      const shareState = this.browserShareStates.get(ws);
+      return !shareState || shareState.snapshot.target.kind === 'server'
         ? { ok: true }
         : { ok: false };
     }
@@ -16030,49 +20871,103 @@ export class WsBridge {
     return this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName);
   }
 
-  private async ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void> {
-    const rawPairs = Array.isArray(msg.pairs) ? msg.pairs : [];
-    const inputs: GlobalTaskSummaryUpsertInput[] = [];
-    for (const raw of rawPairs) {
-      if (!raw || typeof raw !== 'object') continue;
-      const item = raw as Record<string, unknown>;
-      const taskId = typeof item.taskId === 'string' ? item.taskId.trim() : '';
-      const status = typeof item.status === 'string' ? item.status.trim() : '';
-      if (!taskId || !status) continue;
-      const checklistObj = item.checklist && typeof item.checklist === 'object'
-        ? (item.checklist as Record<string, unknown>)
-        : null;
-      inputs.push({
-        serverId: this.serverId,
-        taskId,
-        projectName: typeof item.projectName === 'string' ? item.projectName : '',
-        brainSession: typeof item.brain === 'string' ? item.brain : '',
-        title: typeof item.title === 'string' ? item.title : '',
-        status,
-        flags: Array.isArray(item.flags) ? item.flags.filter((f): f is string => typeof f === 'string') : [],
-        round: typeof item.round === 'number' ? item.round : 0,
-        checklist: checklistObj ? {
-          total: Number(checklistObj.total ?? 0),
-          implemented: Number(checklistObj.implemented ?? 0),
-          audited: Number(checklistObj.audited ?? 0),
-        } : undefined,
-        executorLabel: typeof item.executorLabel === 'string' ? item.executorLabel : undefined,
-        auditorLabel: typeof item.auditorLabel === 'string' ? item.auditorLabel : undefined,
-        executorModel: typeof item.executorModel === 'string' ? item.executorModel : undefined,
-        auditorModel: typeof item.auditorModel === 'string' ? item.auditorModel : undefined,
-        auditor: typeof item.auditor === 'string' ? item.auditor : undefined,
-        liveSummary: typeof item.liveSummary === 'string' ? item.liveSummary : undefined,
-        startedAt: typeof item.startedAt === 'number' ? item.startedAt : undefined,
-        endedAt: typeof item.endedAt === 'number' ? item.endedAt : undefined,
-        createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined,
-        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
+  private enqueueEnterpriseNotification(fn: () => Promise<void>, label: string): void {
+    const next = this.enterpriseNotificationQueue
+      .catch(() => undefined)
+      .then(fn)
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, label);
       });
-    }
-    if (inputs.length === 0) return;
-    const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
-    for (const row of changed) {
+    this.enterpriseNotificationQueue = next;
+  }
+
+  private async handleEnterpriseDelegationReceipt(
+    db: Database,
+    receiptSnapshot: EnterpriseDelegationReceipt,
+  ): Promise<void> {
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (!plugin?.onDelegationReceipt) return;
+    await plugin.onDelegationReceipt(db, receiptSnapshot);
+  }
+
+  private async publishUpdatedSummaryRows(db: Database, rows: GlobalTaskSummaryRow[]): Promise<void> {
+    for (const row of rows) {
       await globalTaskHub.notifyTaskUpdated(db, this.serverId, row.taskId, row);
+      if (getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
+        this.enqueueEnterpriseNotification(
+          () => notifyEnterpriseTaskPairSummaryUpdated(db, row),
+          'Enterprise task pair summary notification failed',
+        );
+      }
     }
+    if (rows.length > 0) {
+      this.maybeScheduleLiveActivityUpdate();
+    }
+  }
+
+  private enqueueGlobalTaskIngest(fn: () => Promise<void>): Promise<void> {
+    const next = this.globalTaskIngestQueue
+      .catch(() => undefined)
+      .then(fn);
+    this.globalTaskIngestQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  private parseAuthoritativeChecklist(raw: unknown): { total: number; implemented: number; audited: number } | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    if (
+      typeof obj.total !== 'number' || !Number.isFinite(obj.total)
+      || typeof obj.implemented !== 'number' || !Number.isFinite(obj.implemented)
+      || typeof obj.audited !== 'number' || !Number.isFinite(obj.audited)
+    ) {
+      return undefined;
+    }
+    const total = Math.max(0, Math.floor(obj.total));
+    const implemented = Math.min(total, Math.max(0, Math.floor(obj.implemented)));
+    const audited = Math.min(total, Math.max(0, Math.floor(obj.audited)));
+    return { total, implemented, audited };
+  }
+
+  private async ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void> {
+    return this.enqueueGlobalTaskIngest(async () => {
+      const rawPairs = Array.isArray(msg.pairs) ? msg.pairs : [];
+      const inputs: GlobalTaskSummaryUpsertInput[] = [];
+      for (const raw of rawPairs) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        const taskId = typeof item.taskId === 'string' ? item.taskId.trim() : '';
+        const status = typeof item.status === 'string' ? item.status.trim() : '';
+        if (!taskId || !status) continue;
+        const checklist = this.parseAuthoritativeChecklist(item.checklist);
+        inputs.push({
+          serverId: this.serverId,
+          taskId,
+          projectName: typeof item.projectName === 'string' ? item.projectName : '',
+          brainSession: typeof item.brain === 'string' ? item.brain : '',
+          title: typeof item.title === 'string' ? item.title : '',
+          status,
+          flags: Array.isArray(item.flags) ? item.flags.filter((f): f is string => typeof f === 'string') : [],
+          round: typeof item.round === 'number' ? item.round : 0,
+          ...(checklist ? { checklist, hasChecklist: true } : {}),
+          executorLabel: typeof item.executorLabel === 'string' ? item.executorLabel : undefined,
+          auditorLabel: typeof item.auditorLabel === 'string' ? item.auditorLabel : undefined,
+          executorModel: typeof item.executorModel === 'string' ? item.executorModel : undefined,
+          auditorModel: typeof item.auditorModel === 'string' ? item.auditorModel : undefined,
+          auditor: typeof item.auditor === 'string' ? item.auditor : undefined,
+          liveSummary: typeof item.liveSummary === 'string' && item.liveSummary.trim() ? item.liveSummary.trim() : null,
+          lastAudit: normalizeGlobalTaskAuditSummary(item.lastAudit) ?? null,
+          scheduling: normalizeGlobalTaskSchedulingSummary(item.scheduling) ?? null,
+          startedAt: typeof item.startedAt === 'number' ? item.startedAt : undefined,
+          endedAt: typeof item.endedAt === 'number' ? item.endedAt : undefined,
+          createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined,
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
+        });
+      }
+      if (inputs.length === 0) return;
+      const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
+      await this.publishUpdatedSummaryRows(db, changed);
+    });
   }
 
   private extractSummaryInputFromConsoleTask(
@@ -16084,9 +20979,7 @@ export class WsBridge {
     if (!taskId || !pair) return null;
     const status = typeof pair.status === 'string' ? pair.status.trim() : '';
     if (!status) return null;
-    const checklistObj = pair.checklist && typeof pair.checklist === 'object'
-      ? (pair.checklist as Record<string, unknown>)
-      : null;
+    const checklist = this.parseAuthoritativeChecklist(pair.checklist);
     const projectName = typeof scope?.projectName === 'string' ? scope.projectName : '';
     const brainSession = typeof pair.brain === 'string' && pair.brain.trim()
       ? pair.brain.trim()
@@ -16094,6 +20987,15 @@ export class WsBridge {
     const liveSummary = typeof task.currentAction === 'string' && task.currentAction.trim()
       ? task.currentAction.trim()
       : (typeof pair.blockedNote === 'string' && pair.blockedNote.trim() ? pair.blockedNote.trim() : undefined);
+    const hasLastAuditField = Object.prototype.hasOwnProperty.call(pair, 'lastAudit');
+    const consoleAudit = hasLastAuditField
+      ? (pair.lastAudit === null ? null : (normalizeGlobalTaskAuditSummary(pair.lastAudit) ?? null))
+      : undefined;
+    const hasSchedulingField = Object.prototype.hasOwnProperty.call(pair, 'scheduling');
+    const consoleScheduling = hasSchedulingField
+      ? (normalizeGlobalTaskSchedulingSummary(pair.scheduling) ?? null)
+      : (isGlobalTaskTerminalStatus(status) ? null : undefined);
+    const resolvedLiveSummary = liveSummary ?? (hasLastAuditField && consoleAudit === null ? null : undefined);
     return {
       serverId: this.serverId,
       taskId,
@@ -16103,17 +21005,15 @@ export class WsBridge {
       status,
       flags: Array.isArray(pair.flags) ? pair.flags.filter((f): f is string => typeof f === 'string') : [],
       round: typeof pair.round === 'number' ? pair.round : 0,
-      checklist: checklistObj ? {
-        total: Number(checklistObj.total ?? 0),
-        implemented: Number(checklistObj.implemented ?? 0),
-        audited: Number(checklistObj.audited ?? 0),
-      } : undefined,
+      ...(checklist ? { checklist, hasChecklist: true } : {}),
       executorLabel: typeof pair.executorLabel === 'string' ? pair.executorLabel : undefined,
       auditorLabel: typeof pair.auditorLabel === 'string' ? pair.auditorLabel : undefined,
       executorModel: typeof pair.executorModel === 'string' ? pair.executorModel : undefined,
       auditorModel: typeof pair.auditorModel === 'string' ? pair.auditorModel : undefined,
       auditor: typeof pair.auditor === 'string' ? pair.auditor : undefined,
-      liveSummary,
+      liveSummary: resolvedLiveSummary,
+      ...(consoleAudit !== undefined ? { lastAudit: consoleAudit } : {}),
+      ...(consoleScheduling !== undefined ? { scheduling: consoleScheduling } : {}),
       startedAt: typeof pair.startedAt === 'number'
         ? pair.startedAt
         : (typeof task.startedAt === 'number' ? task.startedAt : undefined),
@@ -16128,6 +21028,7 @@ export class WsBridge {
   }
 
   private async ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void> {
+    return this.enqueueGlobalTaskIngest(async () => {
     const type = msg.type;
     if (type === TIMELINE_MESSAGES.EVENT) {
       const event = msg.event && typeof msg.event === 'object' ? (msg.event as Record<string, unknown>) : null;
@@ -16151,14 +21052,44 @@ export class WsBridge {
           : (typeof payload.brainSession === 'string' && payload.brainSession.trim()
             ? payload.brainSession.trim()
             : (sessionId && !sessionId.startsWith(SUBSESSION_NAME_PREFIX) ? sessionId : ''));
-        const checklistObj = payload.checklist && typeof payload.checklist === 'object'
-          ? (payload.checklist as Record<string, unknown>)
-          : null;
+        const checklist = this.parseAuthoritativeChecklist(payload.checklist);
+        const verbUpper = typeof payload.verb === 'string' ? payload.verb.trim().toUpperCase() : '';
+        const effectStr = typeof payload.effect === 'string' ? payload.effect.trim() : '';
+        const judgementRaw = typeof payload.verdictJudgement === 'string'
+          ? payload.verdictJudgement.trim() as TaskPairVerdictJudgement
+          : undefined;
+        const isVerdictVerb = verbUpper === 'PASS' || verbUpper === 'REWORK';
+        const verdictRejectedOrHeld = isVerdictVerb && (
+          effectStr === 'recorded'
+          || effectStr === 'verdict_held'
+          || (judgementRaw !== undefined && !isAppliedVerdict(judgementRaw))
+        );
+        const hasExplicitLastAuditKey = Object.prototype.hasOwnProperty.call(payload, 'lastAudit');
+        const normalizedEventAudit = normalizeGlobalTaskAuditSummary(payload.lastAudit);
+        const appliedAuditClear = (hasExplicitLastAuditKey && payload.lastAudit === null && (effectStr === 'next_round' || effectStr === 'reopened'))
+          || (verbUpper === 'NEXT_ROUND' && effectStr === 'next_round')
+          || effectStr === 'reopened';
+        const eventLastAudit = !verdictRejectedOrHeld && normalizedEventAudit
+          ? normalizedEventAudit
+          : undefined;
+        const hasExplicitSchedulingKey = Object.prototype.hasOwnProperty.call(payload, 'scheduling');
+        const isExecutionWithoutPause = verbUpper === 'STARTED'
+          || verbUpper === 'WORKING'
+          || verbUpper === 'READY_FOR_AUDIT'
+          || verbUpper === 'PASS'
+          || verbUpper === 'REWORK'
+          || verbUpper === 'NEXT_ROUND';
+        const eventScheduling = hasExplicitSchedulingKey
+          ? (normalizeGlobalTaskSchedulingSummary(payload.scheduling) ?? null)
+          : ((verbUpper === 'RESUME' || isExecutionWithoutPause || isGlobalTaskTerminalStatus(status)) ? null : undefined);
         const liveSummary = typeof payload.blockedNote === 'string' && payload.blockedNote.trim()
           ? payload.blockedNote.trim()
-          : (typeof payload.noticeText === 'string' && payload.noticeText.trim()
-            ? payload.noticeText.trim().slice(0, 240)
-            : undefined);
+          : (appliedAuditClear
+            ? null
+            : (eventLastAudit?.summary
+              || (!verdictRejectedOrHeld && typeof payload.noticeText === 'string' && payload.noticeText.trim()
+                ? payload.noticeText.trim().slice(0, 240)
+                : undefined)));
         const { row: saved, changed } = await upsertGlobalTaskSummaryWithChange(db, {
           serverId: this.serverId,
           taskId,
@@ -16170,17 +21101,17 @@ export class WsBridge {
             ? payload.flags.filter((f): f is string => typeof f === 'string')
             : undefined,
           round: typeof payload.round === 'number' ? payload.round : undefined,
-          checklist: checklistObj ? {
-            total: Number(checklistObj.total ?? 0),
-            implemented: Number(checklistObj.implemented ?? 0),
-            audited: Number(checklistObj.audited ?? 0),
-          } : undefined,
+          ...(checklist ? { checklist, hasChecklist: true } : {}),
           executorLabel: typeof payload.executorLabel === 'string' ? payload.executorLabel : undefined,
           auditorLabel: typeof payload.auditorLabel === 'string' ? payload.auditorLabel : undefined,
           executorModel: typeof payload.executorModel === 'string' ? payload.executorModel : undefined,
           auditorModel: typeof payload.auditorModel === 'string' ? payload.auditorModel : undefined,
           auditor: typeof payload.auditor === 'string' ? payload.auditor : undefined,
           liveSummary,
+          ...(appliedAuditClear
+            ? { lastAudit: null }
+            : (eventLastAudit ? { lastAudit: eventLastAudit } : {})),
+          ...(eventScheduling !== undefined ? { scheduling: eventScheduling } : {}),
           startedAt: typeof payload.startedAt === 'number'
             ? payload.startedAt
             : (status === 'working' && payload.fromStatus === 'queued' ? eventTs : undefined),
@@ -16193,6 +21124,45 @@ export class WsBridge {
         });
         if (saved && changed) {
           await globalTaskHub.notifyTaskUpdated(db, this.serverId, saved.taskId, saved);
+          this.maybeScheduleLiveActivityUpdate();
+        }
+        if (saved && getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
+          const isAppliedVerdictEvent = isVerdictVerb
+            && judgementRaw !== undefined
+            && isAppliedVerdict(judgementRaw)
+            && effectStr !== 'recorded'
+            && effectStr !== 'verdict_held';
+          const executorSession = typeof payload.executor === 'string' && payload.executor.trim()
+            ? payload.executor.trim()
+            : null;
+          const auditorSession = typeof payload.auditor === 'string' && payload.auditor.trim()
+            ? payload.auditor.trim()
+            : null;
+          const deliveryRound = typeof payload.deliveryRound === 'number'
+            && Number.isInteger(payload.deliveryRound)
+            && payload.deliveryRound > 0
+            ? payload.deliveryRound
+            : undefined;
+          const eventContext: TaskPairAuditEventContext = {
+            isAppliedVerdictEvent,
+            ...(verbUpper ? { verb: verbUpper } : {}),
+            ...(effectStr ? { effect: effectStr } : {}),
+            executorSession,
+            auditorSession,
+            ...(judgementRaw !== undefined ? { verdictJudgement: judgementRaw } : {}),
+            lastAudit: appliedAuditClear ? null : (eventLastAudit ?? saved.lastAudit ?? null),
+            ...(deliveryRound !== undefined ? { deliveryRound } : {}),
+            ...(Number.isFinite(eventTs) ? { eventUpdatedAt: eventTs } : {}),
+            eventStatus: status,
+            ...(typeof payload.round === 'number' && Number.isInteger(payload.round) && payload.round >= 0
+              ? { eventRound: payload.round }
+              : {}),
+            summaryChanged: changed,
+          };
+          this.enqueueEnterpriseNotification(
+            () => notifyEnterpriseTaskPairSummaryUpdated(db, saved, eventContext),
+            'Enterprise task pair summary notification failed',
+          );
         }
         return;
       }
@@ -16234,9 +21204,7 @@ export class WsBridge {
       }
       if (inputs.length === 0) return;
       const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
-      for (const row of changed) {
-        await globalTaskHub.notifyTaskUpdated(db, this.serverId, row.taskId, row);
-      }
+      await this.publishUpdatedSummaryRows(db, changed);
       return;
     }
 
@@ -16253,9 +21221,8 @@ export class WsBridge {
       }
       if (inputs.length === 0) return;
       const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
-      for (const row of changed) {
-        await globalTaskHub.notifyTaskUpdated(db, this.serverId, row.taskId, row);
-      }
+      await this.publishUpdatedSummaryRows(db, changed);
     }
+    });
   }
 }

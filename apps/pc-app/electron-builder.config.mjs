@@ -119,6 +119,12 @@ export function createPcAppElectronBuilderConfig({
   return {
     appId: PC_APP_BUNDLE_ID,
     productName: PC_APP_PRODUCT_NAME,
+    protocols: [
+      {
+        name: 'IM.codes',
+        schemes: ['imcodes'],
+      },
+    ],
     asar: true,
     npmRebuild: false,
     buildDependenciesFromSource: false,

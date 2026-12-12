@@ -15,8 +15,8 @@ interface Props {
 const chipStyle: Record<string, string | number> = {
   padding: '3px 10px',
   borderRadius: 6,
-  border: '1px solid #475569',
-  background: '#1e293b',
+  border: '1px solid rgba(255, 255, 255, 0.14)',
+  background: 'rgba(255, 255, 255, 0.06)',
   color: '#e2e8f0',
   fontSize: 12,
   cursor: 'pointer',

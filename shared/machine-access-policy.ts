@@ -11,9 +11,8 @@
  *   from any valid direct/group source. Participant access is the product's execute grant; viewers remain denied. The signed authority and canonical target binding
  *   prevent owner fallback or cross-target replay.
  *
- * Reading files is EXECUTE-class on purpose: the node's account can read credentials, keys and browser profiles, so "read any path"
- * is a privilege escalation for whoever holds it. Directory listing is the bounded exception for group participants: it powers the
- * shared remote-desktop picker without granting file fetch, upload, or command execution.
+ * Reading files and listing directories are EXECUTE-class: owners and effective participants (direct share or machine group)
+ * may invoke them when the node's exec switch is ON; viewers and unshared actors remain strictly denied.
  */
 import { COMPUTER_USE_TOOLS, isReadOnlyComputerUseTool, type ComputerUseToolName } from './computer-use.js';
 
@@ -34,6 +33,8 @@ export const MACHINE_ACTION = {
   FILE_FETCH: 'file_fetch',
   /** Directory browsing on the node: reconnaissance of the same files. */
   FILE_LIST: 'file_list',
+  /** Interactive PTY terminal session on the controlled node. */
+  TERMINAL: 'terminal',
 } as const;
 export type MachineAction = typeof MACHINE_ACTION[keyof typeof MACHINE_ACTION];
 
@@ -44,6 +45,7 @@ const EXECUTE_CLASS_ACTIONS: ReadonlySet<MachineAction> = new Set([
   MACHINE_ACTION.FILE_SEND,
   MACHINE_ACTION.FILE_FETCH,
   MACHINE_ACTION.FILE_LIST,
+  MACHINE_ACTION.TERMINAL,
 ]);
 
 export function machineActionRequiresExecute(action: MachineAction): boolean {
@@ -72,6 +74,10 @@ export const MACHINE_DENIAL_REASON = {
   EXEC_DISABLED: 'exec_disabled',
   /** The actor can operate the device but holds no execute grant (for example a direct participant without the grant). */
   EXECUTE_NOT_GRANTED: 'execute_not_granted',
+  /** The actor blocked this source host from accessing their own unshared private devices. */
+  PRIVATE_DEVICE_BLOCKED_FOR_HOST: 'private_device_blocked_for_host',
+  /** A presented per-turn authority grant (`trg_...`) was missing/expired/superseded (e.g. Server restart). */
+  TURN_AUTHORITY_INVALIDATED: 'turn_authority_invalidated',
   /** The action is unknown to this table. */
   UNKNOWN_ACTION: 'unknown_action',
 } as const;
@@ -81,7 +87,7 @@ export interface MachineAccessSubject {
   /** null = the actor has no operate access (not the owner / participant share / group member). */
   accessRole: 'owner' | 'participant' | 'viewer' | null;
   accessSource: MachineAccessSource | null;
-  /** The direct share row's exec_granted flag (group access is granted by accessSource=group). */
+  /** Retained for DB/API schema compatibility; effective participant role is the execute grant. */
   execGranted: boolean;
   /** The node's exec switch. */
   execEnabled: boolean;
@@ -100,11 +106,6 @@ export function evaluateMachineAction(subject: MachineAccessSubject, action: Mac
   // list_machines does not need the exec switch (a device can be listed while its exec is off).
   if (action === MACHINE_ACTION.LIST) return { allowed: true };
   if (!subject.execEnabled) return { allowed: false, reason: MACHINE_DENIAL_REASON.EXEC_DISABLED };
-  if (action === MACHINE_ACTION.FILE_LIST
-    && subject.accessRole === 'participant'
-    && subject.accessSource === MACHINE_ACCESS_SOURCE.GROUP) {
-    return { allowed: true };
-  }
   if (!machineActionRequiresExecute(action)) return { allowed: true };
   if (subject.accessSource === MACHINE_ACCESS_SOURCE.OWNER && subject.accessRole === 'owner') return { allowed: true };
   if (subject.accessRole === 'participant') {

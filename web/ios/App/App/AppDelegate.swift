@@ -1,8 +1,16 @@
 import UIKit
 import Capacitor
+import Security
 import StreamingSpeechPlugin
 import UserNotifications
 import WebKit
+import os.log
+#if canImport(IMCodesProKit)
+import IMCodesProKit
+#endif
+#if canImport(ImcodesProPlugin)
+import ImcodesProPlugin
+#endif
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -12,12 +20,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var shouldResetOtaBasePathOnAttach = false
     private var didRegisterLocalPlugins = false
     private var configuredWebViewId: ObjectIdentifier?
+    private var webContentNavigationProxy: WebContentNavigationProxy?
+    private let webContentCrashTracker = WebContentTerminationTracker()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
     private var windowBoundsObservation: NSKeyValueObservation?
+    private var webViewScrollOffsetObservation: NSKeyValueObservation?
+    private var isResettingWebViewScrollOffset = false
     private var observedWindowId: ObjectIdentifier?
     private var lastKeyboardScreenFrame: CGRect?
     private var lastMacBottomInsetPt: Double = 0
-    // #080d16 (--chrome-bg) — prevents light/black host flashes during macOS Space transitions.
+    private var resumeSnapshotState = ResumeSnapshotBridgeState()
+    private var resumeSnapshotCoverView: ResumeSnapshotCoverView?
+    private var resumeSnapshotTimeoutWorkItem: DispatchWorkItem?
+    private static let resumeSnapshotTimeoutSeconds: TimeInterval = 1.2
+    private static let resumeSnapshotFadeOutSeconds: TimeInterval = 0.08
+    // #080d16 (--chrome-bg) — prevents light/black host flashes during transitions on both iPhone and Mac.
     private static let macHostBackgroundColor = UIColor(red: 8.0 / 255.0, green: 13.0 / 255.0, blue: 22.0 / 255.0, alpha: 1.0)
 
     override init() {
@@ -31,12 +48,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             NotificationCenter.default.removeObserver(token)
         }
         windowBoundsObservation?.invalidate()
+        webViewScrollOffsetObservation?.invalidate()
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotCoverView?.releaseSnapshotBacking()
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         Self.shared = self
+        UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])
         // Set notification delegate so push notifications display in foreground
         UNUserNotificationCenter.current().delegate = self
+        Self.registerInteractiveNotificationCategories()
 
         WatchBridge.shared.activate()
 
@@ -72,14 +94,58 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
+        self.ensureNotificationCenterDelegate()
+        self.configureProLifecycleCallbacks()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.didBecomeActive(window: window)
+        #endif
         ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
 
         // Register local Capacitor plugins after the bridge initializes
         DispatchQueue.main.async {
             self.configureMacHostAppearance()
             self.registerLocalPluginsIfNeeded()
+            self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
         }
+    }
+
+    private func currentCapacitorNotificationRouter() -> NotificationRouter? {
+        return (window?.rootViewController as? CAPBridgeViewController)?.bridge?.notificationRouter
+    }
+
+    private func ensureNotificationCenterDelegate() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate !== self {
+            center.delegate = self
+        }
+    }
+
+    private func forwardCapacitorWillPresent(_ notification: UNNotification) -> UNNotificationPresentationOptions? {
+        guard let router = currentCapacitorNotificationRouter() else { return nil }
+        if notification.request.trigger?.isKind(of: UNPushNotificationTrigger.self) == true {
+            return router.pushNotificationHandler?.willPresent(notification: notification)
+        }
+        return router.localNotificationHandler?.willPresent(notification: notification)
+    }
+
+    private func forwardCapacitorDidReceive(_ response: UNNotificationResponse) {
+        guard let router = currentCapacitorNotificationRouter() else { return }
+        if response.notification.request.trigger?.isKind(of: UNPushNotificationTrigger.self) == true {
+            router.pushNotificationHandler?.didReceive(response: response)
+        } else {
+            router.localNotificationHandler?.didReceive(response: response)
+        }
+    }
+
+    static func resolveForegroundPresentationOptions(
+        proHandled: Bool,
+        capacitorOptions: UNNotificationPresentationOptions?
+    ) -> UNNotificationPresentationOptions {
+        if proHandled {
+            return [.sound, .badge]
+        }
+        return capacitorOptions ?? [.banner, .sound, .badge]
     }
 
     // Show push notifications even when app is in foreground
@@ -89,19 +155,58 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if Self.isShareInboxNotification(notification.request) {
             self.handleShareInboxNotification()
         }
-        completionHandler([.banner, .sound, .badge])
+        let capacitorOptions = self.forwardCapacitorWillPresent(notification)
+        var proHandled = false
+        #if canImport(IMCodesProKit)
+        let content = notification.request.content
+        proHandled = ProLiveActivityManager.shared.handleForegroundPushPresentation(
+            title: content.title,
+            subtitle: content.subtitle,
+            body: content.body,
+            categoryIdentifier: content.categoryIdentifier,
+            userInfo: content.userInfo
+        )
+        #endif
+        completionHandler(Self.resolveForegroundPresentationOptions(
+            proHandled: proHandled,
+            capacitorOptions: capacitorOptions
+        ))
     }
 
     // Drain SharedInbox and flush to WebView when user taps a local share notification banner
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.actionIdentifier == Self.approveRecommendedActionId
+            || response.actionIdentifier == Self.directReplyActionId {
+            Self.handleInteractiveAskQuestionResponse(response, completionHandler: completionHandler)
+            return
+        }
+        if response.actionIdentifier == Self.voiceReplyActionId {
+            let userInfo = response.notification.request.content.userInfo
+            let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.registerLocalPluginsIfNeeded()
+            ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
+            ShareReceiverPlugin.shared.flushToWebView()
+            #if canImport(IMCodesProKit)
+            DispatchQueue.main.async {
+                IMCodesProLifecycle.shared.dispatchVoiceReply(
+                    serverId: serverId.isEmpty ? nil : serverId,
+                    sessionName: session.isEmpty ? nil : session
+                )
+            }
+            #endif
+            completionHandler()
+            return
+        }
         if Self.isShareInboxNotification(response.notification.request) {
             self.handleShareInboxNotification()
         } else {
             self.registerLocalPluginsIfNeeded()
             ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
             ShareReceiverPlugin.shared.flushToWebView()
+            self.forwardCapacitorDidReceive(response)
         }
         completionHandler()
     }
@@ -136,11 +241,27 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             lastKeyboardScreenFrame = nil
             publishMacBottomInset(0)
         }
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.willResignActive(window: window)
+        #endif
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         // Use this method to release shared resources, save user data, invalidate timers, and store enough application state information to restore your application to its current state in case it is terminated later.
         // If your application supports background execution, this method is called instead of applicationWillTerminate: when the user quits.
+        handleSceneDidEnterBackground()
+    }
+
+    func handleSceneDidEnterBackground() {
+        self.captureResumeSnapshotIfNeeded()
+        // Routine app switching only triggers lightweight background trimming so returning
+        // to the foreground keeps active/recent chats warm instead of wiping caches.
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('imcodes:background-trim'));",
+            completionHandler: nil
+        )
     }
 
     func applicationWillEnterForeground(_ application: UIApplication) {
@@ -153,6 +274,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
         // Called as part of the transition from the background to the active state; here you can undo many of the changes made on entering the background.
         self.configureMacHostAppearance()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.willEnterForeground(window: window)
+        #endif
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
@@ -173,18 +297,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         WatchBridge.shared.activate()
 
         self.configureMacHostAppearance()
-        self.registerLocalPluginsIfNeeded()
+        let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        self.registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: isMacDesktop)
+        self.ensureNotificationCenterDelegate()
+        self.configureProLifecycleCallbacks()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.didBecomeActive(window: window)
+        #endif
         ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
+        self.scheduleResumeSnapshotDismissalOnFirstPaint()
 
         DispatchQueue.main.async {
             self.configureMacHostAppearance()
-            self.registerLocalPluginsIfNeeded()
+            self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
+            self.resetBadgeOnServer()
         }
-
-        // Notify server to reset badge counter
-        self.resetBadgeOnServer()
-        ShareReceiverPlugin.shared.flushToWebView()
     }
 
     func handleSceneGeometryDidUpdate(window sceneWindow: UIWindow? = nil) {
@@ -192,6 +320,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             attachSceneWindow(sceneWindow)
         }
         self.configureMacHostAppearance()
+        if let cover = self.resumeSnapshotCoverView {
+            let currentSize = self.currentBridgeWebView()?.bounds.size ?? self.window?.bounds.size ?? .zero
+            if ResumeSnapshotBridgePolicy.shouldClearOnGeometryChange(
+                coverWidth: Double(cover.bounds.width),
+                coverHeight: Double(cover.bounds.height),
+                currentWidth: Double(currentSize.width),
+                currentHeight: Double(currentSize.height),
+                isMacDesktop: Self.currentMacHostFlags().isMacDesktop
+            ) {
+                self.clearResumeSnapshotCover(reason: .geometryChange)
+            }
+        }
         self.recomputeAndPublishMacBottomInset()
         if let webView = self.currentBridgeWebView() {
             self.refreshMacHostSignal(webView)
@@ -209,6 +349,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func applicationWillTerminate(_ application: UIApplication) {
         // Called when the application is about to terminate. Save data if appropriate. See also applicationDidEnterBackground:.
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        handleMemoryWarning()
+    }
+
+    private func handleMemoryWarning() {
+        self.clearResumeSnapshotCover(reason: .memoryWarning)
+        URLCache.shared.removeAllCachedResponses()
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: [WKWebsiteDataTypeMemoryCache],
+            modifiedSince: .distantPast
+        ) {}
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));",
+            completionHandler: nil
+        )
     }
 
     // ── Push Notifications ──────────────────────────────────────────────────
@@ -236,6 +395,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             ShareReceiverPlugin.shared.flushToWebView()
             return true
         }
+        #if canImport(IMCodesProKit)
+        if IMCodesProLifecycle.shared.handleOpenURL(url) {
+            return true
+        }
+        #endif
         // Called when the app was launched with a url. Feel free to add additional processing here,
         // but if you want the App API to support tracking app url opens, make sure to keep this call
         return ApplicationDelegateProxy.shared.application(UIApplication.shared, open: url, options: options)
@@ -246,6 +410,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleContinueUserActivity(_ userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        #if canImport(IMCodesProKit)
+        if IMCodesProLifecycle.shared.handleContinueUserActivity(userActivity) {
+            return true
+        }
+        #endif
         // Called when the app was launched with an activity, including Universal Links.
         // Feel free to add additional processing here, but if you want the App API to support
         // tracking app url opens, make sure to keep this call
@@ -266,32 +435,91 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         completionHandler()
     }
 
-    private func registerLocalPluginsIfNeeded() {
+    private func registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: Bool = true) {
         guard let vc = window?.rootViewController as? CAPBridgeViewController,
               let bridge = vc.bridge else {
             return
         }
 
+        ensureNotificationCenterDelegate()
+        configureProLifecycleCallbacks()
+
         if !didRegisterLocalPlugins {
             bridge.registerPluginInstance(AuthSessionPlugin())
             bridge.registerPluginInstance(WatchBridgePlugin())
+            bridge.registerPluginInstance(PushReplyAuthPlugin())
             bridge.registerPluginInstance(ShareReceiverPlugin.shared)
             bridge.registerPluginInstance(FileTransferKeepAlivePlugin())
+            bridge.registerPluginInstance(LocalTcpTunnelPlugin())
+            bridge.registerPluginInstance(NativePasteControlPlugin())
             if bridge.plugin(withName: "StreamingSpeech") == nil {
                 bridge.registerPluginInstance(StreamingSpeechPlugin())
             }
+            #if canImport(ImcodesProPlugin)
+            if bridge.plugin(withName: "ImcodesPro") == nil {
+                bridge.registerPluginInstance(ImcodesProPlugin())
+            }
+            #endif
             didRegisterLocalPlugins = true
         }
 
         if let webView = bridge.webView {
             let webViewId = ObjectIdentifier(webView)
             if configuredWebViewId != webViewId {
+                self.clearResumeSnapshotCover(reason: .webViewChanged)
                 configureInputChrome(webView)
                 configuredWebViewId = webViewId
-            } else {
+            } else if ResumeSnapshotBridgePolicy.shouldInjectHostSignalOnBecomeActive(
+                isMacDesktop: Self.currentMacHostFlags().isMacDesktop,
+                alreadyConfiguredForCurrentWebView: !refreshHostSignalIfConfigured
+            ) {
                 refreshMacHostSignal(webView)
             }
+            ensureWebContentNavigationProxy(for: webView)
         }
+    }
+
+    private func ensureWebContentNavigationProxy(for webView: WKWebView) {
+        if let proxy = webContentNavigationProxy, webView.navigationDelegate === proxy {
+            return
+        }
+        let existingDelegate: WKNavigationDelegate?
+        if let existingProxy = webView.navigationDelegate as? WebContentNavigationProxy {
+            existingDelegate = existingProxy.wrappedDelegate
+        } else {
+            existingDelegate = webView.navigationDelegate
+        }
+        let proxy = WebContentNavigationProxy(
+            wrapping: existingDelegate,
+            tracker: webContentCrashTracker,
+            onProcessTerminated: { [weak self] in
+                DispatchQueue.main.async {
+                    self?.clearResumeSnapshotCover(reason: .webProcessTerminated)
+                }
+            }
+        )
+        webContentNavigationProxy = proxy
+        webView.navigationDelegate = proxy
+    }
+
+    private func configureProLifecycleCallbacks() {
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.onApproveInteractiveQuestion = { request, completion in
+            Self.submitInteractiveAskAnswer(
+                serverId: request.serverId,
+                session: request.sessionName,
+                toolUseId: request.toolUseId,
+                notifUserId: request.userId,
+                notifServerOrigin: request.serverOrigin,
+                replyAuth: request.replyAuth,
+                answer: request.answer,
+                title: request.notificationTitle,
+                removeNotificationIdentifier: nil,
+                postErrorNotification: false,
+                completion: completion
+            )
+        }
+        #endif
     }
 
     static func isMacDesktopHost(isiOSAppOnMac: Bool, isMacCatalyst: Bool) -> Bool {
@@ -335,7 +563,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     private func configureMacHostAppearance(webView: WKWebView? = nil) {
-        guard #available(iOS 14.0, *), ProcessInfo.processInfo.isiOSAppOnMac else { return }
         let bg = Self.macHostBackgroundColor
         window?.backgroundColor = bg
         if let rootVC = window?.rootViewController {
@@ -349,6 +576,163 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 targetWebView.underPageBackgroundColor = bg
             }
         }
+    }
+
+    private func captureResumeSnapshotIfNeeded() {
+        let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else {
+            clearResumeSnapshotCover(reason: .webViewChanged)
+            return
+        }
+        let bounds = webView.bounds
+        let webViewKey = ObjectIdentifier(webView).hashValue
+        guard let captureResult = resumeSnapshotState.beginOrRetainCapture(
+            webViewKey: webViewKey,
+            width: Double(bounds.width),
+            height: Double(bounds.height),
+            isMacDesktop: isMacDesktop
+        ) else {
+            clearResumeSnapshotCover(reason: isMacDesktop ? .macHost : .geometryChange)
+            return
+        }
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+
+        if captureResult.reuseExisting, let existingCover = resumeSnapshotCoverView {
+            existingCover.layer.removeAllAnimations()
+            existingCover.alpha = 1.0
+            if existingCover.superview !== vc.view {
+                vc.view.insertSubview(existingCover, aboveSubview: webView)
+            }
+            return
+        }
+
+        removeCoverViewImmediately()
+
+        let screenScale = Double(vc.view.window?.screen.scale ?? UIScreen.main.scale)
+        let cappedScale = CGFloat(ResumeSnapshotBridgePolicy.cappedSnapshotScale(screenScale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = cappedScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
+        var drawComplete = false
+        let snapshot = renderer.image { _ in
+            drawComplete = webView.drawHierarchy(in: bounds, afterScreenUpdates: false)
+        }
+        let cgImage = snapshot.cgImage
+        guard ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(
+            drawComplete: drawComplete,
+            hasCGImage: cgImage != nil
+        ), let cgImage else {
+            clearResumeSnapshotCover(reason: .geometryChange)
+            return
+        }
+
+        // Convert frame into vc.view coordinates and place immediately above webView inside
+        // rootViewController.view so window-level Pro Privacy Lock stays above this cover,
+        // and use zero UIImageView subviews so Pro launch splash lookup never replaces it with SplashPro.
+        let coverFrame = webView.superview === vc.view
+            ? webView.frame
+            : webView.convert(bounds, to: vc.view)
+        let coverView = ResumeSnapshotCoverView(frame: coverFrame, cgImage: cgImage, scale: cappedScale)
+        vc.view.insertSubview(coverView, aboveSubview: webView)
+        resumeSnapshotCoverView = coverView
+    }
+
+    private func scheduleResumeSnapshotDismissalOnFirstPaint() {
+        guard resumeSnapshotState.hasActiveCover, resumeSnapshotCoverView != nil else { return }
+        let generation = resumeSnapshotState.activeGeneration
+
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .timeout, animated: true)
+        }
+        resumeSnapshotTimeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.resumeSnapshotTimeoutSeconds, execute: timeoutItem)
+
+        guard let webView = currentBridgeWebView() else {
+            dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .webViewChanged, animated: false)
+            return
+        }
+
+        if #available(iOS 14.0, *) {
+            webView.callAsyncJavaScript(
+                "return await new Promise(function(resolve){ requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); }); });",
+                arguments: [:],
+                in: nil,
+                in: .page
+            ) { [weak self] result in
+                let probe: ResumeSnapshotPaintProbeResult
+                switch result {
+                case .success(let value):
+                    probe = .success((value as? Bool) == true)
+                case .failure:
+                    probe = .failure
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard ResumeSnapshotBridgePolicy.shouldDismissOnPaintProbe(
+                        probe,
+                        activeGeneration: self.resumeSnapshotState.activeGeneration,
+                        expectedGeneration: generation,
+                        hasActiveCover: self.resumeSnapshotState.hasActiveCover
+                    ) else {
+                        return
+                    }
+                    self.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
+                }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
+            }
+        }
+    }
+
+    private func dismissResumeSnapshotCoverIfCurrent(
+        generation: UInt64,
+        reason: ResumeSnapshotClearReason,
+        animated: Bool
+    ) {
+        guard resumeSnapshotState.dismissIfCurrent(generation: generation, reason: reason) else { return }
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+        guard let coverView = resumeSnapshotCoverView else { return }
+        if !animated {
+            removeCoverViewImmediately()
+            return
+        }
+        UIView.animate(
+            withDuration: Self.resumeSnapshotFadeOutSeconds,
+            delay: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction],
+            animations: {
+                coverView.alpha = 0
+            },
+            completion: { [weak self, weak coverView] _ in
+                coverView?.releaseSnapshotBacking()
+                coverView?.removeFromSuperview()
+                if self?.resumeSnapshotCoverView === coverView {
+                    self?.resumeSnapshotCoverView = nil
+                }
+            }
+        )
+    }
+
+    private func clearResumeSnapshotCover(reason: ResumeSnapshotClearReason) {
+        _ = resumeSnapshotState.forceClear(reason: reason)
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+        removeCoverViewImmediately()
+    }
+
+    private func removeCoverViewImmediately() {
+        guard let coverView = resumeSnapshotCoverView else { return }
+        coverView.layer.removeAllAnimations()
+        coverView.releaseSnapshotBacking()
+        coverView.removeFromSuperview()
+        resumeSnapshotCoverView = nil
     }
 
     /// Removes the leading/trailing shortcuts-bar button groups -- the
@@ -377,7 +761,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
            let manifest = Self.readBuildManifest(in: builtinPublic),
            let payloadData = try? JSONSerialization.data(withJSONObject: [
                "buildId": manifest.buildId,
-               "buildTime": manifest.buildTime
+               "buildTime": manifest.buildTime,
+               "edition": manifest.edition
            ]),
            let payloadJson = String(data: payloadData, encoding: .utf8) {
             scripts.append("window.__IMCODES_NATIVE_BUILD_INFO__ = \(payloadJson);")
@@ -409,8 +794,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private func refreshMacHostSignal(_ webView: WKWebView) {
         self.configureMacHostAppearance(webView: webView)
         self.observeMacWindowBoundsIfNeeded()
-        Self.clearInputAssistantItems(for: webView)
-        Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+        Self.ensureInputChromeSuppressedIfNeeded(for: webView)
         let signalScript = buildNativeHostSignalScript()
         if !signalScript.isEmpty {
             webView.evaluateJavaScript(signalScript, completionHandler: nil)
@@ -428,9 +812,53 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             webView?.evaluateJavaScript(signalScript, completionHandler: nil)
         }
         guard #available(iOS 14.0, *) else { return }
-        Self.clearInputAssistantItems(for: webView)
-        Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+        Self.ensureInputChromeSuppressedIfNeeded(for: webView)
         webView?.scrollView.keyboardDismissMode = .interactive
+        self.configureOuterScrollViewLock(for: webView)
+    }
+
+    static func shouldLockOuterWebViewScroll(isMacDesktop: Bool) -> Bool {
+        !isMacDesktop
+    }
+
+    /// Constrains the root `WKWebView.scrollView` against vertical bounce/rubber-banding and
+    /// clamps programmatic/residual pan offsets back to `.zero` on iPhone/iPad without disabling
+    /// `isScrollEnabled` (preserving `keyboardDismissMode = .interactive`) or replacing
+    /// `scrollView.delegate` (owned by WKWebView/Capacitor), keeping Mac hosts unaffected.
+    private func configureOuterScrollViewLock(for webView: WKWebView?) {
+        guard let webView else { return }
+        guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else {
+            webViewScrollOffsetObservation?.invalidate()
+            webViewScrollOffsetObservation = nil
+            return
+        }
+        let scrollView = webView.scrollView
+        scrollView.bounces = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        if abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 {
+            isResettingWebViewScrollOffset = true
+            scrollView.contentOffset = .zero
+            isResettingWebViewScrollOffset = false
+        }
+        webViewScrollOffsetObservation?.invalidate()
+        webViewScrollOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak scrollView] _, _ in
+            guard let self, let scrollView, !self.isResettingWebViewScrollOffset else { return }
+            guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else { return }
+            guard abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 else { return }
+            let reset = {
+                guard !self.isResettingWebViewScrollOffset else { return }
+                self.isResettingWebViewScrollOffset = true
+                defer { self.isResettingWebViewScrollOffset = false }
+                scrollView.contentOffset = .zero
+            }
+            if Thread.isMainThread {
+                reset()
+            } else {
+                DispatchQueue.main.async(execute: reset)
+            }
+        }
     }
 
     private final class MacEmptyInputAccessoryView: UIView {
@@ -441,6 +869,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     private static var macSuppressedInputClassIds = Set<ObjectIdentifier>()
     private static var macInputAccessoryAssocKey: UInt8 = 0
+    private static var suppressedInputChromeWebViewAssocKey: UInt8 = 0
+
+    private static func isInputChromeSuppressed(for webView: WKWebView) -> Bool {
+        objc_getAssociatedObject(webView, &suppressedInputChromeWebViewAssocKey) != nil
+    }
+
+    /// Runs the one-time `WKWebView` input-chrome suppression sweep and marks `webView` so
+    /// subsequent keyboard frame/show/textDidBeginEditing notifications return in O(1) without
+    /// traversing hundreds of `WKCompositingView` subviews.
+    private static func ensureInputChromeSuppressedIfNeeded(for webView: WKWebView?) {
+        guard #available(iOS 14.0, *), let webView else { return }
+        if isInputChromeSuppressed(for: webView) {
+            return
+        }
+        clearInputAssistantItems(for: webView)
+        installMacEmptyInputAccessoryIfNeeded(for: webView)
+    }
 
     /// Suppresses WebKit's `WKContentView.inputAccessoryView` and `UITextInputAssistantItem`
     /// groups across all iOS/iPadOS/Mac-Designed-for-iPad targets using strictly public UIKit APIs.
@@ -457,6 +902,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         var firstResponderSubview: UIView?
         var didPatchAnyClass = false
+        var foundInputAccessoryClass = false
         var visited = Set<ObjectIdentifier>()
         var stack: [UIView] = webView.scrollView.subviews
         while let current = stack.popLast() {
@@ -466,12 +912,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             }
             let cls: AnyClass = type(of: current)
             let clsId = ObjectIdentifier(cls)
-            if cls !== UIView.self,
-               !macSuppressedInputClassIds.contains(clsId),
-               let accMethod = class_getInstanceMethod(cls, accSel),
-               method_getImplementation(accMethod) != baseAccImp {
+            if cls !== UIView.self && macSuppressedInputClassIds.contains(clsId) {
+                foundInputAccessoryClass = true
+            } else if cls !== UIView.self,
+                      let accMethod = class_getInstanceMethod(cls, accSel),
+                      method_getImplementation(accMethod) != baseAccImp {
                 macSuppressedInputClassIds.insert(clsId)
                 didPatchAnyClass = true
+                foundInputAccessoryClass = true
 
                 let accBlock: @convention(block) (AnyObject) -> UIView? = { responder in
                     guard ProcessInfo.processInfo.isiOSAppOnMac else {
@@ -522,6 +970,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             stack.append(contentsOf: current.subviews)
         }
 
+        if foundInputAccessoryClass {
+            objc_setAssociatedObject(
+                webView,
+                &suppressedInputChromeWebViewAssocKey,
+                NSNumber(value: true),
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+
         if didPatchAnyClass {
             clearInputAssistantItems(for: webView)
             firstResponderSubview?.reloadInputViews()
@@ -539,9 +996,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             let viewId = ObjectIdentifier(current)
             guard visited.insert(viewId).inserted else { continue }
             let assistant = current.inputAssistantItem
-            assistant.leadingBarButtonGroups = []
-            assistant.trailingBarButtonGroups = []
-            assistant.allowsHidingShortcuts = true
+            if !assistant.leadingBarButtonGroups.isEmpty {
+                assistant.leadingBarButtonGroups = []
+            }
+            if !assistant.trailingBarButtonGroups.isEmpty {
+                assistant.trailingBarButtonGroups = []
+            }
+            if !assistant.allowsHidingShortcuts {
+                assistant.allowsHidingShortcuts = true
+            }
             stack.append(contentsOf: current.subviews)
         }
     }
@@ -667,12 +1130,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         ) { [weak self] notification in
             guard let self else { return }
             let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
-            DispatchQueue.main.async { [weak self] in
-                let wv = self?.currentBridgeWebView()
-                Self.clearInputAssistantItems(for: wv)
-                Self.installMacEmptyInputAccessoryIfNeeded(for: wv)
+            Self.ensureInputChromeSuppressedIfNeeded(for: webView)
+            if let webView, !Self.isInputChromeSuppressed(for: webView) {
+                DispatchQueue.main.async { [weak self] in
+                    Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
+                }
             }
             self.handleMacKeyboardFrameNotification(notification)
         }
@@ -683,9 +1145,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self.currentBridgeWebView())
             self.handleMacKeyboardFrameNotification(notification)
         }
 
@@ -695,9 +1155,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self.currentBridgeWebView())
             self.handleMacKeyboardFrameNotification(notification)
         }
 
@@ -726,9 +1184,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            let webView = self?.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
         }
 
         let textViewBegin = center.addObserver(
@@ -736,9 +1192,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            let webView = self?.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
         }
 
         keyboardObserverTokens = [
@@ -807,6 +1261,250 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         super.pressesCancelled(presses, with: event)
     }
 
+    enum ResumeSnapshotClearReason: String, Equatable {
+        case painted
+        case timeout
+        case memoryWarning
+        case geometryChange
+        case webProcessTerminated
+        case webViewChanged
+        case macHost
+    }
+
+    enum ResumeSnapshotPaintProbeResult: Equatable {
+        case success(Bool)
+        case failure
+    }
+
+    struct ResumeSnapshotBridgePolicy {
+        static func shouldCaptureSnapshot(isMacDesktop: Bool, width: Double, height: Double) -> Bool {
+            !isMacDesktop && width.isFinite && height.isFinite && width > 1 && height > 1
+        }
+
+        static func shouldInstallCapturedSnapshot(drawComplete: Bool, hasCGImage: Bool) -> Bool {
+            drawComplete && hasCGImage
+        }
+
+        static func shouldDismissOnPaintProbe(
+            _ probe: ResumeSnapshotPaintProbeResult,
+            activeGeneration: UInt64,
+            expectedGeneration: UInt64,
+            hasActiveCover: Bool
+        ) -> Bool {
+            guard hasActiveCover, activeGeneration != 0, activeGeneration == expectedGeneration else {
+                return false
+            }
+            switch probe {
+            case .success(let confirmed):
+                return confirmed
+            case .failure:
+                return false
+            }
+        }
+
+        static func cappedSnapshotScale(_ screenScale: Double) -> Double {
+            min(max(screenScale.isFinite ? screenScale : 1.0, 1.0), 2.0)
+        }
+
+        static func shouldInjectHostSignalOnBecomeActive(
+            isMacDesktop: Bool,
+            alreadyConfiguredForCurrentWebView: Bool
+        ) -> Bool {
+            isMacDesktop || !alreadyConfiguredForCurrentWebView
+        }
+
+        static func shouldClearOnGeometryChange(
+            coverWidth: Double,
+            coverHeight: Double,
+            currentWidth: Double,
+            currentHeight: Double,
+            isMacDesktop: Bool
+        ) -> Bool {
+            isMacDesktop || abs(coverWidth - currentWidth) > 0.5 || abs(coverHeight - currentHeight) > 0.5
+        }
+    }
+
+    final class ResumeSnapshotBridgeState {
+        private(set) var activeGeneration: UInt64 = 0
+        private(set) var hasActiveCover: Bool = false
+        private(set) var activeWebViewKey: Int?
+        private(set) var activeWidth: Double = 0
+        private(set) var activeHeight: Double = 0
+        private(set) var lastClearReason: ResumeSnapshotClearReason?
+
+        func beginOrRetainCapture(
+            webViewKey: Int,
+            width: Double,
+            height: Double,
+            isMacDesktop: Bool
+        ) -> (generation: UInt64, reuseExisting: Bool)? {
+            guard ResumeSnapshotBridgePolicy.shouldCaptureSnapshot(
+                isMacDesktop: isMacDesktop,
+                width: width,
+                height: height
+            ) else {
+                _ = forceClear(reason: isMacDesktop ? .macHost : .geometryChange)
+                return nil
+            }
+            if hasActiveCover,
+               activeWebViewKey == webViewKey,
+               !ResumeSnapshotBridgePolicy.shouldClearOnGeometryChange(
+                   coverWidth: activeWidth,
+                   coverHeight: activeHeight,
+                   currentWidth: width,
+                   currentHeight: height,
+                   isMacDesktop: false
+               ) {
+                activeGeneration &+= 1
+                return (generation: activeGeneration, reuseExisting: true)
+            }
+            activeGeneration &+= 1
+            hasActiveCover = true
+            activeWebViewKey = webViewKey
+            activeWidth = width
+            activeHeight = height
+            lastClearReason = nil
+            return (generation: activeGeneration, reuseExisting: false)
+        }
+
+        func isCurrent(generation: UInt64) -> Bool {
+            hasActiveCover && generation == activeGeneration
+        }
+
+        func dismissIfCurrent(
+            generation: UInt64,
+            reason: ResumeSnapshotClearReason = .painted
+        ) -> Bool {
+            guard isCurrent(generation: generation) else { return false }
+            hasActiveCover = false
+            activeWebViewKey = nil
+            activeWidth = 0
+            activeHeight = 0
+            lastClearReason = reason
+            return true
+        }
+
+        func dismissOnPaintProbeIfCurrent(
+            generation: UInt64,
+            probe: ResumeSnapshotPaintProbeResult
+        ) -> Bool {
+            guard ResumeSnapshotBridgePolicy.shouldDismissOnPaintProbe(
+                probe,
+                activeGeneration: activeGeneration,
+                expectedGeneration: generation,
+                hasActiveCover: hasActiveCover
+            ) else {
+                return false
+            }
+            return dismissIfCurrent(generation: generation, reason: .painted)
+        }
+
+        @discardableResult
+        func forceClear(reason: ResumeSnapshotClearReason) -> Bool {
+            let hadCover = hasActiveCover
+            activeGeneration &+= 1
+            hasActiveCover = false
+            activeWebViewKey = nil
+            activeWidth = 0
+            activeHeight = 0
+            lastClearReason = reason
+            return hadCover
+        }
+    }
+
+    final class WebContentTerminationTracker {
+        private var timestamps: [TimeInterval] = []
+        private let windowSeconds: TimeInterval
+        private let maxReloadsInWindow: Int
+
+        init(windowSeconds: TimeInterval = 10.0, maxReloadsInWindow: Int = 2) {
+            self.windowSeconds = windowSeconds
+            self.maxReloadsInWindow = maxReloadsInWindow
+        }
+
+        func shouldReloadAfterTermination(at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+            timestamps = timestamps.filter { now - $0 <= windowSeconds }
+            timestamps.append(now)
+            return timestamps.count <= maxReloadsInWindow
+        }
+    }
+
+    private final class ResumeSnapshotCoverView: UIView {
+        init(frame: CGRect, cgImage: CGImage, scale: CGFloat) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isOpaque = true
+            backgroundColor = AppDelegate.macHostBackgroundColor
+            autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            clipsToBounds = true
+            layer.contents = cgImage
+            layer.contentsScale = scale
+            layer.contentsGravity = .resizeAspectFill
+            layer.masksToBounds = true
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func releaseSnapshotBacking() {
+            layer.contents = nil
+        }
+    }
+
+    private final class WebContentNavigationProxy: NSObject, WKNavigationDelegate {
+        weak var wrappedDelegate: WKNavigationDelegate?
+        private let tracker: WebContentTerminationTracker
+        private let onProcessTerminated: (() -> Void)?
+
+        init(
+            wrapping delegate: WKNavigationDelegate?,
+            tracker: WebContentTerminationTracker,
+            onProcessTerminated: (() -> Void)? = nil
+        ) {
+            self.wrappedDelegate = delegate
+            self.tracker = tracker
+            self.onProcessTerminated = onProcessTerminated
+            super.init()
+        }
+
+        override func responds(to aSelector: Selector!) -> Bool {
+            if aSelector == #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:)) {
+                return true
+            }
+            if super.responds(to: aSelector) {
+                return true
+            }
+            return wrappedDelegate?.responds(to: aSelector) ?? false
+        }
+
+        override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            if let wrappedDelegate, wrappedDelegate.responds(to: aSelector) {
+                return wrappedDelegate
+            }
+            return super.forwardingTarget(for: aSelector)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onProcessTerminated?()
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeMemoryCache],
+                modifiedSince: .distantPast
+            ) {}
+            guard tracker.shouldReloadAfterTermination() else {
+                os_log("WKWebContent terminated repeatedly; skipping auto-reload to avoid crash loop", type: .error)
+                return
+            }
+            if let wrappedDelegate,
+               wrappedDelegate.responds(to: #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:))) {
+                wrappedDelegate.webViewWebContentProcessDidTerminate?(webView)
+            } else {
+                webView.reload()
+            }
+        }
+    }
+
     private static let nativeBundledBuildIdKey = "imcodes_native_bundled_build_id"
     private static let nativeBundledBuildTimeKey = "imcodes_native_bundled_build_time"
     private static let capgoServerBasePathKey = "serverBasePath"
@@ -821,6 +1519,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let buildId: String
         let buildTime: String
         let timestamp: Date
+        let edition: String
     }
 
     static func parseIso8601Date(_ raw: String) -> Date? {
@@ -850,8 +1549,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         guard let timestamp = parseIso8601Date(rawTime) else {
             return nil
         }
+        let edition: String
+        if let rawEditionValue = json["edition"] {
+            guard let editionString = rawEditionValue as? String,
+                  editionString == "public" || editionString == "enterprise" else {
+                return nil
+            }
+            edition = editionString
+        } else {
+            edition = "public"
+        }
         let buildId = (json["buildId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return BuildManifestInfo(buildId: buildId, buildTime: rawTime, timestamp: timestamp)
+        return BuildManifestInfo(buildId: buildId, buildTime: rawTime, timestamp: timestamp, edition: edition)
     }
 
     @discardableResult
@@ -879,6 +1588,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             guard fileManager.fileExists(atPath: indexURL.path),
                   let otaManifest = readBuildManifest(in: bundleDir, fileManager: fileManager) else {
                 return false
+            }
+            // Allow valid cross-edition OTA bundles (e.g. enterprise bundle on public app shell)
+            // even when the app's public builtin has a newer buildTime; enforce timestamp ordering
+            // within the same edition so App Store upgrades purge older same-edition snapshots.
+            if otaManifest.edition != builtinManifest.edition {
+                return true
             }
             return otaManifest.timestamp > builtinManifest.timestamp
         }
@@ -953,4 +1668,505 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         return didReset
     }
 
+    // ── Interactive Notification Actions (iOS Lock Screen & Apple Watch) ─────
+
+    static let askQuestionCategoryId = "IMCODES_ASK_QUESTION"
+    static let askQuestionReplyOnlyCategoryId = "IMCODES_ASK_QUESTION_REPLY"
+    static let approveRecommendedActionId = "IMCODES_APPROVE_RECOMMENDED"
+    static let voiceReplyActionId = "IMCODES_VOICE_REPLY"
+    static let directReplyActionId = "IMCODES_DIRECT_REPLY"
+    private static let pushReplyLogger = Logger(subsystem: "com.im.codes", category: "PushReply")
+    private static let replyStateLock = NSLock()
+    private static var activeReplyAuthGeneration: UInt64 = 1
+    private static var activeAskAnswerTasks = [ObjectIdentifier: URLSessionDataTask]()
+
+    static func currentReplyAuthGeneration() -> UInt64 {
+        replyStateLock.lock()
+        defer { replyStateLock.unlock() }
+        return activeReplyAuthGeneration
+    }
+
+    static func invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: Bool) {
+        replyStateLock.lock()
+        let tasks = drainAndAdvanceGenerationLocked()
+        replyStateLock.unlock()
+
+        for task in tasks {
+            task.cancel()
+        }
+        if clearDelivered {
+            let center = UNUserNotificationCenter.current()
+            center.removeAllDeliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+        }
+    }
+
+    /// Caller must hold `replyStateLock`.
+    fileprivate static func drainAndAdvanceGenerationLocked() -> [URLSessionDataTask] {
+        activeReplyAuthGeneration &+= 1
+        let tasks = Array(activeAskAnswerTasks.values)
+        activeAskAnswerTasks.removeAll()
+        return tasks
+    }
+
+    fileprivate static func withReplyStateLock<T>(_ body: () -> T) -> T {
+        replyStateLock.lock()
+        defer { replyStateLock.unlock() }
+        return body()
+    }
+
+    private static func unregisterActiveAskTask(_ task: URLSessionDataTask) {
+        replyStateLock.lock()
+        activeAskAnswerTasks.removeValue(forKey: ObjectIdentifier(task))
+        replyStateLock.unlock()
+    }
+
+    private static func originString(for url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        var origin = "\(scheme)://\(host)"
+        if let port = components.port {
+            let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            if !isDefaultPort {
+                origin += ":\(port)"
+            }
+        }
+        return origin
+    }
+
+    private static func localizedNotificationActionStrings() -> (approve: String, voiceReply: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
+        let lang = (Locale.preferredLanguages.first ?? "en").lowercased()
+        if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
+            return ("批准推薦", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
+        }
+        if lang.hasPrefix("zh") {
+            return ("批准推荐", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
+        }
+        return ("Approve Recommended", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+    }
+
+    static func registerInteractiveNotificationCategories() {
+        let strings = localizedNotificationActionStrings()
+        let approveAction = UNNotificationAction(
+            identifier: approveRecommendedActionId,
+            title: strings.approve,
+            options: [.authenticationRequired]
+        )
+        let voiceReplyAction = UNNotificationAction(
+            identifier: voiceReplyActionId,
+            title: strings.voiceReply,
+            options: [.foreground]
+        )
+        let replyAction = UNTextInputNotificationAction(
+            identifier: directReplyActionId,
+            title: strings.reply,
+            options: [.authenticationRequired],
+            textInputButtonTitle: strings.send,
+            textInputPlaceholder: strings.placeholder
+        )
+        let askCategory = UNNotificationCategory(
+            identifier: askQuestionCategoryId,
+            actions: [approveAction, voiceReplyAction, replyAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        let askReplyOnlyCategory = UNNotificationCategory(
+            identifier: askQuestionReplyOnlyCategoryId,
+            actions: [voiceReplyAction, replyAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([askCategory, askReplyOnlyCategory])
+    }
+
+    private static func handleInteractiveAskQuestionResponse(
+        _ response: UNNotificationResponse,
+        completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolUseId = (userInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notifUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notifServerOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let replyAuth = (userInfo["replyAuth"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let answer: String
+        if response.actionIdentifier == approveRecommendedActionId {
+            answer = (userInfo["recommendedAnswer"] as? String) ?? ""
+        } else if let textResponse = response as? UNTextInputNotificationResponse {
+            answer = textResponse.userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            answer = ""
+        }
+
+        let deliveredId = response.notification.request.identifier
+        let contentTitle = response.notification.request.content.title
+        submitInteractiveAskAnswer(
+            serverId: serverId,
+            session: session,
+            toolUseId: toolUseId,
+            notifUserId: notifUserId,
+            notifServerOrigin: notifServerOrigin,
+            replyAuth: replyAuth,
+            answer: answer,
+            title: contentTitle,
+            removeNotificationIdentifier: deliveredId,
+            postErrorNotification: true
+        ) { _ in
+            completionHandler()
+        }
+    }
+
+    static func submitInteractiveAskAnswer(
+        serverId rawServerId: String,
+        session rawSession: String,
+        toolUseId rawToolUseId: String,
+        notifUserId rawNotifUserId: String,
+        notifServerOrigin rawNotifServerOrigin: String,
+        replyAuth rawReplyAuth: String,
+        answer rawAnswer: String,
+        title: String,
+        removeNotificationIdentifier: String? = nil,
+        postErrorNotification: Bool = false,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        let serverId = rawServerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let session = rawSession.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolUseId = rawToolUseId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notifUserId = rawNotifUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notifServerOrigin = rawNotifServerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyAuth = rawReplyAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+        let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let (capturedGeneration, initialCreds): (UInt64, NotificationReplyCredentials?) = withReplyStateLock {
+            (activeReplyAuthGeneration, NotificationReplyAuthStore.loadLocked())
+        }
+        guard !serverId.isEmpty,
+              !session.isEmpty,
+              !toolUseId.isEmpty,
+              !notifUserId.isEmpty,
+              !notifServerOrigin.isEmpty,
+              !replyAuth.isEmpty,
+              !answer.isEmpty,
+              let creds = initialCreds,
+              creds.userId == notifUserId,
+              let baseURL = URL(string: creds.serverUrl),
+              let activeOrigin = originString(for: baseURL),
+              let notifOriginUrl = URL(string: notifServerOrigin),
+              let normalizedNotifOrigin = originString(for: notifOriginUrl),
+              normalizedNotifOrigin == activeOrigin else {
+            if postErrorNotification {
+                postBackgroundAskAnswerErrorNotification(title: title, serverId: serverId, session: session)
+            }
+            DispatchQueue.main.async {
+                completion(false)
+            }
+            return
+        }
+
+        let endpoint = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("server")
+            .appendingPathComponent(serverId)
+            .appendingPathComponent("session")
+            .appendingPathComponent("ask-answer")
+
+        let payload: [String: Any] = [
+            "sessionName": session,
+            "answer": answer,
+            "toolUseId": toolUseId,
+            "commandId": UUID().uuidString,
+            "expectedUserId": creds.userId,
+            "expectedServerOrigin": activeOrigin,
+            "replyAuth": replyAuth,
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            if postErrorNotification {
+                postBackgroundAskAnswerErrorNotification(title: title, serverId: serverId, session: session)
+            }
+            DispatchQueue.main.async {
+                completion(false)
+            }
+            return
+        }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(creds.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(creds.userId, forHTTPHeaderField: "x-imcodes-expected-user-id")
+        request.httpBody = bodyData
+
+        final class FinishState: @unchecked Sendable {
+            let lock = NSLock()
+            var didFinish = false
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        }
+        let finishState = FinishState()
+        var dataTask: URLSessionDataTask?
+
+        let finishOnce: @Sendable (Bool) -> Void = { confirmed in
+            finishState.lock.lock()
+            if finishState.didFinish {
+                finishState.lock.unlock()
+                return
+            }
+            finishState.didFinish = true
+            let taskToEnd = finishState.bgTaskId
+            finishState.bgTaskId = .invalid
+            finishState.lock.unlock()
+
+            DispatchQueue.main.async {
+                completion(confirmed)
+                if taskToEnd != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskToEnd)
+                }
+            }
+        }
+
+        let startedBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IMCodesAskAnswer") {
+            let taskToCancel: URLSessionDataTask? = withReplyStateLock { dataTask }
+            taskToCancel?.cancel()
+            finishOnce(false)
+        }
+        finishState.lock.lock()
+        if finishState.didFinish {
+            finishState.lock.unlock()
+            if startedBgTaskId != .invalid {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(startedBgTaskId)
+                }
+            }
+        } else {
+            finishState.bgTaskId = startedBgTaskId
+            finishState.lock.unlock()
+        }
+
+        // Atomically verify generation & credential match + register + start task inside replyStateLock
+        // so logout / account-switch invalidation can never miss a task about to start.
+        replyStateLock.lock()
+        guard activeReplyAuthGeneration == capturedGeneration,
+              let liveCreds = NotificationReplyAuthStore.loadLocked(),
+              liveCreds.userId == notifUserId,
+              let liveBaseURL = URL(string: liveCreds.serverUrl),
+              originString(for: liveBaseURL) == activeOrigin else {
+            replyStateLock.unlock()
+            finishOnce(false)
+            return
+        }
+
+        var createdTask: URLSessionDataTask?
+        createdTask = URLSession.shared.dataTask(with: request) { data, httpResp, err in
+            if let finishedTask = createdTask {
+                Self.unregisterActiveAskTask(finishedTask)
+            }
+            let statusCode = (httpResp as? HTTPURLResponse)?.statusCode ?? 0
+            let authStillValid = Self.currentReplyAuthGeneration() == capturedGeneration
+            var isConfirmed = false
+            if authStillValid, err == nil, (200...299).contains(statusCode), let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = json["ok"] as? Bool,
+               ok == true {
+                isConfirmed = true
+            }
+            if isConfirmed {
+                if let deliveredId = removeNotificationIdentifier, !deliveredId.isEmpty {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredId])
+                }
+            } else if postErrorNotification && authStillValid && (err as NSError?)?.code != NSURLErrorCancelled {
+                Self.pushReplyLogger.error("Background ask-answer failed: status=\(statusCode) err=\(err?.localizedDescription ?? "none")")
+                Self.postBackgroundAskAnswerErrorNotification(
+                    title: title,
+                    serverId: serverId,
+                    session: session
+                )
+            }
+            finishOnce(isConfirmed)
+        }
+        if let createdTask {
+            dataTask = createdTask
+            activeAskAnswerTasks[ObjectIdentifier(createdTask)] = createdTask
+            createdTask.resume()
+            replyStateLock.unlock()
+        } else {
+            replyStateLock.unlock()
+            finishOnce(false)
+        }
+    }
+
+    private static func postBackgroundAskAnswerErrorNotification(title: String, serverId: String, session: String) {
+        let strings = localizedNotificationActionStrings()
+        let content = UNMutableNotificationContent()
+        content.title = title.isEmpty ? strings.failedTitle : "\(title) · \(strings.failedTitle)"
+        content.body = strings.failedBody
+        content.sound = .default
+        var info: [String: String] = [:]
+        if !serverId.isEmpty { info["serverId"] = serverId }
+        if !session.isEmpty { info["session"] = session }
+        content.userInfo = info
+        let req = UNNotificationRequest(
+            identifier: "imcodes.ask_answer_err.\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+}
+
+struct NotificationReplyCredentials: Codable {
+    let serverUrl: String
+    let apiKey: String
+    let userId: String
+}
+
+enum NotificationReplyAuthStore {
+    private static let service = "com.im.codes.push-reply-auth"
+    private static let account = "active-account"
+
+    static func normalizeServerUrl(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil else {
+            return nil
+        }
+        if scheme == "https" {
+            return trimmed
+        }
+        #if DEBUG
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
+            return trimmed
+        }
+        #endif
+        return nil
+    }
+
+    @discardableResult
+    static func save(serverUrl: String, apiKey: String, userId: String) -> Bool {
+        guard let normalizedUrl = normalizeServerUrl(serverUrl) else { return false }
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUserId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty,
+              !trimmedUserId.isEmpty,
+              let data = try? JSONEncoder().encode(NotificationReplyCredentials(serverUrl: normalizedUrl, apiKey: trimmedKey, userId: trimmedUserId)) else {
+            return false
+        }
+
+        var cancelledTasks: [URLSessionDataTask] = []
+        var switchedAccountOrServer = false
+        let saved: Bool = AppDelegate.withReplyStateLock {
+            if let existing = loadLocked(), existing.userId != trimmedUserId || existing.serverUrl != normalizedUrl {
+                switchedAccountOrServer = true
+                cancelledTasks = AppDelegate.drainAndAdvanceGenerationLocked()
+            }
+
+            let baseQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+            ]
+            SecItemDelete(baseQuery as CFDictionary)
+
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+
+        for task in cancelledTasks {
+            task.cancel()
+        }
+        if switchedAccountOrServer {
+            let center = UNUserNotificationCenter.current()
+            center.removeAllDeliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+        }
+        return saved
+    }
+
+    static func load() -> NotificationReplyCredentials? {
+        return AppDelegate.withReplyStateLock { loadLocked() }
+    }
+
+    /// Caller must hold `AppDelegate.replyStateLock`.
+    fileprivate static func loadLocked() -> NotificationReplyCredentials? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let creds = try? JSONDecoder().decode(NotificationReplyCredentials.self, from: data),
+              let normalizedUrl = normalizeServerUrl(creds.serverUrl),
+              !creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !creds.userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return NotificationReplyCredentials(
+            serverUrl: normalizedUrl,
+            apiKey: creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            userId: creds.userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    static func clear() {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let cancelledTasks: [URLSessionDataTask] = AppDelegate.withReplyStateLock {
+            SecItemDelete(baseQuery as CFDictionary)
+            return AppDelegate.drainAndAdvanceGenerationLocked()
+        }
+        for task in cancelledTasks {
+            task.cancel()
+        }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
+    }
+}
+
+@objc(PushReplyAuthPlugin)
+public class PushReplyAuthPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "PushReplyAuthPlugin"
+    public let jsName = "PushReplyAuth"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "syncAuth", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "clearAuth", returnType: CAPPluginReturnPromise),
+    ]
+
+    @objc func syncAuth(_ call: CAPPluginCall) {
+        let serverUrl = call.getString("serverUrl") ?? ""
+        let apiKey = call.getString("apiKey") ?? ""
+        let userId = call.getString("userId") ?? ""
+        let ok = NotificationReplyAuthStore.save(serverUrl: serverUrl, apiKey: apiKey, userId: userId)
+        call.resolve(["ok": ok])
+    }
+
+    @objc func clearAuth(_ call: CAPPluginCall) {
+        NotificationReplyAuthStore.clear()
+        call.resolve(["ok": true])
+    }
 }

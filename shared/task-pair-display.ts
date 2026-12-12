@@ -78,6 +78,23 @@ export function buildDependencyTitleRecord(
   return Object.keys(titles).length > 0 ? titles : undefined;
 }
 
+/** Collect dependency IDs whose same-project task state has already reached Brain-accepted `done`. */
+export function buildDependencyCompletedIds(
+  dependsOn: readonly string[] | undefined,
+  lookup: (taskId: string) => { status?: unknown } | undefined,
+): string[] | undefined {
+  if (!dependsOn?.length) return undefined;
+  const doneIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of dependsOn) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (lookup(id)?.status === 'done') doneIds.push(id);
+  }
+  return doneIds.length > 0 ? doneIds : undefined;
+}
+
 /** Resolve one dependency task id to its display title, falling back gracefully to raw taskId. */
 export function resolveTaskPairDependencyTitle(
   taskId: string,

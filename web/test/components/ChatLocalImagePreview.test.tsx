@@ -103,4 +103,42 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
     await waitFor(() => expect(container.querySelector('.chat-local-image-preview-error')).not.toBeNull());
     expect(container.querySelector('.chat-local-image-preview-error .chat-local-image-preview-caption [data-testid="img-cap"]')).toBeTruthy();
   });
+
+  it('renders eagerly without loading="lazy" and recovers from error when retry is clicked', async () => {
+    const onLoadFailed = vi.fn();
+    const loader = vi
+      .fn()
+      .mockResolvedValueOnce({ dataUrl: 'https://host/api/server/s1/uploads/dead/download', alt: 'pic.png', onLoadFailed })
+      .mockResolvedValueOnce({ dataUrl: STREAM_URL, alt: 'pic.png' });
+
+    const { container } = render(
+      <ChatLocalImagePreview
+        path="/repo/pic.png"
+        loadImagePreview={loader}
+        caption={<span data-testid="img-cap">#1 pic.png</span>}
+      />,
+    );
+
+    await waitFor(() => expect(container.querySelector('img')).not.toBeNull());
+    const initialImg = container.querySelector('img') as HTMLImageElement;
+    expect(initialImg.getAttribute('loading')).toBeNull();
+
+    // Expire / fail load -> enters error state with retry button, invokes onLoadFailed once.
+    fireEvent.error(initialImg);
+    await waitFor(() => expect(container.querySelector('.chat-local-image-preview-error')).not.toBeNull());
+    expect(onLoadFailed).toHaveBeenCalledTimes(1);
+
+    const retryBtn = container.querySelector('.chat-local-image-preview-retry-btn') as HTMLButtonElement | null;
+    expect(retryBtn).not.toBeNull();
+    fireEvent.click(retryBtn!);
+
+    // Retry re-invokes loader cleanly without calling stale onLoadFailed a second time.
+    await waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(container.querySelector('img')?.getAttribute('src')).toBe(STREAM_URL));
+    fireEvent.load(container.querySelector('img') as HTMLImageElement);
+    await waitFor(() => expect(container.querySelector('.chat-local-image-preview-error')).toBeNull());
+    expect(container.querySelector('.chat-local-image-preview-loading')).toBeNull();
+    expect(onLoadFailed).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.chat-local-image-preview-caption [data-testid="img-cap"]')).toBeTruthy();
+  });
 });

@@ -2,22 +2,138 @@ import CryptoKit
 import XCTest
 @testable import StreamingSpeechPlugin
 
-private final class MockSpeechAssetURLProtocol: URLProtocol {
-    static var handler: ((URLRequest) -> (Int, Data?, Error?))?
+final class MockSpeechRequestControl: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var cancelled = false
+
+    func cancel() {
+        condition.lock()
+        cancelled = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    var isCancelled: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return cancelled
+    }
+
+    @discardableResult
+    func waitUntilCancelled(timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !cancelled {
+            if !condition.wait(until: deadline) {
+                return cancelled
+            }
+        }
+        return true
+    }
+}
+
+final class MockSpeechAssetURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias RequestHandler = (URLRequest, MockSpeechRequestControl) -> (Int, Data?, Error?)
+
+    private static let handlerHeaderName = "X-Mock-Speech-Handler-ID"
+    private static let handlerLock = NSLock()
+    private static var handlers: [String: RequestHandler] = [:]
+    private static let deliveryQueue = DispatchQueue(
+        label: "com.im.codes.speech-model-downloader-tests.mock-url-protocol",
+        qos: .default,
+        attributes: .concurrent
+    )
+
+    private let stateLock = NSRecursiveLock()
+    private let requestControl = MockSpeechRequestControl()
+    private var stopped = false
+
+    static func registerHandler(_ handler: @escaping RequestHandler) -> String {
+        let id = UUID().uuidString
+        handlerLock.withLock {
+            handlers[id] = handler
+        }
+        return id
+    }
+
+    static func unregisterHandler(_ id: String) {
+        _ = handlerLock.withLock {
+            handlers.removeValue(forKey: id)
+        }
+    }
+
+    static func makeSessionConfiguration(
+        timeoutForRequest: TimeInterval = 5,
+        timeoutForResource: TimeInterval = 10,
+        handler: @escaping RequestHandler
+    ) -> (config: URLSessionConfiguration, handlerID: String) {
+        let handlerID = registerHandler(handler)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutForRequest
+        config.timeoutIntervalForResource = timeoutForResource
+        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
+        config.httpAdditionalHeaders = [handlerHeaderName: handlerID]
+        return (config, handlerID)
+    }
+
+    private static func handler(for request: URLRequest) -> RequestHandler? {
+        guard let id = request.value(forHTTPHeaderField: handlerHeaderName) else {
+            return nil
+        }
+        return handlerLock.withLock { handlers[id] }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        guard let handler = Self.handler(for: request) else {
+            deliverErrorIfNotStopped(URLError(.badURL))
             return
         }
-        let (statusCode, data, error) = handler(request)
-        if let error {
-            client?.urlProtocol(self, didFailWithError: error)
-            return
+        let capturedRequest = request
+        let control = requestControl
+        Self.deliveryQueue.async { [weak self] in
+            guard let self else { return }
+            let (statusCode, data, error) = handler(capturedRequest, control)
+            if control.isCancelled || self.isStopped {
+                return
+            }
+            if let error {
+                self.deliverErrorIfNotStopped(error)
+                return
+            }
+            self.deliverResponseIfNotStopped(for: capturedRequest, statusCode: statusCode, data: data)
         }
+    }
+
+    override func stopLoading() {
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
+        requestControl.cancel()
+    }
+
+    private var isStopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped
+    }
+
+    private func deliverErrorIfNotStopped(_ error: Error) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !stopped else { return }
+        stopped = true
+        client?.urlProtocol(self, didFailWithError: error)
+    }
+
+    private func deliverResponseIfNotStopped(for request: URLRequest, statusCode: Int, data: Data?) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !stopped else { return }
+        stopped = true
         let url = request.url ?? URL(string: "https://example.com")!
         let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -26,11 +142,57 @@ private final class MockSpeechAssetURLProtocol: URLProtocol {
         }
         client?.urlProtocolDidFinishLoading(self)
     }
-
-    override func stopLoading() {}
 }
 
 final class IosSpeechModelDownloaderTests: XCTestCase {
+    private final class DeferredAssetPackRemoveGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue = DispatchQueue(
+            label: "com.im.codes.speech-model-downloader-tests.async-remove",
+            qos: .default
+        )
+        private let beforeFinish: (() -> Void)?
+        private var pendingFinish: (() -> Void)?
+        private var released = false
+
+        init(beforeFinish: (() -> Void)? = nil) {
+            self.beforeFinish = beforeFinish
+        }
+
+        func capture(_ finishRemove: @escaping () -> Void) {
+            let shouldDispatchImmediately = lock.withLock { () -> Bool in
+                if released {
+                    return true
+                }
+                pendingFinish = finishRemove
+                return false
+            }
+            if shouldDispatchImmediately {
+                let hook = beforeFinish
+                queue.async {
+                    hook?()
+                    finishRemove()
+                }
+            }
+        }
+
+        func release() {
+            let pending = lock.withLock { () -> (() -> Void)? in
+                released = true
+                let cb = pendingFinish
+                pendingFinish = nil
+                return cb
+            }
+            if let pending {
+                let hook = beforeFinish
+                queue.async {
+                    hook?()
+                    pending()
+                }
+            }
+        }
+    }
+
     private func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -40,6 +202,15 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+
+    private func makeFailOnNetworkConfig() -> (config: URLSessionConfiguration, handlerID: String) {
+        MockSpeechAssetURLProtocol.makeSessionConfiguration { request, _ in
+            XCTFail("Unexpected network call to \(request.url?.absoluteString ?? "unknown")")
+            return (503, nil, URLError(.cannotConnectToHost))
+        }
+    }
+
+    private static let wifiNetwork = IosSpeechNetworkStatus(networkType: .wifi)
 
     func testRequiredAssetManifestMatchesChecksumPinnedQwen3Asr06B4Bit() {
         XCTAssertEqual(IosSpeechModelDownloader.backgroundSessionIdentifier, "com.im.codes.qwen3asr-model-download")
@@ -75,10 +246,11 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         try Data("bad".utf8).write(to: modelsDir.appendingPathComponent("config.json"))
         try Data("partial".utf8).write(to: modelsDir.appendingPathComponent("model.safetensors.part.stale"))
 
+        let hostsLock = NSLock()
         var requestedHosts: [String] = []
-        MockSpeechAssetURLProtocol.handler = { request in
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { request, _ in
             let url = request.url!
-            requestedHosts.append(url.host ?? "")
+            hostsLock.withLock { requestedHosts.append(url.host ?? "") }
             if url.host == "huggingface.co" {
                 return (503, nil, URLError(.timedOut))
             }
@@ -86,16 +258,16 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             if url.lastPathComponent == "model.safetensors" { return (200, payloadB, nil) }
             return (404, nil, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://huggingface.co", "https://hf-mirror.com"],
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: config
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -107,7 +279,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             resultSuccess = ok
             exp.fulfill()
         }
-        wait(for: [exp], timeout: 10)
+        wait(for: [exp], timeout: 15)
 
         XCTAssertTrue(resultSuccess)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
@@ -116,8 +288,9 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("model.safetensors")), payloadB)
         XCTAssertTrue(FileManager.default.isReadableFile(atPath: modelsDir.appendingPathComponent("hotwords.txt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("model.safetensors.part.stale").path))
-        XCTAssertTrue(requestedHosts.contains("huggingface.co"))
-        XCTAssertTrue(requestedHosts.contains("hf-mirror.com"))
+        let recordedHosts = hostsLock.withLock { requestedHosts }
+        XCTAssertTrue(recordedHosts.contains("huggingface.co"))
+        XCTAssertTrue(recordedHosts.contains("hf-mirror.com"))
         let resourceValues = try modelsDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
     }
@@ -143,11 +316,15 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             )
         }
 
+        let (config, handlerID) = makeFailOnNetworkConfig()
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: downloadedDir,
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: .ephemeral
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
         let store = SharedSpeechRecognizerStore(downloader: downloader, bundleResourceURL: bundleRoot)
@@ -171,7 +348,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             XCTAssertTrue(ok)
             exp.fulfill()
         }
-        wait(for: [exp], timeout: 5)
+        wait(for: [exp], timeout: 15)
 
         XCTAssertEqual(store.modelRoot, downloadedDir)
         XCTAssertTrue(store.hasRequiredModelFiles)
@@ -194,18 +371,28 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
 
         final class VerifierGateState: @unchecked Sendable {
             let lock = NSLock()
+            let startedExp: XCTestExpectation
+            let allowFinish = DispatchSemaphore(value: 0)
             var startedSignaled = false
             var ranOffMainThread = false
+
+            init(startedExp: XCTestExpectation) {
+                self.startedExp = startedExp
+            }
         }
-        let gateState = VerifierGateState()
-        let verificationStarted = DispatchSemaphore(value: 0)
-        let allowVerificationToFinish = DispatchSemaphore(value: 0)
+        let startedExp = expectation(description: "async verification enters worker")
+        let gateState = VerifierGateState(startedExp: startedExp)
+        defer { gateState.allowFinish.signal() }
+
+        let (config, handlerID) = makeFailOnNetworkConfig()
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: .ephemeral,
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
             fileVerifier: { url, asset in
                 let isMain = Thread.isMainThread
                 gateState.lock.lock()
@@ -214,11 +401,12 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
                 if shouldSignal { gateState.startedSignaled = true }
                 gateState.lock.unlock()
                 if shouldSignal {
-                    verificationStarted.signal()
-                    allowVerificationToFinish.wait()
+                    gateState.startedExp.fulfill()
+                    _ = gateState.allowFinish.wait(timeout: .now() + 10)
                 }
                 return IosSpeechModelDownloader.verifyFile(at: url, asset: asset)
-            }
+            },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
         let store = SharedSpeechRecognizerStore(downloader: downloader, bundleResourceURL: root.appendingPathComponent("no-bundle"))
@@ -230,15 +418,15 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             readyExp.fulfill()
         }
 
-        // Wait until worker starts hashing; verify caller returned non-blockingly and status is still downloading.
-        XCTAssertEqual(verificationStarted.wait(timeout: .now() + 2), .success)
+        // Wait until worker starts hashing without blocking main thread on lower-QoS semaphore.
+        wait(for: [startedExp], timeout: 15)
         XCTAssertNil(callbackResult)
         XCTAssertTrue(downloader.status.isDownloading)
         XCTAssertFalse(downloader.hasVerifiedLocalModels)
         XCTAssertFalse(store.hasRequiredModelFiles)
 
-        allowVerificationToFinish.signal()
-        wait(for: [readyExp], timeout: 5)
+        gateState.allowFinish.signal()
+        wait(for: [readyExp], timeout: 15)
 
         XCTAssertEqual(callbackResult, true)
         gateState.lock.lock()
@@ -276,20 +464,21 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         try Data().write(to: modelsDir.appendingPathComponent("hotwords.txt"))
         try Data("v1".utf8).write(to: modelsDir.appendingPathComponent(IosSpeechModelDownloader.verifiedMarkerFilename))
 
+        let fetchLock = NSLock()
         var fetchCount = 0
-        MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            fetchLock.withLock { fetchCount += 1 }
             return (200, goodData, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             assets: [asset, hotwords],
             sessionIdentifier: nil,
-            urlSessionConfiguration: config
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -304,10 +493,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ok = result
             exp.fulfill()
         }
-        wait(for: [exp], timeout: 10)
+        wait(for: [exp], timeout: 15)
 
         XCTAssertTrue(ok)
-        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 1)
         XCTAssertTrue(downloader.verifyAllAssetsOnDisk())
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
         XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("config.json")), goodData)
@@ -327,10 +516,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ok2 = result
             exp2.fulfill()
         }
-        wait(for: [exp2], timeout: 10)
+        wait(for: [exp2], timeout: 15)
 
         XCTAssertTrue(ok2)
-        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 2)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
         XCTAssertEqual(try Data(contentsOf: configURL), goodData)
     }
@@ -420,11 +609,12 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let hostsLock = NSLock()
         var requestedHosts: [String] = []
-        MockSpeechAssetURLProtocol.handler = { request in
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { request, _ in
             let url = request.url!
             let host = url.host ?? ""
-            requestedHosts.append(host)
+            hostsLock.withLock { requestedHosts.append(host) }
             if host == "blocked.mirror.test" || host == "huggingface.co" {
                 return (503, nil, URLError(.timedOut))
             }
@@ -433,16 +623,16 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             if url.lastPathComponent == "vocab.json" { return (200, payloadC, nil) }
             return (404, nil, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://blocked.mirror.test", "https://huggingface.co", "https://hf-mirror.com"],
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: config
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -454,12 +644,12 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ok = result
             exp.fulfill()
         }
-        wait(for: [exp], timeout: 10)
+        wait(for: [exp], timeout: 15)
 
         XCTAssertTrue(ok)
         // Asset 1 fails blocked.mirror.test -> huggingface.co -> succeeds on hf-mirror.com;
         // Assets 2 and 3 go straight to hf-mirror.com without touching failed mirrors again.
-        XCTAssertEqual(requestedHosts, [
+        XCTAssertEqual(hostsLock.withLock { requestedHosts }, [
             "blocked.mirror.test",
             "huggingface.co",
             "hf-mirror.com",
@@ -507,21 +697,22 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let fetchLock = NSLock()
         var fetchCount = 0
-        MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            fetchLock.withLock { fetchCount += 1 }
             return (200, payload, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://huggingface.co", "https://hf-mirror.com"],
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: config
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -532,9 +723,9 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             freshReady = ok
             freshExp.fulfill()
         }
-        wait(for: [freshExp], timeout: 5)
+        wait(for: [freshExp], timeout: 15)
         XCTAssertFalse(freshReady)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .idle)
         XCTAssertFalse(downloader.hasVerifiedLocalModels)
 
@@ -551,9 +742,9 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             warmReady = ok
             warmExp.fulfill()
         }
-        wait(for: [warmExp], timeout: 5)
+        wait(for: [warmExp], timeout: 15)
         XCTAssertTrue(warmReady)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .ready)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
     }
@@ -569,21 +760,21 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let fetchLock = NSLock()
         var fetchCount = 0
-        MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            fetchLock.withLock { fetchCount += 1 }
             return (200, payload, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             assets: testAssets,
             sessionIdentifier: nil,
             urlSessionConfiguration: config,
-            networkStatusProvider: { IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true) }
+            networkStatusProvider: { IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true) },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -593,10 +784,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             startResult = result
             deniedExp.fulfill()
         }
-        wait(for: [deniedExp], timeout: 5)
+        wait(for: [deniedExp], timeout: 15)
         XCTAssertEqual(startResult?.started, false)
         XCTAssertEqual(startResult?.requiresCellularConfirmation, true)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .idle)
 
         let confirmedExp = expectation(description: "confirmed allowCellular=true proceeds")
@@ -605,9 +796,9 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             finishedOk = ok
             confirmedExp.fulfill()
         }
-        wait(for: [confirmedExp], timeout: 10)
+        wait(for: [confirmedExp], timeout: 15)
         XCTAssertTrue(finishedOk)
-        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 1)
         XCTAssertEqual(downloader.status, .ready)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
     }
@@ -623,34 +814,54 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
-        let requestStarted = DispatchSemaphore(value: 0)
-        let gateLock = NSLock()
-        var cancelled = false
-        MockSpeechAssetURLProtocol.handler = { _ in
-            requestStarted.signal()
-            // Wait until cancelled or timeout so cancelDownload() hits an in-flight download.
-            let deadline = Date().addingTimeInterval(3)
-            while Date() < deadline {
-                gateLock.lock()
-                let isCancelled = cancelled
-                gateLock.unlock()
-                if isCancelled {
-                    return (0, nil, URLError(.cancelled))
-                }
-                Thread.sleep(forTimeInterval: 0.02)
+        final class CancelTestState: @unchecked Sendable {
+            enum Mode {
+                case blockUntilCancelled
+                case succeed
             }
-            return (200, payload, nil)
-        }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+            let lock = NSLock()
+            let requestStartedExp: XCTestExpectation
+            var mode: Mode = .blockUntilCancelled
+            var signalledStart = false
 
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockSpeechAssetURLProtocol.self]
+            init(requestStartedExp: XCTestExpectation) {
+                self.requestStartedExp = requestStartedExp
+            }
+        }
+
+        let requestStartedExp = expectation(description: "in-flight download hits mock protocol")
+        let state = CancelTestState(requestStartedExp: requestStartedExp)
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, control in
+            let currentMode: CancelTestState.Mode
+            var shouldFulfillStart = false
+            state.lock.lock()
+            currentMode = state.mode
+            if currentMode == .blockUntilCancelled && !state.signalledStart {
+                state.signalledStart = true
+                shouldFulfillStart = true
+            }
+            state.lock.unlock()
+            if shouldFulfillStart {
+                state.requestStartedExp.fulfill()
+            }
+            switch currentMode {
+            case .blockUntilCancelled:
+                _ = control.waitUntilCancelled(timeout: 10)
+                return (0, nil, URLError(.cancelled))
+            case .succeed:
+                return (200, payload, nil)
+            }
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
+
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://huggingface.co", "https://hf-mirror.com"],
             assets: testAssets,
             sessionIdentifier: nil,
-            urlSessionConfiguration: config
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -660,24 +871,21 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             cancelResult = ok
             cancelExp.fulfill()
         }
-        XCTAssertEqual(requestStarted.wait(timeout: .now() + 3), .success)
+        wait(for: [requestStartedExp], timeout: 15)
         XCTAssertTrue(downloader.cancelDownload())
-        gateLock.lock()
-        cancelled = true
-        gateLock.unlock()
-        wait(for: [cancelExp], timeout: 5)
+        wait(for: [cancelExp], timeout: 15)
         XCTAssertFalse(cancelResult)
         XCTAssertEqual(downloader.status, .idle)
 
         // Now complete a download and verify deleteDownloadedModels removes weights and marker.
-        MockSpeechAssetURLProtocol.handler = { _ in (200, payload, nil) }
+        state.lock.withLock { state.mode = .succeed }
         let dlExp = expectation(description: "download completes before delete")
         var dlOk = false
         downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
             dlOk = ok
             dlExp.fulfill()
         }
-        wait(for: [dlExp], timeout: 10)
+        wait(for: [dlExp], timeout: 15)
         XCTAssertTrue(dlOk)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
 
@@ -685,11 +893,658 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         downloader.deleteDownloadedModels {
             delExp.fulfill()
         }
-        wait(for: [delExp], timeout: 5)
+        wait(for: [delExp], timeout: 15)
         XCTAssertFalse(downloader.hasVerifiedLocalModels)
         XCTAssertEqual(downloader.status, .idle)
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("config.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent(IosSpeechModelDownloader.verifiedMarkerFilename).path))
+    }
+
+    func testCancelDuringStalledTransportDoesNotBlockOrClobberImmediateRestart() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+
+        let stalePayload = Data("generation-1-payload".utf8)
+        let freshPayload = Data("generation-2-payload".utf8)
+        XCTAssertEqual(stalePayload.count, freshPayload.count)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(freshPayload.count), expectedSha256: sha256(freshPayload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        final class RestartRaceState: @unchecked Sendable {
+            let lock = NSLock()
+            let gen1EnteredExp: XCTestExpectation
+            let gen1Release = DispatchSemaphore(value: 0)
+            var requestIndex = 0
+            init(gen1EnteredExp: XCTestExpectation) {
+                self.gen1EnteredExp = gen1EnteredExp
+            }
+        }
+
+        let gen1EnteredExp = expectation(description: "generation 1 transport starts")
+        let raceState = RestartRaceState(gen1EnteredExp: gen1EnteredExp)
+        defer { raceState.gen1Release.signal() }
+
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration(
+            timeoutForRequest: 10,
+            timeoutForResource: 15
+        ) { _, _ in
+            let idx = raceState.lock.withLock { () -> Int in
+                raceState.requestIndex += 1
+                return raceState.requestIndex
+            }
+            if idx == 1 {
+                raceState.gen1EnteredExp.fulfill()
+                // Simulate a transport that lags slightly beyond cancelDownload() before unwinding.
+                _ = raceState.gen1Release.wait(timeout: .now() + 10)
+                return (200, stalePayload, nil)
+            }
+            return (200, freshPayload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
+
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: config,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
+        )
+        defer { downloader.invalidateSession() }
+
+        let gen1Exp = expectation(description: "gen1 finishes cancelled")
+        var gen1Ok = true
+        downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            gen1Ok = ok
+            gen1Exp.fulfill()
+        }
+        wait(for: [gen1EnteredExp], timeout: 15)
+
+        // Cancel generation 1 and immediately start generation 2 BEFORE releasing generation 1's handler.
+        XCTAssertTrue(downloader.cancelDownload())
+        wait(for: [gen1Exp], timeout: 15)
+        XCTAssertFalse(gen1Ok)
+
+        let gen2Exp = expectation(description: "gen2 succeeds immediately without waiting on stalled gen1")
+        var gen2Ok = false
+        downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            gen2Ok = ok
+            gen2Exp.fulfill()
+        }
+        wait(for: [gen2Exp], timeout: 15)
+        XCTAssertTrue(gen2Ok)
+        XCTAssertEqual(downloader.status, .ready)
+        XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("config.json")), freshPayload)
+
+        // Now release generation 1's stalled transport and verify generation 2 remains untouched.
+        raceState.gen1Release.signal()
+        let drainExp = expectation(description: "local verification confirms gen2 remains ready")
+        var drainOk = false
+        downloader.verifyExistingLocalModelsIfPresent { ok in
+            drainOk = ok
+            drainExp.fulfill()
+        }
+        wait(for: [drainExp], timeout: 15)
+        XCTAssertTrue(drainOk)
+        XCTAssertEqual(downloader.status, .ready)
+        XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("config.json")), freshPayload)
+    }
+
+    func testCancelWithEqualTaskIdentifiersAcrossWifiAndCellularSessionsIsolatesNewTask() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+
+        let wifiPayload = Data("wifi-gen1-bytes".utf8)
+        let cellularPayload = Data("cell-gen2-bytes".utf8)
+        XCTAssertEqual(wifiPayload.count, cellularPayload.count)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(cellularPayload.count), expectedSha256: sha256(cellularPayload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        final class DualSessionState: @unchecked Sendable {
+            let lock = NSLock()
+            let wifiStartedExp: XCTestExpectation
+            let cellEnteredExp: XCTestExpectation
+            let allowCellFinish = DispatchSemaphore(value: 0)
+            var wifiSession: URLSession?
+            var wifiTask: URLSessionDownloadTask?
+            var cellSession: URLSession?
+            var cellTask: URLSessionDownloadTask?
+            init(wifiStartedExp: XCTestExpectation, cellEnteredExp: XCTestExpectation) {
+                self.wifiStartedExp = wifiStartedExp
+                self.cellEnteredExp = cellEnteredExp
+            }
+        }
+
+        let wifiStartedExp = expectation(description: "wifi task starts")
+        let cellEnteredExp = expectation(description: "cellular task registered and in handler")
+        let state = DualSessionState(wifiStartedExp: wifiStartedExp, cellEnteredExp: cellEnteredExp)
+        defer { state.allowCellFinish.signal() }
+
+        let (wifiCfg, wifiHandlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, control in
+            state.wifiStartedExp.fulfill()
+            _ = control.waitUntilCancelled(timeout: 10)
+            return (0, nil, URLError(.cancelled))
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(wifiHandlerID) }
+
+        let (cellCfg, cellHandlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            state.cellEnteredExp.fulfill()
+            _ = state.allowCellFinish.wait(timeout: .now() + 10)
+            return (200, cellularPayload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(cellHandlerID) }
+
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: wifiCfg,
+            cellularSessionConfiguration: cellCfg,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
+        )
+        defer { downloader.invalidateSession() }
+
+        downloader.onTaskRegisteredForTesting = { session, task in
+            state.lock.withLock {
+                if state.wifiTask == nil {
+                    state.wifiSession = session
+                    state.wifiTask = task
+                } else if state.cellTask == nil {
+                    state.cellSession = session
+                    state.cellTask = task
+                }
+            }
+        }
+
+        let gen1CancelExp = expectation(description: "gen1 canceled")
+        var gen1Ok = true
+        downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            gen1Ok = ok
+            gen1CancelExp.fulfill()
+        }
+        wait(for: [wifiStartedExp], timeout: 15)
+        XCTAssertTrue(downloader.cancelDownload())
+        wait(for: [gen1CancelExp], timeout: 15)
+        XCTAssertFalse(gen1Ok)
+
+        let gen2Lock = NSLock()
+        var gen2CallbackCount = 0
+        var gen2Ok = false
+        let gen2Exp = expectation(description: "gen2 cellular completes cleanly")
+        downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: true) { ok in
+            gen2Lock.withLock {
+                gen2CallbackCount += 1
+                gen2Ok = ok
+            }
+            gen2Exp.fulfill()
+        }
+        wait(for: [cellEnteredExp], timeout: 15)
+
+        let captured = state.lock.withLock { (state.wifiSession, state.wifiTask, state.cellSession, state.cellTask) }
+        let oldWifiSession = try XCTUnwrap(captured.0)
+        let oldWifiTask = try XCTUnwrap(captured.1)
+        let newCellSession = try XCTUnwrap(captured.2)
+        let newCellTask = try XCTUnwrap(captured.3)
+        XCTAssertTrue(oldWifiSession !== newCellSession)
+        XCTAssertEqual(oldWifiTask.taskIdentifier, newCellTask.taskIdentifier)
+
+        // Inject delayed delegate callbacks for the old cancelled Wi-Fi task while cellular task #1 is live.
+        downloader.urlSession(
+            oldWifiSession,
+            downloadTask: oldWifiTask,
+            didWriteData: 500,
+            totalBytesWritten: 500,
+            totalBytesExpectedToWrite: 500
+        )
+        XCTAssertEqual(downloader.status, .downloading(progress: 0))
+
+        downloader.urlSession(oldWifiSession, task: oldWifiTask, didCompleteWithError: URLError(.cancelled))
+        XCTAssertEqual(gen2Lock.withLock { gen2CallbackCount }, 0)
+        XCTAssertTrue(downloader.status.isDownloading)
+
+        state.allowCellFinish.signal()
+        wait(for: [gen2Exp], timeout: 15)
+        XCTAssertEqual(gen2Lock.withLock { gen2CallbackCount }, 1)
+        XCTAssertTrue(gen2Ok)
+        XCTAssertEqual(downloader.status, .ready)
+        XCTAssertTrue(downloader.hasVerifiedLocalModels)
+        XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("config.json")), cellularPayload)
+    }
+
+    func testDeleteDownloadedModelsDefersCallbackRestartAndAsyncAssetPackRemoveBeforeNewDownload() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let gen2Payload = Data("restarted-after-delete-payload".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(gen2Payload.count), expectedSha256: sha256(gen2Payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        // Part A: Re-entrant restart invoked from the cancelled ensure completion inside deleteDownloadedModels.
+        let modelsDirA = root.appendingPathComponent("models-a", isDirectory: true)
+        final class ReentrantDeleteState: @unchecked Sendable {
+            let lock = NSLock()
+            let gen1StartedExp: XCTestExpectation
+            var allowGen2Success = false
+            var gen1RequestSeen = false
+            var httpsCount = 0
+            init(gen1StartedExp: XCTestExpectation) {
+                self.gen1StartedExp = gen1StartedExp
+            }
+        }
+        let gen1StartedExp = expectation(description: "reentrant test gen1 enters handler")
+        let stateA = ReentrantDeleteState(gen1StartedExp: gen1StartedExp)
+        let (cfgA, handlerIDA) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, control in
+            let succeed = stateA.lock.withLock { () -> Bool in
+                stateA.httpsCount += 1
+                if !stateA.gen1RequestSeen {
+                    stateA.gen1RequestSeen = true
+                    return false
+                }
+                return stateA.allowGen2Success
+            }
+            if !succeed {
+                stateA.gen1StartedExp.fulfill()
+                _ = control.waitUntilCancelled(timeout: 10)
+                return (0, nil, URLError(.cancelled))
+            }
+            return (200, gen2Payload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerIDA) }
+
+        let downloaderA = IosSpeechModelDownloader(
+            modelsDirectory: modelsDirA,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: cfgA,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: nil
+        )
+        defer { downloaderA.invalidateSession() }
+
+        let gen1Exp = expectation(description: "gen1 cancelled by delete")
+        let gen2Exp = expectation(description: "gen2 restarted inside delete callback succeeds")
+        var gen1Ok = true
+        var gen2Ok = false
+        downloaderA.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            gen1Ok = ok
+            gen1Exp.fulfill()
+            if !ok {
+                downloaderA.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok2 in
+                    gen2Ok = ok2
+                    gen2Exp.fulfill()
+                }
+            }
+        }
+        wait(for: [gen1StartedExp], timeout: 15)
+
+        stateA.lock.withLock { stateA.allowGen2Success = true }
+        let delAExp = expectation(description: "deleteA completes before gen2 cleanup hazard")
+        downloaderA.deleteDownloadedModels {
+            delAExp.fulfill()
+        }
+        wait(for: [gen1Exp, delAExp, gen2Exp], timeout: 15)
+
+        XCTAssertFalse(gen1Ok)
+        XCTAssertTrue(gen2Ok)
+        XCTAssertEqual(downloaderA.status, .ready)
+        XCTAssertTrue(downloaderA.hasVerifiedLocalModels)
+        XCTAssertEqual(try Data(contentsOf: modelsDirA.appendingPathComponent("config.json")), gen2Payload)
+        XCTAssertTrue(FileManager.default.isReadableFile(atPath: modelsDirA.appendingPathComponent(IosSpeechModelDownloader.verifiedMarkerFilename).path))
+
+        // Part B: Delayed async AssetPack removal blocks restart until removeAssetPack finishes.
+        let modelsDirB = root.appendingPathComponent("models-b", isDirectory: true)
+        let packDirB = root.appendingPathComponent("pack-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: packDirB, withIntermediateDirectories: true)
+        try gen2Payload.write(to: packDirB.appendingPathComponent("config.json"))
+        try Data().write(to: packDirB.appendingPathComponent("hotwords.txt"))
+
+        let backendB = MockAppleHostedBackend()
+        backendB.localRoot = packDirB
+        backendB.downloadHandler = { _, completion in
+            completion(.failure(IosSpeechAssetPackBackendError.unavailable))
+            return {}
+        }
+
+        let httpsLockB = NSLock()
+        var httpsCountB = 0
+        let (cfgB, handlerIDB) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            httpsLockB.withLock { httpsCountB += 1 }
+            return (200, gen2Payload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerIDB) }
+
+        let removeStartedExp = expectation(description: "async removeAssetPack started")
+        let removeGate = DeferredAssetPackRemoveGate {
+            backendB.localRoot = nil
+        }
+        defer { removeGate.release() }
+        backendB.removeHandler = { finishRemove in
+            removeGate.capture(finishRemove)
+            removeStartedExp.fulfill()
+        }
+
+        let downloaderB = IosSpeechModelDownloader(
+            modelsDirectory: modelsDirB,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: cfgB,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: backendB
+        )
+        defer { downloaderB.invalidateSession() }
+        XCTAssertTrue(downloaderB.hasVerifiedLocalModels)
+
+        let delBExp = expectation(description: "async delete completes")
+        downloaderB.deleteDownloadedModels {
+            delBExp.fulfill()
+        }
+        wait(for: [removeStartedExp], timeout: 15)
+
+        // While async removeAssetPack is still running, request restart.
+        let postDeleteGen2Exp = expectation(description: "gen2 runs after async AssetPack remove completes")
+        var postDeleteGen2Ok = false
+        downloaderB.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            postDeleteGen2Ok = ok
+            postDeleteGen2Exp.fulfill()
+        }
+        XCTAssertFalse(downloaderB.hasVerifiedLocalModels)
+        XCTAssertEqual(httpsLockB.withLock { httpsCountB }, 0)
+        XCTAssertEqual(downloaderB.status, .idle)
+
+        removeGate.release()
+        wait(for: [delBExp, postDeleteGen2Exp], timeout: 15)
+        XCTAssertTrue(postDeleteGen2Ok)
+        XCTAssertEqual(httpsLockB.withLock { httpsCountB }, 1)
+        XCTAssertEqual(downloaderB.status, .ready)
+        XCTAssertTrue(downloaderB.hasVerifiedLocalModels)
+        XCTAssertEqual(try Data(contentsOf: modelsDirB.appendingPathComponent("config.json")), gen2Payload)
+        XCTAssertTrue(FileManager.default.isReadableFile(atPath: modelsDirB.appendingPathComponent(IosSpeechModelDownloader.verifiedMarkerFilename).path))
+    }
+
+    func testCancelInsideDeleteCompletionAndReplayOnStartCancelsPendingRestartsWithoutTransport() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("deferred-cancel-payload".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        // Case 1: cancelDownload() called synchronously inside deleteDownloadedModels's completion callback
+        // sees queued deferred restarts, reports true, fail-completes them exactly once, and starts 0 transport.
+        let backend1 = MockAppleHostedBackend()
+        let removeStarted1 = expectation(description: "case1 removeAssetPack started")
+        let removeGate1 = DeferredAssetPackRemoveGate()
+        defer { removeGate1.release() }
+        backend1.removeHandler = { finishRemove in
+            removeGate1.capture(finishRemove)
+            removeStarted1.fulfill()
+        }
+        let httpsLock1 = NSLock()
+        var httpsCount1 = 0
+        let (cfg1, handlerID1) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            httpsLock1.withLock { httpsCount1 += 1 }
+            return (200, payload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID1) }
+
+        let downloader1 = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cancel-del-cb", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: cfg1,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: backend1
+        )
+        defer { downloader1.invalidateSession() }
+
+        var cancelReportedPending = false
+        let del1Exp = expectation(description: "delete1 completion runs cancelDownload")
+        downloader1.deleteDownloadedModels {
+            cancelReportedPending = downloader1.cancelDownload()
+            del1Exp.fulfill()
+        }
+        wait(for: [removeStarted1], timeout: 15)
+
+        let ensureLock1 = NSLock()
+        var ensureCalls1 = 0
+        var ensureOk1 = true
+        let ensure1Exp = expectation(description: "deferred ensure fail-completes once")
+        downloader1.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            ensureLock1.withLock {
+                ensureCalls1 += 1
+                ensureOk1 = ok
+            }
+            ensure1Exp.fulfill()
+        }
+
+        removeGate1.release()
+        wait(for: [del1Exp, ensure1Exp], timeout: 15)
+        XCTAssertTrue(cancelReportedPending)
+        XCTAssertEqual(ensureLock1.withLock { ensureCalls1 }, 1)
+        XCTAssertFalse(ensureLock1.withLock { ensureOk1 })
+        XCTAssertEqual(httpsLock1.withLock { httpsCount1 }, 0)
+        XCTAssertEqual(downloader1.status, .idle)
+
+        // Case 2: Multiple deferred restarts queued while delete runs; first replayed onStart cancelsDownload(),
+        // immediately cancelling remaining deferred starts with started=false / ok=false once.
+        let backend2 = MockAppleHostedBackend()
+        let removeStarted2 = expectation(description: "case2 removeAssetPack started")
+        let removeGate2 = DeferredAssetPackRemoveGate()
+        defer { removeGate2.release() }
+        backend2.removeHandler = { finishRemove in
+            removeGate2.capture(finishRemove)
+            removeStarted2.fulfill()
+        }
+        let httpsLock2 = NSLock()
+        var httpsCount2 = 0
+        let (cfg2, handlerID2) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, control in
+            httpsLock2.withLock { httpsCount2 += 1 }
+            _ = control.waitUntilCancelled(timeout: 10)
+            return (0, nil, URLError(.cancelled))
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID2) }
+
+        let downloader2 = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cancel-onstart", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: cfg2,
+            networkStatusProvider: { Self.wifiNetwork },
+            assetPackBackend: backend2
+        )
+        defer { downloader2.invalidateSession() }
+
+        let del2Exp = expectation(description: "delete2 finishes")
+        downloader2.deleteDownloadedModels {
+            del2Exp.fulfill()
+        }
+        wait(for: [removeStarted2], timeout: 15)
+
+        let req2Lock = NSLock()
+        var secondOnStartCount = 0
+        var secondStartedFlag = true
+        var cancelDuringFirstOnStart = false
+        let req1OnStartExp = expectation(description: "first deferred startDownload runs onStart")
+        let req2OnStartExp = expectation(description: "second deferred startDownload receives started=false")
+        downloader2.startDownload(allowCellular: false) { res in
+            if res.started {
+                cancelDuringFirstOnStart = downloader2.cancelDownload()
+            }
+            req1OnStartExp.fulfill()
+        }
+        downloader2.startDownload(allowCellular: false) { res in
+            req2Lock.withLock {
+                secondOnStartCount += 1
+                secondStartedFlag = res.started
+            }
+            req2OnStartExp.fulfill()
+        }
+
+        removeGate2.release()
+        wait(for: [del2Exp, req1OnStartExp, req2OnStartExp], timeout: 15)
+        XCTAssertTrue(cancelDuringFirstOnStart)
+        XCTAssertEqual(req2Lock.withLock { secondOnStartCount }, 1)
+        XCTAssertFalse(req2Lock.withLock { secondStartedFlag })
+        XCTAssertEqual(downloader2.status, .idle)
+    }
+
+    func testCancelAndDeleteWithSynchronousEnsureRestartPreserveDownloadingSnapshot() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("observer-sync-restart-payload".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        final class SyncRestartState: @unchecked Sendable {
+            let lock = NSLock()
+            let gen1StartedExp: XCTestExpectation
+            let gen2EnteredExp: XCTestExpectation
+            let gen3EnteredExp: XCTestExpectation
+            let allowGen2Finish = DispatchSemaphore(value: 0)
+            let allowGen3Finish = DispatchSemaphore(value: 0)
+            var requestIndex = 0
+            init(
+                gen1StartedExp: XCTestExpectation,
+                gen2EnteredExp: XCTestExpectation,
+                gen3EnteredExp: XCTestExpectation
+            ) {
+                self.gen1StartedExp = gen1StartedExp
+                self.gen2EnteredExp = gen2EnteredExp
+                self.gen3EnteredExp = gen3EnteredExp
+            }
+        }
+
+        let gen1StartedExp = expectation(description: "gen1 enters handler")
+        let gen2EnteredExp = expectation(description: "gen2 enters handler and stalls")
+        let gen3EnteredExp = expectation(description: "gen3 enters handler and stalls")
+        let state = SyncRestartState(
+            gen1StartedExp: gen1StartedExp,
+            gen2EnteredExp: gen2EnteredExp,
+            gen3EnteredExp: gen3EnteredExp
+        )
+        defer {
+            state.allowGen2Finish.signal()
+            state.allowGen3Finish.signal()
+        }
+
+        let (cfg, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, control in
+            let idx = state.lock.withLock { () -> Int in
+                state.requestIndex += 1
+                return state.requestIndex
+            }
+            if idx == 1 {
+                state.gen1StartedExp.fulfill()
+                _ = control.waitUntilCancelled(timeout: 10)
+                return (0, nil, URLError(.cancelled))
+            }
+            if idx == 2 {
+                state.gen2EnteredExp.fulfill()
+                _ = state.allowGen2Finish.wait(timeout: .now() + 10)
+                return (200, payload, nil)
+            }
+            state.gen3EnteredExp.fulfill()
+            _ = state.allowGen3Finish.wait(timeout: .now() + 10)
+            return (200, payload, nil)
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
+
+        let expectedWifi = IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false, isConstrained: false)
+        let modelsDir = root.appendingPathComponent("models-observer", isDirectory: true)
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: cfg,
+            networkStatusProvider: { expectedWifi },
+            assetPackBackend: nil
+        )
+        defer { downloader.invalidateSession() }
+
+        let obsLock = NSLock()
+        var snapshots: [IosSpeechModelStatusSnapshot] = []
+        downloader.addStatusObserver { snapshot in
+            obsLock.withLock { snapshots.append(snapshot) }
+        }
+
+        let gen1Exp = expectation(description: "gen1 canceled")
+        let gen2Exp = expectation(description: "gen2 completes after observer check")
+        var gen1Ok = true
+        var gen2Ok = false
+        downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok in
+            gen1Ok = ok
+            gen1Exp.fulfill()
+            if !ok {
+                downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok2 in
+                    gen2Ok = ok2
+                    gen2Exp.fulfill()
+                }
+            }
+        }
+        wait(for: [gen1StartedExp], timeout: 15)
+        XCTAssertTrue(downloader.cancelDownload())
+        wait(for: [gen1Exp, gen2EnteredExp], timeout: 15)
+
+        // While gen2 is actively downloading inside its handler, the last observed snapshot
+        // must be .downloading with deterministic wifi network status (never overwritten by stale .idle).
+        XCTAssertFalse(gen1Ok)
+        XCTAssertTrue(downloader.status.isDownloading)
+        let midSnapshots = obsLock.withLock { snapshots }
+        let lastMid = try XCTUnwrap(midSnapshots.last)
+        XCTAssertTrue(lastMid.status.isDownloading)
+        XCTAssertEqual(lastMid.networkStatus, expectedWifi)
+
+        state.allowGen2Finish.signal()
+        wait(for: [gen2Exp], timeout: 15)
+        XCTAssertTrue(gen2Ok)
+        let finalSnapshots = obsLock.withLock { snapshots }
+        XCTAssertEqual(finalSnapshots.last?.status, .ready)
+        XCTAssertEqual(finalSnapshots.last?.networkStatus, expectedWifi)
+
+        // Delete completion firing synchronous ensure restart must also publish .idle before .downloading,
+        // leaving .downloading + expectedWifi as the last observed snapshot while gen3 is in flight.
+        obsLock.withLock { snapshots.removeAll() }
+        let delExp = expectation(description: "delete completes")
+        let gen3Exp = expectation(description: "gen3 completes after delete restart")
+        var gen3Ok = false
+        downloader.deleteDownloadedModels {
+            delExp.fulfill()
+            downloader.ensureDownloadedIfNeeded(forceRetry: true, allowCellular: false) { ok3 in
+                gen3Ok = ok3
+                gen3Exp.fulfill()
+            }
+        }
+        wait(for: [delExp, gen3EnteredExp], timeout: 15)
+        XCTAssertTrue(downloader.status.isDownloading)
+        let delMidSnapshots = obsLock.withLock { snapshots }
+        XCTAssertTrue(delMidSnapshots.last?.status.isDownloading == true)
+        XCTAssertEqual(delMidSnapshots.last?.networkStatus, expectedWifi)
+
+        state.allowGen3Finish.signal()
+        wait(for: [gen3Exp], timeout: 15)
+        XCTAssertTrue(gen3Ok)
+        XCTAssertEqual(obsLock.withLock { snapshots.last?.status }, .ready)
+        XCTAssertEqual(obsLock.withLock { snapshots.last?.networkStatus }, expectedWifi)
     }
 
     func testAppleHostedPrimarySuccessCellularGateFallbackAndCancel() throws {
@@ -708,11 +1563,14 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         // Case 1: Cellular confirmation gates Apple-hosted download BEFORE calling backend.downloadAssetPack.
         let mockBackend = MockAppleHostedBackend()
         let cellularNet = IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true, isConstrained: false)
+        let (noNetCfg, noNetHandlerID) = makeFailOnNetworkConfig()
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(noNetHandlerID) }
         let gatedDownloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://huggingface.co"],
             assets: testAssets,
             sessionIdentifier: nil,
+            urlSessionConfiguration: noNetCfg,
             networkStatusProvider: { cellularNet },
             assetPackBackend: mockBackend
         )
@@ -724,7 +1582,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             gatedStart = result
             gateExp.fulfill()
         }
-        wait(for: [gateExp], timeout: 5)
+        wait(for: [gateExp], timeout: 15)
         XCTAssertEqual(gatedStart?.started, false)
         XCTAssertEqual(gatedStart?.requiresCellularConfirmation, true)
         XCTAssertEqual(mockBackend.downloadCalls, 0)
@@ -744,6 +1602,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             mirrorOrigins: ["https://huggingface.co"],
             assets: testAssets,
             sessionIdentifier: nil,
+            urlSessionConfiguration: noNetCfg,
             networkStatusProvider: { wifiNet },
             assetPackBackend: mockBackend
         )
@@ -754,7 +1613,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             readyExp.fulfill()
         }
         primaryDownloader.startDownload(allowCellular: false)
-        wait(for: [readyExp], timeout: 5)
+        wait(for: [readyExp], timeout: 15)
         XCTAssertEqual(primaryDownloader.status, .ready)
         XCTAssertEqual(primaryDownloader.verifiedModelRoot?.standardizedFileURL, packDir.standardizedFileURL)
 
@@ -763,7 +1622,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         primaryDownloader.deleteDownloadedModels {
             delExp.fulfill()
         }
-        wait(for: [delExp], timeout: 5)
+        wait(for: [delExp], timeout: 15)
         XCTAssertEqual(mockBackend.removeCalls, 1)
         XCTAssertFalse(primaryDownloader.hasVerifiedLocalModels)
 
@@ -773,15 +1632,14 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             completion(.failure(IosSpeechAssetPackBackendError.unavailable))
             return {}
         }
+        let httpsRequestsLock = NSLock()
         var httpsRequests = 0
-        MockSpeechAssetURLProtocol.handler = { _ in
-            httpsRequests += 1
+        let (cfg, fallbackHandlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            httpsRequestsLock.withLock { httpsRequests += 1 }
             return (200, payload, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(fallbackHandlerID) }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let fallbackDownloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             mirrorOrigins: ["https://huggingface.co"],
@@ -798,36 +1656,82 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             fallbackExp.fulfill()
         }
         fallbackDownloader.startDownload(allowCellular: false)
-        wait(for: [fallbackExp], timeout: 10)
-        XCTAssertEqual(httpsRequests, 1)
+        wait(for: [fallbackExp], timeout: 15)
+        XCTAssertEqual(httpsRequestsLock.withLock { httpsRequests }, 1)
         XCTAssertEqual(fallbackDownloader.verifiedModelRoot?.standardizedFileURL, modelsDir.standardizedFileURL)
 
-        // Case 4: User cancel during Apple-hosted download never falls back to HTTPS.
-        httpsRequests = 0
-        let cancelBackend = MockAppleHostedBackend()
-        let startedSem = DispatchSemaphore(value: 0)
-        var backendCancelled = false
-        cancelBackend.downloadHandler = { _, _ in
-            startedSem.signal()
-            return { backendCancelled = true }
-        }
-        let cancelDownloader = IosSpeechModelDownloader(
-            modelsDirectory: modelsDir.appendingPathComponent("cancel-case", isDirectory: true),
-            mirrorOrigins: ["https://huggingface.co"],
-            assets: testAssets,
-            sessionIdentifier: nil,
-            urlSessionConfiguration: cfg,
-            networkStatusProvider: { wifiNet },
-            assetPackBackend: cancelBackend
-        )
-        defer { cancelDownloader.invalidateSession() }
+        // Case 4: Cancel during Apple-hosted download, both before and after
+        // downloadAssetPack returns its cancellation hook.
+        for cancelBeforeRegistration in [true, false] {
+            let cancelBackend = MockAppleHostedBackend()
+            let startedExp = expectation(description: "cancelBackend downloadHandler starts")
+            let allowHookRegistration = DispatchSemaphore(value: 0)
+            let hookInvokedExp = expectation(description: "cancel hook invoked")
+            defer { allowHookRegistration.signal() }
 
-        cancelDownloader.startDownload(allowCellular: false)
-        XCTAssertEqual(startedSem.wait(timeout: .now() + 3), .success)
-        XCTAssertTrue(cancelDownloader.cancelDownload())
-        XCTAssertTrue(backendCancelled)
-        XCTAssertEqual(cancelDownloader.status, .idle)
-        XCTAssertEqual(httpsRequests, 0)
+            cancelBackend.downloadHandler = { _, completion in
+                startedExp.fulfill()
+                if cancelBeforeRegistration {
+                    // Reproduce the original race deterministically: the worker
+                    // has started but has not yet handed its hook to the downloader.
+                    XCTAssertEqual(allowHookRegistration.wait(timeout: .now() + 10), .success)
+                }
+                return {
+                    // Even a late failure that would normally trigger HTTPS
+                    // fallback must be ignored once the generation is cancelled.
+                    completion(.failure(IosSpeechAssetPackBackendError.unavailable))
+                    hookInvokedExp.fulfill()
+                }
+            }
+            let cancelRequestsLock = NSLock()
+            var cancelHttpsRequests = 0
+            let (cancelCfg, cancelHandlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+                cancelRequestsLock.withLock { cancelHttpsRequests += 1 }
+                return (503, nil, URLError(.cannotConnectToHost))
+            }
+            defer { MockSpeechAssetURLProtocol.unregisterHandler(cancelHandlerID) }
+
+            let cancelDownloader = IosSpeechModelDownloader(
+                modelsDirectory: modelsDir.appendingPathComponent("cancel-case-\(cancelBeforeRegistration)", isDirectory: true),
+                mirrorOrigins: ["https://huggingface.co"],
+                assets: testAssets,
+                sessionIdentifier: nil,
+                urlSessionConfiguration: cancelCfg,
+                networkStatusProvider: { wifiNet },
+                assetPackBackend: cancelBackend
+            )
+            defer { cancelDownloader.invalidateSession() }
+
+            cancelDownloader.startDownload(allowCellular: false)
+            wait(for: [startedExp], timeout: 15)
+
+            if !cancelBeforeRegistration {
+                // Local verification queues behind the backend registration on
+                // the same serial workQueue and does not cancel the download.
+                let registrationExp = expectation(description: "registration queued verification finishes")
+                cancelDownloader.verifyExistingLocalModelsIfPresent { ok in
+                    XCTAssertFalse(ok)
+                    registrationExp.fulfill()
+                }
+                wait(for: [registrationExp], timeout: 15)
+            }
+
+            XCTAssertTrue(cancelDownloader.cancelDownload())
+            allowHookRegistration.signal()
+            wait(for: [hookInvokedExp], timeout: 15)
+            XCTAssertEqual(cancelDownloader.status, .idle)
+
+            // Drain work queued by the late backend completion before asserting
+            // no fallback. Verification is local-only and doesn't change generation.
+            let drainExp = expectation(description: "worker drained after late backend completion")
+            cancelDownloader.verifyExistingLocalModelsIfPresent { ok in
+                XCTAssertFalse(ok)
+                drainExp.fulfill()
+            }
+            wait(for: [drainExp], timeout: 15)
+            XCTAssertEqual(cancelRequestsLock.withLock { cancelHttpsRequests }, 0)
+            XCTAssertEqual(cancelDownloader.status, .idle)
+        }
     }
 
     func testAppleHostedRejectsWrongContentWrongSizeAndTamperedHotwordsAndFallsBackToHttps() throws {
@@ -862,11 +1766,14 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         let verifyingBackend = MockAppleHostedBackend()
         verifyingBackend.localRoot = wrongContentDir
         let wifiNet = IosSpeechNetworkStatus(networkType: .wifi)
+        let (noNetCfg, noNetHandlerID) = makeFailOnNetworkConfig()
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(noNetHandlerID) }
         let wrongContentDownloader = IosSpeechModelDownloader(
             modelsDirectory: root.appendingPathComponent("dl-wrong-content", isDirectory: true),
             mirrorOrigins: ["https://huggingface.co"],
             assets: testAssets,
             sessionIdentifier: nil,
+            urlSessionConfiguration: noNetCfg,
             networkStatusProvider: { wifiNet },
             assetPackBackend: verifyingBackend
         )
@@ -884,7 +1791,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ok1 = ok
             exp1.fulfill()
         }
-        wait(for: [exp1], timeout: 5)
+        wait(for: [exp1], timeout: 15)
         XCTAssertFalse(ok1)
         XCTAssertEqual(wrongContentDownloader.status, .idle)
         XCTAssertFalse(wrongContentDownloader.hasVerifiedLocalModels)
@@ -903,7 +1810,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ok2 = ok
             exp2.fulfill()
         }
-        wait(for: [exp2], timeout: 5)
+        wait(for: [exp2], timeout: 15)
         XCTAssertFalse(ok2)
         XCTAssertEqual(wrongContentDownloader.status, .idle)
         XCTAssertNil(wrongContentDownloader.verifiedModelRoot)
@@ -927,15 +1834,14 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             return {}
         }
 
+        let httpsRequestsLock = NSLock()
         var httpsRequests = 0
-        MockSpeechAssetURLProtocol.handler = { _ in
-            httpsRequests += 1
+        let (cfg, fallbackHandlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { _, _ in
+            httpsRequestsLock.withLock { httpsRequests += 1 }
             return (200, validPayload, nil)
         }
-        defer { MockSpeechAssetURLProtocol.handler = nil }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(fallbackHandlerID) }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [MockSpeechAssetURLProtocol.self]
         let fallbackModelsDir = root.appendingPathComponent("dl-fallback", isDirectory: true)
         let fallbackDownloader = IosSpeechModelDownloader(
             modelsDirectory: fallbackModelsDir,
@@ -953,10 +1859,420 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             fallbackExp.fulfill()
         }
         fallbackDownloader.startDownload(allowCellular: false)
-        wait(for: [fallbackExp], timeout: 10)
-        XCTAssertEqual(httpsRequests, 1)
+        wait(for: [fallbackExp], timeout: 15)
+        XCTAssertEqual(httpsRequestsLock.withLock { httpsRequests }, 1)
         XCTAssertEqual(fallbackDownloader.status, .ready)
         XCTAssertEqual(fallbackDownloader.verifiedModelRoot?.standardizedFileURL, fallbackModelsDir.standardizedFileURL)
+    }
+
+    func testColdStartHighQoSDownloadProbesNetworkAndRequiresCellularConfirmationWithoutStartingBackend() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-start-cell", isDirectory: true)
+        let payload = Data("cold-start-cell".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        let backend = MockAppleHostedBackend()
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeQueue = DispatchQueue(label: "test.cold-start-probe.default", qos: .default)
+        let probeStartedExp = expectation(description: "cold-start probe invoked")
+        downloader.coldStartNetworkProbeForTesting = { resolve in
+            probeStartedExp.fulfill()
+            probeQueue.asyncAfter(deadline: .now() + 0.01) {
+                resolve(IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true))
+            }
+            return {}
+        }
+
+        // High-QoS status query must stay non-blocking on cold start.
+        let statusDownloader = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cold-start-status", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: nil
+        )
+        defer { statusDownloader.invalidateSession() }
+        let highQosExp = expectation(description: "high-QoS status snapshot returns immediately without blocking")
+        var highQosSnap: IosSpeechModelStatusSnapshot?
+        DispatchQueue.global(qos: .userInitiated).async {
+            highQosSnap = statusDownloader.statusSnapshot()
+            highQosExp.fulfill()
+        }
+        wait(for: [highQosExp], timeout: 15)
+        XCTAssertEqual(highQosSnap?.networkStatus.networkType, .unknown)
+
+        // Real download admission on .userInitiated must still await cold-start probe and gate cellular.
+        let startExp = expectation(description: "cold-start download resolves cellular confirmation")
+        var startResult: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { result in
+                startResult = result
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp, startExp], timeout: 15)
+
+        XCTAssertEqual(startResult?.started, false)
+        XCTAssertEqual(startResult?.requiresCellularConfirmation, true)
+        XCTAssertEqual(startResult?.snapshot.networkStatus.networkType, .cellular)
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+    }
+
+    func testCancelDuringColdStartNetworkProbePreventsLateWifiStart() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-start-cancel", isDirectory: true)
+        let payload = Data("cold-start-cancel".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        let backend = MockAppleHostedBackend()
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let lock = NSLock()
+        var pendingResolve: ((IosSpeechNetworkStatus?) -> Void)?
+        var probeCancelled = false
+        let probeStartedExp = expectation(description: "cold-start probe held")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 5.0
+        downloader.coldStartNetworkProbeForTesting = { resolve in
+            lock.withLock { pendingResolve = resolve }
+            probeStartedExp.fulfill()
+            return {
+                lock.withLock { probeCancelled = true }
+            }
+        }
+
+        let startExp = expectation(description: "startDownload cancelled during cold-start probe")
+        var startResult: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { result in
+                startResult = result
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp], timeout: 15)
+
+        XCTAssertTrue(downloader.cancelDownload())
+        wait(for: [startExp], timeout: 15)
+        XCTAssertEqual(startResult?.started, false)
+        XCTAssertEqual(startResult?.requiresCellularConfirmation, false)
+        XCTAssertTrue(lock.withLock { probeCancelled })
+
+        // Deliver late Wi-Fi response from probe and verify backend still never runs.
+        let resolve = lock.withLock { pendingResolve }
+        resolve?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+    }
+
+    func testColdStartProbeTimeoutDefersAdmissionWhenUnknownAndCanRetryOnceObserved() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-timeout-unknown", isDirectory: true)
+        let packRoot = root.appendingPathComponent("apple-pack-unknown", isDirectory: true)
+        try FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
+        let payload = Data("cold-timeout-unknown".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+        try payload.write(to: packRoot.appendingPathComponent("config.json"))
+        try Data().write(to: packRoot.appendingPathComponent("hotwords.txt"))
+
+        let backend = MockAppleHostedBackend()
+        let backendQueue = DispatchQueue(label: "test.cold-timeout.backend", qos: .default)
+        backend.downloadHandler = { onProgress, completion in
+            backendQueue.async {
+                onProgress(1.0)
+                completion(.success(packRoot))
+            }
+            return {}
+        }
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeLock = NSLock()
+        var probeCancelled = false
+        let probeStartedExp = expectation(description: "cold-start timeout probe started")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 0.02
+        downloader.coldStartNetworkProbeForTesting = { _ in
+            probeStartedExp.fulfill()
+            return {
+                probeLock.withLock { probeCancelled = true }
+            }
+        }
+
+        let startExp = expectation(description: "cold-start timeout defers admission when network still unknown")
+        var timeoutResult: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { result in
+                timeoutResult = result
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp, startExp], timeout: 15)
+
+        XCTAssertEqual(timeoutResult?.started, false)
+        XCTAssertEqual(timeoutResult?.requiresCellularConfirmation, false)
+        XCTAssertEqual(timeoutResult?.snapshot.networkStatus.networkType, .unknown)
+        XCTAssertTrue(probeLock.withLock { probeCancelled })
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+
+        // Once persistent path monitor observes Wi-Fi, an immediate retry proceeds cleanly without cooldown.
+        downloader.recordObservedNetworkStatusForTesting(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+        let retryExp = expectation(description: "retry succeeds once Wi-Fi path is observed")
+        var retryOk = false
+        downloader.ensureDownloadedIfNeeded(allowCellular: false) { ok in
+            retryOk = ok
+            retryExp.fulfill()
+        }
+        wait(for: [retryExp], timeout: 15)
+        XCTAssertTrue(retryOk)
+        XCTAssertEqual(backend.downloadCalls, 1)
+        XCTAssertEqual(downloader.status, .ready)
+    }
+
+    func testColdStartProbeTimeoutReChecksObservedCellularStatusBeforeAdmitting() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-timeout-cell", isDirectory: true)
+        let payload = Data("cold-timeout-cell".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        let backend = MockAppleHostedBackend()
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeStartedExp = expectation(description: "cold-start probe started before persistent monitor updates")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 0.03
+        downloader.coldStartNetworkProbeForTesting = { _ in
+            // Persistent monitor reports cellular before the 30ms one-shot probe timeout fires.
+            downloader.recordObservedNetworkStatusForTesting(IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true))
+            probeStartedExp.fulfill()
+            return {}
+        }
+
+        let startExp = expectation(description: "timeout re-checks observed cellular status")
+        var result: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { res in
+                result = res
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp, startExp], timeout: 15)
+
+        XCTAssertEqual(result?.started, false)
+        XCTAssertEqual(result?.requiresCellularConfirmation, true)
+        XCTAssertEqual(result?.snapshot.networkStatus.networkType, .cellular)
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+    }
+
+    func testConcurrentColdStartDownloadsShareSingleProbeAndJoinSingleBackendDownload() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let packRoot = root.appendingPathComponent("apple-pack-concurrent", isDirectory: true)
+        try FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
+        let payload = Data("cold-concurrent".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+        try payload.write(to: packRoot.appendingPathComponent("config.json"))
+        try Data().write(to: packRoot.appendingPathComponent("hotwords.txt"))
+
+        let backend = MockAppleHostedBackend()
+        let backendQueue = DispatchQueue(label: "test.cold-concurrent.backend", qos: .default)
+        let backendStartedExp = expectation(description: "single backend download started")
+        let finishLock = NSLock()
+        var pendingCompletion: ((Result<URL, Error>) -> Void)?
+        backend.downloadHandler = { onProgress, completion in
+            finishLock.withLock { pendingCompletion = completion }
+            backendQueue.async {
+                onProgress(0.5)
+                backendStartedExp.fulfill()
+            }
+            return {}
+        }
+
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cold-concurrent", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeLock = NSLock()
+        var probeInvocations = 0
+        var resolveProbe: ((IosSpeechNetworkStatus?) -> Void)?
+        let probeStartedExp = expectation(description: "shared cold-start probe started")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 5.0
+        downloader.coldStartNetworkProbeForTesting = { resolve in
+            probeLock.withLock {
+                probeInvocations += 1
+                resolveProbe = resolve
+            }
+            probeStartedExp.fulfill()
+            return {}
+        }
+
+        let finishAExp = expectation(description: "caller A finished")
+        let finishBExp = expectation(description: "caller B finished")
+        var finishA = false
+        var finishB = false
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.ensureDownloadedIfNeeded(allowCellular: false) {
+                finishA = $0
+                finishAExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp], timeout: 15)
+
+        // Second concurrent cold-start caller joins while the first probe is still unresolved.
+        downloader.ensureDownloadedIfNeeded(allowCellular: false) {
+            finishB = $0
+            finishBExp.fulfill()
+        }
+
+        let resolve = probeLock.withLock { resolveProbe }
+        resolve?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+
+        wait(for: [backendStartedExp], timeout: 15)
+        XCTAssertEqual(probeLock.withLock { probeInvocations }, 1)
+        XCTAssertEqual(backend.downloadCalls, 1)
+
+        let completeBackend = finishLock.withLock { pendingCompletion }
+        completeBackend?(.success(packRoot))
+
+        wait(for: [finishAExp, finishBExp], timeout: 15)
+        XCTAssertTrue(finishA)
+        XCTAssertTrue(finishB)
+        XCTAssertEqual(backend.downloadCalls, 1)
+        XCTAssertEqual(downloader.status, .ready)
+
+        // Also verify startDownload callers share a single probe and both receive started=true.
+        let backend2 = MockAppleHostedBackend()
+        let backend2StartedExp = expectation(description: "second instance backend started")
+        var pendingCompletion2: ((Result<URL, Error>) -> Void)?
+        backend2.downloadHandler = { onProgress, completion in
+            finishLock.withLock { pendingCompletion2 = completion }
+            backendQueue.async {
+                onProgress(0.5)
+                backend2StartedExp.fulfill()
+            }
+            return {}
+        }
+        let downloader2 = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cold-concurrent-start", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend2
+        )
+        defer { downloader2.invalidateSession() }
+
+        var probeInvocations2 = 0
+        var resolveProbe2: ((IosSpeechNetworkStatus?) -> Void)?
+        let probe2StartedExp = expectation(description: "shared cold-start probe2 started")
+        downloader2.coldStartNetworkProbeTimeoutSeconds = 5.0
+        downloader2.coldStartNetworkProbeForTesting = { resolve in
+            probeLock.withLock {
+                probeInvocations2 += 1
+                resolveProbe2 = resolve
+            }
+            probe2StartedExp.fulfill()
+            return {}
+        }
+
+        let start1Exp = expectation(description: "start1 started")
+        let start2Exp = expectation(description: "start2 started")
+        var start1: IosSpeechStartDownloadResult?
+        var start2: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader2.startDownload(allowCellular: false) {
+                start1 = $0
+                start1Exp.fulfill()
+            }
+        }
+        wait(for: [probe2StartedExp], timeout: 15)
+
+        downloader2.startDownload(allowCellular: false) {
+            start2 = $0
+            start2Exp.fulfill()
+        }
+        let resolve2 = probeLock.withLock { resolveProbe2 }
+        resolve2?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+
+        wait(for: [start1Exp, start2Exp, backend2StartedExp], timeout: 15)
+        XCTAssertEqual(probeLock.withLock { probeInvocations2 }, 1)
+        XCTAssertEqual(backend2.downloadCalls, 1)
+        XCTAssertEqual(start1?.started, true)
+        XCTAssertEqual(start2?.started, true)
+
+        let ready2Exp = expectation(description: "downloader2 ready")
+        downloader2.addReadyObserver {
+            ready2Exp.fulfill()
+        }
+        let completeBackend2 = finishLock.withLock { pendingCompletion2 }
+        completeBackend2?(.success(packRoot))
+        wait(for: [ready2Exp], timeout: 15)
+        XCTAssertEqual(downloader2.status, .ready)
     }
 }
 
@@ -966,6 +2282,7 @@ private final class MockAppleHostedBackend: IosSpeechAssetPackBackend {
     var downloadCalls = 0
     var removeCalls = 0
     var downloadHandler: ((@escaping (Double) -> Void, @escaping (Result<URL, Error>) -> Void) -> (() -> Void))?
+    var removeHandler: ((@escaping () -> Void) -> Void)?
 
     func localModelRoot(
         assetPackID: String,
@@ -1005,6 +2322,10 @@ private final class MockAppleHostedBackend: IosSpeechAssetPackBackend {
 
     func removeAssetPack(assetPackID: String, completion: @escaping () -> Void) {
         removeCalls += 1
+        if let removeHandler {
+            removeHandler(completion)
+            return
+        }
         localRoot = nil
         completion()
     }

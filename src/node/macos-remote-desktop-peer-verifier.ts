@@ -160,7 +160,7 @@ function parseVerifiedPeer(
  * -- and O_NONBLOCK belongs to the open file, which the node shares with the
  * child. The node's next write to a worker that is not reading then blocks the
  * whole event loop (heartbeats included) until the watchdog kills it; that is
- * what froze workstation.example.com on every connect. The verifier only asks the kernel
+ * what froze pro.example.com on every connect. The verifier only asks the kernel
  * who the peer is, which does not care about the mode, so restore it at once.
  */
 export function restoreNonBlocking(socket: Socket): void {

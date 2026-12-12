@@ -587,10 +587,17 @@ private struct SessionRowView: View {
                 }
 
                 if let previewText = session.effectivePreviewText, !previewText.isEmpty {
-                    Text(previewText)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        if session.effectiveIsAiSummary {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                        }
+                        Text(previewText)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
         }
@@ -662,10 +669,17 @@ private struct TaskRowView: View {
 
                 if let summary = task.liveSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !summary.isEmpty {
-                    Text(summary)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        if task.isAiSummary == true {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                        }
+                        Text(summary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
 

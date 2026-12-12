@@ -10,29 +10,142 @@ export interface ChatFileReferenceMatch {
 const TRAILING_REFERENCE_PUNCTUATION_RE = /[.,;!?，。；！？、'"“”‘’]+$/u;
 const SOURCE_LINE_SUFFIX_RE = /:\d+(?::\d+)?$/;
 
-export function isLikelyDomainPath(value: string): boolean {
-  return /^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/|$)/i.test(value);
+/** Unambiguous web TLDs excluded from file-extension collisions (`md`, `py`, `rs`, `sh`, `ts`, `js`, etc.). */
+export const CHAT_WEB_TLDS = [
+  'com', 'net', 'org', 'gov', 'edu', 'mil', 'int',
+  'cn', 'uk', 'jp', 'hk', 'tw', 'eu', 'de', 'fr', 'ru', 'kr', 'sg', 'au', 'ca', 'br', 'nl', 'se', 'ch',
+  'info', 'biz', 'xyz', 'top', 'site', 'online', 'store', 'cloud', 'work', 'tech', 'app', 'dev',
+  'me', 'co', 'tv', 'gg', 'to', 'im', 'pro', 'vip', 'club', 'live', 'ink', 'asia', 'icu', 'fun',
+  'host', 'space', 'website', 'press', 'news', 'media', 'agency', 'digital', 'network', 'systems',
+  'solutions', 'services', 'center', 'world', 'today', 'zone', 'link', 'click', 'page', 'run',
+  'chat', 'bot', 'codes', 'tools', 'team', 'studio', 'design', 'shop', 'bank', 'finance', 'io', 'ai',
+] as const;
+
+const CHAT_WEB_TLD_SET = new Set<string>(CHAT_WEB_TLDS);
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const IPV4_HOST_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** Known file extensions allowed for slash-less bare filename auto-detection in chat. */
+export const KNOWN_BARE_FILE_EXTENSIONS = new Set<string>([
+  // Docs / office / text
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'tsv', 'txt', 'md', 'markdown',
+  'rtf', 'odt', 'ods', 'odp', 'epub', 'pages', 'numbers', 'key',
+  // Images / video / audio
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'apng', 'avif', 'heic', 'tif', 'tiff', 'psd',
+  'mp4', 'mov', 'mkv', 'avi', 'webm', 'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'm4v',
+  // Archives / installers
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'ipa',
+  'exe', 'msi', 'whl', 'jar', 'war', 'iso',
+  // Source / config / data
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'json', 'jsonc', 'jsonl', 'yaml', 'yml',
+  'toml', 'xml', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'sql', 'py', 'rb', 'go', 'rs',
+  'java', 'kt', 'kts', 'swift', 'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'cs', 'php', 'sh', 'bash',
+  'zsh', 'fish', 'ps1', 'bat', 'cmd', 'lua', 'vue', 'svelte', 'astro', 'proto', 'graphql', 'gql',
+  'tf', 'hcl', 'lock', 'diff', 'patch', 'ini', 'cfg', 'conf', 'properties', 'pem', 'crt', 'cer',
+  'csr', 'p12', 'pfx', 'wasm', 'bin', 'dat', 'db', 'sqlite', 'sqlite3', 'parquet', 'ipynb', 'tex',
+  'bib', 'srt', 'vtt', 'ics', 'vcf', 'har', 'pcap', 'pcapng', 'eml', 'msg', 'log', 'env',
+]);
+
+const BARE_CODE_FALSE_POSITIVES = new Set(['console.log', 'process.env', 'os.env']);
+
+export function hasExplicitLocalPathPrefix(value: string): boolean {
+  return /^(?:\/|\.\.?[/\\]|~[/\\]|[a-z]:[/\\]|file:\/\/)/i.test(value);
 }
 
+function isValidBracketedIpv6Host(inner: string): boolean {
+  if (!inner.includes(':') || !/^[0-9a-f:.]+$/i.test(inner)) return false;
+  try {
+    const parsed = new URL(`http://[${inner}]`);
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+  } catch {
+    return false;
+  }
+}
+
+function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; isRemoteHostTarget: boolean } | null {
+  const trimmed = value.trim();
+  if (!trimmed || /[\s\\]/.test(trimmed)) return null;
+  if (hasExplicitLocalPathPrefix(trimmed) || /^(?:https?:\/\/|mailto:)/i.test(trimmed) || trimmed.startsWith('.')) {
+    return null;
+  }
+  const pathBoundary = trimmed.search(/[/?#]/);
+  const hasPath = pathBoundary >= 0 && trimmed[pathBoundary] === '/';
+  const authority = pathBoundary < 0 ? trimmed : trimmed.slice(0, pathBoundary);
+  if (!authority || authority.includes('@')) return null;
+
+  if (authority.startsWith('[')) {
+    const ipv6Match = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(authority);
+    if (!ipv6Match || !isValidBracketedIpv6Host(ipv6Match[1])) return null;
+    if (ipv6Match[2] !== undefined) {
+      const port = Number(ipv6Match[2]);
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+    }
+    return pathBoundary >= 0 || ipv6Match[2] !== undefined
+      ? { tld: '', hasPath, isRemoteHostTarget: true }
+      : null;
+  }
+
+  const portMatch = /^([^:]+):(\d{1,5})$/.exec(authority);
+  let host = authority;
+  if (portMatch) {
+    const port = Number(portMatch[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+    host = portMatch[1];
+  } else if (authority.includes(':')) {
+    return null;
+  }
+  if (IPV4_HOST_RE.test(host) || (host.toLowerCase() === 'localhost' && portMatch !== null)) {
+    return pathBoundary >= 0 || portMatch !== null ? { tld: '', hasPath, isRemoteHostTarget: true } : null;
+  }
+  const labels = host.split('.');
+  if (labels.length < 2) return null;
+  if (!labels.every((label) => DNS_LABEL_RE.test(label))) return null;
+  return { tld: labels[labels.length - 1].toLowerCase(), hasPath, isRemoteHostTarget: false };
+}
+
+/** True when `value` is a bare DNS web domain in `CHAT_WEB_TLDS`, used for direct linkification. */
+export function isBareWebDomain(value: string): boolean {
+  const parsed = parseDomainAuthority(value);
+  return !!parsed && !parsed.isRemoteHostTarget && CHAT_WEB_TLD_SET.has(parsed.tld);
+}
+
+/** True when `value` looks like a bare web domain, IP/localhost host target, or `domain.tld/...` remote path (not an explicit local path). */
+export function isLikelyDomainPath(value: string): boolean {
+  const parsed = parseDomainAuthority(value);
+  if (!parsed) return false;
+  if (parsed.isRemoteHostTarget || CHAT_WEB_TLD_SET.has(parsed.tld)) return true;
+  return parsed.hasPath && /^[a-z]{2,}$/i.test(parsed.tld);
+}
+
+const CLOSING_WRAPPER_OPEN_FOR_CLOSE = new Map<string, string>([
+  [')', '('], [']', '['], ['}', '{'], ['）', '（'], ['】', '【'], ['》', '《'], ['」', '「'], ['』', '『'],
+]);
+const CLOSING_WRAPPER_CLOSE_CHARS = new Set(CLOSING_WRAPPER_OPEN_FOR_CLOSE.keys());
+const CLOSING_WRAPPER_OPEN_CHARS = new Set(CLOSING_WRAPPER_OPEN_FOR_CLOSE.values());
+
 function stripUnmatchedClosingWrappers(value: string): string {
-  const pairs: Array<[string, string]> = [
-    ['(', ')'], ['[', ']'], ['{', '}'], ['（', '）'], ['【', '】'], ['《', '》'], ['「', '」'], ['『', '』'],
-  ];
-  let next = value;
-  let changed = true;
-  while (changed && next) {
-    changed = false;
-    for (const [open, close] of pairs) {
-      if (!next.endsWith(close)) continue;
-      const opens = [...next].filter((char) => char === open).length;
-      const closes = [...next].filter((char) => char === close).length;
-      if (closes > opens) {
-        next = next.slice(0, -close.length);
-        changed = true;
-      }
+  if (!value || !CLOSING_WRAPPER_CLOSE_CHARS.has(value[value.length - 1])) return value;
+  const balance = new Map<string, number>();
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (CLOSING_WRAPPER_OPEN_CHARS.has(ch)) {
+      balance.set(ch, (balance.get(ch) ?? 0) + 1);
+    } else {
+      const open = CLOSING_WRAPPER_OPEN_FOR_CLOSE.get(ch);
+      if (open) balance.set(open, (balance.get(open) ?? 0) - 1);
     }
   }
-  return next;
+  let end = value.length;
+  while (end > 0) {
+    const close = value[end - 1];
+    const open = CLOSING_WRAPPER_OPEN_FOR_CLOSE.get(close);
+    if (!open) break;
+    const diff = balance.get(open) ?? 0;
+    if (diff >= 0) break;
+    balance.set(open, diff + 1);
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
 }
 
 /** Decode a Markdown/file URL destination exactly once at the filesystem boundary. */
@@ -57,6 +170,24 @@ function localPathFromFileUrl(value: string): string | null {
   return pathname || null;
 }
 
+function decodeHtmlControlAndColonEntities(input: string): string {
+  return input
+    .replace(/&#(\d+);?/g, (_, d: string) => {
+      const code = Number(d);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);?/gi, (_, h: string) => {
+      const code = Number.parseInt(h, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&(?:Tab|NewLine|colon);/gi, (m: string) => {
+      const lower = m.toLowerCase();
+      if (lower === '&tab;') return '\t';
+      if (lower === '&newline;') return '\n';
+      return ':';
+    });
+}
+
 /** Canonicalize a visible reference without resolving it against a filesystem. */
 export function normalizeChatFileReference(input: string): string | null {
   let value = input.trim().replace(/^`+|`+$/g, '').trim();
@@ -73,9 +204,14 @@ export function normalizeChatFileReference(input: string): string | null {
   // Protocol-relative URLs and UNC shares must never become automatic local
   // file actions: the latter could otherwise trigger a zero-click SMB read.
   if (/^(?:\/\/|\\\\)/.test(value)) return null;
-  if (isLikelyDomainPath(value) && /[/\\]/.test(value)) return null;
+  if (isLikelyDomainPath(value)) return null;
   if (/^https?:\/\//i.test(value) || /^mailto:/i.test(value)) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[/\\]/i.test(value)) return null;
+  // Also reject entity/control-char obfuscated URI schemes (e.g. `java&#x0a;script:...`,
+  // `javascript&#x3a;...`, `java&Tab;script:...`) so they fall through to URL/XSS checks
+  // rather than being treated as local file paths.
+  const decodedSchemeCheck = decodeHtmlControlAndColonEntities(value).replace(/[\u0000-\u0020\u007F]+/g, '');
+  if (/^[a-z][a-z0-9+.-]*:/i.test(decodedSchemeCheck) && !/^[a-z]:[/\\]/i.test(value)) return null;
   return value;
 }
 
@@ -131,11 +267,50 @@ export function canonicalizeChatFilePath(input: string): string | null {
   return joined || (isRooted ? prefix : normalized);
 }
 
+export interface ChatFileReferenceValidationOptions {
+  /** Allow spaces inside slash-less bare filenames (safe only for pre-delimited spans such as backtick codespans). */
+  allowSpaces?: boolean;
+}
+
 export function chatPathHasFileExtension(path: string): boolean {
   const normalized = normalizeChatFileReference(path);
-  if (!normalized) return false;
+  if (!normalized || isLikelyDomainPath(normalized)) return false;
   const basename = normalized.split(/[/\\]/).pop() ?? '';
-  return /\.([\p{L}\p{N}]{1,10})$/u.test(basename);
+  const match = /\.([a-z0-9]{1,10})$/i.exec(basename);
+  return !!match && /[a-z]/i.test(match[1]);
+}
+
+/** Strict check for slash-less bare filenames (known extension, no domains/code globals; spaces allowed only when explicitly delimited). */
+export function isKnownBareFilename(
+  value: string,
+  options: ChatFileReferenceValidationOptions = {},
+): boolean {
+  const normalized = normalizeChatFileReference(value);
+  if (!normalized || /[/\\]/.test(normalized)) return false;
+  const hasSpaces = /\s/.test(normalized);
+  if (hasSpaces) {
+    if (!options.allowSpaces || /[\r\n=;<>{}|]/.test(normalized)) return false;
+    const lastToken = normalized.split(/\s+/).pop() ?? '';
+    if (BARE_CODE_FALSE_POSITIVES.has(lastToken.toLowerCase())) return false;
+  }
+  if (isLikelyDomainPath(normalized)) return false;
+  if (BARE_CODE_FALSE_POSITIVES.has(normalized.toLowerCase())) return false;
+  const match = /\.([a-z0-9]{1,10})$/i.exec(normalized);
+  if (!match || !/[a-z]/i.test(match[1])) return false;
+  const stem = normalized.slice(0, normalized.length - match[0].length).trim();
+  if (!stem) return false;
+  return KNOWN_BARE_FILE_EXTENSIONS.has(match[1].toLowerCase());
+}
+
+/** True when a chat reference points to an explicit path with extension or a known bare filename. */
+export function isValidChatFileReference(
+  value: string,
+  options: ChatFileReferenceValidationOptions = {},
+): boolean {
+  const normalized = normalizeChatFileReference(value);
+  if (!normalized || isLikelyDomainPath(normalized)) return false;
+  if (!/[/\\]/.test(normalized)) return isKnownBareFilename(normalized, options);
+  return chatPathHasFileExtension(normalized);
 }
 
 export function isLocalChatPath(path: string): boolean {
@@ -433,27 +608,172 @@ export function extractMarkdownLocalFileDestinations(source: string): string[] {
   return extractMarkdownLocalFileDestinationsInternal(source).paths;
 }
 
-const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』]|\\.(?:\\s|$))';
-const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)[^\`\\r\\n<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』\\0]|\\.(?:\\s|$))';
+const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
 const RELATIVE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])(?:[\\w\\p{L}.$~()（）-]+[/\\\\])+[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
-const BARE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\w\\p{L}.$~-])[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
-const COMMON_WEB_TLD_RE = /\.(?:com|net|org|io|ai|app|dev|cn|co|me|info|biz|xyz|top|site)$/i;
+const BARE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
+const NON_LOCAL_REFERENCE_RE = new RegExp(
+  [
+    // Explicit remote URLs (`mailto:`, non-local `file://server/...`, or any non-`file` scheme URL `proto://...`).
+    String.raw`(?<explicit>(?<![A-Za-z0-9+.-])(?:mailto:|file:\/\/(?!(?:localhost)?\/)|(?!file:\/\/)[a-z][a-z0-9+.-]{1,23}:\/\/)[^\s\x60<>"'|：，。；！？、'"”’）】》」』]+)`,
+    // Token-leading UNC shares (`\\host\share\...`) and protocol-relative (`//host/share/...`).
+    String.raw`(?<share>(?<![^\s\x60'"(\[{（【《「『：，。；！？、=])(?:\\\\[^\s\\/\x60<>"'|]+\\|\/\/[^\s\\/\x60<>"'|]+\/)[^\s\x60<>"'|：，。；！？、'"”’）】》」』]+)`,
+    // Email addresses (`user@domain.tld[/...]`).
+    String.raw`(?<email>[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,24}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
+    // IPv4 host with explicit port/path (`192.168.1.1:8080/report.pdf` or `192.168.1.1/a`).
+    String.raw`(?<ipv4>(?<![\d.:/\\~@#A-Za-z0-9_-])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
+    // Bracketed IPv6 host with target (`[::1]:8080/report.pdf`, `[2001:db8::1]/report.pdf`, `[::ffff:192.0.2.1]:8080/report.pdf`).
+    String.raw`(?<ipv6>(?<![:/\\~@#A-Za-z0-9_-])\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
+    // `localhost:port` with optional path (`localhost:8080/report.pdf`).
+    String.raw`(?<localhost>(?<![:/\\~@.#A-Za-z0-9_-])localhost:\d{1,5}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
+    // Bare web domains & unknown-TLD `domain.tld/path` remote spans (not preceded by a local path prefix or identifier).
+    String.raw`(?<domain>(?<![:/\\~@.#A-Za-z0-9_-])(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
+  ].join('|'),
+  'giu',
+);
+
+const HARD_NON_LOCAL_GROUPS = new Set(['explicit', 'share', 'email', 'ipv4', 'ipv6', 'localhost']);
+
+/**
+ * Find non-overlapping character ranges `[start, end)` for remote URLs, UNC/protocol-relative shares,
+ * emails, IP/localhost host targets, and domain paths so neither `findChatFileReferencesInText` nor `ChatView`
+ * can re-match inner `/path` or `file.ext` substrings.
+ */
+export function findNonLocalReferenceRanges(text: string): Array<[number, number]> {
+  if (!text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes('.') && !text.includes(':')) {
+    return [];
+  }
+  NON_LOCAL_REFERENCE_RE.lastIndex = 0;
+  const ranges: Array<[number, number]> = [];
+  let match: RegExpExecArray | null;
+  while ((match = NON_LOCAL_REFERENCE_RE.exec(text)) !== null) {
+    const raw = match[0];
+    const trimmed = stripUnmatchedClosingWrappers(raw.replace(TRAILING_REFERENCE_PUNCTUATION_RE, ''));
+    if (!trimmed) continue;
+    const needsAuthorityCheck = Boolean(match.groups?.domain || match.groups?.ipv6)
+      && !match.groups?.explicit
+      && !match.groups?.share
+      && !match.groups?.email
+      && !match.groups?.ipv4
+      && !match.groups?.localhost;
+    if (needsAuthorityCheck && !isLikelyDomainPath(trimmed)) continue;
+    const start = match.index;
+    const end = start + trimmed.length;
+    if (ranges.length > 0 && start < ranges[ranges.length - 1][1]) continue;
+    ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+function containsHardNonLocalReference(text: string): boolean {
+  if (!text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes(':') && !text.includes('[')) {
+    return false;
+  }
+  NON_LOCAL_REFERENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NON_LOCAL_REFERENCE_RE.exec(text)) !== null) {
+    if (!match.groups) continue;
+    for (const name of HARD_NON_LOCAL_GROUPS) {
+      if (!match.groups[name]) continue;
+      if (name === 'ipv6') {
+        const trimmed = stripUnmatchedClosingWrappers(match[0].replace(TRAILING_REFERENCE_PUNCTUATION_RE, ''));
+        if (!isLikelyDomainPath(trimmed)) continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a pre-delimited candidate (backtick codespan or whole standalone line) consistently across
+ * Markdown rendering, plain-text standalone detection, and daemon read-grant extraction.
+ * Explicit remote URLs/UNC/IP/localhost references inside the candidate prevent local takeover.
+ */
+export function resolveDelimitedChatFileReference(
+  rawInput: string,
+  options: ChatFileReferenceValidationOptions = {},
+): string | null {
+  const trimmed = rawInput.trim().replace(/^`+|`+$/g, '').trim();
+  if (!trimmed || /[\r\n`]/.test(trimmed)) return null;
+  if (containsHardNonLocalReference(trimmed)) return null;
+  if ((/[/\\]\s/.test(trimmed) || !hasExplicitLocalPathPrefix(trimmed)) && findNonLocalReferenceRanges(trimmed).length > 0) {
+    return null;
+  }
+  const normalized = normalizeChatFileReference(trimmed);
+  if (!normalized || !isValidChatFileReference(normalized, options)) return null;
+  const basename = normalized.split(/[/\\]/).pop() ?? '';
+  const lastBasenameToken = basename.split(/[\s：]+/).pop() ?? '';
+  if (lastBasenameToken && isLikelyDomainPath(lastBasenameToken)) return null;
+  return normalized;
+}
+
+/**
+ * Match a complete standalone explicit local file path (`/...`, `./...`, `~/...`, `C:\...`, `file:///...`)
+ * containing spaces or domain-like directory names (e.g. `/home/user/Copy of example.com/report.pdf`)
+ * without accepting `/opt/mimic/ see domain.com` directory-prose lines or embedded remote URLs.
+ */
+function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
+  if (!text || !hasExplicitLocalPathPrefix(text) || /[<>"|]/.test(text)) return null;
+  if (/[/\\]\s/.test(text) || text.includes('：')) return null;
+  const path = resolveDelimitedChatFileReference(text);
+  if (!path) return null;
+  ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
+  const match = ROOTED_FILE_REFERENCE_RE.exec(text);
+  if (!match || match.index !== 0 || match[0].length !== text.length) return null;
+  return { raw: match[0], path, start: 0, end: match[0].length };
+}
+
+function maskNonLocalReferences(text: string, ranges: Array<[number, number]>): string {
+  if (ranges.length === 0) return text;
+  const out: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start > cursor) out.push(text.slice(cursor, start));
+    // `\0` is excluded from every path regex so multi-segment path regexes cannot span across a masked remote reference.
+    out.push('\0'.repeat(end - start));
+    cursor = end;
+  }
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out.join('');
+}
 
 export function findChatFileReferencesInText(text: string): ChatFileReferenceMatch[] {
   if (!text || !text.includes('.')) return [];
+  const leading = text.search(/\S/);
+  if (leading >= 0) {
+    const trailingEnd = text.trimEnd().length;
+    const standalone = tryMatchStandaloneExplicitLocalPath(text.slice(leading, trailingEnd));
+    if (standalone) {
+      return [{
+        raw: standalone.raw,
+        path: standalone.path,
+        start: leading,
+        end: trailingEnd,
+      }];
+    }
+  }
+  const nonLocalRanges = findNonLocalReferenceRanges(text);
+  const scanText = maskNonLocalReferences(text, nonLocalRanges);
   const matches: ChatFileReferenceMatch[] = [];
-  const occupied: Array<[number, number]> = [];
+  const occupied: Array<[number, number]> = [...nonLocalRanges];
   const collect = (regexp: RegExp) => {
     regexp.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = regexp.exec(text)) !== null) {
-      const raw = match[0];
+    while ((match = regexp.exec(scanText)) !== null) {
       const start = match.index;
-      const end = start + raw.length;
+      const end = start + match[0].length;
       if (occupied.some(([left, right]) => start < right && end > left)) continue;
+      const raw = text.slice(start, end);
       const path = normalizeChatFileReference(raw);
-      if (!path || !chatPathHasFileExtension(path)) continue;
-      if (regexp === BARE_FILE_REFERENCE_RE && COMMON_WEB_TLD_RE.test(path)) continue;
+      if (!path) continue;
+      if (regexp === BARE_FILE_REFERENCE_RE ? !isKnownBareFilename(path) : !chatPathHasFileExtension(path)) {
+        continue;
+      }
+      if (/\s/.test(path)) {
+        const lastToken = path.split(/\s+/).pop() ?? '';
+        if (isBareWebDomain(lastToken)) continue;
+      }
       matches.push({ raw, path, start, end });
       occupied.push([start, end]);
     }
@@ -521,6 +841,79 @@ function maskMarkdownLinks(source: string, precomputedCloseParenByOpen?: Map<num
   return out.join('');
 }
 
+/**
+ * Extract pre-delimited inline backtick file references outside fenced code blocks
+ * and mask those inline backtick spans in `maskedSource` so `findChatFileReferencesInText`
+ * never re-matches inner substrings like `report.pdf` from `` `quarterly report.pdf` ``.
+ */
+function processInlineBacktickFileReferences(source: string): {
+  refs: Array<{ path: string; start: number }>;
+  maskedSource: string;
+} {
+  if (!source.includes('`')) return { refs: [], maskedSource: source };
+  const refs: Array<{ path: string; start: number }> = [];
+  const maskedParts: string[] = [];
+  let copyFrom = 0;
+  let cursor = 0;
+  let fence: { char: '`' | '~'; length: number } | null = null;
+  while (cursor < source.length) {
+    const lineStart = cursor === 0 || source[cursor - 1] === '\n' || source[cursor - 1] === '\r';
+    const char = source[cursor];
+    if (lineStart && (char === '`' || char === '~')) {
+      let runEnd = cursor + 1;
+      while (source[runEnd] === char) runEnd += 1;
+      const runLen = runEnd - cursor;
+      if (fence) {
+        if (fence.char === char && runLen >= fence.length) fence = null;
+        cursor = runEnd;
+        continue;
+      }
+      if (runLen >= 3) {
+        fence = { char, length: runLen };
+        cursor = runEnd;
+        continue;
+      }
+    }
+    if (!fence && char === '`') {
+      let openEnd = cursor + 1;
+      while (source[openEnd] === '`') openEnd += 1;
+      const runLen = openEnd - cursor;
+      if (runLen < 3) {
+        let search = openEnd;
+        while (search < source.length) {
+          const ch = source[search];
+          if (ch === '\n' || ch === '\r') break;
+          if (ch === '`') {
+            let closeEnd = search + 1;
+            while (source[closeEnd] === '`') closeEnd += 1;
+            if (closeEnd - search === runLen) {
+              const rawCode = source.slice(openEnd, search);
+              const candidate = resolveDelimitedChatFileReference(rawCode, { allowSpaces: true });
+              if (candidate) {
+                refs.push({ path: candidate, start: cursor });
+              }
+              if (cursor > copyFrom) maskedParts.push(source.slice(copyFrom, cursor));
+              maskedParts.push(' '.repeat(closeEnd - cursor));
+              copyFrom = closeEnd;
+              cursor = closeEnd - 1;
+              break;
+            }
+            search = closeEnd;
+            continue;
+          }
+          search += 1;
+        }
+      } else {
+        cursor = openEnd - 1;
+      }
+    }
+    cursor += 1;
+  }
+  if (copyFrom === 0) return { refs, maskedSource: source };
+  if (copyFrom < source.length) maskedParts.push(source.slice(copyFrom));
+  return { refs, maskedSource: maskedParts.join('') };
+}
+
 /** All explicit AI-authored file references accepted by the chat renderer. */
 export function extractChatFileReferences(source: string): string[] {
   const { paths: localPaths, normalized, delimiters } = extractMarkdownLocalFileDestinationsInternal(source);
@@ -529,9 +922,14 @@ export function extractChatFileReferences(source: string): string[] {
   // separate read grant. Local destinations were extracted authoritatively
   // above; mask every link/image before scanning legacy plain-text forms.
   const legacySource = maskMarkdownLinks(normalized, delimiters?.closeParenByOpen);
-  for (const match of findChatFileReferencesInText(legacySource)) paths.add(match.path);
+  const { refs: inlineCodeRefs, maskedSource } = processInlineBacktickFileReferences(legacySource);
+  const orderedRefs = [
+    ...findChatFileReferencesInText(maskedSource).map((match) => ({ path: match.path, start: match.start })),
+    ...inlineCodeRefs,
+  ].sort((left, right) => left.start - right.start);
+  for (const ref of orderedRefs) paths.add(ref.path);
   // Complete lines preserve spaces in unwrapped old-format paths/code blocks.
-  for (const line of legacySource.split(/\r?\n/)) {
+  for (const line of maskedSource.split(/\r?\n/)) {
     const stripped = line.replace(/^\s*```[^\s]*\s*$/, '').trim();
     const whole = findChatFileReferencesInText(stripped);
     if (whole.length === 1 && whole[0].start === 0 && whole[0].end === stripped.length) {

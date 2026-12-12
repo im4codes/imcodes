@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMobileKeyboardState,
@@ -531,5 +534,41 @@ describe('tap blank space to dismiss mobile keyboard', () => {
     expect(emailBlurSpy).toHaveBeenCalledTimes(1);
 
     uninstall();
+  });
+});
+
+describe('Android native SystemBars & IME single-owner contract', () => {
+  it('delegates systemBars and IME insets exclusively to Capacitor SystemBars without a secondary MainActivity margin listener', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webRoot = resolve(here, '..');
+    const mainActivity = readFileSync(
+      resolve(webRoot, 'android/app/src/main/java/com/im/codes/MainActivity.java'),
+      'utf8',
+    );
+    const manifest = readFileSync(
+      resolve(webRoot, 'android/app/src/main/AndroidManifest.xml'),
+      'utf8',
+    );
+    const capacitorConfig = readFileSync(
+      resolve(webRoot, 'capacitor.config.ts'),
+      'utf8',
+    );
+    const indexHtml = readFileSync(resolve(webRoot, 'index.html'), 'utf8');
+
+    const mainActivityCode = mainActivity
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+
+    // No secondary OnApplyWindowInsetsListener / bottomMargin / IME inset consumer in MainActivity (prevents double IME inset on API < 35)
+    expect(mainActivityCode).not.toContain('setOnApplyWindowInsetsListener');
+    expect(mainActivityCode).not.toContain('WindowInsetsCompat.Type.ime()');
+    expect(mainActivityCode).not.toContain('bottomMargin');
+    expect(mainActivityCode).not.toContain('VANILLA_ICE_CREAM');
+
+    // Manifest & Capacitor config preserve SystemBars default CSS inset handling + adjustResize
+    expect(manifest).toContain('android:windowSoftInputMode="adjustResize"');
+    expect(indexHtml).toContain('viewport-fit=cover');
+    expect(capacitorConfig).not.toMatch(/insetsHandling\s*:\s*['"]disable['"]/);
+    expect(capacitorConfig).not.toMatch(/resizeOnFullScreen\s*:\s*true/);
   });
 });

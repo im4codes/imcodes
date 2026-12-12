@@ -4,6 +4,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import type { MachineListItem } from '../../src/api/machines.js';
+
+const linkedMachines: MachineListItem[] = [];
+vi.mock('../../src/hooks/useMachines.js', () => ({
+  useMachines: () => ({ machines: linkedMachines }),
+}));
+
+afterEach(() => { linkedMachines.length = 0; });
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -11,8 +19,13 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+const terminalViewMountSpy = vi.fn();
+
 vi.mock('../../src/components/TerminalView.js', () => ({
-  TerminalView: () => null,
+  TerminalView: (props: any) => {
+    terminalViewMountSpy(props);
+    return <div data-testid="terminal-view-stub" data-session={props.sessionName} />;
+  },
 }));
 
 vi.mock('../../src/components/FileBrowser.js', () => ({
@@ -272,9 +285,11 @@ describe('SubSessionWindow metadata wiring', () => {
       onFocus: vi.fn(),
     };
     const view = render(<SubSessionWindow {...baseProps} />);
-    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0].scopeTaskPairs).toBe(true);
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, hideTaskPairPanel: false });
     view.rerender(<SubSessionWindow {...baseProps} taskPairPanelVisitKey="split-task" />);
-    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, sessionId: baseProps.sub.sessionName, taskPairPanelVisitKey: 'split-task' });
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, hideTaskPairPanel: false, sessionId: baseProps.sub.sessionName, taskPairPanelVisitKey: 'split-task' });
+    view.rerender(<SubSessionWindow {...baseProps} showTaskPairPanel={false} taskPairPanelVisitKey="split-task" />);
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: false, hideTaskPairPanel: true, sessionId: baseProps.sub.sessionName });
   });
 
   it('shows the pair task title as the main heading and keeps the session subtitle and role visible', () => {
@@ -998,14 +1013,14 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
     );
 
     const initialPanel = container.querySelector('.subsession-window') as HTMLElement | null;
-    expect(initialPanel?.style.bottom).toBe('88px');
-    expect(initialPanel?.style.height).toContain('88px');
+    expect(initialPanel?.style.bottom).toBe('90px');
+    expect(initialPanel?.style.height).toContain('90px');
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
       expect(panel).toBeTruthy();
-      expect(panel?.style.bottom).toBe('88px');
-      expect(panel?.style.height).toContain('88px');
+      expect(panel?.style.bottom).toBe('90px');
+      expect(panel?.style.height).toContain('90px');
       expect(panel?.style.zIndex).toBe('6000');
     });
 
@@ -1055,9 +1070,13 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     try {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.top).toBe('94px');
-      expect(panel?.style.bottom).toBe('88px');
-      expect(panel?.style.height).toBe(`calc(${viewportHeight - 94 - 88}px)`);
+      expect(panel?.style.top).toBe('96px');
+      expect(panel?.style.bottom).toBe('90px');
+      expect(panel?.style.left).toBe('4px');
+      expect(panel?.style.right).toBe('4px');
+      expect(panel?.style.width).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
+      expect(panel?.style.maxWidth).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
+      expect(panel?.style.height).toBe(`calc(${viewportHeight - 96 - 90}px)`);
     } finally {
       unmount();
       subCardBar.remove();
@@ -1104,8 +1123,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
       const internalControls = container.querySelector('.subsession-window .controls-wrapper') as HTMLElement | null;
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
       expect(internalControls).toBeTruthy();
-      expect(panel?.style.bottom).toBe('72px');
-      expect(panel?.style.height).toContain('72px');
+      expect(panel?.style.bottom).toBe('74px');
+      expect(panel?.style.height).toContain('74px');
     });
 
     unmount();
@@ -1144,8 +1163,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('0px');
-      expect(panel?.style.height).toContain('0px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toContain('2px');
     });
 
     unmount();
@@ -1185,7 +1204,7 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('88px');
+      expect(panel?.style.bottom).toBe('90px');
     });
 
     subCardBarTop = 0;
@@ -1195,8 +1214,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('0px');
-      expect(panel?.style.height).toContain('0px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toContain('2px');
     });
 
     unmount();
@@ -1281,34 +1300,161 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
     tabBar.remove();
   });
 
-  it('uses the taller default desktop height for new sub-session windows', async () => {
-    localStorage.removeItem('rcc_subsession_sub-1');
+  it('opens a new sub-session window at default 1120x860 centered on a 1920x1080 desktop', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    window.innerWidth = 1920;
+    window.innerHeight = 1080;
+    try {
+      localStorage.removeItem('rcc_subsession_sub-1');
 
-    const sub = makeSubSession();
-    const { container } = render(
-      <SubSessionWindow
-        sub={sub}
-        ws={ws}
-        connected={true}
-        active={true}
-        onDiff={vi.fn()}
-        onHistory={vi.fn()}
-        onMinimize={vi.fn()}
-        onClose={vi.fn()}
-        onRestart={vi.fn()}
-        onRename={vi.fn()}
-        zIndex={6000}
-        onFocus={vi.fn()}
-      />,
-    );
+      const sub = makeSubSession();
+      const { container } = render(
+        <SubSessionWindow
+          sub={sub}
+          ws={ws}
+          connected={true}
+          active={true}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={6000}
+          onFocus={vi.fn()}
+        />,
+      );
 
-    await waitFor(() => {
-      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel).toBeTruthy();
-      expect(panel?.style.width).toBe('620px');
-      expect(panel?.style.height).toBe('620px');
-      expect(panel?.style.zIndex).toBe('6000');
-    });
+      await waitFor(() => {
+        const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+        expect(panel).toBeTruthy();
+        expect(panel?.style.width).toBe('1120px');
+        expect(panel?.style.height).toBe('860px');
+        expect(panel?.style.left).toBe('400px');
+        expect(panel?.style.top).toBe('60px');
+        expect(panel?.style.zIndex).toBe('6000');
+        const defaultArea = 1120 * 860;
+        const legacyArea = 620 * 620;
+        expect(defaultArea).toBeGreaterThanOrEqual(2 * legacyArea);
+      });
+    } finally {
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
+  });
+
+  it('clamps the default desktop window cleanly inside smaller viewports (1440x900, 1280x800, 1024x768)', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    const viewports = [
+      { w: 1440, h: 900, expectedW: '1120px', expectedH: '800px', expectedLeft: '160px', expectedTop: '0px' },
+      { w: 1280, h: 800, expectedW: '1120px', expectedH: '700px', expectedLeft: '80px', expectedTop: '0px' },
+      { w: 1024, h: 768, expectedW: '1024px', expectedH: '668px', expectedLeft: '0px', expectedTop: '0px' },
+    ];
+
+    try {
+      for (const vp of viewports) {
+        window.innerWidth = vp.w;
+        window.innerHeight = vp.h;
+        localStorage.removeItem('rcc_subsession_sub-1');
+
+        const sub = makeSubSession();
+        const { container, unmount } = render(
+          <SubSessionWindow
+            sub={sub}
+            ws={ws}
+            connected={true}
+            active={true}
+            onDiff={vi.fn()}
+            onHistory={vi.fn()}
+            onMinimize={vi.fn()}
+            onClose={vi.fn()}
+            onRestart={vi.fn()}
+            onRename={vi.fn()}
+            zIndex={6000}
+            onFocus={vi.fn()}
+          />,
+        );
+
+        await waitFor(() => {
+          const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+          expect(panel).toBeTruthy();
+          expect(panel?.style.width).toBe(vp.expectedW);
+          expect(panel?.style.height).toBe(vp.expectedH);
+          expect(panel?.style.left).toBe(vp.expectedLeft);
+          expect(panel?.style.top).toBe(vp.expectedTop);
+          const left = parseFloat(panel!.style.left);
+          const top = parseFloat(panel!.style.top);
+          const width = parseFloat(panel!.style.width);
+          const height = parseFloat(panel!.style.height);
+          expect(left).toBeGreaterThanOrEqual(0);
+          expect(left + width).toBeLessThanOrEqual(vp.w);
+          expect(top).toBeGreaterThanOrEqual(0);
+          expect(top + height).toBeLessThanOrEqual(vp.h - 100);
+        });
+
+        unmount();
+      }
+    } finally {
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
+  });
+
+  it('centers default desktop window below the session tab bar on a 1920x1080 desktop', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    window.innerWidth = 1920;
+    window.innerHeight = 1080;
+    const tabBar = document.createElement('div');
+    tabBar.className = 'tab-bar';
+    const tabButton = document.createElement('button');
+    tabButton.setAttribute('role', 'tab');
+    tabButton.getBoundingClientRect = () => rectWithBottom(44);
+    tabBar.appendChild(tabButton);
+    document.body.appendChild(tabBar);
+
+    try {
+      localStorage.removeItem('rcc_subsession_sub-1');
+
+      const sub = makeSubSession();
+      const { container } = render(
+        <SubSessionWindow
+          sub={sub}
+          ws={ws}
+          connected={true}
+          active={true}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={6000}
+          onFocus={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+        expect(panel).toBeTruthy();
+        expect(panel?.style.width).toBe('1120px');
+        expect(panel?.style.height).toBe('860px');
+        expect(panel?.style.left).toBe('400px');
+        // bounds.y = 44, bounds.h = 1080 - 44 - 100 = 936
+        // y = 44 + Math.round((936 - 860) / 2) = 44 + 38 = 82
+        expect(panel?.style.top).toBe('82px');
+        const top = parseFloat(panel!.style.top);
+        const height = parseFloat(panel!.style.height);
+        expect(top).toBeGreaterThanOrEqual(44);
+        expect(top + height).toBeLessThanOrEqual(1080 - 100);
+      });
+    } finally {
+      tabBar.remove();
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
   });
 
   it('clamps persisted desktop geometry to a minimum 600x400 window', async () => {
@@ -1629,6 +1775,108 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
     expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
   });
 
+  it('clears in-flight idle flash when hidden mid-flash and ignores tokens arrived while hidden', () => {
+    const sub = makeSubSession();
+    const view = render(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        visible={true}
+        idleFlashToken={1}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={1}
+        onFocus={vi.fn()}
+      />,
+    );
+
+    // Trigger flash while visible, then hide BEFORE 2700ms expires.
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        visible={true}
+        idleFlashToken={2}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={1}
+        onFocus={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).not.toBeNull();
+
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={false}
+        visible={false}
+        idleFlashToken={2}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={1}
+        onFocus={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+
+    // Another completion occurs while hidden (token 2 -> 3), then the user restores it later.
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={false}
+        visible={false}
+        idleFlashToken={3}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={1}
+        onFocus={vi.fn()}
+      />,
+    );
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        visible={true}
+        idleFlashToken={3}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={1}
+        onFocus={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+  });
+
   it('adds optimistic bubbles for transport sub-session window sends', async () => {
     const sub = makeSubSession({ type: 'claude-code-sdk', runtimeType: 'transport' as any } as any);
 
@@ -1750,6 +1998,121 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
         resendExtra: { mode: 'quick' },
       },
     );
+  });
+});
+
+describe('SubSessionWindow mobile vertical gap, 95% cssZoom, and visualViewport shrink', () => {
+  const ws = {
+    onMessage: vi.fn(() => () => undefined),
+    subscribeTerminal: vi.fn(),
+    unsubscribeTerminal: vi.fn(),
+    holdTerminalRaw: vi.fn(() => vi.fn()),
+    sendSnapshotRequest: vi.fn(),
+    sendResize: vi.fn(),
+    getDaemonCapabilitySnapshot: vi.fn(() => null),
+    onDaemonCapabilitySnapshot: vi.fn(() => () => undefined),
+  } as any;
+  const originalUserAgent = navigator.userAgent;
+  const originalInnerHeight = window.innerHeight;
+  const originalVisualViewport = window.visualViewport;
+  let tabBar: HTMLDivElement | null = null;
+  let subCardBar: HTMLDivElement | null = null;
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    tabBar?.remove();
+    tabBar = null;
+    subCardBar?.remove();
+    subCardBar = null;
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+    document.documentElement.classList.remove('kb-open', 'input-focused');
+    window.innerHeight = originalInnerHeight;
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: originalVisualViewport });
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+  });
+
+  it('on mobile clears the outer tab-bar bottom, reserves 2px vertical gaps, and handles 95% cssZoom and visualViewport keyboard shrink', async () => {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    window.innerHeight = 844;
+
+    let vvHeight = 844;
+    const vvTarget = new EventTarget();
+    Object.defineProperty(vvTarget, 'height', { configurable: true, get: () => vvHeight });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vvTarget });
+
+    tabBar = document.createElement('div');
+    tabBar.className = 'tab-bar';
+    tabBar.getBoundingClientRect = () => rectWithBottom(48);
+    const tabButton = document.createElement('button');
+    tabButton.setAttribute('role', 'tab');
+    tabButton.getBoundingClientRect = () => rectWithBottom(43);
+    tabBar.appendChild(tabButton);
+    document.body.appendChild(tabBar);
+
+    let barTop = 844 - 83;
+    let barHeight = 83;
+    subCardBar = document.createElement('div');
+    subCardBar.className = 'subcard-bar';
+    Object.defineProperty(subCardBar, 'offsetHeight', { configurable: true, get: () => barHeight });
+    subCardBar.getBoundingClientRect = () => rectAt(barTop, barHeight);
+    document.body.appendChild(subCardBar);
+
+    const sub = makeSubSession();
+    const { container } = render(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={6000}
+        onFocus={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('50px');
+      expect(panel?.style.bottom).toBe('85px');
+      expect(panel?.style.height).toBe('calc(709px)');
+    });
+
+    // 95% cssZoom scales viewport & bar reserves without losing the 2px exterior vertical gaps
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.95');
+    window.dispatchEvent(new CustomEvent('imcodes:uiScaleChanged'));
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('53px');
+      expect(panel?.style.bottom).toBe('89px');
+      expect(panel?.style.height).toBe('calc(746px)');
+    });
+
+    // Reset zoom and shrink visualViewport for mobile keyboard open (844 -> 420)
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+    vvHeight = 420;
+    barTop = 0;
+    barHeight = 0;
+    document.documentElement.classList.add('kb-open', 'input-focused');
+    vvTarget.dispatchEvent(new Event('resize'));
+    window.dispatchEvent(new Event('resize'));
+
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('50px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toBe('calc(368px)');
+    });
   });
 });
 
@@ -1936,16 +2299,23 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     } as any;
   }
 
-  it("renders the remote-desktop button to the LEFT of the file-browser toggle, opening THIS sub-session's own machine directly", () => {
+  it.each([
+    { daemonOnline: true, target: 'srv-1' },
+    { daemonOnline: false, target: 'linked-node' },
+  ])("routes the sub-session's remote-desktop button to $target", ({ daemonOnline, target }) => {
     const ws = wsWithCapabilities([REMOTE_DESKTOP_CAPABILITY]);
     const sub = makeSubSession();
     const onOpenRemoteDesktop = vi.fn();
+    if (!daemonOnline) linkedMachines.push({
+      serverId: 'linked-node', displayName: 'Linked Node', refName: '', hostServerId: 'srv-1',
+      online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY],
+    });
     const { container } = render(
       <SubSessionWindow
         sub={sub}
         ws={ws}
         connected={true}
-        daemonOnline={true}
+        daemonOnline={daemonOnline}
         onOpenRemoteDesktop={onOpenRemoteDesktop}
         active={true}
         onDiff={vi.fn()}
@@ -1971,7 +2341,7 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     buttons[rdIndex].click();
     expect(onOpenRemoteDesktop).toHaveBeenCalledTimes(1);
     // "This sub-session's own machine" — the same serverId its own FileBrowser is rooted on.
-    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: 'srv-1' });
+    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: target });
   });
 
   function renderWithoutDaemonRemoteDesktop(remoteDesktopCanSetUp: boolean) {
@@ -2540,5 +2910,452 @@ describe('SDK window startup budget', () => {
     expect(onConsumed).toHaveBeenCalledWith(11);
     expect(sessionControlsSpy.mock.calls.at(-1)?.[0]?.taskQuote).toBe('[Regarding task "Task B"]');
     expect(sessionControlsSpy.mock.calls.at(-1)?.[0]?.quotes).toEqual(['[Regarding task "Task A"]']);
+  });
+
+  it('does not mount TerminalView in chat mode and mounts it only when visible in terminal mode', async () => {
+    terminalViewMountSpy.mockClear();
+    const sub = makeSubSession({
+      id: 'lazy-term-1',
+      sessionName: 'deck_sub_lazy-term-1',
+      type: 'codex',
+      runtimeType: 'process',
+    });
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        visible={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    expect(document.querySelector('[data-testid="terminal-view-stub"]')).toBeNull();
+    expect(terminalViewMountSpy).not.toHaveBeenCalled();
+
+    const modeBtn = document.querySelector('.subsession-mode-btn') as HTMLButtonElement;
+    expect(modeBtn).toBeTruthy();
+    fireEvent.click(modeBtn);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="terminal-view-stub"]')).not.toBeNull();
+    });
+
+    // Hiding the window unmounts TerminalView to release xterm/canvas memory.
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={false}
+        visible={false}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="terminal-view-stub"]')).toBeNull();
+    });
+  });
+
+  it('calls onViewModeChange before onPendingQuestion/onReconcilePendingQuestions and clears stale pending questions when fresh history arrives', async () => {
+    const order: string[] = [];
+    const onViewModeChange = vi.fn((sessionName: string, mode: 'terminal' | 'chat') => {
+      order.push(`viewMode:${sessionName}:${mode}`);
+    });
+    const onPendingQuestion = vi.fn((sessionName: string, q: unknown) => {
+      order.push(`pending:${sessionName}:${q ? (q as { toolUseId?: string }).toolUseId : 'null'}`);
+    });
+    const onReconcilePendingQuestions = vi.fn((sessionName: string, snap: { trailing: { toolUseId?: string } | null; asyncQuestions: Array<{ toolUseId?: string }> }) => {
+      order.push(`reconcile:${sessionName}:${snap.trailing?.toolUseId ?? 'null'}:${snap.asyncQuestions.length}`);
+    });
+
+    const baseTs = Date.now();
+    const staleEvents = [
+      {
+        eventId: 'evt-stale-1',
+        type: 'ask.question',
+        ts: baseTs - 1000,
+        sessionId: 'deck_sub_stale',
+        payload: {
+          toolUseId: 'toolu_stale_blocking',
+          waitMs: 5000,
+          questions: [{ question: 'Stale?', options: [{ label: 'Yes' }] }],
+        },
+      },
+      {
+        eventId: 'evt-stale-async',
+        type: 'ask.question',
+        ts: baseTs - 999,
+        sessionId: 'deck_sub_stale',
+        payload: {
+          toolUseId: 'toolu_stale_async',
+          nonBlocking: true,
+          waitMs: 5000,
+          questions: [{ question: 'Stale async?', options: [{ label: 'Ok' }] }],
+        },
+      },
+    ];
+    timelineEventsMock = staleEvents;
+
+    const sub = {
+      id: 'sub-stale',
+      sessionName: 'deck_sub_stale',
+      parentSession: 'deck_parent',
+      label: 'Helper',
+      type: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      state: 'idle',
+      cwd: '/tmp/proj',
+      description: null,
+      ccSessionId: null,
+      ccPresetId: null,
+      geminiModel: null,
+      createdAt: 1,
+    };
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onViewModeChange={onViewModeChange}
+        onPendingQuestion={onPendingQuestion}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onViewModeChange).toHaveBeenCalledWith('deck_sub_stale', 'chat');
+      expect(onReconcilePendingQuestions).toHaveBeenCalledTimes(1);
+    });
+    expect(order[0]).toBe('viewMode:deck_sub_stale:chat');
+    expect(order[1]).toBe('reconcile:deck_sub_stale:toolu_stale_blocking:1');
+
+    // Fresh history resolves both questions; reconcile receives trailing: null and asyncQuestions: []
+    timelineEventsMock = [
+      ...staleEvents,
+      {
+        eventId: 'evt-answer-1',
+        type: 'user.message',
+        ts: 1002,
+        sessionId: 'deck_sub_stale',
+        payload: { text: 'Yes', askToolUseId: 'toolu_stale_blocking' },
+      },
+      {
+        eventId: 'evt-answer-2',
+        type: 'user.message',
+        ts: 1003,
+        sessionId: 'deck_sub_stale',
+        payload: { text: 'Ok', askToolUseId: 'toolu_stale_async' },
+      },
+    ];
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onViewModeChange={onViewModeChange}
+        onPendingQuestion={onPendingQuestion}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onReconcilePendingQuestions).toHaveBeenLastCalledWith(
+        'deck_sub_stale',
+        expect.objectContaining({
+          trailing: null,
+          asyncQuestions: [],
+        }),
+      );
+    });
+
+    // Legacy fallback without onReconcilePendingQuestions still receives explicit null
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onPendingQuestion={onPendingQuestion}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+    await waitFor(() => {
+      expect(onPendingQuestion).toHaveBeenLastCalledWith('deck_sub_stale', null);
+    });
+  });
+
+  it('suppresses modal history recovery for suppressPush and >30m async prompts while surfacing fresh prompts', async () => {
+    const onReconcilePendingQuestions = vi.fn();
+    const now = Date.now();
+    const sub = {
+      id: 'sub-sup',
+      sessionName: 'deck_sub_sup',
+      parentSession: 'deck_parent',
+      label: 'Helper',
+      type: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      state: 'idle',
+      cwd: '/tmp/proj',
+      description: null,
+      ccSessionId: null,
+      ccPresetId: null,
+      geminiModel: null,
+      createdAt: 1,
+    };
+
+    timelineEventsMock = [
+      {
+        eventId: 'evt-old-async',
+        type: 'ask.question',
+        ts: now - 31 * 60 * 1000,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_old_async',
+          nonBlocking: true,
+          questions: [{ question: 'Expired async?' }],
+        },
+      },
+      {
+        eventId: 'evt-sup-async',
+        type: 'ask.question',
+        ts: now - 1000,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_sup_async',
+          nonBlocking: true,
+          suppressPush: true,
+          questions: [{ question: 'Suppressed async?' }],
+        },
+      },
+      {
+        eventId: 'evt-sup-raw',
+        type: 'tool.call',
+        ts: now - 500,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          tool: 'Run ask_question',
+          toolCallId: 'tc_sup_raw',
+          suppressPush: true,
+          input: { question: 'Suppressed raw?', options: ['A', 'B'] },
+        },
+      },
+    ];
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onReconcilePendingQuestions).toHaveBeenLastCalledWith(
+        'deck_sub_sup',
+        expect.objectContaining({ trailing: null, asyncQuestions: [] }),
+      );
+    });
+
+    // Adding a fresh unsuppressed async prompt surfaces only that fresh prompt.
+    timelineEventsMock = [
+      ...timelineEventsMock,
+      {
+        eventId: 'evt-fresh-async',
+        type: 'ask.question',
+        ts: now,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_fresh_async',
+          nonBlocking: true,
+          questions: [{ question: 'Fresh async?' }],
+        },
+      },
+    ];
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const last = onReconcilePendingQuestions.mock.calls.at(-1)?.[1] as {
+        trailing: unknown;
+        asyncQuestions: Array<{ toolUseId: string }>;
+      } | undefined;
+      expect(last?.trailing).toBeNull();
+      expect(last?.asyncQuestions.map((q) => q.toolUseId)).toEqual(['toolu_fresh_async']);
+    });
+  });
+
+  it('wires concurrent shell and script SubSessionWindows via dedicated TerminalTransports while keeping non-shell AI agents on legacy mode', () => {
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn(() => () => {}),
+      subscribeTerminal: vi.fn(),
+      holdTerminalRaw: vi.fn(() => () => {}),
+      sendSnapshotRequest: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+
+    terminalViewMountSpy.mockClear();
+    render(
+      <div>
+        <SubSessionWindow
+          sub={{ id: 'sh1', sessionName: 'deck_sub_sh1', type: 'shell', state: 'idle', label: 'Shell 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={true}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5000}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+        <SubSessionWindow
+          sub={{ id: 'sc1', sessionName: 'deck_sub_sc1', type: 'script', state: 'idle', label: 'Script 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={false}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5001}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+        <SubSessionWindow
+          sub={{ id: 'cc1', sessionName: 'deck_sub_cc1', type: 'claude-code', state: 'idle', label: 'CC 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={true}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5002}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+      </div>,
+    );
+
+    const calls = terminalViewMountSpy.mock.calls.map((c) => c[0] as any);
+    const shProps = calls.find((p) => p.sessionName === 'deck_sub_sh1');
+    const scProps = calls.find((p) => p.sessionName === 'deck_sub_sc1');
+    const ccProps = calls.find((p) => p.sessionName === 'deck_sub_cc1');
+
+    expect(shProps?.transport).toBeDefined();
+    expect(shProps?.active).toBe(true);
+    expect(typeof shProps?.onDiff).toBe('function');
+    shProps.transport.sendInput('pwd\n');
+    expect(fakeWs.sendInput).toHaveBeenCalledWith('deck_sub_sh1', 'pwd\n');
+
+    expect(scProps?.transport).toBeDefined();
+    // Unfocused visible script sub-window still stays active and raw-held
+    expect(scProps?.active).toBe(true);
+    expect(scProps?.mobileInput).toBe(true);
+    scProps.transport.sendResize(120, 40);
+    expect(fakeWs.sendResize).toHaveBeenCalledWith('deck_sub_sc1', 120, 40);
+
+    expect(ccProps?.transport).toBeUndefined();
   });
 });

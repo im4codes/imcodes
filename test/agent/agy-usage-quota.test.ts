@@ -16,6 +16,7 @@ import {
   getLastAgyQuotaActivityAt,
   type AgyUsageQuota,
 } from '../../src/agent/agy-usage-quota.js';
+import logger from '../../src/util/logger.js';
 import {
   AGY_USAGE_CACHE_FILE_NAME,
   AGY_USAGE_CACHE_TTL_MS,
@@ -649,5 +650,99 @@ process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
       NO_BROWSER?: string;
     };
     expect(capturedEnv).toEqual({ BROWSER: 'false', NO_BROWSER: '1' });
+  });
+
+  it('captures banked_resets on fetchAgyUsageQuota when present and omits it when absent', async () => {
+    const withoutResets = await fetchAgyUsageQuota({
+      forceRefresh: true,
+      execFn: vi.fn(async () => ({ stdout: SAMPLE_JSON, stderr: '' })),
+    });
+    expect(withoutResets?.bankedResets).toBeUndefined();
+
+    const parsedSample = JSON.parse(SAMPLE_JSON) as Record<string, any>;
+    parsedSample.command.data.banked_resets = [{
+      reset_id: 'rst_usage_1',
+      display_label: 'Gemini Reset',
+      claimable: true,
+      remaining_count: 1,
+      bucket_ids: ['gemini-weekly'],
+    }];
+    const withResets = await fetchAgyUsageQuota({
+      forceRefresh: true,
+      execFn: vi.fn(async () => ({ stdout: JSON.stringify(parsedSample), stderr: '' })),
+    });
+    expect(withResets?.bankedResets).toEqual([{
+      resetId: 'rst_usage_1',
+      displayLabel: 'Gemini Reset',
+      claimable: true,
+      remainingCount: 1,
+      bucketIds: ['gemini-weekly'],
+    }]);
+  });
+
+  it('does not log raw error messages, binary paths, stdout/stderr, or credential strings when fetchAgyUsageQuota fails', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => undefined as never);
+    try {
+      const result = await fetchAgyUsageQuota({
+        forceRefresh: true,
+        execFn: vi.fn(async () => {
+          throw Object.assign(new Error('exec failed /Users/dev/secret ya29.fake_token_in_message'), {
+            code: 'ENOENT',
+            path: '/Users/dev/bin/agy',
+            stdout: 'ya29.fake_token_in_stdout',
+            stderr: 'stderr leak ya29.fake_token_in_stderr',
+          });
+        }),
+      });
+      expect(result).toBeNull();
+      const logged = JSON.stringify(debugSpy.mock.calls);
+      expect(logged).toContain('process_or_network');
+      expect(logged).not.toContain('/Users/dev');
+      expect(logged).not.toContain('ya29.');
+      expect(logged).not.toContain('stderr leak');
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('never leaks neutral personal binary directory paths into WARN or DEBUG logs when ExecHelper watchdog trips during /usage probe', async () => {
+    const { ExecHelperClient } = await import('../../src/util/exec-helper.js');
+    const fakeWorker = {
+      pid: 9001,
+      listeners: new Map<string, Array<(val: any) => void>>(),
+      unref() {},
+      on(event: string, fn: (val: any) => void) {
+        this.listeners.set(event, [...(this.listeners.get(event) ?? []), fn]);
+        return this;
+      },
+      postMessage() {},
+      forceKill() {},
+      async terminate() { return 0; },
+      ready() {
+        for (const fn of this.listeners.get('message') ?? []) fn({ type: 'ready', pid: 9001 });
+      },
+    };
+    const client = new ExecHelperClient(() => fakeWorker as never);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => undefined as never);
+    try {
+      client.start();
+      fakeWorker.ready();
+      const result = await fetchAgyUsageQuota({
+        forceRefresh: true,
+        binaryPath: '/home/dev/private-user/bin/agy',
+        timeoutMs: 20,
+        execFn: (file, args, opts) => client.execFile(file, args, opts as never) as Promise<{ stdout: string; stderr: string }>,
+      });
+      expect(result).toBeNull();
+      const allLogs = JSON.stringify([...warnSpy.mock.calls, ...debugSpy.mock.calls]);
+      expect(allLogs).toContain('exec helper unresponsive; restarting it');
+      expect(allLogs).not.toContain('/home/dev');
+      expect(allLogs).not.toContain('private-user');
+    } finally {
+      await client.shutdown(0);
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
   });
 });

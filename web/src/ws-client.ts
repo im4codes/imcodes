@@ -4,11 +4,12 @@
  */
 import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
-import { apiFetch, ApiError } from './api.js';
+import { apiFetch, ApiError, getServerAccountUserId } from './api.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
+import type { QuickDataUpdatedMessage } from '@shared/quick-data.js';
 import { REPO_MSG } from '@shared/repo-types.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '@shared/daemon-upgrade.js';
@@ -30,10 +31,17 @@ import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { FS_WRITE_MAX_BYTES, FS_WRITE_OUTBOUND_WS_MAX_BYTES } from '@shared/fs-write-limits.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { CLAUDE_QUOTA_MSG } from '@shared/claude-quota.js';
+import { AGY_BANKED_RESETS_MSG, type AgyBankedReset, type AgyClaimOutcome } from '@shared/agy-banked-resets.js';
 import { CODEX_RESET_CREDITS_MSG, type CodexResetCredit, type CodexConsumeOutcome } from '@shared/codex-reset-credits.js';
 import { CODEX_CREDIT_HISTORY_MSG, type CodexCreditSnapshot } from '@shared/codex-credit-history.js';
-import type { ShareDenialReason, SharedActorEnvelope } from '@shared/tab-sharing.js';
-import type { ShareTarget } from './tab-sharing-ui.js';
+import type {
+  ShareAuthorizationSnapshot,
+  ShareDenialReason,
+  ShareScopedTicketClaims,
+  SharedActorEnvelope,
+} from '@shared/tab-sharing.js';
+import type { ShareRole, ShareTarget } from './tab-sharing-ui.js';
+import { shareTargetsEqual } from './shared-server-tabs.js';
 import {
   SESSION_GROUP_CLONE_MSG,
   type SessionGroupCloneCancelRequest,
@@ -90,6 +98,15 @@ import type {
 } from '../../src/shared/transport/fs.js';
 import type { DaemonBuildInfo } from '@shared/build-manifest-types.js';
 import type { DirectFileTransferServerMessage } from '@shared/direct-file-transfer.js';
+import {
+  MACHINE_TERMINAL_MSG,
+  type MachineTerminalDaemonMessage,
+  type MachineTerminalShell,
+} from '@shared/machine-terminal.js';
+import {
+  chunkMachineTerminalInput,
+  clampMachineTerminalDims,
+} from './controlled-node-terminal.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 
 export type MessageHandler = (msg: ServerMessage) => void;
@@ -107,6 +124,7 @@ function sessionIdForServerMessage(msg: ServerMessage): string | null {
     || msg.type === TIMELINE_MESSAGES.DETAIL) return msg.sessionName ?? null;
   if (msg.type === 'terminal.diff') return msg.diff.sessionName;
   if (msg.type === 'terminal.history') return msg.sessionName;
+  if (msg.type === 'terminal.raw_replay') return msg.sessionName;
   if (msg.type === 'terminal.stream_reset') return msg.session;
   if (msg.type === 'session.event' || msg.type === 'session.idle' || msg.type === 'session.notification' || msg.type === 'session.tool') return msg.session;
   if (msg.type === MSG_COMMAND_ACK || msg.type === MSG_COMMAND_FAILED) return msg.session;
@@ -121,6 +139,8 @@ export interface P2pWorkflowRequestScope {
 
 export interface FsListDirOptions {
   includeOpenSpecTaskStats?: boolean;
+  /** Include direct symlink entry names without resolving targets (used to detect occupied project dirs). */
+  includeSymlinkNames?: boolean;
   /** Session whose project directory scopes this request. */
   sessionName?: string;
   /**
@@ -173,19 +193,25 @@ export type SessionEventReason =
   | 'probe_start'
   | 'probe_recovered'
   | 'socket_closed'
+  | 'ws_auth_401'
+  | 'ws_auth_403'
+  | 'ws_ticket_http_error'
+  | 'ws_ticket_failed'
   /** The bounded terminal-input queue had to discard the oldest keystrokes. */
   | 'input_buffer_overflow';
 
 export type ServerMessage =
   | ResourceChangedMessage
+  | QuickDataUpdatedMessage
   | DirectFileTransferServerMessage
   | ControlledNodeWorkerRefreshStatusMessage
   | { type: 'terminal.diff'; diff: TerminalDiff }
   | { type: 'terminal.history'; sessionName: string; content: string }
+  | { type: 'terminal.raw_replay'; sessionName: string; data: string; requestId?: string }
   | { type: typeof TERMINAL_CONTROL.STREAM_RESET; session: string; reason: string }
   | { type: typeof TERMINAL_CONTROL.RECOVERY_EXHAUSTED; session: string; reason: string }
   | { type: 'session.event'; event: string; session: string; state: string; reason?: SessionEventReason }
-  | { type: 'session.error'; project?: string; id?: string; session?: string; sessionName?: string; message: string }
+  | { type: 'session.error'; project?: string; id?: string; session?: string; sessionName?: string; message: string; errorCode?: string }
   | { type: 'session.idle'; session: string; project: string; agentType: string; label?: string; parentLabel?: string }
   | { type: 'session.notification'; session: string; project: string; title: string; message: string; agentType?: string; label?: string; parentLabel?: string }
   | { type: 'session.tool'; session: string; tool: string | null }
@@ -228,7 +254,7 @@ export type ServerMessage =
     ts?: number;
   }
   | { type: 'daemon.error'; kind: 'uncaughtException' | 'unhandledRejection' | 'warning'; message: string; stack?: string; ts: number }
-  | { type: 'session_list'; daemonVersion?: string | null; sessions: Array<{ name: string; incognito?: boolean; sessionInstanceId?: string; runtimeEpoch?: string; project: string; role: string; agentType: string; providerId?: string; agentVersion?: string; state: string; error?: string | null; projectDir?: string; runtimeType?: 'process' | 'transport'; label?: string; description?: string; userCreated?: boolean; ccPreset?: string | null; qwenModel?: string; requestedModel?: string; activeModel?: string; qwenAuthType?: string; qwenAuthLimit?: string; qwenAvailableModels?: string[]; copilotAvailableModels?: string[]; cursorAvailableModels?: string[]; codexAvailableModels?: string[]; modelDisplay?: string; planLabel?: string; permissionLabel?: string; quotaLabel?: string; quotaUsageLabel?: string; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace']; contextNamespaceDiagnostics?: string[]; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness; contextRetryExhausted?: boolean; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride; transportConfig?: Record<string, unknown> | null; supervisionMode?: import('../../shared/supervision-config.js').SupervisionMode | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; transportPendingMessages?: string[]; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number; activeDispatchId?: string | null }> }
+  | { type: 'session_list'; daemonVersion?: string | null; taskPairEngineEnvDisabled?: boolean; sessions: Array<{ name: string; incognito?: boolean; sessionInstanceId?: string; runtimeEpoch?: string; project: string; role: string; agentType: string; providerId?: string; agentVersion?: string; state: string; error?: string | null; projectDir?: string; runtimeType?: 'process' | 'transport'; label?: string; description?: string; userCreated?: boolean; ccPreset?: string | null; qwenModel?: string; requestedModel?: string; activeModel?: string; qwenAuthType?: string; qwenAuthLimit?: string; qwenAvailableModels?: string[]; copilotAvailableModels?: string[]; cursorAvailableModels?: string[]; codexAvailableModels?: string[]; modelDisplay?: string; planLabel?: string; permissionLabel?: string; quotaLabel?: string; quotaUsageLabel?: string; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace']; contextNamespaceDiagnostics?: string[]; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness; contextRetryExhausted?: boolean; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride; transportConfig?: Record<string, unknown> | null; supervisionMode?: import('../../shared/supervision-config.js').SupervisionMode | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; taskPairEngineState?: 'pairs' | 'legacy' | 'off'; taskPairEngineEnvDisabled?: boolean; transportPendingMessages?: string[]; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number; activeDispatchId?: string | null }> }
   | { type: 'outbound'; platform: string; channelId: string; content: string }
   | TimelineEventMessage
   | TimelineSeqGap
@@ -290,11 +316,13 @@ export type ServerMessage =
   | { type: typeof P2P_WORKFLOW_MSG.STATUS_RESPONSE; requestId: string; runId?: string; run?: any; runs?: any[]; error?: string }
   | { type: typeof P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE; requestId: string; discussions: Array<{ id: string; fileName: string; path?: string; preview: string; mtime: number }> }
   | { type: typeof P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE; id?: string; requestId: string; content?: string; error?: string }
-  | { type: typeof CC_PRESET_MSG.LIST_RESPONSE; presets: CcPreset[] }
-  | { type: typeof CC_PRESET_MSG.SAVE_RESPONSE; requestId?: string; ok: boolean; error?: string }
-  | { type: typeof CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE; requestId?: string; presetName: string; ok: boolean; preset?: CcPreset; models?: CcPresetModelInfo[]; endpoint?: string; error?: string }
+  | { type: typeof CC_PRESET_MSG.LIST_RESPONSE; requestId?: string; presets: CcPreset[]; version?: string }
+  | { type: typeof CC_PRESET_MSG.SAVE_RESPONSE; requestId?: string; ok: boolean; version?: string; presets?: CcPreset[]; conflict?: boolean; error?: string }
+  | { type: typeof CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE; requestId?: string; presetName: string; ok: boolean; preset?: CcPreset; presets?: CcPreset[]; version?: string; models?: CcPresetModelInfo[]; endpoint?: string; error?: string }
   | { type: typeof CODEX_RESET_CREDITS_MSG.LIST_RESPONSE; requestId?: string; ok: boolean; credits?: CodexResetCredit[]; availableCount?: number; error?: string }
   | { type: typeof CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE; requestId?: string; ok: boolean; outcome?: CodexConsumeOutcome; error?: string }
+  | { type: typeof AGY_BANKED_RESETS_MSG.LIST_RESPONSE; requestId?: string; ok: boolean; resets?: AgyBankedReset[]; availableCount?: number; optedIn?: boolean; authRequired?: boolean; error?: string }
+  | { type: typeof AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE; requestId?: string; ok: boolean; outcome?: AgyClaimOutcome; error?: string }
   | { type: typeof CODEX_CREDIT_HISTORY_MSG.RESPONSE; requestId?: string; ok: boolean; snapshots?: CodexCreditSnapshot[]; error?: string }
   | SessionGroupCloneEvent
   | FsGitDiffResponse
@@ -368,7 +396,11 @@ export type ServerMessage =
   | { type: typeof MEMORY_WS.OBSERVATION_UPDATE_RESPONSE; requestId?: string; success: boolean; id?: string; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: typeof MEMORY_WS.OBSERVATION_DELETE_RESPONSE; requestId?: string; success: boolean; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: typeof MEMORY_WS.OBSERVATION_PROMOTE_RESPONSE; requestId?: string; success: boolean; audit?: Record<string, unknown>; error?: string; errorCode?: MemoryManagementErrorCode }
-  | MemoryMcpStatusResponseMessage;
+  | { type: 'share.role_changed'; reason?: string; effectiveRole: ShareRole; target: ShareTarget }
+  | MemoryMcpStatusResponseMessage
+  | MachineTerminalDaemonMessage;
+
+export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
 
 export type {
   TimelineEvent,
@@ -440,11 +472,11 @@ const POST_CONNECT_INITIAL_PING_DELAY_MS = 1_500;
 // ~16s of true silence — still well within the user's tolerance for noticing
 // a dead tab.
 const PONG_TIMEOUT_MS = 8_000;
-const RESUME_PROBE_TIMEOUT_MS = 8_000;
+const RESUME_PROBE_TIMEOUT_MS = 2_000;
 const PONG_MISSES_BEFORE_RECONNECT = 2;
 const WS_TICKET_TIMEOUT_MS = 30_000;
 const WS_OPEN_TIMEOUT_MS = 15_000;
-const RESUME_FORCE_STALE_PONG_MS = 30_000;
+const RESUME_FORCE_STALE_PONG_MS = 10_000;
 const P2P_WORKFLOW_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_OUTBOUND_WS_MESSAGE_MAX_BYTES = 60_000;
 /** If we received a pong within this window, treat the socket as already
@@ -566,6 +598,9 @@ export class WsClient {
   private baseUrl: string;
   private serverId: string;
   private shareTarget: ShareTarget | null;
+  private accountUserId: string | null = null;
+  private explicitAccountUserId: string | null | undefined = undefined;
+  private shareCoverageSnapshot: ShareAuthorizationSnapshot | null = null;
   private _connected = false;
   /**
    * Terminal keystrokes awaiting an OPEN socket. Terminal input is the one
@@ -662,6 +697,8 @@ export class WsClient {
 
   /** Per-session callbacks for raw PTY binary frames. Supports multiple subscribers per session. */
   private _terminalRawHandlers = new Map<string, Set<(data: Uint8Array) => void>>();
+  /** Per-session callbacks for unicast raw PTY replay payloads (`terminal.raw_replay`). */
+  private _terminalRawReplayHandlers = new Map<string, Set<(data: Uint8Array) => void>>();
 
   /** Effective terminal subscription mode per session. Replayed on browser reconnect. */
   private terminalSubscriptions = new Map<string, boolean>();
@@ -718,11 +755,45 @@ export class WsClient {
    *  session, so a redundant resize still reflows the whole pane and streams
    *  that reflow to every subscriber as raw PTY bytes. */
   private lastSentResize = new Map<string, string>();
+  /** Last dimensions sent per controlled-node interactive terminal (terminalId -> "colsxrows"). */
+  private lastSentMachineResize = new Map<string, string>();
+  /** Per-terminal event subscribers for controlled-node interactive PTYs. */
+  private machineTerminalHandlers = new Map<string, Set<MachineTerminalEventHandler>>();
+  /** Correlates open requestId -> terminalId so errors without terminalId still reach the owner. */
+  private machineTerminalRequestToId = new Map<string, string>();
+  /** Bounded pending close intents queued when browser WS was disconnected. */
+  private pendingMachineTerminalCloses = new Map<string, { terminalId: string; reason?: string }>();
+  /** IDs sent by flushPendingMachineTerminalCloses so out-of-panel storage cleanup avoids duplicate CLOSE frames. */
+  private recentlyFlushedMachineTerminalCloses = new Set<string>();
 
-  constructor(baseUrl: string, serverId: string, options: { shareTarget?: ShareTarget | null } = {}) {
+  constructor(
+    baseUrl: string,
+    serverId: string,
+    options: { shareTarget?: ShareTarget | null; accountUserId?: string | null } = {},
+  ) {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
+    if (options.accountUserId !== undefined) {
+      this.explicitAccountUserId = typeof options.accountUserId === 'string'
+        ? (options.accountUserId.trim() || null)
+        : null;
+      this.accountUserId = this.explicitAccountUserId;
+    } else {
+      this.explicitAccountUserId = undefined;
+      this.accountUserId = null;
+    }
+  }
+
+  getExplicitAccountUserId(): string | null | undefined {
+    return this.explicitAccountUserId;
+  }
+
+  getAccountUserId(): string | null {
+    if (this.explicitAccountUserId !== undefined) {
+      return this.explicitAccountUserId;
+    }
+    return this.accountUserId ?? getServerAccountUserId(this.serverId);
   }
 
   get connected(): boolean {
@@ -778,6 +849,23 @@ export class WsClient {
     };
   }
 
+  /** Register a per-session callback for unicast raw PTY replay frames. Returns an unsubscribe function. */
+  onTerminalRawReplay(sessionName: string, fn: (data: Uint8Array) => void): () => void {
+    let handlers = this._terminalRawReplayHandlers.get(sessionName);
+    if (!handlers) {
+      handlers = new Set();
+      this._terminalRawReplayHandlers.set(sessionName, handlers);
+    }
+    handlers.add(fn);
+    return () => {
+      const set = this._terminalRawReplayHandlers.get(sessionName);
+      if (set) {
+        set.delete(fn);
+        if (set.size === 0) this._terminalRawReplayHandlers.delete(sessionName);
+      }
+    };
+  }
+
   connect(): void {
     if (this._destroyed) return;
     if (this.ws) {
@@ -805,7 +893,14 @@ export class WsClient {
     }
     this._connected = false;
     this._probePending = false;
+    this.shareCoverageSnapshot = null;
+    this.lastSentMachineResize.clear();
+    this.machineTerminalRequestToId.clear();
     this.setDaemonCapabilitySnapshot(null);
+  }
+
+  getShareCoverageSnapshot(): ShareAuthorizationSnapshot | null {
+    return this.shareCoverageSnapshot;
   }
 
   send(msg: object): void {
@@ -1067,6 +1162,20 @@ export class WsClient {
       const current = this.sessionHandlers.get(sessionName);
       current?.delete(handler);
       if (current?.size === 0) this.sessionHandlers.delete(sessionName);
+    };
+  }
+
+  onMachineTerminalEvent(terminalId: string, handler: MachineTerminalEventHandler): () => void {
+    let set = this.machineTerminalHandlers.get(terminalId);
+    if (!set) {
+      set = new Set();
+      this.machineTerminalHandlers.set(terminalId, set);
+    }
+    set.add(handler);
+    return () => {
+      const current = this.machineTerminalHandlers.get(terminalId);
+      current?.delete(handler);
+      if (current?.size === 0) this.machineTerminalHandlers.delete(terminalId);
     };
   }
 
@@ -1365,6 +1474,18 @@ export class WsClient {
     this.send({ type: CODEX_RESET_CREDITS_MSG.CONSUME, requestId, idempotencyKey });
   }
 
+  /** Request the AGY account's banked quota reset list. */
+  listAgyBankedResets(requestId: string): void {
+    if (!requestId) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.LIST, requestId });
+  }
+
+  /** Claim one AGY banked quota reset. `idempotencyKey` should be a fresh UUID. */
+  consumeAgyBankedReset(requestId: string, creditId: string, idempotencyKey: string): void {
+    if (!requestId || !creditId || !idempotencyKey) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.CONSUME, requestId, creditId, idempotencyKey });
+  }
+
   /** Request the codex account's recorded pay-as-you-go credit-balance history. */
   requestCodexCreditHistory(requestId: string, limit?: number): void {
     if (!requestId) return;
@@ -1491,6 +1612,157 @@ export class WsClient {
     this.send({ type: 'session.resize', sessionName, cols, rows });
   }
 
+  openMachineTerminal(params: {
+    terminalId: string;
+    cols: number;
+    rows: number;
+    shell?: MachineTerminalShell;
+    cwd?: string;
+    requestId?: string;
+    resumable?: boolean;
+  }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const { cols, rows } = clampMachineTerminalDims(params.cols, params.rows);
+    this.lastSentMachineResize.set(params.terminalId, `${cols}x${rows}`);
+    if (params.requestId) {
+      this.machineTerminalRequestToId.set(params.requestId, params.terminalId);
+    }
+    this.send({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: params.terminalId,
+      cols,
+      rows,
+      ...(params.shell ? { shell: params.shell } : {}),
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+      ...(params.resumable ? { resumable: true } : {}),
+    });
+    return true;
+  }
+
+  attachMachineTerminal(params: {
+    terminalId: string;
+    sessionId?: string;
+    cols: number;
+    rows: number;
+    afterSeq?: number;
+    forceSnapshot?: boolean;
+    requestId?: string;
+  }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const { cols, rows } = clampMachineTerminalDims(params.cols, params.rows);
+    this.lastSentMachineResize.set(params.terminalId, `${cols}x${rows}`);
+    if (params.requestId) {
+      this.machineTerminalRequestToId.set(params.requestId, params.terminalId);
+    }
+    this.send({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: params.terminalId,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      cols,
+      rows,
+      ...(params.afterSeq !== undefined ? { afterSeq: params.afterSeq } : {}),
+      ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+    });
+    return true;
+  }
+
+  sendMachineTerminalInput(terminalId: string, data: string | Uint8Array): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const chunks = chunkMachineTerminalInput(data);
+    if (chunks.length === 0) return true;
+    for (const chunk of chunks) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: MACHINE_TERMINAL_MSG.INPUT,
+          terminalId,
+          data: chunk,
+        }));
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  sendMachineTerminalResize(terminalId: string, cols: number, rows: number): void {
+    if (!this._connected) return;
+    const clamped = clampMachineTerminalDims(cols, rows);
+    const key = `${clamped.cols}x${clamped.rows}`;
+    if (this.lastSentMachineResize.get(terminalId) === key) return;
+    this.lastSentMachineResize.set(terminalId, key);
+    this.send({
+      type: MACHINE_TERMINAL_MSG.RESIZE,
+      terminalId,
+      cols: clamped.cols,
+      rows: clamped.rows,
+    });
+  }
+
+  closeMachineTerminal(terminalId: string, reason?: string): boolean {
+    this.lastSentMachineResize.delete(terminalId);
+    for (const [reqId, mappedId] of this.machineTerminalRequestToId.entries()) {
+      if (mappedId === terminalId) {
+        this.machineTerminalRequestToId.delete(reqId);
+      }
+    }
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (this.pendingMachineTerminalCloses.size >= 32) {
+        const oldest = this.pendingMachineTerminalCloses.keys().next().value;
+        if (oldest) this.pendingMachineTerminalCloses.delete(oldest);
+      }
+      this.pendingMachineTerminalCloses.set(terminalId, {
+        terminalId,
+        ...(reason ? { reason } : {}),
+      });
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify({
+        type: MACHINE_TERMINAL_MSG.CLOSE,
+        terminalId,
+        ...(reason ? { reason } : {}),
+      }));
+      this.pendingMachineTerminalCloses.delete(terminalId);
+      return true;
+    } catch {
+      this.pendingMachineTerminalCloses.set(terminalId, {
+        terminalId,
+        ...(reason ? { reason } : {}),
+      });
+      return false;
+    }
+  }
+
+  consumeFlushedMachineTerminalCloseIds(): string[] {
+    if (this.recentlyFlushedMachineTerminalCloses.size === 0) return [];
+    const ids = [...this.recentlyFlushedMachineTerminalCloses];
+    this.recentlyFlushedMachineTerminalCloses.clear();
+    return ids;
+  }
+
+  private flushPendingMachineTerminalCloses(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.pendingMachineTerminalCloses.size === 0) return;
+    for (const [key, item] of [...this.pendingMachineTerminalCloses]) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: MACHINE_TERMINAL_MSG.CLOSE,
+          terminalId: item.terminalId,
+          ...(item.reason ? { reason: item.reason } : {}),
+        }));
+        this.pendingMachineTerminalCloses.delete(key);
+        this.recentlyFlushedMachineTerminalCloses.add(item.terminalId);
+      } catch {
+        break;
+      }
+    }
+  }
+
   /** Request the current session list from the daemon. */
   requestSessionList(): void {
     if (this.sessionListRequestInFlight) return;
@@ -1505,6 +1777,12 @@ export class WsClient {
   setClaudeWeeklyQuotaOptIn(enabled: boolean): void {
     if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.send({ type: CLAUDE_QUOTA_MSG.SET_OPT_IN, enabled });
+  }
+
+  /** Authorize (or revoke) reading local AGY Keychain/credentials for banked quota resets. */
+  setAgyBankedResetsOptIn(enabled: boolean): void {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.SET_OPT_IN, enabled });
   }
 
   async cloneSessionGroup(payload: Omit<SessionGroupCloneRequest, 'type'>): Promise<void> {
@@ -1541,7 +1819,7 @@ export class WsClient {
     this.send({ type: 'subsession.restart', sessionName });
   }
 
-  subSessionRebuildAll(subSessions: Array<{ id: string; type: string; runtimeType?: 'process' | 'transport' | null; providerId?: string | null; providerSessionId?: string | null; shellBin?: string | null; cwd?: string | null; ccSessionId?: string | null; geminiSessionId?: string | null; parentSession?: string | null; label?: string | null; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportConfig?: Record<string, unknown> | null }>): void {
+  subSessionRebuildAll(subSessions: Array<{ id: string; type: string; runtimeType?: 'process' | 'transport' | null; providerId?: string | null; providerSessionId?: string | null; shellBin?: string | null; cwd?: string | null; ccSessionId?: string | null; geminiSessionId?: string | null; parentSession?: string | null; label?: string | null; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportConfig?: Record<string, unknown> | null; transportConfigVersion?: number | null }>): void {
     const signature = JSON.stringify(subSessions);
     if (signature === this.sentSubSessionRebuildSignature) return;
     // Send in size-bounded batches.
@@ -1687,6 +1965,12 @@ export class WsClient {
     return this.daemonCapabilitySnapshot
       ? { ...this.daemonCapabilitySnapshot, capabilities: [...this.daemonCapabilitySnapshot.capabilities] }
       : null;
+  }
+
+  private taskPairEngineEnvDisabled = false;
+
+  isTaskPairEngineEnvDisabled(): boolean {
+    return this.taskPairEngineEnvDisabled;
   }
 
   /** True when no capability snapshot has been observed, or no
@@ -1962,6 +2246,20 @@ export class WsClient {
   }
 
   private emitSnapshotRequest(session: string): void {
+    // Ensure a live subscription on this socket (pending debounce or stagger queue)
+    // reaches the bridge/daemon BEFORE the snapshot request so no output is lost in
+    // the gap between unicast replay and live raw streaming.
+    const desiredRaw = this.terminalSubscriptions.get(session);
+    if (desiredRaw !== undefined) {
+      const pendingTimer = this.terminalSubscriptionTimers.get(session);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        this.terminalSubscriptionTimers.delete(session);
+      }
+      if (this.sentTerminalSubscriptions.get(session) !== desiredRaw) {
+        this.flushTerminalSubscription(session);
+      }
+    }
     try {
       this.send({ type: 'terminal.snapshot_request', sessionName: session });
     } catch {
@@ -2031,7 +2329,15 @@ export class WsClient {
 
   /** Request a directory listing from the daemon. Returns the requestId for matching the response. */
   fsListDir(path: string, includeFiles = false, includeMetadata = false, options?: FsListDirOptions): string {
-    const key = JSON.stringify(['fs.ls', path, includeFiles, includeMetadata, options?.includeOpenSpecTaskStats === true, options?.sessionName ?? '']);
+    const key = JSON.stringify([
+      'fs.ls',
+      path,
+      includeFiles,
+      includeMetadata,
+      options?.includeOpenSpecTaskStats === true,
+      options?.includeSymlinkNames === true,
+      options?.sessionName ?? '',
+    ]);
     return this.beginOwnedDataRequest(
       key,
       (requestId) => ({
@@ -2041,6 +2347,7 @@ export class WsClient {
         includeFiles,
         includeMetadata,
         ...(options?.includeOpenSpecTaskStats ? { includeOpenSpecTaskStats: true } : {}),
+        ...(options?.includeSymlinkNames ? { includeSymlinkNames: true } : {}),
         ...(options?.sessionName ? { sessionName: options.sessionName } : {}),
       }),
       (requestId) => ({
@@ -2403,6 +2710,7 @@ export class WsClient {
 
     // Get a short-lived ws-ticket before connecting.
     let ticket: string;
+    let pendingShareSnapshot: ShareAuthorizationSnapshot | null = null;
     const ticketAbort = new AbortController();
     this.wsTicketAbort = ticketAbort;
     let ticketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2414,28 +2722,62 @@ export class WsClient {
         }, WS_TICKET_TIMEOUT_MS);
         this.wsTicketTimer = ticketTimer;
       });
-      const data = await Promise.race([
+      const ticketAccountUserId = this.getExplicitAccountUserId();
+      const data = await Promise.race<{ ticket: string; claims?: ShareScopedTicketClaims }>([
         this.shareTarget
-          ? apiFetch<{ ticket: string }>('/api/shares/ws-ticket', {
+          ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ target: this.shareTarget }),
             signal: ticketAbort.signal,
+            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           })
           : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ serverId: this.serverId }),
             signal: ticketAbort.signal,
+            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           }),
         ticketTimeout,
       ]);
       ticket = data.ticket;
+      if (this.shareTarget && data.claims) {
+        const claims = data.claims;
+        const snap = claims.snapshot;
+        if (
+          claims.serverId === this.serverId
+          && snap
+          && shareTargetsEqual(snap.target, this.shareTarget)
+          && (snap.effectiveRole === 'viewer' || snap.effectiveRole === 'participant')
+        ) {
+          pendingShareSnapshot = snap;
+        }
+      }
     } catch (err) {
       if (generation !== this.socketGeneration) return;
       this._connecting = false;
       this.attemptStartedAt = 0;
       this.wsOpenStartedAt = 0;
       // Auth expired (401) → onAuthExpired already fired, don't keep reconnecting
-      if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && err.status === 401) {
+        this.dispatch({
+          type: 'session.event',
+          event: 'connect_error',
+          session: '',
+          state: 'error',
+          reason: 'ws_auth_401',
+        });
+        return;
+      }
+      const reason: SessionEventReason = err instanceof ApiError
+        ? (err.status === 403 ? 'ws_auth_403' : 'ws_ticket_http_error')
+        : 'ws_ticket_failed';
+      this.dispatch({
+        type: 'session.event',
+        event: 'connect_error',
+        session: '',
+        state: 'error',
+        reason,
+      });
       this.scheduleReconnect();
       return;
     } finally {
@@ -2479,6 +2821,7 @@ export class WsClient {
       // this signature; a new socket receives one fresh rebuild payload.
       this.sentSubSessionRebuildSignature = null;
       this.flushPendingInput();
+      this.flushPendingMachineTerminalCloses();
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       this.postConnectNonCriticalUntil = Date.now() + POST_CONNECT_NON_CRITICAL_WINDOW_MS;
@@ -2495,7 +2838,18 @@ export class WsClient {
       // A new socket means the daemon may have restarted or the pane may have
       // been rebuilt — the remembered size is no longer known-applied.
       this.lastSentResize.clear();
+      this.lastSentMachineResize.clear();
+      this.machineTerminalRequestToId.clear();
       this.replayAllSubscriptionsForNewSocket();
+      this.shareCoverageSnapshot = pendingShareSnapshot;
+      if (pendingShareSnapshot) {
+        this.dispatch({
+          type: 'share.role_changed',
+          reason: 'share-ticket-snapshot',
+          effectiveRole: pendingShareSnapshot.effectiveRole,
+          target: pendingShareSnapshot.target,
+        });
+      }
       this.dispatch({
         type: 'session.event',
         event: 'connected',
@@ -2558,6 +2912,38 @@ export class WsClient {
         if (msg.type === TERMINAL_CONTROL.STREAM_RESET) {
           this.handleStreamReset(msg.session);
           this.dispatch(msg); // Let TerminalView know to reset terminal state
+          return;
+        }
+        if (msg.type === 'terminal.raw_replay') {
+          this.bumpDaemonLastSeenIfFromDaemon(msg);
+          const sessionName = typeof (msg as { sessionName?: unknown }).sessionName === 'string'
+            ? (msg as { sessionName: string }).sessionName
+            : '';
+          const b64 = typeof (msg as { data?: unknown }).data === 'string'
+            ? (msg as { data: string }).data
+            : '';
+          if (sessionName) {
+            let bytes = new Uint8Array(0);
+            if (b64) {
+              try {
+                const bin = atob(b64);
+                bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+              } catch {
+                bytes = new Uint8Array(0);
+              }
+            }
+            const handlers = this._terminalRawReplayHandlers.get(sessionName);
+            if (handlers) {
+              for (const handler of [...handlers]) {
+                try {
+                  handler(bytes);
+                } catch {
+                  // ignore handler errors
+                }
+              }
+            }
+          }
+          this.dispatch(msg);
           return;
         }
         // Audit fix (e940d73f-a8e / N4) — bump daemon-liveness clock
@@ -3108,6 +3494,7 @@ export class WsClient {
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');
     if (msg.type === 'session_list') {
       this.sessionListRequestInFlight = false;
+      this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
     }
     this.settleOwnedDataRequest(msg);
     this.settleP2pWorkflowRequest(msg);
@@ -3119,9 +3506,46 @@ export class WsClient {
     // invalidates file-transfer lease waiters/peers tied to the old process.
     if (msg.type === DAEMON_MSG.DISCONNECTED || msg.type === DAEMON_MSG.RECONNECTED) {
       this.setDaemonCapabilitySnapshot(null);
+      if (msg.type === DAEMON_MSG.DISCONNECTED) {
+        this.taskPairEngineEnvDisabled = false;
+      }
     }
     if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
       this.handleDaemonHelloMessage(msg);
+    }
+    if (
+      msg.type === MACHINE_TERMINAL_MSG.OPENED
+      || msg.type === MACHINE_TERMINAL_MSG.OUTPUT
+      || msg.type === MACHINE_TERMINAL_MSG.SNAPSHOT
+      || msg.type === MACHINE_TERMINAL_MSG.EXIT
+      || msg.type === MACHINE_TERMINAL_MSG.ERROR
+    ) {
+      let targetTerminalId = 'terminalId' in msg && typeof msg.terminalId === 'string'
+        ? msg.terminalId
+        : undefined;
+      const reqId = 'requestId' in msg && typeof msg.requestId === 'string'
+        ? msg.requestId
+        : undefined;
+      if (!targetTerminalId && reqId) {
+        targetTerminalId = this.machineTerminalRequestToId.get(reqId);
+      }
+      if (reqId && (msg.type === MACHINE_TERMINAL_MSG.OPENED || msg.type === MACHINE_TERMINAL_MSG.ERROR)) {
+        this.machineTerminalRequestToId.delete(reqId);
+      }
+      if (msg.type === MACHINE_TERMINAL_MSG.EXIT && targetTerminalId) {
+        this.lastSentMachineResize.delete(targetTerminalId);
+      }
+      const targetedMt = targetTerminalId ? this.machineTerminalHandlers.get(targetTerminalId) : undefined;
+      const wildcardMt = this.machineTerminalHandlers.get('*');
+      if (targetedMt || wildcardMt) {
+        for (const h of [...(targetedMt ?? []), ...(wildcardMt ?? [])]) {
+          try {
+            h(msg);
+          } catch {
+            // ignore handler errors
+          }
+        }
+      }
     }
     const sessionName = sessionIdForServerMessage(msg);
     const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;

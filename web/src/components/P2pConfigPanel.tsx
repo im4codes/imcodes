@@ -362,15 +362,15 @@ const tabsStyle: Record<string, string | number> = {
   display: 'flex',
   gap: 8,
   padding: '0 20px 12px',
-  borderBottom: '1px solid #334155',
+  borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
 };
 
 const tabStyle = (active: boolean): Record<string, string | number> => ({
   padding: '6px 12px',
   borderRadius: 999,
-  border: `1px solid ${active ? '#3b82f6' : '#475569'}`,
-  background: active ? '#1d4ed840' : '#0f172a',
-  color: active ? '#bfdbfe' : '#94a3b8',
+  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
+  background: active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.05)',
+  color: active ? '#f8fafc' : '#94a3b8',
   fontSize: 12,
   fontWeight: active ? 600 : 500,
   cursor: 'pointer',
@@ -383,8 +383,8 @@ const rowStyle: Record<string, string | number> = {
   gap: 8,
   padding: '10px 12px',
   borderRadius: 6,
-  background: '#0f172a',
-  border: '1px solid #334155',
+  background: 'rgba(255, 255, 255, 0.04)',
+  border: '1px solid rgba(255, 255, 255, 0.12)',
   minWidth: 0,
 };
 
@@ -401,14 +401,14 @@ const badgeStyle: Record<string, string | number> = {
   fontSize: 10,
   padding: '1px 6px',
   borderRadius: 4,
-  background: '#334155',
-  color: '#94a3b8',
+  background: 'rgba(255, 255, 255, 0.09)',
+  color: '#cbd5e1',
   flexShrink: 0,
 };
 
 const selectStyle: Record<string, string | number> = {
-  background: '#0f172a',
-  border: '1px solid #334155',
+  background: '#080b10',
+  border: '1px solid rgba(255, 255, 255, 0.14)',
   borderRadius: 5,
   color: '#e2e8f0',
   fontSize: 12,
@@ -434,8 +434,8 @@ const agentGridStyle = (mobile: boolean): Record<string, string | number> => ({
 });
 
 const sectionCardStyle: Record<string, string | number> = {
-  background: '#111827',
-  border: '1px solid #334155',
+  background: 'rgba(255, 255, 255, 0.04)',
+  border: '1px solid rgba(255, 255, 255, 0.10)',
   borderRadius: 10,
   padding: 14,
 };
@@ -443,9 +443,9 @@ const sectionCardStyle: Record<string, string | number> = {
 const roundsBtnStyle = (active: boolean): Record<string, string | number> => ({
   padding: '4px 12px',
   borderRadius: 6,
-  border: `1px solid ${active ? '#3b82f6' : '#475569'}`,
-  background: active ? '#1d4ed840' : '#1e293b',
-  color: active ? '#93c5fd' : '#e2e8f0',
+  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
+  background: active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.06)',
+  color: active ? '#f8fafc' : '#e2e8f0',
   fontSize: 13,
   fontWeight: active ? 600 : 400,
   cursor: 'pointer',
@@ -1103,8 +1103,8 @@ export function P2pConfigPanel({
     padding: '12px 20px calc(env(safe-area-inset-bottom, 0px) + 16px)',
   };
   const panelStyle: Record<string, string | number> = {
-    background: '#1e293b',
-    border: '1px solid #334155',
+    background: '#14181f',
+    border: '1px solid rgba(255, 255, 255, 0.16)',
     borderRadius: isMobile ? 0 : 10,
     /*
      * R3 v2 PR-λ — Panel widened from 780 → 1400 px on desktop. The
@@ -1278,8 +1278,8 @@ export function P2pConfigPanel({
                         }}
                         style={{
                           width: 72,
-                          background: '#0f172a',
-                          border: '1px solid #334155',
+                          background: '#080b10',
+                          border: '1px solid rgba(255, 255, 255, 0.14)',
                           borderRadius: 5,
                           color: '#e2e8f0',
                           fontSize: 13,
@@ -1308,8 +1308,8 @@ export function P2pConfigPanel({
                     rows={3}
                     style={{
                       width: '100%',
-                      background: '#0f172a',
-                      border: '1px solid #334155',
+                      background: '#080b10',
+                      border: '1px solid rgba(255, 255, 255, 0.14)',
                       borderRadius: 6,
                       color: '#e2e8f0',
                       fontFamily: 'inherit',
@@ -1495,8 +1495,8 @@ export function P2pConfigPanel({
                           disabled={readOnlyMode || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES}
                           data-testid="p2p-workflow-library-new"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid #475569',
-                            background: '#1e293b', color: '#cbd5e1', fontSize: 11,
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
+                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11,
                             cursor: readOnlyMode || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1525,8 +1525,8 @@ export function P2pConfigPanel({
                           disabled={readOnlyMode || !activeWorkflowId || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES}
                           data-testid="p2p-workflow-library-duplicate"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid #475569',
-                            background: '#1e293b', color: '#cbd5e1', fontSize: 11,
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
+                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11,
                             cursor: readOnlyMode || !activeWorkflowId || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1546,8 +1546,8 @@ export function P2pConfigPanel({
                           disabled={readOnlyMode || !activeWorkflowId || workflowLibrary.length <= 1}
                           data-testid="p2p-workflow-library-delete"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid #7f1d1d',
-                            background: '#1e293b', color: '#fca5a5', fontSize: 11,
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(248, 113, 113, 0.35)',
+                            background: 'rgba(127, 29, 29, 0.22)', color: '#fca5a5', fontSize: 11,
                             cursor: readOnlyMode || !activeWorkflowId || workflowLibrary.length <= 1 ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1586,8 +1586,8 @@ export function P2pConfigPanel({
                             data-active={isActive ? 'true' : 'false'}
                             style={{
                               display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                              background: isActive ? '#1d4ed840' : '#0b1220',
-                              border: `1px solid ${isActive ? '#3b82f6' : '#1e293b'}`,
+                              background: isActive ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.04)',
+                              border: `1px solid ${isActive ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.10)'}`,
                               borderRadius: 5, padding: '6px 10px',
                               cursor: 'pointer',
                             }}
@@ -1643,7 +1643,7 @@ export function P2pConfigPanel({
                           markFormDirty();
                         }}
                         style={{
-                          width: '100%', background: '#0f172a', border: '1px solid #334155', borderRadius: 6,
+                          width: '100%', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6,
                           color: '#e2e8f0', fontSize: 13, padding: '7px 9px', outline: 'none',
                         }}
                       />
@@ -1765,7 +1765,7 @@ export function P2pConfigPanel({
                             }
                           }}
                           style={{
-                            flex: 1, background: '#0f172a', border: '1px solid #334155', borderRadius: 5,
+                            flex: 1, background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 5,
                             color: '#e2e8f0', fontSize: 12, padding: '6px 8px', outline: 'none',
                           }}
                           aria-label={t('p2p.workflow.allowed_executables.input_label', 'New executable path')}
@@ -1775,8 +1775,8 @@ export function P2pConfigPanel({
                         <button
                           type="button"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid #475569',
-                            background: '#1e293b', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
+                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
                           }}
                           data-testid="p2p-allowed-executables-add"
                           disabled={
@@ -1819,7 +1819,7 @@ export function P2pConfigPanel({
                             data-testid={`p2p-allowed-executables-entry-${entry}`}
                             style={{
                               display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                              background: '#0b1220', border: '1px solid #1e293b', borderRadius: 5, padding: '4px 8px',
+                              background: 'rgba(255, 255, 255, 0.04)', border: '1px solid rgba(255, 255, 255, 0.10)', borderRadius: 5, padding: '4px 8px',
                             }}
                           >
                             <span style={{ fontFamily: 'monospace', fontSize: 12, color: '#e2e8f0', wordBreak: 'break-all' }}>{entry}</span>
@@ -1827,8 +1827,8 @@ export function P2pConfigPanel({
                               <button
                                 type="button"
                                 style={{
-                                  padding: '2px 7px', borderRadius: 4, border: '1px solid #475569',
-                                  background: '#1e293b', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
+                                  padding: '2px 7px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.14)',
+                                  background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
                                 }}
                                 aria-label={t('p2p.workflow.allowed_executables.remove', 'Remove')}
                                 data-testid={`p2p-allowed-executables-remove-${entry}`}

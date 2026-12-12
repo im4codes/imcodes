@@ -25,6 +25,10 @@ import { isUserActive } from '../security/user-status.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
+import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
@@ -75,6 +79,42 @@ export class LinkAuthorityError extends Error {
   constructor(readonly refusal: LinkRefusal) {
     super(refusal);
     this.name = 'LinkAuthorityError';
+  }
+}
+
+export class LinkPolicyDeniedError extends Error {
+  constructor(
+    readonly status: 400 | 403 | 404 | 409,
+    readonly code: string,
+    readonly reason?: string,
+  ) {
+    super(code);
+    this.name = 'LinkPolicyDeniedError';
+  }
+}
+
+async function assertGuestLinkPolicyInTx(
+  tx: Database,
+  params: {
+    actorUserId: string;
+    hostId: string;
+    serverOwnerUserId: string;
+    shareMode: string;
+  },
+): Promise<void> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return;
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  const decision = await plugin.authorizeServerShareInTx(tx, {
+    kind: 'remote_desktop_guest',
+    stage: 'grant',
+    actorUserId: params.actorUserId,
+    hostId: params.hostId,
+    serverOwnerUserId: params.serverOwnerUserId,
+    shareMode: params.shareMode,
+  });
+  if (!decision.allowed) {
+    throw new LinkPolicyDeniedError(decision.status, decision.error, decision.reason);
   }
 }
 
@@ -273,6 +313,12 @@ export async function createGuestLink(
     // The barrier must be authoritative at the moment of commit, not merely
     // at the moment the client opened its dialog.
     await requirePrivacyTx(tx, input.hostId, input.privacy);
+    await assertGuestLinkPolicyInTx(tx, {
+      actorUserId: input.ownerUserId,
+      hostId: input.hostId,
+      serverOwnerUserId: input.ownerUserId,
+      shareMode: input.kind,
+    });
 
     const existing = await findExistingCreateTx(tx, input, policyHash);
     if (existing) return { link: existing, replayed: true };
@@ -534,6 +580,12 @@ export async function mutateGuestLink(
         durationMs: row.expires_at === null ? undefined : Math.max(1, row.expires_at - row.created_at),
         label: row.label,
       };
+      await assertGuestLinkPolicyInTx(tx, {
+        actorUserId: input.ownerUserId,
+        hostId: input.hostId,
+        serverOwnerUserId: input.ownerUserId,
+        shareMode: input.mutation === REMOTE_DESKTOP_LINK_MUTATION.REVOKE ? 'revoke' : current.kind,
+      });
 
       const applied = await applyMutationTx(tx, { input, row, current });
       const updated = await tx.queryOne<LinkRow>(
@@ -706,7 +758,18 @@ async function applyMutationTx(tx: Database, ctx: {
     return { effectsEmitted: 1 };
   }
 
-  // Revoke.
+  // Revoke single link.
+  return { effectsEmitted: await revokeGuestLinkRowTx(tx, row, now, input.retainUntil) };
+}
+
+const DEFAULT_OWNER_REVOKE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+async function revokeGuestLinkRowTx(
+  tx: Database,
+  row: LinkRow,
+  now: number,
+  retainUntil: number,
+): Promise<number> {
   await tx.execute(
     `UPDATE remote_desktop_guest_links
         SET state = 'revoked', revoked_at = $2,
@@ -758,9 +821,46 @@ async function applyMutationTx(tx: Database, ctx: {
       },
     now,
     sloAnchorAt: now,
-    retainUntil: input.retainUntil,
+    retainUntil,
   });
-  return { effectsEmitted: 1 };
+  return 1;
+}
+
+/**
+ * Revoke every active guest link owned by `ownerUserId` inside the caller's transaction,
+ * honoring migration 073 CHECK constraints (`state = 'revoked' AND revoked_at IS NOT NULL`),
+ * closing active/admitting sessions for those links, and emitting durable TERMINAL outbox
+ * effects + PG NOTIFY (without touching anonymous node-password guest sessions or other owners).
+ */
+export async function revokeAllGuestLinksForOwnerTx(
+  tx: Database,
+  ownerUserId: string,
+  now = Date.now(),
+  retainUntil = now + DEFAULT_OWNER_REVOKE_RETENTION_MS,
+): Promise<{ linksRevoked: number; effectsEmitted: number }> {
+  const reg = await tx.queryOne<{ rel?: string | null }>(
+    "SELECT to_regclass('remote_desktop_guest_links') AS rel",
+  );
+  if (reg && 'rel' in reg && reg.rel === null) {
+    return { linksRevoked: 0, effectsEmitted: 0 };
+  }
+
+  const activeLinks = await tx.query<LinkRow>(
+    `SELECT ${LINK_COLUMNS} FROM remote_desktop_guest_links
+      WHERE owner_user_id = $1 AND state = 'active'
+      ORDER BY id ASC
+      FOR UPDATE`,
+    [ownerUserId],
+  );
+  if (activeLinks.length === 0) {
+    return { linksRevoked: 0, effectsEmitted: 0 };
+  }
+
+  let effectsEmitted = 0;
+  for (const row of activeLinks) {
+    effectsEmitted += await revokeGuestLinkRowTx(tx, row, now, retainUntil);
+  }
+  return { linksRevoked: activeLinks.length, effectsEmitted };
 }
 
 /** Bind one browser key under the link's single-use/reusable policy. */

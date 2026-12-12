@@ -202,26 +202,55 @@ vi.mock('../src/biometric-auth.js', () => ({
 vi.mock('../src/ws-client.js', () => ({
   WsClient: vi.fn(() => {
     const messageListeners = new Set<(msg: Record<string, unknown>) => void>();
+    const sessionListeners = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
+    const dispatch = (msg: Record<string, unknown>) => {
+      for (const listener of [...messageListeners]) listener(msg);
+      const evt = msg.event as { sessionId?: unknown } | undefined;
+      const sessionName = (typeof msg.session === 'string' && msg.session)
+        || (typeof msg.sessionName === 'string' && msg.sessionName)
+        || (evt && typeof evt.sessionId === 'string' && evt.sessionId)
+        || undefined;
+      const targeted = sessionName ? sessionListeners.get(sessionName) : undefined;
+      const wildcard = sessionListeners.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const listener of handlers) listener(msg);
+    };
     return {
       connected: true,
       connectionAttemptInFlight: false,
       connect: vi.fn(() => {
         queueMicrotask(() => {
-          for (const listener of messageListeners) {
-            listener({ type: 'session.event', event: 'connected' });
-            listener({ type: 'session_list', sessions: [] });
-          }
+          dispatch({ type: 'session.event', event: 'connected' });
+          dispatch({ type: 'session_list', sessions: [] });
         });
       }),
       disconnect: vi.fn(() => {
         messageListeners.clear();
+        sessionListeners.clear();
       }),
+      closeMachineTerminal: vi.fn(() => true),
+      consumeFlushedMachineTerminalCloseIds: vi.fn(() => []),
       reconnectNow: vi.fn(),
       resumeConnection: vi.fn(),
       onMessage: vi.fn((cb: (msg: Record<string, unknown>) => void) => {
         messageListeners.add(cb);
         return () => {
           messageListeners.delete(cb);
+        };
+      }),
+      onSessionMessage: vi.fn((sessionName: string, cb: (msg: Record<string, unknown>) => void) => {
+        let set = sessionListeners.get(sessionName);
+        if (!set) {
+          set = new Set();
+          sessionListeners.set(sessionName, set);
+        }
+        set.add(cb);
+        return () => {
+          const current = sessionListeners.get(sessionName);
+          current?.delete(cb);
+          if (current && current.size === 0) sessionListeners.delete(sessionName);
         };
       }),
     onStateChange: vi.fn(() => () => {}),
@@ -351,6 +380,11 @@ vi.mock('../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefresh: vi.fn(),
   dispatchActiveTimelineRefresh: vi.fn(),
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
+  prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
+  flushPendingTimelineSnapshotWrites: vi.fn(),
+  hasSynchronousTimelineSeed: vi.fn(() => false),
+  shouldPrehydrateBeforeServerSwitch: vi.fn(() => false),
+  ensureTimelineSeededBeforeSwitch: vi.fn().mockResolvedValue(false),
 }));
 vi.mock('../src/components/ErrorBoundary.js', () => ({
   ErrorBoundary: ({ children }: { children: unknown }) => children,
@@ -669,12 +703,19 @@ describe('App server push controls integration', () => {
     expect(alphaBtn.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('enabled');
     expect(betaBtn.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('muted');
 
-    // Right-clicking shared-in server opens Pin-only context menu and never shows push-mute or owner controls
-    fireEvent.contextMenu(sharedBtn);
-    const sharedPinBtn = await waitFor(() => getByTestId('server-ctx-toggle-pin'));
-    expect(sharedPinBtn.textContent).toContain('Pin');
-    expect(queryByTestId('server-ctx-toggle-push-mute')).toBeNull();
-    expect(container.querySelectorAll('.server-ctx-item').length).toBe(1);
+    // Shared-in devices allow local Pin and Fold actions without notification or owner controls.
+    const expectSharedContextActions = async (button: HTMLElement) => {
+      fireEvent.contextMenu(button);
+      const pinButton = await waitFor(() => getByTestId('server-ctx-toggle-pin'));
+      expect(pinButton.textContent).toContain('Pin');
+      expect(getByTestId('server-ctx-toggle-fold').textContent).toBe('Move to folded section');
+      expect(queryByTestId('server-ctx-toggle-push-mute')).toBeNull();
+      expect(Array.from(
+        container.querySelectorAll('.server-ctx-menu button'),
+        (action) => action.getAttribute('data-testid'),
+      )).toEqual(['server-ctx-toggle-pin', 'server-ctx-toggle-fold']);
+    };
+    await expectSharedContextActions(sharedBtn);
 
     // Right-click Alpha Server -> Mute notifications
     fireEvent.contextMenu(alphaBtn);
@@ -698,8 +739,16 @@ describe('App server push controls integration', () => {
       expect(container.querySelectorAll('.mobile-server-menu-server').length).toBe(3);
       expect(container.querySelectorAll('.mobile-server-menu-server .server-icon-push-badge').length).toBe(2);
     });
-    const mobileAlpha = Array.from(container.querySelectorAll('.mobile-server-menu-server'))
-      .find((el) => el.textContent?.includes('Alpha Server'))!;
+    const getMobileServerBtn = (name: string) =>
+      Array.from(container.querySelectorAll<HTMLElement>('.mobile-server-menu-server'))
+        .find((el) => el.textContent?.includes(name))!;
+    const mobileShared = getMobileServerBtn('External Shared');
+    expect(mobileShared.querySelector('.server-icon-push-badge')).toBeNull();
+    await expectSharedContextActions(mobileShared);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(mobileMenuBtn);
+    const mobileAlpha = getMobileServerBtn('Alpha Server');
     expect(mobileAlpha.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('muted');
     fireEvent.contextMenu(mobileAlpha);
     const unmuteBtn = await waitFor(() => getByTestId('server-ctx-toggle-push-mute'));

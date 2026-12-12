@@ -6,7 +6,7 @@
  * SYSTEM/root on it (operate == exec). Execute-class actions now need the node's exec switch ON and an effective owner or
  * participant grant from any valid direct/group source.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { createHash, randomBytes } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/client.js';
@@ -17,6 +17,7 @@ import { createMachineComputerUseRoutes, type ComputerUseDispatcher } from '../s
 import { admitMachineAction, issueSharedMachineAuthority } from '../src/share/shared-machine-authority.js';
 import { listControlledMachines, machinesRoutes } from '../src/routes/machines.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
+import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
 import { MACHINE_ACTION, type MachineAction } from '../../shared/machine-access-policy.js';
 import { USER_STATUS } from '../../shared/user-status.js';
@@ -104,12 +105,12 @@ beforeAll(async () => {
   await db.execute('INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1,$2,$3)', [nodeId, teamId, Date.now()]);
 });
 
-function execApp() {
+function execApp(useDefaultDispatchers = false) {
   const app = new Hono();
   app.use('*', async (c, next) => { (c as unknown as { env: unknown }).env = { DB: db, JWT_SIGNING_KEY: KEY }; await next(); });
   app.route('/api/machines', machinesRoutes);
-  app.route('/api/machine/exec', createMachineExecRoutes(execDispatcher, machineExecAuditIntentStore));
-  app.route('/api/machine/computer-use', createMachineComputerUseRoutes(computerUseDispatcher));
+  app.route('/api/machine/exec', createMachineExecRoutes(useDefaultDispatchers ? undefined : execDispatcher, machineExecAuditIntentStore));
+  app.route('/api/machine/computer-use', createMachineComputerUseRoutes(useDefaultDispatchers ? undefined : computerUseDispatcher));
   return app;
 }
 
@@ -139,14 +140,34 @@ async function admits(name: string, action: MachineAction, token?: string): Prom
   return admission.ok;
 }
 
-/** Who may EXECUTE (exec, shell, GUI input, file send / fetch): the owner, direct grantee, and valid group participants. */
+/** Who may EXECUTE (exec, shell, GUI input, file send / fetch / list): the owner and every effective participant (direct share or machine group). */
 const MAY_EXECUTE = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'];
-/** Directory listing is a bounded shared-picker capability for group participants, not file read/fetch authority. */
+/** Directory listing follows the same effective participant execute rule. */
 const MAY_LIST = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'];
 /** Who may merely operate (view-class): every access that is not a viewer / nothing. */
 const MAY_VIEW = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'];
 
 describe('role x action matrix (real resolvers, real routes)', () => {
+  it.each([
+    ['/api/machine/exec', { command: 'echo hi' }],
+    ['/api/machine/computer-use', { tool: 'list_apps', arguments: {} }],
+  ])('requests a daemon rebalance for an admitted request to %s when its Pod has no connection', async (path, body) => {
+    const rebalance = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+    try {
+      const owner = actors.owner!;
+      const response = await execApp(true).request(`${path}?serverId=${encodeURIComponent(nodeId)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}` },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ outcome: 'not_dispatched' });
+      expect(rebalance).toHaveBeenCalledExactlyOnceWith(nodeId, db);
+    } finally {
+      rebalance.mockRestore();
+    }
+  });
+
   it('resolves canonical node_id aliases before admitting both relay routes', async () => {
     const row = await db.queryOne<{ node_id: string }>('SELECT node_id FROM servers WHERE id = $1', [nodeId]);
     const canonicalNodeId = row!.node_id;
@@ -208,6 +229,8 @@ describe('role x action matrix (real resolvers, real routes)', () => {
   it('the listing tells an actor whether THEY can execute, and a daemon-facing flag follows it', async () => {
     const forMember = (await listControlledMachines(db, actors.gMember!.userId, Date.now())).machines.find((m) => m.serverId === nodeId)!;
     expect(forMember).toMatchObject({ execEnabled: true, canExecute: true, execGranted: false, accessSource: 'group' });
+    const forDirectParticipant = (await listControlledMachines(db, actors.pNo!.userId, Date.now())).machines.find((m) => m.serverId === nodeId)!;
+    expect(forDirectParticipant).toMatchObject({ execEnabled: true, canExecute: true, execGranted: false, accessSource: 'share' });
     const forGrantee = (await listControlledMachines(db, actors.pYes!.userId, Date.now())).machines.find((m) => m.serverId === nodeId)!;
     expect(forGrantee).toMatchObject({ canExecute: true, execGranted: true, accessSource: 'share' });
     const forOwner = (await listControlledMachines(db, actors.owner!.userId, Date.now())).machines.find((m) => m.serverId === nodeId)!;
@@ -215,8 +238,8 @@ describe('role x action matrix (real resolvers, real routes)', () => {
   });
 
   it('keeps machine listing and execute admission on the same effective role', async () => {
-    // Every valid participant source is executable; viewers remain visible but
-    // denied. The list projection and relay gate must agree for every actor.
+    // Every valid participant source (direct share or machine group, regardless of exec_granted) is executable;
+    // viewers remain visible (non-executable) and non-members are hidden/denied.
     for (const name of ['owner', 'pNo', 'pYes', 'gMember', 'groupAndGrant'] as const) {
       const listed = (await listControlledMachines(db, actors[name]!.userId, Date.now())).machines
         .find((machine) => machine.serverId === nodeId);
@@ -285,7 +308,7 @@ describe('exec_remote uses the participant grant on participant-origin turns', (
   it.each(NAMES)('%s: participant-origin exec_remote follows the effective participant role', async (name) => {
     const headers = await delegatedHeader(name);
     const owner = actors.owner!;
-    const mayExecute = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'].includes(name);
+    const mayExecute = MAY_EXECUTE.includes(name);
     const before = execCalls;
     expect((await EXEC(owner, headers)).status).toBe(mayExecute ? 200 : 403);
     expect(execCalls).toBe(before + (mayExecute ? 1 : 0));
@@ -305,22 +328,22 @@ describe('exec_remote uses the participant grant on participant-origin turns', (
       token: headers[SHARED_MACHINE_AUTHORITY_HEADER], signingKey: KEY, authenticatedSourceServerId: owner.serverId,
       sourceOwnerUserId: owner.userId, targetServerId: nodeId, action: MACHINE_ACTION.FILE_LIST, now: Date.now(),
     });
-    expect(listAdmission.ok, MACHINE_ACTION.FILE_LIST).toBe(['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'].includes(name));
+    expect(listAdmission.ok, MACHINE_ACTION.FILE_LIST).toBe(mayExecute);
   });
 
   it.each(['pNo', 'pYes', 'gMember'])('%s: daemon list keeps the raw switch for non-EXEC consumers without owner-grant substitution', async (name) => {
     const delegated = await delegatedHeader(name);
     const owner = actors.owner!;
     const projected = (await listControlledMachines(db, owner.userId, Date.now(), actors[name]!.userId)).machines.find((m) => m.serverId === nodeId)!;
-    if (name === 'gMember' || name === 'viewerAndGroup') expect(projected).toMatchObject({ execEnabled: true, canExecute: true, accessSource: name === 'gMember' ? 'group' : 'group' });
-    else expect(projected).toMatchObject({ execEnabled: name !== 'viewer', canExecute: name !== 'viewer', accessSource: 'share' });
+    if (name === 'gMember') expect(projected).toMatchObject({ execEnabled: true, canExecute: true, accessSource: 'group' });
+    else expect(projected).toMatchObject({ execEnabled: true, canExecute: true, accessSource: 'share' });
     const response = await execApp().request('/api/machines', {
       headers: { 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}`, ...delegated },
     });
     expect(response.status).toBe(200);
     const listed = await response.json();
     const item = listed.machines.find((m: { serverId: string }) => m.serverId === nodeId);
-    { expect(item).toMatchObject({ execEnabled: name !== 'viewer' }); expect(item).not.toHaveProperty('canExecute'); }
+    { expect(item).toMatchObject({ execEnabled: true }); expect(item).not.toHaveProperty('canExecute'); }
   });
 
   it('a read-only view still follows the participant\'s OWN access (a direct share or own group may look, a stranger may not)', async () => {
@@ -428,18 +451,24 @@ describe('the exec switch and the kill switch', () => {
 describe('audit and rate limit', () => {
   it('records refused AND allowed attempts durably: actor, delegated actor, reason, hash and length, never the command', async () => {
     const secretCommand = `echo ${hex(8)}-SECRET`;
+    await call('/api/machine/exec', actors.viewer!, { command: secretCommand });
     await call('/api/machine/exec', actors.gMember!, { command: secretCommand });
+    await call('/api/machine/exec', actors.pNo!, { command: secretCommand });
     await call('/api/machine/exec', actors.owner!, { command: secretCommand });
     const rows = await db.query<Record<string, unknown>>(
       `SELECT * FROM machine_exec_audit WHERE target_server_id = $1 AND command_sha256 = $2 ORDER BY created_at`, [nodeId, sha(secretCommand)]);
     expect(rows.map((r) => [r.user_id, r.decision, r.reason ?? null, r.action])).toEqual([
+      [actors.viewer!.userId, 'denied', 'no_access', 'exec'],
       [actors.gMember!.userId, 'allowed', null, 'exec'],
+      [actors.pNo!.userId, 'allowed', null, 'exec'],
       [actors.owner!.userId, 'allowed', null, 'exec'],
     ]);
     expect(JSON.stringify(rows)).not.toContain('SECRET');
     expect(Number(rows[0]!.command_length)).toBe(Buffer.byteLength(secretCommand));
-    expect(rows[1]!.access_source).toBe('owner');
-    expect(rows[0]!.access_source).toBe('group');
+    expect(rows[3]!.access_source).toBe('owner');
+    expect(rows[2]!.access_source).toBe('share');
+    expect(rows[1]!.access_source).toBe('group');
+    expect(rows[0]!.access_source).toBeNull();
   });
 
   it('rate limits an actor per device with 429 and Retry-After, audits it, and never lets strangers starve the owner', async () => {

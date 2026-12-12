@@ -1,0 +1,276 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { h } from 'preact';
+import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/preact';
+import { normalizeSupervisorDefaultConfig } from '../../../shared/supervision-config.js';
+import { buildSupervisionExecutionCapabilityId } from '../../../shared/supervision-execution-pool.js';
+import type { SessionSupervisorDefaultsState } from '../../src/api.js';
+
+const patchSessionMock = vi.fn();
+const fetchDefaultsStateMock = vi.fn();
+const saveDefaultsStateMock = vi.fn();
+const fetchExecutionPoolCatalogMock = vi.fn();
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string) => key.split('.').pop() ?? key,
+  }),
+}));
+
+vi.mock('../../src/api.js', () => ({
+  patchSession: (...args: unknown[]) => patchSessionMock(...args),
+  patchSubSession: vi.fn(),
+  fetchSessionSupervisorDefaultsState: (...args: unknown[]) => fetchDefaultsStateMock(...args),
+  saveSessionSupervisorDefaultsState: (...args: unknown[]) => saveDefaultsStateMock(...args),
+  fetchSessionSupervisorDefaults: vi.fn(),
+  saveSessionSupervisorDefaults: vi.fn(),
+  fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
+  getUserPref: () => Promise.resolve(null),
+  saveUserPref: () => Promise.resolve(),
+  onUserPrefChanged: () => () => undefined,
+  fetchSessionIdentityProfile: () => Promise.resolve(null),
+  saveSessionIdentityProfile: vi.fn(),
+  clearSessionIdentityProfile: vi.fn(),
+}));
+
+vi.mock('../../src/components/file-browser-lazy.js', () => ({
+  FileBrowser: () => null,
+}));
+
+import { SupervisionSettingsDialog } from '../../src/components/SessionSettingsDialog.js';
+
+function makeDefaults(model: string, role: 'executor' | 'auditor' | 'both' = 'both') {
+  const capabilityId = buildSupervisionExecutionCapabilityId({
+    agentType: 'codex-sdk',
+    providerFamily: 'openai',
+    runtimeType: 'transport',
+    model,
+  });
+  return normalizeSupervisorDefaultConfig({
+    backend: 'codex-sdk',
+    model,
+    executionPools: {
+      state: 'configured',
+      primaryDevelopmentPool: {
+        configs: [{
+          capabilityId,
+          agentType: 'codex-sdk',
+          providerFamily: 'openai',
+          runtimeType: 'transport',
+          model,
+          role,
+        }],
+      },
+      economyTaskPool: { configs: [] },
+    },
+  });
+}
+
+describe('SessionSettingsDialog device-level execution pool override', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    patchSessionMock.mockResolvedValue({ ok: true });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('enables per-device override from account defaults, copies pools, and saves with scope=device', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const state: SessionSupervisorDefaultsState = {
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    };
+    fetchDefaultsStateMock.mockResolvedValue(state);
+    saveDefaultsStateMock.mockImplementation(async (_s, _n, defaults) => ({
+      defaults,
+      accountDefaults,
+      deviceDefaults: defaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    }));
+
+    const onClose = vi.fn();
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.checked).toBe(false);
+
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(screen.getByText('deviceOverrideHelpActive')).toBeTruthy();
+
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      expect.objectContaining({
+        executionPools: expect.objectContaining({
+          primaryDevelopmentPool: expect.objectContaining({
+            configs: expect.arrayContaining([expect.objectContaining({ model: 'gpt-5.4' })]),
+          }),
+        }),
+      }),
+      { deviceOverrideEnabled: true, scope: 'device' },
+    );
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+
+  it('reverts editor to account defaults when disabling override and disables without mutating account defaults', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.checked).toBe(true);
+    expect(screen.getByText(/gpt-6-luna/)).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    await waitFor(() => expect(screen.getByText(/gpt-5\.4/)).toBeTruthy());
+
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      null,
+      { deviceOverrideEnabled: false, scope: 'account' },
+    );
+  });
+
+  it('keeps account defaults read-only for share participants until device override is enabled', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const capabilityId = accountDefaults.executionPools!.primaryDevelopmentPool.configs[0]!.capabilityId;
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: false,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockImplementation(async (_s, _n, defaults) => ({
+      defaults,
+      accountDefaults,
+      deviceDefaults: defaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+    }));
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(screen.getByText('deviceOverrideHelpParticipant')).toBeTruthy();
+
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    expect(roleSelect.disabled).toBe(true);
+
+    fireEvent.click(toggle);
+    expect(roleSelect.disabled).toBe(false);
+    act(() => {
+      roleSelect.value = 'auditor';
+      roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      expect.objectContaining({
+        executionPools: expect.objectContaining({
+          primaryDevelopmentPool: expect.objectContaining({
+            configs: expect.arrayContaining([expect.objectContaining({ role: 'auditor' })]),
+          }),
+        }),
+      }),
+      { deviceOverrideEnabled: true, scope: 'device' },
+    );
+  });
+});

@@ -6,6 +6,7 @@ import { resolveAuth } from '../security/authorization.js';
 import { createMachineExecAuditIntent, updateMachineExecAuditResult } from '../security/machine-exec-audit.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingExec, cancelPendingExec } from '../ws/machine-exec-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -30,7 +31,11 @@ import {
   type RemoteExecOutcome,
   type RemoteExecResult,
 } from '../../../shared/remote-exec.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { gateMachineAction } from '../security/machine-action-gate.js';
 import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON } from '../../../shared/machine-access-policy.js';
@@ -100,9 +105,15 @@ export interface ExecIntentStore {
 }
 
 /** Default dispatcher: live WsBridge push + per-pod pending-RPC (bound to connection generation). */
-const defaultDispatcher: ExecDispatcher = async (targetServerId, frame, deadlineMs, onChunk) => {
+async function defaultDispatcher(
+  db: Database,
+  ...[targetServerId, frame, deadlineMs, onChunk]: Parameters<ExecDispatcher>
+): ReturnType<ExecDispatcher> {
   const bridge = WsBridge.get(targetServerId);
-  if (!bridge.isDaemonConnected()) return { online: false };
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
   const generation = bridge.daemonConnectionGeneration();
   // Register the pending entry BEFORE sending: a fast result must not arrive
   // before the correlation exists (the registry would drop it). The send is
@@ -116,11 +127,12 @@ const defaultDispatcher: ExecDispatcher = async (targetServerId, frame, deadline
   );
   if (sent !== 'sent') {
     cancelPendingExec(frame.correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
   const result = await pending;
   return { online: true, ...(result ? { result } : {}) };
-};
+}
 
 function outcomeFor(dispatch: { online: boolean; result?: RemoteExecResult }): RemoteExecOutcome {
   if (!dispatch.online) return 'not_dispatched';
@@ -166,7 +178,7 @@ function assertHttpEnvelopeWithinCap(envelope: unknown): void {
  * pod-routing key; `X-Server-Id`+Bearer (resolved route-locally) is the source.
  */
 export function createMachineExecRoutes(
-  dispatcher: ExecDispatcher = defaultDispatcher,
+  dispatcher?: ExecDispatcher,
   intentStore?: ExecIntentStore,
 ) {
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -229,6 +241,9 @@ export function createMachineExecRoutes(
     const gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return c.json(preDispatchEnvelope(gate.wireReason), gate.status);
     }
     const operational = gate.admission;
@@ -259,7 +274,15 @@ export function createMachineExecRoutes(
         await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
           .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle a refused exec intent'));
       }
-      return c.json(preDispatchEnvelope(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED ? 'exec_disabled' : 'target_forbidden'), 403);
+      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
+      const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+        ? 'exec_disabled'
+        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          ? 'scoped_auth'
+          : 'target_forbidden';
+      return c.json(preDispatchEnvelope(recheckReason), 403);
     }
 
     const nodeTimeout = Math.min(v.value.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT_MS, REMOTE_EXEC_MAX_TIMEOUT_MS);
@@ -268,7 +291,8 @@ export function createMachineExecRoutes(
       let result: RemoteExecResult | undefined;
       let envelope: MachineExecHttpEnvelope = postDispatchIndeterminateEnvelope('invalid_result');
       try {
-        let dispatch = await dispatcher(targetId, v.value, nodeTimeout + relayDeadlineBufferMs, onChunk);
+        const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
+        let dispatch = await dispatchToTarget(targetId, v.value, nodeTimeout + relayDeadlineBufferMs, onChunk);
         let invalidResult = false;
         if (dispatch.result) {
           const normalized = validateMachineExecResultFrame({
@@ -388,4 +412,4 @@ export const machineExecAuditIntentStore: ExecIntentStore = {
   },
 };
 
-export const machineExecRoutes = createMachineExecRoutes(defaultDispatcher, machineExecAuditIntentStore);
+export const machineExecRoutes = createMachineExecRoutes(undefined, machineExecAuditIntentStore);

@@ -14,7 +14,7 @@ import {
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
 import { resolveHttpShareAccess, resolveHttpShareAccessForCoveredSession } from '../src/routes/share-http-auth.js';
 import { resolveServerMembershipRole, resolveServerRole } from '../src/security/authorization.js';
-import { signJwt, verifyJwt } from '../src/security/crypto.js';
+import { sha256Hex, signJwt, verifyJwt } from '../src/security/crypto.js';
 import { EXECUTION_CLONE_KIND } from '../../shared/execution-clone.js';
 import { WsBridge } from '../src/ws/bridge.js';
 
@@ -580,6 +580,73 @@ describe('tab sharing APIs', () => {
     }
   });
 
+  it('includes optional sessionState, agentType, and parentSessionName in /api/shares discovery entries without extra queries', async () => {
+    const app = makeApp();
+    const { ownerId, recipientId, serverId, sessionName, subSessionId } = await seedShareTarget();
+    await createOrUpdateShare(db, {
+      id: id('share-server-meta'),
+      target: { kind: 'server', serverId },
+      targetUserId: recipientId,
+      role: 'viewer',
+      createdBy: ownerId,
+      now: 5_000,
+    });
+    await createOrUpdateShare(db, {
+      id: id('share-main-meta'),
+      target: { kind: 'main', serverId, sessionName },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 5_000,
+    });
+    await createOrUpdateShare(db, {
+      id: id('share-sub-meta'),
+      target: { kind: 'subsession', serverId, subSessionId },
+      targetUserId: recipientId,
+      role: 'viewer',
+      createdBy: ownerId,
+      now: 5_000,
+    });
+
+    const discover = await app.request('/api/shares', { headers: authHeaders(recipientId) });
+    expect(discover.status).toBe(200);
+    const body = await discover.json() as {
+      shares: Array<{
+        id: string;
+        target: { kind: string };
+        sessionState?: string;
+        agentType?: string;
+        parentSessionName?: string;
+      }>;
+    };
+    const byTargetKind = new Map(body.shares.map((s) => [s.target.kind, s]));
+    const serverEntry = byTargetKind.get('server')!;
+    const mainEntry = byTargetKind.get('main')!;
+    const subEntry = byTargetKind.get('subsession')!;
+
+    expect(serverEntry.sessionState).toBeUndefined();
+    expect(serverEntry.agentType).toBeUndefined();
+    expect(serverEntry.parentSessionName).toBeUndefined();
+
+    expect(mainEntry.sessionState).toBe('idle');
+    expect(mainEntry.agentType).toBe('codex');
+    expect(mainEntry.parentSessionName).toBeUndefined();
+
+    expect(subEntry.sessionState).toBeUndefined();
+    expect(subEntry.agentType).toBe('codex');
+    expect(subEntry.parentSessionName).toBe(sessionName);
+
+    // Closed subsession must report target-unavailable in discovery instead of active
+    await updateSubSession(db, subSessionId, serverId, { closed_at: Date.now() });
+    const discoverAfterClose = await app.request('/api/shares', { headers: authHeaders(recipientId) });
+    expect(discoverAfterClose.status).toBe(200);
+    const closedBody = await discoverAfterClose.json() as {
+      shares: Array<{ target: { kind: string }; status: string; availability: string }>;
+    };
+    const closedSub = closedBody.shares.find((s) => s.target.kind === 'subsession');
+    expect(closedSub).toMatchObject({ status: 'target-unavailable', availability: 'unavailable' });
+  });
+
   it('opens a shared sub-session with its parent main session for tree rendering', async () => {
     const app = makeApp();
     const { ownerId, recipientId, serverId, sessionName, subSessionId } = await seedShareTarget();
@@ -1101,5 +1168,239 @@ describe('tab sharing APIs', () => {
     expect(returnedIds).not.toContain(otherSubId);
     expect(returnedIds).not.toContain(mainCloneId);
     expect(returnedIds).not.toContain(nestedCloneId);
+  });
+
+  it('POST /shares/open for a server share merges live non-incognito daemon sessions while excluding incognito sessions', async () => {
+    const app = makeApp();
+    const { ownerId, recipientId, serverId, sessionName } = await seedShareTarget();
+
+    await createOrUpdateShare(db, {
+      id: id('share-server-live'),
+      target: { kind: 'server', serverId },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 13_000,
+    });
+
+    const daemonToken = id('daemon-tok');
+    await db.execute('UPDATE servers SET token_hash = $1 WHERE id = $2', [sha256Hex(daemonToken), serverId]);
+
+    const bridge = WsBridge.get(serverId);
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    const fakeDaemon = {
+      readyState: 1,
+      on: (ev: string, fn: (...args: unknown[]) => void) => {
+        handlers.set(ev, fn);
+      },
+      send: () => {},
+      close: () => {},
+      ping: () => {},
+      terminate: () => {},
+    };
+    let resolveAuth!: () => void;
+    const authDone = new Promise<void>((resolve) => { resolveAuth = resolve; });
+    bridge.handleDaemonConnection(
+      fakeDaemon as never,
+      db,
+      { JWT_SIGNING_KEY: JWT_KEY } as never,
+      () => resolveAuth(),
+    );
+    await (handlers.get('message')?.(JSON.stringify({ type: 'auth', serverId, token: daemonToken })) as unknown as Promise<void>);
+    await authDone;
+    await (handlers.get('message')?.(JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: sessionName, project: 'Alpha', label: 'Live Alpha', state: 'running', agentType: 'claude-code' },
+        { name: 'deck_live_only_brain', project: 'LiveOnly', label: 'Control Center', state: 'idle', agentType: 'codex-sdk' },
+        { name: 'deck_incognito_brain', project: 'Hidden', label: 'Secret', state: 'running', agentType: 'claude-code-sdk', incognito: true },
+      ],
+    })) as unknown as Promise<void>);
+
+    const res = await app.request('/api/shares/open', {
+      method: 'POST',
+      headers: authHeaders(recipientId),
+      body: JSON.stringify({ target: { kind: 'server', serverId } }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      sessions: Array<{ sessionName: string; title: string; state: string }>;
+    };
+    expect(body.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionName, title: 'Live Alpha', state: 'running' }),
+      expect.objectContaining({ sessionName: 'deck_live_only_brain', title: 'Control Center', state: 'idle' }),
+    ]));
+    expect(body.sessions.some((s) => s.sessionName === 'deck_incognito_brain')).toBe(false);
+  });
+
+  it('POST /shares/open for a main target covered by an active server participant share immediately projects all public sessions & non-clone sub-sessions without leaking incognito/clones', async () => {
+    const app = makeApp();
+    const { ownerId, recipientId, serverId, sessionName, subSessionId } = await seedShareTarget();
+
+    const siblingMain = `deck_sibling_${id('main')}`;
+    await upsertDbSession(db, id('sib-sess'), serverId, siblingMain, 'SiblingProj', 'brain', 'agy-sdk', '/tmp/sib', 'running', 'Sibling Label');
+    const siblingSubId = id('sib-sub');
+    await createSubSession(db, siblingSubId, serverId, 'agy-sdk', null, '/tmp/sib', 'Sibling Sub', null, null, siblingMain);
+
+    const cloneId = id('srv-clone');
+    await createSubSession(
+      db,
+      cloneId,
+      serverId,
+      'codex',
+      null,
+      '/tmp/proj',
+      'Execution Clone',
+      null,
+      null,
+      sessionName,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      { kind: EXECUTION_CLONE_KIND, parentRunId: id('run-srv') },
+    );
+
+    await createOrUpdateShare(db, {
+      id: id('share-server-part'),
+      target: { kind: 'server', serverId },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 14_000,
+    });
+    await createOrUpdateShare(db, {
+      id: id('share-main-part'),
+      target: { kind: 'main', serverId, sessionName },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 14_500,
+    });
+
+    const daemonToken = id('daemon-tok');
+    await db.execute('UPDATE servers SET token_hash = $1 WHERE id = $2', [sha256Hex(daemonToken), serverId]);
+    const bridge = WsBridge.get(serverId);
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    let resolveAuth!: () => void;
+    const authDone = new Promise<void>((resolve) => { resolveAuth = resolve; });
+    bridge.handleDaemonConnection(
+      {
+        readyState: 1,
+        on: (ev: string, fn: (...args: unknown[]) => void) => { handlers.set(ev, fn); },
+        send: () => {},
+        close: () => {},
+        ping: () => {},
+        terminate: () => {},
+      } as never,
+      db,
+      { JWT_SIGNING_KEY: JWT_KEY } as never,
+      () => resolveAuth(),
+    );
+    await (handlers.get('message')?.(JSON.stringify({ type: 'auth', serverId, token: daemonToken })) as unknown as Promise<void>);
+    await authDone;
+    await (handlers.get('message')?.(JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: sessionName, project: 'Proj', label: 'Main Label', state: 'idle', agentType: 'codex' },
+        { name: siblingMain, project: 'SiblingProj', label: 'Sibling Live', state: 'running', agentType: 'agy-sdk' },
+        { name: 'deck_live_extra_brain', project: 'Extra', label: 'Extra Live', state: 'idle', agentType: 'claude-code-sdk' },
+        { name: 'deck_secret_incog_brain', project: 'Secret', label: 'Incognito', state: 'running', agentType: 'agy-sdk', incognito: true },
+      ],
+    })) as unknown as Promise<void>);
+
+    const openMainRes = await app.request('/api/shares/open', {
+      method: 'POST',
+      headers: authHeaders(recipientId),
+      body: JSON.stringify({ target: { kind: 'main', serverId, sessionName } }),
+    });
+    expect(openMainRes.status).toBe(200);
+    const openMainBody = await openMainRes.json() as {
+      target: { kind: string; serverId: string };
+      coverage: { effectiveRole: string; serverParticipantAuthority?: boolean };
+      sessions: Array<{ sessionName: string; title: string; activeDispatchId?: string | null }>;
+      subSessions: Array<{ subSessionId: string }>;
+    };
+    expect(openMainBody.target).toEqual({ kind: 'server', serverId });
+    expect(openMainBody.coverage).toMatchObject({ effectiveRole: 'participant', serverParticipantAuthority: true });
+    expect(openMainBody.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionName }),
+      expect.objectContaining({ sessionName: siblingMain, title: 'Sibling Live' }),
+      expect.objectContaining({ sessionName: 'deck_live_extra_brain', title: 'Extra Live' }),
+    ]));
+    expect(openMainBody.sessions.some((s) => s.sessionName === 'deck_secret_incog_brain')).toBe(false);
+    expect(openMainBody.subSessions.map((s) => s.subSessionId)).toEqual(expect.arrayContaining([subSessionId, siblingSubId]));
+    expect(openMainBody.subSessions.some((s) => s.subSessionId === cloneId)).toBe(false);
+
+    // Direct subsession open keeps subsession targeting intact even with server participant authority
+    const openSubRes = await app.request('/api/shares/open', {
+      method: 'POST',
+      headers: authHeaders(recipientId),
+      body: JSON.stringify({ target: { kind: 'subsession', serverId, subSessionId } }),
+    });
+    expect(openSubRes.status).toBe(200);
+    const openSubBody = await openSubRes.json() as { target: { kind: string; subSessionId?: string } };
+    expect(openSubBody.target).toEqual({ kind: 'subsession', serverId, subSessionId });
+  });
+
+  it('POST /shares/open preserves main target and does not escalate sibling tabs when user has server viewer + main participant', async () => {
+    const app = makeApp();
+    const { ownerId, recipientId, serverId, sessionName } = await seedShareTarget();
+    const siblingMain = `deck_sib_viewer_${id('main')}`;
+    await upsertDbSession(db, id('sib-v-sess'), serverId, siblingMain, 'SiblingProj', 'brain', 'codex', '/tmp/sib', 'idle', 'Sibling Tab');
+
+    await createOrUpdateShare(db, {
+      id: id('share-srv-viewer'),
+      target: { kind: 'server', serverId },
+      targetUserId: recipientId,
+      role: 'viewer',
+      createdBy: ownerId,
+      now: 15_000,
+    });
+    await createOrUpdateShare(db, {
+      id: id('share-main-participant'),
+      target: { kind: 'main', serverId, sessionName },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 15_500,
+    });
+
+    const openMainRes = await app.request('/api/shares/open', {
+      method: 'POST',
+      headers: authHeaders(recipientId),
+      body: JSON.stringify({ target: { kind: 'main', serverId, sessionName } }),
+    });
+    expect(openMainRes.status).toBe(200);
+    const openMainBody = await openMainRes.json() as {
+      target: { kind: string; sessionName?: string };
+      coverage: { effectiveRole: string; serverParticipantAuthority?: boolean };
+      sessions: Array<{ sessionName: string }>;
+    };
+    expect(openMainBody.target).toEqual({ kind: 'main', serverId, sessionName });
+    expect(openMainBody.coverage.effectiveRole).toBe('participant');
+    expect(openMainBody.coverage.serverParticipantAuthority).toBe(false);
+    expect(openMainBody.sessions.map((s) => s.sessionName)).toEqual([sessionName]);
+
+    // Sibling tab opened through whole-server viewer remains strictly viewer
+    const openServerRes = await app.request('/api/shares/open', {
+      method: 'POST',
+      headers: authHeaders(recipientId),
+      body: JSON.stringify({ target: { kind: 'server', serverId } }),
+    });
+    expect(openServerRes.status).toBe(200);
+    const openServerBody = await openServerRes.json() as {
+      target: { kind: string };
+      coverage: { effectiveRole: string };
+      sessions: Array<{ sessionName: string; activeDispatchId?: string | null }>;
+    };
+    expect(openServerBody.target).toEqual({ kind: 'server', serverId });
+    expect(openServerBody.coverage.effectiveRole).toBe('viewer');
+    expect(openServerBody.sessions[0]).not.toHaveProperty('activeDispatchId');
   });
 });

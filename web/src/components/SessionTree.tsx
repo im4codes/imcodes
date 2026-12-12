@@ -30,11 +30,15 @@ import { useVerticalResize } from '../hooks/useVerticalResize.js';
 import { isWorkingSessionState } from '@shared/session-activity-types.js';
 import { onExecutionCloneGroupReveal } from '../execution-clone-ui.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
+import { ProAiSummaryBadge, ProPrestigeButton } from './ProBadge.js';
+import { openNativeProPaywall, openNativeProSettings } from '../pro-extension.js';
 
 interface Props {
   serverId?: string | null;
   sessions: SessionInfo[];
   subSessions: SubSession[];
+  /** Direct/orphan/nested shared sub-sessions with no navigable main parent in `sessions`. */
+  directSharedSubSessions?: SubSession[];
   activeSession: string | null;
   /** Map<sessionName, unreadCount> — supplied by useUnreadCounts */
   unreadCounts: Map<string, number>;
@@ -43,6 +47,14 @@ interface Props {
   sharedSubSessionStates?: ReadonlyMap<string, SharedStateSummary>;
   /** Set of sub-session labels participating in active P2P discussions. */
   p2pSessionLabels?: Set<string>;
+  /** Compact 1-line summary previews keyed by sessionName. */
+  sessionSummaries?: ReadonlyMap<string, { text: string; isAi?: boolean }>;
+  /** Whether Pro features are unlocked for workspace badge state. */
+  proUnlocked?: boolean;
+  /** Whether native Pro plugin is supported in this runtime. */
+  nativeProSupported?: boolean;
+  /** Handler when user clicks workspace Pro / Try Pro badge. */
+  onOpenPro?: () => void;
   onSelectSession: (sessionName: string) => void;
   onSelectSubSession: (sub: SubSession) => void;
   /** Open new session dialog. */
@@ -127,6 +139,7 @@ function UnreadBadge({ count }: { count: number }) {
 
 // ── Single session node (main or sub-session) ─────────────────────────────────
 interface NodeProps {
+  sessionKey: string;
   label: string;
   agentType: string;
   state: string;
@@ -137,20 +150,23 @@ interface NodeProps {
   idleFlashToken: number;
   sharedState?: SharedStateSummary | null;
   inP2p?: boolean;
+  summary?: { text: string; isAi?: boolean };
   onClick: () => void;
 }
 
 function SessionNode({
-  label, agentType, state, isActive, isTransport, isSub, unread, idleFlashToken, sharedState, inP2p, onClick,
+  sessionKey, label, agentType, state, isActive, isTransport, isSub, unread, idleFlashToken, sharedState, inP2p, summary, onClick,
 }: NodeProps) {
   const { t } = useTranslation();
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken);
   const badge = getAgentBadgeConfig(agentType);
+  const summaryText = summary?.text?.trim() ?? '';
 
   const classes = [
     'session-tree-node',
     isSub ? 'session-tree-node--sub' : 'session-tree-node--main',
     isActive ? 'session-tree-node--active' : '',
+    summaryText ? 'session-tree-node--has-summary' : '',
   ].filter(Boolean).join(' ');
 
   return (
@@ -188,6 +204,20 @@ function SessionNode({
 
       {/* State dot */}
       <StateDot state={state} />
+
+      {/* Optional compact 1-line summary */}
+      {summaryText && (
+        <span class="session-tree-summary" data-testid={`session-tree-summary-${sessionKey}`} title={summaryText}>
+          {summary?.isAi && (
+            <ProAiSummaryBadge
+              size={10}
+              iconClassName="session-tree-summary-ai-icon"
+              testId={`session-tree-summary-ai-${sessionKey}`}
+            />
+          )}
+          <span class="session-tree-summary-text">{summaryText}</span>
+        </span>
+      )}
     </button>
   );
 }
@@ -218,11 +248,16 @@ function SessionTreeInner({
   serverId,
   sessions,
   subSessions,
+  directSharedSubSessions,
   activeSession,
   unreadCounts,
   idleFlashTokens,
   sharedSubSessionStates,
   p2pSessionLabels,
+  sessionSummaries,
+  proUnlocked = false,
+  nativeProSupported = false,
+  onOpenPro,
   onSelectSession,
   onSelectSubSession,
   onNewSession,
@@ -294,10 +329,13 @@ function SessionTreeInner({
   };
 
   const allCollapsed = sessions.length > 0 && sessions.every(s => !expanded.has(s.name));
+  const directSubs = directSharedSubSessions ?? [];
+  const directSubIdSet = useMemo(() => new Set(directSubs.map((sub) => sub.id)), [directSubs]);
   const subSessionsByParent = useMemo(() => {
     const byParent = new Map<string, SubSession[]>();
     const unparented: SubSession[] = [];
     for (const sub of subSessions) {
+      if (directSubIdSet.has(sub.id)) continue;
       if (!sub.parentSession) {
         unparented.push(sub);
         continue;
@@ -307,11 +345,12 @@ function SessionTreeInner({
       else byParent.set(sub.parentSession, [sub]);
     }
     return { byParent, unparented };
-  }, [subSessions]);
+  }, [directSubIdSet, subSessions]);
   // Check if any session has subs
-  const hasSubs = subSessions.length > 0;
+  const hasSubs = subSessions.length > 0 || directSubs.length > 0;
+  const showProHeaderBtn = nativeProSupported || proUnlocked;
 
-  if (sessions.length === 0) {
+  if (sessions.length === 0 && directSubs.length === 0) {
     return (
       <div class="session-tree-empty">
         {t('sidebar.noSessions', 'No sessions')}
@@ -326,7 +365,7 @@ function SessionTreeInner({
       aria-label={t('sidebar.sessionTree', 'Session tree')}
       style={resizable ? { height: liveHeight } : undefined}
     >
-      {/* Header: collapse toggle + new session button */}
+      {/* Header: collapse toggle + Pro prestige badge + new session button */}
       <div class="session-tree-header">
         {hasSubs && (
           <button
@@ -338,34 +377,35 @@ function SessionTreeInner({
             {allCollapsed ? '▸' : '▾'} {allCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
           </button>
         )}
-        {onNewSession && (
-          <button type="button" class="session-tree-add-btn" data-onboarding="new-main-session" onClick={onNewSession} title={t('session.new_session', 'New session')}>+</button>
+        {(showProHeaderBtn || onNewSession) && (
+          <div class="session-tree-header-actions">
+            {showProHeaderBtn && (
+              <ProPrestigeButton
+                proUnlocked={proUnlocked}
+                label={proUnlocked ? t('pro.badge_label', 'Pro') : t('pro.try_pro', 'Try Pro')}
+                size={10}
+                className="session-tree-pro-btn"
+                testId={proUnlocked ? 'session-tree-pro-badge' : 'session-tree-pro-guide'}
+                title={proUnlocked ? t('settings.pro_extension_manage') : t('pro.workspace_guide_hint', 'Unlock IM.codes Pro for AI workspace summaries & golden voice robot')}
+                onClick={() => {
+                  if (onOpenPro) {
+                    onOpenPro();
+                    return;
+                  }
+                  if (proUnlocked) void openNativeProSettings();
+                  else void openNativeProPaywall('session_tree');
+                }}
+              />
+            )}
+            {onNewSession && (
+              <button type="button" class="session-tree-add-btn" data-onboarding="new-main-session" onClick={onNewSession} title={t('session.new_session', 'New session')}>+</button>
+            )}
+          </div>
         )}
       </div>
 
       <div class="session-tree-scroll">
-      {sessions.map((session) => {
-        const sessionLabel = getSessionLabel(session);
-        const isActive = session.name === activeSession;
-        const isTransport = isTransportRuntime(session);
-        const unread = unreadCounts.get(session.name) ?? 0;
-        const idleFlashToken = idleFlashTokens?.get(session.name) ?? 0;
-
-        // Sub-sessions belonging to this main session. Unparented legacy
-        // entries remain visible under every main session, matching the old
-        // `filter(!parentSession || parentSession === session.name)` behavior
-        // without doing an O(main sessions * sub-sessions) scan each render.
-        const parentedChildren = subSessionsByParent.byParent.get(session.name) ?? [];
-        const children = subSessionsByParent.unparented.length > 0
-          ? [...parentedChildren, ...subSessionsByParent.unparented]
-          : parentedChildren;
-        // Execution clones never render as flat peers — split them into per-run
-        // groups; ordinary sub-sessions still render flat as before.
-        const { normalSubs, cloneGroups } = splitChildren(children);
-        const isCollapsed = !expanded.has(session.name);
-
-        // Render a single sub-session node (shared by the flat list and the
-        // execution-clone groups).
+      {(() => {
         const renderSubNode = (sub: SubSession) => {
           const subLabel = sub.label ? formatLabel(sub.label) : sub.type;
           const subUnread = unreadCounts.get(sub.sessionName) ?? 0;
@@ -373,6 +413,7 @@ function SessionTreeInner({
           return (
             <SessionNode
               key={sub.id}
+              sessionKey={sub.sessionName}
               label={subLabel}
               agentType={sub.type}
               state={sub.state}
@@ -383,85 +424,120 @@ function SessionTreeInner({
               idleFlashToken={subIdleFlashToken}
               sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
               inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
+              summary={sessionSummaries?.get(sub.sessionName)}
               onClick={() => onSelectSubSession(sub)}
             />
           );
         };
-
         return (
-          <div key={session.name} role="treeitem" aria-expanded={!isCollapsed && children.length > 0}>
-            {/* Main session node with collapse toggle */}
-            <div class="session-tree-main-row">
-              {children.length > 0 && (
-                <button
-                  type="button"
-                  class="session-tree-toggle"
-                  onClick={(e) => { e.stopPropagation(); toggleCollapse(session.name); }}
-                  title={isCollapsed ? 'Expand' : 'Collapse'}
-                >
-                  {isCollapsed ? '▸' : '▾'}
-                </button>
-              )}
-              <SessionNode
-                label={sessionLabel}
-                agentType={session.agentType}
-                state={session.state}
-                isActive={isActive}
-                isTransport={isTransport}
-                isSub={false}
-                unread={unread}
-                idleFlashToken={idleFlashToken}
-                sharedState={session.sharedState}
-                inP2p={!!p2pSessionLabels?.has(session.name)}
-                onClick={() => onSelectSession(session.name)}
-              />
-              {onNewSubSession && (
-                <button
-                  type="button"
-                  class="session-tree-add-sub-btn"
-                  onClick={(e) => { e.stopPropagation(); onSelectSession(session.name); onNewSubSession(); }}
-                  title={t('session.new_sub', 'New sub-session')}
-                >+</button>
-              )}
-            </div>
+          <>
+            {sessions.map((session) => {
+              const sessionLabel = getSessionLabel(session);
+              const isActive = session.name === activeSession;
+              const isTransport = isTransportRuntime(session);
+              const unread = unreadCounts.get(session.name) ?? 0;
+              const idleFlashToken = idleFlashTokens?.get(session.name) ?? 0;
 
-            {/* Ordinary sub-session nodes (indented) — hidden when collapsed */}
-            {!isCollapsed && normalSubs.map((sub) => renderSubNode(sub))}
+              // Sub-sessions belonging to this main session. Unparented legacy
+              // entries remain visible under every main session, matching the old
+              // `filter(!parentSession || parentSession === session.name)` behavior
+              // without doing an O(main sessions * sub-sessions) scan each render.
+              const parentedChildren = subSessionsByParent.byParent.get(session.name) ?? [];
+              const children = subSessionsByParent.unparented.length > 0
+                ? [...parentedChildren, ...subSessionsByParent.unparented]
+                : parentedChildren;
+              // Execution clones never render as flat peers — split them into per-run
+              // groups; ordinary sub-sessions still render flat as before.
+              const { normalSubs, cloneGroups } = splitChildren(children);
+              const isCollapsed = !expanded.has(session.name);
 
-            {/* Execution-clone groups: collapsed per-parent-run sections. Never
-                flat peers. Each group toggles independently of the main row. */}
-            {!isCollapsed && cloneGroups.map((group) => {
-              const groupKey = cloneGroupKey(session.name, group.parentRunId);
-              // Default state for clone groups is COLLAPSED. We track EXPANDED
-              // groups in a separate set so the default (no entry) reads as
-              // collapsed without seeding the shared `collapsed` set.
-              const isGroupCollapsed = !openCloneGroups.has(groupKey);
               return (
-                <div key={groupKey} class="session-tree-clone-group" role="group">
-                  <button
-                    type="button"
-                    class="session-tree-toggle session-tree-clone-group-toggle"
-                    onClick={(e) => { e.stopPropagation(); toggleCloneGroup(groupKey); }}
-                    title={isGroupCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
-                    aria-expanded={!isGroupCollapsed}
-                  >
-                    <span aria-hidden="true">{isGroupCollapsed ? '▸' : '▾'}</span>
-                    <span class="session-tree-clone-group-label">
-                      {t('session.executionGroup.title', 'Execution workers (run {{run}})', {
-                        run: group.parentRunId === 'unknown'
-                          ? t('session.executionGroup.unknownRun', 'pending')
-                          : group.parentRunId.slice(0, 8),
-                      })}
-                    </span>
-                    <span class="session-tree-clone-group-count">{group.clones.length}</span>
-                  </button>
-                  {!isGroupCollapsed && group.clones.map((sub) => renderSubNode(sub))}
+                <div key={session.name} role="treeitem" aria-expanded={!isCollapsed && children.length > 0}>
+                  {/* Main session node with collapse toggle */}
+                  <div class="session-tree-main-row">
+                    {children.length > 0 && (
+                      <button
+                        type="button"
+                        class="session-tree-toggle"
+                        onClick={(e) => { e.stopPropagation(); toggleCollapse(session.name); }}
+                        title={isCollapsed ? 'Expand' : 'Collapse'}
+                      >
+                        {isCollapsed ? '▸' : '▾'}
+                      </button>
+                    )}
+                    <SessionNode
+                      sessionKey={session.name}
+                      label={sessionLabel}
+                      agentType={session.agentType}
+                      state={session.state}
+                      isActive={isActive}
+                      isTransport={isTransport}
+                      isSub={false}
+                      unread={unread}
+                      idleFlashToken={idleFlashToken}
+                      sharedState={session.sharedState}
+                      inP2p={!!p2pSessionLabels?.has(session.name)}
+                      summary={sessionSummaries?.get(session.name)}
+                      onClick={() => onSelectSession(session.name)}
+                    />
+                    {onNewSubSession && (
+                      <button
+                        type="button"
+                        class="session-tree-add-sub-btn"
+                        onClick={(e) => { e.stopPropagation(); onSelectSession(session.name); onNewSubSession(); }}
+                        title={t('session.new_sub', 'New sub-session')}
+                      >+</button>
+                    )}
+                  </div>
+
+                  {/* Ordinary sub-session nodes (indented) — hidden when collapsed */}
+                  {!isCollapsed && normalSubs.map((sub) => renderSubNode(sub))}
+
+                  {/* Execution-clone groups: collapsed per-parent-run sections. Never
+                      flat peers. Each group toggles independently of the main row. */}
+                  {!isCollapsed && cloneGroups.map((group) => {
+                    const groupKey = cloneGroupKey(session.name, group.parentRunId);
+                    // Default state for clone groups is COLLAPSED. We track EXPANDED
+                    // groups in a separate set so the default (no entry) reads as
+                    // collapsed without seeding the shared `collapsed` set.
+                    const isGroupCollapsed = !openCloneGroups.has(groupKey);
+                    return (
+                      <div key={groupKey} class="session-tree-clone-group" role="group">
+                        <button
+                          type="button"
+                          class="session-tree-toggle session-tree-clone-group-toggle"
+                          onClick={(e) => { e.stopPropagation(); toggleCloneGroup(groupKey); }}
+                          title={isGroupCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
+                          aria-expanded={!isGroupCollapsed}
+                        >
+                          <span aria-hidden="true">{isGroupCollapsed ? '▸' : '▾'}</span>
+                          <span class="session-tree-clone-group-label">
+                            {t('session.executionGroup.title', 'Execution workers (run {{run}})', {
+                              run: group.parentRunId === 'unknown'
+                                ? t('session.executionGroup.unknownRun', 'pending')
+                                : group.parentRunId.slice(0, 8),
+                            })}
+                          </span>
+                          <span class="session-tree-clone-group-count">{group.clones.length}</span>
+                        </button>
+                        {!isGroupCollapsed && group.clones.map((sub) => renderSubNode(sub))}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}
-          </div>
+            {directSubs.length > 0 && (
+              <div class="session-tree-direct-shared" role="group" data-testid="session-tree-direct-shared">
+                <div class="session-tree-direct-shared-header">
+                  {t('share.sharedWithMe.title', 'Collaborative sub-sessions')}
+                </div>
+                {directSubs.map((sub) => renderSubNode(sub))}
+              </div>
+            )}
+          </>
         );
-      })}
+      })()}
       </div>
       {resizable && (
         <div

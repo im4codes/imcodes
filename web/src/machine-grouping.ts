@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
+import {
+  formatMachineComposerReference,
+  nfc,
+  parseMachineReferenceTag,
+} from '@shared/machine-reference.js';
 import type { MachineListItem } from './api/machines.js';
 
 /**
@@ -37,6 +42,20 @@ export function machineIsInGroup(machine: MachineListItem, group: string): boole
   return (machine.teamIds ?? []).includes(group);
 }
 
+/**
+ * Does this machine belong to the selected group view (`all`, `direct`, or a team id)?
+ *
+ * Uses the exact same ownership/direct-share semantics as `machinesInGroup` so
+ * cross-group search partitioning and badge attribution never drift from tabs.
+ */
+export function isMachineInSelectedGroup(machine: MachineListItem, group: string): boolean {
+  if (group === MACHINE_GROUP_ALL) return true;
+  if (group === MACHINE_GROUP_DIRECT) {
+    return machine.accessRole === 'owner' || (machine.teamIds ?? []).length === 0;
+  }
+  return machineIsInGroup(machine, group);
+}
+
 export function machinesInGroup(
   machines: readonly MachineListItem[],
   group: string,
@@ -44,21 +63,219 @@ export function machinesInGroup(
   if (group === MACHINE_GROUP_ALL) return [...machines];
   // "Mine and shared with me" means in no group at all, not "in some other
   // group": a machine in two groups is in neither of those places.
-  if (group === MACHINE_GROUP_DIRECT) {
-    // A machine you own stays here whatever groups it is also in. Filing your
-    // own device in a group is a sharing decision, not a decision to hide it
-    // from your own default view -- and the default view is the one people
-    // land on, so a device that vanishes from it has, as far as anyone can
-    // tell, been lost.
-    //
-    // What this arm does exclude is a machine reachable ONLY through a group:
-    // that one belongs under its group's chip, and putting it here as well
-    // would make "direct" mean nothing.
-    return machines.filter(
-      (machine) => machine.accessRole === 'owner' || (machine.teamIds ?? []).length === 0,
-    );
+  //
+  // A machine you own stays in `direct` whatever groups it is also in. Filing
+  // your own device in a group is a sharing decision, not a decision to hide it
+  // from your own default view -- and the default view is the one people land
+  // on, so a device that vanishes from it has, as far as anyone can tell,
+  // been lost. What `direct` excludes is a machine reachable ONLY through a
+  // group: that one belongs under its group's chip.
+  return machines.filter((machine) => isMachineInSelectedGroup(machine, group));
+}
+
+export interface GroupedMachineSearchResult {
+  machine: MachineListItem;
+  isOtherGroup: boolean;
+  groupLabels: string[];
+}
+
+/**
+ * Human-readable group labels for a search result that sits outside `activeGroup`.
+ * Returns `[]` when `activeGroup` is `all` or the machine already belongs to `activeGroup`.
+ */
+export function machineOtherGroupLabels(
+  machine: MachineListItem,
+  activeGroup: string,
+  directLabel: string,
+): string[] {
+  if (activeGroup === MACHINE_GROUP_ALL || isMachineInSelectedGroup(machine, activeGroup)) {
+    return [];
   }
-  return machines.filter((machine) => machineIsInGroup(machine, group));
+  const teamIds = machine.teamIds ?? [];
+  if (teamIds.length > 0) {
+    const names = teamIds.map((id, idx) => machine.teamNames?.[idx]?.trim() || id);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of names) {
+      const label = raw.trim();
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out;
+  }
+  const fallback = directLabel.trim();
+  return fallback ? [fallback] : [];
+}
+
+/**
+ * Search controlled nodes: when `query` is blank, stay strictly within
+ * `activeGroup`; when `query` is non-empty, search across ALL groups with
+ * active-group matches first followed by matches from other groups badged with
+ * `isOtherGroup: true` and readable `groupLabels`.
+ */
+export function searchMachinesAcrossGroups(
+  machines: readonly MachineListItem[],
+  activeGroup: string,
+  query: string,
+  filterFn: (list: readonly MachineListItem[], q: string) => MachineListItem[],
+  directLabel: string,
+): GroupedMachineSearchResult[] {
+  if (query.trim().length === 0) {
+    return machinesInGroup(machines, activeGroup).map((machine) => ({
+      machine,
+      isOtherGroup: false,
+      groupLabels: [],
+    }));
+  }
+  const matched = filterFn(machines, query);
+  if (activeGroup === MACHINE_GROUP_ALL || machineGroupsOf(machines).length === 0) {
+    return matched.map((machine) => ({
+      machine,
+      isOtherGroup: false,
+      groupLabels: [],
+    }));
+  }
+  const inGroup: GroupedMachineSearchResult[] = [];
+  const outOfGroup: GroupedMachineSearchResult[] = [];
+  for (const machine of matched) {
+    if (isMachineInSelectedGroup(machine, activeGroup)) {
+      inGroup.push({ machine, isOtherGroup: false, groupLabels: [] });
+    } else {
+      outOfGroup.push({
+        machine,
+        isOtherGroup: true,
+        groupLabels: machineOtherGroupLabels(machine, activeGroup, directLabel),
+      });
+    }
+  }
+  return [...inGroup, ...outOfGroup];
+}
+
+export interface MachineStatusCounts {
+  online: number;
+  offline: number;
+  all: number;
+}
+
+/** Count online, offline, and total machines within a pre-status-filtered search result set. */
+export function countScopedMachineStatuses(
+  entries: readonly GroupedMachineSearchResult[],
+): MachineStatusCounts {
+  let online = 0;
+  for (const { machine } of entries) {
+    if (machine.online) online += 1;
+  }
+  const all = entries.length;
+  return {
+    online,
+    offline: all - online,
+    all,
+  };
+}
+
+export function formatOtherGroupBadge(
+  groupLabels: readonly string[],
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string {
+  const cleaned = groupLabels.map((label) => label.trim()).filter(Boolean);
+  return cleaned.length > 0
+    ? cleaned.join(' · ')
+    : t('controlled_nodes.other_group_badge');
+}
+
+function extractEmptyIdReferenceName(afterCloseParen: string): string | null {
+  if (!afterCloseParen.startsWith('-(')) return null;
+  let depth = 1;
+  for (let i = 2; i < afterCloseParen.length; i += 1) {
+    const ch = afterCloseParen[i]!;
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return i === afterCloseParen.length - 1 ? afterCloseParen.slice(2, i).trim() : null;
+      }
+    }
+  }
+  return afterCloseParen.slice(2).trim();
+}
+
+/**
+ * Match a controlled machine against a search query, supporting NFC substring
+ * matching across core and caller-provided fields as well as copied
+ * `^^(<id>)-(<name>)` / `^^(<id>)` composer reference tags and partial `^^(` prefixes.
+ */
+export function matchesMachineQuery(
+  machine: MachineListItem,
+  query?: string,
+  extraFields?: readonly (string | null | undefined)[],
+): boolean {
+  const trimmed = nfc((query ?? '').trim());
+  if (!trimmed) return true;
+
+  const needle = trimmed.toLocaleLowerCase();
+  const nodeId = nfc(machine.nodeId ?? '').toLocaleLowerCase();
+  const refName = nfc(machine.refName ?? '').toLocaleLowerCase();
+  const displayName = nfc(machine.displayName ?? '').toLocaleLowerCase();
+  const remark = nfc(machine.remark ?? '').toLocaleLowerCase();
+
+  const matchesIdentityExact = (idLower: string): boolean => (
+    Boolean(idLower) && ((Boolean(nodeId) && nodeId === idLower) || (Boolean(refName) && refName === idLower))
+  );
+
+  // Complete composer reference token `^^(<id>)` or `^^(<id>)-(<name>)`,
+  // including balanced-parenthesis display names.
+  const parsedTag = parseMachineReferenceTag(trimmed);
+  if (parsedTag) {
+    const idNeedle = parsedTag.targetId.toLocaleLowerCase();
+    if (idNeedle) return matchesIdentityExact(idNeedle);
+    const nameNeedle = (parsedTag.name ?? '').trim().toLocaleLowerCase();
+    if (!nameNeedle) return false;
+    return displayName.includes(nameNeedle) || remark.includes(nameNeedle) || refName.includes(nameNeedle);
+  }
+
+  // Partial `^^(` prefix while typing/pasting (e.g. `^^(`, `^^(8163`, `^^(8163270574)-`,
+  // `^^(id)-(partial`) or empty-identity fallback `^^()-(<name>)`.
+  if (trimmed.startsWith('^^(')) {
+    const rest = trimmed.slice(3);
+    const closeIdx = rest.indexOf(')');
+    if (closeIdx === -1) {
+      const partialId = rest.toLocaleLowerCase();
+      if (!partialId) return Boolean(nodeId || refName);
+      return (Boolean(nodeId) && nodeId.includes(partialId))
+        || (Boolean(refName) && refName.includes(partialId));
+    }
+    const rawId = rest.slice(0, closeIdx).toLocaleLowerCase();
+    const after = rest.slice(closeIdx + 1);
+    if (!rawId) {
+      const fallbackName = extractEmptyIdReferenceName(after);
+      const nameNeedle = (fallbackName ?? '').toLocaleLowerCase();
+      if (!nameNeedle) return false;
+      return displayName.includes(nameNeedle) || remark.includes(nameNeedle) || refName.includes(nameNeedle);
+    }
+    if (after === '' || after === '-' || after.startsWith('-(')) {
+      return matchesIdentityExact(rawId);
+    }
+  }
+
+  const formattedRefs = [
+    machine.nodeId ? formatMachineComposerReference(machine.nodeId, machine.displayName) : '',
+    machine.refName ? formatMachineComposerReference(machine.refName, machine.displayName) : '',
+  ]
+    .filter(Boolean)
+    .map((ref) => nfc(ref));
+
+  const fields = [
+    nodeId,
+    refName,
+    displayName,
+    remark,
+    ...formattedRefs,
+    ...(extraFields ?? []).map((v) => nfc(v ?? '')),
+  ];
+  return fields.some((field) => field.toLocaleLowerCase().includes(needle));
 }
 
 /** One filter tab: which group, and how many machines are behind it. */
@@ -156,4 +373,26 @@ export function useRememberedMachineGroup(active = true): [string, (group: strin
     saveMachineGroup(next);
   }, []);
   return [group, setGroup];
+}
+
+const KNOWN_TEAM_API_ERROR_CODES = new Set([
+  'user_not_found',
+  'user_required',
+  'self_add_denied',
+  'group_manage_denied',
+  'desk_membership_required',
+  'group_has_machines',
+  'group_owner_required',
+  'group_name_required',
+  'group_name_too_long',
+]);
+
+/** Format group/team API errors consistently using `controlled_nodes.team_error_*` i18n keys. */
+export function formatTeamApiError(cause: unknown, t: (key: string) => string): string {
+  const rawCode = cause instanceof Error ? (cause as Error & { code?: unknown }).code : null;
+  const code = typeof rawCode === 'string' ? rawCode : null;
+  if (code && KNOWN_TEAM_API_ERROR_CODES.has(code)) {
+    return t(`controlled_nodes.team_error_${code}`);
+  }
+  return cause instanceof Error && cause.message ? cause.message : String(cause);
 }

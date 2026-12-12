@@ -172,7 +172,13 @@ vi.mock('../../src/agent/qwen-runtime-config.js', () => ({
   })),
 }));
 
-vi.mock('../../src/daemon/cc-presets.js', () => ({
+vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/daemon/cc-presets.js')>()),
+  loadPresets: vi.fn(async () => []),
+  loadPresetsWithVersion: vi.fn(async () => ({ presets: [], version: 'test-presets-v1' })),
+  savePresets: vi.fn(async () => {}),
+  savePresetsVersioned: vi.fn(async () => {}),
+  resolvePresetEnv: vi.fn(async () => ({})),
   getQwenPresetTransportConfig: vi.fn(async (presetName: string) => presetName === 'MiniMax' ? ({
     env: {
       ANTHROPIC_BASE_URL: 'https://api.minimax.io/anthropic',

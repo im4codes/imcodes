@@ -141,4 +141,94 @@ describe('native server URL list', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('recognizes all compiled locale default servers via isBuiltInDefaultServerUrl across locales and normalizes case and trailing slashes', async () => {
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', [
+      { url: 'https://cn.example.test', locales: ['zh'], label: 'CN Placeholder' },
+    ]);
+    try {
+      const {
+        DEFAULT_SERVER_URL,
+        getAllCompiledDefaultServerUrls,
+        getServerList,
+        isBuiltInDefaultServerUrl,
+        isDefaultServerUrl,
+        normalizeServerUrl,
+      } = await import('../src/native.js');
+
+      expect(getAllCompiledDefaultServerUrls()).toEqual([
+        DEFAULT_SERVER_URL,
+        'https://cn.example.test',
+      ]);
+      await expect(getServerList('zh')).resolves.toEqual([
+        DEFAULT_SERVER_URL,
+        'https://cn.example.test',
+      ]);
+      await expect(getServerList('en')).resolves.toEqual([DEFAULT_SERVER_URL]);
+
+      expect(normalizeServerUrl('https://CN.EXAMPLE.TEST/')).toBe('https://cn.example.test');
+      expect(isBuiltInDefaultServerUrl('https://cn.example.test')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://CN.EXAMPLE.TEST/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://APP.IM.CODES:443/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://custom.example.test')).toBe(false);
+
+      expect(isDefaultServerUrl('https://CN.EXAMPLE.TEST/', 'zh-CN')).toBe(true);
+      expect(isDefaultServerUrl('https://CN.EXAMPLE.TEST/', 'en')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aligns runtime recognition and exemption with all loopback HTTP rules accepted by parseLocaleDefaultServers including IPv6 [::1]', async () => {
+    const { parseLocaleDefaultServers } = await import('../../shared/locale-default-servers.js');
+    const parsedRules = parseLocaleDefaultServers(JSON.stringify([
+      { url: 'http://[::1]:8765/app', locales: ['zh'], label: 'IPv6 Loopback' },
+      { url: 'http://127.0.0.1:8766', locales: ['zh'] },
+      { url: 'http://localhost:8767/', locales: ['zh'] },
+    ]));
+    expect(parsedRules.map((r) => r.url)).toEqual([
+      'http://[::1]:8765',
+      'http://127.0.0.1:8766',
+      'http://localhost:8767',
+    ]);
+
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', parsedRules);
+    try {
+      const {
+        DEFAULT_SERVER_URL,
+        getAllCompiledDefaultServerUrls,
+        getServerList,
+        isBuiltInDefaultServerUrl,
+        isDefaultServerUrl,
+        isValidServerUrl,
+        normalizeServerUrl,
+      } = await import('../src/native.js');
+
+      expect(isValidServerUrl('http://[::1]:8765/')).toBe(true);
+      expect(isValidServerUrl('http://example.test:8765/')).toBe(false);
+      expect(normalizeServerUrl('HTTP://[::1]:8765/')).toBe('http://[::1]:8765');
+
+      expect(getAllCompiledDefaultServerUrls()).toEqual([
+        DEFAULT_SERVER_URL,
+        'http://[::1]:8765',
+        'http://127.0.0.1:8766',
+        'http://localhost:8767',
+      ]);
+      expect(isBuiltInDefaultServerUrl('http://[::1]:8765/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('http://127.0.0.1:8766/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('http://localhost:8767/')).toBe(true);
+      expect(isDefaultServerUrl('http://[::1]:8765/', 'zh-CN')).toBe(true);
+      expect(isDefaultServerUrl('http://[::1]:8765/', 'en')).toBe(false);
+
+      await expect(getServerList('zh-CN')).resolves.toEqual([
+        DEFAULT_SERVER_URL,
+        'http://[::1]:8765',
+        'http://127.0.0.1:8766',
+        'http://localhost:8767',
+      ]);
+      await expect(getServerList('en')).resolves.toEqual([DEFAULT_SERVER_URL]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -353,6 +353,74 @@ describe('onlyoffice-preload', () => {
     expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
   });
 
+  it('skips startup scheduleOnlyOfficePrewarm on mobile / native iOS while preserving on-demand prewarmOnlyOfficeComponents and desktop prewarm', async () => {
+    vi.useFakeTimers();
+    const originalCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
+    const originalUaDescriptor = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    apiMockState.fetchOnlyOfficeStatus.mockResolvedValue({
+      enabled: true,
+      publicUrl: 'https://docs.example.com/onlyoffice',
+      scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+    });
+
+    try {
+      // 1. Native Capacitor iOS skips idle startup prewarm
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+      };
+      const cancelNative = scheduleOnlyOfficePrewarm();
+      await vi.runAllTimersAsync();
+      expect(apiMockState.fetchOnlyOfficeStatus).not.toHaveBeenCalled();
+      expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(0);
+      expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+      cancelNative();
+
+      // 2. Mobile browser UA skips idle startup prewarm
+      delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+      });
+      const cancelMobileBrowser = scheduleOnlyOfficePrewarm();
+      await vi.runAllTimersAsync();
+      expect(apiMockState.fetchOnlyOfficeStatus).not.toHaveBeenCalled();
+      cancelMobileBrowser();
+
+      // 3. On-demand prewarmOnlyOfficeComponents still works on mobile when an Office document is opened
+      const onDemand = prewarmOnlyOfficeComponents();
+      await tick();
+      const script = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+      expect(script).not.toBeNull();
+      (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+      script?.onload?.(new Event('load'));
+      await onDemand;
+      expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
+      expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(1);
+
+      // 4. Desktop browser still triggers startup prewarm
+      resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+      apiMockState.fetchOnlyOfficeStatus.mockClear();
+      if (originalUaDescriptor) {
+        Object.defineProperty(navigator, 'userAgent', originalUaDescriptor);
+      } else {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 (X11; Linux x86_64)' });
+      }
+      scheduleOnlyOfficePrewarm();
+      await vi.runAllTimersAsync();
+      expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalCapacitor === undefined) {
+        delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      } else {
+        (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+      }
+      if (originalUaDescriptor) {
+        Object.defineProperty(navigator, 'userAgent', originalUaDescriptor);
+      }
+    }
+  });
+
   it('keeps lightweight bundle separation away from OfficePreview and local fallback parsers', () => {
     const preloadSource = readFileSync(resolve(__dirname, '../src/onlyoffice-preload.ts'), 'utf8');
     expect(preloadSource).not.toMatch(/from\s+['"][^'"]*(?:OfficePreview|pdfjs-dist|docx-preview|xlsx)/);

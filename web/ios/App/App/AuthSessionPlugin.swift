@@ -1,6 +1,7 @@
 import Capacitor
 import AuthenticationServices
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -24,6 +25,8 @@ public class AuthSessionPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Missing url or callbackScheme")
             return
         }
+
+        let prefersEphemeral = call.getBool("prefersEphemeral") ?? false
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
@@ -54,7 +57,7 @@ public class AuthSessionPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             session.presentationContextProvider = self
-            session.prefersEphemeralWebBrowserSession = true
+            session.prefersEphemeralWebBrowserSession = prefersEphemeral
             self.session = session
             if !session.start() {
                 self.session = nil
@@ -492,5 +495,913 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         return "application/octet-stream"
+    }
+}
+
+// MARK: - NativePasteBoundedReader (Foundation-only)
+
+protocol NativePasteMediaSource {
+    func loadPasteFileRepresentation(
+        forTypeIdentifier typeIdentifier: String,
+        completion: @escaping (URL?, Error?) -> Void
+    )
+}
+
+enum NativePasteBoundedFileResult: Equatable {
+    case data(Data)
+    case oversize
+    case failed
+}
+
+enum NativePasteMediaDecision: Equatable {
+    case loadedFile(rawByteCount: Int, data: Data)
+    case transcodeImageFile(url: URL, knownFileSize: Int?, preloadedData: Data?)
+    case oversize
+    case failed
+}
+
+enum NativePasteBoundedReader {
+    static let maxReadChunkBytes = 65_536
+
+    static func resolveKnownFileSize(at url: URL) -> Int? {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize,
+           fileSize > 0 {
+            return fileSize
+        }
+        return nil
+    }
+
+    static func readBoundedFile(
+        at url: URL,
+        knownFileSize: Int? = nil,
+        maxBytes: Int
+    ) -> NativePasteBoundedFileResult {
+        guard maxBytes > 0 else { return .oversize }
+        if let size = knownFileSize ?? resolveKnownFileSize(at: url), size > maxBytes {
+            return .oversize
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .failed
+        }
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        let limitPlusOne = maxBytes + 1
+        while buffer.count < limitPlusOne {
+            let toRead = min(Self.maxReadChunkBytes, limitPlusOne - buffer.count)
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: toRead)
+            } catch {
+                return .failed
+            }
+            guard let chunk, !chunk.isEmpty else {
+                break
+            }
+            buffer.append(chunk)
+            if buffer.count > maxBytes {
+                return .oversize
+            }
+        }
+        return buffer.isEmpty ? .failed : .data(buffer)
+    }
+
+    static func loadBoundedFilePayload(
+        from source: NativePasteMediaSource,
+        typeId: String,
+        requiresImageTranscode: Bool,
+        knownSizeOverride: Int? = nil,
+        maxBytes: Int,
+        completion: @escaping (NativePasteMediaDecision) -> Void
+    ) {
+        guard maxBytes > 0 else {
+            completion(.oversize)
+            return
+        }
+        source.loadPasteFileRepresentation(forTypeIdentifier: typeId) { fileUrl, _ in
+            guard let fileUrl else {
+                completion(.failed)
+                return
+            }
+            let knownSize = knownSizeOverride ?? Self.resolveKnownFileSize(at: fileUrl)
+            if let knownSize, knownSize > maxBytes {
+                completion(.oversize)
+                return
+            }
+            if requiresImageTranscode {
+                if let knownSize {
+                    completion(.transcodeImageFile(url: fileUrl, knownFileSize: knownSize, preloadedData: nil))
+                    return
+                }
+                switch Self.readBoundedFile(at: fileUrl, knownFileSize: nil, maxBytes: maxBytes) {
+                case .oversize:
+                    completion(.oversize)
+                case .failed:
+                    completion(.failed)
+                case .data(let boundedData):
+                    completion(.transcodeImageFile(url: fileUrl, knownFileSize: boundedData.count, preloadedData: boundedData))
+                }
+                return
+            }
+            switch Self.readBoundedFile(at: fileUrl, knownFileSize: knownSize, maxBytes: maxBytes) {
+            case .oversize:
+                completion(.oversize)
+            case .failed:
+                completion(.failed)
+            case .data(let boundedData):
+                completion(.loadedFile(rawByteCount: boundedData.count, data: boundedData))
+            }
+        }
+    }
+}
+
+// MARK: - NativePasteControlPlugin
+
+extension NSItemProvider: NativePasteMediaSource {
+    func loadPasteFileRepresentation(
+        forTypeIdentifier typeIdentifier: String,
+        completion: @escaping (URL?, Error?) -> Void
+    ) {
+        loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, err in
+            completion(url, err)
+        }
+    }
+}
+
+/// Capacitor plugin exposing a native iOS 16+ `UIPasteControl` overlay positioned over
+/// the web composer's paste button so users can paste text/media in a single tap without
+/// triggering WKWebView's secondary system "Allow Paste" prompt.
+@objc(NativePasteControlPlugin)
+public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
+    public static let maxPasteBytes = 50 * 1024 * 1024
+    public let identifier = "NativePasteControlPlugin"
+    public let jsName = "NativePasteControl"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "isSupported", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "syncOverlay", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "hideOverlay", returnType: CAPPluginReturnPromise),
+    ]
+
+    private var overlayView: UIView?
+    private var currentOwnerId: String?
+    private var stateVersion: Int = 0
+    private var lifecycleTokens: [NSObjectProtocol] = []
+
+    override public init() {
+        super.init()
+        let center = NotificationCenter.default
+        let resignToken = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.hideOverlayOnMain(ownerId: nil)
+        }
+        let bgToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.hideOverlayOnMain(ownerId: nil)
+        }
+        lifecycleTokens = [resignToken, bgToken]
+    }
+
+    deinit {
+        for token in lifecycleTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        let existingOverlay = overlayView
+        if let existingOverlay {
+            if Thread.isMainThread {
+                existingOverlay.removeFromSuperview()
+            } else {
+                DispatchQueue.main.async {
+                    existingOverlay.removeFromSuperview()
+                }
+            }
+        }
+    }
+
+    @objc func isSupported(_ call: CAPPluginCall) {
+        if #available(iOS 16.0, *) {
+            call.resolve(["supported": true])
+        } else {
+            call.resolve(["supported": false])
+        }
+    }
+
+    @objc func syncOverlay(_ call: CAPPluginCall) {
+        guard #available(iOS 16.0, *) else {
+            call.resolve(["ok": false, "supported": false])
+            return
+        }
+        let ownerId = call.getString("ownerId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !ownerId.isEmpty else {
+            call.reject("Missing ownerId")
+            return
+        }
+        let scopeEpoch = Int(call.getDouble("scopeEpoch") ?? 0)
+        let pasteSeq = Int(call.getDouble("pasteSeq") ?? 0)
+        let visible = call.getBool("visible") ?? false
+        let disabled = call.getBool("disabled") ?? false
+        let x = call.getDouble("x") ?? 0
+        let y = call.getDouble("y") ?? 0
+        let width = call.getDouble("width") ?? 0
+        let height = call.getDouble("height") ?? 0
+        let cornerRadius = call.getDouble("cornerRadius") ?? 0
+        let backgroundColor = call.getString("backgroundColor")
+        let foregroundColor = call.getString("foregroundColor")
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard visible,
+                  !disabled,
+                  x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                  width > 1, height > 1,
+                  let webView = self.bridge?.webView,
+                  webView.window != nil else {
+                self.hideOverlayOnMain(ownerId: ownerId)
+                self.resolveOverlayState(call, extra: ["ok": true, "visible": false])
+                return
+            }
+
+            let rectInWebView = CGRect(x: x, y: y, width: width, height: height)
+            guard !rectInWebView.isNull, !rectInWebView.isEmpty, webView.bounds.intersects(rectInWebView) else {
+                self.hideOverlayOnMain(ownerId: ownerId)
+                self.resolveOverlayState(call, extra: ["ok": true, "visible": false])
+                return
+            }
+
+            let hostView = webView.superview ?? webView
+            let frameInHost = webView.convert(rectInWebView, to: hostView)
+            let overlay = self.ensureOverlayView()
+            if overlay.superview !== hostView {
+                overlay.removeFromSuperview()
+                hostView.addSubview(overlay)
+            }
+
+            self.currentOwnerId = ownerId
+            overlay.ownerId = ownerId
+            overlay.scopeEpoch = scopeEpoch
+            overlay.pasteSeq = pasteSeq
+            overlay.jsDisabled = disabled
+            overlay.onPastePayload = { [weak self] payload in
+                guard let self, self.bridge != nil else { return }
+                DispatchQueue.main.async {
+                    self.notifyListeners("nativePaste", data: payload)
+                }
+            }
+            if !overlay.frame.equalTo(frameInHost) {
+                overlay.frame = frameInHost
+            }
+            overlay.updateAppearance(
+                cornerRadius: CGFloat(cornerRadius.isFinite ? max(0, cornerRadius) : 0),
+                size: frameInHost.size,
+                backgroundColor: Self.parseCssColor(backgroundColor),
+                foregroundColor: Self.parseCssColor(foregroundColor)
+            )
+            overlay.isHidden = false
+            hostView.bringSubviewToFront(overlay)
+            overlay.setNeedsLayout()
+            overlay.layoutIfNeeded()
+            self.resolveOverlayState(call, extra: [
+                "ok": true,
+                "visible": true,
+                "ownerId": ownerId,
+                "scopeEpoch": scopeEpoch,
+                "pasteSeq": pasteSeq,
+            ])
+        }
+    }
+
+    @objc func hideOverlay(_ call: CAPPluginCall) {
+        let ownerId = call.getString("ownerId")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopedOwner = (ownerId?.isEmpty == false) ? ownerId : nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hideOverlayOnMain(ownerId: scopedOwner)
+            self.resolveOverlayState(call, extra: ["ok": true])
+        }
+    }
+
+    private func resolveOverlayState(_ call: CAPPluginCall, extra: [String: Any]) {
+        stateVersion += 1
+        var payload = extra
+        payload["stateVersion"] = stateVersion
+        payload["currentOwnerId"] = currentOwnerId ?? NSNull()
+        call.resolve(payload)
+    }
+
+    private func hideOverlayOnMain(ownerId: String?) {
+        if let ownerId, let currentOwnerId, currentOwnerId != ownerId {
+            return
+        }
+        stateVersion += 1
+        currentOwnerId = nil
+        overlayView?.isHidden = true
+        if #available(iOS 16.0, *) {
+            (overlayView as? NativePasteOverlayView)?.invalidatePendingTaps()
+        }
+    }
+
+    @available(iOS 16.0, *)
+    private func ensureOverlayView() -> NativePasteOverlayView {
+        if let existing = overlayView as? NativePasteOverlayView {
+            return existing
+        }
+        let created = NativePasteOverlayView(frame: .zero)
+        overlayView = created
+        return created
+    }
+
+    private static func parseCssColor(_ raw: String?) -> UIColor? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.hasPrefix("#") {
+            let hex = String(raw.dropFirst())
+            var value: UInt64 = 0
+            guard Scanner(string: hex).scanHexInt64(&value) else { return nil }
+            switch hex.count {
+            case 3:
+                let r = CGFloat((value >> 8) & 0xF) / 15.0
+                let g = CGFloat((value >> 4) & 0xF) / 15.0
+                let b = CGFloat(value & 0xF) / 15.0
+                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+            case 6:
+                let r = CGFloat((value >> 16) & 0xFF) / 255.0
+                let g = CGFloat((value >> 8) & 0xFF) / 255.0
+                let b = CGFloat(value & 0xFF) / 255.0
+                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+            case 8:
+                let r = CGFloat((value >> 24) & 0xFF) / 255.0
+                let g = CGFloat((value >> 16) & 0xFF) / 255.0
+                let b = CGFloat((value >> 8) & 0xFF) / 255.0
+                let a = CGFloat(value & 0xFF) / 255.0
+                return UIColor(red: r, green: g, blue: b, alpha: a)
+            default:
+                return nil
+            }
+        }
+        let lower = raw.lowercased()
+        if (lower.hasPrefix("rgba(") || lower.hasPrefix("rgb(")) && lower.hasSuffix(")"),
+           let openIdx = lower.firstIndex(of: "("),
+           let closeIdx = lower.lastIndex(of: ")") {
+            let inner = lower[lower.index(after: openIdx)..<closeIdx]
+            let parts = inner
+                .replacingOccurrences(of: "/", with: ",")
+                .split(whereSeparator: { $0 == "," || $0 == " " })
+                .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard parts.count >= 3 else { return nil }
+            let r = min(max(parts[0] / 255.0, 0), 1)
+            let g = min(max(parts[1] / 255.0, 0), 1)
+            let b = min(max(parts[2] / 255.0, 0), 1)
+            let a = parts.count >= 4 ? min(max(parts[3], 0), 1) : 1.0
+            return UIColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
+        }
+        return nil
+    }
+}
+
+@available(iOS 16.0, *)
+private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate {
+    private static let supportedTypeIdentifiers: [String] = [
+        UTType.utf8PlainText.identifier,
+        UTType.plainText.identifier,
+        UTType.text.identifier,
+        UTType.url.identifier,
+        UTType.image.identifier,
+        UTType.pdf.identifier,
+        UTType.movie.identifier,
+        UTType.audio.identifier,
+    ]
+    private static let directImageTypes: [UTType] = [.png, .jpeg, .gif, .webP]
+    private static let maxImagePixels = 24_000_000
+    private static let maxImageSide: CGFloat = 4096
+    private static let pasteWorkQueue = DispatchQueue(label: "com.imcodes.native-paste-read", qos: .userInitiated)
+
+    private static let minRenderableSide: CGFloat = 36.0
+
+    var ownerId: String = ""
+    var scopeEpoch: Int = 0
+    var pasteSeq: Int = 0
+    var jsDisabled: Bool = false
+    var onPastePayload: (([String: Any]) -> Void)?
+
+    private var pasteControl: UIPasteControl?
+    private var styleSignature: String = ""
+    private var desiredCornerRadius: CGFloat = 0
+    private var desiredUseCapsule: Bool = true
+    private var emptyTapRecognizer: UITapGestureRecognizer?
+    private var latestTapGeneration: Int = 0
+
+    func invalidatePendingTaps() {
+        latestTapGeneration &+= 1
+        ownerId = ""
+        scopeEpoch = 0
+        pasteSeq = 0
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = true
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: Self.supportedTypeIdentifiers)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyFallbackTap))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        addGestureRecognizer(tap)
+        emptyTapRecognizer = tap
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateAppearance(
+        cornerRadius: CGFloat,
+        size: CGSize,
+        backgroundColor: UIColor?,
+        foregroundColor: UIColor?
+    ) {
+        let effectiveSize = (bounds.width > 0 && bounds.height > 0) ? bounds.size : size
+        let minDim = max(1, min(effectiveSize.width, effectiveSize.height))
+        let clampedRadius = cornerRadius.isFinite ? max(0, cornerRadius) : 0
+        let useCapsule = clampedRadius >= (minDim * 0.45)
+        desiredCornerRadius = clampedRadius
+        desiredUseCapsule = useCapsule
+
+        let resolvedBg = backgroundColor ?? UIColor(red: 30.0 / 255.0, green: 41.0 / 255.0, blue: 59.0 / 255.0, alpha: 1.0)
+        let resolvedFg = foregroundColor ?? UIColor(red: 203.0 / 255.0, green: 213.0 / 255.0, blue: 225.0 / 255.0, alpha: 1.0)
+        let nextSig = "\(useCapsule ? "capsule" : "fixed")|\(Self.colorSignature(resolvedBg))|\(Self.colorSignature(resolvedFg))"
+
+        if pasteControl == nil || styleSignature != nextSig {
+            pasteControl?.removeFromSuperview()
+            let config = UIPasteControl.Configuration()
+            config.displayMode = .iconOnly
+            config.cornerStyle = useCapsule ? .capsule : .medium
+            config.baseBackgroundColor = resolvedBg
+            config.baseForegroundColor = resolvedFg
+
+            let control = UIPasteControl(configuration: config)
+            control.target = self
+            addSubview(control)
+            pasteControl = control
+            styleSignature = nextSig
+        }
+        applyCornerMask()
+        layoutPasteControl()
+    }
+
+    private func applyCornerMask() {
+        let minDim = max(0, min(bounds.width, bounds.height))
+        clipsToBounds = true
+        layer.cornerRadius = desiredUseCapsule ? (minDim * 0.5) : min(desiredCornerRadius, minDim * 0.5)
+        layer.cornerCurve = desiredUseCapsule ? .circular : .continuous
+    }
+
+    private func layoutPasteControl() {
+        guard let control = pasteControl else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w >= 4, h >= 4 else {
+            control.transform = .identity
+            control.frame = bounds
+            return
+        }
+        if w >= Self.minRenderableSide && h >= Self.minRenderableSide {
+            control.transform = .identity
+            if !control.frame.equalTo(bounds) {
+                control.frame = bounds
+            }
+            return
+        }
+        // UIPasteControl .iconOnly on iOS 26.5 requires >= 34pt unscaled bounds (34.33pt intrinsic height);
+        // below that threshold pasteboardd skips icon slot rendering and paints a blank blue box.
+        let scale = min(w / Self.minRenderableSide, h / Self.minRenderableSide)
+        let ctrlW = max(Self.minRenderableSide, w / scale)
+        let ctrlH = max(Self.minRenderableSide, h / scale)
+        control.transform = .identity
+        control.bounds = CGRect(x: 0, y: 0, width: ctrlW, height: ctrlH)
+        control.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        control.transform = CGAffineTransform(scaleX: scale, y: scale)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyCornerMask()
+        layoutPasteControl()
+    }
+
+    private static func hasSupportedPasteboardContent() -> Bool {
+        let pb = UIPasteboard.general
+        guard pb.numberOfItems > 0 else { return false }
+        return pb.hasStrings
+            || pb.hasImages
+            || pb.hasURLs
+            || pb.contains(pasteboardTypes: supportedTypeIdentifiers)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === emptyTapRecognizer else { return true }
+        // Only intercept taps when the clipboard has no pasteable items (so WKWebView underneath
+        // does not trigger navigator.clipboard.read() and pop the system Paste confirmation dialog).
+        // On iOS 26.5 UIPasteControl.isEnabled may stay true on an empty clipboard, so verify via
+        // non-prompting pasteboard metadata APIs (numberOfItems / has* / contains(pasteboardTypes:)).
+        return !jsDisabled && ((pasteControl?.isEnabled == false) || !Self.hasSupportedPasteboardContent())
+    }
+
+    @objc private func handleEmptyFallbackTap() {
+        guard !jsDisabled, !isHidden, !ownerId.isEmpty else { return }
+        onPastePayload?([
+            "ownerId": ownerId,
+            "scopeEpoch": scopeEpoch,
+            "pasteSeq": pasteSeq,
+            "kind": "empty",
+        ])
+    }
+
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+        itemProviders.contains { provider in
+            Self.supportedTypeIdentifiers.contains { provider.hasItemConformingToTypeIdentifier($0) }
+        }
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        let capturedOwnerId = ownerId
+        let capturedScopeEpoch = scopeEpoch
+        let capturedPasteSeq = pasteSeq
+        guard !capturedOwnerId.isEmpty, !jsDisabled, !isHidden else { return }
+        latestTapGeneration &+= 1
+        let capturedTapGen = latestTapGeneration
+
+        let isTapValidOnMain: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !self.jsDisabled
+                && !self.isHidden
+                && self.latestTapGeneration == capturedTapGen
+                && self.ownerId == capturedOwnerId
+                && self.scopeEpoch == capturedScopeEpoch
+                && self.pasteSeq == capturedPasteSeq
+        }
+
+        let emitIfValid: ([String: Any]) -> Void = { [weak self] payload in
+            DispatchQueue.main.async {
+                guard let self, isTapValidOnMain() else { return }
+                var enriched = payload
+                enriched["ownerId"] = capturedOwnerId
+                enriched["scopeEpoch"] = capturedScopeEpoch
+                enriched["pasteSeq"] = capturedPasteSeq
+                self.onPastePayload?(enriched)
+            }
+        }
+
+        guard !itemProviders.isEmpty else {
+            emitIfValid(["kind": "empty"])
+            return
+        }
+
+        // Phase 1: check higher-priority plain text sequentially before loading any media bytes.
+        func scanTextAt(_ idx: Int) {
+            DispatchQueue.main.async {
+                guard isTapValidOnMain() else { return }
+                if idx >= itemProviders.count {
+                    scanMediaAt(0, remainingBudget: NativePasteControlPlugin.maxPasteBytes, encodedFiles: [], urlFallback: nil, hadOversize: false, hadReadFailure: false)
+                    return
+                }
+                let provider = itemProviders[idx]
+                if let textTypeId = Self.preferredPlainTextType(for: provider) {
+                    Self.loadPlainText(provider: provider, typeId: textTypeId) { text in
+                        if let text, !text.isEmpty {
+                            emitIfValid(["kind": "text", "text": text])
+                        } else {
+                            scanTextAt(idx + 1)
+                        }
+                    }
+                } else {
+                    scanTextAt(idx + 1)
+                }
+            }
+        }
+
+        // Phase 2: sequentially load media within the shared remaining byte budget (never retain >50 MiB).
+        func scanMediaAt(
+            _ idx: Int,
+            remainingBudget: Int,
+            encodedFiles: [[String: Any]],
+            urlFallback: String?,
+            hadOversize: Bool,
+            hadReadFailure: Bool
+        ) {
+            DispatchQueue.main.async {
+                guard isTapValidOnMain() else { return }
+                if idx >= itemProviders.count {
+                    if !encodedFiles.isEmpty {
+                        emitIfValid(["kind": "files", "files": encodedFiles])
+                    } else if let urlFallback, !urlFallback.isEmpty {
+                        emitIfValid(["kind": "text", "text": urlFallback])
+                    } else if hadOversize {
+                        emitIfValid(["kind": "empty", "error": "file_too_large"])
+                    } else if hadReadFailure {
+                        emitIfValid(["kind": "empty", "error": "read_failed"])
+                    } else {
+                        emitIfValid(["kind": "empty"])
+                    }
+                    return
+                }
+
+                let provider = itemProviders[idx]
+                if let mediaInfo = Self.preferredMediaType(for: provider) {
+                    guard remainingBudget > 0 else {
+                        scanMediaAt(itemProviders.count, remainingBudget: 0, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: true, hadReadFailure: hadReadFailure)
+                        return
+                    }
+                    Self.loadBoundedMediaItem(
+                        provider: provider,
+                        type: mediaInfo.utType,
+                        typeId: mediaInfo.identifier,
+                        index: idx,
+                        maxBytes: remainingBudget
+                    ) { result in
+                        switch result {
+                        case .success(let entry, let rawByteCount):
+                            var nextFiles = encodedFiles
+                            nextFiles.append(entry)
+                            let nextBudget = max(0, remainingBudget - rawByteCount)
+                            scanMediaAt(idx + 1, remainingBudget: nextBudget, encodedFiles: nextFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
+                        case .oversize:
+                            scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: true, hadReadFailure: hadReadFailure)
+                        case .failed:
+                            scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: true)
+                        }
+                    }
+                } else if urlFallback == nil && provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                    Self.loadUrlText(provider: provider) { urlStr in
+                        let nextUrl = (urlStr?.isEmpty == false) ? urlStr : nil
+                        scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: nextUrl, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
+                    }
+                } else {
+                    scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
+                }
+            }
+        }
+
+        scanTextAt(0)
+    }
+
+    private enum MediaLoadResult {
+        case success([String: Any], Int)
+        case oversize
+        case failed
+    }
+
+    private static func preferredPlainTextType(for provider: NSItemProvider) -> String? {
+        if provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
+            return UTType.utf8PlainText.identifier
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            return UTType.plainText.identifier
+        }
+        return nil
+    }
+
+    private static func preferredMediaType(for provider: NSItemProvider) -> (utType: UTType, identifier: String)? {
+        for rawId in provider.registeredTypeIdentifiers {
+            if let ut = UTType(rawId), ut.conforms(to: .image) {
+                return (ut, rawId)
+            }
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            return (.image, UTType.image.identifier)
+        }
+        for category in [UTType.pdf, UTType.movie, UTType.audio] {
+            for rawId in provider.registeredTypeIdentifiers {
+                if let ut = UTType(rawId), ut.conforms(to: category) {
+                    return (ut, rawId)
+                }
+            }
+            if provider.hasItemConformingToTypeIdentifier(category.identifier) {
+                return (category, category.identifier)
+            }
+        }
+        return nil
+    }
+
+    private static func loadPlainText(provider: NSItemProvider, typeId: String, completion: @escaping (String?) -> Void) {
+        if provider.canLoadObject(ofClass: NSString.self) {
+            provider.loadObject(ofClass: NSString.self) { obj, _ in
+                if let str = obj as? String, !str.isEmpty {
+                    completion(str)
+                    return
+                }
+                provider.loadDataRepresentation(forTypeIdentifier: typeId) { data, _ in
+                    guard let data, let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+                        completion(nil)
+                        return
+                    }
+                    completion(decoded)
+                }
+            }
+            return
+        }
+        provider.loadDataRepresentation(forTypeIdentifier: typeId) { data, _ in
+            guard let data, let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+                completion(nil)
+                return
+            }
+            completion(decoded)
+        }
+    }
+
+    private static func loadUrlText(provider: NSItemProvider, completion: @escaping (String?) -> Void) {
+        if provider.canLoadObject(ofClass: NSURL.self) {
+            provider.loadObject(ofClass: NSURL.self) { obj, _ in
+                if let url = obj as? URL, !url.isFileURL {
+                    completion(url.absoluteString)
+                    return
+                }
+                completion(nil)
+            }
+            return
+        }
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.url.identifier) { data, _ in
+            guard let data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil) ?? String(data: data, encoding: .utf8).flatMap({ URL(string: $0) }),
+                  !url.isFileURL else {
+                completion(nil)
+                return
+            }
+            completion(url.absoluteString)
+        }
+    }
+
+    private static func loadBoundedMediaItem(
+        provider: NSItemProvider,
+        type: UTType,
+        typeId: String,
+        index: Int,
+        maxBytes: Int,
+        completion: @escaping (MediaLoadResult) -> Void
+    ) {
+        let isDirectImage = Self.directImageTypes.contains(where: { type.conforms(to: $0) })
+        let requiresImageTranscode = type.conforms(to: .image) && !isDirectImage
+        NativePasteBoundedReader.loadBoundedFilePayload(
+            from: provider,
+            typeId: typeId,
+            requiresImageTranscode: requiresImageTranscode,
+            maxBytes: maxBytes
+        ) { decision in
+            switch decision {
+            case .oversize:
+                completion(.oversize)
+            case .failed:
+                completion(.failed)
+            case .transcodeImageFile(let fileUrl, _, let preloadedData):
+                let result = autoreleasepool { () -> MediaLoadResult in
+                    if let preloadedData {
+                        guard let source = CGImageSourceCreateWithData(preloadedData as CFData, nil) else {
+                            return .failed
+                        }
+                        return Self.transcodeBoundedImageSource(
+                            source,
+                            suggestedName: provider.suggestedName,
+                            index: index,
+                            maxBytes: maxBytes
+                        )
+                    }
+                    guard let source = CGImageSourceCreateWithURL(fileUrl as CFURL, nil) else {
+                        return .failed
+                    }
+                    return Self.transcodeBoundedImageSource(
+                        source,
+                        suggestedName: provider.suggestedName,
+                        index: index,
+                        maxBytes: maxBytes
+                    )
+                }
+                completion(result)
+            case .loadedFile(let rawByteCount, let boundedData):
+                let result = autoreleasepool { () -> MediaLoadResult in
+                    let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
+                    let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
+                    let name = Self.buildFileName(suggested: provider.suggestedName, ext: ext, index: index)
+                    let entry: [String: Any] = [
+                        "name": name,
+                        "mimeType": mime,
+                        "size": rawByteCount,
+                        "base64": boundedData.base64EncodedString(),
+                    ]
+                    return .success(entry, rawByteCount)
+                }
+                completion(result)
+            }
+        }
+    }
+
+    private static func transcodeBoundedImageSource(
+        _ source: CGImageSource,
+        suggestedName: String?,
+        index: Int,
+        maxBytes: Int
+    ) -> MediaLoadResult {
+        var pixelWidth = 0
+        var pixelHeight = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            pixelWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            pixelHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        }
+        let hasValidDims = pixelWidth > 0 && pixelHeight > 0
+        let totalPixels = hasValidDims ? Int64(pixelWidth) * Int64(pixelHeight) : Int64.max
+        let maxDim = max(pixelWidth, pixelHeight)
+        let cgImage: CGImage?
+        if !hasValidDims || totalPixels > Int64(Self.maxImagePixels) || maxDim > Int(Self.maxImageSide) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(Self.maxImageSide),
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let cgImage else { return .failed }
+        return Self.encodeBoundedUIImage(UIImage(cgImage: cgImage), suggestedName: suggestedName, index: index, maxBytes: maxBytes)
+    }
+
+    private static func encodeBoundedUIImage(
+        _ image: UIImage,
+        suggestedName: String?,
+        index: Int,
+        maxBytes: Int
+    ) -> MediaLoadResult {
+        let pxW = image.size.width * image.scale
+        let pxH = image.size.height * image.scale
+        var targetImage = image
+        if (pxW * pxH) > CGFloat(Self.maxImagePixels) || max(pxW, pxH) > Self.maxImageSide {
+            let scaleFactor = min(Self.maxImageSide / max(pxW, 1), Self.maxImageSide / max(pxH, 1))
+            let targetSize = CGSize(width: max(1, floor(pxW * scaleFactor)), height: max(1, floor(pxH * scaleFactor)))
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1.0
+            let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+            targetImage = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+        }
+        if let png = targetImage.pngData(), png.count <= maxBytes {
+            let name = Self.buildFileName(suggested: suggestedName, ext: "png", index: index)
+            let entry: [String: Any] = [
+                "name": name,
+                "mimeType": "image/png",
+                "size": png.count,
+                "base64": png.base64EncodedString(),
+            ]
+            return .success(entry, png.count)
+        }
+        if let jpg = targetImage.jpegData(compressionQuality: 0.9), jpg.count <= maxBytes {
+            let name = Self.buildFileName(suggested: suggestedName, ext: "jpg", index: index)
+            let entry: [String: Any] = [
+                "name": name,
+                "mimeType": "image/jpeg",
+                "size": jpg.count,
+                "base64": jpg.base64EncodedString(),
+            ]
+            return .success(entry, jpg.count)
+        }
+        return .oversize
+    }
+
+    private static func buildFileName(suggested: String?, ext: String, index: Int) -> String {
+        let cleanExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        let fallbackExt = cleanExt.isEmpty ? "bin" : cleanExt
+        if let raw = suggested?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let sanitized = raw
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: "\\", with: "-")
+                .replacingOccurrences(of: "\0", with: "")
+            if !sanitized.isEmpty {
+                let ns = sanitized as NSString
+                if ns.pathExtension.isEmpty {
+                    return "\(sanitized).\(fallbackExt)"
+                }
+                return sanitized
+            }
+        }
+        return "clipboard-\(Int(Date().timeIntervalSince1970 * 1000))-\(index + 1).\(fallbackExt)"
+    }
+
+    private static func colorSignature(_ color: UIColor) -> String {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return String(format: "%.3f,%.3f,%.3f,%.3f", r, g, b, a)
+        }
+        return color.description
     }
 }

@@ -1,6 +1,8 @@
 export const TIMELINE_SNAPSHOT_STORAGE_PREFIX = 'rcc_timeline_snapshot:';
 export const FILE_BROWSER_SNAPSHOT_KEY_PREFIX = 'rcc_fb_snapshot_v1';
 export const TERMINAL_FRAME_STORAGE_PREFIX = 'deck_frame_';
+export const MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT = 12;
+export const MAX_LOCAL_TIMELINE_SNAPSHOT_TOTAL_CHARS = 1_536 * 1024;
 /** Keep a single composer draft bounded so one paste cannot consume the tab's entire session store. */
 export const COMPOSER_DRAFT_MAX_CHARS = 64 * 1024;
 
@@ -33,18 +35,187 @@ function evictionPriority(key: string): number {
 
 function collectReclaimableStorageKeys(storage: Storage, retainKey: string): string[] {
   const keys: string[] = [];
-  for (let i = 0; i < storage.length; i += 1) {
-    const key = storage.key(i);
+  let len = 0;
+  try { len = typeof storage.length === 'number' ? storage.length : 0; } catch { return keys; }
+  if (typeof storage.key !== 'function') return keys;
+  for (let i = 0; i < len; i += 1) {
+    let key: string | null = null;
+    try { key = storage.key(i); } catch { continue; }
     if (!key || key === retainKey || !isReclaimableStorageKey(key)) continue;
     keys.push(key);
   }
   return keys.sort((left, right) => {
     const priorityDelta = evictionPriority(left) - evictionPriority(right);
     if (priorityDelta !== 0) return priorityDelta;
-    const leftSize = storage.getItem(left)?.length ?? 0;
-    const rightSize = storage.getItem(right)?.length ?? 0;
+    let leftSize = 0;
+    let rightSize = 0;
+    try { leftSize = storage.getItem(left)?.length ?? 0; } catch { leftSize = 0; }
+    try { rightSize = storage.getItem(right)?.length ?? 0; } catch { rightSize = 0; }
     return rightSize - leftSize;
   });
+}
+
+function readTimelineSnapshotTimestamp(raw: string | null): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return 0;
+    const last = parsed[parsed.length - 1] as { ts?: unknown } | null | undefined;
+    return typeof last?.ts === 'number' && Number.isFinite(last.ts) ? last.ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function collectTimelineSnapshotEvictionCandidates(
+  storage: Storage,
+  retainKey: string,
+  preferredServerId?: string,
+): Array<{ key: string; ts: number; length: number }> {
+  const candidates: Array<{ key: string; ts: number; length: number; isPreferredServer: boolean }> = [];
+  let len = 0;
+  try { len = typeof storage.length === 'number' ? storage.length : 0; } catch { return []; }
+  if (typeof storage.key !== 'function') return [];
+  const preferredPrefix = preferredServerId ? `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}${preferredServerId}:` : null;
+  for (let i = 0; i < len; i += 1) {
+    let key: string | null = null;
+    try { key = storage.key(i); } catch { continue; }
+    if (!key || key === retainKey || !key.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) continue;
+    let raw: string | null = null;
+    try { raw = storage.getItem(key); } catch { raw = null; }
+    candidates.push({
+      key,
+      ts: readTimelineSnapshotTimestamp(raw),
+      length: raw?.length ?? 0,
+      isPreferredServer: Boolean(preferredPrefix && key.startsWith(preferredPrefix)),
+    });
+  }
+  candidates.sort((left, right) => {
+    if (left.isPreferredServer !== right.isPreferredServer) {
+      return left.isPreferredServer ? 1 : -1;
+    }
+    if (left.ts !== right.ts) return left.ts - right.ts;
+    return right.length - left.length;
+  });
+  return candidates.map(({ key, ts, length }) => ({ key, ts, length }));
+}
+
+export function pruneOverflowTimelineSnapshots(
+  storage: Storage,
+  retainKey: string,
+  incomingLength: number,
+  preferredServerId?: string,
+): void {
+  let len = 0;
+  try { len = typeof storage.length === 'number' ? storage.length : 0; } catch { return; }
+  if (typeof storage.key !== 'function') return;
+  let totalCount = 0;
+  let totalOtherChars = 0;
+  let hasRetainKey = false;
+  for (let i = 0; i < len; i += 1) {
+    let key: string | null = null;
+    try { key = storage.key(i); } catch { continue; }
+    if (!key || !key.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) continue;
+    totalCount += 1;
+    if (key === retainKey) {
+      hasRetainKey = true;
+      continue;
+    }
+    try { totalOtherChars += storage.getItem(key)?.length ?? 0; } catch { /* ignore */ }
+  }
+  const effectiveCount = hasRetainKey ? totalCount : totalCount + 1;
+  const effectiveChars = totalOtherChars + incomingLength;
+  if (
+    effectiveCount <= MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT
+    && effectiveChars <= MAX_LOCAL_TIMELINE_SNAPSHOT_TOTAL_CHARS
+  ) {
+    return;
+  }
+  const candidates = collectTimelineSnapshotEvictionCandidates(storage, retainKey, preferredServerId);
+  let remainingCount = effectiveCount;
+  let remainingChars = effectiveChars;
+  for (const candidate of candidates) {
+    if (
+      remainingCount <= MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT
+      && remainingChars <= MAX_LOCAL_TIMELINE_SNAPSHOT_TOTAL_CHARS
+    ) {
+      break;
+    }
+    try {
+      storage.removeItem(candidate.key);
+      remainingCount -= 1;
+      remainingChars = Math.max(incomingLength, remainingChars - candidate.length);
+    } catch {
+      break;
+    }
+  }
+}
+
+export type CriticalStorageWriteStatus = 'ok' | 'quota' | 'error';
+
+/**
+ * Persist critical small navigation/routing keys (`rcc_session_*`, `rcc_server`,
+ * `imcodes_session_list_cache_v1`) even when `localStorage` has been saturated
+ * by per-session `rcc_timeline_snapshot:*` caches (which remain backed in IDB).
+ * Preserves the stricter non-eviction contract of `safeLocalStorageSetItem` for
+ * general keys, and distinguishes `'quota'` from `'error'` (`SecurityError`, etc.)
+ * so callers never build an in-memory fallback on non-quota failures.
+ */
+export function writeCriticalStorageItemDetailed(
+  storage: Storage,
+  key: string,
+  value: string,
+  options?: { preferredServerId?: string },
+): CriticalStorageWriteStatus {
+  try {
+    storage.setItem(key, value);
+    return 'ok';
+  } catch (error) {
+    if (!isQuotaExceededError(error)) return 'error';
+  }
+
+  for (const candidate of collectReclaimableStorageKeys(storage, key)) {
+    try {
+      storage.removeItem(candidate);
+      storage.setItem(key, value);
+      return 'ok';
+    } catch (error) {
+      if (!isQuotaExceededError(error)) return 'error';
+    }
+  }
+
+  for (const candidate of collectTimelineSnapshotEvictionCandidates(storage, key, options?.preferredServerId)) {
+    try {
+      storage.removeItem(candidate.key);
+      storage.setItem(key, value);
+      return 'ok';
+    } catch (error) {
+      if (!isQuotaExceededError(error)) return 'error';
+    }
+  }
+
+  return 'quota';
+}
+
+export function writeCriticalStorageItem(
+  storage: Storage,
+  key: string,
+  value: string,
+  options?: { preferredServerId?: string },
+): boolean {
+  return writeCriticalStorageItemDetailed(storage, key, value, options) === 'ok';
+}
+
+export function safeCriticalLocalStorageSetItem(
+  key: string,
+  value: string,
+  options?: { preferredServerId?: string },
+): boolean {
+  try {
+    return writeCriticalStorageItem(window.localStorage, key, value, options);
+  } catch {
+    return false;
+  }
 }
 
 export function safeLocalStorageSetItem(

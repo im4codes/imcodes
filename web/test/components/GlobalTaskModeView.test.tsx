@@ -8,7 +8,12 @@ import {
   type GlobalTaskServerFrame,
 } from '@shared/global-task-mode.js';
 import { configure as configureApi, configureApiKey, clearApiKey } from '../../src/api.js';
-import { clearGlobalTaskModeSessionState, GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY } from '../../src/global-task-mode-store.js';
+import {
+  clearGlobalTaskModeSessionState,
+  globalTaskModeStore,
+  GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY,
+  GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY,
+} from '../../src/global-task-mode-store.js';
 import en from '../../src/i18n/locales/en.json';
 import es from '../../src/i18n/locales/es.json';
 import ja from '../../src/i18n/locales/ja.json';
@@ -509,6 +514,43 @@ describe('GlobalTaskModeView', () => {
     });
   });
 
+  it('triggers medium haptic once on task card long-press and skips scroll move-cancel or early release', async () => {
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+
+    try {
+      await mountWithSnapshot();
+      const replyBtn = screen.getByTestId('task-mode-reply-tsk_pair_1');
+
+      // Early release before 260ms: no haptic
+      dispatchPointer(replyBtn, 'pointerdown', { clientX: 100, clientY: 100, pointerId: 10 });
+      await act(async () => { vi.advanceTimersByTime(120); });
+      dispatchPointer(replyBtn, 'pointerup', { clientX: 100, clientY: 100, pointerId: 10 });
+      await act(async () => { vi.advanceTimersByTime(200); });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Scroll movement (>12px) cancels long-press: no haptic
+      dispatchPointer(replyBtn, 'pointerdown', { clientX: 100, clientY: 100, pointerId: 11 });
+      dispatchPointer(replyBtn, 'pointermove', { clientX: 100, clientY: 124, pointerId: 11 });
+      await act(async () => { vi.advanceTimersByTime(300); });
+      dispatchPointer(replyBtn, 'pointerup', { clientX: 100, clientY: 124, pointerId: 11 });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Valid long-press >= 260ms -> medium (20ms) once; pointerup does not repeat
+      dispatchPointer(replyBtn, 'pointerdown', { clientX: 100, clientY: 100, pointerId: 12 });
+      await act(async () => { vi.advanceTimersByTime(280); });
+      expect(screen.getByTestId('mock-voice-overlay')).toBeTruthy();
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      expect(vibrate).toHaveBeenCalledWith(20);
+      dispatchPointer(replyBtn, 'pointerup', { clientX: 100, clientY: 100, pointerId: 12 });
+      expect(vibrate).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
   it('auto-reads new Brain text & status transitions in order, deduplicates, ignores muted servers & historical snapshots, and stops task-mode TTS on exit without clearing global preference', async () => {
     const { setTtsAutoReadEnabled, getTtsAutoReadEnabled } = await import('../../src/tts.js');
     setTtsAutoReadEnabled(true);
@@ -537,7 +579,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-1',
-          text: 'All unit tests passed.',
+          text: 'Build Global View: All unit tests passed.',
           ts: liveTs,
         },
       });
@@ -549,7 +591,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-1',
-          text: 'All unit tests passed.',
+          text: 'Build Global View: All unit tests passed.',
           ts: liveTs,
         },
       });
@@ -631,7 +673,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-resumed',
-          text: 'Resumed after voice stop.',
+          text: 'Build Global View: Resumed after voice stop.',
           ts: liveTs + 400,
         },
       });
@@ -665,53 +707,125 @@ describe('GlobalTaskModeView', () => {
     }
   });
 
-  it('renders a scrollable 2/3-column grid server filter menu for 24+ servers with truncation, click-outside containment, and empty state', async () => {
-    const servers = Array.from({ length: 24 }, (_, idx) => ({
+  it('lists only devices and device groups, including 28 devices and repeated conversations on one device', async () => {
+    const servers = Array.from({ length: 28 }, (_, idx) => ({
       id: `srv-${idx + 1}`,
       name: idx === 0 ? '1d5c5b1f8ce8-very-long-server-name' : `Node-${idx + 1}`,
       online: idx % 2 === 0,
+      ...(idx < 2 ? { groupId: 'grp-ops', groupName: 'Operations' } : {}),
     }));
 
     const { ws } = await mountWithSnapshot();
 
-    await act(async () => {
+    const publishSnapshot = (ts: number) => act(async () => {
       ws.simulateMessage({
         type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
-        ts: 11_000,
+        ts,
         servers,
-        brains: [],
+        brains: [
+          ...Array.from({ length: 16 }, (_, index) => ({
+            serverId: servers[0]!.id,
+            serverName: servers[0]!.name,
+            serverOnline: true,
+            sessionName: `deck_ops_${index}`,
+            projectName: 'operations',
+            label: 'Operations Task',
+            state: 'idle',
+            agentType: 'claude-code',
+          })),
+          {
+            serverId: servers[0]!.id,
+            serverName: servers[0]!.name,
+            serverOnline: true,
+            sessionName: 'deck_sub_ops_worker',
+            projectName: 'operations',
+            label: 'Operations Worker',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: servers[27]!.id,
+            serverName: servers[27]!.name,
+            serverOnline: true,
+            sessionName: 'deck_other_brain',
+            projectName: 'other',
+            label: 'Other conversation',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+        ],
         tasks: [],
         mutedServerIds: [],
       });
     });
+    await publishSnapshot(11_000);
 
     const filterBtn = screen.getByTestId('task-mode-server-filter-btn');
-    expect(filterBtn.textContent).toContain('24/24');
+    expect(filterBtn.textContent).toContain('28/28');
     fireEvent.click(filterBtn);
 
     const menu = screen.getByTestId('task-mode-server-filter-menu');
     const list = screen.getByTestId('task-mode-server-filter-list');
-    expect(menu.contains(list)).toBe(true);
-    expect(list.querySelectorAll('.global-task-server-filter-item')).toHaveLength(24);
-    const longNameEl = list.querySelector('.global-task-server-filter-name');
-    expect(longNameEl?.getAttribute('title')).toBe('1d5c5b1f8ce8-very-long-server-name');
+    const scroll = menu.querySelector('.global-task-filter-scroll');
+    expect(list.parentElement).toBe(scroll);
+    expect(list.querySelectorAll('input[type="checkbox"]')).toHaveLength(28);
+    const groups = screen.getByTestId('task-mode-group-filter-list');
+    expect(scroll?.contains(groups)).toBe(true);
+    expect(groups.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    expect(menu.querySelectorAll('input[type="checkbox"]')).toHaveLength(29);
+    expect(screen.queryByTestId('task-mode-project-filter-list')).toBeNull();
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    expect(list.querySelector('.global-task-server-filter-name')?.getAttribute('title'))
+      .toBe('1d5c5b1f8ce8-very-long-server-name (Operations)');
+
+    const expand = screen.getByTestId('task-mode-server-expand-srv-1');
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(expand);
+    expect(expand.getAttribute('aria-expanded')).toBe('true');
+    const conversations = screen.getByTestId('task-mode-server-projects-srv-1');
+    expect(conversations.parentElement).toBe(list);
+    expect(conversations.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(16);
+    expect(conversations.querySelectorAll('.global-task-server-filter-session-name')).toHaveLength(16);
+    expect(conversations.textContent).toContain('(deck_ops_0)');
+    expect(conversations.textContent).toContain('(deck_ops_15)');
+    expect(conversations.textContent).not.toContain('Operations Worker');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-28')).toBeNull();
+    expect(screen.queryByTestId('task-mode-project-toggle-srv-28-deck_other_brain')).toBeNull();
+
+    fireEvent.click(expand);
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-1')).toBeNull();
 
     // Clicking inside scrollable list does NOT trigger click-outside close
     fireEvent.pointerDown(list);
     expect(screen.queryByTestId('task-mode-server-filter-menu')).not.toBeNull();
 
-    // Toggling the 24th server updates active count & stays open
-    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-24'));
-    expect(filterBtn.textContent).toContain('23/24');
+    // Toggling the last server updates the active count and keeps the menu open.
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-28'));
+    expect(filterBtn.textContent).toContain('27/28');
+    expect(screen.queryByTestId('task-mode-server-expand-srv-28')).toBeNull();
     expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
       type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
-      mutedServerIds: ['srv-24'],
+      mutedServerIds: ['srv-28'],
     });
     expect(screen.queryByTestId('task-mode-server-filter-menu')).not.toBeNull();
 
-    // Pointer down outside closes the menu
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-28'));
+    await publishSnapshot(11_001);
+    const lastServerExpand = screen.getByTestId('task-mode-server-expand-srv-28');
+    expect(lastServerExpand.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(lastServerExpand);
+    expect((screen.getByTestId('task-mode-project-toggle-srv-28-deck_other_brain') as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(lastServerExpand);
+
+    // Reopening starts with the conversation drawers collapsed again.
+    fireEvent.click(expand);
     fireEvent.pointerDown(document.body);
     expect(screen.queryByTestId('task-mode-server-filter-menu')).toBeNull();
+    fireEvent.click(filterBtn);
+    expect(screen.getByTestId('task-mode-server-expand-srv-1').getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-1')).toBeNull();
+    fireEvent.click(filterBtn);
 
     // Empty server list renders empty placeholder without list grid collapse
     await act(async () => {
@@ -727,15 +841,36 @@ describe('GlobalTaskModeView', () => {
     fireEvent.click(filterBtn);
     expect(screen.getByTestId('task-mode-server-filter-menu').textContent).toContain('No servers');
     expect(screen.queryByTestId('task-mode-server-filter-list')).toBeNull();
+    expect(screen.queryByTestId('task-mode-group-filter-list')).toBeNull();
+  });
 
-    // CSS contract: scrollable list with touch containment, 3-col desktop / 2-col mobile grid, ellipsis truncation
-    const { readFileSync } = await import('node:fs');
-    const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
-    expect(css).toMatch(/\.global-task-server-filter-menu\s*\{[^}]*max-height:[^}]*overflow:\s*hidden;/s);
-    expect(css).toMatch(/\.global-task-server-filter-list\s*\{[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;[^}]*touch-action:\s*pan-y;[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/s);
-    expect(css).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[^}]*\.global-task-server-filter-menu\s*\{[^}]*position:\s*fixed;[^}]*left:\s*10px;[^}]*right:\s*10px;[^}]*\}\s*\.global-task-server-filter-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/s);
-    expect(css).toMatch(/\.global-task-server-filter-name\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
+  it('reads saved conversation filters in the server drawer and saves an explicit recheck', async () => {
+    const projectKey = 'srv-1\u0000deck_imcodes_brain';
+    globalTaskModeStore.setMutedServerIds(['srv-2']);
+    globalTaskModeStore.setMutedProjectKeys([projectKey]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBe(JSON.stringify([projectKey]));
+
+    const { ws } = await mountWithSnapshot();
+    expect(globalTaskModeStore.getState().mutedProjectKeys).toEqual([projectKey]);
+    expect(screen.queryByTestId('task-mode-card-tsk_pair_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_no_checklist')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect(screen.queryByTestId('task-mode-server-expand-srv-2')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-server-expand-srv-1'));
+    const checkbox = screen.getByTestId('task-mode-project-toggle-srv-1-deck_imcodes_brain') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    expect(globalTaskModeStore.getState().mutedProjectKeys).toEqual([]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBe('[]');
+    expect(globalTaskModeStore.getState().mutedServerIds).toEqual(['srv-2']);
+    expect(ws.sent.map((raw) => JSON.parse(raw))
+      .filter((frame) => frame.type === GLOBAL_TASK_MODE_MSG.SET_FILTER).at(-1)).toEqual({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: ['srv-2'],
+      mutedProjectKeys: [],
+    });
   });
 
   it('prevents body horizontal scroll, packs mobile topbar into 2 rows with dot-only sync indicator, and renders compact 2-row quick-dispatch grid with + button', async () => {
@@ -1452,6 +1587,443 @@ describe('GlobalTaskModeView', () => {
     ]);
   });
 
+  it('shows shared participant device & session tasks by default alongside pinned own servers while muting unpinned own & org_oversight servers, and allows explicit mute toggle', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+        pinnedServerIds={new Set(['srv-own-pin'])}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const nowLive = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: nowLive,
+        servers: [
+          { id: 'srv-own-pin', name: 'Own Pinned', online: true },
+          { id: 'srv-own-unpin', name: 'Own Unpinned', online: true },
+          { id: 'srv-org', name: 'Org Oversight', online: true, accessScope: 'org_oversight', shareRole: 'viewer' },
+          { id: 'srv-part', name: 'Partner Device', online: true, accessScope: 'server_share', shareRole: 'participant' },
+          {
+            id: 'srv-sess-part',
+            name: 'Partner Project Host',
+            online: true,
+            scope: 'sessions',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+            allowedBrainSessions: ['deck_part_proj'],
+            sessionRoles: { deck_part_proj: 'participant' },
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            sessionName: 'deck_own',
+            projectName: 'own',
+            label: 'OwnBrain',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Partner Device',
+            serverOnline: true,
+            sessionName: 'deck_partner_main',
+            projectName: 'partner',
+            label: 'PartnerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-sess-part',
+            serverName: 'Partner Project Host',
+            serverOnline: true,
+            sessionName: 'deck_part_proj',
+            projectName: 'part-proj',
+            label: 'SharedProjBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            projectName: 'own',
+            brainSession: 'deck_own',
+            brainLabel: 'OwnBrain',
+            taskId: 'tsk_own_pin',
+            title: 'Own pinned task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-own-unpin',
+            serverName: 'Own Unpinned',
+            serverOnline: true,
+            projectName: 'own-unpin',
+            brainSession: 'deck_own_unpin',
+            brainLabel: 'OwnUnpinnedBrain',
+            taskId: 'tsk_own_unpin',
+            title: 'Own unpinned task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-org',
+            serverName: 'Org Oversight',
+            serverOnline: true,
+            projectName: 'org',
+            brainSession: 'deck_org',
+            brainLabel: 'OrgBrain',
+            taskId: 'tsk_org_hidden',
+            title: 'Org oversight task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Partner Device',
+            serverOnline: true,
+            projectName: 'partner',
+            brainSession: 'deck_partner_main',
+            brainLabel: 'PartnerBrain',
+            taskId: 'tsk_part_device',
+            title: 'Partner device task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-sess-part',
+            serverName: 'Partner Project Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_proj',
+            brainLabel: 'SharedProjBrain',
+            taskId: 'tsk_part_sess',
+            title: 'Partner session task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    // Shared participant device & session tasks MUST be visible immediately alongside pinned own server;
+    // unpinned own & org_oversight servers MUST stay muted by default!
+    expect(screen.queryByTestId('task-mode-card-tsk_own_pin')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_device')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_sess')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_own_unpin')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_org_hidden')).toBeNull();
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)).toBeNull();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: [] },
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: ['srv-own-unpin', 'srv-org'] },
+    ]);
+
+    // Live UPSERT on shared participant server stays visible (not dropped by auto-mute)
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-part',
+          serverName: 'Partner Device',
+          serverOnline: true,
+          projectName: 'partner',
+          brainSession: 'deck_partner_main',
+          brainLabel: 'PartnerBrain',
+          taskId: 'tsk_part_live',
+          title: 'Partner live upsert task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: nowLive + 500,
+          updatedAt: nowLive + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'server_share',
+          shareRole: 'participant',
+        },
+      });
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_part_live')).not.toBeNull();
+
+    // Server filter shows shared participant servers checked by default, and manual mute hides + persists
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect((screen.getByTestId('task-mode-server-toggle-srv-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-sess-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-own-unpin') as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-part'));
+    expect(screen.queryByTestId('task-mode-card-tsk_part_device')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_live')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual([
+      'srv-own-unpin',
+      'srv-org',
+      'srv-part',
+    ]);
+  });
+
+  it('shows full org_oversight overlaid with participant or viewer session shares by default while muting pure org_oversight and keeping sibling projects read-only (P0-1)', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+        pinnedServerIds={new Set(['srv-own-pin'])}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const nowLive = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: nowLive,
+        servers: [
+          { id: 'srv-own-pin', name: 'Own Pinned', online: true },
+          { id: 'srv-org-pure', name: 'Pure Org Oversight', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+          {
+            id: 'srv-org-mixed-part',
+            name: 'Mixed Org + Part',
+            online: true,
+            scope: 'full',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasDirectShare: true,
+            sessionRoles: { deck_shared_part: 'participant' },
+          },
+          {
+            id: 'srv-org-mixed-view',
+            name: 'Mixed Org + Viewer',
+            online: true,
+            scope: 'full',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasDirectShare: true,
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            sessionName: 'deck_own',
+            projectName: 'own',
+            label: 'OwnBrain',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            sessionName: 'deck_shared_part',
+            projectName: 'shared-part',
+            label: 'SharedPartBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            sessionName: 'deck_sibling_view',
+            projectName: 'sibling-view',
+            label: 'SiblingViewerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-view',
+            serverName: 'Mixed Org + Viewer',
+            serverOnline: true,
+            sessionName: 'deck_shared_view',
+            projectName: 'shared-view',
+            label: 'SharedViewerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-org-pure',
+            serverName: 'Pure Org Oversight',
+            serverOnline: true,
+            projectName: 'org-pure',
+            brainSession: 'deck_org_pure',
+            brainLabel: 'PureOrgBrain',
+            taskId: 'tsk_org_pure',
+            title: 'Pure org hidden task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            projectName: 'shared-part',
+            brainSession: 'deck_shared_part',
+            brainLabel: 'SharedPartBrain',
+            taskId: 'tsk_mixed_part',
+            title: 'Mixed org participant task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            projectName: 'sibling-view',
+            brainSession: 'deck_sibling_view',
+            brainLabel: 'SiblingViewerBrain',
+            taskId: 'tsk_mixed_sibling',
+            title: 'Mixed org sibling viewer task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-view',
+            serverName: 'Mixed Org + Viewer',
+            serverOnline: true,
+            projectName: 'shared-view',
+            brainSession: 'deck_shared_view',
+            brainLabel: 'SharedViewerBrain',
+            taskId: 'tsk_mixed_view',
+            title: 'Mixed org equal viewer task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+      });
+    });
+
+    // Pure org_oversight stays muted; mixed org+session_share (participant AND equal-level viewer) are shown and NOT in SET_FILTER
+    expect(screen.queryByTestId('task-mode-card-tsk_org_pure')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_part')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_sibling')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_view')).not.toBeNull();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: [] },
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: ['srv-org-pure'] },
+    ]);
+
+    // Sibling project on the mixed server MUST remain read-only viewer (no Reply action), while shared project allows Reply
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_part')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_sibling')).toBeNull();
+    expect(screen.queryByTestId('task-mode-viewer-tsk_mixed_sibling')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_view')).toBeNull();
+    expect(screen.queryByTestId('task-mode-viewer-tsk_mixed_view')).not.toBeNull();
+
+    // Explicit mute toggle still hides the mixed server and persists to localStorage
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-mixed-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-mixed-view') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-pure') as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-org-mixed-part'));
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_part')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_sibling')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_view')).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual([
+      'srv-org-pure',
+      'srv-org-mixed-part',
+    ]);
+  });
+
   it('clamps verbose card text with full hover titles when collapsed and expands cleanly on click', async () => {
     const longTitle = 'A very long task title that should clamp to one line when collapsed and expand on click';
     const longSummary = 'Very verbose live summary detailing multiple steps that must stay one line until expanded';
@@ -1491,7 +2063,7 @@ describe('GlobalTaskModeView', () => {
             serverName: 'extremely-long-server-hostname-01',
             serverOnline: true,
             projectName: 'imcodes',
-            brainSession: 'deck_very_long_brain_session_name',
+            brainSession: 'deck_no_check_brain',
             brainLabel: 'Extremely Long Brain Label Name',
             taskId: 'tsk_no_check',
             title: 'No checklist task',
@@ -2328,6 +2900,23 @@ describe('GlobalTaskModeView', () => {
 
     await mountWithSnapshot();
     const card = screen.getByTestId('task-mode-card-tsk_pair_1');
+    expect(card.getAttribute('data-task-card-swipeable')).toBe('true');
+
+    // Right-edge touches inside .global-task-mode-overlay yield to Task Mode exit instead of dragging card cancel
+    const overlayHost = card.parentElement!;
+    overlayHost.classList.add('global-task-mode-overlay');
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true, writable: true });
+    try {
+      fireEvent.touchStart(card, { touches: [{ clientX: 360, clientY: 200 }] });
+      fireEvent.touchMove(card, { touches: [{ clientX: 250, clientY: 202 }] });
+      fireEvent.touchEnd(card);
+      expect(screen.queryByTestId('task-mode-swipe-cancel-tsk_pair_1')).toBeNull();
+      expect(screen.queryByTestId('task-pair-close-confirm-dialog')).toBeNull();
+    } finally {
+      overlayHost.classList.remove('global-task-mode-overlay');
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true, writable: true });
+    }
 
     // 1. Vertical scroll gesture (dy > dx) must never trigger swipe cancel or modal
     fireEvent.touchStart(card, { touches: [{ clientX: 200, clientY: 200 }] });
@@ -2928,7 +3517,8 @@ describe('GlobalTaskModeView', () => {
 
   it('enlarges desktop active cards via @media (min-width: 721px), exposes running-only metadata without duplication on expand, and keeps mobile <= 720px unchanged', async () => {
     const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
-    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    const onJumpToSession = vi.fn();
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={onJumpToSession} />);
     await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
     const ws = MockWebSocket.instances[0]!;
     const now = Date.now();
@@ -2999,7 +3589,7 @@ describe('GlobalTaskModeView', () => {
     expect(finishedGrid?.className).toContain('is-finished-grid');
     expect(screen.queryByTestId('task-mode-running-meta-tsk_term_compact')).toBeNull();
 
-    // Active running card surfaces executor, auditor, project (!= brainLabel), relative time, and flag chips before expand
+    // Active running card surfaces executor, auditor, project (!= brainLabel), relative time, inline action buttons, and flag chips before expand
     const runningMeta = screen.getByTestId('task-mode-running-meta-tsk_run_dense');
     expect(runningMeta.textContent).toContain('Executor: CxExec');
     expect(runningMeta.textContent).toContain('Auditor: SolAud');
@@ -3008,12 +3598,42 @@ describe('GlobalTaskModeView', () => {
     expect(runningMeta.textContent).toMatch(/\d{1,2}:\d{2}/);
     expect(screen.queryByTestId('task-mode-details-tsk_run_dense')).toBeNull();
 
-    // Clicking active card expands full details and hides running-meta strip so rows/flags are never duplicated
+    const runningBar = runningMeta.querySelector('.global-task-desktop-running-bar');
+    expect(runningBar).not.toBeNull();
+    expect(runningBar?.querySelector('.global-task-desktop-running-row')).not.toBeNull();
+    const runningBriefBtn = screen.getByTestId('task-mode-running-brief-tsk_run_dense');
+    const runningJumpBtn = screen.getByTestId('task-mode-running-jump-tsk_run_dense');
+    expect(runningBriefBtn.closest('.global-task-desktop-running-actions')?.parentElement).toBe(runningBar);
+    expect(runningJumpBtn.closest('.global-task-desktop-running-actions')?.parentElement).toBe(runningBar);
+    expect(runningBriefBtn.className).toContain('is-compact');
+    expect(runningJumpBtn.className).toContain('is-compact');
+    expect(screen.queryByTestId('task-mode-running-brief-tsk_term_compact')).toBeNull();
+    expect(screen.queryByTestId('task-mode-running-jump-tsk_term_compact')).toBeNull();
+
+    // Clicking desktop inline buttons opens brief modal or jumps to session without expanding the card
+    fireEvent.click(runningBriefBtn);
+    expect(screen.getByTestId('global-task-brief-hud')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-details-tsk_run_dense')).toBeNull();
+    fireEvent.click(screen.getByTestId('global-task-brief-hud-close'));
+    expect(screen.queryByTestId('global-task-brief-hud')).toBeNull();
+
+    fireEvent.click(runningJumpBtn);
+    expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_cd_brain', {
+      taskId: 'tsk_run_dense',
+      title: 'Unwrapped very long desktop active task title that must remain completely readable without truncation',
+      status: 'working',
+    });
+    expect(screen.queryByTestId('task-mode-details-tsk_run_dense')).toBeNull();
+
+    // Clicking active card expands full details and hides running-meta strip so rows/actions/flags are never duplicated
     fireEvent.click(screen.getByTestId('task-mode-card-tsk_run_dense'));
     expect(screen.queryByTestId('task-mode-running-meta-tsk_run_dense')).toBeNull();
+    expect(screen.queryByTestId('task-mode-running-brief-tsk_run_dense')).toBeNull();
+    expect(screen.queryByTestId('task-mode-running-jump-tsk_run_dense')).toBeNull();
     const details = screen.getByTestId('task-mode-details-tsk_run_dense');
     expect(details.textContent).toContain('Executor: CxExec');
     expect(details.textContent).toContain('Auditor: SolAud');
+    expect(screen.getByTestId('task-mode-detail-brief-tsk_run_dense')).toBeTruthy();
     expect(screen.getByTestId('task-mode-jump-tsk_run_dense')).toBeTruthy();
 
     // CSS contract: desktop overrides strictly scoped to @media (min-width: 721px), mobile @media (max-width: 720px) unchanged
@@ -3033,5 +3653,1695 @@ describe('GlobalTaskModeView', () => {
     expect(desktopBlock).toMatch(/\.global-task-card:not\(\.is-terminal\)\s+\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*3;/s);
     expect(desktopBlock).toMatch(/\.global-task-card:not\(\.is-terminal\)\s+\.global-task-brain-preview-text\s*\{[^}]*-webkit-line-clamp:\s*3;/s);
     expect(desktopBlock).toMatch(/\.global-task-desktop-running-meta\s*\{[^}]*display:\s*flex;/s);
+    expect(desktopBlock).toMatch(/\.global-task-desktop-running-bar\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*justify-content:\s*space-between;/s);
+    expect(desktopBlock).toMatch(/\.global-task-desktop-running-actions\s*\{[^}]*display:\s*inline-flex;/s);
+    expect(desktopBlock).toMatch(/\.global-task-card\s+\.global-task-brief-detail-btn\.is-compact,\s*\.global-task-card\s+\.global-task-jump-btn\.is-compact\s*\{[^}]*white-space:\s*nowrap;/s);
+  });
+
+  it('displays waiting_dependencies and paused status badges along with resolved upstream dependency titles and notes', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_up_live',
+            title: 'Live Upstream Feature',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 120_000,
+            updatedAt: now - 10_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_waiting_dep',
+            title: 'Dependent Release Task',
+            status: 'queued',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              dependsOn: ['tsk_up_live', 'tsk_up_archived'],
+              dependencyTitles: {
+                tsk_up_live: 'Stale Upstream Placeholder',
+                tsk_up_archived: 'Archived Upstream Migration',
+              },
+              note: 'Runs after upstream merge',
+            },
+            createdAt: now - 110_000,
+            updatedAt: now - 8_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_manual_pause',
+            title: 'Manually Paused Task',
+            status: 'paused',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+              note: 'Awaiting maintenance slot',
+            },
+            createdAt: now - 100_000,
+            updatedAt: now - 5_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_plain_queued',
+            title: 'Plain Queued Task',
+            status: 'queued',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 90_000,
+            updatedAt: now - 4_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    const waitingCard = screen.getByTestId('task-mode-card-tsk_waiting_dep');
+    expect(waitingCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(waitingCard.querySelector('.global-task-status-badge')?.className).toContain('is-queued');
+    const depMeta = screen.getByTestId('task-mode-scheduling-tsk_waiting_dep');
+    // Prefers live upstream task title from state.tasks and falls back to dependencyTitles for archived upstream
+    expect(depMeta.textContent).toContain('Waiting for: Live Upstream Feature, Archived Upstream Migration');
+    expect(depMeta.textContent).toContain('Runs after upstream merge');
+
+    const pausedCard = screen.getByTestId('task-mode-card-tsk_manual_pause');
+    expect(pausedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(screen.getByTestId('task-mode-scheduling-tsk_manual_pause').textContent).toContain('Awaiting maintenance slot');
+
+    const plainQueuedCard = screen.getByTestId('task-mode-card-tsk_plain_queued');
+    expect(plainQueuedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Queued');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_plain_queued')).toBeNull();
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_up_live')).toBeNull();
+
+    // When dependency task is resumed into working, waiting metadata is removed cleanly
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_waiting_dep',
+          title: 'Dependent Release Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 110_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    const resumedCard = screen.getByTestId('task-mode-card-tsk_waiting_dep');
+    expect(resumedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_waiting_dep')).toBeNull();
+  });
+
+  it('shows pause/dependency state on non-queued working/in_audit cards and marks completed dependencies step-by-step without treating passed/cancelled as done', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-1', name: 'M3-Mac', online: true },
+          { id: 'srv-2', name: 'Linux-GPU', online: true },
+        ],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-2',
+            serverName: 'Linux-GPU',
+            serverOnline: true,
+            projectName: 'other',
+            brainSession: 'deck_gpu_brain',
+            brainLabel: 'GPU Brain',
+            // Same taskId on another server is done, must NOT affect srv-1 dependency status
+            taskId: 'tsk_dep_a',
+            title: 'Other server done task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 150_000,
+            updatedAt: now - 20_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_a',
+            title: 'Upstream Auth Fix',
+            status: 'passed',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 140_000,
+            updatedAt: now - 10_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_b',
+            title: 'Upstream DB Migration',
+            status: 'cancelled',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 130_000,
+            updatedAt: now - 9_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_working_paused_card',
+            title: 'Working pair manually paused',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+              note: 'Pause active work cleanly',
+            },
+            createdAt: now - 120_000,
+            updatedAt: now - 8_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_two_deps_child',
+            title: 'Downstream Integration Task',
+            status: 'in_audit',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              dependsOn: ['tsk_dep_a', 'tsk_dep_b'],
+              dependencyTitles: {
+                tsk_dep_a: 'Fallback A',
+                tsk_dep_b: 'Fallback B',
+              },
+            },
+            createdAt: now - 110_000,
+            updatedAt: now - 7_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    // `working` pair with manual pause displays Paused badge (and queued tone) + note
+    const workingPausedCard = screen.getByTestId('task-mode-card-tsk_working_paused_card');
+    expect(workingPausedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(workingPausedCard.querySelector('.global-task-status-badge')?.className).toContain('is-queued');
+    expect(screen.getByTestId('task-mode-scheduling-tsk_working_paused_card').textContent).toContain('Pause active work cleanly');
+
+    // `in_audit` pair with two non-done dependencies (`passed` and `cancelled`) still waits for BOTH
+    const childCard = screen.getByTestId('task-mode-card-tsk_two_deps_child');
+    expect(childCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_two_deps_child').textContent).toBe('Waiting for: Upstream Auth Fix, Upstream DB Migration');
+    expect(screen.queryByTestId('task-mode-scheduling-done-tsk_two_deps_child')).toBeNull();
+
+    // First dependency transitions to `done` while second remains `in_audit` -> distinguishes Done vs Waiting
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_a',
+          title: 'Upstream Auth Fix',
+          status: 'done',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          createdAt: now - 140_000,
+          updatedAt: now - 2_000,
+          isTerminal: true,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_b',
+          title: 'Upstream DB Migration',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 130_000,
+          updatedAt: now - 2_000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_two_deps_child').textContent).toBe('Waiting for: Upstream DB Migration');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_two_deps_child').textContent).toBe('✓ Upstream Auth Fix (Done)');
+
+    // Second dependency also transitions to `done` while downstream task resumes with cleared scheduling
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_b',
+          title: 'Upstream DB Migration',
+          status: 'done',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 130_000,
+          updatedAt: now - 1_000,
+          isTerminal: true,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_working_paused_card',
+          title: 'Working pair manually paused',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 120_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_two_deps_child',
+          title: 'Downstream Integration Task',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 110_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-card-tsk_working_paused_card').querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_working_paused_card')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_two_deps_child').querySelector('.global-task-status-badge')?.textContent).toBe('In audit');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_two_deps_child')).toBeNull();
+  });
+
+  it('shows Paused/Waiting for dependencies ahead of blocked/needs_input flags while keeping flag chips, and keeps aged-out done deps marked Done via completedDepIds fallback', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_paused_blocked_no_note',
+            title: 'Manually paused task with blocked flag and no note',
+            status: 'working',
+            flags: ['blocked'],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+            },
+            createdAt: now - 100_000,
+            updatedAt: now - 5_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_needs_input',
+            title: 'Dependency wait with needs_input flag and aged-out done dep',
+            status: 'queued',
+            flags: ['needs_input'],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              // tsk_aged_done_a is NOT in snapshot.tasks (expired past 2d/50-row terminal window), only in completedDepIds + dependencyTitles
+              dependsOn: ['tsk_aged_done_a', 'tsk_still_waiting_b'],
+              completedDepIds: ['tsk_aged_done_a'],
+              dependencyTitles: {
+                tsk_aged_done_a: 'Aged Done Upstream A',
+                tsk_still_waiting_b: 'Still Running Upstream B',
+              },
+            },
+            createdAt: now - 90_000,
+            updatedAt: now - 4_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_still_waiting_b',
+            title: 'Still Running Upstream B',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 85_000,
+            updatedAt: now - 3_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_plain_blocked',
+            title: 'Unpaused blocked task keeps Blocked badge',
+            status: 'working',
+            flags: ['blocked'],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 80_000,
+            updatedAt: now - 2_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+        ],
+      });
+    });
+
+    // manual=true + flags=['blocked'] + no note -> Paused badge + independent Blocked flag chip
+    const pausedBlockedCard = screen.getByTestId('task-mode-card-tsk_paused_blocked_no_note');
+    expect(pausedBlockedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(screen.getByTestId('task-mode-running-meta-tsk_paused_blocked_no_note').textContent).toContain('Blocked');
+
+    // dependsOn + needs_input -> Waiting for dependencies badge + Needs input chip + aged-out done A stays Done while B waits
+    const depNeedsInputCard = screen.getByTestId('task-mode-card-tsk_dep_needs_input');
+    expect(depNeedsInputCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(screen.getByTestId('task-mode-running-meta-tsk_dep_needs_input').textContent).toContain('Needs input');
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_dep_needs_input').textContent).toBe('Waiting for: Still Running Upstream B');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_dep_needs_input').textContent).toBe('✓ Aged Done Upstream A (Done)');
+
+    // No scheduling -> blocked flag priority preserved
+    const plainBlockedCard = screen.getByTestId('task-mode-card-tsk_plain_blocked');
+    expect(plainBlockedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Blocked');
+
+    // Continuous sequence: normal UPSERT on child (title/checklist update from compatible daemon after server enrichment)
+    // preserves aged-out done A and still-waiting B, then final RESUME UPSERT clears scheduling cleanly
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_needs_input',
+          title: 'Dependency wait with updated title & checklist',
+          status: 'queued',
+          flags: ['needs_input'],
+          round: 0,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_aged_done_a', 'tsk_still_waiting_b'],
+            completedDepIds: ['tsk_aged_done_a'],
+            dependencyTitles: {
+              tsk_aged_done_a: 'Aged Done Upstream A',
+              tsk_still_waiting_b: 'Still Running Upstream B',
+            },
+          },
+          createdAt: now - 90_000,
+          updatedAt: now - 1_000,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      });
+    });
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_dep_needs_input').textContent).toBe('Waiting for: Still Running Upstream B');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_dep_needs_input').textContent).toBe('✓ Aged Done Upstream A (Done)');
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_needs_input',
+          title: 'Dependency wait with updated title & checklist',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+          createdAt: now - 90_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    expect(screen.getByTestId('task-mode-card-tsk_dep_needs_input').querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_dep_needs_input')).toBeNull();
+  });
+
+  it('renders a named virtual parent, nested groups and mixed subtree checkboxes', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: Date.now(),
+        servers: [
+          { id: 'srv-a', name: 'Alpha', online: true, groupId: 'mid', groupName: 'Middle', parentGroupId: 'root', parentGroupName: 'Root Group' },
+          { id: 'srv-b', name: 'Beta', online: true, groupId: 'leaf', groupName: 'Leaf', parentGroupId: 'mid' },
+          { id: 'srv-c', name: 'Gamma', online: true, groupId: 'deep', groupName: 'Deep', parentGroupId: 'leaf' },
+          { id: 'srv-cycle-a', name: 'Other A', online: true, groupId: 'cycle-a', parentGroupId: 'cycle-b' },
+          { id: 'srv-cycle-b', name: 'Other B', online: true, groupId: 'cycle-b', parentGroupId: 'cycle-a' },
+          { id: 'srv-self', name: 'Other C', online: true, groupId: 'self', parentGroupId: 'self' },
+        ],
+        brains: [],
+        tasks: [],
+        mutedServerIds: [],
+      });
+    });
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    const list = screen.getByTestId('task-mode-group-filter-list');
+    expect(list.classList.contains('global-task-group-tree')).toBe(true);
+    const groupToggle = (id: string) => screen.getByTestId(`task-mode-group-toggle-${id}`) as HTMLInputElement;
+    const root = groupToggle('root');
+    const leaf = groupToggle('leaf');
+    const deep = groupToggle('deep');
+    expect(root.closest('label')?.textContent).toContain('Root Group');
+    expect(list.textContent).toContain('3/3');
+    expect(root.closest('label')?.style.paddingInlineStart).toBe('6px');
+    expect(leaf.closest('label')?.style.paddingInlineStart).toBe('30px');
+    expect(deep.closest('label')?.style.paddingInlineStart).toBe('42px');
+    for (const id of ['cycle-a', 'cycle-b', 'self']) {
+      expect(groupToggle(id).closest('label')?.style.paddingInlineStart).toBe('6px');
+    }
+
+    fireEvent.click(deep);
+    expect(root.checked).toBe(false);
+    expect(root.indeterminate).toBe(true);
+    expect(root.closest('label')?.textContent).toContain('2/3');
+    expect(leaf.indeterminate).toBe(true);
+    fireEvent.click(root);
+    expect(root.checked).toBe(true);
+    expect(root.indeterminate).toBe(false);
+    expect(deep.checked).toBe(true);
+    fireEvent.click(root);
+    expect(root.closest('label')?.textContent).toContain('0/3');
+    expect(root.indeterminate).toBe(false);
+    expect(deep.checked).toBe(false);
+    expect(groupToggle('cycle-a').checked).toBe(true);
+  });
+
+  it('renders device and group filters with optional conversation drawers and enforces shared roles', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const onJumpToSession = vi.fn();
+
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={onJumpToSession}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+    });
+
+    const now = Date.now();
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-view',
+            name: 'Oversight Node',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            id: 'srv-part',
+            name: 'Shared Project Host',
+            online: true,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            sessionName: 'deck_ops_brain',
+            projectName: 'ops-repo',
+            label: 'Ops Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Shared Project Host',
+            serverOnline: true,
+            sessionName: 'deck_proj_part_brain',
+            projectName: 'shared-app',
+            label: 'Shared App Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            projectName: 'ops-repo',
+            brainSession: 'deck_ops_brain',
+            brainLabel: 'Ops Brain',
+            taskId: 'tsk_viewer_1',
+            title: 'Read-only oversight task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 10_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Shared Project Host',
+            serverOnline: true,
+            projectName: 'shared-app',
+            brainSession: 'deck_proj_part_brain',
+            brainLabel: 'Shared App Brain',
+            taskId: 'tsk_part_1',
+            title: 'Participant shared task',
+            status: 'passed',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            createdAt: now - 20_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        mutedServerIds: [],
+      });
+    });
+
+    // Viewer card shows scope/group + Read-only chip and NEVER renders reply button
+    expect(screen.getByTestId('task-mode-share-scope-tsk_viewer_1').textContent).toBe('Ops Dept');
+    expect(screen.getByTestId('task-mode-viewer-tsk_viewer_1').textContent).toBe('Read-only');
+    expect(screen.queryByTestId('task-mode-reply-tsk_viewer_1')).toBeNull();
+
+    // Participant card shows shared project badge AND allows Reply, while withholding Close/Cancel in context menu
+    expect(screen.getByTestId('task-mode-share-scope-tsk_part_1').textContent).toBe('Shared project');
+    expect(screen.getByTestId('task-mode-reply-tsk_part_1')).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_viewer_1'), { clientX: 50, clientY: 50 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_viewer_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-reply-tsk_viewer_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-brief-tsk_viewer_1')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-ctx-open-tsk_viewer_1')).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_part_1'), { clientX: 60, clientY: 60 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_part_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-done-tsk_part_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_part_1')).toBeTruthy();
+
+    // The participant's conversation is selectable only after expanding its device.
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect(screen.getByTestId('task-mode-group-toggle-grp-ops')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-group-filter-list').classList.contains('global-task-group-tree')).toBe(false);
+    expect(screen.queryByTestId('task-mode-project-filter-list')).toBeNull();
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-server-expand-srv-part'));
+    const projToggle = screen.getByTestId('task-mode-project-toggle-srv-part-deck_proj_part_brain') as HTMLInputElement;
+    expect(projToggle.checked).toBe(true);
+    fireEvent.click(projToggle);
+    expect(projToggle.checked).toBe(false);
+    expect(screen.queryByTestId('task-mode-card-tsk_part_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_viewer_1')).toBeTruthy();
+
+    fireEvent.click(projToggle);
+    expect(screen.getByTestId('task-mode-card-tsk_part_1')).toBeTruthy();
+
+    // Muting the viewer's device sends a server filter without changing participant permissions.
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-view'));
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: ['srv-view'],
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_viewer_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-server-expand-srv-view')).toBeNull();
+    expect(screen.getByTestId('task-mode-reply-tsk_part_1')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-view'));
+
+    // Pure viewer-only state hides + Add / Dispatch button completely
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 1000,
+        servers: [
+          {
+            id: 'srv-view',
+            name: 'Oversight Node',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            sessionName: 'deck_ops_brain',
+            projectName: 'ops-repo',
+            label: 'Ops Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+        ],
+        tasks: [],
+        mutedServerIds: [],
+      });
+    });
+    expect(screen.queryByTestId('task-mode-add-brain-btn')).toBeNull();
+  });
+
+  it('keeps viewer servers selectable when a session override grants participant, closes open composer/voice/modal on live downgrade, preserves waiting badge on hidden deps, and renders server stats when projects are muted (P0-1/3/4/5)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    fetchSpy.mockClear();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-mixed',
+            name: 'Mixed Share Host',
+            online: true,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_part_brain',
+            projectName: 'part-proj',
+            label: 'Participant Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_view_brain',
+            projectName: 'view-proj',
+            label: 'Viewer Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_live',
+            title: 'Waiting hidden dep task',
+            status: 'queued',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            scheduling: { hiddenDependencyCount: 1 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_done',
+            title: 'Done part task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 20_000,
+            updatedAt: now - 2_000,
+            isTerminal: true,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        stats: {
+          h24: { completedCount: 3, avgDurationMs: 60_000 },
+          h48: { completedCount: 3, avgDurationMs: 60_000 },
+          w1: { completedCount: 3, avgDurationMs: 60_000 },
+          m1: { completedCount: 12, avgDurationMs: 60_000 },
+        },
+      });
+    });
+
+    // P0-1: Task with hiddenDependencyCount renders waiting badge without exposing hidden upstream titles/IDs
+    const waitCard = screen.getByTestId('task-mode-card-tsk_part_live');
+    expect(waitCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+
+    // P0-5: Muting viewer project sends mutedProjectKeys via WS SET_FILTER while keeping server-backed stats intact
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    const expand = screen.getByTestId('task-mode-server-expand-srv-mixed');
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    fireEvent.click(expand);
+    const viewerToggle = screen.getByTestId('task-mode-project-toggle-srv-mixed-deck_view_brain');
+    expect(viewerToggle.closest('label')?.textContent).toContain('Read-only');
+    fireEvent.click(viewerToggle);
+    const lastSetFilter = ws.sent
+      .map((raw) => JSON.parse(raw) as { type: string; mutedProjectKeys?: string[] })
+      .reverse()
+      .find((msg) => msg.type === GLOBAL_TASK_MODE_MSG.SET_FILTER);
+    expect(lastSetFilter).toMatchObject({ mutedServerIds: [], mutedProjectKeys: ['srv-mixed\u0000deck_view_brain'] });
+    expect(screen.getByTestId('task-mode-stat-h24').textContent).toContain('3');
+    expect(screen.getByTestId('task-mode-stat-m1').textContent).toContain('12');
+    fireEvent.click(expand);
+    expect(screen.queryByTestId('task-mode-server-projects-srv-mixed')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+
+    // P0-3: Server with serverRole=viewer but participant Brain stays selectable in Add/Dispatch modal, exposing ONLY deck_part_brain
+    fireEvent.click(screen.getByTestId('task-mode-add-brain-btn'));
+    const serverSelect = screen.getByTestId('task-mode-add-server-select') as HTMLSelectElement;
+    expect([...serverSelect.options].map((o) => o.value)).toEqual(['srv-mixed']);
+    const sessionSelect = screen.getByTestId('task-mode-add-brain-select') as HTMLSelectElement;
+    expect([...sessionSelect.options].map((o) => o.value)).toEqual(['deck_part_brain']);
+    fireEvent.click(screen.getByTestId('task-mode-add-backdrop'));
+
+    // P0-4: Open Quick Reply Composer on tsk_part_live, then downgrade shareRole -> viewer via live WS SNAPSHOT
+    fireEvent.click(screen.getByTestId('task-mode-reply-tsk_part_live'));
+    expect(screen.getByTestId('task-mode-composer')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 2_000,
+        servers: [
+          {
+            id: 'srv-mixed',
+            name: 'Mixed Share Host',
+            online: true,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_part_brain',
+            projectName: 'part-proj',
+            label: 'Participant Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_live',
+            title: 'Waiting hidden dep task',
+            status: 'queued',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            scheduling: { hiddenDependencyCount: 1 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+      });
+    });
+
+    // Open composer closes immediately on downgrade and NEVER dispatches!
+    await waitFor(() => expect(screen.queryByTestId('task-mode-composer')).toBeNull());
+    expect(screen.getByTestId('task-mode-viewer-tsk_part_live')).toBeTruthy();
+    const sendCalls = fetchSpy.mock.calls.filter(([input]) => String(input).includes('/session/send'));
+    expect(sendCalls).toEqual([]);
+  });
+
+  it('updates open context menu on role downgrade, closes stale close-confirm and brief modal on revocation, and ignores out-of-scope UPSERTs (R3 P0-2)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    fetchSpy.mockClear();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'owner', shareRole: 'owner' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_b_brain',
+            projectName: 'proj-b',
+            label: 'Beta',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-b',
+            brainSession: 'deck_b_brain',
+            brainLabel: 'Beta',
+            taskId: 'tsk_b_revoke',
+            title: 'Task Beta',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+      });
+    });
+
+    // 1) Open context menu on owner task tsk_a_open (Cancel visible) -> downgrade srv-a to participant -> Cancel vanishes while Reply stays!
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_a_open'), { clientX: 50, clientY: 50 });
+    expect(screen.getByTestId('task-mode-ctx-cancel-tsk_a_open')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_a_open')).toBeTruthy();
+
+    // Also open Close Confirm on tsk_a_open, then downgrade owner -> participant: Confirm dialog closes immediately!
+    fireEvent.click(screen.getByTestId('task-mode-ctx-cancel-tsk_a_open'));
+    expect(screen.getByTestId('task-pair-close-confirm-dialog')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 1_000,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'server_share', shareRole: 'participant' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_b_brain',
+            projectName: 'proj-b',
+            label: 'Beta',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-b',
+            brainSession: 'deck_b_brain',
+            brainLabel: 'Beta',
+            taskId: 'tsk_b_revoke',
+            title: 'Task Beta',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId('task-pair-close-confirm-dialog')).toBeNull());
+    // Re-open context menu as participant: Reply still works (positive control), Cancel stays absent
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_a_open'), { clientX: 50, clientY: 50 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_a_open')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_a_open')).toBeTruthy();
+
+    // 2) Open Brief Modal on tsk_b_revoke, then narrow access to session_share [deck_a_brain] only -> Brief Modal closes & stale UPSERT is dropped!
+    fireEvent.click(screen.getByTestId('task-mode-brief-btn-tsk_b_revoke'));
+    expect(screen.getByTestId('global-task-brief-hud')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 2_000,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'session_share', shareRole: 'participant' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId('global-task-brief-hud')).toBeNull());
+    // Out-of-scope UPSERT for deck_b_brain MUST NOT re-add tsk_b_revoke!
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-a',
+          serverName: 'Server A',
+          serverOnline: true,
+          projectName: 'proj-b',
+          brainSession: 'deck_b_brain',
+          brainLabel: 'Beta',
+          taskId: 'tsk_b_revoke',
+          title: 'Task Beta',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 2, implemented: 0, audited: 0 },
+          createdAt: now - 5_000,
+          updatedAt: now + 3_000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_b_revoke')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_a_open')).toBeTruthy();
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/task-pairs/') && String(u).includes('/close'))).toEqual([]);
+  });
+
+  it('renders full org_oversight post-snapshot Brain updates while keeping role=viewer and rejecting scoped org_oversight unseen Brains (R4 P0-2)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    act(() => ws.simulateOpen());
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-org-full', name: 'Org Full', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+          { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-org-full',
+            serverName: 'Org Full',
+            serverOnline: true,
+            sessionName: 'deck_known',
+            projectName: 'known',
+            label: 'Known Full',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-scoped',
+            serverName: 'Org Scoped',
+            serverOnline: true,
+            sessionName: 'deck_known_s',
+            projectName: 'known-s',
+            label: 'Known Scoped',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [],
+      });
+    });
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-org-full',
+          serverName: 'Org Full',
+          serverOnline: true,
+          projectName: 'fresh-proj',
+          brainSession: 'deck_brand_new_full',
+          brainLabel: 'Brand New Full',
+          taskId: 'tsk_org_full_new',
+          title: 'Org Full Visible Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-org-scoped',
+          serverName: 'Org Scoped',
+          serverOnline: true,
+          projectName: 'hidden-proj',
+          brainSession: 'deck_brand_new_scoped',
+          brainLabel: 'Brand New Scoped',
+          taskId: 'tsk_org_scoped_hidden',
+          title: 'Org Scoped Hidden Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-card-tsk_org_full_new')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-card-tsk_org_scoped_hidden')).toBeNull();
+    // Keeps role=viewer read-only constraints: no reply or context close/cancel controls
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_org_full_new'), { clientX: 40, clientY: 40 });
+    expect(screen.queryByTestId('task-mode-ctx-reply-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-done-tsk_org_full_new')).toBeNull();
+
+    // Expanding shows bottom-left collapse button alongside .global-task-detail-actions and clicking it collapses cleanly
+    expect(screen.queryByTestId('task-mode-collapse-tsk_org_full_new')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-card-tsk_org_full_new'));
+    const details = screen.getByTestId('task-mode-details-tsk_org_full_new');
+    const bottomCollapse = screen.getByTestId('task-mode-collapse-tsk_org_full_new');
+    expect(bottomCollapse).toBeTruthy();
+    const footer = bottomCollapse.closest('.global-task-detail-footer');
+    expect(footer).not.toBeNull();
+    expect(footer?.querySelector('.global-task-detail-actions')).not.toBeNull();
+    expect(footer?.firstElementChild).toBe(bottomCollapse);
+    expect(details.contains(bottomCollapse)).toBe(true);
+    fireEvent.click(bottomCollapse);
+    expect(screen.queryByTestId('task-mode-details-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-collapse-tsk_org_full_new')).toBeNull();
+  });
+
+  it('omits Audit 0/N label and bar on auditor=none cards and brief modal when audited===0, while keeping Audit progress for audited or auditDone>0 tasks', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'Local Mac', online: true }],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'Local Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'MainBrain',
+            taskId: 'tsk_no_auditor_zero',
+            title: 'Single executor finished task',
+            status: 'done',
+            flags: [],
+            round: 0,
+            checklist: { total: 3, implemented: 3, audited: 0 },
+            executor: 'deck_sub_exec',
+            executorLabel: 'Exec1',
+            auditor: 'none',
+            auditorModel: '__none__',
+            createdAt: now - 60_000,
+            updatedAt: now - 10_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'Local Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'MainBrain',
+            taskId: 'tsk_audited_full',
+            title: 'Audited passed task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 3, implemented: 3, audited: 3 },
+            executor: 'deck_sub_exec',
+            executorLabel: 'Exec1',
+            auditor: 'deck_sub_aud',
+            auditorLabel: 'Aud1',
+            createdAt: now - 120_000,
+            updatedAt: now - 20_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-impl-progress-tsk_no_auditor_zero')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-audit-progress-tsk_no_auditor_zero')).toBeNull();
+    const noAuditWrap = screen.getByTestId('task-mode-progress-tsk_no_auditor_zero');
+    expect(noAuditWrap.querySelector('.global-task-progress-audit-bar')).toBeNull();
+
+    expect(screen.getByTestId('task-mode-impl-progress-tsk_audited_full')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-audit-progress-tsk_audited_full')).toBeTruthy();
+    const auditedWrap = screen.getByTestId('task-mode-progress-tsk_audited_full');
+    expect(auditedWrap.querySelector('.global-task-progress-audit-bar')).not.toBeNull();
+
+    // Opening the brief modal on the auditor=none task hides the Audit progress text/bar and / 0% suffix
+    fireEvent.click(screen.getByTestId('task-mode-brief-btn-tsk_no_auditor_zero'));
+    const modalProgress = screen.getByTestId('global-task-brief-hud-progress');
+    expect(modalProgress.querySelector('.global-task-brief-hud-impl-text')).not.toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-audit-text')).toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-audit-bar')).toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100%');
+  });
+
+  it('prevents Brain preview cross-talk across unrelated tasks sharing a brainSession while attributing task-specific replies', async () => {
+    const { ws } = await mountWithSnapshot();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_tab_flash',
+            title: '切换 tab 时停止会话延迟闪烁',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            liveSummary: 'Removing tab switch flash timer',
+            createdAt: now - 10_000,
+            updatedAt: now - 100,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_old_proc',
+            title: '升级旧进程残留',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            liveSummary: 'Checking daemon reaper PIDs',
+            createdAt: now - 10_000,
+            updatedAt: now - 200,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_voice_cap',
+            title: 'iOS 语音采集',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 20_000,
+            updatedAt: now - 5_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    // 1. Generic/unmatched Brain message when 2 active tasks share deck_cd_brain -> NO card renders cross-talk preview
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-generic-1',
+          text: '已推送最新构建等待反馈。',
+          ts: now + 100,
+        },
+      });
+    });
+
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_tab_flash')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_old_proc')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
+
+    // 2. Targeted Brain message referencing one task by title -> ONLY that card renders the Brain preview
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-targeted-2',
+          text: '「切换 tab 时停止会话延迟闪烁」已合入 dev 并推送。',
+          ts: now + 200,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-brain-preview-tsk_tab_flash').textContent).toContain('切换 tab 时停止会话延迟闪烁');
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_old_proc')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
+
+    // 3. Targeted Brain message by exact taskId -> attributes solely to that card
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-targeted-3',
+          text: 'Task tsk_old_proc verified on Ubuntu.',
+          ts: now + 300,
+        },
+      });
+    });
+
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_tab_flash')).toBeNull();
+    const matchedPreview = screen.getByTestId('task-mode-brain-preview-tsk_old_proc');
+    expect(matchedPreview.textContent).toContain('Task verified on Ubuntu.');
+    expect(matchedPreview.querySelector('.global-task-brain-preview-text')?.getAttribute('title')).toBe('Task tsk_old_proc verified on Ubuntu.');
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
   });
 });

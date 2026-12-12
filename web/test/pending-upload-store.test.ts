@@ -43,6 +43,55 @@ describe('pending-upload-store', () => {
     vi.unstubAllGlobals();
   });
 
+  it('does not gate transport on an IndexedDB open without callbacks and closes a late handle', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const openRequest = {} as IDBOpenDBRequest;
+    const open = vi.fn(() => openRequest);
+    vi.stubGlobal('indexedDB', { open });
+    const options = {
+      clientUploadId: 'upl-blocked', serverId: 'srv-1', sessionName: '',
+      composerKey: 'composer:main', file: makePatternFile(12, 'fixture.png'),
+    };
+    const pending = persistPendingUploadFile(options);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(pending).resolves.toEqual({ persisted: false, snapshotFile: null });
+    const close = vi.fn();
+    Object.defineProperty(openRequest, 'result', { value: { close } });
+    openRequest.onsuccess?.call(openRequest, new Event('success'));
+    expect(close).toHaveBeenCalledOnce();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    await expect(persistPendingUploadFile(options)).resolves.toMatchObject({ persisted: true });
+  });
+
+  it('returns the original-file fallback immediately for an explicitly blocked database request', async () => {
+    const openRequest = {} as IDBOpenDBRequest;
+    vi.stubGlobal('indexedDB', { open: () => openRequest });
+    const pending = persistPendingUploadFile({
+      clientUploadId: 'upl-blocked', serverId: 'srv-1', sessionName: '',
+      composerKey: 'composer:main', file: makePatternFile(12, 'fixture.png'),
+    });
+    await Promise.resolve();
+    openRequest.onblocked?.call(openRequest, new Event('blocked') as IDBVersionChangeEvent);
+    await expect(pending).resolves.toEqual({ persisted: false, snapshotFile: null });
+  });
+
+  it('falls back when the file read never completes and does not recover a partial snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const file = makePatternFile(12, 'fixture.png');
+    const chunk = new Blob(['fixture']);
+    const read = vi.fn(() => new Promise<ArrayBuffer>(() => {}));
+    Object.defineProperty(chunk, 'arrayBuffer', { value: read });
+    vi.spyOn(file, 'slice').mockReturnValue(chunk);
+    const pending = persistPendingUploadFile({
+      clientUploadId: 'upl-read-stall', serverId: 'srv-1', sessionName: '',
+      composerKey: 'composer:main', file,
+    });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(pending).resolves.toEqual({ persisted: false, snapshotFile: null });
+    await expect(listPendingUploadsForKey('composer:main', 'srv-1')).resolves.toEqual([]);
+  });
+
   it('persists a multi-chunk (> 4 MiB) file and restores exact bytes on cold-start listing', async () => {
     const size = PENDING_UPLOAD_CHUNK_BYTES * 2 + 1024; // 8 MiB + 1 KiB -> 3 chunks
     const file = makePatternFile(size, 'recording.bin', 0x2a, 987654);
@@ -360,5 +409,31 @@ describe('pending-upload-store', () => {
     await expect(abortedQueued).rejects.toMatchObject({ name: 'AbortError' });
     const finalList = await listPendingUploadsForKey('composer:main', 'srv-1');
     expect(finalList.map((e) => e.meta.clientUploadId).sort()).toEqual(['upl-shared-abort', 'upl-shared-id']);
+  });
+
+  it('persists preferRelay metadata when set and omits it for legacy/default direct-first records', async () => {
+    const relayFile = new File(['relay-bytes'], 'relay.bin', { type: 'application/octet-stream' });
+    const directFile = new File(['direct-bytes'], 'direct.bin', { type: 'application/octet-stream' });
+
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-prefer-relay',
+      serverId: 'srv-1',
+      sessionName: '',
+      composerKey: 'composer:main',
+      file: relayFile,
+      preferRelay: true,
+    });
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-direct-default',
+      serverId: 'srv-1',
+      sessionName: '',
+      composerKey: 'composer:main',
+      file: directFile,
+    });
+
+    const entries = await listPendingUploadsForKey('composer:main', 'srv-1');
+    const byId = new Map(entries.map((entry) => [entry.meta.clientUploadId, entry.meta]));
+    expect(byId.get('upl-prefer-relay')?.preferRelay).toBe(true);
+    expect(byId.get('upl-direct-default')?.preferRelay).toBeUndefined();
   });
 });

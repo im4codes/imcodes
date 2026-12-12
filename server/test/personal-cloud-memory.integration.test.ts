@@ -11,6 +11,8 @@ import { runMigrations } from '../src/db/migrate.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, signJwt, randomHex, sha256Hex } from '../src/security/crypto.js';
 import type { Env } from '../src/env.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_EVENT } from '../../shared/memory-scope.js';
 
 let db: Database;
 const JWT_KEY = 'test-jwt-key-for-cloud-memory-tests-00000';
@@ -165,6 +167,79 @@ describe('personal cloud memory — auth and data isolation', () => {
     const body = await res.json() as { stats: { totalRecords: number }; records: unknown[] };
     expect(body.stats.totalRecords).toBe(0);
     expect(body.records).toHaveLength(0);
+  });
+
+  it('omits archived and deleted projections from personal records, counts, projects and lexical results', async () => {
+    const active = await seedProjection({
+      userId: userA, serverId: serverA, projectId: 'active-repo', summary: 'Deployment rollback runbook',
+    });
+    const archived = await seedProjection({
+      userId: userA, serverId: serverA, projectId: 'archived-repo', summary: 'Deployment notes from the retired environment',
+    });
+    const deleted = await seedProjection({
+      userId: userA, serverId: serverA, projectId: 'deleted-repo', summary: 'Deployment procedure before migration',
+      projectionClass: 'durable_memory_candidate',
+    });
+    await db.execute("UPDATE shared_context_projections SET status = 'archived' WHERE id = $1", [archived]);
+    await db.execute("UPDATE shared_context_projections SET status = 'deleted' WHERE id = $1", [deleted]);
+
+    const app = makeApp();
+    const headers = csrfHeaders(makeToken(userA));
+    const listed = await app.request('/api/shared-context/personal-memory', { headers });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({
+      stats: { totalRecords: 1, projectCount: 1 },
+      records: [{ id: active }],
+      projects: [{ projectId: 'active-repo', totalRecords: 1 }],
+    });
+
+    const searched = await app.request('/api/shared-context/personal-memory?query=deployment', { headers });
+    expect(searched.status).toBe(200);
+    expect(await searched.json()).toMatchObject({ stats: { totalRecords: 1 }, records: [{ id: active }] });
+  });
+
+  it('limits daemon retirement to the expected project and scope and treats repeated retirement as unchanged', async () => {
+    const projection = await seedProjection({
+      userId: userA, serverId: serverA, projectId: 'repo-1', summary: 'Current project deployment runbook',
+    });
+    const otherServer = await createServer(userB, 'daemon-token-b');
+    const app = makeApp();
+    const capability = await app.request(`/api/shared-context/memory/${projection}/retire`, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer daemon-token-a', [SERVER_ID_HEADER]: serverA },
+    });
+    expect(capability.status).toBe(204);
+    expect(capability.headers.get('Allow')).toBe(MEMORY_RETIREMENT_ALLOW);
+    const retire = (action: 'archive' | 'delete', projectId: string, scope: string, useOtherOwner = false) =>
+      app.request(`/api/shared-context/memory/${projection}/retire`, {
+        method: 'POST',
+        headers: {
+          Authorization: useOtherOwner ? 'Bearer daemon-token-b' : 'Bearer daemon-token-a',
+          [SERVER_ID_HEADER]: useOtherOwner ? otherServer : serverA,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action, expectedProjectId: projectId, expectedScope: scope }),
+      });
+    expect((await retire('archive', 'repo-2', 'personal')).status).toBe(404);
+    expect((await retire('archive', 'repo-1', 'project_shared')).status).toBe(404);
+    expect((await retire('archive', 'repo-1', 'personal', true)).status).toBe(404);
+    expect(await db.queryOne('SELECT status FROM shared_context_projections WHERE id = $1', [projection]))
+      .toEqual({ status: 'active' });
+
+    const archived = await retire('archive', 'repo-1', 'personal');
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ id: projection, status: 'archived' });
+    expect(await db.queryOne(
+      `SELECT payload_json->'payload'->>'originServerId' AS origin
+         FROM shared_context_acl_invalidations
+        WHERE payload_json->'payload'->>'memoryId' = $1 AND payload_json->'payload'->>'reason' = $2`,
+      [projection, MEMORY_RETIREMENT_EVENT.archive],
+    )).toEqual({ origin: serverA });
+    expect(await (await retire('archive', 'repo-1', 'personal')).json()).toMatchObject({ changed: false });
+    const deleted = await retire('delete', 'repo-1', 'personal');
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ id: projection, status: 'deleted' });
+    expect(await (await retire('delete', 'repo-1', 'personal')).json()).toMatchObject({ changed: false });
   });
 
   // ── Query filters ─────────────────────────────────────────────────

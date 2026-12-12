@@ -248,14 +248,80 @@ describe('imcodes send --command', () => {
       await run('deck_proj_w1', 'hello there');
       expect(mocks.sendKeys).toHaveBeenCalledWith('deck_proj_w1', 'hello there');
     });
+
+    it('hook answering with a structured JSON 403 refusal: exits non-zero and NEVER falls back to direct tmux', async () => {
+      delete process.env.IMCODES_SESSION;
+      const exit = exitSpy();
+      respond = () => ({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+      await expect(run('deck_proj_w1', 'hello there')).rejects.toThrow('exit:1');
+      expect(mocks.sendKeys).not.toHaveBeenCalled();
+      expect(errors.join('\n')).toContain('external_send_blocked_during_participant_turn');
+      expect(exit).toHaveBeenCalledWith(1);
+    });
   });
 
   it('documents the flag in --help', () => {
     const send = createProgram().commands.find((command) => command.name() === 'send')!;
     const help = send.helpInformation().replace(/\s+/g, ' ');
     expect(help).toContain(SEND_COMMAND_CLI_FLAG);
+    expect(help).toContain('--force');
     expect(help).toMatch(/exactly the given text/);
     expect(help).toMatch(/never falls back to direct tmux input/);
     expect(help).toMatch(/ordinary send falls back to direct tmux/);
+  });
+
+  it('forwards --force on ordinary /send and --command /send-command, surfaces 404 ok:false cross-project refusals, and blocks --force with --all/--type', async () => {
+    await run('--force', 'deck_beta_w1', 'cross hello');
+    await run(SEND_COMMAND_CLI_FLAG, '--force', 'deck_beta_w1', ' /compact ');
+    expect(seen).toEqual([
+      { path: '/send', body: { from: 'deck_proj_brain', to: 'deck_beta_w1', message: 'cross hello', force: true, depth: 0 } },
+      { path: SEND_COMMAND_HOOK_PATH, body: { from: 'deck_proj_brain', to: 'deck_beta_w1', message: '/compact', force: true, depth: 0 } },
+    ]);
+
+    seen.length = 0;
+    respond = () => ({ status: 404, body: { ok: false, error: 'target "deck_beta_w1" is outside the caller project; pass --force only if you have a sufficient reason to send across projects', available: [] } });
+    const exit = exitSpy();
+    await expect(run(SEND_COMMAND_CLI_FLAG, 'deck_beta_w1', '/compact')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('--force');
+    expect(errors.join('\n')).not.toContain(SEND_COMMAND_ERRORS.UNSUPPORTED_DAEMON);
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    for (const args of [['--force', '--all', 'hi'], ['--force', '--type', 'codex', 'hi'], [SEND_COMMAND_CLI_FLAG, '--force', '--all', '/compact']]) {
+      seen.length = 0;
+      await expect(run(...args)).rejects.toThrow('exit:1');
+      expect(seen).toEqual([]);
+    }
+    exit.mockRestore();
+  });
+
+  it('ordinary --force NEVER falls back to direct tmux when daemon hook is missing or fails, while non-force keeps legacy fallback', async () => {
+    const exit = exitSpy();
+
+    // 1. Missing hook port refuses --force without calling tmux sendKeys
+    mocks.hookPort.current = null;
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('--force requires a running daemon hook server');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    // 2. Unreachable / failing hook request refuses --force without calling tmux sendKeys
+    errors.length = 0;
+    const dead = createServer();
+    await new Promise<void>((resolve) => dead.listen(0, '127.0.0.1', resolve));
+    mocks.hookPort.current = (dead.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => dead.close(() => resolve()));
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('refusing direct tmux fallback for --force');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    // 3. Non-JSON 500 from hook also refuses --force without fallback
+    errors.length = 0;
+    mocks.hookPort.current = (server.address() as AddressInfo).port;
+    server.removeAllListeners('request');
+    server.on('request', (_req, res) => { res.writeHead(500); res.end('boom'); });
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('refusing direct tmux fallback for --force');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    exit.mockRestore();
   });
 });

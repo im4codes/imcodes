@@ -4,11 +4,15 @@ import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  apiFetch,
+  configure,
+  configureExpectedUserId,
   openSharedEntry,
   SharedOpenTimeoutError,
   DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS,
   configureApiKey,
   clearApiKey,
+  refreshSession,
   resetRefreshStateForTesting,
   onAuthExpired,
   type OpenSharedEntryResponse,
@@ -275,6 +279,489 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
     const resB = await promiseB;
     expect(resB.server.id).toBe('srv-b');
     vi.unstubAllGlobals();
+  });
+
+  it('counterexample: hung refresh releases cross-tab Web Lock within execution timeout without logout so later callers succeed', async () => {
+    vi.useFakeTimers();
+    clearApiKey();
+    const expired = vi.fn();
+    onAuthExpired(expired);
+    let refreshAttempt = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/refresh')) {
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          // Simulates a blackholed socket whose fetch ignores AbortSignal.
+          return new Promise<Response>(() => {});
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/api/shares/open')) {
+        if (refreshAttempt < 2) {
+          return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({
+          server: { id: 'srv-recovered', name: 'Recovered', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'server', serverId: 'srv-recovered' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-rec'],
+            primaryShareId: 'share-rec',
+            authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    // Caller 1 triggers hung refresh and times out locally at 30ms.
+    let firstErr: unknown = null;
+    const p1 = openSharedEntry({ kind: 'server', serverId: 'srv-1' }, { timeoutMs: 30 }).catch((e) => { firstErr = e; });
+    await vi.advanceTimersByTimeAsync(50);
+    await p1;
+    expect(firstErr).toBeInstanceOf(SharedOpenTimeoutError);
+    expect(refreshAttempt).toBe(1);
+
+    // Advance past AUTH_REFRESH_EXEC_TIMEOUT_MS (12_000ms < AUTH_COOKIE_LEASE_MS 15_000ms)
+    // WITHOUT calling resetRefreshStateForTesting(): the hung refresh must unwind and release the Web Lock.
+    await vi.advanceTimersByTimeAsync(12_050);
+
+    const res2 = await openSharedEntry({ kind: 'server', serverId: 'srv-recovered' });
+    expect(res2.server.id).toBe('srv-recovered');
+    expect(refreshAttempt).toBe(2);
+    expect(expired).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('counterexample: Caller A aborted while Web Lock acquisition is pending never blocks Caller B or triggers duplicate refresh', async () => {
+    clearApiKey();
+    const originalLocksDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const originalLocks = navigator.locks;
+    let releaseExternalLock!: () => void;
+    const externalLockHeld = originalLocks.request(
+      'imcodes-auth-cookie-mutex',
+      () => new Promise<void>((resolve) => { releaseExternalLock = resolve; }),
+    );
+    await vi.waitFor(() => expect(releaseExternalLock).toBeTypeOf('function'));
+
+    let refreshCalls = 0;
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/refresh')) {
+          refreshCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes('/api/shares/open')) {
+          if (refreshCalls === 0) {
+            return new Response('', { status: 401 });
+          }
+          return new Response(JSON.stringify({
+            server: { id: 'srv-after-abort', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now() },
+            target: { kind: 'server', serverId: 'srv-after-abort' },
+            coverage: {
+              effectiveRole: 'participant',
+              historyCutoffAt: 0,
+              nextCoverageRecheckAt: null,
+              coveringShareIds: ['share-after-abort'],
+              primaryShareId: 'share-after-abort',
+              authorizedAt: Date.now(),
+            },
+            sessions: [],
+            subSessions: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('', { status: 404 });
+      }));
+
+      const ctrlA = new AbortController();
+      const promiseA = openSharedEntry({ kind: 'server', serverId: 'srv-a' }, { signal: ctrlA.signal });
+      const promiseB = openSharedEntry({ kind: 'server', serverId: 'srv-b' });
+
+      // Let both callers hit 401 and queue on the Web Lock before refresh fetch begins.
+      await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2));
+      expect(refreshCalls).toBe(0);
+
+      // Abort Caller A BEFORE the Web Lock is granted, then release the external lock holder.
+      ctrlA.abort(new DOMException('Caller A canceled early', 'AbortError'));
+      await expect(promiseA).rejects.toThrow();
+
+      releaseExternalLock();
+      await externalLockHeld;
+
+      const resB = await promiseB;
+      expect(resB.server.id).toBe('srv-after-abort');
+      expect(refreshCalls).toBe(1);
+    } finally {
+      releaseExternalLock?.();
+      await externalLockHeld.catch(() => {});
+      if (originalLocksDesc) {
+        Object.defineProperty(navigator, 'locks', originalLocksDesc);
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: fails closed with 503 without calling /api/auth/refresh or expiring auth when navigator.locks is unavailable', async () => {
+    clearApiKey();
+    const expired = vi.fn();
+    onAuthExpired(expired);
+    const originalLocksDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: undefined,
+    });
+
+    let refreshCalls = 0;
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/refresh')) {
+          refreshCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes('/api/shares/open')) {
+          return new Response('', { status: 401 });
+        }
+        return new Response('', { status: 404 });
+      }));
+
+      await expect(
+        openSharedEntry({ kind: 'server', serverId: 'srv-no-locks' }),
+      ).rejects.toMatchObject({ status: 503, body: 'server_unavailable' });
+      expect(refreshCalls).toBe(0);
+      expect(expired).not.toHaveBeenCalled();
+    } finally {
+      if (originalLocksDesc) {
+        Object.defineProperty(navigator, 'locks', originalLocksDesc);
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: queued old cookie write before epoch reset never executes after reset and allows new-epoch request to succeed', async () => {
+    clearApiKey();
+    configure('');
+    let oldRefreshStarted = false;
+    let newRefreshCalls = 0;
+    let oldLogoutCalls = 0;
+    let phase: 'old' | 'new' = 'old';
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/refresh')) {
+        if (phase === 'old') {
+          oldRefreshStarted = true;
+          return new Promise<Response>(() => {});
+        }
+        newRefreshCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/api/auth/logout')) {
+        oldLogoutCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/shares/open')) {
+        if (newRefreshCalls === 0) {
+          return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({
+          server: { id: 'srv-new-epoch', name: 'New Epoch', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'server', serverId: 'srv-new-epoch' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-new-epoch'],
+            primaryShareId: 'share-new-epoch',
+            authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    // 1. Old refresh holds the mutex + queue.
+    const pOldRefresh = refreshSession().catch((e) => e);
+    await vi.waitFor(() => expect(oldRefreshStarted).toBe(true));
+
+    // 2. Old cookie-mutating logout queues behind the held refresh in the old epoch.
+    const pOldQueuedLogout = apiFetch('/api/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ all: true }),
+    }).catch((e) => e);
+    await Promise.resolve();
+    expect(oldLogoutCalls).toBe(0);
+
+    // 3. Reset epoch while old logout is still queued behind old refresh.
+    phase = 'new';
+    resetRefreshStateForTesting();
+
+    // 4. New-epoch request starts promptly and succeeds; queued old logout must NEVER fire.
+    const newRes = await openSharedEntry({ kind: 'server', serverId: 'srv-new-epoch' });
+    expect(newRes.server.id).toBe('srv-new-epoch');
+    expect(newRefreshCalls).toBe(1);
+
+    const oldRefreshErr = await pOldRefresh;
+    const oldLogoutErr = await pOldQueuedLogout;
+    expect(oldRefreshErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+    expect(oldLogoutErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+    expect(oldLogoutCalls).toBe(0);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('counterexample: already in-flight generic cookie write holds Web Lock until settled and never updates marker or broadcasts after epoch reset', async () => {
+    clearApiKey();
+    configure('');
+    configureExpectedUserId('user-old');
+    localStorage.clear();
+
+    const bcSpy = typeof BroadcastChannel !== 'undefined'
+      ? vi.spyOn(BroadcastChannel.prototype, 'postMessage')
+      : null;
+
+    let oldSwitchInFlight = false;
+    let releaseOldSwitch!: () => void;
+    let newSwitchRanWhileOldInFlight = false;
+    let oldSwitchSettled = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/auth/switch-account')) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { userId?: string } : {};
+        if (body.userId === 'user-old') {
+          oldSwitchInFlight = true;
+          await new Promise<void>((resolve) => { releaseOldSwitch = resolve; });
+          oldSwitchSettled = true;
+          return new Response(JSON.stringify({ ok: true, user: { id: 'user-old', username: 'old', displayName: 'Old' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        newSwitchRanWhileOldInFlight = !oldSwitchSettled;
+        return new Response(JSON.stringify({ ok: true, user: { id: 'user-new', username: 'new', displayName: 'New' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    try {
+      // 1. Generic write (switch-account) acquires the Web Lock and pauses mid-HTTP.
+      const pOldSwitch = apiFetch('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-old' }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(oldSwitchInFlight).toBe(true));
+
+      // 2. Epoch resets while the non-abortable HTTP mutation is already in flight.
+      resetRefreshStateForTesting();
+
+      // 3. New-epoch cookie mutation must serialize behind the still-in-flight old mutation
+      // (never running concurrently without the Web Lock).
+      const pNewSwitch = apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-new' }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(newSwitchRanWhileOldInFlight).toBe(false);
+
+      // 4. Complete the old HTTP write: old op must abort cleanly BEFORE updating marker or broadcasting,
+      // then the new-epoch mutation acquires the lock and writes 'user-new'.
+      releaseOldSwitch();
+      const oldResult = await pOldSwitch;
+      expect(oldResult).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+
+      const newResult = await pNewSwitch;
+      expect(newResult.user.id).toBe('user-new');
+      expect(newSwitchRanWhileOldInFlight).toBe(false);
+      expect(JSON.parse(localStorage.getItem('imcodes_cookie_active_user_v1') ?? '{}')).toMatchObject({ userId: 'user-new' });
+      const accountMsgs = (bcSpy?.mock.calls ?? [])
+        .map(([msg]) => msg as { type?: string; userId?: string | null })
+        .filter((msg) => msg?.type === 'account-changed');
+      expect(accountMsgs.map((m) => m.userId)).toEqual(['user-new']);
+    } finally {
+      releaseOldSwitch?.();
+      bcSpy?.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: paused 403 streaming body released with csrf_rejected after epoch reset aborts 503 with zero refresh or logout retry while new op acquires lock cleanly', async () => {
+    clearApiKey();
+    configure('');
+    let oldLogoutCalls = 0;
+    let refreshCalls = 0;
+    let newSwitchCalls = 0;
+    let release403Body!: (text: string) => void;
+    let oldBodyPaused = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/logout')) {
+        oldLogoutCalls += 1;
+        return {
+          status: 403,
+          ok: false,
+          headers: new Headers(),
+          text: () => {
+            oldBodyPaused = true;
+            return new Promise<string>((resolve) => { release403Body = resolve; });
+          },
+        } as unknown as Response;
+      }
+      if (u.includes('/api/auth/refresh')) {
+        refreshCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/auth/switch-account')) {
+        newSwitchCalls += 1;
+        return new Response(JSON.stringify({ ok: true, user: { id: 'user-fresh', username: 'fresh', displayName: 'Fresh' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    try {
+      // 1. Old logout receives 403 headers and pauses while streaming response body.
+      const pOldLogout = apiFetch('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({ all: true }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(oldBodyPaused).toBe(true));
+      expect(oldLogoutCalls).toBe(1);
+
+      // 2. Reset epoch while 403 body read is pending, and queue a new-epoch operation.
+      resetRefreshStateForTesting();
+      const pNewSwitch = apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-fresh' }),
+      });
+
+      // 3. Release paused 403 body as 'csrf_rejected': must reject 503 auth_cookie_mutex_aborted
+      // with ZERO refresh calls and ZERO logout retries, then let new-epoch op succeed.
+      release403Body(JSON.stringify({ error: 'csrf_rejected' }));
+      const oldErr = await pOldLogout;
+      expect(oldErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+      expect(refreshCalls).toBe(0);
+      expect(oldLogoutCalls).toBe(1);
+
+      const newRes = await pNewSwitch;
+      expect(newRes.user.id).toBe('user-fresh');
+      expect(newSwitchCalls).toBe(1);
+    } finally {
+      release403Body?.('{"error":"csrf_rejected"}');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: delayed auth telemetry across epoch reset never invokes fetch for stale cookie write and allows new op to acquire lock', async () => {
+    let telemetryCall = 0;
+    let telemetryPaused = false;
+    let releaseTelemetry!: (val: { bundle: { id: string; version: string } }) => void;
+
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'ios' });
+    vi.doMock('@capacitor/app', () => ({
+      App: {
+        getInfo: async () => ({ version: '1.0.0' }),
+      },
+    }));
+    vi.doMock('@capgo/capacitor-updater', () => ({
+      CapacitorUpdater: {
+        current: () => {
+          telemetryCall += 1;
+          if (telemetryCall === 1) {
+            telemetryPaused = true;
+            return new Promise((resolve) => {
+              releaseTelemetry = resolve;
+            });
+          }
+          return Promise.resolve({ bundle: { id: 'builtin', version: '0.0.0' } });
+        },
+      },
+    }));
+
+    let oldLogoutFetchCalls = 0;
+    let newSwitchFetchCalls = 0;
+
+    try {
+      const freshApi = await import('../src/api.js?delayed-telemetry=1');
+      freshApi.clearApiKey();
+      freshApi.configure('');
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/logout')) {
+          oldLogoutFetchCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes('/api/auth/switch-account')) {
+          newSwitchFetchCalls += 1;
+          return new Response(JSON.stringify({
+            ok: true,
+            user: { id: 'user-after-telemetry', username: 'fresh', displayName: 'Fresh' },
+          }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      // 1. Old logout acquires the Web Lock and pauses inside rawFetch awaiting auth telemetry.
+      const pOldLogout = freshApi.apiFetch('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({ all: true }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(telemetryPaused).toBe(true));
+      expect(oldLogoutFetchCalls).toBe(0);
+
+      // 2. Reset epoch while rawFetch is still awaiting telemetry; queue a new-epoch operation.
+      freshApi.resetRefreshStateForTesting();
+      const pNewSwitch = freshApi.apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-after-telemetry' }),
+      });
+
+      // 3. Release telemetry: rawFetch must throw 503 BEFORE calling fetch('/api/auth/logout'),
+      // then the new-epoch switch acquires the lock and completes.
+      releaseTelemetry({ bundle: { id: 'builtin', version: '0.0.0' } });
+      const oldErr = await pOldLogout;
+      expect(oldErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+      expect(oldLogoutFetchCalls).toBe(0);
+
+      const newRes = await pNewSwitch;
+      expect(newRes.user.id).toBe('user-after-telemetry');
+      expect(newSwitchFetchCalls).toBe(1);
+    } finally {
+      releaseTelemetry?.({ bundle: { id: 'builtin', version: '0.0.0' } });
+      vi.doUnmock('@capacitor/app');
+      vi.doUnmock('@capgo/capacitor-updater');
+      vi.unstubAllGlobals();
+    }
   });
 
   it('positive control: live request with 409 identity changed properly triggers onAuthExpired', async () => {

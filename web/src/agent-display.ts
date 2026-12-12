@@ -1,38 +1,10 @@
-import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
-import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
-import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
-import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
+import {
+  AGENT_BADGE_CONFIG,
+  getAgentBadgeConfig,
+  type AgentBadgeConfig,
+} from '@shared/live-activity.js';
 
-export interface AgentBadgeConfig {
-  label: string;
-  color: string;
-  autoLabelPrefix: string;
-}
-
-export const AGENT_BADGE_CONFIG: Record<string, AgentBadgeConfig> = {
-  'claude-code': { label: 'cc', color: '#7c3aed', autoLabelPrefix: 'CC' },
-  'claude-code-sdk': { label: 'cc', color: '#7c3aed', autoLabelPrefix: 'CC' },
-  [CLAUDE_CODE_CLI_SDK_AGENT_TYPE]: { label: 'cc', color: '#7c3aed', autoLabelPrefix: 'CC' },
-  'codex': { label: 'cx', color: '#d97706', autoLabelPrefix: 'Cx' },
-  'codex-sdk': { label: 'cx', color: '#d97706', autoLabelPrefix: 'Cx' },
-  'copilot-sdk': { label: 'co', color: '#2563eb', autoLabelPrefix: 'Co' },
-  'cursor-headless': { label: 'cu', color: '#0ea5e9', autoLabelPrefix: 'Cu' },
-  'opencode-sdk': { label: 'oc', color: '#10b981', autoLabelPrefix: 'OC' },
-  'opencode': { label: 'oc', color: '#059669', autoLabelPrefix: 'OC' },
-  'openclaw': { label: 'oc', color: '#f97316', autoLabelPrefix: 'OC' },
-  'qwen': { label: 'qw', color: '#0f766e', autoLabelPrefix: 'Qw' },
-  'grok-sdk': { label: 'gr', color: '#64748b', autoLabelPrefix: 'Gr' },
-  'kimi-sdk': { label: 'km', color: '#8b5cf6', autoLabelPrefix: 'Km' },
-  [HERMES_AGENT_PROVIDER_ID]: { label: 'he', color: '#14b8a6', autoLabelPrefix: 'He' },
-  [AGY_SDK_PROVIDER_ID]: { label: 'ag', color: '#2563eb', autoLabelPrefix: 'Ag' },
-  'deepseek-harness': { label: 'ds', color: '#4d6bfe', autoLabelPrefix: 'Ds' },
-  pi: { label: 'pi', color: '#06b6d4', autoLabelPrefix: 'Pi' },
-  'muse-code-sdk': { label: 'mu', color: '#0081fb', autoLabelPrefix: 'Mu' },
-  [CODEBUDDY_PROVIDER_IDS.CHINA]: { label: 'cb', color: '#22c55e', autoLabelPrefix: 'CB' },
-  [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: { label: 'cb', color: '#38bdf8', autoLabelPrefix: 'CB' },
-  'shell': { label: 'sh', color: '#475569', autoLabelPrefix: 'Sh' },
-  'script': { label: 'sc', color: '#64748b', autoLabelPrefix: 'Sc' },
-};
+export { AGENT_BADGE_CONFIG, getAgentBadgeConfig, type AgentBadgeConfig };
 
 const LEGACY_AUTO_LABEL_PATTERNS: Array<{ pattern: RegExp; prefix: string }> = [
   { pattern: /^claude-code-sdk(\d+)?$/i, prefix: 'CC' },
@@ -50,11 +22,6 @@ const LEGACY_AUTO_LABEL_PATTERNS: Array<{ pattern: RegExp; prefix: string }> = [
   { pattern: /^codebuddy-cn(\d+)?$/i, prefix: 'CB' },
   { pattern: /^codebuddy-international(\d+)?$/i, prefix: 'CB' },
 ];
-
-export function getAgentBadgeConfig(agentType: string | null | undefined): AgentBadgeConfig | null {
-  if (!agentType) return null;
-  return AGENT_BADGE_CONFIG[agentType] ?? null;
-}
 
 export function getAgentBadgeLabel(agentType: string | null | undefined): string {
   const config = getAgentBadgeConfig(agentType);

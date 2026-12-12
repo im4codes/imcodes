@@ -185,6 +185,7 @@ describe('mac-input-inset unit & boundary behavior', () => {
     const source = readFileSync(appDelegatePath, 'utf8');
 
     expect(source).toContain('static func clearInputAssistantItems(for webView: WKWebView?)');
+    expect(source).toContain('UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])');
     expect(source).toContain('static func installMacEmptyInputAccessoryIfNeeded(for webView: WKWebView?)');
     expect(source).toContain('MacEmptyInputAccessoryView');
     expect(source).toContain('guard ProcessInfo.processInfo.isiOSAppOnMac else {\n                        return nil\n                    }');
@@ -193,6 +194,10 @@ describe('mac-input-inset unit & boundary behavior', () => {
     expect(source).toContain('assistant.trailingBarButtonGroups = []');
     expect(source).toContain('assistant.allowsHidingShortcuts = true');
     expect(source).toContain('stack.append(contentsOf: current.subviews)');
+    expect(source).toContain('suppressedInputChromeWebViewAssocKey');
+    expect(source).toContain('static func ensureInputChromeSuppressedIfNeeded(for webView: WKWebView?)');
+    expect(source).toContain('if let webView, !Self.isInputChromeSuppressed(for: webView)');
+    expect(source).toContain('if !assistant.leadingBarButtonGroups.isEmpty');
     expect(source).toContain('UIResponder.keyboardWillShowNotification');
     expect(source).toContain('UIResponder.keyboardWillChangeFrameNotification');
     expect(source).toContain('UIResponder.keyboardWillHideNotification');
@@ -200,9 +205,19 @@ describe('mac-input-inset unit & boundary behavior', () => {
     expect(source).toContain('UITextView.textDidBeginEditingNotification');
     expect(source).toContain('window.__IMCODES_MAC_BOTTOM_INSET__');
     expect(source).toContain("CustomEvent('imcodes:mac-bottom-inset'");
+    expect(source).toContain('static func shouldLockOuterWebViewScroll(isMacDesktop: Bool) -> Bool');
+    expect(source).toContain('private func configureOuterScrollViewLock(for webView: WKWebView?)');
+    expect(source).toContain('scrollView.keyboardDismissMode = .interactive');
+    expect(source).toContain('scrollView.bounces = false');
+    expect(source).toContain('scrollView.alwaysBounceVertical = false');
+    expect(source).toContain('scrollView.alwaysBounceHorizontal = false');
+    expect(source).not.toContain('scrollView.isScrollEnabled = false');
+    expect(source).toContain('scrollView.contentInsetAdjustmentBehavior = .never');
+    expect(source).toContain('scrollView.observe(\\.contentOffset');
+    expect(source).toContain('webViewScrollOffsetObservation?.invalidate()');
 
-    // Strictly forbid private API reflection / selectors
-    expect(source).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\(|_UI|_WK/);
+    // Strictly forbid private API reflection / selectors and KVC setValue(_:forKey:)
+    expect(source).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\([^)]*forKey(?:Path)?\s*:|_UI|_WK/);
 
     if (process.platform === 'darwin') {
       const tmpDir = mkdtempSync(join(tmpdir(), 'imcodes-mac-inset-swift-'));

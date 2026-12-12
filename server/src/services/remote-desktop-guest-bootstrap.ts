@@ -24,6 +24,10 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { isIP } from 'node:net';
 import type { Database } from '../db/client.js';
 import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
+import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
@@ -57,6 +61,7 @@ import {
   verifyBrowserClaimProof,
   isRemoteDesktopBrowserKeyBindingValid,
 } from './remote-desktop-guest-crypto.js';
+import { isUserActive } from '../security/user-status.js';
 import { reserveRouteTx } from './remote-desktop-management-privacy.js';
 
 /** Bounded ticket format, mirroring the frozen link-bearer shape. */
@@ -134,9 +139,49 @@ export type RemoteDesktopLinkProofRefusal = typeof REMOTE_DESKTOP_LINK_PROOF_REF
   keyof typeof REMOTE_DESKTOP_LINK_PROOF_REFUSAL
 ];
 
+function resolveRemoteDesktopShareMode(source: RemoteDesktopActorSource): string {
+  if (source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) {
+    return REMOTE_DESKTOP_LINK_KIND.ATTENDED;
+  }
+  return REMOTE_DESKTOP_LINK_KIND.UNATTENDED;
+}
+
+async function isRemoteDesktopShareAllowedInTx(
+  tx: Database,
+  params: {
+    kind: 'remote_desktop_guest' | 'remote_desktop_unattended';
+    stage: 'grant' | 'redeem';
+    actorUserId: string | null;
+    hostId: string;
+    serverId?: string | null;
+    shareMode?: string | null;
+  },
+): Promise<boolean> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return true;
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  const host = await tx.queryOne<{ owner_user_id: string }>(
+    'SELECT owner_user_id FROM remote_desktop_hosts WHERE id = $1',
+    [params.hostId],
+  );
+  if (!host) return false;
+  const decision = await plugin.authorizeServerShareInTx(tx, {
+    kind: params.kind,
+    stage: params.stage,
+    actorUserId: params.actorUserId,
+    hostId: params.hostId,
+    serverId: params.serverId ?? null,
+    serverOwnerUserId: host.owner_user_id,
+    targetUserId: params.actorUserId,
+    shareMode: params.shareMode ?? null,
+  });
+  return decision.allowed;
+}
+
 export interface ResolveLinkProofInput {
   /** Signature proof. The browser never sends, or learns, an internal link id. */
   proof: RemoteDesktopClaimProof;
+  actorUserId?: string | null;
   now: number;
   ttlMs?: number;
   /** Injected liveness seam for FULL daemons; absent means only controlled endpoints qualify. */
@@ -294,6 +339,16 @@ export async function resolveLinkProof(
       input.endpointEligible,
     );
     if (!endpoint) return refuse(REMOTE_DESKTOP_LINK_PROOF_REFUSAL.TARGET_UNAVAILABLE);
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: 'remote_desktop_guest',
+      stage: 'redeem',
+      actorUserId: input.actorUserId ?? null,
+      hostId: link.host_id,
+      serverId: endpoint,
+      shareMode: link.attendance,
+    })) {
+      return refuse(REMOTE_DESKTOP_LINK_PROOF_REFUSAL.INVITATION_UNAVAILABLE);
+    }
 
     // 4. Bind this browser key under the link's policy. The locked link row
     // serializes the single-use first-claim decision; reusable links keep one
@@ -347,6 +402,7 @@ export async function resolveLinkProof(
       credentialGeneration: link.authority_generation,
       browserKeyHash: browserHash,
       browserPublicKeySpki: proof.browserPublicKeySpki,
+      actorUserId: input.actorUserId ?? null,
       now: input.now,
       ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
     });
@@ -408,23 +464,26 @@ async function issueBootstrapTx(tx: Database, input: {
   credentialGeneration: number;
   browserKeyHash: string;
   browserPublicKeySpki: string;
+  actorUserId?: string | null;
   now: number;
   ttlMs: number;
 }): Promise<{ raw: string; expiresAt: number }> {
   const raw = randomBytes(BOOTSTRAP_TICKET.RAW_BYTES).toString('base64url');
   const expiresAt = input.now + input.ttlMs;
+  const boundActorUserId = input.actorUserId?.trim() || null;
+  const actorUserBound = boundActorUserId !== null;
   await tx.execute(
     `INSERT INTO remote_desktop_guest_bootstraps (
        ticket_hash, ticket_hash_version, host_id, link_id, target_server_id,
        actor_source, mode, authority_generation, expiry_revision,
        credential_generation, browser_key_hash, browser_public_key_spki,
-       expires_at, created_at
-     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+       expires_at, created_at, actor_user_id, actor_user_bound
+     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
     [
       hashBootstrapTicket(raw), input.hostId, input.linkId, input.targetServerId,
       input.actorSource, input.mode, input.authorityGeneration, input.expiryRevision,
       input.credentialGeneration, input.browserKeyHash, input.browserPublicKeySpki,
-      expiresAt, input.now,
+      expiresAt, input.now, boundActorUserId, actorUserBound,
     ],
   );
   return { raw, expiresAt };
@@ -445,6 +504,7 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
   credentialGeneration: number;
   browserPublicKeySpki: string;
   browserKeyThumbprint: string;
+  actorUserId?: string | null;
   now: number;
   ttlMs?: number;
   fullEndpointEligible?: FullEndpointEligibility;
@@ -477,6 +537,16 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       input.endpointEligible,
     );
     if (!endpoint) return null;
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: 'remote_desktop_unattended',
+      stage: 'redeem',
+      actorUserId: input.actorUserId ?? null,
+      hostId: input.hostId,
+      serverId: endpoint,
+      shareMode: 'unattended',
+    })) {
+      return null;
+    }
     const issued = await issueBootstrapTx(tx, {
       hostId: input.hostId,
       linkId: null,
@@ -488,6 +558,7 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       credentialGeneration: credential.generation,
       browserKeyHash: hashBrowserKey(input.browserKeyThumbprint),
       browserPublicKeySpki: input.browserPublicKeySpki,
+      actorUserId: input.actorUserId ?? null,
       now: input.now,
       ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
     });
@@ -522,6 +593,8 @@ export interface RedeemedBootstrap {
   browserPublicKeySpki: string;
   browserKeyThumbprint: string;
   sessionId: string | null;
+  actorUserId: string | null;
+  actorUserBound: boolean;
 }
 
 /**
@@ -548,11 +621,13 @@ async function redeemBootstrapTx(
       browser_key_hash: string; resume_session_id: string | null;
       browser_public_key_spki: string;
       expires_at: number; redeemed_at: number | null;
+      actor_user_id?: string | null;
+      actor_user_bound?: boolean | null;
     }>(
       `SELECT host_id, link_id, target_server_id, actor_source, mode,
               authority_generation, expiry_revision, credential_generation,
               browser_key_hash, browser_public_key_spki, resume_session_id,
-              expires_at, redeemed_at
+              expires_at, redeemed_at, actor_user_id, actor_user_bound
          FROM remote_desktop_guest_bootstraps
         WHERE ticket_hash = $1
         FOR UPDATE`,
@@ -561,6 +636,13 @@ async function redeemBootstrapTx(
     if (!row) return null;
     if (row.redeemed_at !== null) return null;
     if (row.expires_at <= input.now) return null;
+    // Account-bound tickets never degrade to anonymous if their user was deleted.
+    const actorUserBound = Boolean(row.actor_user_bound);
+    const actorUserId = row.actor_user_id ?? null;
+    if (actorUserBound && !actorUserId) return null;
+    if (actorUserId !== null && !(await isUserActive(tx, actorUserId))) {
+      return null;
+    }
     // serverId alone is not authority, and neither is being any pod: only the
     // pod owning this exact endpoint may redeem.
     if (row.target_server_id !== input.redeemingServerId) return null;
@@ -624,6 +706,8 @@ async function redeemBootstrapTx(
       browserPublicKeySpki: row.browser_public_key_spki,
       browserKeyThumbprint: input.proof.browserKeyThumbprint,
       sessionId: row.resume_session_id,
+      actorUserId,
+      actorUserBound,
     };
   })(db);
 }
@@ -675,6 +759,21 @@ export async function redeemBootstrapForRoute(input: {
   return input.db.transaction(async (tx) => {
     const redeemed = await redeemBootstrapTx(tx, input);
     if (!redeemed) return null;
+    if (redeemed.actorUserBound && !redeemed.actorUserId) {
+      throw new GuestAdmissionRefused();
+    }
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: redeemed.linkId !== null ? 'remote_desktop_guest' : 'remote_desktop_unattended',
+      stage: 'redeem',
+      actorUserId: redeemed.actorUserId,
+      hostId: redeemed.hostId,
+      serverId: input.redeemingServerId,
+      shareMode: redeemed.linkId !== null
+        ? resolveRemoteDesktopShareMode(redeemed.actorSource)
+        : REMOTE_DESKTOP_LINK_KIND.UNATTENDED,
+    })) {
+      throw new GuestAdmissionRefused();
+    }
     const keyHash = hashBrowserKey(redeemed.browserKeyThumbprint);
     let sessionId: string;
     let expiresAt = 0;

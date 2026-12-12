@@ -13,6 +13,7 @@ import {
   __resetTimelineCacheForTests,
 } from '../src/hooks/useTimeline.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '../../shared/cc-presets.js';
 
 vi.mock('../src/api.js', () => ({
   listSubSessions: vi.fn().mockResolvedValue([]),
@@ -348,5 +349,172 @@ describe('useSubSessions incognito lifecycle', () => {
     });
     expect(apiRef!.subSessions).toEqual([]);
     expect(isIncognitoTimelineSession('srv1', 'deck_sub_subnocap')).toBe(false);
+  });
+
+  it('updates incognito BYOK sub-session model and preset metadata on subsession.created without losing incognito state', async () => {
+    vi.mocked(createSubSession).mockResolvedValue({
+      id: 'subbyok',
+      sessionName: 'deck_sub_subbyok',
+      subSession: {
+        id: 'subbyok',
+        server_id: 'srv1',
+        type: 'codex-sdk',
+        shell_bin: null,
+        cwd: '/tmp/secret-byok',
+        label: 'BYOK Secret',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        incognito: true,
+      },
+    } as any);
+
+    const { ws, emit } = createMockWs();
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef).toBeTruthy());
+
+    await act(async () => {
+      await apiRef!.create('codex-sdk', undefined, '/tmp/secret-byok', 'BYOK Secret', {
+        parentSession: 'deck_main_brain',
+        ccPresetId: 'byok-preset-1',
+        incognito: true,
+      });
+    });
+
+    act(() => {
+      emit({
+        type: 'subsession.created',
+        id: 'subbyok',
+        sessionName: 'deck_sub_subbyok',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: 'should-remain-null',
+        ccPresetId: 'byok-preset-1',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+        requestedModel: 'gpt-6.2-sol',
+        activeModel: 'gpt-6.2-sol',
+        modelDisplay: 'gpt-6.2-sol',
+        state: 'idle',
+        incognito: true,
+      });
+    });
+
+    act(() => {
+      emit({
+        type: 'subsession.created',
+        id: 'subbyok',
+        sessionName: 'deck_sub_subbyok',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        ccPresetId: 'byok-preset-1',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+        requestedModel: 'gpt-6.2-astra',
+        activeModel: 'gpt-6.2-astra',
+        modelDisplay: 'gpt-6.2-astra',
+        state: 'idle',
+        incognito: true,
+      });
+    });
+
+    const updated = apiRef!.subSessions.find((s) => s.id === 'subbyok');
+    expect(updated).toMatchObject({
+      id: 'subbyok',
+      incognito: true,
+      ccPresetId: 'byok-preset-1',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      providerSessionId: null,
+    });
+    expect(buildSubSessionRebuildInputs(apiRef!.subSessions)).toEqual([]);
+  });
+
+  it('transitions stale-cache starting codex-sdk sub-sessions out of starting on CODEX_UNSUPPORTED_PRESET_PROTOCOL session.error', async () => {
+    vi.mocked(createSubSession)
+      .mockResolvedValueOnce({
+        id: 'subchat1',
+        sessionName: 'deck_sub_subchat1',
+        subSession: {
+          id: 'subchat1',
+          server_id: 'srv1',
+          type: 'codex-sdk',
+          shell_bin: null,
+          cwd: '/tmp/proj',
+          label: 'Stale Chat Sub',
+          closed_at: null,
+          cc_session_id: null,
+          gemini_session_id: null,
+          parent_session: 'deck_main_brain',
+          cc_preset: 'Chat Preset',
+        },
+      } as any)
+      .mockResolvedValueOnce({
+        id: 'subchatinc',
+        sessionName: 'deck_sub_subchatinc',
+        subSession: {
+          id: 'subchatinc',
+          server_id: 'srv1',
+          type: 'codex-sdk',
+          shell_bin: null,
+          cwd: '/tmp/proj',
+          label: 'Stale Chat Incognito',
+          closed_at: null,
+          cc_session_id: null,
+          gemini_session_id: null,
+          parent_session: 'deck_main_brain',
+          cc_preset: 'Chat Preset',
+          incognito: true,
+        },
+      } as any);
+
+    const { ws, emit } = createMockWs();
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef).toBeTruthy());
+
+    await act(async () => {
+      await apiRef!.create('codex-sdk', undefined, '/tmp/proj', 'Stale Chat Sub', {
+        parentSession: 'deck_main_brain',
+        ccPreset: 'Chat Preset',
+      });
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subchat1')?.state).toBe('starting');
+
+    act(() => {
+      emit({
+        type: 'session.error',
+        id: 'subchat1',
+        sessionName: 'deck_sub_subchat1',
+        project: 'deck_main_brain',
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        message: 'Preset "Chat Preset" uses OpenAI Chat Completions and is unsupported by Codex',
+      });
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subchat1')?.state).toBe('error');
+
+    await act(async () => {
+      await apiRef!.create('codex-sdk', undefined, '/tmp/proj', 'Stale Chat Incognito', {
+        parentSession: 'deck_main_brain',
+        ccPreset: 'Chat Preset',
+        incognito: true,
+      });
+    });
+    expect(apiRef!.subSessions.some((s) => s.id === 'subchatinc')).toBe(true);
+
+    act(() => {
+      emit({
+        type: 'session.error',
+        id: 'subchatinc',
+        sessionName: 'deck_sub_subchatinc',
+        project: 'deck_main_brain',
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        incognito: true,
+        message: 'Preset "Chat Preset" uses OpenAI Chat Completions and is unsupported by Codex',
+      });
+    });
+    expect(apiRef!.subSessions.some((s) => s.id === 'subchatinc')).toBe(false);
+    expect(isIncognitoTimelineSession('srv1', 'deck_sub_subchatinc')).toBe(false);
   });
 });

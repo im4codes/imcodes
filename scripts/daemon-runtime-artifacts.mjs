@@ -107,6 +107,15 @@ const ONNXRUNTIME_GPU_STRIP_RULES = Object.freeze([
   { os: 'win32', arch: 'arm64', files: ['dxcompiler.dll', 'dxil.dll'] },
 ]);
 
+const BUN_PTY_TARGET_BINARIES = Object.freeze({
+  'darwin-arm64': new Set(['librust_pty_arm64.dylib']),
+  'darwin-x64': new Set(['librust_pty.dylib']),
+  'linux-x64': new Set(['librust_pty.so', 'librust_pty_musl.so']),
+  'linux-arm64': new Set(['librust_pty_arm64.so', 'librust_pty_arm64_musl.so']),
+  'win32-x64': new Set(['rust_pty.dll']),
+  'win32-arm64': new Set(['rust_pty_arm64.dll']),
+});
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -325,6 +334,17 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     }
     if (hostOs !== target.os || hostArch !== target.arch) {
       measureAndRemove(join(nodePtyRoot, 'build'));
+    }
+  }
+
+  // 6. Prune bun-pty foreign native binaries in rust-pty/target/release.
+  const bunPtyReleaseDir = join(nodeModulesDir, 'bun-pty', 'rust-pty', 'target', 'release');
+  const allowedBunPtyBinaries = BUN_PTY_TARGET_BINARIES[target.target];
+  if (allowedBunPtyBinaries && existsSync(bunPtyReleaseDir)) {
+    for (const entry of readdirSync(bunPtyReleaseDir)) {
+      if (/\.(?:dylib|so|dll)$/i.test(entry) && !allowedBunPtyBinaries.has(entry)) {
+        measureAndRemove(join(bunPtyReleaseDir, entry));
+      }
     }
   }
 
@@ -831,8 +851,8 @@ export function createArchiveFromDir(stageDir, archivePath, format, options = {}
 }
 
 /**
- * Verify a packaged archive against its `.manifest.json` (both archive digest
- * and, by default, extracting into an isolated temp dir to verify every file).
+ * Verify a `.manifest.json` (shape, official Node provenance, optional expected version/commit/os/arch)
+ * and, unless `options.manifestOnly` is true, verify the packaged archive against it.
  */
 export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   const absManifestPath = resolve(manifestPath);
@@ -846,11 +866,23 @@ export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   if (options.expectedVersion && manifest.build.version !== normalizeNodeExeBuildVersion(options.expectedVersion)) {
     throw new Error(`daemon-runtime version mismatch: expected ${options.expectedVersion}, got ${manifest.build.version}`);
   }
+  if (options.expectedCommit) {
+    const normalizedCommit = String(options.expectedCommit).trim().toLowerCase();
+    if (!/^[a-f0-9]{7,64}$/.test(normalizedCommit)) {
+      throw new Error(`invalid expected daemon-runtime commit: ${options.expectedCommit}`);
+    }
+    if (manifest.build.commit !== normalizedCommit) {
+      throw new Error(`daemon-runtime commit mismatch: expected ${normalizedCommit}, got ${manifest.build.commit}`);
+    }
+  }
   if (options.expectedOs && manifest.artifact.os !== options.expectedOs) {
     throw new Error(`daemon-runtime os mismatch: expected ${options.expectedOs}, got ${manifest.artifact.os}`);
   }
   if (options.expectedArch && manifest.artifact.arch !== options.expectedArch) {
     throw new Error(`daemon-runtime arch mismatch: expected ${options.expectedArch}, got ${manifest.artifact.arch}`);
+  }
+  if (options.manifestOnly) {
+    return manifest;
   }
 
   const artifactDir = options.artifactDir ? resolve(options.artifactDir) : dirname(absManifestPath);
@@ -879,6 +911,14 @@ export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   return manifest;
 }
 
+/**
+ * Verify a standalone daemon-runtime `.manifest.json` without requiring the
+ * `.tar.gz`/`.zip` archive on disk (used when reusing a slim image bundle).
+ */
+export async function verifyDaemonRuntimeManifest(manifestPath, options = {}) {
+  return verifyDaemonRuntimeArchive(manifestPath, { ...options, manifestOnly: true });
+}
+
 export async function writeDaemonRuntimeJson(filePath, value) {
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 });
 }
@@ -886,20 +926,31 @@ export async function writeDaemonRuntimeJson(filePath, value) {
 function parseCliArgs(argv) {
   const [command, ...rest] = argv;
   if (command !== 'verify') {
-    throw new Error('usage: daemon-runtime-artifacts.mjs verify <manifestPath> [--expected-version <v>] [--os <os>] [--arch <arch>] [--allow-local-node] [--archive-only]');
+    throw new Error('usage: daemon-runtime-artifacts.mjs verify <manifestPath> [--expected-version <v>] [--expected-commit <sha>] [--os <os>] [--arch <arch>] [--allow-local-node] [--archive-only] [--manifest-only]');
   }
   const positional = [];
   const flags = {
     requireOfficialNode: true,
     verifyContents: true,
+    manifestOnly: false,
   };
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
-    if (arg === '--expected-version') flags.expectedVersion = rest[++i];
-    else if (arg === '--os') flags.expectedOs = rest[++i];
-    else if (arg === '--arch') flags.expectedArch = rest[++i];
-    else if (arg === '--allow-local-node') flags.requireOfficialNode = false;
+    if (arg === '--expected-version') {
+      if (i + 1 >= rest.length) throw new Error('missing value for --expected-version');
+      flags.expectedVersion = rest[++i];
+    } else if (arg === '--expected-commit') {
+      if (i + 1 >= rest.length) throw new Error('missing value for --expected-commit');
+      flags.expectedCommit = rest[++i];
+    } else if (arg === '--os') {
+      if (i + 1 >= rest.length) throw new Error('missing value for --os');
+      flags.expectedOs = rest[++i];
+    } else if (arg === '--arch') {
+      if (i + 1 >= rest.length) throw new Error('missing value for --arch');
+      flags.expectedArch = rest[++i];
+    } else if (arg === '--allow-local-node') flags.requireOfficialNode = false;
     else if (arg === '--archive-only') flags.verifyContents = false;
+    else if (arg === '--manifest-only') flags.manifestOnly = true;
     else if (arg.startsWith('--')) throw new Error(`unknown option: ${arg}`);
     else positional.push(arg);
   }
@@ -913,9 +964,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   Promise.resolve().then(async () => {
     const { manifestPath, flags } = parseCliArgs(process.argv.slice(2));
     const manifest = await verifyDaemonRuntimeArchive(manifestPath, flags);
-    console.log(
-      `verified ${manifest.artifact.fileName} (${manifest.artifact.os}-${manifest.artifact.arch}, ${manifest.fileCount} files, ${(manifest.artifact.size / 1048576).toFixed(1)} MB compressed, ${(manifest.totalUncompressedBytes / 1048576).toFixed(1)} MB uncompressed)`,
-    );
+    if (flags.manifestOnly) {
+      console.log(
+        `verified manifest ${manifest.artifact.fileName} (${manifest.artifact.os}-${manifest.artifact.arch}, ${manifest.fileCount} files, expected archive ${(manifest.artifact.size / 1048576).toFixed(1)} MB compressed, ${(manifest.totalUncompressedBytes / 1048576).toFixed(1)} MB uncompressed)`,
+      );
+    } else {
+      console.log(
+        `verified ${manifest.artifact.fileName} (${manifest.artifact.os}-${manifest.artifact.arch}, ${manifest.fileCount} files, ${(manifest.artifact.size / 1048576).toFixed(1)} MB compressed, ${(manifest.totalUncompressedBytes / 1048576).toFixed(1)} MB uncompressed)`,
+      );
+    }
   }).catch((err) => {
     console.error(`daemon-runtime verification failed: ${err?.message ?? err}`);
     process.exit(1);

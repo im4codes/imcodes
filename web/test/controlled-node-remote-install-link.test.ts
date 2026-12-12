@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.fn();
@@ -13,6 +13,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
 
 import {
   buildControlledNodeBootstrapUrl,
+  listControlledNodeRemoteInstallLinks,
   mintControlledNodeExecutableTicket,
   mintControlledNodeInstallCommand,
   mintControlledNodeRemoteInstallLink,
@@ -34,7 +35,8 @@ function ticketResponse(extra: Record<string, unknown> = {}) {
     ticketId: 'ticket-1',
     os: 'win',
     arch: 'x64',
-    filename: 'imcodes-node.exe',
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    filename: 'imcodes-edge.exe',
     sizeBytes: 81_471_184,
     sha256: VALID_SHA256,
     expiresAt: NOW + CONTROLLED_NODE_TICKET_TTL_MS[CONTROLLED_NODE_TICKET_DELIVERY.BROWSER],
@@ -69,7 +71,7 @@ describe('controlled-node remote install link', () => {
     expect(sentBody().delivery).toBe(CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK);
     expect(link.ticketId).toBe('ticket-1');
     expect(link.expiresAt).toBeNull();
-    expect(link.url).toBe(buildControlledNodeBootstrapUrl('raw-ticket-value'));
+    expect(link.url).toBe(buildControlledNodeBootstrapUrl('raw-ticket-value', CONTROLLED_NODE_ABI_EDGE));
   });
 
   it('carries the secret in the fragment, never in the request line', async () => {
@@ -85,11 +87,7 @@ describe('controlled-node remote install link', () => {
     expect(`${parsed.origin}${parsed.pathname}`).not.toContain('raw-ticket-value');
   });
 
-  it('never sends a group on any mint path', async () => {
-    // Enrolment binds a device to a user. A group is an association made
-    // afterwards, on a machine that already exists, so nothing in the mint has
-    // any business naming one -- and while it could, every link minted without
-    // one was refused at redeem with a 401.
+  it('omits group when unselected and forwards optional teamId when specified across all deliveries and revoke', async () => {
     apiFetch.mockResolvedValueOnce(ticketResponse());
     await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' });
     expect(sentBody()).not.toHaveProperty('teamId');
@@ -107,6 +105,28 @@ describe('controlled-node remote install link', () => {
     }));
     await mintControlledNodeInstallCommand({ os: 'win', arch: 'x64' });
     expect(lastSentBody()).not.toHaveProperty('teamId');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse());
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' }, undefined, undefined, 'grp-1');
+    expect(lastSentBody().teamId).toBe('grp-1');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      expiresAt: null,
+    }));
+    await mintControlledNodeRemoteInstallLink({ os: 'win', arch: 'x64' }, undefined, 'grp-2');
+    expect(lastSentBody().teamId).toBe('grp-2');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      installCommand: 'curl -fsSL https://example.test/i | sh',
+    }));
+    await mintControlledNodeInstallCommand({ os: 'win', arch: 'x64' }, undefined, 'grp-3');
+    expect(lastSentBody().teamId).toBe('grp-3');
+
+    apiFetch.mockResolvedValueOnce({ revoked: true, count: 1 });
+    await revokeControlledNodeRemoteInstallLink({ os: 'win', arch: 'x64' }, undefined, 'grp-2');
+    expect(lastSentBody().teamId).toBe('grp-2');
   });
   it('omits the delivery key entirely for the default, so older servers still mint', async () => {
     // The server body schema is strict; sending `delivery: 'browser'` to a
@@ -152,6 +172,35 @@ describe('controlled-node remote install link', () => {
         version: 2, os: 'win', arch: 'x64', delivery: 'remote_link', hostServerId: 'host-7',
       }),
     }));
+
+    apiFetch.mockResolvedValueOnce({ revoked: true });
+    await expect(revokeControlledNodeRemoteInstallLink(
+      { os: 'win', arch: 'x64' }, undefined, undefined, '11111111-1111-4111-8111-111111111111',
+    )).resolves.toBe(true);
+    expect(lastSentBody()).toEqual({
+      version: 2,
+      os: 'win',
+      arch: 'x64',
+      delivery: 'remote_link',
+      ticketId: '11111111-1111-4111-8111-111111111111',
+    });
+
+    apiFetch.mockResolvedValueOnce({
+      links: [{
+        ticketId: '11111111-1111-4111-8111-111111111111',
+        os: 'win',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'deleted',
+        createdAt: 1700000000000,
+      }],
+    });
+    const links = await listControlledNodeRemoteInstallLinks();
+    expect(links).toHaveLength(1);
+    expect(links[0]?.teamStatus).toBe('deleted');
   });
 });
 
@@ -167,5 +216,34 @@ describe('ABI-scoped browser tickets', () => {
   it('refuses an older server dropping the requested profile', async () => {
     apiFetch.mockResolvedValueOnce(ticketResponse({ os: 'linux', arch: 'x64' }));
     await expect(mintControlledNodeExecutableTicket(selection)).rejects.toThrow('invalid_ticket_response');
+  });
+
+  it('mints and revokes remote install links for linux arm64 edge', async () => {
+    const edgeSelection = { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE } as const;
+    apiFetch.mockResolvedValueOnce(ticketResponse({ ...edgeSelection, delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK }));
+    const link = await mintControlledNodeRemoteInstallLink(edgeSelection);
+    expect(sentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(new URL(link.url).hash).toContain(`${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`);
+
+    apiFetch.mockResolvedValueOnce({ revoked: true });
+    expect(await revokeControlledNodeRemoteInstallLink(edgeSelection)).toBe(true);
+    expect(sentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+  });
+
+  it('defaults omitted abiProfile requests to edge and forwards explicit modern abiProfile', async () => {
+    apiFetch.mockResolvedValueOnce(ticketResponse());
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' }, TEST_DESK_ID);
+    expect(lastSentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      abiProfile: undefined,
+      filename: 'imcodes-node.exe',
+    }));
+    const modernTicket = await mintControlledNodeExecutableTicket(
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      TEST_DESK_ID,
+    );
+    expect(lastSentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_MODERN);
+    expect(modernTicket.abiProfile).toBeUndefined();
   });
 });

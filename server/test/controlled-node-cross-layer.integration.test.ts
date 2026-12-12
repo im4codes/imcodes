@@ -38,6 +38,7 @@ import {
   createMachineExecRoutes,
   machineExecAuditIntentStore,
 } from '../src/routes/machine-exec.js';
+import { configureServerHttpTimeouts, SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS } from '../src/index.js';
 import { computerUseRelayDeadlineMs, createMachineComputerUseRoutes } from '../src/routes/machine-computer-use.js';
 import { WsBridge } from '../src/ws/bridge.js';
 
@@ -343,8 +344,14 @@ describe('controlled-node cross-layer product path', () => {
   });
 
   it('carries computer_use_call through MCP, daemon client, HTTP route, Bridge, and generation-bound result registry', async () => {
-    expect(computerUseRelayDeadlineMs({ tool: 'shell_session1', timeoutMs: 900_000 })).toBe(930_000);
+    expect(computerUseRelayDeadlineMs({ tool: 'shell_session1' })).toBe(1_830_000);
+    expect(computerUseRelayDeadlineMs({ tool: 'shell_session1', timeoutMs: 3_600_000 })).toBe(3_630_000);
+    expect(computerUseRelayDeadlineMs({ tool: 'list_apps' })).toBe(60_000);
     expect(computerUseRelayDeadlineMs({ tool: 'list_apps', timeoutMs: 120_000 })).toBe(150_000);
+    const fakeServer: { requestTimeout?: number } = {};
+    configureServerHttpTimeouts(fakeServer);
+    expect(fakeServer.requestTimeout).toBe(SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS);
+    expect(SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS).toBe(3_660_000);
     socket.mode = 'worker';
     const client = await connectMcp(machineDeps());
     const docs = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS, arguments: { topic: 'workflow' } });
@@ -352,7 +359,7 @@ describe('controlled-node cross-layer product path', () => {
     expect(docs.structuredContent).toMatchObject({ status: 'ok', topic: 'workflow' });
     const result = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-      arguments: { machine: target.nodeId, tool: 'shell_session1', timeoutMs: 900_000 },
+      arguments: { machine: target.nodeId, tool: 'shell_session1', timeoutMs: 3_600_000 },
     });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({

@@ -2,6 +2,23 @@ import XCTest
 @testable import StreamingSpeechPlugin
 
 final class BuiltInMicAndRawPcmTests: XCTestCase {
+    private func assertSingleFinalDecode(
+        _ decodedInputs: [[Float]],
+        preserves pcm: [Float],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(decodedInputs.count, 1, "Expected one final decode", file: file, line: line)
+        guard let decoded = decodedInputs.last else { return }
+
+        // A final decode appends 200ms of silence at 16kHz, exactly once.
+        // These finite fixtures are below the soft limiter knee, so the
+        // unity-gain speech processing must preserve every original sample.
+        XCTAssertEqual(decoded.count, pcm.count + 3_200, file: file, line: line)
+        XCTAssertEqual(Array(decoded.prefix(pcm.count)), pcm, "PCM prefix must be unchanged and in order", file: file, line: line)
+        XCTAssertTrue(decoded.dropFirst(pcm.count).allSatisfy { $0 == 0 }, "Final padding must be entirely silent", file: file, line: line)
+    }
+
     func testBuiltInMicRoutePolicyPrefersBuiltInMicOverHeadsetAndBluetooth() {
         let inputs = [
             AudioInputCandidate(uid: "bt-hfp-airpods", portType: "BluetoothHFP"),
@@ -83,7 +100,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         ) { events.append($0) }
 
         let decodedBatchesLock = NSLock()
-        var capturedSamples: [Float] = []
+        var capturedDecodes: [[Float]] = []
         let initial = (0..<1600).map { Float($0 + 1) * 0.0001 }
         let live = (0..<800).map { Float(2000 + $0) * 0.0001 }
 
@@ -93,7 +110,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
                 SpeechCoordinator.Decoder(
                     decode: { samples, prefixTokens, _ in
                         decodedBatchesLock.lock()
-                        capturedSamples = samples
+                        capturedDecodes.append(samples)
                         decodedBatchesLock.unlock()
                         return ("hello world", prefixTokens)
                     },
@@ -108,17 +125,19 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         coordinator.offerSamples(live, owner: owner, onOverloadTeardown: {})
 
         let stopExp = expectation(description: "stop completes")
-        coordinator.endCapture(stopCompletion: { _ in stopExp.fulfill() }, stopAudio: {})
+        coordinator.endCapture(stopCompletion: { error in
+            XCTAssertNil(error)
+            stopExp.fulfill()
+        }, stopAudio: {})
         wait(for: [stopExp], timeout: 5.0)
 
         decodedBatchesLock.lock()
-        let decodedCount = capturedSamples.count
-        let firstVal = capturedSamples.first ?? 0
+        let decodedInputs = capturedDecodes
         decodedBatchesLock.unlock()
 
-        // No 320-sample warmup clipping; all initial + live samples decoded together in order.
-        XCTAssertEqual(decodedCount, initial.count + live.count)
-        XCTAssertGreaterThan(firstVal, 0)
+        // No 320-sample warmup clipping; all initial + live samples are in
+        // order before the final decoder-only silence.
+        assertSingleFinalDecode(decodedInputs, preserves: initial + live)
         XCTAssertTrue(events.contains(.final("hello world")))
     }
 
@@ -138,7 +157,912 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         )
 
         XCTAssertEqual(text, "transcribed prefill")
-        XCTAssertFalse(decodedInputs.isEmpty)
-        XCTAssertEqual(decodedInputs.last?.count, totalSamples)
+        assertSingleFinalDecode(decodedInputs, preserves: pcm)
+    }
+
+    func testRawPcmStartControllerRetainsCallAcrossOwnershipTakeAndPreventsDoubleSettle() {
+        final class FakeCapCall {
+            var resolveCount = 0
+            var rejectMessages: [String] = []
+            func resolve() { resolveCount += 1 }
+            func reject(_ msg: String) { rejectMessages.append(msg) }
+        }
+
+        let controller = RawPcmStartController<FakeCapCall>()
+        var settledCall: FakeCapCall? = {
+            var externalCall: FakeCapCall? = FakeCapCall()
+            weak var weakRef = externalCall
+            let (token, superseded) = controller.beginStart(externalCall!)
+            XCTAssertNil(superseded)
+            XCTAssertTrue(controller.hasPendingStart)
+            XCTAssertTrue(controller.isExpected(token: token))
+
+            // Drop the caller's local ref just like Capacitor returning from @objc startRawPcmCapture.
+            externalCall = nil
+            XCTAssertNotNil(weakRef)
+
+            // Consuming ownership clears internal state first, yet strong return value keeps call alive.
+            let taken = controller.takePendingIfCurrent(token: token)
+            XCTAssertFalse(controller.hasPendingStart)
+            XCTAssertFalse(controller.isExpected(token: token))
+            XCTAssertNotNil(taken)
+            XCTAssertNotNil(weakRef)
+
+            // Duplicate settle attempt must return nil.
+            XCTAssertNil(controller.takePendingIfCurrent(token: token))
+            XCTAssertNil(controller.invalidateAndTakePending())
+            taken?.resolve()
+            return taken
+        }()
+
+        XCTAssertEqual(settledCall?.resolveCount, 1)
+        XCTAssertEqual(settledCall?.rejectMessages, [])
+        settledCall = nil
+    }
+
+    func testRawPcmStartControllerInvalidatesInFlightStartOnConcurrentStopOrSupersede() {
+        final class FakeCapCall {
+            var resolved = 0
+            var rejected: [String] = []
+        }
+
+        let controller = RawPcmStartController<FakeCapCall>()
+        let call1 = FakeCapCall()
+        let (token1, sup1) = controller.beginStart(call1)
+        XCTAssertNil(sup1)
+
+        // Concurrent stop invalidates token1 synchronously before audioQueue installs tap.
+        let cancelled = controller.invalidateAndTakePending()
+        XCTAssertTrue(cancelled === call1)
+        cancelled?.rejected.append("Raw PCM capture stopped before ready")
+        XCTAssertFalse(controller.isExpected(token: token1))
+        XCTAssertNil(controller.takePendingIfCurrent(token: token1))
+
+        // Superseding an active pending start returns prior call once and invalidates its token.
+        let call2 = FakeCapCall()
+        let (token2, sup2) = controller.beginStart(call2)
+        XCTAssertNil(sup2)
+        let call3 = FakeCapCall()
+        let (token3, sup3) = controller.beginStart(call3)
+        XCTAssertTrue(sup3 === call2)
+        XCTAssertFalse(controller.isExpected(token: token2))
+        XCTAssertTrue(controller.isExpected(token: token3))
+        XCTAssertNil(controller.takePendingIfCurrent(token: token2))
+        XCTAssertTrue(controller.takePendingIfCurrent(token: token3) === call3)
+    }
+
+    func testExpiredRawPcmSuccessOrErrorCannotReleaseNewerTapOrPhoneCaptureOccupancy() {
+        final class FakeCapCall {
+            var resolved = 0
+            var rejected: [String] = []
+        }
+
+        let controller = RawPcmStartController<FakeCapCall>()
+
+        // Round-trip race: start(A) installs tap A on audioQueue and queues completion to main.
+        // Before A's main completion runs: stop(A) invalidates A, then start(B) begins on main
+        // and runs on audioQueue after stop(A), installing tap B (ownerB) with rawPcmActiveOwner = ownerB.
+        let callA = FakeCapCall()
+        let (tokenA, _) = controller.beginStart(callA)
+        let ownerA: UInt64 = 1
+
+        var activeRawPcmTapOwner: UInt64? = ownerA
+        var activeAsrTapOwner: UInt64? = nil
+        var rawPcmActiveOwner: UInt64 = ownerA
+        var phoneCaptureActive = true
+
+        // stop(A) runs on main then audioQueue.
+        let cancelledA = controller.invalidateAndTakePending()
+        XCTAssertTrue(cancelledA === callA)
+        cancelledA?.rejected.append("Raw PCM capture stopped before ready")
+        rawPcmActiveOwner = 0
+        activeRawPcmTapOwner = nil
+
+        // start(B) runs on main then audioQueue, installing tap B (raw PCM, so activeAsrTapOwner == nil).
+        let callB = FakeCapCall()
+        let (tokenB, _) = controller.beginStart(callB)
+        let ownerB: UInt64 = 2
+        rawPcmActiveOwner = ownerB
+        activeRawPcmTapOwner = ownerB
+        phoneCaptureActive = true
+
+        // 1) Expired main success callback for A runs: takePendingIfCurrent(tokenA) returns nil,
+        // so A MUST NOT clear B's rawPcmActiveOwner or enqueue audioQueue teardown against B's tap.
+        XCTAssertNil(controller.takePendingIfCurrent(token: tokenA))
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldRollbackTapOnAudioQueue(
+                expectedOwner: ownerA,
+                activeRawPcmTapOwner: activeRawPcmTapOwner,
+                activeAsrTapOwner: activeAsrTapOwner
+            )
+        )
+        XCTAssertEqual(rawPcmActiveOwner, ownerB)
+        XCTAssertEqual(activeRawPcmTapOwner, ownerB)
+        XCTAssertTrue(phoneCaptureActive)
+        XCTAssertTrue(controller.isExpected(token: tokenB))
+
+        // B settles normally on main.
+        let settledB = controller.takePendingIfCurrent(token: tokenB)
+        settledB?.resolved += 1
+        XCTAssertEqual(callB.resolved, 1)
+
+        // 2) Expired error callback for A (e.g., permission/engine error) arriving after stop(A)+start(C)
+        // while C is still starting on audioQueue (rawPcmActiveOwner == 0, activeMainOwner == 0):
+        // A cannot consume C's pending token, so A MUST NOT release SharedSpeechRecognizerStore phoneCaptureActive.
+        let callExpired = FakeCapCall()
+        let (tokenExpired, _) = controller.beginStart(callExpired)
+        _ = controller.invalidateAndTakePending()
+        let callC = FakeCapCall()
+        let (tokenC, _) = controller.beginStart(callC)
+        rawPcmActiveOwner = 0
+        let consumedExpired = controller.takePendingIfCurrent(token: tokenExpired)
+        XCTAssertNil(consumedExpired)
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldReleasePhoneCaptureOnError(
+                consumedPendingStart: consumedExpired != nil,
+                activeMainOwner: 0,
+                isRawPcmCaptureActive: rawPcmActiveOwner != 0,
+                hasPendingRawPcmStart: controller.hasPendingStart
+            )
+        )
+        // Whereas if C itself fails and consumes tokenC with no other owners active, occupancy releases cleanly.
+        let consumedC = controller.takePendingIfCurrent(token: tokenC)
+        XCTAssertTrue(consumedC === callC)
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldReleasePhoneCaptureOnError(
+                consumedPendingStart: consumedC != nil,
+                activeMainOwner: 0,
+                isRawPcmCaptureActive: rawPcmActiveOwner != 0,
+                hasPendingRawPcmStart: controller.hasPendingStart
+            )
+        )
+        _ = activeAsrTapOwner
+    }
+
+    func testRawPcmChunkEncoderFlushPreservesPartialTailWithoutDroppingOnResetOrder() {
+        let encoder = RawPcmChunkEncoder()
+        let first = encoder.append(samples: Array(repeating: 0.1, count: RawPcmChunkEncoder.targetChunkSamples))
+        XCTAssertEqual(first.count, 1)
+        let pendingPartial = encoder.append(samples: Array(repeating: 0.2, count: 400))
+        XCTAssertTrue(pendingPartial.isEmpty)
+
+        // Tail must flush completely before reset discards encoder buffer
+        let tail = encoder.flush()
+        XCTAssertNotNil(tail)
+        XCTAssertEqual(Data(base64Encoded: tail!.pcmBase64)?.count, 400 * 2)
+        encoder.reset()
+        XCTAssertNil(encoder.flush())
+    }
+
+    func testRawPcmCaptureStreamWaitsForInFlightCallbackBeforeTailFlushAndFiltersAbortAndNewOwner() {
+        let mainQueue = DispatchQueue(label: "test.rawpcm.main")
+        let callbackQueue = DispatchQueue(label: "test.rawpcm.callback", attributes: .concurrent)
+        let stopQueue = DispatchQueue(label: "test.rawpcm.stop")
+
+        var events: [String] = []
+        let eventsLock = NSLock()
+        let recordEvent: (String) -> Void = { label in
+            eventsLock.lock()
+            events.append(label)
+            eventsLock.unlock()
+        }
+
+        let stream = RawPcmCaptureStream { block in
+            mainQueue.async(execute: block)
+        }
+        let owner1 = stream.beginNextSession()!
+        XCTAssertTrue(stream.admitCallback(owner: owner1))
+
+        let stopClosedAdmission = DispatchSemaphore(value: 0)
+        let stopResolved = DispatchSemaphore(value: 0)
+        stopQueue.async {
+            _ = stream.beginStopAdmission(owner: owner1, flush: true)
+            stopClosedAdmission.signal()
+            stream.finishStopAndFlush(owner: owner1, flush: true, waitTimeoutSeconds: 2.0) { tail in
+                if tail != nil {
+                    recordEvent("tail")
+                }
+                recordEvent("resolve")
+                stopResolved.signal()
+            }
+        }
+
+        XCTAssertEqual(stopClosedAdmission.wait(timeout: .now() + 1.0), .success)
+        // Admission is closed immediately when stop begins.
+        XCTAssertFalse(stream.admitCallback(owner: owner1))
+        // Stop MUST wait for the already-admitted in-flight callback instead of flushing ahead of it.
+        XCTAssertEqual(stopResolved.wait(timeout: .now() + 0.05), .timedOut)
+
+        // Complete the admitted callback with 1 full chunk (1600 samples) + 400 tail samples.
+        let oneChunkPlusTail = Array(repeating: Float(0.15), count: RawPcmChunkEncoder.targetChunkSamples + 400)
+        callbackQueue.sync {
+            stream.finishCallback(owner: owner1, samples: oneChunkPlusTail) { chunks in
+                for idx in chunks.indices {
+                    recordEvent("chunk:\(idx)")
+                }
+            }
+        }
+
+        XCTAssertEqual(stopResolved.wait(timeout: .now() + 1.0), .success)
+        // Drain any remaining main blocks cleanly.
+        mainQueue.sync {}
+        eventsLock.lock()
+        let recorded = events
+        eventsLock.unlock()
+        XCTAssertEqual(recorded, ["chunk:0", "tail", "resolve"])
+
+        // 2) Abort (flush: false) + immediate new owner MUST filter all stale owner2 chunks without affecting owner3.
+        let owner2 = stream.beginNextSession()!
+        XCTAssertTrue(stream.admitCallback(owner: owner2))
+        _ = stream.beginStopAdmission(owner: owner2, flush: false)
+        let owner3 = stream.beginNextSession()!
+        var leakedOwner2 = false
+        stream.finishCallback(owner: owner2, samples: oneChunkPlusTail) { _ in
+            leakedOwner2 = true
+        }
+        mainQueue.sync {}
+        XCTAssertFalse(leakedOwner2)
+        XCTAssertEqual(stream.activeOwner, owner3)
+    }
+
+    func testStaleAsrEndCaptureAndRawPcmStopNeverTeardownNewerAudioOwner() {
+        // 1. Stale ASR startSpeech failure cannot teardown a newer activeMainOwner
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                activeMainOwner: 2,
+                expectedOwner: 1
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                activeMainOwner: 2,
+                expectedOwner: 2
+            )
+        )
+
+        // 2. Stale ASR endCapture cannot stop audio while raw PCM owns the tap or has pending start
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: 3,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: true,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: true
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+
+        // 3. Stale/empty raw PCM stop cannot stop audio when ASR or a newer raw PCM owner holds the tap
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: 4,
+                activeRawPcmTapOwner: nil,
+                capturedOwner: 0
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 4
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 0
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 5
+            )
+        )
+    }
+
+    func testZeroPcmTapWatchdogTriggersBoundedRebuildOnlyForInitialAllZeroAudio() {
+        let watchdog = ZeroPcmTapWatchdog()
+        let zero200ms = [Float](repeating: 0.0, count: 3200)
+        let negZero200ms = [Float](repeating: -0.0, count: 3200)
+
+        // Mismatched / cleared owner never triggers.
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Owner 1 begins capture: first 200ms exact zeros -> not yet >= 400ms.
+        watchdog.beginCapture(owner: 1)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        // Reaches 400ms (>= 6400 zero samples across >= 2 callbacks) -> attempt 1.
+        XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .triggerRebuild(attempt: 1))
+        // Duplicate callbacks while rebuild is in flight are coalesced.
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Complete attempt 1 -> next 400ms zeros triggers bounded attempt 2.
+        watchdog.finishRebuildAttempt(owner: 1, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .triggerRebuild(attempt: 2))
+
+        // After maxRebuilds (2), further exact-zero callbacks are bounded and do not loop.
+        watchdog.finishRebuildAttempt(owner: 1, succeeded: false)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Owner 2 begins a fresh capture with quiet-room tiny non-zero samples -> never triggers,
+        // including during subsequent long post-speech exact-zero silence.
+        watchdog.beginCapture(owner: 2)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        let quietMicFloor: [Float] = Array(repeating: 0.0, count: 3199) + [1e-5]
+        XCTAssertEqual(watchdog.observe(samples: quietMicFloor, owner: 2), .none)
+        for _ in 0..<10 {
+            XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        }
+
+        // Active route change re-arms zero-detection for the restarted tap without resetting attempt cap.
+        watchdog.noteTapRestarted(owner: 2)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 1))
+        watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 2))
+        watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+
+        // Single huge zero callback (< minimumZeroCallbacks=2) waits for 2nd callback.
+        watchdog.beginCapture(owner: 3)
+        let single800ms = [Float](repeating: 0.0, count: 12_800)
+        XCTAssertEqual(watchdog.observe(samples: single800ms, owner: 3), .none)
+        XCTAssertEqual(watchdog.observe(samples: [0.0], owner: 3), .triggerRebuild(attempt: 1))
+    }
+
+    func testRawPcmCaptureStreamIsActiveSessionStopsImmediatelyOnFlushStopAdmission() {
+        let stream = RawPcmCaptureStream(dispatchMain: { $0() })
+        let owner = stream.beginNextSession()
+        XCTAssertNotNil(owner)
+        guard let owner else { return }
+        XCTAssertTrue(stream.isActiveSession(owner: owner))
+        XCTAssertFalse(stream.isActiveSession(owner: owner + 1))
+
+        let stoppedOwner = stream.beginStopAdmission(flush: true)
+        XCTAssertEqual(stoppedOwner, owner)
+        XCTAssertFalse(stream.isActiveSession(owner: owner))
+    }
+
+    func testZeroPcmRebuildCoordinatorPreservesOwnershipAcrossAttempt1AndAttempt2ForRawPcmAndAsr() {
+        for isRawPcm in [true, false] {
+            let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_600, minimumZeroCallbacks: 2, maxRebuilds: 2)
+            let rawStream = isRawPcm ? RawPcmCaptureStream(dispatchMain: { $0() }) : nil
+            let owner: UInt64
+            if let rawStream, let streamOwner = rawStream.beginNextSession() {
+                owner = streamOwner
+            } else {
+                owner = 202
+            }
+            var activeTapOwner: UInt64? = owner
+            watchdog.beginCapture(owner: owner)
+
+            var cycleFlags: [Bool] = []
+            var reinstallCount = 0
+            var abortCount = 0
+
+            let isStillActive: () -> Bool = {
+                if let rawStream {
+                    return rawStream.isActiveSession(owner: owner) && activeTapOwner == owner
+                }
+                return activeTapOwner == owner
+            }
+
+            let zeros = [Float](repeating: 0, count: 900)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 1 rebuild trigger (isRawPcm=\(isRawPcm))")
+            }
+            XCTAssertEqual(attempt1, 1)
+
+            // Attempt 1 prepare preserves tap ownership and watchdog owner (no clear before reinstall).
+            let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt1,
+                watchdog: watchdog,
+                isStillActive: isStillActive,
+                prepareEngineAndSession: { cycleSessionFirst in
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    XCTAssertEqual(activeTapOwner, owner)
+                    reinstallCount += 1
+                },
+                scheduleRetry: { _ in XCTFail("Unexpected retry after success") },
+                abortStaleCapture: { abortCount += 1 },
+                failActiveCapture: { detail in XCTFail("Unexpected failure: \(detail)") }
+            )
+            XCTAssertEqual(outcome1, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false])
+            XCTAssertEqual(reinstallCount, 1)
+            XCTAssertEqual(abortCount, 0)
+            XCTAssertTrue(isStillActive())
+
+            // Continuing all-zero buffers after attempt 1 must trigger attempt 2 with cycleSessionFirst=true.
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt2) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 2 rebuild trigger (isRawPcm=\(isRawPcm))")
+            }
+            XCTAssertEqual(attempt2, 2)
+
+            let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt2,
+                watchdog: watchdog,
+                isStillActive: isStillActive,
+                prepareEngineAndSession: { cycleSessionFirst in
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    XCTAssertEqual(activeTapOwner, owner)
+                    reinstallCount += 1
+                },
+                scheduleRetry: { _ in XCTFail("Unexpected retry after success") },
+                abortStaleCapture: { abortCount += 1 },
+                failActiveCapture: { detail in XCTFail("Unexpected failure: \(detail)") }
+            )
+            XCTAssertEqual(outcome2, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false, true])
+            XCTAssertEqual(reinstallCount, 2)
+            XCTAssertEqual(abortCount, 0)
+
+            // Watchdog budget is exhausted at maxRebuilds=2 (attempt 3 never triggers).
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            activeTapOwner = nil
+        }
+    }
+
+    func testZeroPcmRebuildCoordinatorAbortsCleanlyWhenStoppedOrBackgroundedMidRebuild() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 777
+        var active = true
+        var reinstallCount = 0
+        var abortCount = 0
+
+        watchdog.beginCapture(owner: owner)
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected triggerRebuild")
+        }
+
+        // Capture stops or backgrounds while preparing engine/session -> must not reinstall tap.
+        let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in
+                active = false
+            },
+            reinstallTap: {
+                reinstallCount += 1
+            },
+            scheduleRetry: { _ in XCTFail("Unexpected retry when inactive") },
+            abortStaleCapture: {
+                abortCount += 1
+            },
+            failActiveCapture: { detail in XCTFail("Unexpected failure when inactive: \(detail)") }
+        )
+        XCTAssertEqual(outcome, .abortedInactiveAfterPrepare)
+        XCTAssertEqual(reinstallCount, 0)
+        XCTAssertEqual(abortCount, 1)
+
+        // Watchdog was cleared for owner; late zero buffers after abort cannot re-trigger.
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+    }
+
+    func testZeroPcmRebuildCoordinatorRecoversOnAttempt2WhenAttempt1PrepareOrReinstallThrows() {
+        for throwInPrepare in [true, false] {
+            let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+            let owner: UInt64 = throwInPrepare ? 301 : 302
+            watchdog.beginCapture(owner: owner)
+
+            let zeros = [Float](repeating: 0, count: 600)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 1 triggerRebuild")
+            }
+
+            var scheduledNext: Int?
+            var cycleFlags: [Bool] = []
+            var reinstallCount = 0
+            var failDetails: [String] = []
+            var callCount = 0
+
+            let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt1,
+                watchdog: watchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { cycleSessionFirst in
+                    callCount += 1
+                    cycleFlags.append(cycleSessionFirst)
+                    if throwInPrepare && callCount == 1 {
+                        throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone format unavailable"])
+                    }
+                },
+                reinstallTap: {
+                    reinstallCount += 1
+                    if !throwInPrepare && callCount == 1 {
+                        throw NSError(domain: "StreamingSpeech", code: 2, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine start failed"])
+                    }
+                },
+                scheduleRetry: { nextAttempt in
+                    scheduledNext = nextAttempt
+                },
+                abortStaleCapture: { XCTFail("Unexpected stale abort") },
+                failActiveCapture: { detail in failDetails.append(detail) }
+            )
+
+            // Must automatically schedule attempt 2 without waiting for any PCM callbacks, while emitting no terminal error yet.
+            guard case .scheduledRetry(let nextAttempt, _) = outcome1 else {
+                return XCTFail("Expected scheduledRetry on attempt 1 throw (throwInPrepare=\(throwInPrepare)), got \(outcome1)")
+            }
+            XCTAssertEqual(nextAttempt, 2)
+            XCTAssertEqual(scheduledNext, 2)
+            XCTAssertTrue(failDetails.isEmpty)
+
+            // Execute scheduled attempt 2 -> must cycle session and recover tap cleanly.
+            let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: nextAttempt,
+                watchdog: watchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { cycleSessionFirst in
+                    callCount += 1
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    reinstallCount += 1
+                },
+                scheduleRetry: { _ in XCTFail("Unexpected attempt 3") },
+                abortStaleCapture: { XCTFail("Unexpected stale abort") },
+                failActiveCapture: { detail in failDetails.append(detail) }
+            )
+            XCTAssertEqual(outcome2, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false, true])
+            XCTAssertEqual(reinstallCount, throwInPrepare ? 1 : 2)
+            XCTAssertTrue(failDetails.isEmpty)
+        }
+    }
+
+    func testZeroPcmRebuildCoordinatorFailsCleanlyAndTearsDownWhenBothAttemptsThrow() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 404
+        watchdog.beginCapture(owner: owner)
+
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected attempt 1 triggerRebuild")
+        }
+
+        var active = true
+        var scheduled: [Int] = []
+        var failDetails: [String] = []
+        let expectedError = NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone format unavailable"])
+
+        let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt1,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in throw expectedError },
+            reinstallTap: { XCTFail("Should not reinstall after prepare throw") },
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { XCTFail("Should not stale-abort while active") },
+            failActiveCapture: { failDetails.append($0) }
+        )
+        XCTAssertEqual(outcome1, .scheduledRetry(nextAttempt: 2, detail: "Microphone format unavailable"))
+        XCTAssertEqual(scheduled, [2])
+        XCTAssertTrue(failDetails.isEmpty)
+
+        // Attempt 2 also throws -> budget exhausted -> tears down active capture and emits terminal failure cleanly.
+        let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: 2,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in },
+            reinstallTap: { throw NSError(domain: "StreamingSpeech", code: 2, userInfo: [NSLocalizedDescriptionKey: "RemoteIO start error"]) },
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { XCTFail("Should call failActiveCapture when still active") },
+            failActiveCapture: { detail in
+                failDetails.append(detail)
+                active = false
+            }
+        )
+        XCTAssertEqual(outcome2, .exhaustedFailed("RemoteIO start error"))
+        XCTAssertEqual(scheduled, [2])
+        XCTAssertEqual(failDetails, ["RemoteIO start error"])
+        XCTAssertFalse(active)
+        // Watchdog cleared; no late retry triggers possible.
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+    }
+
+    func testZeroPcmRebuildCoordinatorStopsRetryingAndEmitsNoErrorWhenCancelledMidFailureOrBeforeRetry() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 505
+        watchdog.beginCapture(owner: owner)
+
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected attempt 1 triggerRebuild")
+        }
+
+        // Case A: stopped or replaced by new owner right before prepare throws -> aborts without retry or error.
+        var active = true
+        var abortCount = 0
+        var failCount = 0
+        var scheduled: [Int] = []
+        let outcomeA = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt1,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in
+                active = false
+                throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Interrupted"])
+            },
+            reinstallTap: {},
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeA, .abortedInactiveAfterFailure)
+        XCTAssertEqual(abortCount, 1)
+        XCTAssertEqual(failCount, 0)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        // Case B: attempt 1 schedules attempt 2, then user stops / starts new session before attempt 2 runs -> attempt 2 cancels immediately.
+        let ownerB: UInt64 = 506
+        watchdog.beginCapture(owner: ownerB)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: ownerB), .none)
+        guard case .triggerRebuild(let attemptB1) = watchdog.observe(samples: zeros, owner: ownerB) else {
+            return XCTFail("Expected attempt B1 triggerRebuild")
+        }
+        var activeB = true
+        let outcomeB1 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: ownerB,
+            attempt: attemptB1,
+            watchdog: watchdog,
+            isStillActive: { activeB },
+            prepareEngineAndSession: { _ in
+                throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Transient busy"])
+            },
+            reinstallTap: {},
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeB1, .scheduledRetry(nextAttempt: 2, detail: "Transient busy"))
+
+        activeB = false
+        let outcomeB2 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: ownerB,
+            attempt: 2,
+            watchdog: watchdog,
+            isStillActive: { activeB },
+            prepareEngineAndSession: { _ in XCTFail("Should not prepare cancelled owner") },
+            reinstallTap: { XCTFail("Should not reinstall cancelled owner") },
+            scheduleRetry: { _ in XCTFail("Should not retry cancelled owner") },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeB2, .abortedInactiveBeforePrepare)
+        XCTAssertEqual(failCount, 0)
+    }
+
+    func testRawPcmCaptureStreamPreservesPerAttemptCaptureTokenAcrossNormalAndFatalInvalidation() {
+        let stream = RawPcmCaptureStream(dispatchMain: { $0() })
+        guard let owner1 = stream.beginNextSession(captureToken: "tok_attempt_1") else {
+            return XCTFail("Expected owner1")
+        }
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+
+        // Fatal invalidation clears active admission but retains token lookup so async error delivery still stamps owner1 + tok_attempt_1.
+        stream.invalidateIfCurrent(owner: owner1)
+        XCTAssertFalse(stream.isActiveSession(owner: owner1))
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+
+        guard let owner2 = stream.beginNextSession(captureToken: "tok_attempt_2") else {
+            return XCTFail("Expected owner2")
+        }
+        XCTAssertNotEqual(owner2, owner1)
+        XCTAssertEqual(stream.captureToken(for: owner2), "tok_attempt_2")
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+    }
+
+    func testAudioConfigurationChangePolicyHandlesForegroundRecoveryStaleEngineAndTtsPreservation() {
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: false,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .ignoreStaleEngine
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: false,
+                isBackgrounded: false,
+                sessionHardwareOwner: .tts
+            ),
+            .deactivateIdleSession(preserveTts: true)
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: false,
+                isBackgrounded: false,
+                sessionHardwareOwner: .none
+            ),
+            .deactivateIdleSession(preserveTts: false)
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: true,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .teardownForBackground
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .recoverActiveCapture
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .rawPcm(12)
+            ),
+            .recoverActiveCapture
+        )
+    }
+
+    func testAudioConfigurationRecoveryTrackerBoundsAttemptsPerOwnerAndResetsOnNewOwner() {
+        let tracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .none))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .tts))
+
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+
+        // A new capture owner gets a fresh bounded recovery budget.
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+
+        tracker.reset()
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+    }
+
+    func testAudioConfigurationRecoveryExecutorResetsBudgetOnHealthyPcmAndIsolatesStaleOwner() {
+        let tracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
+        let owner: AudioSessionOwnerKind = .asr(42)
+
+        // 1. Six independent route/format transitions in the same healthy session where non-zero PCM resumes after each:
+        // budget resets on valid PCM and NEVER exhausts!
+        for cycle in 1...6 {
+            let action = AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: owner
+            )
+            XCTAssertEqual(action, .recoverActiveCapture)
+
+            var failed = false
+            let outcome = AudioConfigurationRecoveryExecutor.execute(
+                owner: owner,
+                tracker: tracker,
+                isTargetStillCurrent: { true },
+                recoverFast: {
+                    if cycle % 2 == 0 {
+                        throw NSError(domain: "StreamingSpeechTest", code: -50)
+                    }
+                },
+                recoverCycled: {},
+                onFail: { _ in failed = true }
+            )
+            XCTAssertFalse(failed)
+            XCTAssertEqual(outcome, cycle % 2 == 0 ? .recoveredAfterSessionCycle : .recoveredFast)
+
+            // Silent zero samples must NOT reset budget; healthy non-zero PCM DOES reset budget.
+            tracker.noteHealthyPcm(for: owner) { [0, 0, 0].contains { $0 != 0 } }
+            tracker.noteHealthyPcm(for: owner) { [0, 0.025, -0.01].contains { $0 != 0 } }
+        }
+
+        // 2. Stale/superseded owner during prime -> start handoff must abort without failing or poisoning new owner.
+        var staleFailCount = 0
+        let staleOutcome = AudioConfigurationRecoveryExecutor.execute(
+            owner: .asr(42),
+            tracker: tracker,
+            isTargetStillCurrent: { false },
+            recoverFast: {},
+            recoverCycled: {},
+            onFail: { _ in staleFailCount += 1 }
+        )
+        XCTAssertEqual(staleOutcome, .noActiveOwner)
+        XCTAssertEqual(staleFailCount, 0)
+
+        // 3. Repeated configuration changes with all-zero PCM (or no PCM between notifications) still exhaust cleanly at 3.
+        let newOwner: AudioSessionOwnerKind = .rawPcm(43)
+        for _ in 1...3 {
+            let outcome = AudioConfigurationRecoveryExecutor.execute(
+                owner: newOwner,
+                tracker: tracker,
+                isTargetStillCurrent: { true },
+                recoverFast: {},
+                recoverCycled: {},
+                onFail: { _ in XCTFail("Should not fail before budget exhausted") }
+            )
+            XCTAssertEqual(outcome, .recoveredFast)
+            tracker.noteHealthyPcm(for: newOwner) { [0, 0, 0].contains { $0 != 0 } }
+        }
+        var exhaustedFailCount = 0
+        let fourth = AudioConfigurationRecoveryExecutor.execute(
+            owner: newOwner,
+            tracker: tracker,
+            isTargetStillCurrent: { true },
+            recoverFast: {},
+            recoverCycled: {},
+            onFail: { _ in exhaustedFailCount += 1 }
+        )
+        XCTAssertEqual(fourth, .exhausted)
+        XCTAssertEqual(exhaustedFailCount, 1)
+    }
+
+    func testSpeechLogErrorCategoryClassifiesWithoutExposingDynamicText() {
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Microphone permission denied"), .permissionDenied)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Offline speech cancelled during startup"), .cancelledDuringStartup)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Microphone audio configuration recovery exhausted"), .audioConfigRecoveryExhausted)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Offline speech model missing"), .modelError)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("arbitrary user detail xyz"), .recognitionError)
     }
 }

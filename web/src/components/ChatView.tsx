@@ -8,6 +8,7 @@ import {
   type SdkAgentsAutoOpenState,
 } from '../timeline/sdk-agents-panel-stability.js';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
+import { scheduleAfterForegroundPaint } from '../app-resume-refresh.js';
 import { itemKeysUnchanged, snapshotItemKeys, type ItemKeySnapshot } from './chat-view-item-keys.js';
 import { HISTORY_GAP_MARKER_KEY, insertHistoryGapMarker, placeHistoryGapMarker } from './chat-history-gap.js';
 import {
@@ -35,7 +36,16 @@ import { localizeDaemonUserNoticeEvent } from '../daemon-user-notice-i18n.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { localizeChatDownloadError } from '../chat-download-error.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import {
+  clearTouchHapticTriggered,
+  markTouchHapticTriggered,
+  triggerHaptic,
+} from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
+import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
+import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
+import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
+import { ConfirmButton } from './ConfirmButton.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -62,7 +72,8 @@ import {
   wasMobileNavigationGestureRecentlyActive,
 } from '../mobile-navigation-gestures.js';
 import { h, type ComponentChildren } from 'preact';
-import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
+import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity } from '../ask-question-dismiss.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -82,7 +93,6 @@ import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { getChatTopActionsReserve } from '../chat-top-actions-reserve.js';
 import { formatToolDuration } from '../util/tool-duration.js';
 import {
-  SDK_SUBAGENT_DETAIL_KIND,
   SDK_SUBAGENT_DIAGNOSTIC,
   SDK_SUBAGENT_PROVIDER_KINDS,
   SDK_SUBAGENT_PROVIDERS,
@@ -94,20 +104,22 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { canonicalizeChatFilePath } from '@shared/chat-local-path.js';
 import { REMOTE_DESKTOP_CITATION_PREFIX } from '@shared/remote-desktop-reference.js';
+import { MACHINE_MARKER_PREFIX } from '@shared/machine-reference.js';
 import { FileBrowser, type FileBrowserPreviewRequest } from './file-browser-lazy.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
 import { DelegationClaimBadge, readDelegationClaimMetadata } from './DelegationClaimBadge.js';
 import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './DelegationProtocolCard.js';
-import { AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
+import { AskQuestionClearButton, AskQuestionOption, AskQuestionPagerControls, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, useHorizontalPager, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  getAskQuestionSignature,
   isAskQuestionToolName,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { findTrailingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
+import { isNonBlockingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -143,13 +155,19 @@ import {
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
+  chatPathHasFileExtension,
+  findNonLocalReferenceRanges,
+  hasExplicitLocalPathPrefix,
   isImagePreviewPath,
+  isKnownBareFilename,
   isLikelyDomainPath,
   isLocalChatPath,
   renderChatPathActions,
   splitTextWithCloudDocsAndUrls,
   type ChatPathDownloadHandler,
+  type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
 import { scaledCssFontPx, CHAT_FONT_SIZE_VAR } from '../global-font.js';
 const CHAT_FONT_FAMILY_VAR = '--imcodes-chat-font-family';
@@ -157,6 +175,7 @@ import { shouldUseIosMacTextScale } from '../native-platform.js';
 import { subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
 import { positionChatActionMenu } from '../chat-action-menu-position.js';
@@ -185,10 +204,12 @@ import {
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
-import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
+import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
-import { TaskPairEventChip } from './TaskPairEventChip.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
+import { TaskPairEventChip, type TaskPairMergedEventEntry } from './TaskPairEventChip.js';
 import { parseTaskPairNotification, taskPairNotificationKey } from '@shared/task-pair-notification.js';
+import { normalizeTaskPairEventVerb } from '../task-pair-event-action.js';
 import {
   MESSAGE_PIN_LIMITS,
   isMessagePinEventType,
@@ -206,14 +227,16 @@ import {
 } from '../message-pin-navigation.js';
 import {
   deriveSdkSubagentStatusRows,
+  type SdkSubagentAggregationResult,
   type SdkSubagentDiagnostic,
   type SdkSubagentStatusRow,
 } from '../timeline/sdk-subagent-aggregator.js';
+import type { LiveAssignmentStatus } from '../timeline/supervision-assignment-status.js';
 import {
-  deriveLiveAssignmentStatuses,
-  liveAssignmentStatusesKey,
-  type LiveAssignmentStatus,
-} from '../timeline/supervision-assignment-status.js';
+  evaluateTimelineHistorySignals,
+  TIMELINE_TOOL_LIKE_EVENT_TYPES,
+  type TimelineHistorySignals,
+} from '../timeline/timeline-history-signals.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 
 interface Props {
@@ -241,7 +264,7 @@ interface Props {
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Receives a function that forces the chat list to scroll to the bottom. */
-  onScrollBottomFn?: (fn: () => void) => void;
+  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
   /** When true, render as a non-interactive preview (no scroll button, no status bar) */
   preview?: boolean;
   /** False for retained/collapsed windows: keep data cached but pause all chat timers. */
@@ -287,12 +310,32 @@ interface Props {
   hideFilePanel?: boolean;
   /** Compact floating mini chats hide the docked task-pair status bar. */
   hideTaskPairPanel?: boolean;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Submit an inline timeline answer for a trailing pending ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }
 
 function parseMessagePinPreviewMode(raw: unknown): MessagePinPreviewMode | null {
   return raw === 'rendered' || raw === 'text' ? raw : null;
+}
+
+/**
+ * Invokes an upstream inline answer handler, forwarding `eventId` whenever `toolUseId` is empty
+ * while preserving the legacy 2-argument `(toolUseId, answer)` call shape for non-empty IDs.
+ */
+function forwardAskAnswer(
+  onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void,
+  toolUseId: string,
+  answer: string,
+  eventId?: string,
+): boolean | void {
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  return toolUseId.trim().length === 0 && trimmedEventId.length > 0
+    ? onAskAnswer(toolUseId, answer, trimmedEventId)
+    : onAskAnswer(toolUseId, answer);
 }
 
 const { projectAssistantEventForDisplay } = createTimelineDisplayProjectionCache(
@@ -318,6 +361,8 @@ interface ViewItem {
   delegationMetadata?: Record<string, unknown>;
   /** Daemon-authored task creation/lifecycle notice projected as the same card. */
   taskPairNotification?: Record<string, unknown>;
+  /** Chronological entries when multiple events for the same taskId merged into one card. */
+  taskPairMergedEvents?: TaskPairMergedEventEntry[];
   /** All events in a collapsed tool group (first, middle..., last) */
   toolEvents?: TimelineEvent[];
   /** memory.context events linked to this event via relatedToEventId */
@@ -344,6 +389,7 @@ interface AssistantBlockProps {
    *  projection, when the runtime attached one. */
   delegationMetadata?: Record<string, unknown>;
   taskPairNotification?: Record<string, unknown>;
+  taskPairMergedEvents?: readonly TaskPairMergedEventEntry[];
   /** Session directory used to fill model names omitted by older task payloads. */
   sessions?: readonly { name: string; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Daemon-announced per-assignment lifecycle status for the dispatch card. */
@@ -357,6 +403,7 @@ interface AssistantBlockProps {
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -559,9 +606,15 @@ function getLatestRecentMemoryProblemPreview(
   events: TimelineEvent[],
   sessionId: string | null | undefined,
   relatedToEventId: string | null | undefined,
+  minSearchIndex = 0,
+  maxSearchIndex?: number,
 ): string | null {
   if (!sessionId || !relatedToEventId) return null;
-  for (let i = events.length - 1; i >= 0; i--) {
+  const floorIndex = Math.max(0, minSearchIndex);
+  const startIndex = maxSearchIndex !== undefined
+    ? Math.min(events.length - 1, maxSearchIndex)
+    : events.length - 1;
+  for (let i = startIndex; i >= floorIndex; i--) {
     const event = events[i];
     if (event.type !== 'memory.context') continue;
     const payload = event.payload as unknown as Partial<MemoryContextTimelinePayload>;
@@ -999,13 +1052,7 @@ function ToolResultDetailPanel({ detail, payloadOutput }: { detail: unknown; pay
  *                                  defaults ON for undecided users, and a
  *                                  click turns these details off.
  */
-const TOOL_LIKE_EVENT_TYPES = new Set<string>([
-  'tool.call',
-  'tool.result',
-  'file.change',
-  'memory.context',
-  'assistant.thinking',
-]);
+const TOOL_LIKE_EVENT_TYPES = TIMELINE_TOOL_LIKE_EVENT_TYPES;
 
 /**
  * Types that reach `ChatEvent` and always come back as `null`:
@@ -1107,10 +1154,17 @@ function sameViewItem(left: ViewItem, right: ViewItem): boolean {
   return keys.every((key) => {
     const a = left[key];
     const b = right[key];
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    if (key === 'taskPairMergedEvents') {
+      return (a as TaskPairMergedEventEntry[]).every((entry, index) => {
+        const other = (b as TaskPairMergedEventEntry[])[index];
+        return entry.eventId === other.eventId && entry.payload === other.payload && entry.ts === other.ts;
+      });
+    }
     // Compare source references/small id lists without copying a potentially
     // megabyte-sized text into a new signature on every unrelated update.
-    return a === b || (Array.isArray(a) && Array.isArray(b)
-      && a.length === b.length && a.every((value, index) => value === b[index]));
+    return a.every((value, index) => value === b[index]);
   });
 }
 function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
@@ -1184,6 +1238,8 @@ interface DerivedViewTail {
   items: ViewItem[];
   /** Where the window started in `events`; 0 means the whole history. */
   windowStartIndex: number;
+  /** Sliced (and optionally localized) events for `windowStartIndex..events.length`. */
+  windowEvents: TimelineEvent[];
 }
 
 /** Extra items derived beyond what the caller shows, absorbing window-edge artefacts. */
@@ -1204,6 +1260,8 @@ function buildViewItemsTail(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
 ): DerivedViewTail {
   // Every exit below is a numeric comparison, and every comparison against NaN
   // is false — a non-finite want would therefore loop forever, on the main
@@ -1217,7 +1275,9 @@ function buildViewItemsTail(
   let windowSize = Math.min(events.length, Math.max(target * VIEW_TAIL_EVENTS_PER_ITEM, 200));
   for (let pass = 0; pass < VIEW_TAIL_MAX_WIDENING_PASSES; pass += 1) {
     const startIndex = Math.max(0, events.length - windowSize);
-    const items = buildViewItems(startIndex === 0 ? events : events.slice(startIndex), showToolCalls);
+    const rawSlice = startIndex === 0 ? events : events.slice(startIndex);
+    const windowEvents = localizeEvent ? rawSlice.map(localizeEvent) : rawSlice;
+    const items = buildViewItems(windowEvents, showToolCalls, nonDeveloperMode);
     // A folded run touching the left edge may have started before this window.
     // Widen until the first visible item is not foldable (or history begins),
     // otherwise a 700-row restored run would display only the last 200 count.
@@ -1226,13 +1286,14 @@ function buildViewItemsTail(
       && (items[0].type === 'supervision-status-run' || supervisionStatusCandidate(items[0]) !== null);
     // Enough, or there is nothing older to widen into.
     if ((items.length >= target && !foldRunTouchesWindowStart) || startIndex === 0) {
-      return { items, windowStartIndex: startIndex };
+      return { items, windowStartIndex: startIndex, windowEvents };
     }
     // A tool-heavy stretch can collapse hundreds of events into a handful of
     // items, so widening by a constant factor rather than a constant count.
     windowSize = Math.min(events.length, windowSize * 4);
   }
-  return { items: buildViewItems(events, showToolCalls), windowStartIndex: 0 };
+  const windowEvents = localizeEvent ? events.map(localizeEvent) : events;
+  return { items: buildViewItems(windowEvents, showToolCalls, nonDeveloperMode), windowStartIndex: 0, windowEvents };
 }
 
 /** Test seam for the windowed derivation; production goes through the memo. */
@@ -1240,66 +1301,273 @@ export function __buildViewItemsTailForTests(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
-): { items: ViewItem[]; windowStartIndex: number } {
-  return buildViewItemsTail(events, showToolCalls, wantItems);
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
+): { items: ViewItem[]; windowStartIndex: number; windowEvents: TimelineEvent[] } {
+  return buildViewItemsTail(events, showToolCalls, wantItems, localizeEvent, nonDeveloperMode);
 }
 
 
 
-export function __buildViewItemsForTests(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  return buildViewItems(events, showToolCalls);
+export function __buildViewItemsForTests(
+  events: TimelineEvent[],
+  showToolCalls: boolean,
+  nonDeveloperMode = false,
+): ViewItem[] {
+  return buildViewItems(events, showToolCalls, nonDeveloperMode);
 }
 
-function deduplicateTaskPairTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
-  const latest = new Map<string, TimelineEvent>();
-  for (const event of events) {
-    if (event.type !== TASK_PAIR_TIMELINE_EVENT) continue;
-    const key = taskPairNotificationKey(event.payload);
-    if (!key) continue;
-    const previous = latest.get(key);
-    const eventTs = Number.isFinite(event.ts) ? event.ts : Number.NEGATIVE_INFINITY;
-    const previousTs = previous && Number.isFinite(previous.ts) ? previous.ts : Number.NEGATIVE_INFINITY;
-    if (!previous || eventTs >= previousTs) latest.set(key, event);
+const TASK_PAIR_LIFECYCLE_REPLAY_VERBS = new Set([
+  'DISPATCH',
+  'QUEUE',
+  'STARTED',
+  'WORKING',
+  'READY_FOR_AUDIT',
+  'PASS',
+  'REWORK',
+  'DONE',
+  'BLOCKED',
+  'NEEDS_INPUT',
+  'CANCEL',
+  '',
+]);
+
+function normalizeTaskPairRound(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeTaskPairComparableNote(payload: Record<string, unknown>): string {
+  const notice = typeof payload.noticeText === 'string' ? payload.noticeText.trim() : '';
+  if (notice) return notice;
+  const blocked = typeof payload.blockedNote === 'string' ? payload.blockedNote.trim() : '';
+  if (blocked) return blocked;
+  const audit = payload.auditDetails && typeof payload.auditDetails === 'object'
+    ? payload.auditDetails as Record<string, unknown>
+    : undefined;
+  const summary = typeof audit?.summary === 'string' ? audit.summary.trim() : '';
+  if (summary) return summary;
+  const reason = typeof audit?.reason === 'string' ? audit.reason.trim() : '';
+  return reason;
+}
+
+function isSameTaskPairOccurrence(
+  existing: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
+  candidate: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
+  lifecycleKey: string | undefined,
+): boolean {
+  if (existing.eventId === candidate.eventId) return true;
+  if (!lifecycleKey) return false;
+  const verbA = normalizeTaskPairEventVerb(existing.payload.verb) ?? '';
+  const verbB = normalizeTaskPairEventVerb(candidate.payload.verb) ?? '';
+  const roundA = normalizeTaskPairRound(existing.payload.round);
+  const roundB = normalizeTaskPairRound(candidate.payload.round);
+  if (roundA !== undefined && roundB !== undefined && roundA !== roundB) return false;
+  const delivA = normalizeTaskPairRound(existing.payload.deliveryRound);
+  const delivB = normalizeTaskPairRound(candidate.payload.deliveryRound);
+  if (delivA !== undefined && delivB !== undefined && delivA !== delivB) return false;
+  const fromA = typeof existing.payload.fromStatus === 'string' ? existing.payload.fromStatus.trim().toLowerCase() : '';
+  const fromB = typeof candidate.payload.fromStatus === 'string' ? candidate.payload.fromStatus.trim().toLowerCase() : '';
+  if (fromA && fromB && fromA !== fromB) return false;
+
+  if (existing.sourceKind !== candidate.sourceKind) {
+    // Cross-source echo suppression within the current contiguous status occurrence:
+    // structured event supersedes a matching text notice for the same verb/notice.
+    return !verbA || !verbB || verbA === verbB || verbA === 'NOTICE' || verbB === 'NOTICE';
   }
-  const emitted = new Set<string>();
-  return events.filter((event) => {
-    if (event.type !== TASK_PAIR_TIMELINE_EVENT) return true;
-    const key = taskPairNotificationKey(event.payload);
-    if (!key) return true;
-    if (latest.get(key) !== event || emitted.has(key)) return false;
-    emitted.add(key);
-    return true;
-  });
+
+  // Same-source replay collapse applies only to idempotent lifecycle transitions with matching identity metadata.
+  if (!TASK_PAIR_LIFECYCLE_REPLAY_VERBS.has(verbA) || !TASK_PAIR_LIFECYCLE_REPLAY_VERBS.has(verbB)) return false;
+  if (verbA !== verbB) return false;
+  const writerA = typeof existing.payload.writer === 'string' ? existing.payload.writer.trim() : '';
+  const writerB = typeof candidate.payload.writer === 'string' ? candidate.payload.writer.trim() : '';
+  if (writerA && writerB && writerA !== writerB) return false;
+  const effectA = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
+  const effectB = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
+  if (effectA && effectB && effectA !== effectB) return false;
+  const noteA = normalizeTaskPairComparableNote(existing.payload);
+  const noteB = normalizeTaskPairComparableNote(candidate.payload);
+  if (noteA && noteB && noteA !== noteB && !noteB.startsWith(noteA) && !noteA.startsWith(noteB)) {
+    return false;
+  }
+  return true;
+}
+
+function mergeableTaskPairId(payload: Record<string, unknown>): string | undefined {
+  const taskId = typeof payload.taskId === 'string' ? payload.taskId.trim() : '';
+  if (!taskId || payload.aggregate === true || isTaskPairAggregateId(taskId)) return undefined;
+  if (taskPairNotificationKey(payload)) return taskId;
+  const rawVerb = typeof payload.verb === 'string' ? payload.verb.trim().toUpperCase() : '';
+  if (rawVerb === 'PAUSE' || rawVerb === 'RESUME') return taskId;
+  return undefined;
+}
+
+function extractTaskPairEntryFromViewItem(item: ViewItem): {
+  taskId: string;
+  sourceKind: 'structured' | 'text';
+  eventId: string;
+  payload: Record<string, unknown>;
+  ts: number | undefined;
+  eventIds: string[];
+} | undefined {
+  if (item.type === 'assistant-block' && item.taskPairNotification) {
+    const taskId = mergeableTaskPairId(item.taskPairNotification);
+    if (!taskId) return undefined;
+    const eventIds = item.eventIds?.length ? item.eventIds : [item.key];
+    return {
+      taskId,
+      sourceKind: 'text',
+      eventId: eventIds[eventIds.length - 1],
+      payload: item.taskPairNotification,
+      ts: item.lastTs ?? item.ts,
+      eventIds,
+    };
+  }
+  if (item.type === 'event' && item.event?.type === TASK_PAIR_TIMELINE_EVENT && (item.linkedEvents?.length ?? 0) === 0) {
+    const taskId = mergeableTaskPairId(item.event.payload);
+    if (!taskId) return undefined;
+    return {
+      taskId,
+      sourceKind: 'structured',
+      eventId: item.event.eventId,
+      payload: item.event.payload,
+      ts: item.event.ts,
+      eventIds: [item.event.eventId],
+    };
+  }
+  return undefined;
 }
 
 function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
+  type GroupMember = {
+    originalIndex: number;
+    sourceKind: 'structured' | 'text';
+    item: ViewItem;
+    eventId: string;
+    payload: Record<string, unknown>;
+    ts: number | undefined;
+    eventIds: string[];
+  };
+  const groups = new Map<string, GroupMember[]>();
+  const itemTaskId = new Map<number, string>();
+  for (let i = 0; i < items.length; i += 1) {
+    const extracted = extractTaskPairEntryFromViewItem(items[i]);
+    if (!extracted) continue;
+    itemTaskId.set(i, extracted.taskId);
+    const list = groups.get(extracted.taskId) ?? [];
+    list.push({
+      originalIndex: i,
+      sourceKind: extracted.sourceKind,
+      item: items[i],
+      eventId: extracted.eventId,
+      payload: extracted.payload,
+      ts: extracted.ts,
+      eventIds: extracted.eventIds,
+    });
+    groups.set(extracted.taskId, list);
+  }
+
+  const mergedByTargetIndex = new Map<number, ViewItem>();
+  for (const [taskId, members] of groups) {
+    const stableKey = `task-pair:${taskId}`;
+    // Order oldest -> newest by timestamp (fallback to timeline order).
+    const sorted = members.length <= 1
+      ? members
+      : [...members].sort((a, b) => {
+        const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
+        const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
+        if (aTs !== bTs) return aTs - bTs;
+        return a.originalIndex - b.originalIndex;
+      });
+    // Reconcile replay/cross-source echoes within each contiguous lifecycle occurrence
+    // while keeping distinct same-status actions (e.g. DISPATCH vs STARTED) and later revisits.
+    const canonical: GroupMember[] = [];
+    let currentStatusKey: string | undefined;
+    let currentRunStart = 0;
+    for (const member of sorted) {
+      const memberKey = taskPairNotificationKey(member.payload);
+      if (memberKey) {
+        if (memberKey !== currentStatusKey) {
+          currentStatusKey = memberKey;
+          currentRunStart = canonical.length;
+        }
+        let matchIndex = -1;
+        for (let idx = canonical.length - 1; idx >= currentRunStart; idx -= 1) {
+          const existing = canonical[idx];
+          if (taskPairNotificationKey(existing.payload) === memberKey && isSameTaskPairOccurrence(existing, member, memberKey)) {
+            matchIndex = idx;
+            break;
+          }
+        }
+        if (matchIndex >= 0) {
+          const existing = canonical[matchIndex];
+          const combinedEventIds = [...new Set([...existing.eventIds, ...member.eventIds])];
+          const winner = existing.sourceKind !== member.sourceKind
+            ? (member.sourceKind === 'structured' ? member : existing)
+            : member;
+          canonical[matchIndex] = {
+            ...winner,
+            eventIds: combinedEventIds,
+          };
+          continue;
+        }
+      } else {
+        // Scheduling projections (PAUSE / RESUME) bound distinct occurrences so
+        // same-status events on opposite sides of a pause/resume never collapse.
+        currentStatusKey = undefined;
+        const exactIdx = canonical.findIndex((existing) => existing.eventId === member.eventId);
+        if (exactIdx >= 0) {
+          const existing = canonical[exactIdx];
+          const winner = existing.sourceKind !== member.sourceKind
+            ? (member.sourceKind === 'structured' ? member : existing)
+            : member;
+          canonical[exactIdx] = {
+            ...winner,
+            eventIds: [...new Set([...existing.eventIds, ...member.eventIds])],
+          };
+          currentRunStart = canonical.length;
+          continue;
+        }
+        canonical.push(member);
+        currentRunStart = canonical.length;
+        continue;
+      }
+      canonical.push(member);
+    }
+    // Re-order retained canonical entries chronologically after in-place occurrence
+    // replacement so history timestamps stay monotonic and latest reflects newest winner.
+    if (canonical.length > 1) {
+      canonical.sort((a, b) => {
+        const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
+        const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
+        if (aTs !== bTs) return aTs - bTs;
+        return a.originalIndex - b.originalIndex;
+      });
+    }
+    const latest = canonical[canonical.length - 1];
+    const priorEventIds = canonical.slice(0, -1).flatMap((m) => m.eventIds).filter((id) => !latest.eventIds.includes(id));
+    const allEventIds = [...new Set([...priorEventIds, ...latest.eventIds])];
+    const mergedEntries: TaskPairMergedEventEntry[] = canonical.map((m) => ({
+      eventId: m.eventId,
+      payload: m.payload,
+      ts: m.ts,
+    }));
+    const targetOriginalIndex = Math.max(...canonical.map((m) => m.originalIndex));
+    mergedByTargetIndex.set(targetOriginalIndex, {
+      ...latest.item,
+      key: stableKey,
+      eventIds: allEventIds,
+      ...(mergedEntries.length > 1 ? { taskPairMergedEvents: mergedEntries } : {}),
+    });
+  }
+
   const result: ViewItem[] = [];
-  const byLifecycle = new Map<string, number>();
-  for (const item of items) {
-    if (item.type !== 'assistant-block' || !item.taskPairNotification) {
-      result.push(item);
+  for (let i = 0; i < items.length; i += 1) {
+    if (!itemTaskId.has(i)) {
+      result.push(items[i]);
       continue;
     }
-    const key = taskPairNotificationKey(item.taskPairNotification);
-    if (!key) {
-      result.push(item);
-      continue;
-    }
-    const existingIndex = byLifecycle.get(key);
-    if (existingIndex === undefined) {
-      byLifecycle.set(key, result.length);
-      result.push(item);
-      continue;
-    }
-    const existing = result[existingIndex];
-    const currentTs = Number.isFinite(item.lastTs ?? item.ts) ? (item.lastTs ?? item.ts)! : Number.NEGATIVE_INFINITY;
-    const existingTs = Number.isFinite(existing.lastTs ?? existing.ts) ? (existing.lastTs ?? existing.ts)! : Number.NEGATIVE_INFINITY;
-    const mergedEventIds = [...new Set([...(existing.eventIds ?? []), ...(item.eventIds ?? [])])];
-    if (currentTs >= existingTs) {
-      result[existingIndex] = { ...item, key: existing.key, eventIds: mergedEventIds };
-    } else {
-      result[existingIndex] = { ...existing, eventIds: mergedEventIds };
-    }
+    const merged = mergedByTargetIndex.get(i);
+    if (merged) result.push(merged);
   }
   return result;
 }
@@ -1316,14 +1584,17 @@ function parseTaskPairEventNotification(event: TimelineEvent) {
   return value;
 }
 
-function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  // Simple view still needs tool call/result events to build its compact live
-  // activity rail. Other developer details remain fully filtered.
+function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeveloperMode = false): ViewItem[] {
+  // Structured file.change counts apply ONLY in Non-Developer Mode (when showToolCalls is forced false).
+  // Developer Mode with the wrench preference turned OFF keeps file.change hidden.
+  const includeStructuredFileChanges = nonDeveloperMode && !showToolCalls;
   const visible = events.filter((event) => (
     isVisibleChatTimelineEvent(event, showToolCalls)
     || (!showToolCalls
       && !event.hidden
-      && (event.type === 'tool.call' || event.type === 'tool.result'))
+      && (event.type === 'tool.call'
+        || event.type === 'tool.result'
+        || (includeStructuredFileChanges && event.type === 'file.change')))
   ));
 
   // Pre-pass: merge tool.call+tool.result pairs, dedup session.state,
@@ -1478,7 +1749,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
       .filter((event) => event.type === 'user.message')
       .map((event) => event.eventId),
   );
-  const renderable = deduplicateTaskPairTimelineEvents(consolidated.filter((event) => {
+  const renderable = consolidated.filter((event) => {
     if (event.type !== 'memory.context') return true;
     const relatedToEventId = typeof event.payload.relatedToEventId === 'string'
       ? event.payload.relatedToEventId
@@ -1488,17 +1759,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
     group.push(event);
     linkedMemoryEvents.set(relatedToEventId, group);
     return false;
-  }));
+  });
 
-  // A daemon notice can be persisted both as a structured task event and as
-  // the assistant text that announced it. The structured event is the
-  // authoritative card; suppress the duplicate text card below.
-  const structuredTaskLifecycleKeys = new Set(
-    renderable
-      .filter((event) => event.type === TASK_PAIR_TIMELINE_EVENT)
-      .map((event) => taskPairNotificationKey(event.payload) ?? '')
-      .filter(Boolean),
-  );
   // Canonical ask.question events are authoritative over duplicate raw tool.call
   // ask_question events carrying the same non-empty toolUseId.
   const canonicalAskQuestionToolUseIds = new Set(
@@ -1532,16 +1794,6 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
       const notification = pendingTaskPairNotification
         ? { payload: pendingTaskPairNotification, taskId: pendingTaskPairNotification.taskId as string }
         : parseTaskPairNotification(pendingTextValue);
-      if (notification && structuredTaskLifecycleKeys.has(taskPairNotificationKey(notification.payload) ?? '')) {
-        pendingText = [];
-        pendingEventIds = [];
-        pendingAssistantAutomation = false;
-        pendingAssistantStreaming = false;
-        pendingExecutionState = undefined;
-        pendingDelegationMetadata = undefined;
-        pendingTaskPairNotification = undefined;
-        return;
-      }
       items.push({
         key: claimRunKey('assistant-block', pendingKey, pendingEventIds, usedRunKeys),
         type: 'assistant-block',
@@ -1643,7 +1895,9 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
     } else if (event.type === 'tool.call' && isAskQuestionToolCallEvent(event) && canonicalAskQuestionToolUseIds.has(resolveAskQuestionEventToolUseId(event))) {
       // Canonical ask.question event already renders the interactive timeline card.
       continue;
-    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event)) || event.type === 'tool.result') {
+    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event))
+      || event.type === 'tool.result'
+      || (includeStructuredFileChanges && event.type === 'file.change')) {
       flushPending();
       pendingTools.push(event);
     } else if (event.type === 'assistant.thinking' && pendingTools.length > 0) {
@@ -1664,7 +1918,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
       flushTools();
       const notificationText = typeof event.payload.text === 'string' ? event.payload.text : undefined;
       const notification = parseTaskPairNotification(notificationText);
-      if (notification && notificationText !== undefined && !structuredTaskLifecycleKeys.has(taskPairNotificationKey(notification.payload) ?? '')) {
+      if (notification && notificationText !== undefined) {
         items.push({
           key: claimRunKey('assistant-block', event.eventId, [event.eventId], usedRunKeys),
           type: 'assistant-block',
@@ -1836,6 +2090,7 @@ function viewItemRevision(item: ViewItem): string {
       + (item.statusItems ?? []).map(viewItemRevision).join('|');
   }
   if (item.type === 'assistant-block') {
+    const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
     return [
       item.key,
       item.type,
@@ -1844,6 +2099,7 @@ function viewItemRevision(item: ViewItem): string {
       item.assistantAutomation === true ? 'automation' : '',
       item.executionState ?? '',
       textRevision(item.text),
+      mergedRevision,
     ].join(':');
   }
   if (item.type === 'tool-group') {
@@ -1853,7 +2109,8 @@ function viewItemRevision(item: ViewItem): string {
     return `${item.key}:tool-activity:${(item.toolEvents ?? []).map(eventRevision).join('|')}`;
   }
   const linked = item.linkedEvents?.map(eventRevision).join('|') ?? '';
-  return `${item.key}:event:${item.event ? eventRevision(item.event) : ''}:${linked}`;
+  const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
+  return `${item.key}:event:${item.event ? eventRevision(item.event) : ''}:${linked}:${mergedRevision}`;
 }
 
 function getRenderedViewRevision(items: ViewItem[]): string {
@@ -1968,15 +2225,23 @@ function findEventElement(root: ParentNode, eventId: string): HTMLElement | null
 /** Center a message inside the chat's own scroll viewport. `scrollIntoView`
  * also scrolls every eligible ancestor, which can move a floating chat window
  * and push its titlebar (including the pin control) out of view. */
-function scrollEventWithinChat(container: HTMLElement, target: HTMLElement, behavior: ScrollBehavior): void {
+function computeLocateTargetTop(
+  container: HTMLElement,
+  target: HTMLElement,
+): { desiredTop: number; targetTopInContent: number; targetHeight: number } {
   const rectScale = getDomRectToLayoutScale(container);
   const containerRect = container.getBoundingClientRect();
   const targetRect = target.getBoundingClientRect();
-  const targetTop = container.scrollTop + (targetRect.top - containerRect.top) / rectScale;
+  const targetTopInContent = container.scrollTop + (targetRect.top - containerRect.top) / rectScale;
   const targetHeight = targetRect.height / rectScale;
   const centerOffset = Math.max(0, (container.clientHeight - targetHeight) / 2);
   const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-  const top = Math.min(maxTop, Math.max(0, targetTop - centerOffset));
+  const desiredTop = Math.min(maxTop, Math.max(0, targetTopInContent - centerOffset));
+  return { desiredTop, targetTopInContent, targetHeight };
+}
+
+function scrollEventWithinChat(container: HTMLElement, target: HTMLElement, behavior: ScrollBehavior): void {
+  const { desiredTop: top } = computeLocateTargetTop(container, target);
   if (typeof container.scrollTo === 'function') {
     container.scrollTo({ top, behavior });
   } else {
@@ -2171,15 +2436,6 @@ function SdkAgentsGlyph() {
       <path d="M9.1 20.4h5.8" />
     </svg>
   );
-}
-
-function hasSdkSubagentTimelineEvent(events: readonly TimelineEvent[]): boolean {
-  return events.some((event) => {
-    if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
-    const detail = event.payload?.detail;
-    return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
-      && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
-  });
 }
 
 function SdkAgentsPanel({
@@ -2416,6 +2672,10 @@ interface VirtualizedViewItemsProps {
   onProgrammaticScroll?: () => void;
   /** Called after virtual rows commit so observers can re-bind replaced DOM nodes. */
   onRowsRendered?: () => void;
+  /** Optional ref filled with a fast scroll-position sync trigger when ChatView updates scrollTop programmatically. */
+  syncScrollPositionRef?: { current: (() => void) | null };
+  /** Flush any pending pre-frame layout adjustment (e.g. MutationObserver reader shift) before sampling DOM viewport anchors. */
+  onBeforeViewportAnchorCapture?: () => void;
   renderItem: (item: ViewItem) => h.JSX.Element;
 }
 
@@ -2437,7 +2697,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -2462,11 +2722,30 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   const topSpacerElRef = useRef<HTMLDivElement | null>(null);
   const topSpacerBaseRef = useRef(0);
   const atTopRef = useRef(false);
+  const itemsLengthRef = useRef(items.length);
+  itemsLengthRef.current = items.length;
+  const collapsedDuringRoRef = useRef(false);
+  const projectedBottomFromTopRef = useRef(false);
+  const forceBottomProjectionRef = useRef(false);
+  const lastDomMaxScrollTopRef = useRef(0);
+  const suppressBottomProjectionForZeroScrollRef = useRef(false);
+  const lastRenderScrollVersionRef = useRef(0);
+  const lastRenderNonScrollKeyRef = useRef('');
   // Which mounted row sits at the viewport top, and where. The mounted range is
   // derived from THIS (DOM truth) rather than from scrollTop, so absorbing a layout
   // shift into `biasRef` can never move the range and flip a boundary row in and
   // out of the DOM (which would shift the layout again and loop).
   const viewportAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const viewportAnchorDirtyRef = useRef(false);
+  const lastRenderedWindowRef = useRef<{
+    start: number;
+    end: number;
+    topSpacer: number;
+    bottomSpacer: number;
+    bias: number;
+    viewportHeight: number;
+    heights: number[];
+  } | null>(null);
   const resetKeyRef = useRef(resetKey);
   const touchingRef = useRef(false);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2480,6 +2759,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   onProgrammaticScrollRef.current = onProgrammaticScroll;
   const onRowsRenderedRef = useRef(onRowsRendered);
   onRowsRenderedRef.current = onRowsRendered;
+  const onBeforeViewportAnchorCaptureRef = useRef(onBeforeViewportAnchorCapture);
+  onBeforeViewportAnchorCaptureRef.current = onBeforeViewportAnchorCapture;
 
   const resetVirtualizerStateForScope = (resetScrollTop: boolean) => {
     resetKeyRef.current = resetKey;
@@ -2489,10 +2770,17 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     nextEstimateAtRef.current = VIRTUAL_ESTIMATE_MIN_SAMPLES;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
+    viewportAnchorDirtyRef.current = false;
+    lastRenderedWindowRef.current = null;
     itemKeysRef.current = null;
     resumeSnapshotRef.current = null;
     wasAtBottomRef.current = true;
     wasVirtualizedRef.current = false;
+    collapsedDuringRoRef.current = false;
+    projectedBottomFromTopRef.current = false;
+    forceBottomProjectionRef.current = false;
+    lastDomMaxScrollTopRef.current = 0;
+    suppressBottomProjectionForZeroScrollRef.current = false;
     lastCommitSignatureRef.current = '';
     lastExternalSignatureRef.current = '';
     if (resetScrollTop) scrollTopRef.current = 0;
@@ -2529,13 +2817,41 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
       if (following) {
         viewportAnchorRef.current = null;
+        viewportAnchorDirtyRef.current = false;
       } else {
-        captureViewportAnchor();
+        viewportAnchorDirtyRef.current = true;
       }
       scheduleIdleReconcile();
       if (rafRef.current !== null) return;
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
+        const prev = lastRenderedWindowRef.current;
+        if (
+          prev
+          && prev.viewportHeight === viewportRef.current
+          && prev.bias === biasRef.current
+        ) {
+          const nextRange = __computeVirtualChatRangeForTests(
+            prev.heights,
+            scrollTopRef.current - biasRef.current,
+            viewportRef.current,
+          );
+          if (
+            nextRange.start === prev.start
+            && nextRange.end === prev.end
+            && nextRange.topSpacer === prev.topSpacer
+            && nextRange.bottomSpacer === prev.bottomSpacer
+          ) {
+            return;
+          }
+        }
+        if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+          onBeforeViewportAnchorCaptureRef.current?.();
+          if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+            viewportAnchorDirtyRef.current = false;
+            captureViewportAnchor();
+          }
+        }
         setScrollRenderVersion((v) => v + 1);
       });
     };
@@ -2558,7 +2874,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     };
   }, [enabled, scrollRef]);
 
-  const captureViewportAnchor = () => {
+  const captureViewportAnchor = (shiftDelta = 0) => {
+    viewportAnchorDirtyRef.current = false;
     const root = scrollRef.current;
     if (!root) return;
     const rectScale = getDomRectToLayoutScale(root);
@@ -2566,9 +2883,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     viewportAnchorRef.current = null;
     for (const node of root.querySelectorAll<HTMLElement>('[data-virtual-key]')) {
       const rect = node.getBoundingClientRect();
-      if ((rect.bottom - rootTop) / rectScale <= 1) continue;
+      if ((rect.bottom - rootTop) / rectScale - shiftDelta <= 1) continue;
       const key = node.dataset.virtualKey;
-      if (key) viewportAnchorRef.current = { key, top: (rect.top - rootTop) / rectScale };
+      if (key) viewportAnchorRef.current = { key, top: (rect.top - rootTop) / rectScale - shiftDelta };
       break;
     }
   };
@@ -2589,12 +2906,24 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const root = scrollRef.current;
     if (!root) return;
     if (touchingRef.current) { scheduleIdleReconcile(); return; }
-    // A follower's scrollTop belongs to the pin (rows keep growing at the tail); the
-    // offset is reconciled when the reader next scrolls and comes to rest.
-    if (isFollowingRef.current?.()) return;
+    // A follower's scrollTop belongs to the pin (rows keep growing at the tail); clear
+    // any leftover reader bias so following never renders with a stale offset.
+    if (isFollowingRef.current?.()) {
+      if (biasRef.current !== 0) {
+        biasRef.current = 0;
+        patchTopSpacer(topSpacerBaseRef.current);
+        setLayoutVersion((v) => v + 1);
+      }
+      return;
+    }
     const x = topSpacerBaseRef.current + biasRef.current;
     const result = reconcileTopOffset(x, atTopRef.current, root.scrollTop);
-    if (!result) return;
+    if (!result) {
+      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+        captureViewportAnchor();
+      }
+      return;
+    }
     biasRef.current += result.x - x;
     patchTopSpacer(result.x);
     if (result.scrollTopDelta !== 0) {
@@ -2612,10 +2941,31 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   };
 
   useEffect(() => {
+    if (!syncScrollPositionRef || !enabled) return undefined;
+    syncScrollPositionRef.current = () => {
+      const root = scrollRef.current;
+      if (!root) return;
+      if (
+        Math.abs(root.scrollTop - scrollTopRef.current) > 1
+        || Math.abs(root.clientHeight - viewportRef.current) > 1
+      ) {
+        scrollTopRef.current = root.scrollTop;
+        viewportRef.current = root.clientHeight;
+        wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
+        setScrollRenderVersion((v) => v + 1);
+      }
+    };
+    return () => { syncScrollPositionRef.current = null; };
+  }, [enabled, scrollRef, syncScrollPositionRef]);
+
+  useEffect(() => {
     if (!absorbTopShiftRef || !enabled) return undefined;
     absorbTopShiftRef.current = (delta: number) => {
       if (!topSpacerElRef.current) return delta;
       if (absorbPassCountRef.current >= MAX_VIRTUAL_ABSORB_PASSES) return 0;
+      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+        captureViewportAnchor(delta);
+      }
       absorbPassCountRef.current += 1;
       biasRef.current -= delta;
       patchTopSpacer(topSpacerBaseRef.current + biasRef.current);
@@ -2637,8 +2987,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   useEffect(() => {
     if (!enabled) return undefined;
     let lastResumeAt = 0;
+    let cancelPendingResume: (() => void) | null = null;
     const capture = () => {
       if (document.visibilityState !== 'hidden') return;
+      cancelPendingResume?.();
+      cancelPendingResume = null;
       resumeSnapshotRef.current = {
         scrollTop: scrollTopRef.current,
         atBottom: wasAtBottomRef.current,
@@ -2650,9 +3003,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       if (ev && ev.type === 'pageshow' && 'persisted' in ev && !(ev as PageTransitionEvent).persisted && !resumeSnapshotRef.current) {
         return;
       }
+      // Coalesce duplicate visible/pageshow triggers in the same visible cycle without
+      // consuming the throttle timestamp until setResumeGeneration actually commits.
+      if (cancelPendingResume !== null) return;
       const now = Date.now();
       if (now - lastResumeAt < WEB_UNLOCK_COALESCE_MS) return;
-      lastResumeAt = now;
       if (!resumeSnapshotRef.current) {
         const root = scrollRef.current;
         if (root) resumeSnapshotRef.current = {
@@ -2660,12 +3015,18 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
           atBottom: wasAtBottomRef.current,
         };
       }
-      setResumeGeneration((generation) => generation + 1);
+      cancelPendingResume = scheduleAfterForegroundPaint(() => {
+        cancelPendingResume = null;
+        lastResumeAt = Date.now();
+        setResumeGeneration((generation) => generation + 1);
+      });
     };
     document.addEventListener('visibilitychange', capture);
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('pageshow', resume);
     return () => {
+      cancelPendingResume?.();
+      cancelPendingResume = null;
       document.removeEventListener('visibilitychange', capture);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('pageshow', resume);
@@ -2685,23 +3046,29 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (scopeChanged) {
       resetVirtualizerStateForScope(false);
     }
-    if (!scopeChanged && itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items)) return;
+    const becameMeasurable = root.clientHeight > 0 && (viewportRef.current <= 0 || lastCommitClientHeightRef.current <= 0);
+    if (!scopeChanged && !becameMeasurable && itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items)) return;
     itemKeysRef.current = snapshotItemKeys(resumeGeneration, items);
     const maxScrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
     const resumeSnapshot = resumeSnapshotRef.current;
     const allowPassivePin = canPassivePinRef.current?.() ?? true;
+    if (scopeChanged || becameMeasurable || root.scrollTop > 0 || resumeSnapshot) {
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
     if (scopeChanged) {
       onProgrammaticScrollRef.current?.();
       root.scrollTop = root.scrollHeight;
       wasAtBottomRef.current = true;
+      biasRef.current = 0;
     } else if (resumeSnapshot?.atBottom || (!resumeSnapshot && readEffectiveFollowing())) {
-      if (allowPassivePin && (resumeSnapshot?.atBottom || root.scrollTop <= maxScrollTop + 1)) {
+      if (allowPassivePin) {
         onProgrammaticScrollRef.current?.();
         root.scrollTop = root.scrollHeight;
         wasAtBottomRef.current = true;
       } else {
         wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
       }
+      if (isFollowingRef.current?.()) biasRef.current = 0;
     } else {
       const preferredTop = resumeSnapshot?.scrollTop ?? root.scrollTop;
       if (preferredTop > maxScrollTop && !touchingRef.current && allowPassivePin) {
@@ -2837,7 +3204,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         pendingScaleFollowPinRef.current = true;
         wasAtBottomRef.current = true;
       } else {
-        if (!viewportAnchorRef.current) captureViewportAnchor();
+        if (viewportAnchorDirtyRef.current || !viewportAnchorRef.current) captureViewportAnchor();
         const savedAnchor = viewportAnchorRef.current;
         pendingScaleAnchorRef.current = savedAnchor;
         pendingScaleFollowPinRef.current = false;
@@ -2871,6 +3238,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       resizeObserverPassCountRef.current = 0;
       absorbPassCountRef.current = 0;
       lastExternalSignatureRef.current = '';
+      forceBottomProjectionRef.current = false;
+      lastDomMaxScrollTopRef.current = 0;
       if (pendingLayoutRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingLayoutRafRef.current);
         pendingLayoutRafRef.current = null;
@@ -2896,24 +3265,102 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // establishes its baseline signature before any non-rendered update arrives.
     if (isDocumentHidden || (clientHeight <= 0 && (lastCommitClientHeightRef.current > 0 || heightsRef.current.size > 0))) {
       if (clientHeight <= 0) {
-        lastCommitClientHeightRef.current = clientHeight;
+        lastCommitClientHeightRef.current = 0;
+        collapsedDuringRoRef.current = true;
+        scrollTopRef.current = root.scrollTop;
+        projectedBottomFromTopRef.current = false;
+        forceBottomProjectionRef.current = false;
+        lastDomMaxScrollTopRef.current = 0;
+        suppressBottomProjectionForZeroScrollRef.current = false;
       }
       return;
     }
+    collapsedDuringRoRef.current = false;
     const wasAtBottom = wasAtBottomRef.current;
     const changed = commitMeasuredRows(root.querySelectorAll<HTMLElement>('[data-virtual-key]'));
     // Only a commit that can have changed the scroll range acts: a row height
     // changed, the row set changed (first/last key, length), the viewport itself
-    // resized (a banner/composer mounting beside the list in the same commit), or
-    // this render was our own layout re-render. A render that changed nothing
-    // visible (a non-rendered status/usage update) must leave the viewport alone.
-    // (A 0 -> N height is a pane becoming measurable, not a resize.)
-    const viewportResized = lastCommitClientHeightRef.current > 0 && clientHeight !== lastCommitClientHeightRef.current;
+    // resized (or became measurable again after display:none -> visible), a bottom
+    // projection needs scrollTop pinned synchronously, or this render was our own
+    // layout re-render. A pure scroll commit above y=0 leaves the viewport alone.
+    const prevCommitClientHeight = lastCommitClientHeightRef.current;
+    const prevViewport = viewportRef.current;
+    const viewportBecameMeasurable = clientHeight > 0 && (prevViewport <= 0 || prevCommitClientHeight <= 0);
+    const viewportResized = prevCommitClientHeight > 0 && clientHeight !== prevCommitClientHeight;
+    if (clientHeight > 0 && viewportRef.current !== clientHeight) {
+      viewportRef.current = clientHeight;
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
+    if (root.scrollTop > 0) {
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
     lastCommitClientHeightRef.current = clientHeight;
+    const canPinNow = canPassivePinRef.current?.() ?? true;
+    const effectiveTopOffset = topSpacerBaseRef.current + biasRef.current;
+    const isMountedSliceOffscreen = () => {
+      if (clientHeight <= 0 || !wasVirtualizedRef.current) return false;
+      if (root.scrollTop === 0) return topSpacerBaseRef.current + biasRef.current > 0;
+      if (Math.abs(root.scrollTop - scrollTopRef.current) <= 1) return false;
+      const mountedNodes = root.querySelectorAll<HTMLElement>('[data-virtual-key]');
+      if (mountedNodes.length === 0) return false;
+      const rectScale = getDomRectToLayoutScale(root, mountedNodes);
+      const rootTop = root.getBoundingClientRect().top;
+      const firstTop = (mountedNodes[0].getBoundingClientRect().top - rootTop) / rectScale;
+      const lastBottom = (mountedNodes[mountedNodes.length - 1].getBoundingClientRect().bottom - rootTop) / rectScale;
+      return firstTop >= clientHeight || lastBottom <= 0;
+    };
+    const hasOffscreenMountedMismatch = isMountedSliceOffscreen();
+    const didRestoreViewport = clientHeight > 0 && prevViewport <= 0 && items.length > 24 && !wasVirtualizedRef.current;
     const signature = `${layoutVersion}:${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}`;
-    const layoutMayHaveChanged = changed || viewportResized || Boolean(pendingScaleAnchorRef.current) || signature !== lastCommitSignatureRef.current;
+    const layoutMayHaveChanged = changed || viewportResized || viewportBecameMeasurable || Boolean(pendingScaleAnchorRef.current) || signature !== lastCommitSignatureRef.current;
     lastCommitSignatureRef.current = signature;
-    if (!layoutMayHaveChanged) {
+    const followPinActive = readEffectiveFollowing() && canPinNow;
+    const shouldCheckDomBounds = (
+      layoutMayHaveChanged
+      || (followPinActive && root.scrollTop === 0)
+    );
+    const domScrollHeight = shouldCheckDomBounds ? root.scrollHeight : 0;
+    const domMaxScrollTop = shouldCheckDomBounds ? Math.max(0, domScrollHeight - clientHeight) : lastDomMaxScrollTopRef.current;
+    const prevDomMaxScrollTop = lastDomMaxScrollTopRef.current;
+    if (shouldCheckDomBounds) {
+      lastDomMaxScrollTopRef.current = domMaxScrollTop;
+    }
+    const domShrankWhileFollowing = (
+      shouldCheckDomBounds
+      && followPinActive
+      && !suppressBottomProjectionForZeroScrollRef.current
+      && (
+        (prevDomMaxScrollTop > 0 && domMaxScrollTop < prevDomMaxScrollTop - 1)
+        || root.scrollTop > domMaxScrollTop + 1
+      )
+    );
+    if (domShrankWhileFollowing) {
+      forceBottomProjectionRef.current = true;
+    }
+    const needsFollowTopPinRecovery = (
+      clientHeight > 0
+      && followPinActive
+      && root.scrollTop === 0
+      && (projectedBottomFromTopRef.current || effectiveTopOffset > 0)
+      && domScrollHeight > clientHeight
+    );
+    if (hasOffscreenMountedMismatch && !needsFollowTopPinRecovery && !layoutMayHaveChanged && !domShrankWhileFollowing) {
+      // Actual DOM viewport sits outside the mounted slice while passive pin is blocked or inactive:
+      // resolve synchronously before paint by rendering the actual scrollTop slice without calling measured-layout.
+      projectedBottomFromTopRef.current = false;
+      if (root.scrollTop === 0) {
+        suppressBottomProjectionForZeroScrollRef.current = true;
+      }
+      scrollTopRef.current = root.scrollTop;
+      viewportAnchorRef.current = null;
+      biasRef.current = 0;
+      if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
+        syncLayoutPassCountRef.current += 1;
+        setLayoutVersion((v) => v + 1);
+      }
+      return;
+    }
+    if (!layoutMayHaveChanged && !needsFollowTopPinRecovery && !didRestoreViewport && !domShrankWhileFollowing) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       if (!isFollowingRef.current?.()) {
@@ -2925,10 +3372,26 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     inSyncLayoutEffectRef.current = true;
     didAbsorbThisPassRef.current = false;
     try {
-      onMeasuredLayout?.(root, wasAtBottom);
+      onMeasuredLayout?.(root, canPinNow && (wasAtBottom || projectedBottomFromTopRef.current || needsFollowTopPinRecovery));
     } finally {
       inSyncLayoutEffectRef.current = false;
     }
+    if (isMountedSliceOffscreen()) {
+      // Never leave the DOM with an offscreen mounted slice or blank topSpacer before paint.
+      projectedBottomFromTopRef.current = false;
+      if (root.scrollTop === 0) {
+        suppressBottomProjectionForZeroScrollRef.current = true;
+      }
+      scrollTopRef.current = root.scrollTop;
+      viewportAnchorRef.current = null;
+      biasRef.current = 0;
+      if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
+        syncLayoutPassCountRef.current += 1;
+        setLayoutVersion((v) => v + 1);
+      }
+      return;
+    }
+    projectedBottomFromTopRef.current = false;
     scrollTopRef.current = root.scrollTop;
     const pendingScaleAnchor = pendingScaleAnchorRef.current;
     if (pendingScaleAnchor && (!changed || syncLayoutPassCountRef.current >= MAX_VIRTUAL_SYNC_LAYOUT_PASSES)) {
@@ -2961,7 +3424,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     } else if (!pendingScaleAnchor) {
       captureViewportAnchor();
     }
-    if (!changed && !didAbsorbThisPassRef.current) {
+    if (!changed && !didAbsorbThisPassRef.current && !didRestoreViewport && !domShrankWhileFollowing) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       return;
@@ -2993,8 +3456,24 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const observed = observedNodesRef.current;
     observed.clear();
     const observer = new ResizeObserver((entries) => {
-      if (root.clientHeight <= 0) return;
+      if (root.clientHeight <= 0) {
+        lastCommitClientHeightRef.current = 0;
+        collapsedDuringRoRef.current = true;
+        scrollTopRef.current = root.scrollTop;
+        projectedBottomFromTopRef.current = false;
+        forceBottomProjectionRef.current = false;
+        lastDomMaxScrollTopRef.current = 0;
+        suppressBottomProjectionForZeroScrollRef.current = false;
+        return;
+      }
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (itemsLengthRef.current <= 24) return;
+      const wasCollapsed = collapsedDuringRoRef.current || lastCommitClientHeightRef.current <= 0 || viewportRef.current <= 0;
+      const rootViewportChanged = root.clientHeight !== viewportRef.current;
+      if (wasCollapsed || rootViewportChanged) {
+        collapsedDuringRoRef.current = false;
+        resizeObserverPassCountRef.current = 0;
+      }
       // Bound ResizeObserver-driven re-layout per external signature/items epoch so
       // oscillating row heights (CSS zoom, subpixel rounding, scrollbar toggles)
       // after background resume settle instead of spinning layoutVersion forever.
@@ -3003,22 +3482,43 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         latestLayoutHandlersRef.current;
       const wasAtBottom = wasAtBottomRef.current;
       const changed = commitRows(entries.map((entry) => entry.target as HTMLElement));
+      const viewportChanged = wasCollapsed || rootViewportChanged;
+      const canPinNow = canPassivePinRef.current?.() ?? true;
+      const needsTopRecovery = (
+        readEffectiveFollowing()
+        && canPinNow
+        && root.scrollTop === 0
+        && root.scrollHeight > root.clientHeight
+      );
       // Do not infer pin state from the post-growth geometry: with
       // `overflow-anchor: none`, a row growing at the bottom makes the current
       // distance non-zero even though the user was pinned immediately before
       // the measurement. That used to classify a pinned stream as a reader
       // anchor, then fight ChatView's follow pass on the next frame.
-      if (!changed) return;
+      if (!changed && !viewportChanged && !needsTopRecovery) return;
+      if (viewportChanged) {
+        viewportRef.current = root.clientHeight;
+        if (canPinNow) {
+          suppressBottomProjectionForZeroScrollRef.current = false;
+        }
+      }
       resizeObserverPassCountRef.current += 1;
-      handleMeasured?.(root, wasAtBottom);
-      scrollTopRef.current = root.scrollTop;
-      if (isFollowingRef.current?.()) {
+      if (!canPinNow && root.scrollTop === 0) {
+        scrollTopRef.current = 0;
         viewportAnchorRef.current = null;
-      } else if (!pendingScaleAnchorRef.current) {
-        captureAnchor();
+        biasRef.current = 0;
+      } else {
+        handleMeasured?.(root, canPinNow && (wasAtBottom || needsTopRecovery));
+        scrollTopRef.current = root.scrollTop;
+        if (isFollowingRef.current?.()) {
+          viewportAnchorRef.current = null;
+        } else if (!pendingScaleAnchorRef.current) {
+          captureAnchor();
+        }
       }
       setLayoutVersion((v) => v + 1);
     });
+    observer.observe(root);
     resizeObserverRef.current = observer;
     return () => {
       observer.disconnect();
@@ -3061,24 +3561,67 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
     // Not virtualized (short list, hidden pane): there is no spacer to carry an offset.
     wasVirtualizedRef.current = false;
+    collapsedDuringRoRef.current = false;
+    projectedBottomFromTopRef.current = false;
+    forceBottomProjectionRef.current = false;
+    lastDomMaxScrollTopRef.current = 0;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
+    viewportAnchorDirtyRef.current = false;
+    lastRenderedWindowRef.current = null;
     return <>{items.map(renderItem)}</>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
+  const nonScrollKey = `${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}:${viewportRef.current}:${layoutVersion}:${scaleGeneration}:${resetKey ?? ''}:${resumeGeneration}:${revealKey ?? ''}:${contentRevision ?? ''}`;
+  const isPureScrollCommit = (
+    scrollRenderVersion !== lastRenderScrollVersionRef.current
+    && nonScrollKey === lastRenderNonScrollKeyRef.current
+  );
+  lastRenderScrollVersionRef.current = scrollRenderVersion;
+  lastRenderNonScrollKeyRef.current = nonScrollKey;
   const heights = items.map(getHeight);
   const followingNow = Boolean(isFollowingRef.current?.());
+  const canPinNow = canPassivePinRef.current?.() ?? true;
+  const rootEl = scrollRef.current;
+  const hasMeasuredRoot = Boolean(rootEl && rootEl.clientHeight > 0);
+  const domScrollTop = rootEl?.scrollTop ?? 0;
+  if (followingNow) {
+    // Follow mode belongs to the bottom pin; never retain stale reader shift bias.
+    biasRef.current = 0;
+  }
+  const canProjectBottomAtZero = (
+    readEffectiveFollowing()
+    && canPinNow
+    && !isPureScrollCommit
+    && !suppressBottomProjectionForZeroScrollRef.current
+  );
+  if (hasMeasuredRoot) {
+    if (domScrollTop > 0 && (scrollTopRef.current === 0 || (followingNow && !canPinNow))) {
+      scrollTopRef.current = domScrollTop;
+      if (followingNow) viewportAnchorRef.current = null;
+    } else if (domScrollTop === 0 && (!followingNow || !canProjectBottomAtZero)) {
+      if (scrollTopRef.current > 0 || viewportAnchorRef.current !== null || biasRef.current !== 0) {
+        scrollTopRef.current = 0;
+        viewportAnchorRef.current = null;
+        biasRef.current = 0;
+      }
+    }
+  }
+  let projectedBottom = false;
   if (!wasVirtualizedRef.current) {
     wasVirtualizedRef.current = true;
-    if (scrollTopRef.current === 0 && readEffectiveFollowing()) {
+    if (scrollTopRef.current === 0 && domScrollTop === 0 && canProjectBottomAtZero) {
       const totalHeight = heights.reduce((sum, height) => sum + height, 0);
       scrollTopRef.current = Math.max(0, totalHeight - viewportRef.current);
       viewportAnchorRef.current = null;
+      projectedBottom = scrollTopRef.current > 0;
     }
   }
-  // Viewport top in offset space: from the anchor row when it is still in the list
-  // (immune to bias / estimate / prepend changes), else from scrollTop (a jump past
-  // every mounted row).
+  const shouldForceBottomProjection = forceBottomProjectionRef.current;
+  forceBottomProjectionRef.current = false;
+  const itemsChangedThisCommit = !itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items);
+  const totalEstimatedHeight = heights.reduce((sum, height) => sum + height, 0);
+  const maxEstimatedTop = Math.max(0, totalEstimatedHeight - viewportRef.current);
   let viewportTop = scrollTopRef.current - biasRef.current;
   const viewportAnchor = viewportAnchorRef.current;
   if (viewportAnchor) {
@@ -3088,17 +3631,35 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       for (let i = 0; i < anchorIndex; i += 1) offset += Math.max(1, heights[i] || 0);
       viewportTop = offset - viewportAnchor.top;
     }
-  } else if (followingNow && scrollTopRef.current === 0) {
-    // Follow-mode browser reset to scrollTop=0: project to the bottom slice instead
-    // of mounting row 0 until the pin effect writes the real scrollTop.
-    const totalHeight = heights.reduce((sum, height) => sum + height, 0);
-    const bottomTop = Math.max(0, totalHeight - viewportRef.current);
-    scrollTopRef.current = bottomTop;
-    viewportTop = bottomTop - biasRef.current;
+  } else if (
+    followingNow
+    && canPinNow
+    && !isPureScrollCommit
+    && !suppressBottomProjectionForZeroScrollRef.current
+    && (domScrollTop === 0 || itemsChangedThisCommit || shouldForceBottomProjection)
+  ) {
+    // Non-scroll commit (e.g. reload, newest-first chunked prepend, post-commit
+    // compaction shrink signal, or domScrollTop=0 while following): project
+    // directly to the bottom slice so the matching layout effect pins scrollTop
+    // before paint without transiently mounting older history rows or forcing
+    // a render-phase scrollHeight read.
+    scrollTopRef.current = maxEstimatedTop;
+    viewportTop = maxEstimatedTop - biasRef.current;
+    projectedBottom = maxEstimatedTop > 0;
   }
+  projectedBottomFromTopRef.current = projectedBottom;
   const range = __computeVirtualChatRangeForTests(heights, viewportTop, viewportRef.current);
   topSpacerBaseRef.current = range.topSpacer;
   atTopRef.current = range.start === 0;
+  lastRenderedWindowRef.current = {
+    start: range.start,
+    end: range.end,
+    topSpacer: range.topSpacer,
+    bottomSpacer: range.bottomSpacer,
+    bias: biasRef.current,
+    viewportHeight: viewportRef.current,
+    heights,
+  };
   const topStyle = topOffsetStyle(range.topSpacer + biasRef.current);
   return <>
     <div aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
@@ -3112,8 +3673,14 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
 }
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_LIVE_ASSIGNMENT_STATUSES: ReadonlyMap<string, LiveAssignmentStatus> = new Map();
+const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
+  rows: [],
+  runningCount: 0,
+  diagnostics: [],
+};
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, onAskAnswer }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -3125,7 +3692,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => (locallyDeletedIds.size === 0 ? eventsProp : eventsProp.filter((event) => !locallyDeletedIds.has(event.eventId))),
     [eventsProp, locallyDeletedIds],
   );
-  const trailingAskQuestion = useMemo(() => findTrailingAskQuestion(events), [events]);
+  const historySignalsRef = useRef<TimelineHistorySignals | null>(null);
+  const historySignals = useMemo(() => {
+    const next = evaluateTimelineHistorySignals(historySignalsRef.current, sessionId, events);
+    historySignalsRef.current = next;
+    return next;
+  }, [sessionId, events]);
+  const trailingAskQuestion = historySignals.trailingAskQuestion;
   const activeAskQuestionEvent = useMemo(() => {
     if (!trailingAskQuestion || !onAskAnswer || preview) return null;
     let fallbackToolCallEvent: TimelineEvent | null = null;
@@ -3133,6 +3706,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const ev = events[i];
       if (ev.hidden) continue;
       if (resolveAskQuestionEventToolUseId(ev) !== trailingAskQuestion.toolUseId) continue;
+      if (!trailingAskQuestion.toolUseId.trim() && trailingAskQuestion.eventId && ev.eventId !== trailingAskQuestion.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
         return ev;
       }
@@ -3143,6 +3717,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return fallbackToolCallEvent;
   }, [events, trailingAskQuestion, onAskAnswer, preview]);
   const activeAskQuestionEventId = activeAskQuestionEvent?.eventId ?? null;
+  const askQuestionDismissal = useContext(AskQuestionDismissContext);
+  const closedQuestions = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal?.closedQuestions : undefined;
+  const isDismissedAsk = activeAskQuestionEvent && closedQuestions?.has(getPendingQuestionKey(
+    activeAskQuestionEvent.sessionId,
+    resolveAskQuestionEventToolUseId(activeAskQuestionEvent),
+    activeAskQuestionEvent.eventId,
+  ));
   const [submittedAskEventId, setSubmittedAskEventId] = useState<string | null>(null);
   const [submittedAskAnswers, setSubmittedAskAnswers] = useState<Record<string, string>>({});
   useEffect(() => {
@@ -3157,6 +3738,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const isDockedPendingAsk = Boolean(
     activeAskQuestionEvent
     && activeAskQuestionEventId
+    && !isDismissedAsk
     && submittedAskEventId !== activeAskQuestionEventId,
   );
   const recordSubmittedAskAnswer = useCallback((eventId: string | undefined, toolUseId: string, answer: string) => {
@@ -3167,30 +3749,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return next;
     });
   }, []);
-  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string) => {
+  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string, eventId?: string) => {
     if (!onAskAnswer) return false;
-    const result = onAskAnswer(toolUseId, answer);
-    if (result !== false && activeAskQuestionEventId) {
-      recordSubmittedAskAnswer(activeAskQuestionEventId, toolUseId, answer);
-      setSubmittedAskEventId(activeAskQuestionEventId);
+    const resolvedEventId = eventId ?? activeAskQuestionEventId ?? undefined;
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, resolvedEventId);
+    if (result !== false && resolvedEventId) {
+      recordSubmittedAskAnswer(resolvedEventId, toolUseId, answer);
+      if (resolvedEventId === activeAskQuestionEventId) {
+        setSubmittedAskEventId(resolvedEventId);
+      }
     }
     return result;
   }, [onAskAnswer, activeAskQuestionEventId, recordSubmittedAskAnswer]);
   const handleTimelineAskAnswer = useMemo(() => (
     onAskAnswer
-      ? (toolUseId: string, answer: string) => {
-          const result = onAskAnswer(toolUseId, answer);
+      ? (toolUseId: string, answer: string, eventId?: string) => {
+          const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, eventId);
           if (result !== false) {
-            recordSubmittedAskAnswer(undefined, toolUseId, answer);
+            recordSubmittedAskAnswer(eventId, toolUseId, answer);
           }
           return result;
         }
       : undefined
   ), [onAskAnswer, recordSubmittedAskAnswer]);
-  const askAnswerMap = useMemo(
-    () => resolveAskQuestionAnswerMap(events, submittedAskAnswers),
-    [events, submittedAskAnswers],
-  );
   const dockedAskQuestionsOverride = useMemo(
     () => (activeAskQuestionEvent?.type === 'tool.call' && trailingAskQuestion?.questions
       ? normalizeAskQuestionsPayload(trailingAskQuestion.questions)
@@ -3314,6 +3895,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // oscillation can't snap the user back to the bottom (works for any input
   // method, including scrollbar drag that emits no wheel/touch).
   const bannerToggleAtRef = useRef(0);
+  const viewportTransitionUntilRef = useRef(0);
+  const userScrollIntentSeqRef = useRef(0);
+  const invalidateKeyboardTransition = () => {
+    viewportTransitionUntilRef.current = 0;
+    userScrollIntentSeqRef.current += 1;
+  };
   const suppressLoadOlderUntilRef = useRef(Date.now() + 1200);
   // ── Programmatic-scroll guard ────────────────────────────────────────────
   // `scrollToBottom` writes `el.scrollTop` directly, which fires a synthetic
@@ -3349,23 +3936,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const chatTitlebarRef = useRef<HTMLDivElement>(null);
   const chatTopActionsRef = useRef<HTMLDivElement>(null);
   const lastSentUserMessage = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type !== 'user.message') continue;
-      const p = e.payload as Record<string, unknown>;
-      if (p.pending === true || p.failed === true) continue;
-      // The banner pins what the human sent, not an agent delivery or injection.
-      if (classifyUserMessageOrigin(p) !== CHAT_MESSAGE_ORIGINS.USER) continue;
-      const text = typeof p.text === 'string' ? p.text : '';
-      if (!text.trim()) continue;
-      return { eventId: e.eventId, text, ts: e.ts, actorLabel: formatSharedActorLabel(t, p.sharedActor) };
-    }
-    return null;
-  }, [events, t]);
-  const recentMemoryProblemPreview = useMemo(
-    () => getLatestRecentMemoryProblemPreview(events, sessionId, lastSentUserMessage?.eventId),
-    [events, sessionId, lastSentUserMessage?.eventId],
-  );
+    const match = historySignals.lastUserMessage;
+    if (!match) return null;
+    const p = match.event.payload as Record<string, unknown>;
+    return {
+      eventId: match.event.eventId,
+      text: typeof p.text === 'string' ? p.text : '',
+      ts: match.event.ts,
+      index: match.index,
+      actorLabel: formatSharedActorLabel(t, p.sharedActor),
+    };
+  }, [historySignals.lastUserMessage, t]);
+  const recentMemoryProblemPreview = useMemo(() => {
+    const minIndex = lastSentUserMessage?.index ?? 0;
+    if (historySignals.latestMemoryContextIndex < minIndex) return null;
+    return getLatestRecentMemoryProblemPreview(
+      events,
+      sessionId,
+      lastSentUserMessage?.eventId,
+      minIndex,
+      historySignals.latestMemoryContextIndex,
+    );
+  }, [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index, historySignals.latestMemoryContextIndex]);
   const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentUserMessage?.text ?? '';
   const pinnedCompactPreviewText = useMemo(() => {
     const compact = pinnedPreviewText.replace(/\s+/g, ' ').trim();
@@ -3384,18 +3976,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const [filePanelRefreshTrigger, setFilePanelRefreshTrigger] = useState(0);
   const lastToolCallTsRef = useRef(0);
   useEffect(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type === 'tool.call' || e.type === 'file.change') {
-        if (e.ts > lastToolCallTsRef.current) {
-          lastToolCallTsRef.current = e.ts;
-          const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
-          return () => clearTimeout(id);
-        }
-        break;
-      }
+    if (historySignals.latestToolOrFileTs > lastToolCallTsRef.current) {
+      lastToolCallTsRef.current = historySignals.latestToolOrFileTs;
+      const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
+      return () => clearTimeout(id);
     }
-  }, [events]);
+  }, [historySignals.latestToolOrFileTs]);
 
   // Split-screen file panel — width and open state are per-session
   const [showFilePanel, setShowFilePanel] = useState(() => readPanelOpen(sessionId));
@@ -3619,11 +4205,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
   const handleImagePreview = useCallback<ChatLocalImagePreviewLoader>((path: string) => {
+    const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
+    const cacheKey = `${cacheScope}\0${path}`;
+    const localPreviewUrl = getAttachmentPreview(path);
+    if (localPreviewUrl) {
+      return Promise.resolve({
+        dataUrl: localPreviewUrl,
+        alt: path.split(/[/\\]/).pop() || path,
+        onLoadFailed: () => {
+          forgetAttachmentPreview(path);
+          invalidateChatLocalImagePreview(cacheKey);
+        },
+      });
+    }
     if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
       return Promise.reject(new Error(t('file_browser.preview_error')));
     }
-    const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
-    const cacheKey = `${cacheScope}\0${path}`;
     return getCachedChatLocalImagePreview(cacheKey, () => loadFsLocalImagePreview(ws, path, {
       sessionName: fileScopeSessionName,
       serverId: serverId ?? undefined,
@@ -3665,8 +4262,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         sessionName: fileScopeSessionName,
         destination,
         httpFallback: () => (sessionId
-          ? downloadAttachment(serverId, downloadId, sessionId, signal)
-          : downloadAttachment(serverId, downloadId, undefined, signal)),
+          ? downloadAttachment(serverId, downloadId, sessionId, signal, { skipR2Fallback: true })
+          : downloadAttachment(serverId, downloadId, undefined, signal, { skipR2Fallback: true })),
         signal,
         onSaveReady: wiring.onSaveReady,
         onProgress: wiring.onProgress,
@@ -3686,11 +4283,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         throw error;
       }
     };
-    const isStaleHandle = (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      return isDirectFileTransferStaleHandleError(err)
-        || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
-    };
+    const isStaleHandle = (err: unknown) => isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError);
     // A retry requests a fresh path handle, but keeps the same destination and
     // the direct/HTTP resume prefix owned by the transfer operation.
     setDownloadTransferRetry(transfer.id, async (signal) => {
@@ -3737,6 +4330,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const pathClickHandler = ws && !preview ? handlePathClick : undefined;
   const cloudDocClickHandler = onCloudDocClick;
   const remoteDesktopClickHandler = !preview ? onRemoteDesktopClick : undefined;
+  const remoteDesktopQuoteHandler = !preview ? onQuote : undefined;
   const htmlPreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleHtmlPreview : undefined;
   const imagePreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleImagePreview : undefined;
   const fileChangeOpenHandler = ws && !preview && onPreviewFile ? handleFileChangeOpen : undefined;
@@ -3770,6 +4364,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         closePreview();
         remoteDesktopClickHandler(targetId);
       } : undefined}
+      onRemoteDesktopQuote={remoteDesktopQuoteHandler ? (citation) => {
+        closePreview();
+        remoteDesktopQuoteHandler(citation);
+      } : undefined}
       onUrlClick={urlClickHandler ? (url) => {
         closePreview();
         urlClickHandler(url);
@@ -3782,7 +4380,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         onOpenLocalWebPreview(target);
       } : undefined}
     />
-  ), [cloudDocClickHandler, downloadHandler, htmlPreviewHandler, imagePreviewHandler, onOpenLocalWebPreview, pathClickHandler, remoteDesktopClickHandler, urlClickHandler]);
+  ), [cloudDocClickHandler, downloadHandler, htmlPreviewHandler, imagePreviewHandler, onOpenLocalWebPreview, pathClickHandler, remoteDesktopClickHandler, remoteDesktopQuoteHandler, urlClickHandler]);
 
   // Tool-call/detail visibility preference (shared cache via usePref). Tri-state:
   //   value === true  → developer view, show tool/file/thinking rows
@@ -3790,48 +4388,46 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   //   value === null  → undecided (first run); show by default and surface a
   //                     one-time chooser banner above the timeline if the
   //                     user has actually generated developer-detail events.
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
   const showToolCalls = showToolCallsPref.value !== false;
+  const effectiveShowToolCalls = nonDeveloperMode ? false : showToolCalls;
   const showToolCallsUndecided = showToolCallsPref.loaded && showToolCallsPref.value === null;
   // Only show the chooser banner when the user has events the toggle would
   // actually affect. If the timeline has no tool/file/memory rows, the
   // choice is hypothetical and the prompt would be confusing. Mirrors the
   // exact set the show_tool_calls preference governs in `buildViewItems`.
-  const hasToolEvents = useMemo(
-    () => events.some((e) => TOOL_LIKE_EVENT_TYPES.has(e.type)),
-    [events],
-  );
-  const showFirstTimeChooser = showToolCallsUndecided && hasToolEvents && !preview;
+  const hasToolEvents = showToolCallsUndecided && !preview ? historySignals.hasAnyToolEvent : false;
+  const showFirstTimeChooser = !nonDeveloperMode && showToolCallsUndecided && hasToolEvents && !preview;
   const handleChooserPickDeveloper = useCallback(() => {
     void showToolCallsPref.save(true);
   }, [showToolCallsPref]);
   const handleChooserPickSimple = useCallback(() => {
     void showToolCallsPref.save(false);
   }, [showToolCallsPref]);
-  const hasSdkAgentEvents = useMemo(() => hasSdkSubagentTimelineEvent(events), [events]);
+  const hasSdkAgentEvents = historySignals.hasSdkAgentEvents;
   // Keyed by content so assistant blocks re-render only when a status changes.
-  const liveAssignmentStatusesSignature = useMemo(
-    () => liveAssignmentStatusesKey(deriveLiveAssignmentStatuses(events)),
-    [events],
-  );
+  const liveAssignmentStatusesSignature = historySignals.assignmentStatusesSignature;
   const liveAssignmentStatuses = useMemo(
-    () => new Map<string, LiveAssignmentStatus>(JSON.parse(liveAssignmentStatusesSignature) as Array<[string, LiveAssignmentStatus]>),
-    [liveAssignmentStatusesSignature],
+    () => (historySignals.assignmentsMap && historySignals.assignmentsMap.size > 0
+      ? historySignals.assignmentsMap
+      : EMPTY_LIVE_ASSIGNMENT_STATUSES),
+    [liveAssignmentStatusesSignature, historySignals.assignmentsMap],
   );
   const [sdkAgentsTickActive, setSdkAgentsTickActive] = useState(false);
   const sdkAgentsTickerNow = useNowTicker(visible && sdkAgentsTickActive);
   const sdkAgentsEventNowRef = useRef(sdkAgentsTickerNow);
   const prevSdkEventsRef = useRef<readonly TimelineEvent[] | null>(null);
-  if (hasSdkAgentEvents && prevSdkEventsRef.current !== events) {
-    prevSdkEventsRef.current = events;
+  if (hasSdkAgentEvents && prevSdkEventsRef.current !== historySignals.sdkAgentEvents) {
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
     sdkAgentsEventNowRef.current = Date.now();
   } else if (!hasSdkAgentEvents) {
-    prevSdkEventsRef.current = events;
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
   }
   const sdkAgentsNow = visible && sdkAgentsTickActive ? sdkAgentsTickerNow : sdkAgentsEventNowRef.current;
   const sdkAgentsStatus = useMemo(
-    () => deriveSdkSubagentStatusRows(events, sdkAgentsNow),
-    [events, sdkAgentsNow],
+    () => (hasSdkAgentEvents ? deriveSdkSubagentStatusRows(historySignals.sdkAgentEvents, sdkAgentsNow) : EMPTY_SDK_SUBAGENT_STATUS),
+    [historySignals.sdkAgentEvents, hasSdkAgentEvents, sdkAgentsNow],
   );
   const runningAgentsCount = sdkAgentsStatus.runningCount;
   const hasAgentsStatusRows = sdkAgentsStatus.rows.length > 0 || sdkAgentsStatus.diagnostics.length > 0;
@@ -4043,20 +4639,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       : events),
     [preview, events],
   );
-  const sourceEvents = useMemo(
-    () => rawSourceEvents.map((event) => localizeDaemonUserNoticeEvent(event, t)),
-    [rawSourceEvents, t, i18n?.resolvedLanguage],
+  const localizeTimelineEvent = useCallback(
+    (event: TimelineEvent) => localizeDaemonUserNoticeEvent(event, t),
+    [t, i18n?.resolvedLanguage],
   );
   const effectiveRenderLimit = preview ? PREVIEW_RENDER_ITEM_LIMIT : renderItemLimit;
   // Derived from a window of recent events, not the whole session: the renderer
   // only ever shows `effectiveRenderLimit` items, and deriving thousands to
   // discard all but a hundred was the largest per-update cost in a long
-  // conversation. See `buildViewItemsTail`.
+  // conversation. See `buildViewItemsTail`. Daemon notices are localized only
+  // on the sliced window events rather than copying the full history on every chunk.
   const derivedTail = useMemo(
-    () => buildViewItemsTail(sourceEvents, showToolCalls, effectiveRenderLimit),
-    [sourceEvents, showToolCalls, effectiveRenderLimit],
+    () => buildViewItemsTail(rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode),
+    [rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode],
   );
   const viewItems = derivedTail.items;
+  const windowEvents = derivedTail.windowEvents;
+  const askAnswerMap = useMemo(
+    () => resolveAskQuestionAnswerMap(windowEvents, submittedAskAnswers, closedQuestions && sessionId
+      ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'dismissed'
+      : undefined),
+    [windowEvents, submittedAskAnswers, closedQuestions, sessionId],
+  );
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
     for (const item of viewItems) {
@@ -4114,18 +4718,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     if (loading || loadingOlder || refreshing || !!historyGap) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       return;
     }
     if (!autoReadStateRef.current.seeded) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       autoReadStateRef.current.seeded = true;
       return;
     }
 
-    const sourceEventById = new Map<string, TimelineEvent>();
-    for (const ev of sourceEvents) sourceEventById.set(ev.eventId, ev);
+    const windowEventById = new Map<string, TimelineEvent>();
+    for (const ev of windowEvents) windowEventById.set(ev.eventId, ev);
 
     const previousMaxTs = autoReadStateRef.current.maxTs;
     let nextMaxTs = previousMaxTs;
@@ -4160,7 +4764,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (ts > nextMaxTs) nextMaxTs = ts;
       const rawText = hadSeenPrefix
         ? unseenIds
-          .map((eid) => sourceEventById.get(eid))
+          .map((eid) => windowEventById.get(eid))
           .filter((ev): ev is TimelineEvent => !!ev)
           .map((ev) => projectAssistantEventForDisplay(ev).text)
           .filter(Boolean)
@@ -4173,7 +4777,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     }
 
-    for (const ev of sourceEvents) {
+    for (const ev of historySignals.taskPairEvents) {
       if (ev.type !== TASK_PAIR_TIMELINE_EVENT) continue;
       const announcement = formatTaskPairTtsAnnouncement(t, ev.payload);
       if (!announcement) continue;
@@ -4197,7 +4801,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         void speakText(entry.text, { messageId: entry.id, lang: locale, queue: true });
       }
     }
-  }, [viewItems, sourceEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
+  }, [viewItems, windowEvents, historySignals.taskPairEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
   /** Loaded history the derivation window left out entirely. */
   const hasOlderOutsideWindow = derivedTail.windowStartIndex > 0;
   /**
@@ -4212,13 +4816,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
    * the effect below absorbs them as already-counted instead.
    */
   const finalVisibleEventIds = useMemo(
-    () => getFinalVisibleEventIds(
-      derivedTail.windowStartIndex === 0
-        ? sourceEvents
-        : sourceEvents.slice(derivedTail.windowStartIndex),
-      showToolCalls,
-    ),
-    [sourceEvents, showToolCalls, derivedTail.windowStartIndex],
+    () => getFinalVisibleEventIds(windowEvents, effectiveShowToolCalls),
+    [windowEvents, effectiveShowToolCalls],
   );
   const previousWindowStartRef = useRef(derivedTail.windowStartIndex);
   useEffect(() => {
@@ -4260,8 +4859,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [visibleScrollViewItems, historyGapPlacement],
   );
   const renderedRevision = useMemo(
-    () => getRenderedViewRevision(displayViewItems),
-    [displayViewItems],
+    () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
+    [displayViewItems, nonDeveloperMode, showToolCalls],
   );
   const viewItemsRef = useRef(viewItems);
   viewItemsRef.current = viewItems;
@@ -4335,8 +4934,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     if (pendingPinnedLocateIdRef.current === pin.id) return;
+    invalidateKeyboardTransition();
     pendingPinnedLocateIdRef.current = pin.id;
     pendingVisibleScrollToBottomRef.current = false;
+    pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
     setPinnedLocateError(false);
     setPendingPinnedLocate(pin);
   }, [sessionId]);
@@ -4354,9 +4956,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => {
     if (!pendingPinnedLocate) return undefined;
     return revealEvent(pendingPinnedLocate.eventId, (root, target) => {
-      const reducedMotion = typeof window.matchMedia === 'function'
-        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      scrollEventWithinChat(root, target, reducedMotion ? 'auto' : 'smooth');
+      commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
       clearPendingMessagePin(pendingPinnedLocate.id);
@@ -4387,6 +4987,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => () => {
     if (revealingOlderTimerRef.current) clearTimeout(revealingOlderTimerRef.current);
     if (pendingScrollFrameRef.current !== null) cancelAnimationFrame(pendingScrollFrameRef.current);
+    clearActiveLocateSmooth();
   }, []);
 
   const markProgrammaticScroll = () => {
@@ -4441,11 +5042,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // set state right after is unchanged.
   const pendingScrollFrameRef = useRef<number | null>(null);
   const pendingEngageFollowRef = useRef(false);
+  const pendingGrowthRepinRef = useRef(false);
   const pendingVisibleScrollToBottomRef = useRef(false);
+  const activeLocateSmoothRef = useRef<{
+    eventId: string | null;
+    destTop: number;
+    until: number;
+    cleanup?: () => void;
+  } | null>(null);
   const isMountedRef = useRef(true);
   const hasInitialPinCompletedRef = useRef(false);
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
+  // Mirror `loadingOlder` into a ref so mount-settle and passive-pin guards read the CURRENT value.
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
   const lastVisibleTsRef = useRef(0);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -4467,9 +5078,52 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     || Date.now() < userPointerOrKeyScrollUntilRef.current
     || pointerScrollActiveRef.current
   );
+  const hasActiveScrollAnchorLock = () => Boolean(
+    pendingPinnedLocateIdRef.current
+    || loadingOlderRef.current
+    || scrollAnchorRef.current,
+  );
+  const canPassiveBottomFollow = () => (
+    autoScrollRef.current
+    && !isTouchInteracting()
+    && !hasActiveUserScrollIntent()
+    && !hasActiveScrollAnchorLock()
+  );
+  const hasActiveLocateSmooth = () => Boolean(
+    activeLocateSmoothRef.current && Date.now() < activeLocateSmoothRef.current.until,
+  );
+  const clearActiveLocateSmooth = () => {
+    const current = activeLocateSmoothRef.current;
+    if (!current) return;
+    activeLocateSmoothRef.current = null;
+    current.cleanup?.();
+  };
+  const finishActiveLocateSmooth = (root: HTMLElement) => {
+    const current = activeLocateSmoothRef.current;
+    if (!current) return;
+    activeLocateSmoothRef.current = null;
+    current.cleanup?.();
+    if (!autoScrollRef.current && current.eventId) {
+      const target = findEventElement(root, current.eventId);
+      if (target) {
+        const { desiredTop, targetHeight } = computeLocateTargetTop(root, target);
+        if (targetHeight > 0 && Math.abs(root.scrollTop - desiredTop) > 1) {
+          markProgrammaticScroll();
+          scrollEventWithinChat(root, target, 'auto');
+          lastScrollTopRef.current = root.scrollTop;
+          lastScrollHeightRef.current = root.scrollHeight;
+          lastClientHeightRef.current = root.clientHeight;
+        }
+      }
+    }
+    if (!autoScrollRef.current) {
+      captureReaderAnchor();
+    }
+  };
 
   const pinScrollToBottomNow = (el: HTMLDivElement, clampToBottom = false) => {
     markProgrammaticScroll();
+    pendingGrowthRepinRef.current = false;
     el.scrollTop = clampToBottom && el.clientHeight > 0
       ? Math.max(0, el.scrollHeight - el.clientHeight)
       : el.scrollHeight;
@@ -4479,10 +5133,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!loadingRef.current && lastVisibleTsRef.current > 0 && el.clientHeight > 0 && el.scrollHeight > el.clientHeight) {
       hasInitialPinCompletedRef.current = true;
     }
+    syncVirtualScrollPositionRef.current?.();
   };
 
   const scrollToBottom = (engageFollow: boolean = true) => {
     if (engageFollow) {
+      clearActiveLocateSmooth();
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
       pointerScrollActiveRef.current = false;
@@ -4499,6 +5156,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!visibleRef.current) {
       if (engageFollow) {
         pendingVisibleScrollToBottomRef.current = true;
+      } else {
+        pendingGrowthRepinRef.current = false;
       }
       return undefined;
     }
@@ -4506,6 +5165,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!el) {
       if (engageFollow) {
         pendingVisibleScrollToBottomRef.current = true;
+      } else {
+        pendingGrowthRepinRef.current = false;
       }
       return undefined;
     }
@@ -4517,6 +5178,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingScrollFrameRef.current = null;
       const shouldEngage = pendingEngageFollowRef.current;
       pendingEngageFollowRef.current = false;
+      pendingGrowthRepinRef.current = false;
       if (!visibleRef.current) {
         if (shouldEngage) {
           pendingVisibleScrollToBottomRef.current = true;
@@ -4535,7 +5197,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // is never snapped back down by a pin that was queued before they moved.
       const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
       if (!shouldEngage && !preview) {
-        if (!autoScrollRef.current || isTouchInteracting() || hasActiveUserScrollIntent()) return;
+        if (!canPassiveBottomFollow()) return;
         if (isVirtualizedChatRef.current && node.scrollTop >= maxTop - 1) return;
       }
       if (isVirtualizedChatRef.current && node.clientHeight > 0 && Math.abs(node.scrollTop - maxTop) <= 1) return;
@@ -4563,6 +5225,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // made. Only a list that is not virtualized falls back to scrollTop.
   const readerAnchorRef = useRef<ReaderAnchor | null>(null);
   const absorbTopShiftRef = useRef<((delta: number) => number) | null>(null);
+  const syncVirtualScrollPositionRef = useRef<(() => void) | null>(null);
   const isVirtualizedChatRef = useRef(false);
   isVirtualizedChatRef.current = !preview && displayViewItems.length > 24;
   useEffect(() => {
@@ -4595,9 +5258,19 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     readerAnchorRef.current = pickReaderAnchor(rows, 0, root.scrollTop);
   };
   const restoreReaderAnchor = () => {
+    const activeLocate = activeLocateSmoothRef.current;
     const root = scrollRef.current;
+    if (!root) return;
+    if (activeLocate) {
+      // Never write scrollTop mid-smooth-scroll (browsers abort native smooth
+      // animations on programmatic scrollTop assignment); finishActiveLocateSmooth
+      // reconciles directly around the located target by eventId once settled.
+      if (Date.now() < activeLocate.until) return;
+      finishActiveLocateSmooth(root);
+      return;
+    }
     const anchor = readerAnchorRef.current;
-    if (!root || !anchor) return;
+    if (!anchor) return;
     // Attribute lookup by iteration: ids are opaque strings, and this avoids
     // building a selector from them (no escaping rules to get wrong).
     let node: HTMLElement | null = null;
@@ -4605,7 +5278,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (candidate.getAttribute('data-event-id') === anchor.id) { node = candidate; break; }
     }
     // The anchor row left the DOM (virtualized out): pick the row now in view.
-    if (!node) { captureReaderAnchor(); return; }
+    if (!node) {
+      captureReaderAnchor();
+      return;
+    }
     const rectScale = getDomRectToLayoutScale(root);
     const contentTop = ((node.getBoundingClientRect().top - root.getBoundingClientRect().top) / rectScale) + root.scrollTop;
     const delta = computeReaderAnchorDelta(anchor.contentTop, contentTop);
@@ -4641,13 +5317,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       restoreReaderAnchor();
       return;
     }
-    if (isTouchInteracting() || hasActiveUserScrollIntent()) {
+    if (isTouchInteracting() || hasActiveUserScrollIntent() || hasActiveScrollAnchorLock()) {
       return;
     }
     if (!hasInitialPinCompletedRef.current) {
       const targetTop = Math.max(0, root.scrollHeight - root.clientHeight);
       if (Math.abs(root.scrollTop - targetTop) > 1) {
         markProgrammaticScroll();
+        pendingGrowthRepinRef.current = false;
         root.scrollTop = targetTop;
         lastScrollTopRef.current = root.scrollTop;
         lastScrollHeightRef.current = root.scrollHeight;
@@ -4659,7 +5336,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     const correction = computeMeasuredScrollCorrection({
-      wasAtBottom,
+      wasAtBottom: wasAtBottom || (root.scrollTop === 0 && root.scrollHeight > root.clientHeight),
       autoFollow: true,
       currentTop: root.scrollTop,
       scrollHeight: root.scrollHeight,
@@ -4668,6 +5345,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
     if (correction?.kind === 'pin') {
       markProgrammaticScroll();
+      pendingGrowthRepinRef.current = false;
       root.scrollTop = correction.targetTop;
       lastScrollTopRef.current = root.scrollTop;
       lastScrollHeightRef.current = root.scrollHeight;
@@ -4692,52 +5370,190 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // Force scroll to bottom on server/tab switch — the auto-scroll effect may not fire
     // if no new events arrived while this tab was inactive.
     scheduleFollowFrame(() => {
-      if (hasActiveUserScrollIntent() || isTouchInteracting() || !autoScrollRef.current) return;
+      if (!canPassiveBottomFollow()) return;
       scrollToBottom(false);
     });
   }, [scrollScopeKey, scheduleFollowFrame]);
 
-  // On mobile: when keyboard opens, viewport shrinks and scrollTop can reset to 0.
-  // Save the relative bottom offset on focusin, then restore against the new layout
-  // when visualViewport height decreases (keyboard appeared). Using absolute scrollTop
-  // is brittle on iOS and can replay a stale 0 value, snapping the chat to the top.
+  // On mobile: when keyboard opens, viewport shrinks across multiple frames (soft keyboard
+  // animation, QuickType candidate bar, async `--vvh` settle, `.subcard-bar` hiding).
+  // Keep following chats pinned to the exact bottom across all settle passes without
+  // synchronous layout reads on `focusin`, while preserving scrolled-up reading offsets.
   useEffect(() => {
+    if (preview) return undefined;
     const vv = window.visualViewport;
-    if (!vv) return;
+    if (!vv) return undefined;
     let savedBottomOffset = 0;
     let savedWasNearBottom = true;
+    let hasReaderSnapshot = false;
+    let followEligibleOnFocus = false;
+    let focusUserScrollSeq = userScrollIntentSeqRef.current;
+    let lastClientHeightOnReconcile = scrollRef.current?.clientHeight ?? 0;
     let prevHeight = vv.height;
-    const onFocusIn = () => {
+    let prevOffsetTop = vv.offsetTop ?? 0;
+    let resizeRafId: number | null = null;
+    let followUpRafId: number | null = null;
+    let settleTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const isPotentialKeyboardFocusTarget = (target: EventTarget | null): boolean => {
+      if (!target || target === document || target === window) return true;
+      if (!(target instanceof HTMLElement)) return false;
+      if (target.isContentEditable) return true;
+      const tag = target.tagName;
+      return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+    };
+
+    const canRestoreReaderSnapshot = (): boolean => (
+      hasReaderSnapshot
+      && !savedWasNearBottom
+      && !followEligibleOnFocus
+      && userScrollIntentSeqRef.current === focusUserScrollSeq
+    );
+
+    const clearFollowUps = () => {
+      if (followUpRafId !== null) {
+        cancelAnimationFrame(followUpRafId);
+        followUpRafId = null;
+      }
+      if (settleTimerId !== null) {
+        clearTimeout(settleTimerId);
+        settleTimerId = null;
+      }
+    };
+
+    const reconcile = (forceFollowCheck: boolean, viewportHeightChanged = false) => {
+      const el = scrollRef.current;
+      if (!el || !visibleRef.current || preview) return;
+      if (isTouchInteracting() || hasActiveScrollAnchorLock()) return;
+      if (autoScrollRef.current) {
+        if (hasActiveUserScrollIntent()) return;
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (el.scrollTop < maxTop - 1) {
+          pinScrollToBottomNow(el);
+        } else if (forceFollowCheck) {
+          syncVirtualScrollPositionRef.current?.();
+        }
+        lastClientHeightOnReconcile = el.clientHeight;
+        return;
+      }
+      if (!canRestoreReaderSnapshot()) {
+        hasReaderSnapshot = false;
+        return;
+      }
+      const scrollHeight = el.scrollHeight;
+      const clientHeight = el.clientHeight;
+      const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
+      const clientHeightChanged = lastClientHeightOnReconcile > 0
+        && Math.abs(clientHeight - lastClientHeightOnReconcile) > 0.5;
+      if (viewportHeightChanged || clientHeightChanged || (forceFollowCheck && Math.abs(el.scrollTop - targetTop) > 0.5)) {
+        lastClientHeightOnReconcile = clientHeight;
+        if (Math.abs(el.scrollTop - targetTop) > 0.5) {
+          markProgrammaticScroll();
+          el.scrollTop = targetTop;
+          lastScrollTopRef.current = targetTop;
+          syncVirtualScrollPositionRef.current?.();
+        }
+        lastScrollHeightRef.current = scrollHeight;
+        lastClientHeightRef.current = clientHeight;
+      }
+    };
+
+    const scheduleSettlePass = () => {
+      clearFollowUps();
+      const scheduledSeq = focusUserScrollSeq;
+      const runIfUninterrupted = () => {
+        if (isTouchInteracting() || userScrollIntentSeqRef.current !== scheduledSeq) {
+          hasReaderSnapshot = false;
+          return;
+        }
+        reconcile(true);
+      };
+      followUpRafId = requestAnimationFrame(() => {
+        followUpRafId = null;
+        runIfUninterrupted();
+      });
+      settleTimerId = setTimeout(() => {
+        settleTimerId = null;
+        runIfUninterrupted();
+      }, 240);
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isPotentialKeyboardFocusTarget(e.target)) return;
+      suppressLoadOlder();
+      viewportTransitionUntilRef.current = Date.now() + 600;
+      focusUserScrollSeq = userScrollIntentSeqRef.current;
+      followEligibleOnFocus = autoScrollRef.current;
+      if (autoScrollRef.current) {
+        savedBottomOffset = 0;
+        savedWasNearBottom = true;
+        hasReaderSnapshot = false;
+        // Skip synchronous scrollHeight reads when already auto-following.
+        if (settleTimerId !== null) clearTimeout(settleTimerId);
+        const scheduledSeq = focusUserScrollSeq;
+        settleTimerId = setTimeout(() => {
+          settleTimerId = null;
+          if (!isTouchInteracting() && userScrollIntentSeqRef.current === scheduledSeq && autoScrollRef.current) {
+            reconcile(true);
+          }
+        }, 240);
+        return;
+      }
       const el = scrollRef.current;
       if (!el) return;
+      lastClientHeightOnReconcile = el.clientHeight;
       savedBottomOffset = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
       savedWasNearBottom = savedBottomOffset < 150;
-      suppressLoadOlder();
+      hasReaderSnapshot = !savedWasNearBottom;
     };
-    const onResize = () => {
-      const el = scrollRef.current;
-      if (!el) return;
-      if (vv.height !== prevHeight) {
-        suppressLoadOlder();
-        if (savedWasNearBottom || autoScrollRef.current) {
-          scheduleFollowFrame(() => scrollToBottom(false));
-        } else if (vv.height < prevHeight) {
-          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight - savedBottomOffset);
-          el.scrollTop = targetTop;
-          lastScrollTopRef.current = el.scrollTop;
-          lastScrollHeightRef.current = el.scrollHeight;
-          lastClientHeightRef.current = el.clientHeight;
-        }
+
+    const onViewportChange = (isResize: boolean) => {
+      const nextHeight = vv.height;
+      const nextOffsetTop = vv.offsetTop ?? 0;
+      if (nextHeight === prevHeight && nextOffsetTop === prevOffsetTop) return;
+      if (!isResize && isTouchInteracting() && nextHeight === prevHeight) {
+        prevOffsetTop = nextOffsetTop;
+        return;
       }
-      prevHeight = vv.height;
+      suppressLoadOlder();
+      if (!isTouchInteracting() && (autoScrollRef.current || canRestoreReaderSnapshot())) {
+        viewportTransitionUntilRef.current = Date.now() + 600;
+      }
+      if (resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        const latestHeight = vv.height;
+        const latestOffsetTop = vv.offsetTop ?? 0;
+        const heightChanged = latestHeight !== prevHeight;
+        const changed = heightChanged || latestOffsetTop !== prevOffsetTop;
+        if (!changed) return;
+        prevHeight = latestHeight;
+        prevOffsetTop = latestOffsetTop;
+        if (isTouchInteracting() && !heightChanged) return;
+        reconcile(false, heightChanged);
+        if (!isTouchInteracting() && (autoScrollRef.current || canRestoreReaderSnapshot())) {
+          scheduleSettlePass();
+        }
+      });
     };
+
+    const onResize = () => onViewportChange(true);
+    const onViewportScroll = () => onViewportChange(false);
+
     vv.addEventListener('resize', onResize);
+    vv.addEventListener('scroll', onViewportScroll);
     document.addEventListener('focusin', onFocusIn);
     return () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+        resizeRafId = null;
+      }
+      clearFollowUps();
       vv.removeEventListener('resize', onResize);
+      vv.removeEventListener('scroll', onViewportScroll);
       document.removeEventListener('focusin', onFocusIn);
     };
-  }, []);
+  }, [preview, scrollScopeKey]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -4748,10 +5564,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   // Expose scroll-to-bottom fn to parent via stable ref delegate so retained/hidden
   // parents never invoke a stale closure after `visible` transitions false -> true.
+  // Delayed settle calls pass `{ passive: true }` so an upward scroll/touch/wheel
+  // landing between frames still wins over switch settle.
   useEffect(() => {
-    onScrollBottomFn?.(() => {
+    onScrollBottomFn?.((opts?: { passive?: boolean }) => {
       if (!isMountedRef.current) return false;
-      scrollToBottomRef.current(true);
+      const engageFollow = opts?.passive !== true;
+      if (!engageFollow && !preview && !canPassiveBottomFollow()) {
+        return true;
+      }
+      scrollToBottomRef.current(engageFollow);
       return true;
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4965,15 +5787,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Auto-scroll only on visible new events — agent.status / assistant.thinking / usage.update
   // events are filtered from the chat view but still part of `events`, so using the raw last ts
   // would trigger spurious scrolls while the agent is running without any new visible content.
-  const lastVisibleTs = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (!e.hidden && e.type !== 'agent.status' && e.type !== 'usage.update') {
-        return e.ts;
-      }
-    }
-    return 0;
-  }, [events]);
+  const lastVisibleTs = historySignals.lastVisibleTs;
   lastVisibleTsRef.current = lastVisibleTs;
   useEffect(() => {
     syncPinnedTargetRef.current?.(true);
@@ -4991,13 +5805,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const prevVisibleRef = useRef(visible);
 
   const resetFollowRefsForSwitch = (engageFollow: boolean) => {
+    clearActiveLocateSmooth();
     autoScrollRef.current = true;
     pendingEngageFollowRef.current = engageFollow;
+    pendingGrowthRepinRef.current = false;
     hasInitialScrolledRef.current = false;
     hasInitialPinCompletedRef.current = false;
     userScrollUpUntilRef.current = 0;
     userPointerOrKeyScrollUntilRef.current = 0;
     pointerScrollActiveRef.current = false;
+    invalidateKeyboardTransition();
     lastScrollHeightRef.current = 0;
     lastClientHeightRef.current = 0;
     readerAnchorRef.current = null;
@@ -5024,7 +5841,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
   renderVisibleRef.current = visible;
   if (renderBecameVisible) {
-    resetFollowRefsForSwitch(false);
+    resetFollowRefsForSwitch(pendingVisibleScrollToBottomRef.current);
   }
 
   // Clear React state + load-older timer synchronously in layout effect when (serverId, sessionId) changes.
@@ -5060,7 +5877,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottom(true);
     }
     if (preview) return;
-    if (becameVisible && !pendingPinnedLocateIdRef.current) {
+    if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
       resetFollowRefsForSwitch(false);
       resetFollowUiStateForSwitch();
     }
@@ -5076,7 +5893,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // Pin synchronously before paint whenever initial content renders (both
       // pre-seeded and async-hydrated) so the first painted frame never sits
       // at scrollTop=0, and schedule a non-engaging rAF pass for post-paint settle.
-      if (autoScrollRef.current && !hasActiveUserScrollIntent() && !isTouchInteracting()) {
+      if (canPassiveBottomFollow()) {
         suppressLoadOlder();
         if (scrollRef.current) {
           pinScrollToBottomNow(scrollRef.current, true);
@@ -5090,12 +5907,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
   // contract because it is a tiny live monitor, not a reading surface.
   // Skip while prepending older history so anchor restoration can preserve position.
+  const dockedAskKey = isDockedPendingAsk ? activeAskQuestionEventId : null;
+  const prevDockedAskKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const revisionChanged = renderedRevision !== prevRenderedRevisionRef.current;
     const contentBecameVisible = prevLoadingRef.current && !loading;
+    const dockedAskChanged = dockedAskKey !== prevDockedAskKeyRef.current && dockedAskKey !== null;
     prevRenderedRevisionRef.current = renderedRevision;
     prevLoadingRef.current = loading;
-    if (!revisionChanged && !contentBecameVisible) return;
+    prevDockedAskKeyRef.current = dockedAskKey;
+    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged) return;
     if (loadingOlder || scrollAnchorRef.current) return;
     const shouldFollow = preview || autoScrollRef.current;
     if (!shouldFollow) {
@@ -5118,33 +5939,52 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       layoutHandledVisibleTsRef.current = lastVisibleTs;
       return;
     }
+    if (!preview && hasActiveScrollAnchorLock()) {
+      layoutHandledVisibleTsRef.current = lastVisibleTs;
+      return;
+    }
     if (contentBecameVisible) {
       suppressLoadOlder();
     }
     const el = scrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
+    const maxTop = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
     if (
       !preview
       && el
       && el.scrollHeight > el.clientHeight
       && !hasExplicitUserScrollUp
       && !isTouchInteracting()
-      && el.scrollTop < Math.max(0, el.scrollHeight - el.clientHeight) - 1
+      && !hasActiveScrollAnchorLock()
+      && Math.abs(el.scrollTop - maxTop) > 1
       && (
         !hasInitialPinCompletedRef.current
         || contentBecameVisible
+        || dockedAskChanged
         || el.scrollTop === 0
-        || el.scrollHeight > lastScrollHeightRef.current
+        || el.scrollHeight !== lastScrollHeightRef.current
+        || (lastClientHeightRef.current > 0 && el.clientHeight < lastClientHeightRef.current)
       )
     ) {
-      if (!hasInitialPinCompletedRef.current || contentBecameVisible || el.scrollTop === 0) {
+      if (!hasInitialPinCompletedRef.current || contentBecameVisible || el.scrollTop === 0 || el.scrollHeight < lastScrollHeightRef.current) {
         suppressLoadOlder();
       }
       pinScrollToBottomNow(el, true);
+    } else if (
+      !preview
+      && el
+      && !hasExplicitUserScrollUp
+      && !isTouchInteracting()
+      && !hasActiveScrollAnchorLock()
+      && Math.abs(el.scrollTop - maxTop) <= 1
+    ) {
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      lastClientHeightRef.current = el.clientHeight;
     }
     scrollToBottom(false);
     layoutHandledVisibleTsRef.current = lastVisibleTs;
-  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds]);
+  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds, dockedAskKey]);
 
   // Restore scroll position after Load Older prepends events
   useLayoutEffect(() => {
@@ -5168,7 +6008,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // Re-check inside the rAF callback so a state flip during the frame
       // window (e.g. a user scroll-up that lands between schedule and fire)
       // is honoured. Preview always follows by design.
-      if (preview || autoScrollRef.current) scrollToBottom(false);
+      if (preview || canPassiveBottomFollow()) scrollToBottom(false);
     });
   }, [lastVisibleTs, preview, scheduleFollowFrame]);
 
@@ -5186,18 +6026,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const lastLoadOlderAtRef = useRef(0);
   const LOAD_OLDER_COOLDOWN_MS = 1000;
 
-  // Mirror `loadingOlder` into a ref so the mount-settle interval can read the
-  // CURRENT value. Adding the prop to that effect's deps instead would restart
-  // the settle window every time a load-older starts or finishes, which is both
-  // wasteful and wrong (the window is meant to track the mount, not history
-  // fetches), and reading the captured prop would leave it permanently stale.
-  const loadingOlderRef = useRef(loadingOlder);
-  loadingOlderRef.current = loadingOlder;
-
   // Pause "stick to bottom" follow mode. Shared by handleScroll's distance
   // threshold and the explicit wheel/touch up-gesture handlers below.
   const disengageFollow = () => {
     pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
     if (!autoScrollRef.current) return;
     autoScrollRef.current = false;
     newSinceUnfollowRef.current = 0;
@@ -5206,6 +6039,74 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setShowScrollBtn(true);
     lastScrollActivityRef.current = Date.now();
     captureReaderAnchor();
+  };
+
+  // Explicit message locate (pinned message or last-sent jump) takes scroll
+  // ownership before native smooth scrolling begins: invalidate any queued
+  // passive bottom-pin frame, pause follow mode so pending/new measurements
+  // cannot snap back to the tail after pendingPinnedLocateIdRef clears, and
+  // re-anchor around the locate target rather than the pre-jump bottom row.
+  const commitExplicitLocateScroll = (root: HTMLElement, target: HTMLElement) => {
+    clearActiveLocateSmooth();
+    userScrollUpUntilRef.current = 0;
+    userPointerOrKeyScrollUntilRef.current = 0;
+    pointerScrollActiveRef.current = false;
+    invalidateKeyboardTransition();
+    pendingVisibleScrollToBottomRef.current = false;
+    pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
+    if (pendingScrollFrameRef.current !== null) {
+      cancelAnimationFrame(pendingScrollFrameRef.current);
+      pendingScrollFrameRef.current = null;
+    }
+    if (autoScrollRef.current) {
+      disengageFollow();
+    }
+    const reducedMotion = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+    const { desiredTop, targetTopInContent } = computeLocateTargetTop(root, target);
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+    if (desiredTop < root.scrollTop && maxTop - desiredTop > 1) {
+      lastScrollTopRef.current = root.scrollTop;
+      lastScrollHeightRef.current = root.scrollHeight;
+      lastClientHeightRef.current = root.clientHeight;
+    }
+    const targetEventId = target.getAttribute('data-event-id')
+      ?? target.closest<HTMLElement>('[data-event-id]')?.getAttribute('data-event-id')
+      ?? null;
+    if (targetEventId) {
+      readerAnchorRef.current = { id: targetEventId, contentTop: targetTopInContent };
+    }
+    const asyncSmoothExpected = behavior === 'smooth'
+      && typeof root.scrollTo === 'function'
+      && Math.abs(root.scrollTop - desiredTop) > 1;
+    if (asyncSmoothExpected) {
+      const onScrollEnd = () => {
+        finishActiveLocateSmooth(root);
+      };
+      root.addEventListener('scrollend', onScrollEnd, { once: true });
+      const watchdogId = window.setTimeout(() => {
+        finishActiveLocateSmooth(root);
+      }, 900);
+      activeLocateSmoothRef.current = {
+        eventId: targetEventId,
+        destTop: desiredTop,
+        until: Date.now() + 900,
+        cleanup: () => {
+          root.removeEventListener('scrollend', onScrollEnd);
+          window.clearTimeout(watchdogId);
+        },
+      };
+    }
+    scrollEventWithinChat(root, target, behavior);
+    if (!asyncSmoothExpected) {
+      clearActiveLocateSmooth();
+      if (!targetEventId) {
+        captureReaderAnchor();
+      }
+    }
   };
 
   // An explicit upward wheel/touch gesture is unambiguous "stop following"
@@ -5221,6 +6122,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // still dragging/wheeling toward older content, handleScroll must not
     // re-engage follow just because they are (briefly) still within the
     // re-engage band of the bottom - the next stream pin would snap them back.
+    invalidateKeyboardTransition();
     userScrollUpUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     if (preview || !autoScrollRef.current) return;
     const el = scrollRef.current;
@@ -5229,9 +6131,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     disengageFollow();
   };
   const handleWheel = (e: WheelEvent) => {
+    clearActiveLocateSmooth();
     if (e.deltaY < 0) {
       handleUserScrollUpIntent();
     } else if (e.deltaY > 0) {
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
     }
@@ -5273,9 +6177,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // Conversely, a non-reversed upward finger drag (clientY decreases) scrolls
     // content DOWN toward the bottom and clears any stale upward-scroll hold.
     if (y - touchMinYRef.current > 6) {
+      clearActiveLocateSmooth();
       touchScrollUpActiveRef.current = true;
       handleUserScrollUpIntent();
     } else if (!touchScrollUpActiveRef.current && touchStartYRef.current - y > 6) {
+      clearActiveLocateSmooth();
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
     }
@@ -5333,6 +6240,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const rectScale = getDomRectToLayoutScale(el);
     const onScrollbarTrack = e.clientX >= rect.left + el.clientWidth * rectScale;
     if (onScrollbarTrack || e.target === el) {
+      clearActiveLocateSmooth();
+      invalidateKeyboardTransition();
       pointerScrollActiveRef.current = true;
       userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     }
@@ -5358,20 +6267,45 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const scrollTop = el.scrollTop;
     const scrollHeight = el.scrollHeight;
     const clientHeight = el.clientHeight;
-    const prevClientHeight = lastClientHeightRef.current > 0 ? lastClientHeightRef.current : clientHeight;
-    const layoutGrew = scrollHeight > lastScrollHeightRef.current;
+    const layoutHeightChanged = scrollHeight !== lastScrollHeightRef.current;
     const viewportShrank = lastClientHeightRef.current > 0 && clientHeight < lastClientHeightRef.current;
-    const layoutChanged = layoutGrew || viewportShrank;
+    const layoutChanged = layoutHeightChanged || viewportShrank;
     const wasAutoFollowing = autoScrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
     const touchBusy = isTouchInteracting();
+    const distance = scrollHeight - scrollTop - clientHeight;
+    if (activeLocateSmoothRef.current) {
+      if (Date.now() >= activeLocateSmoothRef.current.until) {
+        finishActiveLocateSmooth(el);
+        return;
+      } else if (hasExplicitUserScrollUp || touchBusy) {
+        clearActiveLocateSmooth();
+      } else if (Math.abs(scrollTop - activeLocateSmoothRef.current.destTop) <= 2) {
+        finishActiveLocateSmooth(el);
+        return;
+      }
+    }
+    // Explicit upward scroll intent (wheel, touch drag, scrollbar pointer drag, or
+    // unmodified PageUp/ArrowUp/Home) with actual upward displacement disengages
+    // immediately regardless of distance threshold, and before any passive growth repin.
+    if (wasAutoFollowing && (hasExplicitUserScrollUp || touchBusy) && scrollTop < lastScrollTopRef.current && distance > 1) {
+      disengageFollow();
+      setShowScrollBtn(true);
+      lastScrollActivityRef.current = Date.now();
+      captureReaderAnchor();
+      lastScrollTopRef.current = scrollTop;
+      lastScrollHeightRef.current = scrollHeight;
+      lastClientHeightRef.current = clientHeight;
+      return;
+    }
+    const anchorLocked = hasActiveScrollAnchorLock();
     const awaitingInitialPin = !hasInitialPinCompletedRef.current
       || pendingEngageFollowRef.current
       || pendingScrollFrameRef.current !== null;
     const spuriousTopReset = wasAutoFollowing
       && !hasExplicitUserScrollUp
       && !touchBusy
-      && !pendingPinnedLocateIdRef.current
+      && !anchorLocked
       && scrollHeight > clientHeight
       && (
         scrollTop === 0
@@ -5383,34 +6317,37 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         && scrollTop < 100
         && !hasExplicitUserScrollUp
         && !touchBusy
+        && !anchorLocked
         && awaitingInitialPin
       );
-    // Before initial hydration/measurement finishes pinning (or when a short
-    // pre-overflow snippet grows into overflowing history, or when async image/footer/
-    // composer layout shifts change scrollHeight/clientHeight without user scroll-up),
-    // re-pin instead of misclassifying that lag as a manual scroll-away.
-    const wasPinnedBeforeLayoutShift = lastScrollHeightRef.current > 0
-      && (lastScrollHeightRef.current - lastScrollTopRef.current - prevClientHeight) < 24
-      && Math.abs(scrollTop - lastScrollTopRef.current) <= 2
-      && layoutChanged;
+    // Before initial hydration/measurement finishes pinning, or when content growth /
+    // virtualizer row measurement / viewport shrink shifts layout without user upward
+    // scroll intent (including browser clamping that lowers scrollTop before backfill),
+    // re-pin via coalesced frame instead of misclassifying as a scroll-away.
+    // Explicit coordinate jumps on unchanged geometry still disengage below.
+    const inViewportTransition = Date.now() < viewportTransitionUntilRef.current;
+    const passiveLayoutShift = layoutChanged
+      || pendingGrowthRepinRef.current
+      || awaitingInitialPin
+      || inViewportTransition;
     const hydrationGrowthLag = !preview
       && wasAutoFollowing
       && !hasExplicitUserScrollUp
       && !touchBusy
-      && !pendingPinnedLocateIdRef.current
-      && (scrollHeight - scrollTop - clientHeight) > 1
-      && (
-        (awaitingInitialPin && scrollTop >= lastScrollTopRef.current)
-        || (scrollTop === 0 && lastScrollTopRef.current === 0 && scrollHeight > lastScrollHeightRef.current)
-        || wasPinnedBeforeLayoutShift
-      );
+      && !anchorLocked
+      && distance > 1
+      && passiveLayoutShift;
     if (transientTopJump || hydrationGrowthLag) {
       lastScrollTopRef.current = scrollTop;
       lastScrollHeightRef.current = scrollHeight;
       lastClientHeightRef.current = clientHeight;
       setShowScrollBtn(false);
+      pendingGrowthRepinRef.current = true;
       scheduleFollowFrame(() => {
-        if (!autoScrollRef.current || hasActiveUserScrollIntent() || isTouchInteracting()) return;
+        if (!canPassiveBottomFollow()) {
+          pendingGrowthRepinRef.current = false;
+          return;
+        }
         scrollToBottom(false);
       });
       return;
@@ -5420,7 +6357,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // follow-mode is always escapable by scrolling up even when the content
     // barely overflows the viewport. See chat-follow-thresholds.ts. This is the
     // secondary disengage path; the primary is the wheel/touch gesture handler.
-    const distance = scrollHeight - scrollTop - clientHeight;
     const { disengageThreshold, reengageThreshold } = computeFollowThresholds(clientHeight, scrollHeight);
     const previousDistance = lastScrollHeightRef.current > 0
       ? lastScrollHeightRef.current - lastScrollTopRef.current - clientHeight
@@ -5433,6 +6369,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       disengageFollow();
     } else if (
       !wasAutoFollowing
+      && !hasActiveLocateSmooth()
       && distance < reengageThreshold
       && !touchScrollUpActiveRef.current
       && (
@@ -5453,7 +6390,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setShowScrollBtn(!autoScrollRef.current);
     if (!autoScrollRef.current) {
       lastScrollActivityRef.current = Date.now();
-      captureReaderAnchor();
+      if (!hasActiveLocateSmooth()) {
+        captureReaderAnchor();
+      }
     }
     lastScrollTopRef.current = scrollTop;
     lastScrollHeightRef.current = scrollHeight;
@@ -5480,36 +6419,77 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   // Keep the active chat pinned to bottom when layout changes reduce available height
   // (for example, when the sub-session bar appears after tab switch).
+  const syncNonVirtualResizeChildrenRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!visible) return undefined;
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
 
     let prevClientHeight = el.clientHeight;
-    const ro = new ResizeObserver(() => {
+    let prevScrollHeight = el.scrollHeight;
+    const observedChildren = new Set<Element>();
+    const ro = new ResizeObserver((entries) => {
       const nextClientHeight = el.clientHeight;
-      if (nextClientHeight === prevClientHeight) return;
+      const nextScrollHeight = el.scrollHeight;
+      const clientChanged = nextClientHeight !== prevClientHeight;
+      const nonVirtualChildResized = entries.some((entry) => entry.target !== el);
+      const scrollChanged = nonVirtualChildResized && nextScrollHeight !== prevScrollHeight;
+      if (!clientChanged && !scrollChanged) return;
       prevClientHeight = nextClientHeight;
+      prevScrollHeight = nextScrollHeight;
       if (preview) return;
-      // If this resize was the pin banner toggling its own ~60px height, do NOT
-      // re-pin — the banner only appears because the user scrolled UP, so
-      // re-pinning would snap them back and (since that re-hides the banner)
-      // start the height-oscillation jitter loop. A genuine viewport resize
-      // (sub-session bar, keyboard) has no recent banner toggle and still pins.
-      if (Date.now() - bannerToggleAtRef.current < 300) return;
+      // If this resize was the pin banner toggling its own ~60px height without
+      // an active keyboard/viewport transition, do NOT re-pin — otherwise a genuine
+      // viewport/keyboard shrink still re-pins cleanly even if the banner flipped.
+      const inViewportTransition = Date.now() < viewportTransitionUntilRef.current;
+      if (!inViewportTransition && Date.now() - bannerToggleAtRef.current < 300) return;
       // Re-check follow state INSIDE the rAF: a user scroll-up that disengages
       // during the frame gap must still win, or we'd snap them back against
       // their intent.
       scheduleFollowFrame(() => {
-        if (autoScrollRef.current && !isTouchInteracting() && !hasActiveUserScrollIntent()) {
-          scrollToBottom(false);
+        if (!canPassiveBottomFollow() || !visibleRef.current) return;
+        const node = scrollRef.current;
+        if (!node) return;
+        const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+        if (node.scrollTop < maxTop - 1) {
+          pinScrollToBottomNow(node);
+        } else {
+          syncVirtualScrollPositionRef.current?.();
         }
       });
     });
 
+    const syncObservedChildren = () => {
+      if (preview) return;
+      const current = new Set<Element>();
+      for (const child of Array.from(el.children)) {
+        if (child.hasAttribute('data-virtual-spacer') || child.classList.contains('chat-virtual-item')) continue;
+        current.add(child);
+        if (!observedChildren.has(child)) {
+          observedChildren.add(child);
+          ro.observe(child);
+        }
+      }
+      for (const prev of observedChildren) {
+        if (!current.has(prev)) {
+          observedChildren.delete(prev);
+          ro.unobserve(prev);
+        }
+      }
+    };
+    syncNonVirtualResizeChildrenRef.current = syncObservedChildren;
     ro.observe(el);
-    return () => ro.disconnect();
+    syncObservedChildren();
+    return () => {
+      syncNonVirtualResizeChildrenRef.current = null;
+      observedChildren.clear();
+      ro.disconnect();
+    };
   }, [preview, scheduleFollowFrame, visible]);
+
+  useEffect(() => {
+    syncNonVirtualResizeChildrenRef.current?.();
+  }, [displayViewItems.length, loading, preview, visible]);
 
   // Local DOM growth that no ChatView render owns (a tool card / thinking block
   // expanding, code block or image settling) changes scrollHeight in a commit
@@ -5518,6 +6498,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // frame: pin here (only while follow is engaged) and the viewport is at the
   // bottom in the first frame that can observe the new height. Coalesced by the
   // browser per microtask checkpoint, reads scrollHeight once, no per-frame work.
+  const flushPendingMutationAdjustmentRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!visible || preview) return undefined;
     const el = scrollRef.current;
@@ -5547,7 +6528,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return false;
     };
     const runAdjustment = () => {
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+      }
       frameId = null;
+      flushPendingMutationAdjustmentRef.current = null;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
       if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
       // A reader's anchor row is re-aligned; only a follower is pinned.
@@ -5556,6 +6541,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
       if (target - el.scrollTop <= 1) return;
       markProgrammaticScroll();
+      pendingGrowthRepinRef.current = false;
       el.scrollTop = target;
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
@@ -5567,6 +6553,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (records.every(isSpacerOnlyRecord)) return;
       if (typeof requestAnimationFrame === 'function') {
         if (frameId !== null) return;
+        flushPendingMutationAdjustmentRef.current = runAdjustment;
         frameId = requestAnimationFrame(runAdjustment);
       } else {
         runAdjustment();
@@ -5574,6 +6561,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
     observer.observe(el, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'open', 'hidden', 'aria-expanded'] });
     return () => {
+      flushPendingMutationAdjustmentRef.current = null;
       if (frameId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(frameId);
         frameId = null;
@@ -5636,14 +6624,27 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // immediately — the exact complaint behind the earlier Safari jitter fixes), it
   // never engages follow itself, it stays out of the way of the load-older anchor,
   // and it only fires on an actual height change so a quiet mount costs nothing.
+  const isVirtualized = !preview && displayViewItems.length > 24;
   const hasInitialVisibleContent = lastVisibleTs > 0;
   useEffect(() => {
     if (!visible) return undefined;
     const el = scrollRef.current;
     if (!el) return;
+    // Virtualized mode (!preview && >24 items) observes every rendered row via
+    // ResizeObserver plus container/non-virtual child ResizeObserver, MutationObserver,
+    // and capture media load/error — so once steady, the settle timer can stop early.
+    // Short lists (<=24), preview mode (observers disabled), and environments lacking
+    // ResizeObserver/MutationObserver retain the full bounded CHAT_MOUNT_SETTLE_MS window.
+    const hasReliableContentObservers = (
+      isVirtualized
+      && typeof ResizeObserver !== 'undefined'
+      && typeof MutationObserver !== 'undefined'
+    );
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
     let seenRenderedRevision = latestRenderedRevisionRef.current;
+    let steadyTicks = 0;
+    const maxSteadyTicks = 6;
     const deadline = Date.now() + CHAT_MOUNT_SETTLE_MS;
     const timer = setInterval(() => {
       if (Date.now() > deadline) { clearInterval(timer); return; }
@@ -5658,6 +6659,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         seenRenderedRevision = latestRenderedRevisionRef.current;
         lastScrollHeight = nextScrollHeight;
         lastClientHeight = nextClientHeight;
+        steadyTicks = 0;
         return;
       }
       const maxTop = Math.max(0, nextScrollHeight - nextClientHeight);
@@ -5665,11 +6667,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const layoutChanged = nextScrollHeight !== lastScrollHeight || nextClientHeight !== lastClientHeight;
       lastScrollHeight = nextScrollHeight;
       lastClientHeight = nextClientHeight;
-      if (!layoutChanged && distance <= 1) return;
+      if (!layoutChanged && distance <= 1) {
+        if (hasReliableContentObservers) {
+          steadyTicks += 1;
+          if (steadyTicks >= maxSteadyTicks) {
+            clearInterval(timer);
+          }
+        }
+        return;
+      }
+      steadyTicks = 0;
       scrollToBottom(false);
     }, CHAT_MOUNT_SETTLE_TICK_MS);
     return () => clearInterval(timer);
-  }, [scrollScopeKey, preview, visible, hasInitialVisibleContent]);
+  }, [scrollScopeKey, preview, visible, hasInitialVisibleContent, isVirtualized]);
 
   // Touch gesture mode is based on pointer coarseness only. Narrow desktop
   // windows still need native selection and the Copy/Quote popup.
@@ -5689,15 +6700,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     switch (kind) {
       case 'copied':
-        return <svg {...props}><polyline points="20 6 9 17 4 12" /></svg>;
+        return <CopiedIcon class="chat-sel-btn-icon" />;
       case 'copy':
-        return <svg {...props}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
+        return <CopyIcon class="chat-sel-btn-icon" />;
       case 'speak':
         return <svg {...props}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>;
       case 'stop':
         return <svg {...props}><rect x="6" y="6" width="12" height="12" rx="2" /></svg>;
       case 'quote':
-        return <svg {...props}><path d="M9 17H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" /><path d="M21 17h-4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" /></svg>;
+        return <QuoteIcon class="chat-sel-btn-icon" />;
       case 'quoteAll':
         return <svg {...props}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>;
       case 'pin':
@@ -5771,7 +6782,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // on what `Selection.toString()` does at block boundaries (Safari often
       // flattens), which is the bug that was dropping newlines from copied
       // multi-paragraph assistant messages.
-      const text = selectionToPlainText(sel) || sel.toString().trim();
+      const text = selectionToPlainText(sel);
       if (!text) { setSelMenu(null); return; }
       const selRect = typeof range.getBoundingClientRect === 'function'
         ? range.getBoundingClientRect()
@@ -5797,16 +6808,41 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return () => document.removeEventListener('selectionchange', onSelChange);
   }, [isTouchDevice]);
 
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (preview || !container) return;
+    const doc = container.ownerDocument;
+    const onCopy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || !event.clipboardData) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      const selection = doc.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount) return;
+      const range = selection.getRangeAt(0);
+      const ancestor = range.commonAncestorContainer;
+      if (!container.contains(ancestor)) return;
+      const ancestorEl = ancestor.nodeType === Node.ELEMENT_NODE ? ancestor as Element : ancestor.parentElement;
+      if (ancestorEl?.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      const text = selectionToPlainText(selection);
+      event.clipboardData.setData('text/plain', text);
+      event.preventDefault();
+    };
+    // Native Copy may target the focused element (including the page body)
+    // while the range is in the chat, so scope it by the selection itself.
+    doc.addEventListener('copy', onCopy);
+    return () => doc.removeEventListener('copy', onCopy);
+  }, [preview]);
+
   // Show custom context menu (Copy/Quote) at given position for given target element.
-  const openCtxMenu = useCallback((target: HTMLElement, clientX: number, clientY: number) => {
+  const openCtxMenu = useCallback((target: HTMLElement, clientX: number, clientY: number): boolean => {
     if (highlightElRef.current) highlightElRef.current.classList.remove('chat-highlight');
     target.classList.add('chat-highlight');
     highlightElRef.current = target;
     setHighlightEl(target);
     const text = extractChatEventText(target);
-    if (!text) return;
+    if (!text) return false;
     const mainRect = getActionMenuContainerRect();
-    if (!mainRect) return;
+    if (!mainRect) return false;
     const position = positionChatActionMenu(clientX, clientY, mainRect);
     menuOpenedAtRef.current = Date.now();
     // Resolve the message this menu was opened on so we can offer "Delete message".
@@ -5821,13 +6857,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       text,
       eventId,
     });
+    return true;
   }, [getActionMenuContainerRect]);
 
   // Desktop: right-click → contextmenu event → custom menu
   const handleContextMenu = useCallback((e: Event) => {
     if (preview) return;
+    const rawTarget = e.target as HTMLElement | null;
+    if (rawTarget?.closest?.('.ask-question-timeline-card-interactive, input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+      return;
+    }
     e.preventDefault();
-    const target = (e.target as HTMLElement)?.closest?.('.chat-event') as HTMLElement | null;
+    const target = rawTarget?.closest?.('.chat-event') as HTMLElement | null;
     if (!target) return;
     const me = e as MouseEvent;
     openCtxMenu(target, me.clientX ?? 0, me.clientY ?? 0);
@@ -5855,11 +6896,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     let timer: ReturnType<typeof setTimeout> | null = null;
     let startX = 0, startY = 0;
     let startTarget: HTMLElement | null = null;
+    let activeTouchId: number | null = null;
     let lastTapEventId = '';
     let lastTapTs = 0;
 
+    const clearEndedTouches = (e?: TouchEvent) => {
+      if (e?.changedTouches) {
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          clearTouchHapticTriggered(doc, e.changedTouches[i]?.identifier);
+        }
+      }
+      if (!e || e.touches.length === 0) {
+        clearTouchHapticTriggered(doc, activeTouchId);
+        activeTouchId = null;
+      }
+    };
+
     // Telegram pattern: eat the touchend + subsequent click after menu opens
-    const cancelEvent = (e: Event) => { e.preventDefault(); e.stopPropagation(); };
+    const cancelEvent = (e: Event) => {
+      clearEndedTouches(e as TouchEvent);
+      e.preventDefault();
+      e.stopPropagation();
+    };
 
     const clearPendingLongPress = () => {
       if (timer) {
@@ -5895,6 +6953,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         return;
       }
       const t = e.touches[0];
+      const touchId = t?.identifier ?? null;
+      activeTouchId = touchId;
+      clearTouchHapticTriggered(doc, touchId);
       startX = t.clientX; startY = t.clientY;
       startTarget = e.target as HTMLElement;
       clearPendingLongPress();
@@ -5905,7 +6966,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (startTarget?.closest?.('.ask-question-timeline-card-interactive')) return;
         const chatEvent = startTarget?.closest?.('.chat-event') as HTMLElement | null;
         if (!chatEvent) return;
-        openCtxMenu(chatEvent, startX, startY);
+        if (!openCtxMenu(chatEvent, startX, startY)) return;
+        markTouchHapticTriggered(doc, touchId);
+        triggerHaptic('medium', 20);
         // One-shot: eat the touchend that follows to prevent synthetic click from closing menu
         container.addEventListener('touchend', cancelEvent, { once: true, capture: true });
       }, LONG_PRESS_MS);
@@ -5923,10 +6986,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       // Long-press fired or finger moved? clear timer; double-tap pairing
       // is handled in onClick (which won't fire if cancelEvent ran).
       clearPendingLongPress();
+      clearEndedTouches(e);
     };
 
     const onClick = (e: MouseEvent) => {
@@ -5962,6 +7026,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     container.addEventListener('click', onClick);
     return () => {
       clearPendingLongPress();
+      clearEndedTouches();
       doc.removeEventListener(MOBILE_NAV_GESTURE_ACTIVE_EVENT, onNavGestureActive);
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
@@ -6131,13 +7196,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               onChange={setChatFontPrefs}
               variant="compact"
             />
-            <SessionRepoBranchSummary
-              sessionId={sessionId}
-              projectDir={workdir}
-              serverId={serverId}
-              onOpenRepo={onViewRepo}
-              className="session-repo-branch-summary-chat-titlebar"
-            />
+            {!nonDeveloperMode && (
+              <SessionRepoBranchSummary
+                sessionId={sessionId}
+                projectDir={workdir}
+                serverId={serverId}
+                onOpenRepo={onViewRepo}
+                className="session-repo-branch-summary-chat-titlebar"
+              />
+            )}
             {pinsEnabled && sessionId && (
               <MessagePinsBar
                 pins={messagePins.pins}
@@ -6159,7 +7226,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 }}
               />
             )}
-            {sessionId && (
+            {!nonDeveloperMode && sessionId && (
               <button
                 type="button"
                 class="chat-session-usage-btn"
@@ -6229,7 +7296,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             )}
           </div>
         )}
-        {!!sessionId && !hideTaskPairPanel && <TaskPairStatusPanelHost visible={visible} events={events} sessions={sessions} serverId={serverId} scopeSessionId={scopeTaskPairs ? sessionId : undefined} collapsedVisitKey={taskPairPanelVisitKey} mobileAnchorRef={chatTitlebarRef} canCloseTasks={canManageFileShares} />}
+        {!!sessionId && !hideTaskPairPanel && (
+          <TaskPairStatusPanelHost
+            visible={visible}
+            events={historySignals.taskPairEvents}
+            sessions={sessions}
+            serverId={serverId}
+            scopeSessionId={scopeTaskPairs ? sessionId : undefined}
+            collapsedVisitKey={taskPairPanelVisitKey}
+            mobileAnchorRef={chatTitlebarRef}
+            canCloseTasks={canManageFileShares}
+            sessionName={sessionId}
+            pendingCollapseOverlay={pendingCollapseOverlay}
+            onPendingCollapseConsumed={onPendingCollapseConsumed}
+          />
+        )}
         {showRefreshOverlay && (
           <div
             class={`chat-history-overlay${showHistoryProgress ? ' has-steps' : ''}`}
@@ -6277,10 +7358,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               // The last-sent bubble may be outside the virtualizer's mounted
               // range. Reveal it first, then perform the same centered jump.
               revealEvent(lastSentUserMessage.eventId, (root, target) => {
-                const reducedMotion = typeof window !== 'undefined'
-                  && window.matchMedia
-                  && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-                scrollEventWithinChat(root, target, reducedMotion ? 'auto' : 'smooth');
+                commitExplicitLocateScroll(root, target);
               });
             }}
           >
@@ -6313,12 +7391,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           // without inserting it into the natural tab order.
           tabIndex={preview ? undefined : -1}
           onKeyDown={preview ? undefined : (e: KeyboardEvent) => {
+            if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+            const target = e.target as HTMLElement | null;
+            if (
+              target
+              && (
+                target.tagName === 'INPUT'
+                || target.tagName === 'TEXTAREA'
+                || target.tagName === 'SELECT'
+                || target.isContentEditable
+                || Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]'))
+              )
+            ) return;
             if (e.key === 'End') {
+              clearActiveLocateSmooth();
               e.preventDefault();
               scrollToBottom(true);
             } else if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home' || (e.key === ' ' && e.shiftKey)) {
+              clearActiveLocateSmooth();
+              invalidateKeyboardTransition();
               userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
             } else if (e.key === 'PageDown' || e.key === 'ArrowDown' || (e.key === ' ' && !e.shiftKey)) {
+              clearActiveLocateSmooth();
+              invalidateKeyboardTransition();
               userScrollUpUntilRef.current = 0;
               userPointerOrKeyScrollUntilRef.current = 0;
             }
@@ -6331,7 +7426,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             setCtxMenu(null);
           } : undefined}
         >
-          {!preview && <AgentTodoList events={events} sessionState={sessionState} />}
+          {!preview && <AgentTodoList events={historySignals.todoCandidateEvents} sessionState={sessionState} />}
           {/* The spinner is for an EMPTY pane only. It used to be an exclusive
            *  branch on `loading` alone, which — together with the `!loading`
            *  guard on the message list below — blanked a pane whose cached
@@ -6437,12 +7532,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             revealKey={virtualRevealKey}
             onMeasuredLayout={applyMeasuredLayoutScroll}
             absorbTopShiftRef={absorbTopShiftRef}
+            syncScrollPositionRef={syncVirtualScrollPositionRef}
             resetKey={scrollScopeKey || undefined}
             isFollowing={() => autoScrollRef.current}
-            canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent()}
+            canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
             onProgrammaticScroll={markProgrammaticScroll}
             onRowsRendered={() => { syncPinnedTargetRef.current?.(); }}
-            onTopOffsetReconciled={() => { if (!autoScrollRef.current) captureReaderAnchor(); }}
+            onBeforeViewportAnchorCapture={() => { flushPendingMutationAdjustmentRef.current?.(); }}
+            onTopOffsetReconciled={() => { if (!autoScrollRef.current && !hasActiveLocateSmooth()) captureReaderAnchor(); }}
             renderItem={(item) => {
             if (item.type === 'history-gap') {
               return (
@@ -6456,12 +7553,26 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <SupervisionStatusRun key={item.key} item={item} />;
             }
             if (item.type === 'assistant-block') {
-              const blockId = item.eventIds?.[0] ?? item.key;
+              const blockId = item.taskPairNotification
+                ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
+                : (item.eventIds?.[0] ?? item.key);
+              if (item.taskPairNotification) {
+                return (
+                  <TaskPairEventChip
+                    key={item.key}
+                    eventId={blockId}
+                    payload={item.taskPairNotification}
+                    timestamp={item.lastTs ?? item.ts ?? 0}
+                    sessions={sessions}
+                    mergedEvents={item.taskPairMergedEvents}
+                  />
+                );
+              }
               return (
                 <AssistantBlock
                   key={item.key}
                   // The row key is stable across the run losing its oldest event; the DOM
-                  // marker stays a real, current event id (the run's first).
+                  // marker stays a real, current event id (the run's first or merged card's latest).
                   eventId={blockId}
                   text={item.text!}
                   automation={item.assistantAutomation === true}
@@ -6469,12 +7580,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   executionState={item.executionState}
                   delegationMetadata={item.delegationMetadata}
                   taskPairNotification={item.taskPairNotification}
+                  taskPairMergedEvents={item.taskPairMergedEvents}
                   sessions={sessions}
                   liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
                   ts={item.lastTs ?? item.ts ?? 0}
                   onPathClick={pathClickHandler}
                   onCloudDocClick={cloudDocClickHandler}
                   onRemoteDesktopClick={remoteDesktopClickHandler}
+                  onRemoteDesktopQuote={remoteDesktopQuoteHandler}
                   onUrlClick={urlClickHandler}
                   onDownload={downloadHandler}
                   onHtmlPreview={htmlPreviewHandler}
@@ -6486,18 +7599,30 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
+              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              if (item.event?.type === TASK_PAIR_TIMELINE_EVENT) {
+                return (
+                  <TaskPairEventChip
+                    key={item.key}
+                    eventId={item.event.eventId}
+                    payload={item.event.payload}
+                    timestamp={item.event.ts}
+                    sessions={sessions}
+                    mergedEvents={item.taskPairMergedEvents}
+                  />
+                );
+              }
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -6508,6 +7633,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onPathClick={pathClickHandler}
                     onCloudDocClick={cloudDocClickHandler}
                     onRemoteDesktopClick={remoteDesktopClickHandler}
+                    onRemoteDesktopQuote={remoteDesktopQuoteHandler}
                     onUrlClick={urlClickHandler}
                     onFileChangeOpen={fileChangeOpenHandler}
                     onDownload={downloadHandler}
@@ -6516,7 +7642,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onOpenLocalWebPreview={onOpenLocalWebPreview}
                     serverId={serverId}
                     onResendFailed={onResendFailed}
-                    isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId}
+                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isNonBlockingAskQuestion(linkedEvent) && !askAnswerMap.has(linkedEvent.eventId))}
                     answeredText={askAnswerMap.get(linkedEvent.eventId)}
                     onAskAnswer={handleTimelineAskAnswer}
                   />
@@ -6525,6 +7651,23 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             );
             }}
           />
+          {isDockedPendingAsk && activeAskQuestionEvent && (
+            <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
+              <AskQuestionTimelineCard
+                event={activeAskQuestionEvent}
+                serverId={serverId}
+                showTime
+                isPending
+                onAskAnswer={handleDockedAskAnswer}
+                {...(activeAskQuestionEvent.type === 'tool.call'
+                  ? {
+                      questionsOverride: dockedAskQuestionsOverride,
+                      toolUseIdOverride: trailingAskQuestion?.toolUseId,
+                    }
+                  : {})}
+              />
+            </div>
+          )}
           {!loading && <div ref={bottomRef} />}
         </div>
         {!preview && showScrollBtn && (
@@ -6544,22 +7687,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           </button>
         )}
         </div>
-        {isDockedPendingAsk && activeAskQuestionEvent && (
-          <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
-            <AskQuestionTimelineCard
-              event={activeAskQuestionEvent}
-              showTime
-              isPending
-              onAskAnswer={handleDockedAskAnswer}
-              {...(activeAskQuestionEvent.type === 'tool.call'
-                ? {
-                    questionsOverride: dockedAskQuestionsOverride,
-                    toolUseIdOverride: trailingAskQuestion?.toolUseId,
-                  }
-                : {})}
-            />
-          </div>
-        )}
         {selMenu && !preview && (
           <div
             ref={selMenuRef}
@@ -6716,21 +7843,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               </button>
             )}
             {ctxMenu.eventId && ws && sessionId && (
-              <button
-                class="chat-sel-btn chat-sel-btn-danger"
-                onClick={() => {
+              <ConfirmButton
+                className="chat-sel-btn chat-sel-btn-danger"
+                confirmClassName="chat-sel-btn chat-sel-btn-danger"
+                label={<>{renderMenuIcon('delete')}{t('chat.delete_message')}</>}
+                confirmLabel={<>{renderMenuIcon('delete')}{t('chat.delete_message_confirm')}</>}
+                resetKey={ctxMenu.eventId}
+                onConfirm={() => {
                   const eid = ctxMenu.eventId;
                   if (!eid || !sessionId || !ws) return;
-                  // Destructive + global → keep an explicit confirmation (no click-to-delete).
-                  if (!window.confirm(t('chat.delete_message_confirm'))) return;
                   deleteMessage(eid, contextMenuPin);
                   setCtxMenu(null);
                   if (highlightEl) { highlightEl.classList.remove('chat-highlight'); setHighlightEl(null); }
                 }}
-              >
-                {renderMenuIcon('delete')}
-                {t('chat.delete_message')}
-              </button>
+              />
             )}
           </div>
         )}
@@ -6893,6 +8019,7 @@ function ToolBlockFold({
             <button
               type="button"
               class="chat-tool-fold-collapse"
+              data-copy-ignore="true"
               aria-expanded={expanded}
               aria-label={action}
               title={action}
@@ -6943,20 +8070,109 @@ function deriveToolCallDisplay(event: TimelineEvent): { toolName: string; toolIn
   return { toolName, toolInput: pickMergedToolInput(toolName, callInput, resultInput) };
 }
 
-function getToolActivityCounts(events: TimelineEvent[]) {
-  let terminal = 0;
-  let failed = 0;
+function extractFileChangeCountMeta(event: TimelineEvent): {
+  correlationIds: string[];
+  sourceKey: string;
+  failed: boolean;
+} {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const batch = getFileChangeBatch(event);
+  const ids = new Set<string>();
+  const addId = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) ids.add(val.trim());
+  };
+  addId(payload.toolCallId);
+  if (Array.isArray(batch?.sourceToolCallIds)) {
+    for (const id of batch.sourceToolCallIds) addId(id);
+  }
+  if (Array.isArray(batch?.patches)) {
+    for (const patch of batch.patches) addId(patch?.toolCallId);
+  }
+  const sourceKey = typeof batch?.sourceEventId === 'string' && batch.sourceEventId.trim()
+    ? `src:${batch.sourceEventId.trim()}`
+    : '';
+  const failed = Boolean(payload.error || payload._toolFailed === true);
+  return { correlationIds: [...ids], sourceKey, failed };
+}
+
+export function getToolActivityCounts(events: TimelineEvent[]) {
+  const unmergedCallsById = new Map<string, number>();
+  const countedToolCallIds = new Set<string>();
+  const countedFileSources = new Set<string>();
+  const entries: Array<{ completed: boolean; failed: boolean }> = [];
+
   for (const event of events) {
-    const isCompleted = event.type === 'tool.result' || event.payload._merged === true;
-    if (!isCompleted) continue;
-    terminal++;
-    if (event.payload.error || event.payload._toolFailed === true) failed++;
+    if (event.type === 'file.change') {
+      const { correlationIds, sourceKey, failed } = extractFileChangeCountMeta(event);
+      let matchedAnyExisting = false;
+      for (const id of correlationIds) {
+        if (unmergedCallsById.has(id)) {
+          const callIdx = unmergedCallsById.get(id)!;
+          unmergedCallsById.delete(id);
+          entries[callIdx] = { completed: true, failed: entries[callIdx].failed || failed };
+          matchedAnyExisting = true;
+        } else if (countedToolCallIds.has(id)) {
+          matchedAnyExisting = true;
+        }
+      }
+      if (sourceKey && countedFileSources.has(sourceKey)) {
+        matchedAnyExisting = true;
+      }
+      for (const id of correlationIds) countedToolCallIds.add(id);
+      if (sourceKey) countedFileSources.add(sourceKey);
+      if (!matchedAnyExisting) {
+        entries.push({ completed: true, failed });
+      }
+      continue;
+    }
+
+    const callId = typeof event.payload.toolCallId === 'string' && event.payload.toolCallId.trim()
+      ? event.payload.toolCallId.trim()
+      : '';
+    const isResult = event.type === 'tool.result';
+    const isCompleted = isResult || event.payload._merged === true;
+    const isFailed = isCompleted && Boolean(event.payload.error || event.payload._toolFailed === true);
+
+    if (isResult) {
+      if (callId && unmergedCallsById.has(callId)) {
+        const callIdx = unmergedCallsById.get(callId)!;
+        unmergedCallsById.delete(callId);
+        entries[callIdx] = { completed: true, failed: entries[callIdx].failed || isFailed };
+        countedToolCallIds.add(callId);
+        continue;
+      }
+      if (callId) countedToolCallIds.add(callId);
+      entries.push({ completed: true, failed: isFailed });
+      continue;
+    }
+
+    const idx = entries.length;
+    entries.push({ completed: isCompleted, failed: isFailed });
+    if (callId) {
+      countedToolCallIds.add(callId);
+      if (!isCompleted && !unmergedCallsById.has(callId)) {
+        unmergedCallsById.set(callId, idx);
+      }
+    }
+  }
+
+  let completed = 0;
+  let failed = 0;
+  let running = 0;
+  for (const entry of entries) {
+    if (!entry.completed) {
+      running++;
+    } else if (entry.failed) {
+      failed++;
+    } else {
+      completed++;
+    }
   }
   return {
-    total: events.length,
-    completed: Math.max(0, terminal - failed),
+    total: entries.length,
+    completed,
     failed,
-    running: Math.max(0, events.length - terminal),
+    running,
   };
 }
 
@@ -7161,9 +8377,11 @@ function ToolActivityPeek({
 function ToolActivitySummary({
   events,
   visible = true,
+  nonDeveloperMode = false,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7175,9 +8393,11 @@ function ToolActivitySummary({
 }: {
   events: TimelineEvent[];
   visible?: boolean;
+  nonDeveloperMode?: boolean;
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -7273,6 +8493,25 @@ function ToolActivitySummary({
 
   if (counts.total === 0) return null;
 
+  if (nonDeveloperMode) {
+    const nonDevText = counts.running > 0
+      ? t('chat.tool_activity_nondev_running', { count: counts.total })
+      : t('chat.tool_activity_nondev_done', { count: counts.total });
+    return (
+      <div class="chat-tool-activity-wrap is-nondev">
+        <div
+          class={`chat-tool-activity chat-tool-activity-nondev${counts.running > 0 ? ' is-running' : ''}`}
+          data-testid="chat-tool-nondev-summary"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="chat-tool-activity-core" aria-hidden="true" />
+          <span class="chat-tool-activity-nondev-text">{nonDevText}</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>
       <button
@@ -7356,6 +8595,7 @@ function ToolActivitySummary({
                 onPathClick={onPathClick}
                 onCloudDocClick={onCloudDocClick}
                 onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
                 onUrlClick={onUrlClick}
                 onDownload={onDownload}
                 onHtmlPreview={onHtmlPreview}
@@ -7369,6 +8609,7 @@ function ToolActivitySummary({
           <button
             type="button"
             class="chat-tool-activity chat-tool-activity-collapse-footer"
+            data-copy-ignore="true"
             aria-expanded={expanded}
             aria-label={action}
             title={action}
@@ -7392,6 +8633,7 @@ function ToolCallGroup({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7404,6 +8646,7 @@ function ToolCallGroup({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -7423,20 +8666,20 @@ function ToolCallGroup({
 
   return (
     <div class="chat-tool-group">
-      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />
+      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />
       <div class="chat-tool-group-indent">
         {middle.length > 0 && (
           expanded ? (
-            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />)
+            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />)
           ) : (
-            <button class="chat-tool-fold-btn" onClick={() => setExpanded(true)}>
+            <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(true)}>
               {t('chat.tool_group_more', { count: middle.length })}
             </button>
           )
         )}
-        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} showTime />}
+        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} showTime />}
         {expanded && middle.length > 0 && (
-          <button class="chat-tool-fold-btn" onClick={() => setExpanded(false)}>
+          <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(false)}>
             {t('chat.tool_group_collapse')}
           </button>
         )}
@@ -7457,11 +8700,13 @@ const AssistantBlock = memo(function AssistantBlock({
   eventId,
   delegationMetadata,
   taskPairNotification,
+  taskPairMergedEvents,
   sessions,
   liveAssignmentStatuses,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7478,7 +8723,7 @@ const AssistantBlock = memo(function AssistantBlock({
       : null;
   const statusOnly = text.length === 0 && status !== null;
   if (taskPairNotification) {
-    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} />;
+    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
   }
   const displayText = parseTimelineDisplayText(text);
   const canSpeak = !statusOnly && !streaming && !!onToggleSpeak && !!eventId && prepareTextForTts(displayText).length > 0;
@@ -7487,7 +8732,7 @@ const AssistantBlock = memo(function AssistantBlock({
       class={`chat-event chat-assistant${automation ? ' chat-assistant-automation' : ''}${statusOnly ? ' chat-assistant-status-only' : ''}`}
       data-event-id={eventId}
     >
-      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
+      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
       {status && (
         <span
           class={`chat-execution-status-chip ${status.className}`}
@@ -7508,6 +8753,7 @@ const AssistantBlock = memo(function AssistantBlock({
               <button
                 type="button"
                 class={`chat-tts-btn${ttsSpeaking ? ' is-speaking' : ''}`}
+                data-copy-ignore="true"
                 aria-label={t(ttsSpeaking ? 'chat.tts_stop' : 'chat.tts_speak')}
                 title={t(ttsSpeaking ? 'chat.tts_stop' : 'chat.tts_speak')}
                 onClick={(e) => {
@@ -7537,12 +8783,18 @@ const AssistantBlock = memo(function AssistantBlock({
 
 function AttachmentDownloadButton({
   att,
+  copyReference,
+  badgePrefix,
+  taggedPath,
   serverId,
   onPathClick,
   onHtmlPreview,
   sessionName,
 }: {
   att: { id?: string; originalName?: string; size?: number; daemonPath?: string };
+  copyReference?: string;
+  badgePrefix?: string;
+  taggedPath?: string;
   serverId: string;
   onPathClick?: (p: string) => void;
   onHtmlPreview?: (p: string) => void;
@@ -7554,26 +8806,30 @@ function AttachmentDownloadButton({
   const downloadId = attachmentDownloadId(att.id, att.daemonPath);
   const label = attachmentDisplayName(att.id, att.originalName, att.daemonPath);
   const sizeLabel = att.size ? ` (${(att.size / 1024).toFixed(0)}KB)` : '';
+  const fullPathTitle = taggedPath || att.daemonPath;
 
   const handleError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
     if (isInsufficientCapacityError(msg)) setError(t('upload.insufficient_capacity'));
     else if (msg.includes('daemon_offline') || msg.includes('503')) setError(t('upload.daemon_offline'));
-    else if (msg.includes('410') || msg.includes('expired')) setError(t('upload.download_expired'));
-    else if (msg.includes('404')) setError(t('upload.download_expired'));
+    else if (isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError)) setError(t('upload.download_expired'));
     else setError(t('upload.upload_failed'));
     setTimeout(() => setError(null), 5000);
   };
 
   return (
-    <span class="chat-attachment-row" style={error ? { color: '#ef4444' } : undefined}>
+    <span
+      class={`chat-attachment-row${badgePrefix ? ' chat-path-actions chat-path-actions-badge' : ''}`}
+      style={error ? { color: '#ef4444' } : undefined}
+      title={badgePrefix && fullPathTitle ? fullPathTitle : undefined}
+    >
       <button
         class="chat-attachment-dl"
+        data-copy-text={copyReference || att.daemonPath || label}
         onClick={() => {
           setError(null);
           // Relative source references are still opened in the file browser.
-          // Uploaded attachments use their opaque download handle; never send
-          // a host absolute path to the browser or to the download route.
+          // Uploaded attachments use their opaque handle on the download route.
           if (!downloadId && att.daemonPath && !isAbsoluteAttachmentPath(att.daemonPath) && onPathClick) {
             onPathClick(att.daemonPath);
             return;
@@ -7591,10 +8847,24 @@ function AttachmentDownloadButton({
         }}
         title={error || label}
       >
-        {error ? `\u{26A0} ${error}` : `\u{1F4CE} ${label}${sizeLabel}`}
+        {error ? (
+          `\u{26A0} ${error}`
+        ) : badgePrefix ? (
+          <span class="chat-path-badge-content">
+            <span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true">
+              <FileTypeIcon name={label} isDir={false} />
+            </span>
+            <span class="chat-path-badge-index">{badgePrefix}</span>
+            <span class="chat-path-link" title={fullPathTitle || label}>{`${label}${sizeLabel}`}</span>
+          </span>
+        ) : (
+          `\u{1F4CE} ${label}${sizeLabel}`
+        )}
       </button>
       <button
+        type="button"
         class="chat-attachment-dl-btn"
+        data-copy-ignore="true"
         onClick={() => {
           setError(null);
           if (!downloadId) {
@@ -7627,6 +8897,7 @@ function AttachmentDownloadButton({
         <button
           type="button"
           class="chat-attachment-dl-btn chat-html-preview-btn"
+          data-copy-ignore="true"
           onClick={() => {
             setError(null);
             onHtmlPreview(att.daemonPath!);
@@ -7679,6 +8950,7 @@ function SupervisionAutomationPrompt({
       <button
         type="button"
         class="chat-supervision-prompt-toggle"
+        data-copy-ignore="true"
         aria-expanded={expanded}
         aria-label={`${label}: ${actionLabel}`}
         title={actionLabel}
@@ -7694,7 +8966,7 @@ function SupervisionAutomationPrompt({
   );
 }
 
-function CronRunCard({ run, locale }: { run: CronRunTimelineProjection; locale?: string }) {
+function CronRunCard({ run, locale, ts }: { run: CronRunTimelineProjection; locale?: string; ts?: number }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const detailsId = `cron-run-${run.scheduleId}-${run.executionId ?? 'dispatch'}`.replace(/[^a-zA-Z0-9_-]/gu, '-');
@@ -7707,27 +8979,42 @@ function CronRunCard({ run, locale }: { run: CronRunTimelineProjection; locale?:
   return (
     <section class="chat-cron-run" aria-label={t('cron.run_card.aria_label', { name: run.name })}>
       <div class="chat-cron-run-header">
-        <strong class="chat-cron-run-title">{run.name}</strong>
-        <div class="chat-cron-run-chips">
-          {run.cronExpr && <span class="chat-cron-run-chip" title={t('cron.run_card.schedule')}>{run.cronExpr}</span>}
-          <span class="chat-cron-run-chip">{completionLabel}</span>
+        <div class="chat-cron-run-top">
+          <span class="chat-cron-run-title-wrap">
+            <svg class="chat-cron-run-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25" />
+              <path d="M8 4.5v3.75l2.5 1.5" />
+            </svg>
+            <strong class="chat-cron-run-title">{run.name}</strong>
+          </span>
           <span class="chat-cron-run-chip is-status">{t('cron.run_card.status_dispatched')}</span>
+        </div>
+        <div class="chat-cron-run-chips">
+          {run.cronExpr && <span class="chat-cron-run-chip is-expr" title={t('cron.run_card.schedule')}>{run.cronExpr}</span>}
+          <span class="chat-cron-run-chip is-policy">{completionLabel}</span>
         </div>
       </div>
       <div class="chat-cron-run-next">
-        <span>{t('cron.run_card.next_run')}</span>
-        <time>{formatTime(run.nextRunAt)}</time>
+        <span class="chat-cron-run-next-label">{t('cron.run_card.next_run')}</span>
+        <time class="chat-cron-run-next-time">{formatTime(run.nextRunAt)}</time>
         {run.timezone && <span class="chat-cron-run-timezone">{run.timezone}</span>}
       </div>
-      <button
-        type="button"
-        class="chat-cron-run-toggle"
-        aria-expanded={expanded}
-        aria-controls={detailsId}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        {expanded ? t('cron.run_card.hide_details') : t('cron.run_card.show_details')}
-      </button>
+      <div class="chat-cron-run-footer">
+        <button
+          type="button"
+          class="chat-cron-run-toggle"
+          data-copy-ignore="true"
+          aria-expanded={expanded}
+          aria-controls={detailsId}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span>{expanded ? t('cron.run_card.hide_details') : t('cron.run_card.show_details')}</span>
+          <svg class={`chat-cron-run-chevron${expanded ? ' is-expanded' : ''}`} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 4 4 4-4 4" />
+          </svg>
+        </button>
+        {ts !== undefined && <ChatTime ts={ts} />}
+      </div>
       {expanded && (
         <div id={detailsId} class="chat-cron-run-details">
           <div class="chat-cron-run-detail-row">
@@ -7779,6 +9066,7 @@ function ToolCallRow({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7793,6 +9081,7 @@ function ToolCallRow({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -7800,6 +9089,11 @@ function ToolCallRow({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
 }) {
   const { t } = useTranslation();
+  const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
+    copy: t('common.copy'),
+    copied: t('common.copied'),
+    quote: t('common.quote'),
+  };
   const callPayloadInput = Object.prototype.hasOwnProperty.call(event.payload, '_callPayloadInput')
     ? event.payload._callPayloadInput
     : event.payload.input;
@@ -7849,6 +9143,7 @@ function ToolCallRow({
               <button
                 type="button"
                 class="chat-tool-block-toggle"
+                data-copy-ignore="true"
                 aria-expanded={expanded}
                 aria-label={action}
                 title={action}
@@ -7857,7 +9152,7 @@ function ToolCallRow({
                 <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
               </button>
               <span class="chat-tool-name">{toolName}</span>
-              {toolInputFirstLine && <span class="chat-tool-input">{' '}{splitPathsAndUrls(toolInputFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>}
+              {toolInputFirstLine && <span class="chat-tool-input">{' '}{splitPathsAndUrls(toolInputFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>}
               <span class="chat-tool-meta">
                 {running ? (
                   <span
@@ -7884,13 +9179,13 @@ function ToolCallRow({
             </div>
             {toolInputRemainingLines !== null && (
               <div class="chat-event chat-tool chat-tool-fold-continuation">
-                <span class="chat-tool-input">{splitPathsAndUrls(toolInputRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                <span class="chat-tool-input">{splitPathsAndUrls(toolInputRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
               </div>
             )}
             {previewText && (
               <div class="chat-event chat-tool chat-tool-result-preview">
                 <span class={toolError ? 'chat-tool-error' : 'chat-tool-output'}>
-                  {splitPathsAndUrls(toolFoldDisplayText(previewText, expanded), onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}
+                  {splitPathsAndUrls(toolFoldDisplayText(previewText, expanded), onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}
                 </span>
               </div>
             )}
@@ -7915,9 +9210,11 @@ const ChatEvent = memo(function ChatEvent({
   visible = true,
   sessionName,
   sessions,
+  taskPairMergedEvents,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onFileChangeOpen,
   onDownload,
@@ -7935,9 +9232,11 @@ const ChatEvent = memo(function ChatEvent({
   visible?: boolean;
   sessionName?: string;
   sessions?: readonly { name: string; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
+  taskPairMergedEvents?: readonly TaskPairMergedEventEntry[];
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onFileChangeOpen?: (path: string, preferDiff?: boolean) => void;
   onDownload?: ChatPathDownloadHandler;
@@ -7949,10 +9248,15 @@ const ChatEvent = memo(function ChatEvent({
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
+  const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
+    copy: t('common.copy'),
+    copied: t('common.copied'),
+    quote: t('common.quote'),
+  };
   switch (event.type) {
     case 'user.message': {
       const rawUserText = String(event.payload.text ?? '');
@@ -7966,8 +9270,7 @@ const ChatEvent = memo(function ChatEvent({
       if (cronRun) {
         return (
           <div class={`chat-event chat-user chat-user-cron-run${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
-            <CronRunCard run={cronRun} locale={locale} />
-            <ChatTime ts={event.ts} />
+            <CronRunCard run={cronRun} locale={locale} ts={event.ts} />
           </div>
         );
       }
@@ -7987,20 +9290,34 @@ const ChatEvent = memo(function ChatEvent({
       }
       let userText = parseTimelineDisplayText(rawUserText);
       const attachments = event.payload.attachments as Array<{ id?: string; originalName?: string; mime?: string; size?: number; daemonPath?: string }> | undefined;
-      // Strip @path references from text when they're shown as attachment badges
-      if (attachments && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.daemonPath) {
-            const path = escapeRegExp(att.daemonPath);
-            // Attachment references are model-facing metadata.  Do not paint
-            // the daemon's absolute host path into the browser history.
-            userText = userText
-              .replace(new RegExp(`#\\d+:\\(${path}\\)`, 'g'), '')
-              .replace(new RegExp(`@${path}`, 'g'), '')
-              .trim();
+      // Move the original reference to the badge's copy text when the badge
+      // replaces it in the visible message.
+      const attachmentBadges = serverId ? attachments?.flatMap((att) => {
+        if (att.daemonPath && onImagePreview && isLocalChatPath(att.daemonPath) && isImagePreviewPath(att.daemonPath)) {
+          const path = escapeRegExp(att.daemonPath);
+          if (new RegExp(`#\\d+:\\(${path}\\)`).test(userText)) {
+            // Leave tagged image references in userText so UserMessageText
+            // hoists them as ChatLocalImagePreview thumbnails instead of a
+            // text-only AttachmentDownloadButton.
+            return [];
           }
         }
-      }
+        const refs = new Set<string>();
+        let badgePrefix: string | undefined;
+        let taggedPath: string | undefined;
+        if (att.daemonPath) {
+          const path = escapeRegExp(att.daemonPath);
+          userText = userText.replace(new RegExp(`#(\\d+):\\(${path}\\)|@${path}(?=\\s|$|[,;!?)])`, 'g'), (ref, tagIdx?: string) => {
+            refs.add(ref);
+            if (tagIdx && !badgePrefix) {
+              badgePrefix = `#${tagIdx}`;
+              taggedPath = att.daemonPath;
+            }
+            return '';
+          }).trim();
+        }
+        return [{ att, copyReference: Array.from(refs).join(' '), badgePrefix, taggedPath }];
+      }) : undefined;
       const isPending = !!event.payload.pending;
       const isFailed = !!event.payload.failed;
       const isQueued = event.payload.queued === true && !isFailed && !isPending;
@@ -8038,6 +9355,7 @@ const ChatEvent = memo(function ChatEvent({
                 <button
                   type="button"
                   class="chat-user-retry-btn"
+                  data-copy-ignore="true"
                   onClick={() => onResendFailed(commandId, rawUserText)}
                 >
                   {t('chat.retrySend', 'Retry')}
@@ -8058,10 +9376,10 @@ const ChatEvent = memo(function ChatEvent({
               {sharedActorLabel}
             </div>
           )}
-          {attachments && serverId && attachments.length > 0 && (
+          {attachmentBadges && serverId && attachmentBadges.length > 0 && (
             <div class="chat-user-attachments">
-              {attachments.map((att) => (
-                <AttachmentDownloadButton key={att.id} att={att} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
+              {attachmentBadges.map(({ att, copyReference, badgePrefix, taggedPath }) => (
+                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} badgePrefix={badgePrefix} taggedPath={taggedPath} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
               ))}
             </div>
           )}
@@ -8072,6 +9390,7 @@ const ChatEvent = memo(function ChatEvent({
               onPathClick={onPathClick}
               onCloudDocClick={onCloudDocClick}
               onRemoteDesktopClick={onRemoteDesktopClick}
+              onRemoteDesktopQuote={onRemoteDesktopQuote}
               onUrlClick={onUrlClick}
               onDownload={onDownload}
               onHtmlPreview={onHtmlPreview}
@@ -8141,8 +9460,8 @@ const ChatEvent = memo(function ChatEvent({
           )}
           {findingsPreview && (
             <details>
-              <summary>{t('peerAuditResult.findingsPreview')}</summary>
-              <ChatMarkdown text={findingsPreview} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onOpenLocalWebPreview={onOpenLocalWebPreview} />
+              <summary data-copy-ignore="true">{t('peerAuditResult.findingsPreview')}</summary>
+              <ChatMarkdown text={findingsPreview} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onOpenLocalWebPreview={onOpenLocalWebPreview} />
             </details>
           )}
           <ChatTime ts={event.ts} />
@@ -8154,7 +9473,7 @@ const ChatEvent = memo(function ChatEvent({
       return null;
 
     case TASK_PAIR_TIMELINE_EVENT:
-      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} />;
+      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
 
     case AGENT_DELEGATION_REPLY_TIMELINE_EVENT: {
       const source = String(event.payload.sourceLabel ?? event.payload.sourceSessionName ?? '—');
@@ -8218,13 +9537,14 @@ const ChatEvent = memo(function ChatEvent({
           {result && (
             verdict ? (
               <details class="delegation-reply-card-findings">
-                <summary>{t('peerAuditResult.findingsPreview')}</summary>
+                <summary data-copy-ignore="true">{t('peerAuditResult.findingsPreview')}</summary>
                 <div class="delegation-reply-card-body">
                   <ChatMarkdown
                     text={result}
                     onPathClick={onPathClick}
                     onCloudDocClick={onCloudDocClick}
                     onRemoteDesktopClick={onRemoteDesktopClick}
+                    onRemoteDesktopQuote={onRemoteDesktopQuote}
                     onUrlClick={onUrlClick}
                     onDownload={onDownload}
                     onHtmlPreview={onHtmlPreview}
@@ -8240,6 +9560,7 @@ const ChatEvent = memo(function ChatEvent({
                   onPathClick={onPathClick}
                   onCloudDocClick={onCloudDocClick}
                   onRemoteDesktopClick={onRemoteDesktopClick}
+                  onRemoteDesktopQuote={onRemoteDesktopQuote}
                   onUrlClick={onUrlClick}
                   onDownload={onDownload}
                   onHtmlPreview={onHtmlPreview}
@@ -8262,6 +9583,7 @@ const ChatEvent = memo(function ChatEvent({
           return (
             <AskQuestionTimelineCard
               event={event}
+              serverId={serverId}
               showTime={showTime}
               isPending={Boolean(isPendingAskQuestion)}
               answeredText={answeredText}
@@ -8282,6 +9604,7 @@ const ChatEvent = memo(function ChatEvent({
           onPathClick={onPathClick}
           onCloudDocClick={onCloudDocClick}
           onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
           onUrlClick={onUrlClick}
           onDownload={onDownload}
           onHtmlPreview={onHtmlPreview}
@@ -8317,6 +9640,7 @@ const ChatEvent = memo(function ChatEvent({
                   <button
                     type="button"
                     class="chat-tool-block-toggle"
+                    data-copy-ignore="true"
                     aria-expanded={expanded}
                     aria-label={action}
                     title={action}
@@ -8324,7 +9648,7 @@ const ChatEvent = memo(function ChatEvent({
                   >
                     <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
                   </button>
-                  <span class={resultClass}>{splitPathsAndUrls(resultFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                  <span class={resultClass}>{splitPathsAndUrls(resultFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
                   <span class="chat-tool-meta">
                     <span
                       class={`chat-tool-state${error ? ' is-failed' : ' is-complete'}`}
@@ -8338,7 +9662,7 @@ const ChatEvent = memo(function ChatEvent({
                 </div>
                 {resultRemainingLines !== null && (
                   <div class="chat-event chat-tool chat-tool-fold-continuation">
-                    <span class={resultClass}>{splitPathsAndUrls(resultRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                    <span class={resultClass}>{splitPathsAndUrls(resultRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
                   </div>
                 )}
                 {expanded && <ToolResultDetailPanel detail={detail} payloadOutput={event.payload.output} />}
@@ -8416,6 +9740,7 @@ const ChatEvent = memo(function ChatEvent({
       return (
         <AskQuestionTimelineCard
           event={event}
+          serverId={serverId}
           showTime={showTime}
           isPending={Boolean(isPendingAskQuestion)}
           answeredText={answeredText}
@@ -8436,6 +9761,7 @@ function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
 
 const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   event,
+  serverId,
   showTime,
   isPending = false,
   answeredText,
@@ -8444,14 +9770,16 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   toolUseIdOverride,
 }: {
   event: TimelineEvent;
+  serverId?: string;
   showTime?: boolean;
   isPending?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   questionsOverride?: AskQuestionItem[];
   toolUseIdOverride?: string;
 }) {
   const { t } = useTranslation();
+  const dismissal = useContext(AskQuestionDismissContext);
   const rawQuestions = useMemo(
     () => questionsOverride ?? normalizeAskQuestionsPayload(event.payload?.questions),
     [questionsOverride, event.payload?.questions],
@@ -8460,99 +9788,137 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     () => rawQuestions.map((q) => localizeAskQuestionItem(q, t)),
     [rawQuestions, t],
   );
-  const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    displayQuestions.map(() => new Set<number>()),
+  const questionsSignature = useMemo(
+    () => getAskQuestionSignature(displayQuestions),
+    [displayQuestions],
   );
-  const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
-  const [submitted, setSubmitted] = useState(false);
-  const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelections(displayQuestions.map(() => new Set<number>()));
-    setTexts(displayQuestions.map(() => ''));
-    setSubmitted(false);
-    setSubmittedAnswer(null);
-  }, [event.eventId, displayQuestions.length]);
+  const resetKey = `${event.eventId}\0${questionsSignature}`;
+  const {
+    selections,
+    texts,
+    clearQuestionSelection,
+    selectSingleOption,
+    toggleMultiOption,
+    setQuestionText,
+  } = useAskQuestionFormState(resetKey, displayQuestions);
+  const questionKeys = useMemo(
+    () => displayQuestions.map((_, idx) => String(idx)),
+    [displayQuestions],
+  );
+  const questionPager = useHorizontalPager(questionKeys, resetKey);
+  const [submittedState, setSubmittedState] = useState<{ eventId: string; answer: string } | null>(null);
+  const submitted = submittedState?.eventId === event.eventId;
+  const submittedAnswer = submitted ? submittedState.answer : null;
 
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
-  const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
-  const toolUseId = toolUseIdOverride ?? (typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : String(event.payload?.toolUseId ?? ''));
+  const isMultiQuestions = displayQuestions.length > 1;
+  const toolUseId = toolUseIdOverride ?? resolveAskQuestionEventToolUseId(event);
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || '';
+  const scopedDismissal = dismissal?.serverId === serverId ? dismissal : null;
+  const isUnansweredDismissal = !effectiveAnsweredText && scopedDismissal?.closedQuestions?.get(
+    getPendingQuestionKey(event.sessionId, toolUseId, event.eventId),
+  ) === 'dismissed';
+  const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0
+    && !submitted && !effectiveAnsweredText && !scopedDismissal?.closedQuestions?.has(
+      getPendingQuestionKey(event.sessionId, toolUseId, event.eventId),
+    );
 
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
-    const result = onAskAnswer(toolUseId, answer);
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, event.eventId);
     if (result !== false) {
-      setSubmittedAnswer(answer);
-      setSubmitted(true);
+      setSubmittedState({ eventId: event.eventId, answer });
     }
   }
 
   return (
     <div
-      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact ask-question-timeline-card-answered'}`}
+      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact'}${!isInteractive && !isUnansweredDismissal ? ' ask-question-timeline-card-answered' : ''}${isInteractive && isMultiQuestions ? ' is-multi-questions' : ''}`}
       data-event-id={event.eventId}
-      data-ask-state={isInteractive ? 'pending' : 'answered'}
+      data-ask-state={isInteractive ? 'pending' : isUnansweredDismissal ? 'unanswered' : 'answered'}
     >
+      {isInteractive && isNonBlockingAskQuestion(event) && (
+        <div class="ask-status ask-status-retained">{t('askQuestion.nonBlocking')}</div>
+      )}
       {displayQuestions.length === 0 ? (
         <div class="ask-question-timeline-empty">
           {t('askQuestion.timelineFallback', { defaultValue: 'Question asked' })}
         </div>
       ) : isInteractive ? (
-        <div class="ask-question-timeline-list">
-          {displayQuestions.map((q, qi) => (
-            <div class="ask-question-timeline-item" key={qi}>
-              {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
-              <div class="ask-question ask-question-timeline-question">{q.question}</div>
-              {q.options && q.options.length > 0 && (
-                <div class="ask-options ask-question-timeline-options">
-                  {q.options.map((opt, oi) => (
-                    <AskQuestionOption
-                      key={oi}
-                      label={opt.label}
-                      description={opt.description}
-                      multiSelect={q.multiSelect}
-                      name={`ask-inline-${event.eventId}-${qi}`}
-                      selected={Boolean(selections[qi]?.has(oi))}
-                      optionClassName="ask-question-timeline-option"
-                      onChange={() => {
-                        setSelections((prev) => {
-                          const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                          if (q.multiSelect) {
-                            if (next[qi].has(oi)) next[qi].delete(oi);
-                            else next[qi].add(oi);
-                          } else {
-                            next[qi] = new Set([oi]);
-                          }
-                          return next;
-                        });
-                      }}
+        <>
+          {isMultiQuestions && (
+            <AskQuestionPagerControls
+              className="ask-question-pager"
+              activeIndex={questionPager.activeIndex}
+              count={displayQuestions.length}
+              prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
+              nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
+              pagerText={t('askQuestion.questionPager', {
+                current: questionPager.activeIndex + 1,
+                total: displayQuestions.length,
+                defaultValue: `${questionPager.activeIndex + 1} / ${displayQuestions.length}`,
+              })}
+              onSelect={questionPager.scrollToIndex}
+            />
+          )}
+          <div
+            class={`ask-question-timeline-list${isMultiQuestions ? ' ask-questions-grid is-multi' : ''}`}
+            ref={isMultiQuestions ? questionPager.trackRef : undefined}
+            data-active-index={isMultiQuestions ? questionPager.activeIndex : undefined}
+            onScroll={isMultiQuestions ? questionPager.handleTrackScroll : undefined}
+          >
+            {displayQuestions.map((q, qi) => (
+              <div class="ask-question-timeline-item" key={qi}>
+                {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
+                <div class="ask-question ask-question-timeline-question">{q.question}</div>
+                {q.options && q.options.length > 0 && (
+                  <>
+                    <div class="ask-options ask-question-timeline-options">
+                      {q.options.map((opt, oi) => (
+                        <AskQuestionOption
+                          key={oi}
+                          label={opt.label}
+                          description={opt.description}
+                          multiSelect={q.multiSelect}
+                          name={`ask-inline-${event.eventId}-${qi}`}
+                          selected={Boolean(selections[qi]?.has(oi))}
+                          optionClassName="ask-question-timeline-option"
+                          onChange={() => {
+                            if (q.multiSelect) toggleMultiOption(qi, oi);
+                            else selectSingleOption(qi, oi);
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <AskQuestionClearButton
+                      visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+                      label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+                      onClear={() => clearQuestionSelection(qi)}
                     />
-                  ))}
-                </div>
-              )}
-              <input
-                class="ask-custom-input ask-question-timeline-input"
-                type="text"
-                placeholder={q.options && q.options.length > 0
-                  ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
-                  : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
-                value={texts[qi] ?? ''}
-                onInput={(e) => {
-                  const value = (e.target as HTMLInputElement).value;
-                  setTexts((prev) => displayQuestions.map((_, idx) => (idx === qi ? value : (prev[idx] ?? ''))));
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                    e.preventDefault();
-                    submitInlineAnswer();
-                  }
-                }}
-              />
-            </div>
-          ))}
-        </div>
+                  </>
+                )}
+                <input
+                  class="ask-custom-input ask-question-timeline-input"
+                  type="text"
+                  placeholder={q.options && q.options.length > 0
+                    ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
+                    : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
+                  value={texts[qi] ?? ''}
+                  onInput={(e) => {
+                    setQuestionText(qi, (e.target as HTMLInputElement).value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
+                      submitInlineAnswer();
+                    }
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        </>
       ) : (
         <div class="ask-question-compact-body">
           <div class="ask-question-compact-top">
@@ -8582,6 +9948,11 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
       )}
       {isInteractive && (
         <div class="ask-actions ask-question-timeline-actions">
+          {scopedDismissal && hasPendingQuestionIdentity(toolUseId, event.eventId) && (
+            <button type="button" class="ask-btn-cancel" onClick={() => scopedDismissal.dismiss(event.sessionId, toolUseId, event.eventId)}>
+              {t('common.cancel', { defaultValue: 'Cancel' })}
+            </button>
+          )}
           <button type="button" class="ask-btn-submit" onClick={submitInlineAnswer}>
             {t('askQuestion.answer', { defaultValue: 'Answer' })}
           </button>
@@ -8619,6 +9990,7 @@ function SupervisionStatusRun({ item }: { item: ViewItem }) {
       <button
         type="button"
         class="chat-supervision-status-run-toggle"
+        data-copy-ignore="true"
         aria-expanded={expanded}
         aria-controls={detailsId}
         aria-label={t('chat.supervision_status_run.aria', { status: statusLabel, timeRange, action: actionLabel })}
@@ -8931,7 +10303,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
           >
             <span class="chat-memory-context-status-title">{t(titleKey)}</span>
             <span class="chat-memory-context-status-summary">{statusSummary}</span>
-            <span class="chat-memory-context-caret">{expanded ? '▲' : '▼'}</span>
+            <span class="chat-memory-context-caret" data-copy-ignore="true">{expanded ? '▲' : '▼'}</span>
           </button>
         ) : (
           <div class="chat-memory-context-status-row">
@@ -8951,7 +10323,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
       <button class="chat-memory-context-toggle" onClick={() => setExpanded((value) => !value)}>
         <span class="chat-memory-context-title">{t(titleKey)}</span>
         <span class="chat-memory-context-summary">{statusSummary}</span>
-        <span class="chat-memory-context-caret">{expanded ? '▲' : '▼'}</span>
+        <span class="chat-memory-context-caret" data-copy-ignore="true">{expanded ? '▲' : '▼'}</span>
       </button>
       {expanded && (
         <div class="chat-memory-context-body">
@@ -9000,7 +10372,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
               </div>
             ))}
           </div>
-          <button class="chat-memory-context-collapse-bottom" onClick={() => setExpanded(false)}>
+          <button class="chat-memory-context-collapse-bottom" data-copy-ignore="true" onClick={() => setExpanded(false)}>
             {t('chat.memory_context_collapse_bottom')}
           </button>
         </div>
@@ -9017,6 +10389,7 @@ function SnapshotEvent({ event }: { event: TimelineEvent }) {
     <div class="chat-event chat-system">
       <button
         class="chat-snapshot-toggle"
+        data-copy-ignore="true"
         onClick={() => setExpanded(!expanded)}
       >
         {expanded ? '[-] Terminal snapshot' : '[+] Terminal snapshot'}
@@ -9062,6 +10435,7 @@ function UserMessageText({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -9076,6 +10450,7 @@ function UserMessageText({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -9099,6 +10474,12 @@ function UserMessageText({
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels: {
+      copy: t('common.copy'),
+      copied: t('common.copied'),
+      quote: t('common.quote'),
+    },
     compactPathBadge,
     hoistImagePreviews: compactPathBadge,
     taggedAttachmentPathsOnly: compactPathBadge,
@@ -9164,6 +10545,7 @@ function UserMessageText({
         <button
           type="button"
           class="chat-user-message-fold-toggle"
+          data-copy-ignore="true"
           aria-expanded={expanded}
           onClick={() => setExpanded((value) => !value)}
         >
@@ -9232,6 +10614,8 @@ interface SplitPathsAndUrlsOptions {
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
+  remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
   compactPathBadge?: boolean;
   hoistImagePreviews?: boolean;
   /** When true, only `#N:(path)` attachment tags are formatted; bare `/` prose is left as plain text. */
@@ -9243,6 +10627,86 @@ interface SplitPathsAndUrlsResult {
   imagePreviews: h.JSX.Element[];
   hasNonBadgeProse: boolean;
   hasBodyNodes: boolean;
+}
+
+interface TaggedAttachmentSpan {
+  tagStart: number;
+  tagEnd: number;
+  badgePrefix: string;
+  path: string;
+}
+
+const HISTORICAL_TAGGED_RELATIVE_PATH_RE = /^[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+$/u;
+const ALL_CAPS_ACRONYM_SLASH_RE = /^[A-Z0-9]{1,8}(?:\/[A-Z0-9]{1,8})+$/;
+
+function isTaggedLocalAttachmentPath(raw: string): boolean {
+  if (!raw || raw !== raw.trim()) return false;
+  if (/[\r\n\t\0]/.test(raw)) return false;
+  if (/^(?:\/\/|\\\\)/.test(raw)) return false;
+  if (/^(?:https?:\/\/|mailto:|javascript:|vbscript:|data:|blob:)/i.test(raw)) return false;
+  if (/^file:\/\//i.test(raw)) return isLocalChatPath(raw);
+  if (!raw.includes('/') && !raw.includes('\\')) {
+    return isKnownBareFilename(raw, { allowSpaces: true });
+  }
+  const firstToken = raw.split(/\s+/)[0] ?? '';
+  if (isLikelyDomainPath(raw) || isLikelyDomainPath(firstToken)) return false;
+  if (!isLocalChatPath(raw)) return false;
+  if (hasExplicitLocalPathPrefix(raw) || chatPathHasFileExtension(raw)) return true;
+  return HISTORICAL_TAGGED_RELATIVE_PATH_RE.test(raw) && !ALL_CAPS_ACRONYM_SLASH_RE.test(raw);
+}
+
+/**
+ * Scan `#N:(path)` attachment tags explicitly with parenthesis balancing so paths
+ * containing spaces, parentheses (e.g. `Report (Final).pdf`), or special chars
+ * do not split mid-filename and expose raw directory paths.
+ */
+function extractTaggedAttachmentSpans(
+  text: string,
+  nonLocalRanges: ReadonlyArray<readonly [number, number]>,
+): TaggedAttachmentSpan[] {
+  const spans: TaggedAttachmentSpan[] = [];
+  const tagStartRe = /#(\d+):\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = tagStartRe.exec(text)) !== null) {
+    const tagStart = match.index;
+    const innerStart = tagStart + match[0].length;
+    let parenDepth = 1;
+    let closeIdx = -1;
+    for (let i = innerStart; i < text.length; i += 1) {
+      const ch = text[i];
+      if (ch === '\r' || ch === '\n') break;
+      if (ch === '(') {
+        parenDepth += 1;
+      } else if (ch === ')') {
+        parenDepth -= 1;
+        if (parenDepth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx < 0) {
+      tagStartRe.lastIndex = tagStart + 1;
+      continue;
+    }
+    const tagEnd = closeIdx + 1;
+    const rawInner = text.slice(innerStart, closeIdx);
+    if (
+      nonLocalRanges.some(([left, right]) => left <= tagStart && tagStart < right)
+      || !isTaggedLocalAttachmentPath(rawInner)
+    ) {
+      tagStartRe.lastIndex = tagStart + 1;
+      continue;
+    }
+    spans.push({
+      tagStart,
+      tagEnd,
+      badgePrefix: `#${match[1]}`,
+      path: rawInner,
+    });
+    tagStartRe.lastIndex = tagEnd;
+  }
+  return spans;
 }
 
 function isCompactBadgePath(path: string, isTaggedAttachment: boolean): boolean {
@@ -9264,12 +10728,14 @@ function splitPathsAndUrlsCore(
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels,
     compactPathBadge = false,
     hoistImagePreviews = false,
     taggedAttachmentPathsOnly = false,
   } = options;
   const hasCloudDocText = text.includes('[CloudDoc:') || text.includes('cdoc_');
-  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
+  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
   if (
     !onPathClick
     && !onUrlClick
@@ -9279,6 +10745,7 @@ function splitPathsAndUrlsCore(
     && !onOpenLocalWebPreview
     && !onCloudDocClick
     && !onRemoteDesktopClick
+    && !onRemoteDesktopQuote
     && !hasCloudDocText
     && !hasRemoteDesktopText
     && !compactPathBadge
@@ -9302,112 +10769,151 @@ function splitPathsAndUrlsCore(
   }
 
   const imagePreviews: h.JSX.Element[] = [];
+  const nodes: h.JSX.Element[] = [];
   let hasNonBadgeProse = false;
   let hasBodyNodes = false;
-  let plainNodeCount = 0;
 
-  const nodes = splitTextWithCloudDocsAndUrls(text, {
-    onCloudDocClick,
-    onRemoteDesktopClick,
-    onUrlClick,
-    onOpenLocalWebPreview,
-    omitEmptyFallback: hoistImagePreviews && compactPathBadge,
-    renderPlainText: (chunkText, baseOffset) => {
-      if (
-        (!onPathClick && !onImagePreview && !compactPathBadge)
-        || (!chunkText.includes('/') && !chunkText.includes('\\'))
-        || (taggedAttachmentPathsOnly && !/#\d+:\(/.test(chunkText))
-      ) {
-        if (chunkText.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
-        }
-        plainNodeCount += 1;
-        return [<span key={`t${baseOffset}`}>{chunkText}</span>];
-      }
-      const parts: h.JSX.Element[] = [];
-      let pathLast = 0;
-      PATH_REGEX.lastIndex = 0;
-      let pm: RegExpExecArray | null;
-      while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
-        const path = pm[1];
-        if (path.length < 3) continue;
-        if (isLikelyDomainPath(path)) continue;
-        const leadingSlice = chunkText.slice(pathLast, pm.index);
-        const tagMatch = compactPathBadge ? /#(\d+):\($/.exec(leadingSlice) : null;
-        const hasClosingParen = !!tagMatch && chunkText[pm.index + pm[0].length] === ')';
-        const isTaggedAttachment = !!(tagMatch && hasClosingParen);
-        if (taggedAttachmentPathsOnly && !isTaggedAttachment) continue;
-        const useCompactBadge = compactPathBadge && isCompactBadgePath(path, isTaggedAttachment);
-        const prefixText = isTaggedAttachment
-          ? leadingSlice.slice(0, leadingSlice.length - tagMatch![0].length)
-          : leadingSlice;
-        const badgePrefix = isTaggedAttachment ? `#${tagMatch![1]}` : undefined;
-        const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
-        const shouldHoist = hoistImagePreviews && isImage;
-        if (prefixText.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
-          parts.push(<span key={`t${baseOffset + pathLast}`}>{prefixText}</span>);
-        } else if (prefixText && (!shouldHoist || parts.length > 0)) {
-          parts.push(<span key={`t${baseOffset + pathLast}`}>{prefixText}</span>);
-        }
-        const badgeNode = renderChatPathActions({
-          key: `p${baseOffset + pm.index}`,
-          path,
-          compactPathBadge: useCompactBadge,
-          badgePrefix,
-          hideInlineImagePreview: shouldHoist,
-          labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
-          handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
-        });
-        if (shouldHoist && onImagePreview) {
-          imagePreviews.push(
-            <ChatLocalImagePreview
-              key={`img${baseOffset + pm.index}`}
-              path={path}
-              loadImagePreview={onImagePreview}
-              caption={useCompactBadge ? badgeNode : undefined}
-              onDownload={onDownload
-                ? async (downloadPath) => { await onDownload(downloadPath); }
-                : undefined}
-            />,
-          );
-          if (!useCompactBadge) {
-            hasBodyNodes = true;
-            parts.push(badgeNode);
-          }
-        } else {
-          hasBodyNodes = true;
-          parts.push(badgeNode);
-        }
-        pathLast = pm.index + pm[0].length + (isTaggedAttachment ? 1 : 0);
-      }
-      if (pathLast < chunkText.length) {
-        const trailing = chunkText.slice(pathLast);
-        if (trailing.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
-          parts.push(<span key={`t${baseOffset + pathLast}`}>{trailing}</span>);
-        } else if (trailing && parts.length > 0) {
-          parts.push(<span key={`t${baseOffset + pathLast}`}>{trailing}</span>);
-        }
-      }
-      const resolved = parts.length
-        ? parts
-        : (pathLast === 0 ? [<span key={`t${baseOffset}`}>{chunkText}</span>] : []);
-      if (pathLast === 0 && chunkText.trim().length > 0) {
-        hasNonBadgeProse = true;
+  const emitPathItem = (
+    targetNodes: h.JSX.Element[],
+    path: string,
+    keyOffset: number,
+    isTaggedAttachment: boolean,
+    badgePrefix?: string,
+  ) => {
+    const useCompactBadge = compactPathBadge && isCompactBadgePath(path, isTaggedAttachment);
+    const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
+    const shouldHoist = hoistImagePreviews && isImage;
+    const badgeNode = renderChatPathActions({
+      key: `p${keyOffset}`,
+      path,
+      compactPathBadge: useCompactBadge,
+      badgePrefix,
+      hideInlineImagePreview: shouldHoist,
+      labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
+      handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
+    });
+    if (shouldHoist && onImagePreview) {
+      imagePreviews.push(
+        <ChatLocalImagePreview
+          key={`img${keyOffset}`}
+          path={path}
+          loadImagePreview={onImagePreview}
+          caption={useCompactBadge ? badgeNode : undefined}
+          onDownload={onDownload
+            ? async (downloadPath) => { await onDownload(downloadPath); }
+            : undefined}
+        />,
+      );
+      if (!useCompactBadge) {
         hasBodyNodes = true;
+        targetNodes.push(badgeNode);
       }
-      plainNodeCount += resolved.length;
-      return resolved;
-    },
-  });
+    } else {
+      hasBodyNodes = true;
+      targetNodes.push(badgeNode);
+    }
+  };
 
-  if (nodes.length > plainNodeCount) {
-    hasNonBadgeProse = true;
-    hasBodyNodes = true;
+  const renderGapRichSegment = (gapText: string, gapOffset: number, beforeHoisted: boolean) => {
+    if (!gapText) return;
+    if (gapText.trim().length === 0) {
+      if (!beforeHoisted && nodes.length > 0) {
+        nodes.push(<span key={`t${gapOffset}`}>{gapText}</span>);
+      }
+      return;
+    }
+    let plainNodeCount = 0;
+    const segmentNodes = splitTextWithCloudDocsAndUrls(gapText, {
+      onCloudDocClick,
+      onRemoteDesktopClick,
+      onRemoteDesktopQuote,
+      remoteDesktopLabels,
+      onUrlClick,
+      onOpenLocalWebPreview,
+      omitEmptyFallback: hoistImagePreviews && compactPathBadge,
+      renderPlainText: (chunkText, baseOffset) => {
+        const absBaseOffset = gapOffset + baseOffset;
+        if (
+          taggedAttachmentPathsOnly
+          || (!onPathClick && !onImagePreview && !compactPathBadge)
+          || (!chunkText.includes('/') && !chunkText.includes('\\'))
+        ) {
+          if (chunkText.trim().length > 0) {
+            hasNonBadgeProse = true;
+            hasBodyNodes = true;
+          }
+          plainNodeCount += 1;
+          return [<span key={`t${absBaseOffset}`}>{chunkText}</span>];
+        }
+        const parts: h.JSX.Element[] = [];
+        const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
+        let pathLast = 0;
+        let matchedAnyPath = false;
+        PATH_REGEX.lastIndex = 0;
+        let pm: RegExpExecArray | null;
+        while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
+          const path = pm[1];
+          if (path.length < 3) continue;
+          const matchStart = pm.index;
+          const matchEnd = matchStart + pm[0].length;
+          if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
+          if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
+          matchedAnyPath = true;
+          const leadingSlice = chunkText.slice(pathLast, pm.index);
+          const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
+          const shouldHoist = hoistImagePreviews && isImage;
+          if (leadingSlice.trim().length > 0) {
+            hasNonBadgeProse = true;
+            hasBodyNodes = true;
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
+          } else if (leadingSlice && (!shouldHoist || parts.length > 0)) {
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
+          }
+          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined);
+          pathLast = pm.index + pm[0].length;
+        }
+        if (pathLast < chunkText.length) {
+          const trailing = chunkText.slice(pathLast);
+          if (trailing.trim().length > 0) {
+            hasNonBadgeProse = true;
+            hasBodyNodes = true;
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
+          } else if (trailing && parts.length > 0) {
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
+          }
+        }
+        const resolved = parts.length
+          ? parts
+          : (!matchedAnyPath ? [<span key={`t${absBaseOffset}`}>{chunkText}</span>] : []);
+        if (!matchedAnyPath && chunkText.trim().length > 0) {
+          hasNonBadgeProse = true;
+          hasBodyNodes = true;
+        }
+        plainNodeCount += resolved.length;
+        return resolved;
+      },
+    });
+    if (segmentNodes.length > plainNodeCount) {
+      hasNonBadgeProse = true;
+      hasBodyNodes = true;
+    }
+    nodes.push(...segmentNodes);
+  };
+
+  // Scan explicit `#N:(path)` attachment tags on the raw text BEFORE rich-text tokenization
+  // so embedded IDs/URLs inside filenames (e.g. `cdoc_... notes.pdf`) stay intact.
+  const taggedSpans = compactPathBadge
+    ? extractTaggedAttachmentSpans(text, findNonLocalReferenceRanges(text))
+    : [];
+  let cursor = 0;
+  for (const span of taggedSpans) {
+    const isImage = !!onImagePreview && isLocalChatPath(span.path) && isImagePreviewPath(span.path);
+    renderGapRichSegment(text.slice(cursor, span.tagStart), cursor, hoistImagePreviews && isImage);
+    emitPathItem(nodes, span.path, span.tagStart, true, span.badgePrefix);
+    cursor = span.tagEnd;
+  }
+  if (cursor < text.length) {
+    renderGapRichSegment(text.slice(cursor), cursor, false);
   }
 
   return { nodes, imagePreviews, hasNonBadgeProse, hasBodyNodes };
@@ -9426,6 +10932,8 @@ function splitPathsAndUrls(
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler,
   onCloudDocClick?: (docId: string) => void,
   onRemoteDesktopClick?: (targetId: string) => void,
+  onRemoteDesktopQuote?: (text: string) => void,
+  remoteDesktopLabels?: ChatRemoteDesktopActionLabels,
 ): h.JSX.Element[] {
   return splitPathsAndUrlsCore(text, {
     onPathClick,
@@ -9438,6 +10946,8 @@ function splitPathsAndUrls(
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels,
   }).nodes;
 }
 

@@ -76,7 +76,7 @@ function tokenize(script: string): Token[] {
     }
     if (char === '"' || char === "'") { quote = char; inWord = true; continue; }
     if (char === '\\' && index + 1 < script.length) {
-      // Inside a drive-letter word (C:\\Users\\k) the backslash is a path separator, not an escape.
+      // Inside a drive-letter word (C:\\Users\\dev) the backslash is a path separator, not an escape.
       if (/^[A-Za-z]:/.test(current)) { current += char; inWord = true; continue; }
       current += script[index + 1]!; index += 1; inWord = true; continue;
     }

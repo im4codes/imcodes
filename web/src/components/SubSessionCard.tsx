@@ -46,6 +46,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
+import { triggerHaptic } from '../util/haptics.js';
 
 const TYPE_ICON: Record<string, string> = {
   'claude-code': '⚡',
@@ -77,6 +78,7 @@ const STATE_BADGE: Record<string, string> = {
   unknown: '?',
   stopped: '■',
   idle: '●',
+  error: '⚠️',
 };
 
 
@@ -346,7 +348,12 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }
     }
     if (serverId) {
-      void cancelSessionViaHttp(serverId, payload).catch((httpErr) => {
+      const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+      ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });
         // eslint-disable-next-line no-console
@@ -540,7 +547,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
           )}
         </div>
         {showScrollBtn && (
-          <button class="subcard-scroll-bottom" onClick={(e) => { e.stopPropagation(); scrollToBottom(); }} title="Scroll to bottom">↓</button>
+          <button class="subcard-scroll-bottom" onClick={(e) => { e.stopPropagation(); scrollToBottom(); }} title={t('p2p.discussions.scroll_bottom')}>↓</button>
         )}
       </div>
 
@@ -573,6 +580,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               disabled={!connected || sub.state === 'stopped' || sub.state === 'stopping'}
               onClick={(e) => {
                 e.stopPropagation();
+                triggerHaptic('medium', 20);
                 handleTransportStop();
               }}
             >

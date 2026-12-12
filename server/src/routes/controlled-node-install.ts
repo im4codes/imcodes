@@ -2,8 +2,8 @@ import { normalizeControlledNodeAbiProfile, isControlledNodeAbiTarget } from '..
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import { sha256Hex } from '../security/crypto.js';
-import { resolveCanonicalServerUrl } from './enroll.js';
+import { decryptBotConfig, sha256Hex } from '../security/crypto.js';
+import { resolveRequestServerUrl } from './enroll.js';
 import { renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import {
   defaultArtifactCatalog,
@@ -45,15 +45,22 @@ export function createControlledNodeInstallCommandRoutes(
   const routes = new Hono<{ Bindings: Env }>();
 
   routes.get('/:code', async (c) => {
-    const serverUrl = resolveCanonicalServerUrl(c);
-    if (!serverUrl) return c.text('not found\n', 404);
+    const serverUrl = resolveRequestServerUrl(c);
+    if (!serverUrl) return c.text('installer server URL is not configured\n', 500);
 
     // Fold the hand-typed forms (lowercase, l-for-1, O-for-0) before validating.
     const installCode = normalizeControlledNodeInstallCode(c.req.param('code') ?? '');
     if (!installCode) return c.text('not found\n', 404);
 
-    const row = await (c.env.DB as Database).queryOne<{ os: string; arch: string; artifact_sha256: string; abi_profile?: unknown }>(
-      `SELECT os, arch, artifact_sha256, abi_profile
+    const row = await (c.env.DB as Database).queryOne<{
+      os: string;
+      arch: string;
+      artifact_sha256: string;
+      abi_profile?: unknown;
+      with_remote_desktop?: boolean;
+      encrypted_code?: string | null;
+    }>(
+      `SELECT os, arch, artifact_sha256, abi_profile, with_remote_desktop, encrypted_code
        FROM controlled_node_enrollments_v2
       WHERE install_code_hash = $1
         AND revoked_at IS NULL
@@ -71,7 +78,7 @@ export function createControlledNodeInstallCommandRoutes(
     if (row.os === 'win') {
       const dir = artifactDirectory();
       if (!dir) return c.text('not found\n', 404);
-      const verified = await artifactCatalog.ensureVerified(dir, row.os, row.arch);
+      const verified = await artifactCatalog.ensureVerified(dir, row.os, row.arch, abiProfile);
       if (!verified.ok
         || verified.descriptor.sha256 !== row.artifact_sha256
         || !verified.descriptor.authenticodeSignerSha256
@@ -81,6 +88,30 @@ export function createControlledNodeInstallCommandRoutes(
       windowsAuthenticodeSignerSha256 = verified.descriptor.authenticodeSignerSha256;
     }
 
+    const supportsLinuxRd = row.os === 'linux' && row.arch === 'x64';
+    const columnWithRemoteDesktop = Boolean(row.with_remote_desktop);
+    if (columnWithRemoteDesktop && !supportsLinuxRd) {
+      return c.text('not found\n', 404);
+    }
+    const withRemoteDesktop = supportsLinuxRd && columnWithRemoteDesktop;
+    if (supportsLinuxRd && row.encrypted_code && row.encrypted_code !== 'test-only') {
+      if (!c.env.BOT_ENCRYPTION_KEY) {
+        if (withRemoteDesktop) {
+          return c.text('service unavailable\n', 503);
+        }
+      } else {
+        try {
+          const decrypted = decryptBotConfig(row.encrypted_code, c.env.BOT_ENCRYPTION_KEY);
+          const payloadWithRemoteDesktop = decrypted.withRemoteDesktop === 'true';
+          if (payloadWithRemoteDesktop !== withRemoteDesktop) {
+            return c.text('not found\n', 404);
+          }
+        } catch {
+          return c.text('service unavailable\n', 503);
+        }
+      }
+    }
+
     const script = renderControlledNodeInstallScript({
       serverUrl,
       installCode,
@@ -88,6 +119,7 @@ export function createControlledNodeInstallCommandRoutes(
       arch: row.arch,
       abiProfile,
       windowsAuthenticodeSignerSha256,
+      withRemoteDesktop,
     });
     c.header('Content-Type', script.contentType);
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate, private, max-age=0');

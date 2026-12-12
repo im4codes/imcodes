@@ -1,4 +1,5 @@
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
+import { createTaskPairGitTemplate, type TaskPairGitTemplate } from '../../helpers/task-pair-git-fixture.js';
 /**
  * Pair workspace lifecycle (owner requirements):
  * - a code task in a git project gets a daemon-created worktree under
@@ -19,7 +20,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -131,6 +132,16 @@ const gcDryRun = () => runSupervisionWorktreeGc({ projectName: PROJECT, mode: 'd
 
 describe('pair workspaces', () => {
   const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+  let gitTemplate: TaskPairGitTemplate | undefined;
+
+  beforeAll(() => {
+    gitTemplate = createTaskPairGitTemplate('imcodes-pair-ws-tpl-');
+  });
+
+  afterAll(() => {
+    gitTemplate?.cleanup();
+    gitTemplate = undefined;
+  });
 
   beforeEach(() => {
     process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
@@ -139,21 +150,9 @@ describe('pair workspaces', () => {
     sent = [];
     setTaskPairDeliveryDepsForTests({ send: async (target, text, id) => { sent.push({ target, text, id }); } });
     base = realpathSync(mkdtempSync(join(tmpdir(), 'imcodes-pair-ws-')));
-    project = join(base, 'project');
     worktreesRoot = join(base, 'worktrees');
     worksRoot = join(base, TASK_PAIR_WORKS_DIR);
-    const origin = join(base, 'origin.git');
-    execFileSync('git', ['init', '-q', '--bare', origin]);
-    execFileSync('git', ['init', '-q', project]);
-    git(project, 'config', 'user.email', 'test@example.invalid');
-    git(project, 'config', 'user.name', 'Test');
-    writeFileSync(join(project, 'README.md'), 'hello\n');
-    git(project, 'add', '-A');
-    git(project, 'commit', '-qm', 'base');
-    git(project, 'remote', 'add', 'origin', origin);
-    git(project, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
-    git(project, 'push', '-q', 'origin', 'HEAD:refs/heads/dev');
-    git(project, 'fetch', '-q', 'origin');
+    ({ project } = gitTemplate!.materialize(base));
     setTaskPairWorkspaceDepsForTests({ env: { ...process.env, IMCODES_WORKTREES_ROOT: worktreesRoot, IMCODES_WORKS_ROOT: worksRoot } });
     useProject(project);
     taskPairService.setScheduler(testScheduler);

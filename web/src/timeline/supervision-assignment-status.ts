@@ -19,15 +19,26 @@ export interface LiveAssignmentStatus {
  * `resolveCardAssignmentStatus`), so a stale announcement never overwrites a
  * later card's fresher snapshot.
  */
+/** Extract `{ assignmentId, status, ts }` from a `supervision.assignment.status` event, or null. */
+export function parseLiveAssignmentStatusEvent(
+  event: TimelineEvent,
+): { assignmentId: string; status: string; ts: number } | null {
+  if (event.type !== SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT) return null;
+  const assignmentId = typeof event.payload?.assignmentId === 'string' ? event.payload.assignmentId.trim() : '';
+  const status = typeof event.payload?.status === 'string' ? event.payload.status.trim() : '';
+  if (!assignmentId || !status || !Number.isFinite(event.ts)) return null;
+  return { assignmentId, status, ts: event.ts };
+}
+
 export function deriveLiveAssignmentStatuses(events: readonly TimelineEvent[]): ReadonlyMap<string, LiveAssignmentStatus> {
   const latest = new Map<string, LiveAssignmentStatus>();
   for (const event of events) {
-    if (event.type !== SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT) continue;
-    const assignmentId = typeof event.payload?.assignmentId === 'string' ? event.payload.assignmentId.trim() : '';
-    const status = typeof event.payload?.status === 'string' ? event.payload.status.trim() : '';
-    if (!assignmentId || !status || !Number.isFinite(event.ts)) continue;
-    const previous = latest.get(assignmentId);
-    if (!previous || event.ts >= previous.ts) latest.set(assignmentId, { status, ts: event.ts });
+    const entry = parseLiveAssignmentStatusEvent(event);
+    if (!entry) continue;
+    const previous = latest.get(entry.assignmentId);
+    if (!previous || entry.ts >= previous.ts) {
+      latest.set(entry.assignmentId, { status: entry.status, ts: entry.ts });
+    }
   }
   return latest;
 }
@@ -53,5 +64,6 @@ export function resolveCardAssignmentStatus(input: {
  * re-renders when an announcement actually changes rather than on every event.
  */
 export function liveAssignmentStatusesKey(statuses: ReadonlyMap<string, LiveAssignmentStatus>): string {
+  if (statuses.size === 0) return '[]';
   return JSON.stringify([...statuses].sort(([left], [right]) => left.localeCompare(right)));
 }

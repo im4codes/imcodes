@@ -1,8 +1,13 @@
+import { pickPreferredMainSession } from './keyboard-shortcuts.js';
 import { isWorkerSessionName } from './session-list-merge.js';
+import { classifyServerPresence, SERVER_PRESENCE_STALENESS_MS } from '@shared/tab-sharing.js';
+
+export { SERVER_PRESENCE_STALENESS_MS };
 
 export interface SelectableServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
 }
 
 export interface OnlineServerInfo extends SelectableServerInfo {
@@ -10,6 +15,8 @@ export interface OnlineServerInfo extends SelectableServerInfo {
   lastHeartbeatAt: number | null;
   statusObservedAt?: number | null;
   createdAt?: number;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 export interface NamedSessionInfo {
@@ -28,12 +35,18 @@ export interface AutoEntrySelection {
   sessionName: string | null;
 }
 
+export interface TabOrderPreference {
+  tabOrder?: readonly string[];
+  pinnedTabs?: ReadonlySet<string>;
+}
+
 /** Resolve a remembered tab against the current server's navigable sessions. */
 export function resolveServerSessionSnapshot(
   serverId: string,
   rememberedSession: string | null | undefined,
   candidates: readonly RecentSessionCandidate[],
   fallbackRememberedSession?: string | null,
+  tabPreference?: TabOrderPreference,
 ): string | null {
   const serverCandidates = candidates.filter((candidate) => candidate.serverId === serverId);
   const isNavigable = (candidate: RecentSessionCandidate): boolean => (
@@ -49,14 +62,21 @@ export function resolveServerSessionSnapshot(
   ))) {
     return fallbackRememberedSession;
   }
+  if (tabPreference) {
+    return pickPreferredMainSession(
+      serverCandidates.filter(isNavigable).map((candidate) => ({ name: candidate.sessionName })),
+      tabPreference.tabOrder ?? [],
+      tabPreference.pinnedTabs ?? new Set<string>(),
+    )?.name ?? null;
+  }
   return pickMostRecentMainSession(serverCandidates)?.sessionName ?? null;
 }
 
-export function isServerOnline(server: Pick<OnlineServerInfo, 'status' | 'lastHeartbeatAt'> | null | undefined): boolean {
-  if (!server) return false;
-  if (server.status === 'offline') return false;
-  if (!server.lastHeartbeatAt) return false;
-  return Date.now() - server.lastHeartbeatAt < 60_000;
+export function isServerOnline(
+  server: Pick<OnlineServerInfo, 'status' | 'lastHeartbeatAt'> | null | undefined,
+  now = Date.now(),
+): boolean {
+  return classifyServerPresence(server, now) === 'online';
 }
 
 export function hasSelectedServer(
@@ -74,9 +94,59 @@ export function mergeServerNavigation<T extends SelectableServerInfo>(
   incoming: readonly T[],
   previous: readonly T[],
   activeSharedServerIds: ReadonlySet<string>,
+  options?: { requestStartedAt?: number },
 ): T[] {
-  const ids = new Set(incoming.map((server) => server.id));
-  return [...incoming, ...previous.filter((server) => {
+  const previousMap = new Map(previous.map((server) => [server.id, server]));
+  const mergedIncoming = incoming.map((server) => {
+    const prev = previousMap.get(server.id);
+    if (!prev) return server;
+
+    const prevAny = prev as Record<string, unknown>;
+    const currAny = server as Record<string, unknown>;
+
+    // Explicit offline on incoming takes effect immediately.
+    // If previous was explicitly offline with a local observed timestamp (e.g. from local disconnect),
+    // retain statusObservedAt so subsequent in-flight responses sent before that disconnect cannot resurrect it.
+    if (currAny.status === 'offline') {
+      const prevObservedAt = typeof prevAny.statusObservedAt === 'number' ? prevAny.statusObservedAt : null;
+      if (prevAny.status === 'offline' && prevObservedAt !== null && typeof currAny.statusObservedAt !== 'number') {
+        return {
+          ...server,
+          statusObservedAt: prevObservedAt,
+        };
+      }
+      return server;
+    }
+
+    const prevObservedAt = typeof prevAny.statusObservedAt === 'number' ? prevAny.statusObservedAt : null;
+    const requestStartedAt = options?.requestStartedAt ?? null;
+
+    // If previous was explicitly offline:
+    // If a local offline event happened AFTER this REST request started, the incoming response
+    // was in-flight while the offline event occurred (stale relative to the local event), so preserve offline!
+    // But if the request started AFTER or at the local offline event, the REST response is authoritative
+    // and recovers online with its server heartbeat (even if server pod clock lags behind browser).
+    if (prevAny.status === 'offline') {
+      if (requestStartedAt !== null && prevObservedAt !== null && requestStartedAt < prevObservedAt) {
+        return prev;
+      }
+    }
+
+    // Do not regress fresh live heartbeat with older REST timestamp, unless previous was offline
+    const prevHb = typeof prevAny.lastHeartbeatAt === 'number' ? prevAny.lastHeartbeatAt : null;
+    const currHb = typeof currAny.lastHeartbeatAt === 'number' ? currAny.lastHeartbeatAt : null;
+    if (prevAny.status !== 'offline' && prevHb !== null && (currHb === null || prevHb > currHb)) {
+      return {
+        ...server,
+        lastHeartbeatAt: prevHb,
+      };
+    }
+
+    return server;
+  });
+
+  const ids = new Set(mergedIncoming.map((server) => server.id));
+  return [...mergedIncoming, ...previous.filter((server) => {
     if (ids.has(server.id) || !activeSharedServerIds.has(server.id)) return false;
     ids.add(server.id);
     return true;

@@ -1,10 +1,13 @@
+import { ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
 import { TASK_PAIR_DECISION_MSG } from '../../../shared/task-pair-decision.js';
 import { TASK_PAIR_SCHEDULING_FIELD } from '../../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_FIELD } from '../../../shared/task-pair-title-access.js';
 import type { Database } from '../db/client.js';
 import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { companionTicketClaims, parseCompanionTicketClaims } from '../security/companion-ws.js';
 import { evaluateP2pSendTargetScope } from '../share/p2p-send-scope.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
+import { TRANSPORT_SESSION_AGENT_TYPES } from '../../../shared/agent-types.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD, SHARE_PROCESS_INPUT_COMMANDS } from '../../../shared/shared-machine-authority.js';
 import { TRANSPORT_MSG } from '../../../shared/transport-events.js';
 import { FS_TRANSPORT_MSG } from '../../../shared/fs-transport-messages.js';
@@ -12,6 +15,7 @@ import { P2P_WORKFLOW_MSG } from '../../../shared/p2p-workflow-messages.js';
 import { P2P_CONFIG_MSG } from '../../../shared/p2p-config-events.js';
 import { isP2pSavedConfig, sanitizeP2pSavedConfig } from '../../../shared/p2p-modes.js';
 import { collectRoutedSessionNames } from '../../../shared/p2p-routing-fields.js';
+import { isIncognitoSession } from '../../../shared/session-incognito-types.js';
 import {
   SHARE_BROWSER_COMMANDS,
   isSharedServerParticipant,
@@ -40,7 +44,8 @@ import { TRANSPORT_QUEUE_COMMANDS } from '../../../shared/transport-queue-types.
 import { OPENSPEC_AUTO_DELIVER_MSG } from '../../../shared/openspec-auto-deliver-constants.js';
 import { CC_PRESET_MSG } from '../../../shared/cc-presets.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
-import { SESSION_GROUP_CLONE_MSG } from '../../../shared/session-group-clone.js';
+import { SESSION_GROUP_CLONE_MSG, mainSessionNameForProjectSlug } from '../../../shared/session-group-clone.js';
+import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import {
   projectSharedSessionSupervisionMode,
   SUPERVISION_MODE_PROJECTION_KEY,
@@ -143,18 +148,31 @@ export const SHARE_REASONS = {
   COMMENT_INVALID: 'share-comment-invalid',
 } as const satisfies Record<string, ShareReason>;
 
-const SHARE_MODEL_CATALOG_AGENT_TYPES = new Set([
-  'claude-code-sdk',
-  'copilot-sdk',
-  'cursor-headless',
-  'codex-sdk',
-  'opencode-sdk',
-  'grok-sdk',
-  'kimi-sdk',
-  'deepseek-harness',
-  'pi',
-  'qwen',
+export type ShareSubSessionRecordLookup = {
+  /** True when live bridge state or persistent DB already knows a sub-session with this ID/name. */
+  exists: boolean;
+  /** Authoritative parentSession from live runtime state or DB (null when absent/unconfirmable). */
+  parentSession: string | null;
+  /** True when this sub-session is already tracked as incognito on the server. */
+  incognito?: boolean;
+  /** True when DB lookup failed so ownership could not be verified. */
+  lookupFailed?: boolean;
+};
+
+export type ShareLifecycleTargetContext = {
+  subSessionRecord?: ShareSubSessionRecordLookup;
+  parentIncognito?: boolean;
+  targetIncognito?: boolean;
+};
+
+export const SHARE_LIFECYCLE_ACTOR_COMMANDS: ReadonlySet<string> = new Set([
+  'session.start',
+  'session.restart',
+  'subsession.start',
+  'subsession.restart',
 ]);
+
+const SHARE_MODEL_CATALOG_AGENT_TYPES: ReadonlySet<string> = new Set(TRANSPORT_SESSION_AGENT_TYPES);
 
 const SHARE_PRESET_MODEL_CATALOG_AGENT_TYPES = new Set([
   'claude-code-sdk',
@@ -188,6 +206,7 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_CONTROL, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.STOP, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_CONTROL, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: 'session.send', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'participant-send' } },
+  { bridgeCommand: ASK_ANSWER_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },
   { bridgeCommand: SESSION_GROUP_CLONE_MSG.START, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_GROUP_CLONE, policy: { kind: 'server-participant-action' } },
   { bridgeCommand: SESSION_GROUP_CLONE_MSG.CANCEL, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_GROUP_CLONE, policy: { kind: 'server-participant-action' } },
   { bridgeCommand: 'subsession.set_model', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_MODEL_SWITCH, policy: { kind: 'participant-model-switch' } },
@@ -202,6 +221,7 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: DAEMON_COMMAND_TYPES.SESSION_CANCEL, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_CANCEL, policy: { kind: 'participant-cancel' } },
   { bridgeCommand: SESSION_IDENTITY_WS.RESOLVE_QUERY, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: DAEMON_COMMAND_TYPES.SESSION_IDENTITY_REFRESH, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, policy: { kind: 'participant-covered-action' } },
+  { bridgeCommand: 'get_sessions', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_LIST, policy: { kind: 'allow-covered-read', requireTarget: false } },
   { bridgeCommand: 'discussion.comment', sharedCommand: SHARE_BROWSER_COMMANDS.DISCUSSION_COMMENT, policy: { kind: 'allow-covered-read', requireTarget: false } },
   { bridgeCommand: 'fs.ls', sharedCommand: SHARE_BROWSER_COMMANDS.FILE_BROWSE, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: 'fs.read', sharedCommand: SHARE_BROWSER_COMMANDS.FILE_READ, policy: { kind: 'allow-covered-read', requireTarget: true } },
@@ -258,7 +278,6 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: REPO_MSG.PR_DETAIL, sharedCommand: SHARE_BROWSER_COMMANDS.REPO_SEARCH, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: REPO_MSG.ISSUE_DETAIL, sharedCommand: SHARE_BROWSER_COMMANDS.REPO_SEARCH, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: 'memory.skill.query', sharedCommand: SHARE_BROWSER_COMMANDS.MEMORY_QUERY, policy: { kind: 'participant-covered-action' } },
-  { bridgeCommand: 'cron.create', sharedCommand: SHARE_BROWSER_COMMANDS.CRON_MUTATE, policy: { kind: 'participant-covered-action' } },
 ];
 
 function assertShareCommandInventoryEntry(entry: ShareBridgeCommandInventoryEntry): void {
@@ -348,6 +367,7 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   }],
   ['terminal.diff', { target: terminalDiffTarget }],
   ['terminal_update', { target: terminalUpdateTarget }],
+  ['terminal.raw_replay', { target: sessionNameFieldTarget }],
   ['terminal.stream_reset', { target: sessionFieldTarget }],
   ['session.event', { target: sessionFieldTarget }],
   ['session_event', { target: sessionFieldTarget }],
@@ -592,12 +612,218 @@ function stampNonServerShareFsMessage(
   };
 }
 
+function stripClientShareAuthorityFields(msg: Record<string, unknown>): Record<string, unknown> {
+  const {
+    sharedActor: _clientActor,
+    [SHARED_MACHINE_AUTHORITY_FIELD]: _clientAuthority,
+    ...rest
+  } = msg;
+  void _clientActor;
+  void _clientAuthority;
+  return rest;
+}
+
+function parseOptionalCanonicalField(
+  msg: Record<string, unknown>,
+  key: string,
+): { ok: true; value: string | null } | { ok: false } {
+  const raw = msg[key];
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: raw.length === 0, value: null };
+  if (trimmed !== raw) return { ok: false };
+  return { ok: true, value: raw };
+}
+
+function lifecycleActionId(msg: Record<string, unknown>, now: number): string {
+  if (typeof msg.actionId === 'string' && msg.actionId.trim()) return msg.actionId.trim();
+  if (typeof msg.commandId === 'string' && msg.commandId.trim()) return msg.commandId.trim();
+  return `share-action-${now}`;
+}
+
+function stripLifecycleRoutingFields(msg: Record<string, unknown>): Record<string, unknown> {
+  const base = stripClientShareAuthorityFields(msg);
+  delete base.sessionName;
+  delete base.session;
+  delete base.sessionId;
+  delete base.parentSession;
+  delete base.project;
+  delete base.id;
+  return base;
+}
+
+function evaluateShareLifecycleCommand(
+  input: {
+    msg: Record<string, unknown>;
+    state: ShareScopedSocketState;
+    now: number;
+    lifecycleContext?: ShareLifecycleTargetContext;
+  },
+  serverParticipant: boolean,
+): ShareCommandDecision {
+  const type = typeof input.msg.type === 'string' ? input.msg.type : '';
+  const deny = (): ShareCommandDecision => ({ allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED });
+  const stamped = (fields: Record<string, unknown>): ShareCommandDecision => {
+    const base = stripLifecycleRoutingFields(input.msg);
+    return {
+      allowed: true,
+      stampedMessage: {
+        ...base,
+        ...fields,
+        sharedActor: buildSharedActorEnvelope(input.state, lifecycleActionId(input.msg, input.now), input.now),
+      },
+    };
+  };
+
+  if (type === 'session.start') {
+    const project = parseOptionalCanonicalField(input.msg, 'project');
+    const sessionName = parseOptionalCanonicalField(input.msg, 'sessionName');
+    const session = parseOptionalCanonicalField(input.msg, 'session');
+    const sessionId = parseOptionalCanonicalField(input.msg, 'sessionId');
+    const parentSession = parseOptionalCanonicalField(input.msg, 'parentSession');
+    if (!project.ok || !project.value || !sessionName.ok || !session.ok || !sessionId.ok || !parentSession.ok) {
+      return deny();
+    }
+    if (input.lifecycleContext?.targetIncognito) return deny();
+    const canonicalSession = mainSessionNameForProjectSlug(sanitizeProjectName(project.value));
+    for (const alias of [sessionName.value, session.value, sessionId.value, parentSession.value]) {
+      if (alias !== null && alias !== canonicalSession) return deny();
+    }
+    if (!shareStateCoversSession(input.state, canonicalSession)) return deny();
+    return stamped({ project: project.value });
+  }
+
+  if (type === 'session.restart') {
+    const sessionName = parseOptionalCanonicalField(input.msg, 'sessionName');
+    const project = parseOptionalCanonicalField(input.msg, 'project');
+    const session = parseOptionalCanonicalField(input.msg, 'session');
+    const sessionId = parseOptionalCanonicalField(input.msg, 'sessionId');
+    const parentSession = parseOptionalCanonicalField(input.msg, 'parentSession');
+    if (!sessionName.ok || !project.ok || !session.ok || !sessionId.ok || !parentSession.ok) {
+      return deny();
+    }
+    const subRecord = input.lifecycleContext?.subSessionRecord;
+    if (subRecord?.lookupFailed || subRecord?.incognito || input.lifecycleContext?.targetIncognito) return deny();
+
+    if (sessionName.value !== null) {
+      const targetSession = sessionName.value;
+      if (session.value !== null && session.value !== targetSession) return deny();
+      if (sessionId.value !== null && sessionId.value !== targetSession) return deny();
+      if (project.value !== null) {
+        const slug = sanitizeProjectName(project.value);
+        if (targetSession !== mainSessionNameForProjectSlug(slug) && !targetSession.startsWith(`deck_${slug}_`)) {
+          return deny();
+        }
+      }
+      if (parentSession.value !== null) {
+        if (parseSubSessionName(targetSession)) {
+          if (!subRecord?.exists || !subRecord.parentSession || parentSession.value !== subRecord.parentSession) {
+            return deny();
+          }
+        } else if (parentSession.value !== targetSession) {
+          return deny();
+        }
+      }
+      if (!shareStateCoversSession(input.state, targetSession)) return deny();
+      return stamped({ sessionName: targetSession });
+    }
+
+    // Whole-project restart (`cmd.project` without `cmd.sessionName`) remains whole-server-participant only.
+    if (!serverParticipant || !project.value) return deny();
+    if (session.value !== null || sessionId.value !== null || parentSession.value !== null) return deny();
+    return stamped({ project: project.value });
+  }
+
+  if (type === 'subsession.restart') {
+    const sessionName = parseOptionalCanonicalField(input.msg, 'sessionName');
+    const rawId = parseOptionalCanonicalField(input.msg, 'id');
+    const session = parseOptionalCanonicalField(input.msg, 'session');
+    const sessionId = parseOptionalCanonicalField(input.msg, 'sessionId');
+    const parentSession = parseOptionalCanonicalField(input.msg, 'parentSession');
+    if (!sessionName.ok || !sessionName.value || !rawId.ok || !session.ok || !sessionId.ok || !parentSession.ok) {
+      return deny();
+    }
+    const targetSession = sessionName.value;
+    if (rawId.value !== null && (rawId.value.startsWith('deck_sub_') || `deck_sub_${rawId.value}` !== targetSession)) {
+      return deny();
+    }
+    if (session.value !== null && session.value !== targetSession) return deny();
+    if (sessionId.value !== null && sessionId.value !== targetSession) return deny();
+
+    const subRecord = input.lifecycleContext?.subSessionRecord;
+    if (subRecord?.lookupFailed || subRecord?.incognito || input.lifecycleContext?.targetIncognito) return deny();
+
+    if (parseSubSessionName(targetSession)) {
+      if (subRecord?.exists) {
+        if (!subRecord.parentSession) {
+          if (parentSession.value !== null || (!serverParticipant && !shareTargetCoversSession(input.state.target, targetSession))) {
+            return deny();
+          }
+        } else {
+          if (parentSession.value !== null && parentSession.value !== subRecord.parentSession) return deny();
+          if (!serverParticipant && !shareTargetCoversSession(input.state.target, targetSession)
+            && !shareStateCoversSession(input.state, subRecord.parentSession)) {
+            return deny();
+          }
+        }
+      } else if (parentSession.value !== null && !shareStateCoversSession(input.state, parentSession.value)) {
+        return deny();
+      }
+    } else if (parentSession.value !== null && parentSession.value !== targetSession) {
+      return deny();
+    }
+
+    if (!shareStateCoversSession(input.state, targetSession)) return deny();
+    return stamped({ sessionName: targetSession });
+  }
+
+  if (type === 'subsession.start') {
+    const rawId = parseOptionalCanonicalField(input.msg, 'id');
+    const sessionName = parseOptionalCanonicalField(input.msg, 'sessionName');
+    const session = parseOptionalCanonicalField(input.msg, 'session');
+    const sessionId = parseOptionalCanonicalField(input.msg, 'sessionId');
+    const parentSession = parseOptionalCanonicalField(input.msg, 'parentSession');
+    if (!rawId.ok || !rawId.value || rawId.value.startsWith('deck_sub_') || !sessionName.ok || !session.ok || !sessionId.ok || !parentSession.ok) {
+      return deny();
+    }
+    const canonicalSession = `deck_sub_${rawId.value}`;
+    if (sessionName.value !== null && sessionName.value !== canonicalSession) return deny();
+    if (session.value !== null && session.value !== canonicalSession) return deny();
+    if (sessionId.value !== null && sessionId.value !== canonicalSession) return deny();
+
+    const subRecord = input.lifecycleContext?.subSessionRecord;
+    if (!subRecord || subRecord.lookupFailed || subRecord.incognito || input.lifecycleContext?.parentIncognito) {
+      return deny();
+    }
+
+    if (subRecord.exists) {
+      // Existing sub-session: require confirmed parent ownership, consistency with any supplied parentSession,
+      // and share coverage on BOTH the real sub-session target and its authoritative parent.
+      if (!subRecord.parentSession) return deny();
+      if (parentSession.value !== null && parentSession.value !== subRecord.parentSession) return deny();
+      if (!shareStateCoversSession(input.state, canonicalSession)) return deny();
+      if (!shareStateCoversSession(input.state, subRecord.parentSession)) return deny();
+      return stamped({ id: rawId.value, parentSession: subRecord.parentSession });
+    }
+
+    // New sub-session: authorize against a valid, covered parentSession (preserving incognito creation semantics).
+    if (!parentSession.value || !shareStateCoversSession(input.state, parentSession.value)) {
+      return deny();
+    }
+    return stamped({ id: rawId.value, parentSession: parentSession.value });
+  }
+
+  return deny();
+}
+
 export function evaluateShareCommand(input: {
   msg: Record<string, unknown>;
   state: ShareScopedSocketState;
   now: number;
   runtimeType: 'process' | 'transport' | 'unknown';
   activeDispatchId: string | null;
+  lifecycleContext?: ShareLifecycleTargetContext;
 }): ShareCommandDecision {
   const type = typeof input.msg.type === 'string' ? input.msg.type : '';
   const policy = SHARE_SCOPED_COMMAND_POLICY.get(type);
@@ -624,7 +850,7 @@ export function evaluateShareCommand(input: {
     return {
       allowed: true,
       stampedMessage: {
-        ...input.msg,
+        ...stripClientShareAuthorityFields(input.msg),
         sharedActor: buildSharedActorEnvelope(input.state, actionId, input.now),
       },
     };
@@ -639,7 +865,7 @@ export function evaluateShareCommand(input: {
     return {
       allowed: true,
       stampedMessage: {
-        ...input.msg,
+        ...stripClientShareAuthorityFields(input.msg),
         sharedActor: buildSharedActorEnvelope(input.state, actionId, input.now),
       },
     };
@@ -756,6 +982,9 @@ export function evaluateShareCommand(input: {
   }
 
   if (policy.kind === 'participant-covered-action') {
+    if (SHARE_LIFECYCLE_ACTOR_COMMANDS.has(type)) {
+      return evaluateShareLifecycleCommand(input, serverParticipant);
+    }
     if (!(targetlessCoveredForServerParticipant || (sessionName && shareStateCoversSession(input.state, sessionName)))) {
       return { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
     }
@@ -763,15 +992,10 @@ export function evaluateShareCommand(input: {
       // Raw keystrokes drive a process session's agent exactly like a message
       // does, so they carry the same server-stamped actor (the daemon binds the
       // participant context from it) and never a client-supplied one.
-      const {
-        sharedActor: _clientActor,
-        [SHARED_MACHINE_AUTHORITY_FIELD]: _clientAuthority,
-        ...rest
-      } = input.msg;
       return {
         allowed: true,
         stampedMessage: {
-          ...rest,
+          ...stripClientShareAuthorityFields(input.msg),
           sharedActor: buildSharedActorEnvelope(input.state, `share-input-${input.state.userId}`, input.now),
         },
       };
@@ -925,7 +1149,7 @@ export function evaluateShareCommand(input: {
     return {
       allowed: true,
       stampedMessage: {
-        ...input.msg,
+        ...stripClientShareAuthorityFields(input.msg),
         sharedActor: buildSharedActorEnvelope(input.state, actionId, input.now),
       },
     };
@@ -1049,6 +1273,8 @@ export function parseShareWsTicketClaims(payload: Record<string, unknown> | null
   if (payload.serverId !== serverId || typeof payload.sub !== 'string' || typeof payload.jti !== 'string') return null;
   if (typeof payload.expiresAt !== 'number' || !Number.isFinite(payload.expiresAt)) return null;
   if (typeof payload.issuedAt !== 'number' || !Number.isFinite(payload.issuedAt)) return null;
+  const companion = parseCompanionTicketClaims(payload, payload.sub);
+  if (companion.kind === 'invalid') return null;
   const target = normalizeShareTarget(payload.target, serverId);
   const snapshot = normalizeSnapshot(payload.snapshot, serverId);
   if (!target || !snapshot || shareTargetKey(target) !== shareTargetKey(snapshot.target)) return null;
@@ -1061,6 +1287,8 @@ export function parseShareWsTicketClaims(payload: Record<string, unknown> | null
     snapshot,
     issuedAt: payload.issuedAt,
     expiresAt: payload.expiresAt,
+    ...(typeof payload.sva === 'number' && Number.isFinite(payload.sva) ? { sva: payload.sva } : {}),
+    ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
 }
 
@@ -1346,7 +1574,15 @@ function redactSessionRow(row: Record<string, unknown>, includeParticipantFields
   if (includeParticipantFields && Object.prototype.hasOwnProperty.call(row, 'activeDispatchId')) {
     redacted.activeDispatchId = row.activeDispatchId;
   }
-  if (includeParticipantFields) Object.assign(redacted, projectParticipantSessionTelemetry(row));
+  if (includeParticipantFields) {
+    Object.assign(redacted, projectParticipantSessionTelemetry(row));
+    if (typeof row.taskPairEngineState === 'string') {
+      redacted.taskPairEngineState = row.taskPairEngineState;
+    }
+    if (typeof row.taskPairEngineEnvDisabled === 'boolean') {
+      redacted.taskPairEngineEnvDisabled = row.taskPairEngineEnvDisabled;
+    }
+  }
   const supervisionMode = projectSharedSessionSupervisionMode(row.transportConfig);
   if (supervisionMode) redacted[SUPERVISION_MODE_PROJECTION_KEY] = supervisionMode;
   return redacted;
@@ -1378,7 +1614,7 @@ function redactSubsessionCreated(
   msg: Record<string, unknown>,
   state: ShareScopedSocketState,
 ): Record<string, unknown> | null {
-  if (isExecutionClonePayload(msg)) return null;
+  if (isExecutionClonePayload(msg) || isIncognitoSession(msg)) return null;
   if (state.target.kind !== 'server') {
     const parentSession = typeof msg.parentSession === 'string' ? msg.parentSession.trim() : '';
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -1403,6 +1639,7 @@ function redactSubsessionRemoved(
   msg: Record<string, unknown>,
   state: ShareScopedSocketState,
 ): Record<string, unknown> | null {
+  if (isIncognitoSession(msg)) return null;
   if (state.target.kind !== 'server') {
     const parentSession = typeof msg.parentSession === 'string' ? msg.parentSession.trim() : '';
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -1423,6 +1660,7 @@ function redactSessionList(msg: Record<string, unknown>, state: ShareScopedSocke
   const sessions = rows
     .filter((item) => {
       if (!item || typeof item !== 'object') return false;
+      if (isIncognitoSession(item)) return false;
       if (serverScoped) return true;
       const name = (item as Record<string, unknown>).name;
       return typeof name === 'string' && shareStateCoversSession(state, name);

@@ -48,6 +48,7 @@ import { execFileOffMain } from '../util/exec-helper.js';
 import { fetchAndVerifyControlledNodeArtifactWithOriginFallback } from '../util/external-artifact-fetch.js';
 import { imcodesStateDir, imcodesStateDirForHome, IMCODES_HOME_ENV } from '../util/imcodes-state-dir.js';
 import { renderSystemdExecStart } from '../util/launch-target.js';
+import { selectManagedMacosLaunchAgent } from '../util/macos-launch-agent.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
 import { imcodesHomeHash } from '../util/windows-daemon-lock.js';
 import { windowsTaskName } from '../util/windows-daemon-watchdog.mjs';
@@ -228,7 +229,22 @@ export interface DaemonRuntimeUpgradeOptions {
   restartService?: (ctx: DaemonRuntimeRestartContext) => Promise<void> | void;
   /** Custom detached runner spawner (used in daemon-handler integration & tests). */
   spawnDetachedRunner?: (scriptPath: string, args: string[], scriptDir: string) => void;
+  /** Synchronous final gate checked immediately before launching the detached switch runner. */
+  canHandoff?: () => boolean;
+  /** Async final commit hook (after download/staging, right before lock handoff & spawn). */
+  beforeDetachedHandoff?: () => Promise<{ ok: true } | { ok: false; reason: string; detail?: string }>
+    | { ok: true }
+    | { ok: false; reason: string; detail?: string };
+  /** Called ONLY when detached handoff definitively aborts before any runner is spawned. */
+  onDetachedHandoffAborted?: () => void;
   now?: () => number;
+}
+
+export class DaemonRuntimeHandoffDeferredError extends Error {
+  constructor(message = 'Daemon runtime upgrade deferred before handoff: remote desktop session active') {
+    super(message);
+    this.name = 'DaemonRuntimeHandoffDeferredError';
+  }
 }
 
 export type HandoffFailureUncertainty = 'definite_refusal' | 'uncertain' | 'claimed';
@@ -282,7 +298,9 @@ export type DaemonRuntimeUpgradeResult =
       writableRootKind: WritableRuntimeRootKind;
       rolledBack: false;
       detachedScriptDir?: string;
+      detachedResultFile?: string;
       detachedIsolationMode?: SwitchRunnerIsolationMode;
+      runnerId?: string;
     }
   | {
       status: 'handoff_uncertain';
@@ -324,7 +342,10 @@ export type DaemonRuntimeUpgradeResult =
         | 'dev_symlink_exempt'
         | 'downgrade_refused'
         | 'isolated_handoff_unavailable'
+        | 'master_compaction_active'
+        | 'native_quiesce_failed'
         | 'no_writable_runtime_root'
+        | 'session_busy'
         | 'version_mismatch';
       message: string;
     }
@@ -1070,6 +1091,7 @@ function buildServiceLaunchConfig(input: {
   systemdUnitPath?: string;
   systemdUnitName?: string;
   launchAgentPath?: string;
+  launchAgentIsolationPath?: string;
   windowsTask?: string;
   vbsPath?: string;
   launchTargetSpec: ServiceLaunchTargetSpec;
@@ -1105,27 +1127,26 @@ function buildServiceLaunchConfig(input: {
   }
 
   if (input.platform === 'darwin') {
-    const svcPaths = resolvePosixDaemonServicePaths({
-      ...input.env,
-      HOME: input.homeDir,
-      IMCODES_HOME: input.stateDir,
-    });
+    const svcPaths = resolvePosixDaemonServicePaths({ ...input.env, HOME: input.homeDir, IMCODES_HOME: input.stateDir });
     const launchAgentsDir = join(input.homeDir, 'Library', 'LaunchAgents');
-    const primaryPlist = join(launchAgentsDir, `${svcPaths.launchAgentLabel}.plist`);
-    const legacyPlist = join(launchAgentsDir, 'cc.imcodes.daemon.plist');
-    const launchAgentPath =
-      !svcPaths.scoped && !existsSync(primaryPlist) && existsSync(legacyPlist)
-        ? legacyPlist
-        : primaryPlist;
+    const primary = join(launchAgentsDir, svcPaths.launchAgentLabel + '.plist');
+    const legacy = join(launchAgentsDir, 'cc.imcodes.daemon.plist');
+    // A possible launchd-managed parent still requires isolated handoff even
+    // when ownership of the config cannot be established. This hint never
+    // grants permission to edit/restart that plist.
+    const launchAgentIsolationPath = existsSync(primary) ? primary
+      : !svcPaths.scoped && existsSync(legacy) ? legacy : undefined;
+    const launchAgentPath = selectManagedMacosLaunchAgent({ home: input.homeDir, stateDir: input.stateDir });
     return {
       targetNodePath,
       targetEntryPath,
       launchAgentPath,
-      launchTargetSpec: {
+      launchAgentIsolationPath,
+      launchTargetSpec: launchAgentPath ? {
         kind: 'launchd',
         filePath: launchAgentPath,
         programArguments: [targetNodePath, targetEntryPath, 'start', '--foreground'],
-      },
+      } : { kind: 'none' },
     };
   }
 
@@ -1543,6 +1564,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   windowsTaskUserId?: string;
   hostExecutor?: SwitchRunnerHostExecutor;
   spawnRunner?: (scriptPath: string, args: string[], scriptDir: string) => void;
+  canHandoff?: () => boolean;
 }): Promise<{
   scriptDir: string;
   scriptPath: string;
@@ -1600,7 +1622,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
         restartCommand: input.restartCommand,
         systemdUnitPath: launchCfg.systemdUnitPath,
         systemdUnitName: launchCfg.systemdUnitName,
-        launchAgentPath: launchCfg.launchAgentPath,
+        launchAgentPath: launchCfg.launchAgentIsolationPath ?? launchCfg.launchAgentPath,
         requireIsolatedHost: input.requireIsolatedHost,
       });
 
@@ -1709,7 +1731,14 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   ].join('\n');
   writeFileSync(scriptPath, runnerSource, { mode: 0o700 });
 
+  const assertCanHandoff = (): void => {
+    if (input.canHandoff && !input.canHandoff()) {
+      throw new DaemonRuntimeHandoffDeferredError();
+    }
+  };
+
   if (input.spawnRunner) {
+    assertCanHandoff();
     input.spawnRunner(scriptPath, [configPath], scriptDir);
     return { scriptDir, scriptPath, logFile, resultFile, decisionFile, runnerId: nonce, isolationMode: 'custom' };
   }
@@ -1723,6 +1752,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
       configPath,
       envOverrides,
     });
+    assertCanHandoff();
     try {
       await runHost('systemd-run', args, { timeoutMs: 15_000, env });
       return { scriptDir, scriptPath, logFile, resultFile, decisionFile, runnerId: nonce, isolationMode };
@@ -1742,6 +1772,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   }
 
   if (isolationMode === 'win32_schtasks' && transientWindowsTask && transientTaskXmlPath && schtasksExe) {
+    assertCanHandoff();
     try {
       await runHost(schtasksExe, ['/Create', '/TN', transientWindowsTask, '/XML', transientTaskXmlPath, '/F'], {
         timeoutMs: 15_000,
@@ -1764,6 +1795,18 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
           try { unlinkSync(transientTaskXmlPath!); } catch {}
         },
       });
+    }
+    if (input.canHandoff && !input.canHandoff()) {
+      try {
+        await runHost(schtasksExe, ['/Delete', '/TN', transientWindowsTask, '/F'], {
+          timeoutMs: 10_000,
+          env,
+        });
+      } catch {
+        // best-effort cleanup of unstarted task
+      }
+      try { unlinkSync(transientTaskXmlPath); } catch {}
+      throw new DaemonRuntimeHandoffDeferredError();
     }
     try {
       await runHost(schtasksExe, ['/Run', '/TN', transientWindowsTask], {
@@ -1798,6 +1841,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   }
 
   if (isolationMode === 'darwin_launchd' && transientLaunchAgentDomain && transientLaunchAgentLabel && transientLaunchAgentPlist) {
+    assertCanHandoff();
     try {
       await runHost('launchctl', ['bootstrap', transientLaunchAgentDomain, transientLaunchAgentPlist], {
         timeoutMs: 15_000,
@@ -1830,6 +1874,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
     }
   }
 
+  assertCanHandoff();
   const child = spawn(nodeExe, [scriptPath, configPath], {
     detached: true,
     stdio: 'ignore',
@@ -2225,6 +2270,35 @@ export async function upgradeBundledDaemonRuntime(
     const keepTargets = [releaseDir, prevTargetForHandoff].filter((v): v is string => Boolean(v));
 
     if (options.detachedHandoff) {
+      if (options.canHandoff && !options.canHandoff()) {
+        if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+          rmSync(releaseDir, { recursive: true, force: true });
+        }
+        return {
+          status: 'blocked',
+          reason: 'session_busy',
+          message: 'Daemon runtime upgrade deferred before handoff: remote desktop session active',
+        };
+      }
+      if (options.beforeDetachedHandoff) {
+        const preparedHandoff = await options.beforeDetachedHandoff();
+        if (!preparedHandoff.ok) {
+          if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+            rmSync(releaseDir, { recursive: true, force: true });
+          }
+          const blockedReason = (
+            preparedHandoff.reason === 'master_compaction_active'
+            || preparedHandoff.reason === 'native_quiesce_failed'
+          )
+            ? preparedHandoff.reason
+            : 'session_busy';
+          return {
+            status: 'blocked',
+            reason: blockedReason,
+            message: preparedHandoff.detail ?? `Daemon runtime upgrade deferred before handoff (${blockedReason})`,
+          };
+        }
+      }
       const fallbackLayout = prevTargetForHandoff ?? inspection.activeLayout ?? writableResolution.activeRoot;
       const layoutNodeCandidate = join(
         resolve(fallbackLayout),
@@ -2272,6 +2346,7 @@ export async function upgradeBundledDaemonRuntime(
           requireIsolatedHost: options.requireIsolatedHost,
           hostExecutor: options.switchRunnerHostExecutor,
           spawnRunner: options.spawnDetachedRunner,
+          canHandoff: options.canHandoff,
         });
         lockHandedOff = true;
         return {
@@ -2285,9 +2360,24 @@ export async function upgradeBundledDaemonRuntime(
           writableRootKind: writableResolution.writableRootKind,
           rolledBack: false,
           detachedScriptDir: launched.scriptDir,
+          detachedResultFile: launched.resultFile,
           detachedIsolationMode: launched.isolationMode,
+          runnerId: launched.runnerId,
         };
       } catch (handoffErr) {
+        if (handoffErr instanceof DaemonRuntimeHandoffDeferredError) {
+          lockHandedOff = false;
+          options.onDetachedHandoffAborted?.();
+          try { rmSync(detachedScriptDir, { recursive: true, force: true }); } catch {}
+          if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+            rmSync(releaseDir, { recursive: true, force: true });
+          }
+          return {
+            status: 'blocked',
+            reason: 'session_busy',
+            message: handoffErr.message,
+          };
+        }
         if (handoffErr instanceof DaemonRuntimeIsolatedHandoffError) {
           const decisionRec = readHandoffDecisionRecord(handoffErr.decisionFile);
           const ownerRec = readRuntimeUpgradeLockOwner(stateDir);
@@ -2323,6 +2413,7 @@ export async function upgradeBundledDaemonRuntime(
           }
 
           lockHandedOff = false;
+          options.onDetachedHandoffAborted?.();
           if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
             rmSync(releaseDir, { recursive: true, force: true });
           }
@@ -2340,6 +2431,9 @@ export async function upgradeBundledDaemonRuntime(
           || existsSync(resultFile)
           || (ownerRec && ownerRec.ownerToken === lockHandle.ownerToken && ownerRec.holder === 'detached_runner'),
         );
+        if (!lockHandedOff) {
+          options.onDetachedHandoffAborted?.();
+        }
         throw handoffErr;
       }
     }

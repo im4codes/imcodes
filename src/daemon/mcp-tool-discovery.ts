@@ -1,7 +1,14 @@
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { normalizeObjectSchema, safeParseAsync } from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+  type CallToolResult,
+} from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   MCP_TOOL_DISCOVERY_LIMITS,
@@ -13,21 +20,50 @@ import {
   MCP_TOOL_DISCOVERY_STATUS,
   MCP_TOOL_CATALOG_MODES,
   type McpToolCatalogMode,
+  type McpToolGroupDefinition,
   isDefaultActiveMcpTool,
 } from '../../shared/mcp-tool-discovery.js';
 import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
+import type { RemoteMcpExtensionCatalogResponse, RemoteMcpToolDescriptor } from '../../shared/mcp-extensions.js';
+import {
+  createCrossProcessAclTracker,
+  type RemoteMcpExtensionInvokeBinding,
+  type RemoteMcpExtensionListOutcome,
+  type RemoteMcpExtensionsClient,
+} from './mcp-extensions-client.js';
 import logger from '../util/logger.js';
+import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
-export type RegisteredMcpToolCatalog = ReadonlyMap<string, RegisteredTool>;
+const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
+
+interface RegisteredRemoteEntry {
+  readonly tool: RegisteredTool;
+  readonly name: string;
+  readonly fingerprint: string;
+  readonly binding?: RemoteMcpExtensionInvokeBinding;
+  readonly actorKey: string;
+}
+
+interface LockedRemoteInvocation {
+  readonly tool: RegisteredTool;
+  readonly entry: RegisteredRemoteEntry;
+  readonly selectionGeneration: number;
+  readonly selectionSeq: number;
+  readonly actorKey: string;
+}
+
+export type RegisteredMcpToolCatalog = Map<string, RegisteredTool>;
+
+const EMPTY_OBJECT_JSON_SCHEMA = { type: 'object', properties: {} } as const;
 
 const searchInput = z.strictObject({
   query: z.string().trim().min(1).max(MCP_TOOL_DISCOVERY_LIMITS.QUERY_CHARS)
-    .describe('Exact tool name, task phrase, or group:<id>.'),
+    .describe('Tool name, phrase, or group:<id>.'),
   activate: z.boolean().optional()
-    .describe('Legacy name; defaults true and publishes a bounded schema view without changing service activation.'),
+    .describe('Publish schema view (default true).'),
   // Kept as one compact map so the always-visible bootstrap schema remains
   // inside its hard byte budget. Runtime validation below still requires the
   // exact { name, arguments } shape before invoking an authoritative handler.
@@ -52,61 +88,22 @@ function discoveryError(error: string) {
   return { structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: true };
 }
 
-async function invokeFallbackTool(
-  tool: RegisteredTool,
-  argumentsValue: Record<string, unknown>,
-  extra: unknown,
-): Promise<CallToolResult> {
-  if (!tool.enabled || typeof tool.handler !== 'function') {
-    return discoveryError('fallback tool is not callable');
+function normalizeRemoteListOutcome(
+  raw: RemoteMcpExtensionListOutcome | RemoteMcpExtensionCatalogResponse | null,
+): RemoteMcpExtensionCatalogResponse | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if ('status' in raw) {
+    if (raw.status !== 'ok' || !raw.catalog || !Array.isArray(raw.catalog.tools)) return null;
+    return {
+      groups: Array.isArray(raw.catalog.groups) ? raw.catalog.groups : [],
+      tools: raw.catalog.tools,
+    };
   }
-
-  let result: CallToolResult;
-  if (tool.inputSchema) {
-    const schema = normalizeObjectSchema(tool.inputSchema) ?? tool.inputSchema;
-    const parsed = await safeParseAsync(schema, argumentsValue);
-    if (!parsed.success) {
-      return discoveryError('fallback tool arguments failed validation');
-    }
-    result = await (tool.handler as CallableRegisteredTool)(parsed.data, extra);
-  } else {
-    if (Object.keys(argumentsValue).length > 0) {
-      return discoveryError('fallback tool arguments failed validation');
-    }
-    result = await (tool.handler as ZeroArgumentRegisteredTool)(extra);
-  }
-
-  // Direct fallback must preserve the same output-schema boundary as the
-  // SDK's ordinary tools/call route. Error results intentionally skip output
-  // validation, exactly as the SDK does; successful typed tools must provide
-  // schema-valid structuredContent before anything reaches the model.
-  if (tool.outputSchema && !result.isError) {
-    if (!result.structuredContent) {
-      return discoveryError('fallback tool output failed validation');
-    }
-    const schema = normalizeObjectSchema(tool.outputSchema) ?? tool.outputSchema;
-    const parsed = await safeParseAsync(schema, result.structuredContent);
-    if (!parsed.success) {
-      return discoveryError('fallback tool output failed validation');
-    }
-  }
-  return result;
-}
-
-function compactDescription(value: string | undefined): string {
-  if (!value) return '';
-  const singleLine = value.replace(/\s+/g, ' ').trim();
-  return singleLine.length <= 180 ? singleLine : `${singleLine.slice(0, 177)}...`;
-}
-
-function registeredInputSchema(tool: RegisteredTool): Record<string, unknown> {
-  if (!tool.inputSchema) {
-    return { type: 'object', properties: {}, additionalProperties: false };
-  }
-  const schema = normalizeObjectSchema(tool.inputSchema);
-  return schema
-    ? toJsonSchemaCompat(schema, { target: 'draft-2020-12', pipeStrategy: 'input' })
-    : { type: 'object', properties: {}, additionalProperties: false };
+  if (!Array.isArray(raw.tools)) return null;
+  return {
+    groups: Array.isArray(raw.groups) ? raw.groups : [],
+    tools: raw.tools,
+  };
 }
 
 function matchScore(query: string, name: string, description: string): number {
@@ -132,28 +129,300 @@ function normalizeGroupAlias(value: string): string {
   return value.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
 }
 
+function compactDescription(value: string | undefined): string {
+  if (!value) return '';
+  const singleLine = value.replace(/\s+/g, ' ').trim();
+  return singleLine.length <= 180 ? singleLine : `${singleLine.slice(0, 177)}...`;
+}
+
+function registeredInputSchema(
+  tool: RegisteredTool,
+  overrideJsonSchema?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (overrideJsonSchema) {
+    return overrideJsonSchema;
+  }
+  if (!tool.inputSchema) {
+    return { type: 'object', properties: {}, additionalProperties: false };
+  }
+  const schema = normalizeObjectSchema(tool.inputSchema);
+  return schema
+    ? toJsonSchemaCompat(schema, { target: 'draft-2020-12', pipeStrategy: 'input' })
+    : { type: 'object', properties: {}, additionalProperties: false };
+}
+
 /**
  * Keep one tiny bootstrap surface visible while every registered tool remains
  * service-active. RegisteredTool.enabled is used only as this connection's
  * bounded schema-publication switch; it is not capability activation,
- * installation, eligibility, or authority. Discovery republishes
- * tools/list_changed even for an unchanged selection so a host that missed an
- * earlier notification (or rehydrated a connection) can refresh the real
- * callable schemas without exposing the full catalog.
+ * installation, eligibility, or authority.
  */
 export function registerMcpToolDiscovery(
   server: McpServer,
   tools: RegisteredMcpToolCatalog,
-  options: { catalogMode?: McpToolCatalogMode } = {},
+  options: {
+    catalogMode?: McpToolCatalogMode;
+    remoteExtensions?: RemoteMcpExtensionsClient;
+    actorUserId?: string;
+    resolveActorUserId?: () => string | undefined;
+  } = {},
 ): RegisteredTool {
   const staticFullCatalog = options.catalogMode === MCP_TOOL_CATALOG_MODES.STATIC_FULL;
-  // Core schemas stay published so an agent that never calls mcp_tool_search
-  // still works. Long-tail services are already active/registered; only their
-  // per-connection schema publication starts hidden.
-  for (const [name, tool] of tools) tool.enabled = staticFullCatalog || isDefaultActiveMcpTool(name);
-  let catalogGeneration = 1;
+  const builtinToolNames = new Set(tools.keys());
+  const builtinGroupIds = new Set(MCP_TOOL_GROUPS.map((group) => group.id));
+  const remoteTools = new Map<string, RegisteredTool>();
+  const remoteToolFingerprints = new Map<string, string>();
+  const remoteRawSchemas = new Map<string, Record<string, unknown>>();
+  const remoteEntries = new Map<string, RegisteredRemoteEntry>();
+  // Validator per (connection, descriptorFingerprint) using an isolated AJV instance
+  // so identical `$id` values across callers or catalog revisions never shadow constraints.
+  const remoteValidators = new Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>();
 
-  return server.registerTool(MCP_TOOL_DISCOVERY_NAME, {
+  const resolveAclSelector = () => {
+    const actor = options.remoteExtensions?.getEffectiveActorUserId?.()?.trim()
+      || options.resolveActorUserId?.()?.trim()
+      || options.actorUserId?.trim();
+    return actor ? { actorUserId: actor } : undefined;
+  };
+
+  for (const [name, tool] of tools) tool.enabled = staticFullCatalog || isDefaultActiveMcpTool(name);
+
+  let catalogGeneration = 1;
+  let publicationSeq = 0;
+  let remoteSelectionGeneration = 0;
+  let latestSelectionSeq = 0;
+  let latestCatalogSeq = 0;
+  let aclGeneration = 0;
+  let lastObservedActorKey = resolveAclSelector()?.actorUserId ?? '';
+  const latestRemoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
+  const latestRemoteGroupsById = new Map<string, { id: string; summary: string; aliases: string[]; tools: string[] }>();
+
+  const registeredToolsRecord = (): Record<string, RegisteredTool> | undefined => (
+    (server as unknown as { _registeredTools?: Record<string, RegisteredTool> })._registeredTools
+  );
+
+  const removeRemoteToolRegistration = (existingName: string, existingTool: RegisteredTool): boolean => {
+    const wasEnabled = existingTool.enabled === true;
+    existingTool.enabled = false;
+    const registeredMap = registeredToolsRecord();
+    if (registeredMap && typeof registeredMap === 'object') {
+      delete registeredMap[existingName];
+    } else {
+      existingTool.remove();
+    }
+    tools.delete(existingName);
+    remoteTools.delete(existingName);
+    remoteToolFingerprints.delete(existingName);
+    remoteRawSchemas.delete(existingName);
+    remoteEntries.delete(existingName);
+    remoteValidators.delete(existingName);
+    return wasEnabled;
+  };
+
+  const revokeAllRemoteTools = (notifyHost = true): boolean => {
+    remoteSelectionGeneration += 1;
+    aclGeneration += 1;
+    latestRemoteDescriptors.clear();
+    latestRemoteGroupsById.clear();
+    lastObservedActorKey = resolveAclSelector()?.actorUserId ?? '';
+    let hadPublished = false;
+    for (const [existingName, existingTool] of [...remoteTools.entries()]) {
+      if (removeRemoteToolRegistration(existingName, existingTool)) {
+        hadPublished = true;
+      }
+    }
+    if (hadPublished) {
+      catalogGeneration += 1;
+      if (notifyHost) {
+        server.sendToolListChanged();
+      }
+    }
+    return hadPublished;
+  };
+
+  const aclTracker = createCrossProcessAclTracker(
+    resolveAclSelector,
+    () => {
+      revokeAllRemoteTools(true);
+    },
+  );
+
+  const syncRemoteStateBeforeRequest = (): boolean => {
+    if (!options.remoteExtensions) return false;
+    const aclSel = resolveAclSelector();
+    const currentActorKey = aclSel?.actorUserId ?? '';
+    if (currentActorKey !== lastObservedActorKey) {
+      aclTracker.onActorSelected(aclSel);
+      const revoked = revokeAllRemoteTools(false);
+      options.remoteExtensions.invalidate?.('actor_changed');
+      return revoked;
+    }
+    if (aclTracker.checkDiskChange()) {
+      const revoked = revokeAllRemoteTools(false);
+      options.remoteExtensions.invalidate?.('cross_process_acl_invalidated');
+      return revoked;
+    }
+    return false;
+  };
+
+  const verifyPublishedRemoteActorAndAcl = async (): Promise<void> => {
+    if (!options.remoteExtensions) return;
+    if (remoteTools.size > 0 && options.remoteExtensions.refreshTurnActor) {
+      const outcome = await options.remoteExtensions.refreshTurnActor().catch(() => 'denied' as const);
+      if (outcome === false || outcome === 'denied') {
+        revokeAllRemoteTools(false);
+        return;
+      }
+      if (outcome === 'stale') {
+        return;
+      }
+    }
+    syncRemoteStateBeforeRequest();
+  };
+
+  const unsubscribeRemoteInvalidation = options.remoteExtensions?.onInvalidated?.(() => {
+    revokeAllRemoteTools(true);
+  });
+
+  const lowLevelServer = (server as unknown as {
+    server?: {
+      onclose?: () => void;
+      setRequestHandler?: typeof server.server.setRequestHandler;
+    };
+  }).server;
+  if (lowLevelServer) {
+    const prevOnClose = lowLevelServer.onclose;
+    lowLevelServer.onclose = () => {
+      unsubscribeRemoteInvalidation?.();
+      aclTracker.dispose();
+      options.remoteExtensions?.dispose?.();
+      prevOnClose?.();
+    };
+  }
+
+  const isLockedInvocationCurrent = (lock: LockedRemoteInvocation): boolean => {
+    const currentEntry = remoteEntries.get(lock.entry.name);
+    const currentActorKey = resolveAclSelector()?.actorUserId ?? '';
+    return Boolean(
+      currentEntry
+      && currentEntry === lock.entry
+      && currentEntry.tool === lock.tool
+      && tools.get(lock.entry.name) === lock.tool
+      && remoteTools.get(lock.entry.name) === lock.tool
+      && lock.tool.enabled === true
+      && lock.selectionGeneration === remoteSelectionGeneration
+      && lock.selectionSeq === latestSelectionSeq
+      && currentActorKey === lock.actorKey
+    );
+  };
+
+  const attachLockedInvocationExtra = (extra: unknown, lock: LockedRemoteInvocation): unknown => {
+    const base = extra && typeof extra === 'object' && !Array.isArray(extra)
+      ? { ...(extra as Record<string, unknown>) }
+      : {};
+    Object.defineProperty(base, REMOTE_INVOCATION_LOCK_SYMBOL, {
+      value: lock,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return base;
+  };
+
+  const invokeRegisteredToolUnified = async (
+    name: string,
+    tool: RegisteredTool,
+    rawArgs: unknown,
+    extra: unknown,
+    mode: 'direct' | 'fallback',
+  ): Promise<CallToolResult> => {
+    if (!tool.enabled || typeof tool.handler !== 'function') {
+      if (mode === 'direct') {
+        throw new McpError(ErrorCode.InvalidParams, `Tool ${name} disabled`);
+      }
+      return discoveryError('fallback tool is not callable');
+    }
+
+    const remoteEntry = remoteEntries.get(name);
+    const remoteValidator = remoteValidators.get(name);
+    if (remoteEntry || remoteValidator) {
+      if (!remoteEntry || remoteEntry.tool !== tool || remoteTools.get(name) !== tool || !remoteValidator) {
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Tool ${name} is no longer current`);
+        }
+        return discoveryError(`remote extension tool ${name} is no longer active`);
+      }
+      const candidateArgs = rawArgs === undefined ? {} : rawArgs;
+      if (typeof candidateArgs !== 'object' || candidateArgs === null || Array.isArray(candidateArgs)) {
+        const msg = `Input validation error: Invalid arguments for tool ${name}: expected object`;
+        if (mode === 'direct') throw new McpError(ErrorCode.InvalidParams, msg);
+        return discoveryError('fallback tool arguments failed validation: expected object');
+      }
+      const checked = remoteValidator(candidateArgs);
+      if (!checked.valid) {
+        const detail = checked.errorMessage ?? 'schema validation failed';
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: ${detail}`);
+        }
+        return discoveryError(`fallback tool arguments failed validation: ${detail}`);
+      }
+      const lockedContext: LockedRemoteInvocation = Object.freeze({
+        tool,
+        entry: remoteEntry,
+        selectionGeneration: remoteSelectionGeneration,
+        selectionSeq: latestSelectionSeq,
+        actorKey: resolveAclSelector()?.actorUserId ?? '',
+      });
+      return (tool.handler as CallableRegisteredTool)(checked.data, attachLockedInvocationExtra(extra, lockedContext));
+    }
+
+    let result: CallToolResult;
+    if (tool.inputSchema) {
+      const schema = normalizeObjectSchema(tool.inputSchema) ?? tool.inputSchema;
+      const parsed = await safeParseAsync(schema, rawArgs ?? {});
+      if (!parsed.success) {
+        if (mode === 'direct') {
+          const detail = 'error' in parsed && parsed.error ? String(parsed.error) : 'Invalid arguments';
+          throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: ${detail}`);
+        }
+        return discoveryError('fallback tool arguments failed validation');
+      }
+      result = await (tool.handler as CallableRegisteredTool)(parsed.data, extra);
+    } else {
+      const argObj = rawArgs === undefined ? {} : rawArgs;
+      if (typeof argObj !== 'object' || argObj === null || Array.isArray(argObj) || Object.keys(argObj).length > 0) {
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: expected empty arguments`);
+        }
+        return discoveryError('fallback tool arguments failed validation');
+      }
+      result = await (tool.handler as ZeroArgumentRegisteredTool)(extra);
+    }
+
+    // Direct fallback must preserve the same output-schema boundary as the
+    // SDK's ordinary tools/call route. Error results intentionally skip output
+    // validation, exactly as the SDK does; successful typed tools must provide
+    // schema-valid structuredContent before anything reaches the model.
+    if (tool.outputSchema && !result.isError) {
+      if (!result.structuredContent) {
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Output validation error: Tool ${name} missing structuredContent`);
+        }
+        return discoveryError('fallback tool output failed validation');
+      }
+      const schema = normalizeObjectSchema(tool.outputSchema) ?? tool.outputSchema;
+      const parsed = await safeParseAsync(schema, result.structuredContent);
+      if (!parsed.success) {
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Output validation error: Invalid output for tool ${name}`);
+        }
+        return discoveryError('fallback tool output failed validation');
+      }
+    }
+    return result;
+  };
+
+  const discoveryTool = server.registerTool(MCP_TOOL_DISCOVERY_NAME, {
     // This is the sole model-visible copy of the lazy-routing hint. Publishing
     // it as server instructions makes some hosts repeat it on every tool.
     description: MCP_TOOL_DISCOVERY_DESCRIPTION,
@@ -166,7 +435,7 @@ export function registerMcpToolDiscovery(
         reason: MCP_TOOL_DISCOVERY_REASON.VALIDATION_FAILED,
         error: 'query is required',
       };
-      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }], isError: true };
+      return { structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: true };
     }
 
     if (normalizedQuery === '*') {
@@ -175,89 +444,388 @@ export function registerMcpToolDiscovery(
     if (RETIRED_SUPERVISION_MCP_TOOL_SET.has(normalizedQuery)) {
       return discoveryError(RETIRED_SUPERVISION_MCP_MESSAGE);
     }
+
     const explicitGroupId = normalizedQuery.startsWith(MCP_TOOL_GROUP_QUERY_PREFIX)
       ? normalizedQuery.slice(MCP_TOOL_GROUP_QUERY_PREFIX.length)
       : null;
-    if (explicitGroupId !== null && !MCP_TOOL_GROUPS.some((group) => group.id === explicitGroupId)) {
-      const result = {
-        status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
-        reason: MCP_TOOL_DISCOVERY_REASON.VALIDATION_FAILED,
-        error: `unknown MCP tool group: ${explicitGroupId || '(empty)'}`,
-      };
-      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }], isError: true };
-    }
     const normalizedGroupAlias = normalizeGroupAlias(normalizedQuery);
-    const aliasedGroup = explicitGroupId === null
+    const builtinAliasedGroup = explicitGroupId === null
       ? MCP_TOOL_GROUPS.find((group) => group.aliases?.some(
           (alias) => normalizeGroupAlias(alias) === normalizedGroupAlias,
         )) ?? null
       : null;
 
-    const candidates = tools.has(normalizedQuery)
-      ? [[normalizedQuery, tools.get(normalizedQuery)!] as const]
-      : [...tools.entries()];
+    // Exact built-in tools, built-in groups, and built-in aliases MUST remain
+    // local-first and zero-dependency so offline/unavailable extension endpoints
+    // never block or delay ordinary built-in discovery or fallbackCall.
+    const isBuiltinExactTool = builtinToolNames.has(normalizedQuery);
+    const isBuiltinExplicitGroup = explicitGroupId !== null && builtinGroupIds.has(explicitGroupId);
+    const requiresRemoteCatalog = Boolean(options.remoteExtensions)
+      && !isBuiltinExactTool
+      && !isBuiltinExplicitGroup
+      && !builtinAliasedGroup;
+
+    const remoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
+    const remoteGroupsById = new Map<string, { id: string; summary: string; aliases: string[]; tools: string[] }>();
+    let activeRemoteBinding: RemoteMcpExtensionInvokeBinding | undefined;
+    let revokedByCatalogFailure = false;
+    let discoverySuperseded = false;
+    let discoveryAclAborted = false;
+
+    // Sequence ALL selection-changing queries on this connection (including local-first
+    // built-in selections) BEFORE any async await so an older in-flight remote lookup
+    // can never overwrite a newer built-in selection or invoke a stale fallbackCall.
+    const mySelectionSeq = activate !== false ? ++latestSelectionSeq : 0;
+    const myCatalogSeq = requiresRemoteCatalog ? ++latestCatalogSeq : 0;
+
+    if (requiresRemoteCatalog && options.remoteExtensions) {
+      let turnOutcome: 'ok' | 'denied' | 'stale' = 'ok';
+      if (options.remoteExtensions.refreshTurnActor) {
+        const res = await options.remoteExtensions.refreshTurnActor().catch(() => 'denied' as const);
+        turnOutcome = res === true || res === 'ok' ? 'ok' : res === 'stale' ? 'stale' : 'denied';
+      }
+      if (turnOutcome === 'ok' && syncRemoteStateBeforeRequest()) {
+        revokedByCatalogFailure = true;
+      }
+      const startAclGen = aclGeneration;
+      const startAclSel = resolveAclSelector();
+      aclTracker.onActorSelected(startAclSel);
+      const startAclSnap = aclTracker.snapshot();
+
+      const rawCatalog = turnOutcome === 'ok'
+        ? await options.remoteExtensions.list().catch(() => null)
+        : null;
+      const latestAclSel = resolveAclSelector();
+
+      const isSuperseded = (mySelectionSeq > 0 && mySelectionSeq !== latestSelectionSeq)
+        || (myCatalogSeq > 0 && myCatalogSeq !== latestCatalogSeq);
+      const aclChanged = turnOutcome === 'denied'
+        || aclGeneration !== startAclGen
+        || aclTracker.hasChangedSince(startAclSnap);
+
+      if (isSuperseded) {
+        // Out-of-order or actor-superseded response: ONLY discard this stale attempt.
+        // Never revoke a newer active catalog or actor's tools.
+        discoverySuperseded = true;
+        if (aclChanged) discoveryAclAborted = true;
+        for (const [name, desc] of latestRemoteDescriptors) remoteDescriptors.set(name, desc);
+        for (const [gid, grp] of latestRemoteGroupsById) {
+          remoteGroupsById.set(gid, { ...grp, aliases: [...grp.aliases], tools: [...grp.tools] });
+        }
+      } else if (turnOutcome === 'stale') {
+        discoverySuperseded = true;
+      } else if (aclChanged) {
+        // Latest request saw mid-flight ACL invalidation/denial: revoke any remote tools and discard.
+        discoveryAclAborted = true;
+        if (revokeAllRemoteTools(false)) {
+          revokedByCatalogFailure = true;
+        }
+      } else {
+        const remoteCatalog = normalizeRemoteListOutcome(rawCatalog);
+        if (!remoteCatalog) {
+          if (revokeAllRemoteTools(false)) {
+            revokedByCatalogFailure = true;
+          }
+        } else {
+          lastObservedActorKey = latestAclSel?.actorUserId ?? '';
+          if (rawCatalog && typeof rawCatalog === 'object' && 'status' in rawCatalog && rawCatalog.status === 'ok') {
+            activeRemoteBinding = {
+              ...(rawCatalog.catalogGeneration !== undefined ? { catalogGeneration: rawCatalog.catalogGeneration } : {}),
+              ...(rawCatalog.partitionKey !== undefined ? { partitionKey: rawCatalog.partitionKey } : {}),
+            };
+          }
+          const groupMetaMap = new Map(
+            (remoteCatalog.groups ?? []).map((group) => [group.id, group]),
+          );
+          for (const desc of remoteCatalog.tools) {
+            if (!desc || typeof desc.name !== 'string') continue;
+            const name = desc.name.trim();
+            const lower = name.toLowerCase();
+            if (
+              !name
+              || name === MCP_TOOL_DISCOVERY_NAME
+              || builtinToolNames.has(name)
+              || builtinToolNames.has(lower)
+              || RETIRED_SUPERVISION_MCP_TOOL_SET.has(lower)
+            ) {
+              continue;
+            }
+            remoteDescriptors.set(name, { ...desc, name });
+            const gid = typeof desc.groupId === 'string' ? desc.groupId.trim() : '';
+            if (gid && !builtinGroupIds.has(gid)) {
+              const declaredGroup = groupMetaMap.get(gid);
+              const existingGroup = remoteGroupsById.get(gid) ?? {
+                id: gid,
+                summary: declaredGroup?.summary ?? desc.groupSummary ?? `Remote MCP extension group: ${gid}`,
+                aliases: [...(declaredGroup?.aliases ?? desc.groupAliases ?? [])],
+                tools: [],
+              };
+              if (!existingGroup.tools.includes(name)) existingGroup.tools.push(name);
+              remoteGroupsById.set(gid, existingGroup);
+            }
+          }
+          latestRemoteDescriptors.clear();
+          for (const [name, desc] of remoteDescriptors) latestRemoteDescriptors.set(name, desc);
+          latestRemoteGroupsById.clear();
+          for (const [gid, grp] of remoteGroupsById) {
+            latestRemoteGroupsById.set(gid, { ...grp, aliases: [...grp.aliases], tools: [...grp.tools] });
+          }
+          for (const [existingName, existingTool] of [...remoteTools.entries()]) {
+            const nextDesc = remoteDescriptors.get(existingName);
+            const nextFingerprint = nextDesc
+              ? JSON.stringify({ d: nextDesc.description, s: nextDesc.inputSchema })
+              : null;
+            if (!nextDesc || remoteToolFingerprints.get(existingName) !== nextFingerprint) {
+              if (removeRemoteToolRegistration(existingName, existingTool)) {
+                revokedByCatalogFailure = true;
+              }
+            }
+          }
+        }
+      }
+    } else if (options.remoteExtensions) {
+      if (syncRemoteStateBeforeRequest()) {
+        revokedByCatalogFailure = true;
+      }
+      if (activate === false) {
+        // Previewing a built-in target does not clear previously cached remote metadata.
+        for (const [name, desc] of latestRemoteDescriptors) remoteDescriptors.set(name, desc);
+        for (const [gid, grp] of latestRemoteGroupsById) {
+          remoteGroupsById.set(gid, { ...grp, aliases: [...grp.aliases], tools: [...grp.tools] });
+        }
+      }
+    }
+
+    let sentRevokedNotification = false;
+    const notifyRevokedOnce = (): void => {
+      if (revokedByCatalogFailure && !sentRevokedNotification) {
+        sentRevokedNotification = true;
+        catalogGeneration += 1;
+        server.sendToolListChanged();
+      }
+    };
+
+    const allGroups: readonly McpToolGroupDefinition[] = [
+      ...MCP_TOOL_GROUPS,
+      ...remoteGroupsById.values(),
+    ];
+
+    if (explicitGroupId !== null && !allGroups.some((group) => group.id === explicitGroupId)) {
+      notifyRevokedOnce();
+      const result = {
+        status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
+        reason: MCP_TOOL_DISCOVERY_REASON.VALIDATION_FAILED,
+        error: `unknown MCP tool group: ${explicitGroupId || '(empty)'}`,
+      };
+      return { structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: true };
+    }
+    const aliasedGroup = explicitGroupId === null
+      ? (builtinAliasedGroup ?? allGroups.find((group) => group.aliases?.some(
+          (alias) => normalizeGroupAlias(alias) === normalizedGroupAlias,
+        )) ?? null)
+      : null;
+
+    const previewCatalog = new Map<string, { description: string }>();
+    const canonicalNameByLower = new Map<string, string>();
+    for (const [name, tool] of tools) {
+      previewCatalog.set(name, { description: tool.description ?? '' });
+      canonicalNameByLower.set(name.toLowerCase(), name);
+    }
+    for (const [name, desc] of remoteDescriptors) {
+      if (!previewCatalog.has(name)) {
+        previewCatalog.set(name, { description: desc.description ?? '' });
+        canonicalNameByLower.set(name.toLowerCase(), name);
+      }
+    }
+
+    const exactPreviewName = canonicalNameByLower.get(normalizedQuery);
+    const candidates = exactPreviewName
+      ? [[exactPreviewName, previewCatalog.get(exactPreviewName)!] as const]
+      : [...previewCatalog.entries()];
     const matches = candidates
-      .map(([name, tool]) => ({
+      .map(([name, entry]) => ({
         name,
-        description: compactDescription(tool.description),
-        score: matchScore(normalizedQuery, name, tool.description ?? ''),
+        description: compactDescription(entry.description),
+        score: matchScore(normalizedQuery, name, entry.description),
       }))
       .filter((match) => match.score > 0)
       .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
       .slice(0, MCP_TOOL_DISCOVERY_LIMITS.RESULTS);
 
-    const groupMatches = MCP_TOOL_GROUPS
+    const groupMatches = allGroups
       .map((group) => ({
         group,
         score: explicitGroupId === group.id
+          ? 100
+          : group === aliasedGroup
             ? 100
-            : group === aliasedGroup
-              ? 100
-              : matchScore(normalizedQuery, group.id, `${group.summary} ${(group.aliases ?? []).join(' ')}`),
+            : matchScore(normalizedQuery, group.id, `${group.summary} ${(group.aliases ?? []).join(' ')}`),
       }))
       .filter((match) => match.score > 0)
       .sort((left, right) => right.score - left.score || left.group.id.localeCompare(right.group.id));
 
-    const shouldPublish = activate !== false;
+    const shouldPublish = activate !== false
+      && !discoverySuperseded
+      && (!discoveryAclAborted || !fallbackCall);
     // Free-text discovery is preview-only except for an exact, predeclared
     // group alias. Publication remains limited to one canonical exact tool or
-    // one bounded group; arbitrary phrases can never become a long-tail
-    // wildcard.
-    const exactToolName = tools.has(normalizedQuery) ? normalizedQuery : null;
+    // one bounded group; arbitrary phrases can never become a long-tail wildcard.
+    const exactToolName = exactPreviewName ?? null;
     const exactGroup = explicitGroupId === null
       ? aliasedGroup
-      : MCP_TOOL_GROUPS.find((group) => group.id === explicitGroupId) ?? null;
+      : allGroups.find((group) => group.id === explicitGroupId) ?? null;
     const publishedNames = exactToolName
       ? [exactToolName]
       : exactGroup
-        ? exactGroup.tools.filter((name) => tools.has(name))
+        ? exactGroup.tools.filter((name) => previewCatalog.has(name))
         : [];
     const publishedGroupIds = exactGroup && publishedNames.length > 0 ? [exactGroup.id] : [];
-    if (shouldPublish && !staticFullCatalog) {
-      const nextPublished = new Set(publishedNames);
-      for (const [name, tool] of tools) {
-        // The legacy `activate` input replaces only this connection's
-        // published tail. It never changes whether a registered service/tool
-        // is active or authorized, and it cannot retire a core schema.
-        const shouldBeEnabled = nextPublished.has(name) || isDefaultActiveMcpTool(name);
-        if (tool.enabled !== shouldBeEnabled) {
-          // Mutate the registered handles as one publication transaction.
-          tool.enabled = shouldBeEnabled;
+
+    const ensureRemoteProxyRegistered = (toolName: string): void => {
+      if (!options.remoteExtensions) return;
+      const desc = remoteDescriptors.get(toolName);
+      if (!desc) return;
+      const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
+        ? desc.inputSchema
+        : { type: 'object', properties: {} };
+      const nextFingerprint = JSON.stringify({ d: desc.description, s: rawSchema });
+      const nextActorKey = resolveAclSelector()?.actorUserId ?? '';
+      const boundBinding = activeRemoteBinding ? Object.freeze({ ...activeRemoteBinding }) : undefined;
+      const existingEntry = remoteEntries.get(toolName);
+      if (tools.has(toolName)) {
+        const bindingMatches = existingEntry
+          && existingEntry.fingerprint === nextFingerprint
+          && existingEntry.actorKey === nextActorKey
+          && existingEntry.binding?.catalogGeneration === boundBinding?.catalogGeneration
+          && existingEntry.binding?.partitionKey === boundBinding?.partitionKey;
+        if (bindingMatches) return;
+        const staleTool = existingEntry?.tool ?? tools.get(toolName)!;
+        if (remoteTools.has(toolName)) {
+          removeRemoteToolRegistration(toolName, staleTool);
+        } else {
+          staleTool.remove();
+          tools.delete(toolName);
         }
       }
-      // Always re-emit for a non-empty legitimate selection. A host may have
-      // missed the previous notification even though the service was already
-      // active and the server-side publication state is unchanged.
-      if (publishedNames.length > 0) {
-        catalogGeneration += 1;
-        server.sendToolListChanged();
+      const validator = new AjvJsonSchemaValidator().getValidator(rawSchema);
+      const registerDynamic = server.registerTool.bind(server) as unknown as (
+        name: string,
+        config: { description?: string; inputSchema?: z.ZodTypeAny },
+        cb: (args: Record<string, unknown>, extra: unknown) => Promise<CallToolResult>,
+      ) => RegisteredTool;
+      let registeredRemote!: RegisteredTool;
+      const entry: RegisteredRemoteEntry = Object.freeze({
+        get tool() {
+          return registeredRemote;
+        },
+        name: desc.name,
+        fingerprint: nextFingerprint,
+        ...(boundBinding ? { binding: boundBinding } : {}),
+        actorKey: nextActorKey,
+      });
+      registeredRemote = registerDynamic(desc.name, {
+        description: desc.description,
+        inputSchema: z.record(z.string(), z.unknown()),
+      }, async (args, callbackExtra): Promise<CallToolResult> => {
+        const lock = (callbackExtra as { [REMOTE_INVOCATION_LOCK_SYMBOL]?: LockedRemoteInvocation } | undefined)
+          ?.[REMOTE_INVOCATION_LOCK_SYMBOL];
+        if (!lock || lock.tool !== registeredRemote || lock.entry !== entry || !isLockedInvocationCurrent(lock)) {
+          return discoveryError(`remote extension tool ${desc.name} invocation is no longer current`);
+        }
+        const argRecord = args && typeof args === 'object' && !Array.isArray(args)
+          ? args
+          : {};
+        const immutableBinding: RemoteMcpExtensionInvokeBinding = {
+          ...(lock.entry.binding?.catalogGeneration !== undefined
+            ? { catalogGeneration: lock.entry.binding.catalogGeneration }
+            : {}),
+          ...(lock.entry.binding?.partitionKey !== undefined
+            ? { partitionKey: lock.entry.binding.partitionKey }
+            : {}),
+          selectionGeneration: lock.selectionGeneration,
+          isCurrent: () => isLockedInvocationCurrent(lock),
+        };
+        const resp = await options.remoteExtensions!.invoke(
+          { toolName: desc.name, arguments: argRecord },
+          immutableBinding,
+        );
+        return {
+          content: resp.content,
+          ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
+          ...(resp.isError !== undefined ? { isError: resp.isError } : {}),
+        };
+      });
+      registeredRemote.enabled = staticFullCatalog;
+      tools.set(desc.name, registeredRemote);
+      remoteTools.set(desc.name, registeredRemote);
+      remoteEntries.set(desc.name, entry);
+      remoteToolFingerprints.set(desc.name, nextFingerprint);
+      remoteRawSchemas.set(desc.name, rawSchema);
+      remoteValidators.set(desc.name, validator);
+    };
+
+    if (shouldPublish) {
+      for (const name of publishedNames) {
+        ensureRemoteProxyRegistered(name);
+      }
+      if (!staticFullCatalog || publishedNames.length > 0) {
+        remoteSelectionGeneration += 1;
       }
     }
 
+    if (shouldPublish && !staticFullCatalog) {
+      const nextPublished = new Set(publishedNames);
+      for (const [name, tool] of tools) {
+        const shouldBeEnabled = nextPublished.has(name) || isDefaultActiveMcpTool(name);
+        if (tool.enabled !== shouldBeEnabled) {
+          tool.enabled = shouldBeEnabled;
+        }
+      }
+      publicationSeq += 1;
+      if (publishedNames.length > 0 || revokedByCatalogFailure) {
+        sentRevokedNotification = true;
+        catalogGeneration += 1;
+        server.sendToolListChanged();
+      }
+    } else {
+      notifyRevokedOnce();
+    }
+
+    const publishedRemoteNames = shouldPublish
+      ? publishedNames.filter((name) => remoteTools.has(name))
+      : [];
+    const publishedSelectionQuery = exactGroup && publishedNames.length > 0
+      ? `${MCP_TOOL_GROUP_QUERY_PREFIX}${exactGroup.id}`
+      : (exactToolName ?? null);
+    const committedPublicationSeq = shouldPublish && !staticFullCatalog ? publicationSeq : null;
+    const attachPublishedMeta = <T extends { [key: string]: unknown }>(payload: T): T => {
+      if (!shouldPublish || staticFullCatalog || process.env[IMCODES_MEMORY_MCP_BACKEND_ENV] !== '1') {
+        return payload;
+      }
+      const existingMeta = payload._meta && typeof payload._meta === 'object' && !Array.isArray(payload._meta)
+        ? (payload._meta as Record<string, unknown>)
+        : {};
+      return {
+        ...payload,
+        _meta: {
+          ...existingMeta,
+          imcodesPublishedQuery: publishedSelectionQuery,
+          imcodesPublishedSeq: committedPublicationSeq,
+          imcodesPublishedRemoteTools: publishedRemoteNames,
+        },
+      };
+    };
+
     if (fallbackCall) {
+      if (discoveryAclAborted) {
+        return discoveryError('ACL invalidated during discovery; fallbackCall rejected');
+      }
+      if (discoverySuperseded) {
+        return discoveryError('concurrent discovery request superseded; retry fallbackCall');
+      }
       const fallbackName = typeof fallbackCall.name === 'string' ? fallbackCall.name.trim() : '';
       if (RETIRED_SUPERVISION_MCP_TOOL_SET.has(fallbackName.toLowerCase())) {
-        return discoveryError(RETIRED_SUPERVISION_MCP_MESSAGE);
+        return attachPublishedMeta(discoveryError(RETIRED_SUPERVISION_MCP_MESSAGE));
       }
       const fallbackArguments = fallbackCall.arguments === undefined
         ? {}
@@ -274,10 +842,12 @@ export function registerMcpToolDiscovery(
         || typeof fallbackArguments !== 'object'
         || fallbackArguments === null
         || Array.isArray(fallbackArguments)) {
-        return discoveryError('fallbackCall requires one exact registered tool query with activation enabled');
+        return attachPublishedMeta(discoveryError('fallbackCall requires one exact registered tool query with activation enabled'));
       }
       logger.info({ wrapper: MCP_TOOL_DISCOVERY_NAME, target: fallbackName }, 'MCP exact fallback invocation');
-      return invokeFallbackTool(exactTool, fallbackArguments as Record<string, unknown>, extra);
+      return attachPublishedMeta(
+        await invokeRegisteredToolUnified(fallbackName, exactTool, fallbackArguments, extra, 'fallback'),
+      );
     }
 
     const result = {
@@ -286,9 +856,6 @@ export function registerMcpToolDiscovery(
       matches: matches.map((match) => ({
         name: match.name,
         description: match.description,
-        // Registration proves service activity/availability. Publication is
-        // deliberately reported separately so callers never mistake schema
-        // visibility for capability activation.
         active: true,
         published: tools.get(match.name)?.enabled === true,
         direct: tools.get(match.name)?.enabled === true,
@@ -297,13 +864,15 @@ export function registerMcpToolDiscovery(
               fallbackContract: {
                 query: match.name,
                 name: match.name,
-                inputSchema: registeredInputSchema(tools.get(match.name)!),
+                inputSchema: tools.has(match.name)
+                  ? registeredInputSchema(tools.get(match.name)!, remoteRawSchemas.get(match.name))
+                  : (remoteDescriptors.get(match.name)?.inputSchema ?? EMPTY_OBJECT_JSON_SCHEMA),
               },
             }
           : {}),
       })),
       groups: groupMatches.map(({ group }) => {
-        const registeredTools = group.tools.filter((name) => tools.has(name));
+        const registeredTools = group.tools.filter((name) => previewCatalog.has(name));
         return {
           id: group.id,
           name: group.id,
@@ -318,14 +887,86 @@ export function registerMcpToolDiscovery(
             && registeredTools.every((name) => tools.get(name)?.enabled === true),
         };
       }),
-      // Compatibility aliases retained on the wire. They mean selected for
-      // schema publication, never service/capability activation.
       activatedGroups: shouldPublish ? publishedGroupIds : [],
       activated: shouldPublish ? publishedNames : [],
       publishedGroups: shouldPublish ? publishedGroupIds : [],
       published: shouldPublish ? publishedNames : [],
       catalogGeneration,
     };
-    return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
+    return attachPublishedMeta({ structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] });
   });
+
+  // Override tools/list & tools/call after discoveryTool registration so remote extensions expose
+  // their verbatim upstream JSON Schema and both direct + fallback calls validate through one handler.
+  const allToolsSnapshot = (): Array<[string, RegisteredTool]> => {
+    const registeredMap = registeredToolsRecord();
+    if (registeredMap && typeof registeredMap === 'object') {
+      return Object.entries(registeredMap);
+    }
+    return [...tools.entries(), [MCP_TOOL_DISCOVERY_NAME, discoveryTool]];
+  };
+
+  lowLevelServer?.setRequestHandler?.(ListToolsRequestSchema, async () => {
+    await verifyPublishedRemoteActorAndAcl();
+    return {
+      tools: allToolsSnapshot()
+        .filter(([, tool]) => tool.enabled)
+        .map(([name, tool]) => {
+          const rawRemote = remoteRawSchemas.get(name);
+          const inputSchema = rawRemote
+            ? rawRemote
+            : (() => {
+                const obj = normalizeObjectSchema(tool.inputSchema);
+                return obj
+                  ? toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'input' })
+                  : EMPTY_OBJECT_JSON_SCHEMA;
+              })();
+          const toolMeta = remoteTools.has(name) && process.env[IMCODES_MEMORY_MCP_BACKEND_ENV] === '1'
+            ? {
+                ...(tool._meta && typeof tool._meta === 'object' && !Array.isArray(tool._meta) ? tool._meta : {}),
+                imcodesRemoteExtension: true,
+              }
+            : tool._meta;
+          const toolDefinition: Record<string, unknown> = {
+            name,
+            title: tool.title,
+            description: tool.description,
+            inputSchema,
+            annotations: tool.annotations,
+            execution: tool.execution,
+            _meta: toolMeta,
+          };
+          if (tool.outputSchema) {
+            const obj = normalizeObjectSchema(tool.outputSchema);
+            if (obj) {
+              toolDefinition.outputSchema = toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'output' });
+            }
+          }
+          return toolDefinition;
+        }),
+    };
+  });
+
+  lowLevelServer?.setRequestHandler?.(CallToolRequestSchema, async (request, extra) => {
+    try {
+      const toolName = request.params.name;
+      await verifyPublishedRemoteActorAndAcl();
+      const registeredMap = registeredToolsRecord();
+      const tool = registeredMap?.[toolName] ?? (toolName === MCP_TOOL_DISCOVERY_NAME ? discoveryTool : tools.get(toolName));
+      if (!tool) {
+        throw new McpError(ErrorCode.InvalidParams, `Tool ${toolName} not found`);
+      }
+      return await invokeRegisteredToolUnified(toolName, tool, request.params.arguments, extra, 'direct');
+    } catch (error) {
+      if (error instanceof McpError && error.code === ErrorCode.UrlElicitationRequired) {
+        throw error;
+      }
+      return {
+        content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }],
+        isError: true,
+      };
+    }
+  });
+
+  return discoveryTool;
 }

@@ -21,6 +21,12 @@ vi.mock('../src/api.js', () => ({
   getApiBaseUrl: () => 'https://im.example.test',
   getUserPref: vi.fn(async () => null),
   saveUserPref: vi.fn(async () => undefined),
+  hasMultiAccountRoutingContext: () => false,
+  resolveExplicitTargetAccountScope: (explicitAccountUserId?: string | null, extraMultiAccountActive?: boolean) => (
+    explicitAccountUserId !== undefined
+      ? { accountUserId: explicitAccountUserId }
+      : (extraMultiAccountActive ? { accountUserId: null } : undefined)
+  ),
 }));
 
 vi.mock('../src/components/VoiceInput.js', () => ({

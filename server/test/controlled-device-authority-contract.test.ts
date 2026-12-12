@@ -24,6 +24,7 @@ const MACHINE_ACTION_PATHS = [
   '/:serverId/auto-unlock',
   '/:serverId/display-name',
   '/:serverId/exec-enabled',
+  '/:serverId/remark',
   '/:serverId/remote-desktop-permissions',
   '/:serverId/remote-desktop-worker',
   '/:serverId/remote-desktop-worker/refresh',
@@ -68,13 +69,15 @@ describe('controlled-device centralized authority contract', () => {
     expect(handler).not.toMatch(/servers\.user_id\s*=|\bAND\s+user_id\s*=/);
   });
 
-  it('device management is the OWNER\'s alone: only the display name may be passed the wider \'rename\' scope', () => {
+  it('device management is the OWNER\'s alone: only label routes (display name & remark) may be passed the wider \'rename\' scope', () => {
     const routes = source('../src/routes/machines.ts');
     const calls = [...routes.matchAll(/resolveControlledMachineManagementAccess\(([^;]*);/g)].map((m) => m[1]!);
-    // Every management call is owner-only (no scope argument) except exactly one: the label.
-    expect(calls.filter((args) => args.includes("'rename'"))).toHaveLength(1);
-    const displayName = routes.slice(routes.indexOf("machinesRoutes.post('/:serverId/display-name'"), routes.indexOf("machinesRoutes.post('/:serverId/upgrade'"));
+    // Every management call is owner-only (no scope argument) except the label routes (display-name + remark).
+    expect(calls.filter((args) => args.includes("'rename'"))).toHaveLength(2);
+    const displayName = routes.slice(routes.indexOf("machinesRoutes.post('/:serverId/display-name'"), routes.indexOf("machinesRoutes.post('/:serverId/remark'"));
     expect(displayName).toContain("'rename'");
+    const remark = routes.slice(routes.indexOf("machinesRoutes.post('/:serverId/remark'"), routes.indexOf("machinesRoutes.post('/:serverId/upgrade'"));
+    expect(remark).toContain("'rename'");
     const machineAccess = source('../src/share/machine-access.ts');
     // The explicit-share-participant branch of the resolver is gone.
     const resolver = machineAccess.slice(machineAccess.indexOf('export async function resolveControlledMachineManagementAccess'), machineAccess.indexOf('export async function resolveRemoteDesktopHostAccess') > 0 ? machineAccess.indexOf('export async function resolveRemoteDesktopHostAccess') : undefined);

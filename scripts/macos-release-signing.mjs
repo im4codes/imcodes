@@ -6,7 +6,7 @@
 // decide something are pure functions so they can be tested without an Apple
 // account; the shell calls around them stay thin on purpose.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -164,6 +164,28 @@ export function assertSigningMaterialRemoved(input) {
   }
 }
 
+async function runAsync(tool, args, options = {}) {
+  // Imported lazily so tests that mock `node:child_process` with only sync
+  // exports (e.g. `{ execFileSync }`) can still load this module cleanly.
+  const { execFile } = await import('node:child_process');
+  return new Promise((resolve, reject) => {
+    execFile(
+      tool,
+      args,
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...options },
+      (error, stdout, stderr) => {
+        if (error) {
+          if (error.stdout === undefined) error.stdout = stdout ?? '';
+          if (error.stderr === undefined) error.stderr = stderr ?? '';
+          reject(error);
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+      },
+    );
+  });
+}
+
 function run(tool, args, options = {}) {
   return execFileSync(tool, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options });
 }
@@ -291,13 +313,30 @@ export function buildUnstapledNotarizationRecord(input) {
  * upload and the zip is thrown away afterwards -- the artifact that ships is
  * the executable, whose notarization Apple now records against its own hash.
  */
-export function notarizeExecutable(input) {
-  const { artifactPath } = input;
+function assertExecutableNotStaplable(artifactPath) {
   if (macosArtifactSupportsStapling(artifactPath)) {
     throw new Error(`${artifactPath} is a staplable format; use notarizeAndStaple`);
   }
+}
+
+export function notarizeExecutable(input) {
+  const { artifactPath } = input;
+  assertExecutableNotStaplable(artifactPath);
   const submission = submitForNotarization(input);
   const ticketSha256 = createHash('sha256').update(readFileSync(artifactPath)).digest('hex');
+  return buildUnstapledNotarizationRecord({ submission, ticketSha256, artifactPath });
+}
+
+/**
+ * Non-blocking counterpart to `notarizeExecutable` so independent artifacts
+ * can submit and poll `xcrun notarytool submit --wait` concurrently.
+ */
+export async function notarizeExecutableAsync(input, dependencies = {}) {
+  const { artifactPath } = input;
+  assertExecutableNotStaplable(artifactPath);
+  const read = dependencies.readFile ?? ((path) => readFileSync(path));
+  const submission = await submitForNotarizationAsync(input, dependencies);
+  const ticketSha256 = createHash('sha256').update(await read(artifactPath)).digest('hex');
   return buildUnstapledNotarizationRecord({ submission, ticketSha256, artifactPath });
 }
 
@@ -329,26 +368,163 @@ const NOTARIZATION_TRANSPORT_FAILURE =
  * there are seven sleeps and therefore eight total staple attempts.
  */
 export const MACOS_STAPLE_RETRY_DELAYS_SECONDS = Object.freeze([5, 10, 20, 30, 45, 60, 60]);
+export const MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS = Object.freeze([2, 5]);
 
 const STAPLER_TRANSIENT_FAILURE =
   /HTTPClientError\.(?:connectTimeout|connectionLost|deadlineExceeded)|NSURLErrorDomain|(?:request|operation|connection|network) (?:timed out|was lost)|Could not connect to the server|CloudKit query .* failed|The staple and validate action failed! Error (?:65|73)\b/iu;
 
+const CODESIGN_TIMESTAMP_TRANSIENT_FAILURE =
+  /A timestamp was expected but was not found|(?:The )?timestamp (?:service|server|authority) (?:is (?:not |un)available|unavailable|could not be reached|not reachable|failed|returned an error|timed out)|(?:unable to reach|could not connect to|cannot reach|error contacting) (?:the )?timestamp (?:service|server|authority)|(?:could not|unable to|failed to) resolve[^\n]*timestamp|timestamp[^\n]*(?:timed out|time.?out|could not be resolved|unreachable|connection (?:reset|refused|lost|closed))|(?:timed out|time.?out|connection (?:reset|refused|lost|closed))[^\n]*timestamp/iu;
+
+const CODESIGN_PERMANENT_FAILURE =
+  /\bno identity found\b|\bThe specified item could not be found in the keychain\b|\bambiguous\b.*\bidentity\b|\bmatches multiple identities\b|\bentitlement(?:s)?\b|\berrSecInternalComponent\b|\b(?:No such file or directory|Operation not permitted|Permission denied|User interaction is not allowed|is already signed|code object is not signed at all|unsealed contents present|bundle format unrecognized|invalid Info\.plist|invalid resource rules|bad option)\b/iu;
+
 function errorText(error) {
   return `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;
+}
+
+function stripCodesignPathPrefix(line) {
+  return line.replace(/^\s*(?:\/|\.{1,2}\/|[A-Za-z0-9._-]+\/)[^:\n]*:\s+/u, '');
+}
+
+function streamText(value) {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  return undefined;
+}
+
+function codesignDiagnosticText(error) {
+  const stderr = streamText(error?.stderr);
+  const stdout = streamText(error?.stdout);
+  const hasCapturedStreams = stderr !== undefined || stdout !== undefined;
+  const raw = hasCapturedStreams
+    ? `${stderr ?? ''}\n${stdout ?? ''}`
+    : String(error?.message ?? '');
+  return raw
+    .split(/\r?\n/u)
+    .map(stripCodesignPathPrefix)
+    .join('\n')
+    .trim();
 }
 
 export function isTransientStaplerFailure(error) {
   return STAPLER_TRANSIENT_FAILURE.test(errorText(error));
 }
 
-function submitForNotarization(input) {
+export function isTransientCodesignTimestampFailure(error) {
+  const diagnostic = codesignDiagnosticText(error);
+  if (!diagnostic || CODESIGN_PERMANENT_FAILURE.test(diagnostic)) {
+    return false;
+  }
+  return CODESIGN_TIMESTAMP_TRANSIENT_FAILURE.test(diagnostic);
+}
+
+function defaultSleepSeconds(seconds) {
+  if (seconds > 0) execFileSync('sleep', [String(seconds)]);
+}
+
+function defaultRunCodesign(tool, args, options = {}) {
+  const result = spawnSync(tool, [...args], {
+    ...options,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const stdout = typeof result.stdout === 'string' ? result.stdout : String(result.stdout ?? '');
+  const stderr = typeof result.stderr === 'string' ? result.stderr : String(result.stderr ?? '');
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  if (result.error) {
+    result.error.stdout = stdout;
+    result.error.stderr = stderr;
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = stderr.trim() || stdout.trim() || `exit status ${result.status ?? result.signal ?? 'unknown'}`;
+    const err = new Error(`${tool} ${args.join(' ')} failed (${result.status ?? result.signal}): ${detail}`);
+    err.status = result.status;
+    err.signal = result.signal;
+    err.stdout = stdout;
+    err.stderr = stderr;
+    throw err;
+  }
+  return stdout;
+}
+
+/**
+ * Run `codesign` with bounded retry when `--timestamp` encounters a transient
+ * Apple Timestamp Authority error (for example `A timestamp was expected but
+ * was not found`). Captures stderr while forwarding streams to CI logs, and
+ * fails immediately on non-timestamp errors or invocations without `--timestamp`.
+ */
+export function runCodesignWithTimestampRetry(tool, args, options = {}, dependencies = {}) {
+  const argList = Array.isArray(args) ? [...args] : [];
+  const signIndex = argList.indexOf('--sign');
+  const isAdHoc = (signIndex !== -1 && argList[signIndex + 1] === '-') || argList.includes('--sign=-');
+  const isVerify = argList.includes('--verify');
+  const hasTimestamp = argList.includes('--timestamp') && !isAdHoc && !isVerify;
+  const delays = hasTimestamp
+    ? (dependencies.retryDelaysSeconds ?? MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS)
+    : [];
+  const attempts = hasTimestamp ? (dependencies.attempts ?? delays.length + 1) : 1;
+  const execute = dependencies.run ?? defaultRunCodesign;
+  const sleepSeconds = dependencies.sleep ?? defaultSleepSeconds;
+  const hasOptions = options && Object.keys(options).length > 0;
+
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return hasOptions ? execute(tool, argList, options) : execute(tool, argList);
+    } catch (error) {
+      lastError = error;
+      if (!hasTimestamp || attempt >= attempts || !isTransientCodesignTimestampFailure(error)) {
+        throw error;
+      }
+      const delay = delays[attempt - 1] ?? delays.at(-1) ?? 0;
+      process.stderr.write(`[macOS codesign] transient TSA failure; retry ${attempt + 1}/${attempts} in ${delay}s\n`);
+      try {
+        if (delay > 0) sleepSeconds(delay);
+      } catch {
+        // ignore sleep error
+      }
+    }
+  }
+  throw lastError;
+}
+
+function prepareNotarizationSubmission(input) {
   const { artifactPath, apiKeyPath, apiKeyId, apiIssuer } = input;
   const direct = macosArtifactCanBeSubmittedDirectly(artifactPath);
   const uploadPath = direct ? artifactPath : `${artifactPath}.notarize.zip`;
+  const attempts = input.submissionAttempts ?? 3;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new Error('submissionAttempts must be a positive integer');
+  }
+  return {
+    direct,
+    uploadPath,
+    attempts,
+    dittoArgs: ['-c', '-k', '--keepParent', artifactPath, uploadPath],
+    submitArgs: [
+      'notarytool', 'submit', uploadPath,
+      '--key', apiKeyPath,
+      '--key-id', apiKeyId,
+      '--issuer', apiIssuer,
+      '--wait',
+      '--output-format', 'json',
+    ],
+  };
+}
+
+function isRetryableNotarizationTransportError(error) {
+  return NOTARIZATION_TRANSPORT_FAILURE.test(errorText(error));
+}
+
+function* notarizationSubmissionSteps(input) {
+  const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
   try {
     if (!direct) {
       // `--keepParent` so the archive contains the bundle, not its contents.
-      run(MACOS_RELEASE_SIGNING_TOOLS.ditto, ['-c', '-k', '--keepParent', artifactPath, uploadPath]);
+      yield { type: 'run', tool: MACOS_RELEASE_SIGNING_TOOLS.ditto, args: dittoArgs };
     }
     // Retried, because the submission crosses the public internet and a single
     // TCP connect timeout otherwise destroys a release that has already spent
@@ -361,28 +537,63 @@ function submitForNotarization(input) {
     // turn a clear "Invalid" into a slow one. And `submit --wait` is safe to
     // repeat -- each attempt is an independent submission with its own id, so a
     // retry cannot corrupt a submission that did in fact arrive.
-    const attempts = input.submissionAttempts ?? 3;
     let lastError;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       try {
-        return parseNotarizationSubmission(run(MACOS_RELEASE_SIGNING_TOOLS.xcrun, [
-          'notarytool', 'submit', uploadPath,
-          '--key', apiKeyPath,
-          '--key-id', apiKeyId,
-          '--issuer', apiIssuer,
-          '--wait',
-          '--output-format', 'json',
-        ]));
+        const output = yield { type: 'run', tool: MACOS_RELEASE_SIGNING_TOOLS.xcrun, args: submitArgs };
+        return parseNotarizationSubmission(output);
       } catch (error) {
-        const text = `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;
-        if (attempt === attempts || !NOTARIZATION_TRANSPORT_FAILURE.test(text)) throw error;
+        if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
         lastError = error;
       }
     }
     throw lastError;
   } finally {
-    if (!direct) rmSync(uploadPath, { force: true });
+    if (!direct) {
+      yield { type: 'cleanup', path: uploadPath };
+    }
   }
+}
+
+function submitForNotarization(input) {
+  const steps = notarizationSubmissionSteps(input);
+  let next = steps.next();
+  while (!next.done) {
+    const step = next.value;
+    if (step.type === 'cleanup') {
+      const uploadPath = step.path;
+      rmSync(uploadPath, { force: true });
+      next = steps.next();
+    } else {
+      try {
+        next = steps.next(run(step.tool, step.args));
+      } catch (error) {
+        next = steps.throw(error);
+      }
+    }
+  }
+  return next.value;
+}
+
+async function submitForNotarizationAsync(input, dependencies = {}) {
+  const execAsync = dependencies.runAsync ?? runAsync;
+  const remove = dependencies.rm ?? ((path) => rmSync(path, { force: true }));
+  const steps = notarizationSubmissionSteps(input);
+  let next = steps.next();
+  while (!next.done) {
+    const step = next.value;
+    if (step.type === 'cleanup') {
+      await remove(step.path);
+      next = steps.next();
+    } else {
+      try {
+        next = steps.next(await execAsync(step.tool, step.args));
+      } catch (error) {
+        next = steps.throw(error);
+      }
+    }
+  }
+  return next.value;
 }
 
 export function notarizeAndStaple(input) {
@@ -428,11 +639,16 @@ export function notarizeAndStaple(input) {
   return buildNotarizationRecord({ submission, ticketSha256, stapled: true, stapleValidated: true });
 }
 
+export function resolveCleanupExtraPaths({ runnerTemp, env = process.env } = {}) {
+  const defaultNotaryKeyPath = runnerTemp ? join(runnerTemp, 'imcodes-macos-notary.p8') : '';
+  return Array.from(new Set([env?.IMCODES_MACOS_NOTARY_KEY_PATH, defaultNotaryKeyPath].filter(Boolean)));
+}
+
 /** Delete the throwaway keychain and refuse to finish while anything remains. */
 export function removeSigningMaterial(input) {
-  const { keychainPath, extraPaths = [] } = input;
+  const { keychainPath, extraPaths = [], runCommand = run } = input;
   try {
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
   } catch {
     // Already gone, or never created: the assertion below is the real gate.
   }
@@ -456,7 +672,7 @@ export function removeSigningMaterial(input) {
   });
   assertSigningMaterialRemoved({
     keychainPath,
-    keychainListOutput: run(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+    keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
     remainingPaths: stillPresent,
   });
 }
@@ -554,14 +770,14 @@ async function main(argv) {
     // choice to each call site is how one of them silently stops stapling.
     const record = macosArtifactSupportsStapling(artifactPath)
       ? notarizeAndStaple({ artifactPath, ...credentials })
-      : notarizeExecutable({ artifactPath, ...credentials });
+      : await notarizeExecutableAsync({ artifactPath, ...credentials });
     process.stdout.write(`${JSON.stringify(record)}\n`);
     return;
   }
   if (mode === 'cleanup') {
     removeSigningMaterial({
       keychainPath,
-      extraPaths: [process.env.IMCODES_MACOS_NOTARY_KEY_PATH].filter(Boolean),
+      extraPaths: resolveCleanupExtraPaths({ runnerTemp, env: process.env }),
     });
     return;
   }

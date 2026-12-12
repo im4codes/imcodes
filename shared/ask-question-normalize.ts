@@ -12,6 +12,7 @@ export type AskQuestionToolName = (typeof ASK_QUESTION_TOOL_NAMES)[number];
 export interface AskOption {
   label: string;
   description?: string;
+  recommended?: boolean;
 }
 
 export interface AskQuestionItem {
@@ -19,6 +20,107 @@ export interface AskQuestionItem {
   header?: string;
   multiSelect?: boolean;
   options?: AskOption[];
+}
+
+const RECOMMENDED_OPTION_TOKEN_SOURCE =
+  '(?:\\(\\s*recommended\\s*\\)|\\[\\s*recommended\\s*\\]|[（(]\\s*推荐\\s*[)）]|[【\\[]\\s*推荐\\s*[】\\]])';
+const RECOMMENDED_OPTION_START_RE = new RegExp(`^${RECOMMENDED_OPTION_TOKEN_SOURCE}`, 'iu');
+const RECOMMENDED_OPTION_END_RE = new RegExp(`${RECOMMENDED_OPTION_TOKEN_SOURCE}$`, 'iu');
+
+/**
+ * Detect whether an ask-question option is explicitly marked as recommended
+ * (either via boolean `recommended: true` or via explicit start/end markers
+ * such as `(Recommended)`, `[Recommended]`, `（推荐）`, `(推荐)`, `【推荐】`, `[推荐]`).
+ * Avoids false-positives on negative or mid-sentence prose.
+ */
+export function isRecommendedAskOption(option: AskOption): boolean {
+  if (option.recommended === true) return true;
+  const label = typeof option.label === 'string' ? option.label.trim() : '';
+  if (!label) return false;
+  return RECOMMENDED_OPTION_START_RE.test(label) || RECOMMENDED_OPTION_END_RE.test(label);
+}
+
+/**
+ * Build initial selection Sets for each question, pre-selecting recommended option(s)
+ * when present (first recommended for single-select; all recommended for multi-select),
+ * and leaving questions without recommended options unselected.
+ */
+export function getDefaultAskQuestionSelections(questions: readonly AskQuestionItem[]): Array<Set<number>> {
+  return questions.map((q) => {
+    const options = q.options;
+    if (!options || options.length === 0) return new Set<number>();
+    const recommendedIndices: number[] = [];
+    for (let i = 0; i < options.length; i++) {
+      if (isRecommendedAskOption(options[i]!)) {
+        recommendedIndices.push(i);
+      }
+    }
+    if (recommendedIndices.length === 0) return new Set<number>();
+    if (q.multiSelect) return new Set(recommendedIndices);
+    return new Set([recommendedIndices[0]!]);
+  });
+}
+
+export interface DefaultAskQuestionAnswer {
+  answer: string;
+  summaryLabel: string;
+}
+
+/**
+ * Build an automatic recommended answer string (`[Header] label\n...`) and a
+ * concise summary label ONLY when EVERY question in `questions` has at least
+ * one recommended selection, so partial multi-question prompts never submit "skip".
+ */
+export function buildDefaultAskQuestionAnswer(
+  questions: readonly AskQuestionItem[],
+): DefaultAskQuestionAnswer | null {
+  if (!Array.isArray(questions) || questions.length === 0) return null;
+  const selections = getDefaultAskQuestionSelections(questions);
+  const answerLines: string[] = [];
+  const labelParts: string[] = [];
+
+  for (let qi = 0; qi < questions.length; qi++) {
+    const q = questions[qi]!;
+    const selectedSet = selections[qi];
+    if (!selectedSet || selectedSet.size === 0 || !q.options || q.options.length === 0) {
+      return null;
+    }
+    const chosen = [...selectedSet]
+      .sort((a, b) => a - b)
+      .map((idx) => q.options![idx]?.label?.trim())
+      .filter((label): label is string => Boolean(label));
+    if (chosen.length === 0) return null;
+    const joined = chosen.join(', ');
+    const header = typeof q.header === 'string' ? q.header.trim() : '';
+    answerLines.push(header ? `[${header}] ${joined}` : joined);
+    labelParts.push(joined);
+  }
+
+  const answer = answerLines.join('\n');
+  const rawSummary = labelParts.join(' · ');
+  const summaryLabel = rawSummary.length <= 60 ? rawSummary : `${rawSummary.slice(0, 57)}...`;
+  return { answer, summaryLabel };
+}
+
+/**
+ * Deterministic semantic signature over question text, headers, multiSelect,
+ * and option labels/descriptions/recommended status so UI surfaces reset cleanly
+ * when options or recommendations update under the same toolUseId/eventId
+ * without resetting on object-reference churn or timer ticks.
+ */
+export function getAskQuestionSignature(questions: readonly AskQuestionItem[]): string {
+  return JSON.stringify(
+    questions.map((q) => ({
+      q: q.question,
+      h: q.header ?? '',
+      m: Boolean(q.multiSelect),
+      o: (q.options ?? []).map((opt) => ({
+        l: opt.label,
+        d: opt.description ?? '',
+        r: isRecommendedAskOption(opt),
+      })),
+    })),
+  );
 }
 
 export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
@@ -79,7 +181,18 @@ export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
         const description = typeof optRecord.description === 'string' && optRecord.description.trim()
           ? optRecord.description.trim()
           : undefined;
-        parsedOptions.push(description ? { label, description } : { label });
+        const recommended = typeof optRecord.recommended === 'boolean'
+          ? optRecord.recommended
+          : typeof optRecord.isRecommended === 'boolean'
+            ? optRecord.isRecommended
+            : typeof optRecord.is_recommended === 'boolean'
+              ? optRecord.is_recommended
+              : undefined;
+        parsedOptions.push({
+          label,
+          ...(description ? { description } : {}),
+          ...(recommended !== undefined ? { recommended } : {}),
+        });
       }
       if (parsedOptions.length > 0) options = parsedOptions;
     }

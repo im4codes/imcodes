@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json && node scripts/copy-worker-bootstraps.mjs",
+    "build:enterprise-contracts": "tsc -p tsconfig.enterprise-contracts.json",
+    "migrate": "node dist/server/src/db/migrate-cli.js",
+    "migrate:dev": "tsx src/db/migrate-cli.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",

@@ -51,7 +51,7 @@
   min-height: 0;
   height: 100%;
   flex-direction: column;
-  background: #050b13;
+  background: var(--chrome-bg);
 }
 
 .remote-desktop-wall-standalone {
@@ -88,10 +88,8 @@
 .remote-desktop-wall-header {
   justify-content: space-between;
   cursor: move;
-  background:
-    linear-gradient(90deg, rgb(14 28 47 / 98%), rgb(8 18 32 / 98%)),
-    var(--chrome-panel);
-  box-shadow: inset 0 -1px rgb(56 189 248 / 8%);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015)), var(--chrome-panel);
+  box-shadow: inset 0 -1px rgba(255, 255, 255, 0.08);
 }
 
 .remote-desktop-workspace-actions,
@@ -116,16 +114,12 @@
 .remote-desktop-workspace-tabbar {
   justify-content: flex-start;
   cursor: move;
-  /* Top workspace rail sits above the toolbar cockpit deck with a crisp cyan horizon. */
   align-items: flex-end;
   padding: 7px 12px 0;
   background:
-    radial-gradient(110% 145% at 18% -40%, rgb(34 211 238 / 13%), transparent 60%),
-    linear-gradient(180deg, #040811 0%, var(--chrome-bg) 100%);
-  border-bottom: 1px solid rgb(34 211 238 / 34%);
-  box-shadow:
-    inset 0 1px 0 rgb(125 211 252 / 9%),
-    0 1px 12px rgb(6 182 212 / 10%);
+    linear-gradient(180deg, #12161c 0%, var(--chrome-bg) 100%);
+  border-bottom: 1px solid rgb(34 211 238 / 20%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add,
@@ -140,13 +134,12 @@
   min-width: 30px;
   min-height: 30px;
   place-items: center;
-  border: 1px solid rgb(56 189 248 / 28%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 8px;
-  color: #a9d6ee;
-  background: linear-gradient(180deg, rgb(17 39 62 / 92%) 0%, rgb(8 20 35 / 96%) 100%);
+  color: #cbd5e1;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.115), rgba(255, 255, 255, 0.045));
   box-shadow:
-    inset 0 1px 0 rgb(125 211 252 / 14%),
-    inset 0 -1px 0 rgb(0 0 0 / 38%),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 2px 6px rgb(0 0 0 / 32%);
   transition: border-color 140ms ease, color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 140ms ease;
 }
@@ -157,7 +150,7 @@
   align-items: center;
   padding-inline: 14px 8px;
   border: 0;
-  color: #6f93a8;
+  color: #94a3b8;
   background: transparent;
   font-weight: 500;
   white-space: nowrap;
@@ -177,35 +170,33 @@
 
 .remote-desktop-workspace-icon-button:hover:not(:disabled),
 .remote-desktop-workspace-chrome-button:hover:not(:disabled) {
-  border-color: rgb(34 211 238 / 72%);
-  color: #e6fcff;
-  background: linear-gradient(180deg, rgb(22 57 88 / 95%) 0%, rgb(11 30 50 / 98%) 100%);
-  box-shadow:
-    0 0 16px rgb(34 211 238 / 22%),
-    inset 0 1px 0 rgb(165 243 252 / 24%);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.08));
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   transform: translateY(-1px);
 }
 
 .remote-desktop-workspace-icon-button:focus-visible,
 .remote-desktop-workspace-chrome-button:focus-visible {
-  outline: 2px solid rgb(56 189 248 / 76%);
+  outline: 2px solid rgba(255, 255, 255, 0.45);
   outline-offset: 2px;
 }
 
 .remote-desktop-workspace-tab:hover {
-  color: #cdeefc;
+  color: #f1f5f9;
 }
 
 .remote-desktop-workspace-tab:focus-visible {
-  outline: 2px solid rgb(56 189 248 / 76%);
+  outline: 2px solid rgba(255, 255, 255, 0.45);
   outline-offset: -3px;
   border-radius: 7px;
 }
 
 .remote-desktop-workspace-tab[aria-selected="true"] {
-  color: #eafdff;
+  color: #ffffff;
   font-weight: 600;
-  text-shadow: 0 0 12px rgb(34 211 238 / 45%);
+  text-shadow: none;
 }
 
 .remote-desktop-workspace-icon-button:disabled {
@@ -246,41 +237,33 @@
   position: relative;
   gap: 0;
   margin-bottom: -1px; /* sit on (and, when active, cover) the rail's bottom line */
-  border: 1px solid rgb(56 189 248 / 18%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-bottom: 0;
   border-radius: 9px 9px 0 0;
-  background: linear-gradient(180deg, rgb(16 34 55 / 80%), rgb(8 19 33 / 90%));
-  box-shadow: inset 0 1px 0 rgb(125 211 252 / 8%);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   white-space: nowrap;
   transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .remote-desktop-workspace-host-tab:hover {
-  background: linear-gradient(180deg, rgb(22 48 74 / 90%), rgb(11 25 43 / 95%));
-  border-color: rgb(56 189 248 / 38%);
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 
-/* The active tab opens into the toolbar telemetry deck below with a glowing
-   cyan specular rim and bottom plasma seam. */
 .remote-desktop-workspace-host-tab.is-active {
   z-index: 1;
-  border-color: rgb(34 211 238 / 62%);
-  background: linear-gradient(180deg, rgb(18 61 88) 0%, rgb(11 32 52) 52%, var(--chrome-panel) 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(165 243 252 / 34%),
-    inset 0 0 14px rgb(34 211 238 / 10%),
-    0 -8px 22px -10px rgb(34 211 238 / 45%);
+  border-color: rgba(255, 255, 255, 0.34);
+  background: linear-gradient(160deg, #4a4e55 0%, #2a2f36 60%, var(--chrome-panel) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
-/* The active marker sits on the tab's straight bottom edge: a bar along the
-   rounded top overhung the corner curves and looked a piece too long. */
 .remote-desktop-workspace-host-tab.is-active::before {
   content: "";
   position: absolute;
   inset: auto 0 0;
   height: 2px;
-  background: linear-gradient(90deg, rgb(34 211 238 / 45%), var(--chrome-accent) 28%, #67e8f9 55%, #38bdf8 85%, rgb(56 189 248 / 45%));
-  box-shadow: 0 0 12px rgb(34 211 238 / 80%);
+  background: var(--chrome-accent);
   pointer-events: none;
 }
 
@@ -334,10 +317,10 @@
 }
 
 .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add:hover:not(:disabled) {
-  border-color: rgb(56 189 248 / 44%);
-  background: rgb(14 45 70 / 56%);
-  box-shadow: 0 0 12px rgb(34 211 238 / 18%), inset 0 1px 0 rgb(165 243 252 / 14%);
-  color: #d8f7ff;
+  border-color: rgba(255, 255, 255, 0.30);
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  color: #ffffff;
 }
 
 .remote-desktop-workspace-wall {
@@ -346,9 +329,7 @@
   min-height: 0;
   overflow: auto;
   padding: 10px;
-  background:
-    radial-gradient(circle at 50% 0%, rgb(17 77 105 / 13%), transparent 42%),
-    #050b13;
+  background: var(--chrome-bg);
 }
 
 .remote-desktop-wall-grid {
@@ -366,10 +347,10 @@
   min-width: 0;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  border: 1px solid rgb(77 154 196 / 20%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
-  background: #02060b;
-  box-shadow: 0 10px 26px rgb(0 0 0 / 28%), inset 0 0 0 1px rgb(255 255 255 / 2%);
+  background: #06080c;
+  box-shadow: 0 10px 26px rgb(0 0 0 / 28%), inset 0 0 0 1px rgb(255 255 255 / 4%);
   cursor: pointer;
   user-select: none;
 }
@@ -393,9 +374,9 @@
   min-height: 24px;
   padding: 3px 9px;
   overflow: hidden;
-  border-bottom: 1px solid rgb(90 190 230 / 18%);
-  color: #dff7ff;
-  background: linear-gradient(180deg, rgb(3 15 25 / 92%), rgb(3 15 25 / 70%));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f1f5f9;
+  background: linear-gradient(180deg, rgba(16, 20, 26, 0.92), rgba(16, 20, 26, 0.72));
   box-shadow: 0 5px 14px rgb(0 0 0 / 22%);
   font-size: 11px;
   font-weight: 650;
@@ -442,10 +423,8 @@
   flex-direction: column;
   gap: 10px;
   padding: 14px;
-  color: #b8d4e3;
-  background:
-    radial-gradient(circle at 50% 45%, rgb(15 61 86 / 22%), transparent 52%),
-    linear-gradient(180deg, rgb(2 6 11 / 40%), rgb(2 6 11 / 86%));
+  color: #cbd5e1;
+  background: linear-gradient(180deg, rgba(8, 11, 16, 0.45), rgba(8, 11, 16, 0.88));
   pointer-events: none;
 }
 
@@ -454,10 +433,10 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border: 1px solid rgb(88 180 224 / 18%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
-  background: rgb(4 16 27 / 78%);
-  box-shadow: 0 0 18px rgb(14 165 233 / 7%);
+  background: rgba(18, 22, 28, 0.86);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
   font-size: 12px;
   letter-spacing: .02em;
 }
@@ -484,19 +463,19 @@
 .remote-desktop-wall-tile-retry {
   min-height: 30px;
   padding: 6px 13px;
-  border: 1px solid rgb(56 189 248 / 46%);
+  border: 1px solid rgba(255, 255, 255, 0.28);
   border-radius: 7px;
-  color: #ddf8ff;
-  background: linear-gradient(180deg, rgb(13 78 106 / 92%), rgb(6 42 62 / 96%));
-  box-shadow: 0 0 18px rgb(14 165 233 / 12%);
+  color: #ffffff;
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   pointer-events: auto;
   cursor: pointer;
 }
 
 .remote-desktop-wall-tile-retry:hover,
 .remote-desktop-wall-tile-retry:focus-visible {
-  border-color: rgb(103 232 249 / 82%);
-  box-shadow: 0 0 20px rgb(34 211 238 / 20%);
+  border-color: rgba(255, 255, 255, 0.45);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   outline: none;
 }
 
@@ -511,28 +490,26 @@
   min-height: 0;
   aspect-ratio: 16 / 9;
   place-items: center;
-  border: 1px dashed rgb(56 189 248 / 42%);
+  border: 1px dashed rgba(255, 255, 255, 0.22);
   border-radius: 8px;
-  color: rgb(125 211 252 / 76%);
-  background:
-    linear-gradient(135deg, rgb(14 35 54 / 62%), rgb(5 15 26 / 82%)),
-    repeating-linear-gradient(0deg, transparent 0 22px, rgb(56 189 248 / 3%) 23px),
-    repeating-linear-gradient(90deg, transparent 0 22px, rgb(56 189 248 / 3%) 23px);
-  box-shadow: inset 0 0 26px rgb(14 165 233 / 5%);
+  color: rgba(226, 232, 240, 0.65);
+  background: rgba(255, 255, 255, 0.03);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
 .remote-desktop-wall-add-slot > span {
   font: 300 clamp(34px, 6vw, 64px)/1 ui-monospace, monospace;
-  text-shadow: 0 0 18px rgb(34 211 238 / 34%);
+  text-shadow: none;
 }
 
 .remote-desktop-wall-add-slot:hover,
 .remote-desktop-wall-add-slot:focus-visible {
-  border-color: rgb(103 232 249 / 82%);
-  color: #cffafe;
-  box-shadow: inset 0 0 36px rgb(14 165 233 / 10%), 0 0 20px rgb(34 211 238 / 12%);
+  border-color: rgba(255, 255, 255, 0.44);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   outline: none;
 }
 
@@ -547,10 +524,10 @@
   overflow: auto;
   gap: 6px;
   padding: 10px;
-  border: 1px solid rgb(56 189 248 / 35%);
-  border-radius: 10px;
-  background: rgb(5 15 27 / 97%);
-  box-shadow: 0 18px 46px rgb(0 0 0 / 55%), 0 0 24px rgb(14 165 233 / 8%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(24, 28, 36, 0.98), rgba(14, 17, 23, 0.99));
+  box-shadow: 0 18px 46px rgb(0 0 0 / 55%), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .remote-desktop-wall-picker-head,
@@ -563,11 +540,31 @@
 
 .remote-desktop-wall-picker > button {
   padding: 9px 10px;
-  border: 1px solid rgb(56 189 248 / 18%);
-  border-radius: 7px;
-  color: #c9e8f5;
-  background: rgb(12 32 50 / 82%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.06);
   text-align: left;
+  min-width: 0;
+}
+
+.remote-desktop-wall-picker-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.remote-desktop-wall-picker-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-wall-picker-remark {
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 .remote-desktop-wall-context-menu {
@@ -577,10 +574,10 @@
   width: 238px;
   gap: 4px;
   padding: 7px;
-  border: 1px solid rgb(56 189 248 / 35%);
-  border-radius: 10px;
-  background: rgb(5 15 27 / 98%);
-  box-shadow: 0 18px 48px rgb(0 0 0 / 62%), 0 0 22px rgb(14 165 233 / 10%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(24, 28, 36, 0.98), rgba(14, 17, 23, 0.99));
+  box-shadow: 0 18px 48px rgb(0 0 0 / 62%), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(14px);
 }
 
@@ -592,16 +589,16 @@
   padding: 8px 9px;
   border: 0;
   border-radius: 6px;
-  color: #c8e4f2;
+  color: #e2e8f0;
   background: transparent;
   text-align: left;
 }
 
 .remote-desktop-wall-context-menu button:hover,
 .remote-desktop-wall-context-menu button:focus-visible {
-  color: #e6fbff;
-  background: rgb(14 116 144 / 25%);
-  outline: 1px solid rgb(34 211 238 / 38%);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+  outline: 1px solid rgba(255, 255, 255, 0.28);
 }
 
 .remote-desktop-wall-context-menu button.is-danger { color: #fda4af; }
@@ -610,7 +607,7 @@
   display: grid;
   gap: 2px;
   padding-block: 4px;
-  border-block: 1px solid rgb(56 189 248 / 13%);
+  border-block: 1px solid rgba(255, 255, 255, 0.10);
 }
 
 .remote-desktop-wall-context-group > span {
@@ -771,8 +768,9 @@
 
 }
 
-/* Native macOS Designed-for-iPad / Mac desktop host: disable backdrop-filter compositor blur
-   to prevent costly WebKit re-rasterization hitches on macOS Space switches. */
+/* Native macOS Designed-for-iPad / Mac desktop host & mobile Capacitor iOS: disable
+   backdrop-filter compositor blur to prevent costly WebKit re-rasterization hitches. */
+html[data-native-platform="ios"] .remote-desktop-wall-context-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-wall-context-menu {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;

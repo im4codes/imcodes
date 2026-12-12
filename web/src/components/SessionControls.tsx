@@ -1,3 +1,4 @@
+import type { R2UploadPhase } from '../r2-resumable-upload.js';
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useImperativeHandle } from 'preact/hooks';
 import { createPortal, forwardRef, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -22,6 +23,15 @@ import { ConfirmButton } from './ConfirmButton.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
+import { FILE_RELAY_MODE, type FileRelayMode } from '@shared/r2-relay.js';
+import {
+  getCurrentServerDefaultUploadTransport,
+  getFileRelayUser,
+  isServerR2RelayEnabled,
+  readServerDefaultUploadTransport,
+  saveServerDefaultUploadTransport,
+  subscribeR2RelayState,
+} from '../r2-relay-preference.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SupervisionHeartbeatBadge } from './SupervisionHeartbeatBadge.js';
 import * as VoiceInput from './VoiceInput.js';
@@ -36,6 +46,13 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
+import { hasNativeProPlugin, polishTranscriptViaNativePro, triggerNativeProHapticSignature } from '../pro-extension.js';
+import {
+  encodeVoiceHotwordProjectKey,
+  hasVoiceHotwordsSettingsHandler,
+  openVoiceHotwordsSettings,
+  type VoiceHotwordProjectInput,
+} from '../voice-hotwords.js';
 import {
   VoiceStreamingRobot,
   applyVoiceRobotLevel,
@@ -43,7 +60,23 @@ import {
   clearVoiceRobotLevel,
 } from './VoiceStreamingRobot.js';
 import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions } from '../util/composer-focus.js';
+import { triggerHaptic } from '../util/haptics.js';
+import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
+import { readClipboardContent, type ClipboardContentResult } from '../util/clipboard.js';
+import {
+  canSyncIosPasteOverlay,
+  hideIosPasteOverlay,
+  isElementTopmostForPasteOverlay,
+  isIosNativePasteControlSupported,
+  isNativeIosRuntime,
+  registerIosPasteConsumer,
+  resolveOpaqueButtonColors,
+  syncIosPasteOverlay,
+  type NativePasteSyncIntent,
+  type ParsedNativePasteEvent,
+} from '../util/ios-paste-control.js';
+import { readChatClipboardText } from '../util/dom-to-text.js';
 import {
   buildNotepadInlineMessage,
   buildNotepadTranscriptFileName,
@@ -57,25 +90,45 @@ import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
 import { agentSkillSourceLabel, buildAgentSkillMarker } from '@shared/agent-skill-references.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
+import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
-import { getActiveCssZoom } from '../ui-scale.js';
+import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  applyContentEditableCaretTarget,
+  placeContentEditableCaretAtPoint,
+  resolveContentEditableCaretAtPoint,
+} from '../zoom-caret.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { insertAliasMarkerAtCaret } from '../util/alias-insert.js';
 import { buildAliasSendExtra } from '../util/alias-send.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import {
+  formatOtherGroupBadge,
+  type GroupedMachineSearchResult,
   MACHINE_GROUP_ALL,
   machineGroupsOf,
   machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   stepMachineGroupTab,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
-import { insertMachineMarkerAtCaret } from '../util/machine-insert.js';
+import { insertMachineMarkerAtCaret, insertPlainTextAtCaret } from '../util/machine-insert.js';
 import { buildMachineSendExtra } from '../util/machine-send.js';
-import { matchInlineMachineTrigger, stripInlineMachineTrigger } from '../util/machine-trigger.js';
-import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
+import { buildPinnedMachineEntries, type PinnedMachineEntry } from '../util/machine-targets.js';
+import {
+  isInlineMachineQueryPaste,
+  matchInlineMachineTrigger,
+  stripInlineMachineTrigger,
+} from '../util/machine-trigger.js';
+import {
+  MACHINE_IDENTITY_UNAVAILABLE,
+  convertRemoteDesktopCitationsToComposerReferences,
+} from '@shared/machine-reference.js';
+import type { MachineListItem } from '../api/machines.js';
+import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
+import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
 import { parseAliasMarkers } from '@shared/alias-types.js';
 import { filterTaskPairReferences, matchTaskPairReferenceTrigger, openTaskPairReferences, replaceTaskPairReferenceTrigger, taskPairReferenceStatusKey, type TaskPairReference } from '../util/task-pair-reference.js';
 import {
@@ -90,10 +143,13 @@ import { CODEX_FAST_OFF_COMMAND, isCodexFastServiceTier } from '@shared/codex-se
 import {
   computeModelDropdownStyle,
   readSafeAreaBottomPx,
+  readSafeAreaLeftPx,
+  readSafeAreaRightPx,
   readSafeAreaTopPx,
+  resolveQuickSdkDropdownOptions,
 } from '../util/model-dropdown-style.js';
 
-export { computeModelDropdownStyle };
+export { computeModelDropdownStyle, resolveQuickSdkDropdownOptions };
 import { isInsufficientCapacityError } from '../upload-error.js';
 import { MobileDpad, DPAD_ARROW_SEQUENCES } from './MobileDpad.js';
 import { P2pConfigPanel, buildP2pWorkflowLaunchEnvelopeFromConfig } from './P2pConfigPanel.js';
@@ -122,7 +178,10 @@ import {
 import { isRecommendedCombo, useP2pCustomCombos } from './p2p-combos.js';
 import { parseBooleanish, usePref } from '../hooks/usePref.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
-import { PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
+import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
+import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
+import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
@@ -134,9 +193,9 @@ import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
-import { getPcAppBridge, isNativeMacDesktop, isPcAppInlineVoiceSupported, type PcAppVoiceInputDevice } from '../native-platform.js';
+import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
 import { setBackgroundTransferKeepAliveLabels } from '../background-transfer-keepalive.js';
-import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended } from '../upload-suspend-wait.js';
+import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended, subscribeToNativeUploadResume } from '../upload-suspend-wait.js';
 import {
   deletePendingUpload,
   listPendingUploadsForKey,
@@ -146,8 +205,12 @@ import {
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { registerMacVoiceComposerHandler } from '../mac-voice-shortcut.js';
 import { DirectFileTransferFailure, FILE_UPLOAD_TRANSPORT_MODE, prewarmDirectFileLease, resolveResumableUploadIdentity, uploadFileWithDirectFallback, type FileUploadTransportMode } from '../direct-file-transfer.js';
-import { patchSessionSupervision } from '../api.js';
-import { isImeComposingKeyEvent } from '../ime-keyboard.js';
+import { autoResolveSessionSupervision, patchSessionSupervision } from '../api.js';
+import {
+  isImeComposingKeyEvent,
+  shouldHealImeOnInputEvent,
+  shouldHealImeOnKeyDownEvent,
+} from '../ime-keyboard.js';
 import { collectSettledQueuedIds } from '../session-controls-queue.js';
 import { deriveSessionLiveStatus, isRunningSessionState } from '../session-live-status.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
@@ -196,6 +259,12 @@ import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { shortModelLabel } from '../model-label.js';
 import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
 import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
+import { QuickSdkModelMenu, type QuickSdkSavedFields } from './QuickSdkModelMenu.js';
+import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
+import type { SessionSwitchBaseline, SessionSwitchComparable } from '../session-state-updates.js';
+import { isQuickSdkSwitchAllowed, supportsQuickModelTrigger } from './quick-sdk-model.js';
+import { findQuickSdkChoice, getQuickSwitchableSdkGroups } from './quick-sdk-model.js';
+import { getSessionAgentLabel } from './session-agent-options.js';
 import { loadCodexModelPreference, loadLegacyCodexModelPreferenceForModelessSession, saveCodexModelPreference } from '../codex-model-preference.js';
 import { saveAgyModelPreference } from '../agy-model-preference.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
@@ -210,7 +279,11 @@ import {
   evaluateAutomaticSupervisionEnablement,
 } from '@shared/supervision-config.js';
 import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
-import { SESSION_MODEL_COMMAND, shouldHideOptimisticUserMessageForSessionControl } from '@shared/session-control-commands.js';
+import {
+  SESSION_MODEL_COMMAND,
+  isSlashControlCommandText,
+  shouldHideOptimisticUserMessageForSessionControl,
+} from '@shared/session-control-commands.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 import type { SharedActorEnvelope } from '@shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
@@ -236,10 +309,16 @@ import { recordPerfRender } from '../perf-render-debug.js';
 export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
 export const ATTACHMENT_BADGE_COLLAPSE_THRESHOLD = 3;
 export const ATTACHMENT_BADGE_COLLAPSED_VISIBLE_COUNT = 2;
-const VOICE_HOLD_TAP_GUARD_MS = 145;
-const VOICE_HOLD_UNFOCUSED_DELAY_MS = 175;
-const VOICE_HOLD_SLIDE_INTENT_MS = 90;
-const VOICE_HOLD_SLIDE_PROMOTE_PX = 14;
+const VOICE_HOLD_TAP_GUARD_MS = 280;
+const EMBEDDED_VOICE_LONG_PRESS_MS = 450;
+const EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX = 12;
+const EMBEDDED_VOICE_TOUCH_CONTEXTMENU_GUARD_MS = 1200;
+const AUTO_DICTATE_TOAST_MS = 1800;
+const VOICE_HOLD_EARLY_PRIME_DELAY_MS = 140;
+const VOICE_HOLD_EARLY_PRIME_RETRY_MS = 230;
+const VOICE_HOLD_UNFOCUSED_DELAY_MS = 350;
+const VOICE_HOLD_SLIDE_INTENT_MS = 180;
+const VOICE_HOLD_SLIDE_PROMOTE_PX = 24;
 const VOICE_HOLD_MOVE_SLOP_PX = 18;
 const VOICE_HOLD_SCROLL_ABORT_PX = 40;
 const VOICE_HOLD_CANCEL_THRESHOLD_PX = 44;
@@ -247,6 +326,8 @@ const VOICE_HOLD_EDIT_THRESHOLD_PX = 44;
 const VOICE_HOLD_SLIDE_MAX_PX = 84;
 const VOICE_HOLD_START_TIMEOUT_MS = 10_000;
 const VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS = 2500;
+const VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS = 30_000;
+const VOICE_HOLD_ORPHANED_DRAIN_MS = 28_000; // Allow the remote HTTP ASR final tail before a re-tap intervenes.
 const VOICE_HOLD_DROP_ANIMATION_MS = 300;
 export const VOICE_HOLD_COMPOSER_CLEARANCE_GAP_PX = 16;
 const VOICE_HOLD_BAR_COUNT = 28;
@@ -354,6 +435,7 @@ interface VoiceHoldHudProps {
   serviceLabel?: string;
   fallbackReason?: string | null;
   transcriptRef: RefObject<HTMLDivElement>;
+  onClose: () => void;
 }
 
 /**
@@ -362,7 +444,7 @@ interface VoiceHoldHudProps {
  */
 const VoiceHoldHud = memo(
   forwardRef<VoiceHoldHudHandle, VoiceHoldHudProps>(function VoiceHoldHud(
-    { active, phase, zone, dragXRef, dropY, bottomClearance, text, recognizing, liveAudio, modelLoading = false, serviceLabel = '', fallbackReason = null, transcriptRef },
+    { active, phase, zone, dragXRef, dropY, bottomClearance, text, recognizing, liveAudio, modelLoading = false, serviceLabel = '', fallbackReason = null, transcriptRef, onClose },
     ref,
   ) {
     const { t } = useTranslation();
@@ -443,6 +525,19 @@ const VoiceHoldHud = memo(
         </div>
         <div class="voice-hold-hud-card">
           <div class="voice-hold-hud-header">
+            <button
+              type="button"
+              class="voice-hold-hud-close"
+              aria-label={t('common.cancel')}
+              onPointerUp={(event) => event.stopPropagation()}
+              onTouchEnd={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onClose();
+              }}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
             <span class={`voice-hold-hud-recognizing${voiceHoldStarting ? ' is-starting' : ''}${voiceHoldActuallyRecognizing ? ' is-recognizing' : ''}${voiceHoldEnded ? ' is-ended' : ''}`}>
               {voiceHoldStarting ? (
                 <span class="voice-hold-starting-spinner" aria-hidden="true" />
@@ -653,6 +748,56 @@ export function computeVoiceHoldBottomClearancePx(
   return Number.isFinite(clearance) && clearance > 0 ? clearance : null;
 }
 
+/**
+ * Compute fixed-position geometry for `.target-machine-dropdown`, giving desktop
+ * viewports taller vertical breathing room while clamping strictly to available space.
+ */
+export function computeTargetMachineDropdownStyle(
+  rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>,
+  viewportWidth: number,
+  viewportHeight: number,
+): JSX.CSSProperties {
+  const isDesktop = viewportWidth > 640;
+  const maxViewportWidth = viewportWidth > 16 ? viewportWidth - 16 : 240;
+  const width = isDesktop
+    ? Math.min(400, Math.max(320, maxViewportWidth))
+    : Math.min(340, maxViewportWidth);
+  let left = rect.left;
+  if (left + width > viewportWidth - 8) left = rect.right - width;
+  left = Math.max(8, Math.min(left, Math.max(8, viewportWidth - width - 8)));
+
+  const spaceAbove = Math.max(0, rect.top - 12);
+  const spaceBelow = Math.max(0, viewportHeight - rect.bottom - 12);
+  const preferredMaxHeight = isDesktop
+    ? Math.min(760, Math.max(520, Math.round(viewportHeight * 0.72)))
+    : 420;
+  const resolveMaxHeight = (available: number) => (
+    available > 0
+      ? Math.min(preferredMaxHeight, available)
+      : Math.min(preferredMaxHeight, 140)
+  );
+
+  if (spaceAbove >= spaceBelow) {
+    return {
+      position: 'fixed',
+      left,
+      bottom: Math.max(8, viewportHeight - rect.top + 6),
+      width,
+      maxHeight: resolveMaxHeight(spaceAbove),
+      zIndex: 1200,
+    };
+  }
+
+  return {
+    position: 'fixed',
+    left,
+    top: Math.min(Math.max(8, rect.bottom + 6), Math.max(8, viewportHeight - Math.min(160, spaceBelow + 8))),
+    width,
+    maxHeight: resolveMaxHeight(spaceBelow),
+    zIndex: 1200,
+  };
+}
+
 function computeVoiceHoldDropOffsetPx(
   transcriptEl: HTMLElement | null,
   composerEl: HTMLElement | null,
@@ -669,11 +814,45 @@ function computeVoiceHoldDropOffsetPx(
   return delta > 24 ? Math.min(delta, 560) : null;
 }
 
-function prewarmVoiceInput(options?: { requestPermission?: boolean }): void {
+const _localPrewarmSettlementListeners = new Set<() => void>();
+
+function notifyLocalPrewarmSettled(): void {
+  for (const listener of [..._localPrewarmSettlementListeners]) {
+    try {
+      listener();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function subscribeVoiceInputReadiness(listener: () => void): () => void {
+  _localPrewarmSettlementListeners.add(listener);
+  const subscribeFn = readVoiceInputMethod<(cb: () => void) => () => void>('subscribePrimeReadiness');
+  const unsubRemote = subscribeFn ? subscribeFn(listener) : null;
+  return () => {
+    _localPrewarmSettlementListeners.delete(listener);
+    if (typeof unsubRemote === 'function') {
+      try {
+        unsubRemote();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+}
+
+function prewarmVoiceInput(options?: { requestPermission?: boolean; forceRefresh?: boolean }): void {
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) return;
-  const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean }) => Promise<void> }).prewarm;
+  const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean; forceRefresh?: boolean }) => Promise<void> }).prewarm;
   if (typeof fn === 'function') {
-    void fn(options);
+    try {
+      void Promise.resolve(fn(options))
+        .catch(() => {})
+        .finally(notifyLocalPrewarmSettled);
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -683,7 +862,20 @@ function readVoiceInputMethod<T extends (...args: never[]) => unknown>(key: stri
   return typeof candidate === 'function' ? (candidate as T) : undefined;
 }
 
+function shouldPrimeVoiceInputEarlyHold(): boolean {
+  const composerFn = readVoiceInputMethod<() => boolean>('needsComposerHoldGesturePrime');
+  if (composerFn) return composerFn();
+  const fn = readVoiceInputMethod<() => boolean>('needsPointerDownGesturePrime');
+  if (fn) return fn();
+  return shouldPrimeVoiceInputOnPointerDown();
+}
+
 function shouldPrimeVoiceInputOnPointerDown(): boolean {
+  if (Object.prototype.hasOwnProperty.call(VoiceInput, 'needsNonBlockingComposerPointerDownPrime')) {
+    const fn = (VoiceInput as { needsNonBlockingComposerPointerDownPrime?: () => boolean })
+      .needsNonBlockingComposerPointerDownPrime;
+    if (typeof fn === 'function') return fn();
+  }
   if (Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')) {
     const fn = (VoiceInput as { needsPointerDownGesturePrime?: () => boolean }).needsPointerDownGesturePrime;
     if (typeof fn === 'function') return fn();
@@ -696,13 +888,29 @@ function shouldPrimeVoiceInputOnPointerDown(): boolean {
     || Object.prototype.hasOwnProperty.call(VoiceInput, 'primeWebGesture');
 }
 
-function primeVoiceInputGesture(options?: { deferAudioPause?: boolean }): boolean {
+function primeVoiceInputGesture(options?: {
+  deferAudioPause?: boolean;
+  projectKey?: VoiceHotwordProjectInput;
+  interruptPendingStop?: boolean;
+}): boolean {
   if (Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')) {
-    const fn = (VoiceInput as { primeVoiceGesture?: (opts?: { deferAudioPause?: boolean }) => boolean }).primeVoiceGesture;
+    const fn = (VoiceInput as {
+      primeVoiceGesture?: (opts?: {
+        deferAudioPause?: boolean;
+        projectKey?: VoiceHotwordProjectInput;
+        interruptPendingStop?: boolean;
+      }) => boolean;
+    }).primeVoiceGesture;
     if (typeof fn === 'function') return fn(options);
   }
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'primeWebGesture')) return false;
-  const fn = (VoiceInput as { primeWebGesture?: (opts?: { deferAudioPause?: boolean }) => boolean }).primeWebGesture;
+  const fn = (VoiceInput as {
+    primeWebGesture?: (opts?: {
+      deferAudioPause?: boolean;
+      projectKey?: VoiceHotwordProjectInput;
+      interruptPendingStop?: boolean;
+    }) => boolean;
+  }).primeWebGesture;
   return typeof fn === 'function' ? fn(options) : false;
 }
 
@@ -719,16 +927,21 @@ function cancelVoiceInputGesturePrime(): void {
   if (typeof fn === 'function') fn();
 }
 
-function triggerVoiceHoldHaptic(): void {
+function triggerVoiceHoldHaptic(
+  style: VoiceInput.HapticFeedbackStyle = 'medium',
+  durationMs = 20,
+): void {
   if (Object.prototype.hasOwnProperty.call(VoiceInput, 'triggerHapticFeedback')) {
-    const fn = (VoiceInput as { triggerHapticFeedback?: (ms?: number) => Promise<void> }).triggerHapticFeedback;
+    const fn = (VoiceInput as {
+      triggerHapticFeedback?: (ms?: number, style?: VoiceInput.HapticFeedbackStyle) => Promise<void>;
+    }).triggerHapticFeedback;
     if (typeof fn === 'function') {
-      void fn(20);
+      void fn(durationMs, style);
       return;
     }
   }
   try {
-    navigator.vibrate?.(20);
+    navigator.vibrate?.(durationMs);
   } catch {
     /* ignore */
   }
@@ -824,12 +1037,16 @@ interface Props {
   inputRef?: RefObject<HTMLDivElement>;
   /** Called after each shortcut/action button click — use to restore focus to xterm on desktop. */
   onAfterAction?: () => void;
+  /** Non-blocking error toast callback from parent shell. */
+  onErrorToast?: (message: string) => void;
   /** Called when stop is confirmed — immediately removes tab from state. */
   onStopProject?: (project: string) => void;
   /** Called when Rename is selected in the menu. */
   onRenameSession?: () => void;
   /** Called when Settings is selected in the menu. */
   onSettings?: (intent?: SessionSettingsOpenIntent) => void;
+  /** Called to navigate directly to Voice Hotwords settings for this project/scope. */
+  onOpenVoiceHotwordsSettings?: (projectKey: string | null) => void;
   /** Called when Share is selected in the send-adjacent more menu. */
   onShareSession?: (session: SessionInfo, subSessionId?: string | null) => void;
   /** Whether the active session tab is pinned. */
@@ -929,6 +1146,10 @@ interface Props {
   }>;
   /** Server ID — required for file upload. */
   serverId?: string;
+  /** Current server display name (used for Agent Host label in ^ picker). */
+  serverName?: string | null;
+  /** Open a controlled node's Remote Desktop workspace/window. */
+  onOpenRemoteDesktop?: (machine: MachineListItem) => void;
   /** Optional larger drop target that should behave like the composer upload area. */
   fileDropTargetRef?: RefObject<HTMLElement>;
   /** Quoted text segments from chat messages. */
@@ -947,6 +1168,10 @@ interface Props {
   pendingSharedUpload?: PendingSharedSessionUpload | null;
   /** Called after pendingSharedUpload has been consumed by the target session composer. */
   onPendingSharedUploadConsumed?: (id: string) => void;
+  /** Nonce for a native Pro voice intent targeting this session control surface. */
+  pendingVoiceOpenNonce?: number | null;
+  /** Called once pendingVoiceOpenNonce is consumed (or dropped on disabled target). */
+  onPendingVoiceOpenConsumed?: (nonce: number) => void;
   /** Compact mode for sub-session cards — only input, @, ⚡, 📎, send. */
   compact?: boolean;
   /** Whether this full control surface is the active keyboard target for window-level shortcuts. */
@@ -957,6 +1182,16 @@ interface Props {
   onOverlayOpenChange?: (open: boolean) => void;
   /** Optional local optimistic update when transport config changes through quick controls. */
   onTransportConfigSaved?: (transportConfig: Record<string, unknown> | null) => void;
+  /** Optional local optimistic update when quick SDK+model switcher changes provider/model. */
+  onSessionSaved?: (fields: QuickSdkSavedFields) => void;
+  getLatestSession?: () => SessionSwitchComparable | null | undefined;
+  onSessionSwitchCommit?: (
+    sessionName: string,
+    baseline: SessionSwitchBaseline | null,
+    applied: AppliedSessionRestartState | null,
+  ) => void;
+  /** Open the standalone CC Preset manager dialog (undefined for restricted shared actors). */
+  onOpenCcPresetManager?: () => void;
   /** Gate version-sensitive panels when the loaded frontend is stale. */
   onVersionSensitiveAction?: (featureLabel: string, action: () => void) => void;
   /** Reports the current composer text to parent surfaces (e.g. footer actions). */
@@ -1002,6 +1237,658 @@ function ComposerDeliveryModeIcon({ append }: { append: boolean }) {
       <circle cx="13.5" cy="13" r="3.5" />
       <path d="M13.5 11v2.25l1.5.9" />
     </svg>
+  );
+}
+
+function ComposerUploadPlusIcon() {
+  return (
+    <svg class="composer-upload-plus-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M10 4.25v11.5M4.25 10h11.5" />
+    </svg>
+  );
+}
+
+function ComposerRelayUploadIcon() {
+  return (
+    <svg class="composer-upload-relay-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M6.25 12.25h7.5a2.75 2.75 0 0 0 .35-5.48A3.85 3.85 0 0 0 6.75 6a2.85 2.85 0 0 0-.5 6.25Z" />
+      <path d="M10 15.75V7.75" />
+      <path d="M7.85 9.9 10 7.75l2.15 2.15" />
+      <circle cx="3.75" cy="15.75" r="1.25" />
+      <circle cx="16.25" cy="15.75" r="1.25" />
+      <path d="M4.85 14.85 6.95 12.6M15.15 14.85l-2.1-2.25" />
+    </svg>
+  );
+}
+
+interface ComposerUploadActionProps {
+  layout?: 'menu' | 'split';
+  buttonClass: string;
+  r2RelayAvailable: boolean;
+  uploadMenuOpen: boolean;
+  androidMediaTransport?: FileRelayMode | null;
+  onToggleMenu: () => void;
+  onToggleAndroidMediaMenu?: (transport: FileRelayMode) => void;
+  onOpenMenu: () => void;
+  onDirectUpload: () => void;
+  onRelayUpload: () => void;
+  defaultTransport?: FileRelayMode | null;
+  resolveDefaultTransport?: () => FileRelayMode | null;
+  onClearDefaultTransport?: () => void;
+  defaultCheckedLabel?: string;
+  buttonTitle?: string;
+  menuRef: { current: HTMLDivElement | null };
+  scope: UploadScope;
+  disabled: boolean;
+  uploading: boolean;
+  uploadingText: string;
+  uploadingGlyph: string;
+  directLabel: string;
+  relayLabel: string;
+  chooseFilesLabel?: string;
+  menuLabel: string;
+  preferAlignRight: boolean;
+  preferOpenDown?: boolean;
+  preventPointerBlur?: boolean;
+  showMediaActions?: boolean;
+  takePhotoLabel?: string;
+  photoLibraryLabel?: string;
+  onTakePhoto?: (transport?: FileRelayMode) => void;
+  onPhotoLibrary?: (transport?: FileRelayMode) => void;
+}
+
+interface UploadMenuPlacement {
+  align: 'left' | 'right';
+  vertical: 'up' | 'down';
+  maxWidth?: number;
+}
+
+const UPLOAD_MENU_LONG_PRESS_MS = 450;
+const UPLOAD_MENU_MOVE_CANCEL_PX = 10;
+const UPLOAD_MENU_CLICK_GUARD_MS = 400;
+
+function useComposerUploadMenuGesture(
+  scope: UploadScope,
+  enabled: boolean,
+  canOpen: () => boolean,
+  onOpenMenu: () => void,
+  preventFocusLoss?: (e: { preventDefault(): void }) => void,
+) {
+  const pressRef = useRef<{
+    button: HTMLButtonElement;
+    opened: boolean;
+    moved: boolean;
+    cancelTimer: () => void;
+    dispose: () => void;
+  } | null>(null);
+  const clickGuardRef = useRef<{ button: HTMLButtonElement; until: number } | null>(null);
+  const reset = useCallback(() => {
+    pressRef.current?.dispose();
+    clickGuardRef.current = null;
+  }, []);
+  // A timer belongs to the exact composer and account where the press began.
+  // If the button survives a scope change, consume the old press's click; a
+  // fresh pointerdown always resets the guard.
+  useLayoutEffect(() => () => {
+    const button = pressRef.current?.button;
+    reset();
+    if (button) clickGuardRef.current = { button, until: Infinity };
+  }, [scope.userId, scope.serverId, scope.sessionName, enabled, reset]);
+
+  const eligible = () => enabled && scope.userId === getFileRelayUser() && canOpen();
+  const guardClick = (button: HTMLButtonElement, until: number) => {
+    clickGuardRef.current = { button, until };
+  };
+  const isGuarded = (button: HTMLButtonElement) => {
+    const guard = clickGuardRef.current;
+    return guard?.button === button && guard.until >= Date.now();
+  };
+
+  const onPointerDown = (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    preventFocusLoss?.(e);
+    if (e.button !== 0 || e.isPrimary === false) return;
+    reset();
+    if (!eligible()) return;
+
+    const button = e.currentTarget;
+    const { pointerId, clientX, clientY } = e;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cancelTimer = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    const press = {
+      button,
+      opened: false,
+      moved: false,
+      cancelTimer,
+      dispose: () => {
+        cancelTimer();
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+        window.removeEventListener('blur', reset);
+        if (pressRef.current === press) pressRef.current = null;
+      },
+    };
+    const movedTooFar = (ev: PointerEvent) =>
+      Math.hypot(ev.clientX - clientX, ev.clientY - clientY) > UPLOAD_MENU_MOVE_CANCEL_PX;
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || !movedTooFar(ev)) return;
+      press.moved = true;
+      cancelTimer();
+      guardClick(button, Infinity);
+    };
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      // Cover release outside the button, including browsers that omit a move.
+      if (press.opened || press.moved || movedTooFar(ev) || ev.type === 'pointercancel') {
+        guardClick(button, Date.now() + UPLOAD_MENU_CLICK_GUARD_MS);
+      }
+      press.dispose();
+    };
+    pressRef.current = press;
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', reset);
+    timer = setTimeout(() => {
+      timer = null;
+      if (!eligible() || !button.isConnected || button.disabled) return;
+      press.opened = true;
+      // Keep suppression active for the entire hold, even if the finger stays
+      // down for several seconds. The short guard starts at pointer release.
+      guardClick(button, Infinity);
+      onOpenMenu();
+    }, UPLOAD_MENU_LONG_PRESS_MS);
+  };
+
+  const onContextMenu = (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+    if (!eligible()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const button = e.currentTarget;
+    if (isGuarded(button)) return;
+    const press = pressRef.current;
+    if (press?.button === button) {
+      press.cancelTimer();
+      if (press.moved) return;
+      press.opened = true;
+      guardClick(button, Infinity);
+    } else {
+      guardClick(button, Date.now() + UPLOAD_MENU_CLICK_GUARD_MS);
+    }
+    onOpenMenu();
+  };
+  const handleClick = (e: JSX.TargetedMouseEvent<HTMLButtonElement>, action: () => void) => {
+    if (isGuarded(e.currentTarget)) {
+      clickGuardRef.current = null;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (scope.userId !== getFileRelayUser() || e.currentTarget.disabled) return;
+    action();
+  };
+  return { onPointerDown, onContextMenu, handleClick };
+}
+
+function ComposerUploadAction({
+  layout = 'menu',
+  buttonClass,
+  r2RelayAvailable,
+  uploadMenuOpen,
+  androidMediaTransport = null,
+  onToggleMenu,
+  onToggleAndroidMediaMenu,
+  onOpenMenu,
+  onDirectUpload,
+  onRelayUpload,
+  defaultTransport = null,
+  resolveDefaultTransport,
+  onClearDefaultTransport,
+  defaultCheckedLabel,
+  buttonTitle,
+  menuRef,
+  scope,
+  disabled,
+  uploading,
+  uploadingText,
+  uploadingGlyph,
+  directLabel,
+  relayLabel,
+  chooseFilesLabel,
+  menuLabel,
+  preferAlignRight,
+  preferOpenDown = false,
+  preventPointerBlur = false,
+  showMediaActions = false,
+  takePhotoLabel,
+  photoLibraryLabel,
+  onTakePhoto,
+  onPhotoLibrary,
+}: ComposerUploadActionProps) {
+  const preventFocusLoss = preventPointerBlur ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
+  const menuElRef = useRef<HTMLDivElement>(null);
+  const [placement, setPlacement] = useState<UploadMenuPlacement | null>(null);
+
+  const isSplit = layout === 'split';
+  const hasAndroidMediaActions = Boolean(showMediaActions);
+  const activeAndroidMediaTransport = hasAndroidMediaActions ? androidMediaTransport : null;
+  const hasMenu = r2RelayAvailable || hasAndroidMediaActions;
+  const gesture = useComposerUploadMenuGesture(
+    scope,
+    hasMenu && !disabled && !uploading && (!isSplit || Boolean(defaultTransport)),
+    () => !isSplit || Boolean(resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport),
+    onOpenMenu,
+    preventFocusLoss,
+  );
+  const showMenuInCurrentLayout = uploadMenuOpen
+    && !disabled
+    && hasMenu
+    && (!isSplit || Boolean(defaultTransport) || Boolean(activeAndroidMediaTransport));
+
+  useLayoutEffect(() => {
+    if (!showMenuInCurrentLayout) {
+      setPlacement(null);
+      return;
+    }
+    const updatePlacement = () => {
+      const anchorEl = menuRef.current;
+      const menuEl = menuElRef.current;
+      if (!anchorEl || !menuEl || typeof window === 'undefined') return;
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const menuRect = menuEl.getBoundingClientRect();
+      let clipLeft = 0;
+      let clipTop = 0;
+      let clipRight = window.innerWidth || document.documentElement.clientWidth || 0;
+      let clipBottom = window.innerHeight || document.documentElement.clientHeight || 0;
+      for (let el = anchorEl.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        const overflowX = `${style.overflow} ${style.overflowX}`;
+        const overflowY = `${style.overflow} ${style.overflowY}`;
+        if (!/(hidden|clip|auto|scroll)/.test(`${overflowX} ${overflowY}`)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (/(hidden|clip|auto|scroll)/.test(overflowX)) {
+          clipLeft = Math.max(clipLeft, rect.left);
+          clipRight = Math.min(clipRight, rect.right);
+        }
+        if (/(hidden|clip|auto|scroll)/.test(overflowY)) {
+          clipTop = Math.max(clipTop, rect.top);
+          clipBottom = Math.min(clipBottom, rect.bottom);
+        }
+      }
+      if ((anchorRect.width === 0 && anchorRect.height === 0) || clipRight <= clipLeft || clipBottom <= clipTop) {
+        setPlacement({
+          align: preferAlignRight ? 'right' : 'left',
+          vertical: preferOpenDown ? 'down' : 'up',
+        });
+        return;
+      }
+      const rawZoom = getActiveCssZoom(anchorEl.ownerDocument);
+      const cssZoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+      const rightwardSpace = Math.max(0, clipRight - anchorRect.left);
+      const leftwardSpace = Math.max(0, anchorRect.right - clipLeft);
+      const menuWidth = menuRect.width || 168 * cssZoom;
+      let align: 'left' | 'right' = preferAlignRight ? 'right' : 'left';
+      if (align === 'left' && rightwardSpace < menuWidth && leftwardSpace > rightwardSpace) {
+        align = 'right';
+      } else if (align === 'right' && leftwardSpace < menuWidth && rightwardSpace > leftwardSpace) {
+        align = 'left';
+      }
+      const chosenWidthSpace = align === 'left' ? rightwardSpace : leftwardSpace;
+      const chosenCssWidthSpace = chosenWidthSpace / cssZoom;
+      const maxWidth = chosenCssWidthSpace > 8 ? Math.floor(chosenCssWidthSpace - 4) : undefined;
+
+      const upwardSpace = Math.max(0, anchorRect.top - clipTop);
+      const downwardSpace = Math.max(0, clipBottom - anchorRect.bottom);
+      const neededHeight = (menuRect.height || 84 * cssZoom) + 6 * cssZoom;
+      let vertical: 'up' | 'down' = preferOpenDown ? 'down' : 'up';
+      if (vertical === 'up' && upwardSpace < neededHeight && downwardSpace > upwardSpace) {
+        vertical = 'down';
+      } else if (vertical === 'down' && downwardSpace < neededHeight && upwardSpace > downwardSpace) {
+        vertical = 'up';
+      }
+      setPlacement({ align, vertical, ...(maxWidth !== undefined ? { maxWidth } : {}) });
+    };
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    window.addEventListener(UI_SCALE_EVENT, updatePlacement);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      window.removeEventListener(UI_SCALE_EVENT, updatePlacement);
+    };
+  }, [showMenuInCurrentLayout, preferAlignRight, preferOpenDown, menuRef]);
+
+  if (!hasMenu) {
+    return (
+      <button
+        type="button"
+        class={buttonClass}
+        onPointerDown={preventFocusLoss}
+        onClick={onDirectUpload}
+        disabled={disabled}
+        title={uploading ? uploadingText : directLabel}
+        aria-label={uploading ? uploadingText : directLabel}
+      >
+        {uploading ? uploadingGlyph : '\u{1F4CE}'}
+      </button>
+    );
+  }
+  const activeAlign = placement?.align ?? (preferAlignRight ? 'right' : 'left');
+  const activeVertical = placement?.vertical ?? (preferOpenDown ? 'down' : 'up');
+  const menuStyle = placement?.maxWidth !== undefined
+    ? {
+        maxWidth: `${placement.maxWidth}px`,
+        ...(placement.maxWidth < 168 ? { minWidth: '0px' } : {}),
+      }
+    : undefined;
+  const renderAndroidMediaMenu = (transport: FileRelayMode) => (
+    <div
+      ref={menuElRef}
+      class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+      style={menuStyle}
+      role="menu"
+      data-testid="composer-upload-menu"
+      data-upload-transport={transport}
+      aria-label={transport === FILE_RELAY_MODE.R2 ? relayLabel : directLabel}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-camera-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => onTakePhoto?.(transport)}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4F7}'}</span>
+        <span class="composer-upload-menu-label">{takePhotoLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-gallery-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => onPhotoLibrary?.(transport)}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F5BC}\uFE0F'}</span>
+        <span class="composer-upload-menu-label">{photoLibraryLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-files-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => {
+          if (transport === FILE_RELAY_MODE.R2) {
+            onRelayUpload();
+          } else {
+            onDirectUpload();
+          }
+        }}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4CE}'}</span>
+        <span class="composer-upload-menu-label">{chooseFilesLabel ?? directLabel}</span>
+      </button>
+    </div>
+  );
+  if (isSplit) {
+    if (!r2RelayAvailable) {
+      if (hasAndroidMediaActions) {
+        return (
+          <div ref={menuRef} class="composer-upload-menu-anchor">
+            <button
+              type="button"
+              class={`${buttonClass} composer-upload-trigger`}
+              data-testid="composer-upload-direct-btn"
+              aria-haspopup="menu"
+              aria-expanded={showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.DIRECT}
+              onPointerDown={preventFocusLoss}
+              onClick={() => onToggleAndroidMediaMenu?.(FILE_RELAY_MODE.DIRECT)}
+              disabled={disabled}
+              title={uploading ? uploadingText : directLabel}
+              aria-label={uploading ? uploadingText : directLabel}
+            >
+              {uploading ? uploadingGlyph : '\u{1F4CE}'}
+            </button>
+            {showMenuInCurrentLayout && renderAndroidMediaMenu(FILE_RELAY_MODE.DIRECT)}
+          </div>
+        );
+      }
+      return (
+        <button
+          type="button"
+          class={buttonClass}
+          onPointerDown={preventFocusLoss}
+          onClick={onDirectUpload}
+          disabled={disabled}
+          title={uploading ? uploadingText : directLabel}
+          aria-label={uploading ? uploadingText : directLabel}
+        >
+          {uploading ? uploadingGlyph : '\u{1F4CE}'}
+        </button>
+      );
+    }
+    const isDirectDefault = defaultTransport === FILE_RELAY_MODE.DIRECT;
+    const isRelayDefault = defaultTransport === FILE_RELAY_MODE.R2;
+    return (
+      <div ref={menuRef} class="composer-upload-menu-anchor composer-upload-split">
+        <button
+          type="button"
+          class={`${buttonClass} composer-upload-trigger${isDirectDefault ? ' has-default-transport' : ''}`}
+          data-testid="composer-upload-direct-btn"
+          data-default-transport={isDirectDefault ? FILE_RELAY_MODE.DIRECT : undefined}
+          aria-haspopup={hasAndroidMediaActions || defaultTransport ? 'menu' : undefined}
+          aria-expanded={
+            hasAndroidMediaActions
+              ? showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.DIRECT
+              : defaultTransport
+                ? showMenuInCurrentLayout
+                : undefined
+          }
+          onPointerDown={gesture.onPointerDown}
+          onClick={(e) => gesture.handleClick(e, () => {
+            if (hasAndroidMediaActions && onToggleAndroidMediaMenu) {
+              onToggleAndroidMediaMenu(FILE_RELAY_MODE.DIRECT);
+            } else {
+              onDirectUpload();
+            }
+          })}
+          onContextMenu={gesture.onContextMenu}
+          disabled={disabled}
+          title={uploading ? uploadingText : directLabel}
+          aria-label={uploading ? uploadingText : directLabel}
+        >
+          {uploading ? uploadingGlyph : '\u{1F4CE}'}
+          {isDirectDefault && !uploading && (
+            <span class="composer-upload-default-dot is-direct" aria-hidden="true" />
+          )}
+        </button>
+        <button
+          type="button"
+          class={`${buttonClass} composer-upload-trigger${isRelayDefault ? ' has-default-transport' : ''}`}
+          data-testid="composer-r2-upload-btn"
+          data-default-transport={isRelayDefault ? FILE_RELAY_MODE.R2 : undefined}
+          aria-haspopup={hasAndroidMediaActions || defaultTransport ? 'menu' : undefined}
+          aria-expanded={
+            hasAndroidMediaActions
+              ? showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.R2
+              : defaultTransport
+                ? showMenuInCurrentLayout
+                : undefined
+          }
+          onPointerDown={gesture.onPointerDown}
+          onClick={(e) => gesture.handleClick(e, () => {
+            if (hasAndroidMediaActions && onToggleAndroidMediaMenu) {
+              onToggleAndroidMediaMenu(FILE_RELAY_MODE.R2);
+            } else {
+              onRelayUpload();
+            }
+          })}
+          onContextMenu={gesture.onContextMenu}
+          disabled={disabled}
+          title={uploading ? uploadingText : relayLabel}
+          aria-label={uploading ? uploadingText : relayLabel}
+        >
+          {uploading ? uploadingGlyph : <ComposerRelayUploadIcon />}
+          {isRelayDefault && !uploading && (
+            <span class="composer-upload-default-dot is-relay" aria-hidden="true" />
+          )}
+        </button>
+        {showMenuInCurrentLayout && (
+          activeAndroidMediaTransport
+            ? renderAndroidMediaMenu(activeAndroidMediaTransport)
+            : (
+              <div
+                ref={menuElRef}
+                class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+                style={menuStyle}
+                role="menu"
+                data-testid="composer-upload-menu"
+                aria-label={menuLabel}
+              >
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked="true"
+                  class="composer-upload-menu-item composer-upload-menu-checkbox"
+                  data-testid="composer-upload-default-toggle"
+                  onPointerDown={preventFocusLoss}
+                  onClick={() => onClearDefaultTransport?.()}
+                >
+                  <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
+                  <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
+                </button>
+              </div>
+            )
+        )}
+      </div>
+    );
+  }
+  const resolvedMenuTitle = uploading ? uploadingText : (buttonTitle || menuLabel);
+  return (
+    <div ref={menuRef} class="composer-upload-menu-anchor">
+      <button
+        type="button"
+        class={`${buttonClass} composer-upload-trigger${defaultTransport ? ' has-default-transport' : ''}`}
+        data-testid="composer-upload-menu-btn"
+        data-default-transport={defaultTransport ?? undefined}
+        aria-haspopup="menu"
+        aria-expanded={uploadMenuOpen}
+        onPointerDown={gesture.onPointerDown}
+        onClick={(e) => gesture.handleClick(e, () => {
+          if (hasAndroidMediaActions) {
+            onToggleMenu();
+            return;
+          }
+          const activeDefault = resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport;
+          if (activeDefault === FILE_RELAY_MODE.DIRECT) {
+            onDirectUpload();
+            return;
+          }
+          if (activeDefault === FILE_RELAY_MODE.R2) {
+            onRelayUpload();
+            return;
+          }
+          onToggleMenu();
+        })}
+        onContextMenu={gesture.onContextMenu}
+        disabled={disabled}
+        title={resolvedMenuTitle}
+        aria-label={resolvedMenuTitle}
+      >
+        {uploading ? uploadingGlyph : <ComposerUploadPlusIcon />}
+        {defaultTransport && !uploading && (
+          <span
+            class={`composer-upload-default-dot ${defaultTransport === FILE_RELAY_MODE.R2 ? 'is-relay' : 'is-direct'}`}
+            aria-hidden="true"
+          />
+        )}
+      </button>
+      {uploadMenuOpen && !disabled && (
+        <div
+          ref={menuElRef}
+          class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+          style={menuStyle}
+          role="menu"
+          data-testid="composer-upload-menu"
+          aria-label={menuLabel}
+        >
+          {hasAndroidMediaActions && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                class="composer-upload-menu-item"
+                data-testid="composer-upload-camera-btn"
+                onPointerDown={preventFocusLoss}
+                onClick={() => onTakePhoto?.()}
+              >
+                <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4F7}'}</span>
+                <span class="composer-upload-menu-label">{takePhotoLabel}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="composer-upload-menu-item"
+                data-testid="composer-upload-gallery-btn"
+                onPointerDown={preventFocusLoss}
+                onClick={() => onPhotoLibrary?.()}
+              >
+                <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F5BC}\uFE0F'}</span>
+                <span class="composer-upload-menu-label">{photoLibraryLabel}</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            class={`composer-upload-menu-item${r2RelayAvailable && defaultTransport === FILE_RELAY_MODE.DIRECT ? ' is-active-default' : ''}`}
+            data-testid="composer-upload-direct-btn"
+            onPointerDown={preventFocusLoss}
+            onClick={onDirectUpload}
+          >
+            <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4CE}'}</span>
+            <span class="composer-upload-menu-label">{directLabel}</span>
+          </button>
+          {r2RelayAvailable && (
+            <button
+              type="button"
+              role="menuitem"
+              class={`composer-upload-menu-item${defaultTransport === FILE_RELAY_MODE.R2 ? ' is-active-default' : ''}`}
+              data-testid="composer-r2-upload-btn"
+              onPointerDown={preventFocusLoss}
+              onClick={onRelayUpload}
+            >
+              <span class="composer-upload-menu-icon" aria-hidden="true">
+                <ComposerRelayUploadIcon />
+              </span>
+              <span class="composer-upload-menu-label">{relayLabel}</span>
+            </button>
+          )}
+          {r2RelayAvailable && defaultTransport && (
+            <>
+              <div class="composer-upload-menu-divider" role="separator" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked="true"
+                class="composer-upload-menu-item composer-upload-menu-checkbox"
+                data-testid="composer-upload-default-toggle"
+                onPointerDown={preventFocusLoss}
+                onClick={() => onClearDefaultTransport?.()}
+              >
+                <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
+                <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1356,60 +2243,131 @@ function getComposerSelectionOffsets(root: HTMLElement): { start: number; end: n
   }
 }
 
-function setComposerCaretOffset(root: HTMLElement, offset: number): void {
+function resolveComposerBoundaryAtOffset(
+  root: HTMLElement,
+  offset: number,
+): { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null {
+  let remaining = Math.max(0, offset);
+  let resolved: { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null = null;
+
+  const walk = (node: Node): void => {
+    if (resolved) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      const len = textNode.textContent?.length ?? 0;
+      if (remaining <= len) {
+        resolved = { kind: 'text', node: textNode, offset: remaining };
+        return;
+      }
+      remaining -= len;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as HTMLElement;
+    if (element.dataset?.inlineVoiceRobot === 'true') return;
+    if (element.tagName === 'BR') {
+      if (remaining <= 0) {
+        resolved = { kind: 'before', node: element };
+        return;
+      }
+      remaining = Math.max(0, remaining - 1);
+      return;
+    }
+    for (let i = 0; i < element.childNodes.length; i++) {
+      walk(element.childNodes[i]);
+      if (resolved) return;
+    }
+  };
+
+  for (let i = 0; i < root.childNodes.length; i++) {
+    walk(root.childNodes[i]);
+    if (resolved) break;
+  }
+  return resolved;
+}
+
+function setComposerSelectionOffsets(root: HTMLElement, start: number, end: number): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   try {
     const sel = window.getSelection();
     if (!sel || typeof document.createRange !== 'function') return;
-    let remaining = Math.max(0, offset);
+    const normStart = Math.max(0, Math.min(start, end));
+    const normEnd = Math.max(normStart, end);
     const range = document.createRange();
-    let placed = false;
-
-    const walk = (node: Node): void => {
-      if (placed) return;
-      if (node.nodeType === Node.TEXT_NODE) {
-        const len = node.textContent?.length ?? 0;
-        if (remaining <= len) {
-          range.setStart(node, remaining);
-          range.collapse(true);
-          placed = true;
-          return;
-        }
-        remaining -= len;
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const element = node as HTMLElement;
-      if (element.dataset?.inlineVoiceRobot === 'true') return;
-      if (element.tagName === 'BR') {
-        if (remaining <= 0) {
-          range.setStartBefore(element);
-          range.collapse(true);
-          placed = true;
-          return;
-        }
-        remaining = Math.max(0, remaining - 1);
-        return;
-      }
-      for (let i = 0; i < element.childNodes.length; i++) {
-        walk(element.childNodes[i]);
-        if (placed) return;
-      }
-    };
-
-    for (let i = 0; i < root.childNodes.length; i++) {
-      walk(root.childNodes[i]);
-      if (placed) break;
-    }
-    if (!placed) {
+    const startBoundary = resolveComposerBoundaryAtOffset(root, normStart);
+    if (startBoundary?.kind === 'text') {
+      range.setStart(startBoundary.node, startBoundary.offset);
+    } else if (startBoundary?.kind === 'before') {
+      range.setStartBefore(startBoundary.node);
+    } else {
       range.selectNodeContents(root);
       range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+    if (normEnd === normStart) {
+      range.collapse(true);
+    } else {
+      const endBoundary = resolveComposerBoundaryAtOffset(root, normEnd);
+      if (endBoundary?.kind === 'text') {
+        range.setEnd(endBoundary.node, endBoundary.offset);
+      } else if (endBoundary?.kind === 'before') {
+        range.setEndBefore(endBoundary.node);
+      } else {
+        range.setEnd(root, root.childNodes.length);
+      }
     }
     sel.removeAllRanges();
     sel.addRange(range);
   } catch {
     /* ignore selection errors in environments lacking full Range support */
   }
+}
+
+function setComposerCaretOffset(root: HTMLElement, offset: number): void {
+  setComposerSelectionOffsets(root, offset, offset);
+}
+
+/** Remap a user-moved or default caret/selection across a draining inline voice rewrite. */
+function remapSelectionAcrossInlineVoiceDrain(
+  priorSel: { start: number; end: number } | null,
+  prefixLen: number,
+  prevBeforeLen: number,
+  newBeforeLen: number,
+  maxLen: number,
+): { start: number; end: number } {
+  const clamp = (pos: number): number => Math.max(0, Math.min(pos, maxLen));
+  if (!priorSel) {
+    const caret = clamp(newBeforeLen);
+    return { start: caret, end: caret };
+  }
+  if (priorSel.start === prevBeforeLen && priorSel.end === prevBeforeLen) {
+    const caret = clamp(newBeforeLen);
+    return { start: caret, end: caret };
+  }
+  const delta = newBeforeLen - prevBeforeLen;
+  if (priorSel.start >= prevBeforeLen) {
+    return {
+      start: clamp(priorSel.start + delta),
+      end: clamp(priorSel.end + delta),
+    };
+  }
+  if (priorSel.end <= prefixLen) {
+    return {
+      start: clamp(priorSel.start),
+      end: clamp(priorSel.end),
+    };
+  }
+  const mapEndpoint = (pos: number, isRangeEnd: boolean): number => {
+    if (pos > prevBeforeLen) return clamp(pos + delta);
+    if (isRangeEnd && pos === prevBeforeLen) return clamp(newBeforeLen);
+    if (pos < prefixLen) return clamp(pos);
+    return clamp(Math.min(pos, newBeforeLen));
+  };
+  const mappedStart = mapEndpoint(priorSel.start, false);
+  const mappedEnd = Math.max(mappedStart, mapEndpoint(priorSel.end, true));
+  return { start: mappedStart, end: mappedEnd };
 }
 
 function createInlineVoiceRobotHost(): HTMLSpanElement {
@@ -1431,6 +2389,90 @@ function detachInlineVoiceRobotHost(host: HTMLSpanElement | null): void {
   }
 }
 
+function resolveInlineVoiceRangeRect(
+  root: HTMLElement,
+  targetNode?: Node | null,
+  caretOffsetInNode = 0,
+  caretTextOffset?: number,
+): DOMRect | null {
+  if (targetNode && targetNode.isConnected) {
+    if (targetNode.nodeType === Node.ELEMENT_NODE) {
+      const rect = (targetNode as HTMLElement).getBoundingClientRect?.();
+      if (rect && rect.height > 0.5) return rect;
+    } else if (typeof document !== 'undefined' && typeof document.createRange === 'function') {
+      try {
+        const range = document.createRange();
+        const maxLen = (targetNode.textContent ?? '').length;
+        range.setStart(targetNode, Math.max(0, Math.min(caretOffsetInNode, maxLen)));
+        range.collapse(true);
+        const rect = getRangeClientRects(range)[0] ?? range.getBoundingClientRect?.();
+        if (rect && rect.height > 0.5) return rect;
+      } catch {
+        // Fall through to text-offset range resolution.
+      }
+    }
+  }
+  if (
+    caretTextOffset !== undefined
+    && typeof document !== 'undefined'
+    && typeof document.createRange === 'function'
+  ) {
+    const boundary = resolveComposerBoundaryAtOffset(root, Math.max(0, caretTextOffset));
+    if (boundary) {
+      try {
+        const range = document.createRange();
+        if (boundary.kind === 'text') {
+          range.setStart(boundary.node, Math.min(boundary.offset, boundary.node.data.length));
+        } else {
+          range.setStartBefore(boundary.node);
+        }
+        range.collapse(true);
+        const rect = getRangeClientRects(range)[0] ?? range.getBoundingClientRect?.();
+        if (rect && rect.height > 0.5) return rect;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function scrollComposerToInlineVoiceTail(
+  root: HTMLElement,
+  targetNode?: Node | null,
+  caretOffsetInNode = 0,
+  atEnd = true,
+  caretTextOffset?: number,
+): void {
+  if (atEnd) {
+    root.scrollTop = root.scrollHeight;
+    return;
+  }
+  const targetRect = resolveInlineVoiceRangeRect(root, targetNode, caretOffsetInNode, caretTextOffset);
+  const rootRect = root.getBoundingClientRect?.();
+  if (rootRect && rootRect.height > 0 && targetRect && targetRect.height > 0) {
+    if (targetRect.bottom > rootRect.bottom - 4) {
+      root.scrollTop += targetRect.bottom - rootRect.bottom + 8;
+    } else if (targetRect.top < rootRect.top + 4) {
+      root.scrollTop = Math.max(0, root.scrollTop - (rootRect.top - targetRect.top + 8));
+    }
+  }
+}
+
+const INLINE_VOICE_NETWORK_ERROR_RE = /^(?:network|network_offline|ws_closed|ws_error|ws_ticket_timeout|ws_ticket_failed|ws_open_timeout|ready_timeout|ws_heartbeat_timeout|ws_send_stalled|ws_send_failed|provider_offline|stop_drain_timeout|connect_failed|Speech recognition timed out)$/i;
+
+function formatInlineVoiceError(
+  err: string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  const trimmed = err.trim();
+  if (!trimmed) return '';
+  if (INLINE_VOICE_NETWORK_ERROR_RE.test(trimmed)) {
+    return t('voice.network_error_stopped');
+  }
+  return trimmed;
+}
+
 function writeInlineVoiceSegmentDom(
   root: HTMLElement,
   before: string,
@@ -1444,15 +2486,21 @@ function writeInlineVoiceSegmentDom(
   const cleanBefore = before.replace(/\r\n?/g, '\n');
   const cleanAfter = after.replace(/\r\n?/g, '\n');
   let beforeNode: Text | null = null;
-  if (cleanBefore.length > 0) {
-    beforeNode = document.createTextNode(cleanBefore);
-    root.appendChild(beforeNode);
-  }
   if (robotHost) {
+    if (cleanBefore.length > 0) {
+      beforeNode = document.createTextNode(cleanBefore);
+      root.appendChild(beforeNode);
+    }
     root.appendChild(robotHost);
-  }
-  if (cleanAfter.length > 0) {
-    root.appendChild(document.createTextNode(cleanAfter));
+    if (cleanAfter.length > 0) {
+      root.appendChild(document.createTextNode(cleanAfter));
+    }
+  } else {
+    const combined = `${cleanBefore}${cleanAfter}`;
+    if (combined.length > 0) {
+      beforeNode = document.createTextNode(combined);
+      root.appendChild(beforeNode);
+    }
   }
   if (restoreCaret && typeof window !== 'undefined' && typeof document !== 'undefined') {
     try {
@@ -1460,7 +2508,7 @@ function writeInlineVoiceSegmentDom(
       if (sel && typeof document.createRange === 'function') {
         const range = document.createRange();
         if (beforeNode) {
-          range.setStart(beforeNode, beforeNode.data.length);
+          range.setStart(beforeNode, Math.min(cleanBefore.length, beforeNode.data.length));
         } else {
           range.setStart(root, 0);
         }
@@ -1472,6 +2520,13 @@ function writeInlineVoiceSegmentDom(
       /* ignore */
     }
   }
+  scrollComposerToInlineVoiceTail(
+    root,
+    robotHost ?? beforeNode,
+    beforeNode ? Math.min(cleanBefore.length, beforeNode.data.length) : 0,
+    cleanAfter.length === 0,
+    cleanBefore.length,
+  );
 }
 
 const COMPOSER_LINE_RECT_TOLERANCE_PX = 3;
@@ -1677,21 +2732,23 @@ export function isCaretAtComposerLineBoundary(
  * prefix) is excluded so re-editing an inserted `;;(name)` marker does not
  * re-open the picker. Returns the query (possibly empty) or `null` if not triggered.
  */
-const ALIAS_INLINE_TRIGGER_RE = /(?:^|\s);([\p{L}\p{N}._-]{0,20})$/u;
+const ALIAS_INLINE_TRIGGER_RE = /(?:^|\s)[;\uFF1B]([\p{L}\p{N}._-]{0,20})$/u;
+const TRAILING_AT_TRIGGER_RE = /[@\uFF20][^\s@\uFF20]*$/;
 export function matchInlineAliasTrigger(text: string): string | null {
   const m = ALIAS_INLINE_TRIGGER_RE.exec(text);
   if (!m) return null;
-  // Reject when the char just before the matched `;` is itself a `;` (i.e. the
-  // user is inside a `;;(...)` marker prefix). The lead boundary already blocks
+  // Reject when the char just before the matched `;`/`；` is itself a `;`/`；`
+  // (e.g. `;;(...)` or `；；` / mixed). The lead boundary already blocks
   // most cases, but `a;;x` would otherwise match on the second `;`.
   const semiIdx = text.length - 1 - m[1].length;
-  if (semiIdx > 0 && text[semiIdx - 1] === ';') return null;
+  const prevChar = semiIdx > 0 ? text[semiIdx - 1] : '';
+  if (prevChar === ';' || prevChar === '\uFF1B') return null;
   return m[1];
 }
 
-/** Inline `$` skill autocomplete. Numeric-only queries stay ordinary amounts. */
+/** Inline `$` / fullwidth `＄` skill autocomplete. Numeric-only queries stay ordinary amounts. */
 export function matchInlineSkillTrigger(text: string): string | null {
-  const m = /(?:^|\s)\$([a-z0-9._-]*)$/iu.exec(text);
+  const m = /(?:^|\s)[$\uFF04]([a-z0-9._-]*)$/iu.exec(text);
   if (!m) return null;
   const query = m[1] ?? '';
   // A lone dollar is ordinary prose/currency; autocomplete starts once the
@@ -1699,7 +2756,8 @@ export function matchInlineSkillTrigger(text: string): string | null {
   if (!query) return null;
   if (query && /^\d[\d._-]*$/u.test(query)) return null;
   const dollarIdx = text.length - query.length - 1;
-  if (dollarIdx > 0 && text[dollarIdx - 1] === '$') return null;
+  const prevChar = dollarIdx > 0 ? text[dollarIdx - 1] : '';
+  if (prevChar === '$' || prevChar === '\uFF04') return null;
   return query;
 }
 
@@ -1712,10 +2770,10 @@ const aliasPickerContainerStyle: Record<string, string | number> = {
   right: 0,
   maxHeight: 280,
   overflowY: 'auto',
-  background: '#1e293b',
-  border: '1px solid #334155',
+  background: '#14181f',
+  border: '1px solid rgba(255, 255, 255, 0.16)',
   borderRadius: 8,
-  boxShadow: '0 -4px 12px rgba(0,0,0,0.4)',
+  boxShadow: '0 -4px 16px rgba(0,0,0,0.48)',
   zIndex: 50,
   padding: '4px 0',
 };
@@ -1810,6 +2868,7 @@ type ComposerUploadSnapshot = {
 
 type ComposerUploadItem = {
   id: string;
+  scope: UploadScope;
   name: string;
   progress: number;
   status: 'uploading' | 'done' | 'error';
@@ -1830,12 +2889,52 @@ type ComposerUploadItem = {
   autoRetryCount?: number;
   /** True when hydrated/queued while disconnected or suspended, waiting to start transport on reconnect/resume. */
   waitingForConnection?: boolean;
+  phase?: 'preparing' | R2UploadPhase;
+  /** True when initiated from the dedicated R2 Relay Upload action and preserved across queues/retries. */
+  preferRelay?: boolean;
 };
 
 type ComposerUploadEntry = {
   snapshot: ComposerUploadSnapshot;
   listeners: Set<(snapshot: ComposerUploadSnapshot) => void>;
 };
+
+type UploadScope = {
+  userId: string | null;
+  serverId: string | null;
+  sessionName: string | null;
+};
+
+type UploadMenuScope = UploadScope & {
+  androidMediaTransport?: FileRelayMode | null;
+};
+
+type AndroidPickerInputKind = 'camera' | 'gallery' | 'android_files' | 'relay_files';
+
+type PendingAndroidPickerRequest = {
+  generation: number;
+  inputKind: AndroidPickerInputKind;
+  scope: UploadScope;
+  mode: FileRelayMode;
+};
+
+type PendingUploadChoice = {
+  files: File[];
+  source: 'paste' | 'drop';
+  scope: UploadScope;
+};
+
+function matchesUploadScope(a: UploadScope, b: UploadScope): boolean {
+  return a.userId === b.userId && a.serverId === b.serverId && a.sessionName === b.sessionName;
+}
+
+function isComposerUploadInProgress(item: ComposerUploadItem): boolean {
+  return item.status === 'uploading' || (item.status === 'done' && !item.attachmentPath);
+}
+
+function blocksComposerUploadSend(item: ComposerUploadItem): boolean {
+  return isComposerUploadInProgress(item) || item.status === 'error';
+}
 
 const DEFAULT_COMPOSER_UPLOAD_STATE: ComposerUploadSnapshot = {
   uploads: [],
@@ -1852,6 +2951,7 @@ const composerUploadRetryFiles = new Map<string, File>();
 const composerUploadClientIds = new Map<string, string>();
 const recoveredPendingUploadIds = new Set<string>();
 let composerUploadIdCounter = 0;
+let composerPasteInstanceSeq = 0;
 let composerUploadConnectEpoch = 0;
 let composerUploadOnlineEpoch = 0;
 
@@ -1860,6 +2960,9 @@ function getComposerUploadWakeEpoch(): string {
 }
 
 export function resetPendingUploadRecoveryForTests(): void {
+  // Real uploads intentionally survive unmount; test teardown must cancel
+  // outstanding persistence before forgetting its controller.
+  for (const controller of composerUploadAbortControllers.values()) controller.abort();
   recoveredPendingUploadIds.clear();
   composerUploadClientIds.clear();
   composerUploadRetryFiles.clear();
@@ -1899,11 +3002,13 @@ function updateComposerUploadSnapshot(key: string, patch: Partial<ComposerUpload
   for (const listener of entry.listeners) listener(next);
 }
 
-function addComposerUploadItems(key: string, items: ComposerUploadItem[]): void {
+function addComposerUploadItems(key: string, items: ComposerUploadItem[], replaceIds: readonly string[] = []): void {
   const entry = getComposerUploadEntry(key);
+  const replaced = new Set(replaceIds);
+  // Publish one snapshot so a retry never leaves the composer without a blocking row.
   updateComposerUploadSnapshot(key, {
     error: null,
-    uploads: [...entry.snapshot.uploads, ...items],
+    uploads: [...entry.snapshot.uploads.filter((item) => !replaced.has(item.id)), ...items],
   });
 }
 
@@ -2024,7 +3129,7 @@ type P2pMode = string; // 'solo' | single modes | combo pipelines like 'brainsto
 const MODEL_STORAGE_KEY = 'imcodes-model';
 const QWEN_MODEL_STORAGE_KEY = 'imcodes-qwen-model';
 const CODEX_MODELS: CodexModelChoice[] = [...CODEX_MODEL_IDS];
-const CURSOR_HEADLESS_MODEL_SUGGESTIONS = ['gpt-5.2'] as const;
+const CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
 const COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
 const MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
 const AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;
@@ -2314,6 +3419,39 @@ function extractManualP2pTargets(
   return { orderedTargets, cleanText };
 }
 
+function useComposerFocusSubscription(
+  composerFocusedRef: { current: boolean },
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void,
+): boolean {
+  const [focused, setFocused] = useState(() => composerFocusedRef.current);
+  useEffect(() => {
+    setFocused(composerFocusedRef.current);
+    return subscribeFocus(setFocused);
+  }, [composerFocusedRef, subscribeFocus]);
+  return focused;
+}
+
+function computeUseCompactInlineVoiceButton({
+  voiceAvailable,
+  hasText,
+  focused,
+  inlineVoiceActive,
+  isMobileLayout,
+}: {
+  voiceAvailable: boolean;
+  hasText: boolean;
+  focused: boolean;
+  inlineVoiceActive: boolean;
+  inlineDesktopVoice: boolean;
+  isMobileLayout: boolean;
+}): boolean {
+  // Compact embedded actions inside `.controls-composer` are strictly mobile-only so
+  // Desktop / iPad Safari keep `ComposerDesktopVoiceTrigger` stationary in the utility bar.
+  return voiceAvailable
+    && isMobileLayout
+    && (hasText || focused || inlineVoiceActive);
+}
+
 interface ComposerTargetBubbleProps {
   visibleBase: boolean;
   composerFocusedRef: { current: boolean };
@@ -2332,11 +3470,7 @@ const ComposerTargetBubble = memo(function ComposerTargetBubble({
   composerTargetName,
 }: ComposerTargetBubbleProps) {
   const { t } = useTranslation();
-  const [focused, setFocused] = useState(() => composerFocusedRef.current);
-  useEffect(() => {
-    setFocused(composerFocusedRef.current);
-    return subscribeFocus(setFocused);
-  }, [composerFocusedRef, subscribeFocus]);
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
   if (!visibleBase || !focused) return null;
   return (
     <div
@@ -2360,7 +3494,265 @@ const ComposerTargetBubble = memo(function ComposerTargetBubble({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onStopProject, onRenameSession, onSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+interface ComposerTrailingActionsSectionProps {
+  isMobileLayout: boolean;
+  voiceAvailable: boolean;
+  inlineDesktopVoice: boolean;
+  hasText: boolean;
+  inlineVoiceActive: boolean;
+  autoDictate: boolean;
+  composerFocusedRef: { current: boolean };
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  embeddedVoiceButtonRef: { current: HTMLButtonElement | null };
+  embeddedPasteButtonRef: { current: HTMLButtonElement | null };
+  nativePasteOverlayActive: boolean;
+  inputDisabled: boolean;
+  sendDisabled: boolean;
+  showEmbeddedMobileSendButton: boolean;
+  hasVoiceNotepadDraft: boolean;
+  onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerMoveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerUpVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerCancelVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerLeaveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onLostPointerCaptureVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onContextMenuVoice: (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
+  onClickVoice: () => void;
+  onPasteClick: () => void;
+  onSend: () => void;
+  embeddedAttachmentNode: ComponentChildren;
+}
+
+const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSection({
+  isMobileLayout,
+  voiceAvailable,
+  inlineDesktopVoice,
+  hasText,
+  inlineVoiceActive,
+  autoDictate,
+  composerFocusedRef,
+  subscribeFocus,
+  embeddedVoiceButtonRef,
+  embeddedPasteButtonRef,
+  nativePasteOverlayActive,
+  inputDisabled,
+  sendDisabled,
+  showEmbeddedMobileSendButton,
+  hasVoiceNotepadDraft,
+  onPointerDownVoice,
+  onPointerMoveVoice,
+  onPointerUpVoice,
+  onPointerCancelVoice,
+  onPointerLeaveVoice,
+  onLostPointerCaptureVoice,
+  onContextMenuVoice,
+  onClickVoice,
+  onPasteClick,
+  onSend,
+  embeddedAttachmentNode,
+}: ComposerTrailingActionsSectionProps) {
+  const { t } = useTranslation();
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
+  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
+    voiceAvailable,
+    hasText,
+    focused,
+    inlineVoiceActive,
+    inlineDesktopVoice,
+    isMobileLayout,
+  });
+  const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
+  const showEmbeddedPasteButton = isMobileLayout;
+  const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
+  const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
+    ? 'active'
+    : (inlineReady ? 'inline' : 'overlay');
+  if (!showEmbeddedVoiceButton && !showEmbeddedPasteButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
+  return (
+    <div class="controls-composer-trailing-actions">
+      {showEmbeddedVoiceButton && (
+        <button
+          ref={embeddedVoiceButtonRef}
+          class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
+          // Prevent touch-start blur and support >=450ms long-press auto-dictation toggle;
+          // short tap activates on pointerup (or fallback click) and suppresses trailing click.
+          onPointerDown={onPointerDownVoice}
+          onPointerMove={onPointerMoveVoice}
+          onPointerUp={onPointerUpVoice}
+          onPointerCancel={onPointerCancelVoice}
+          onPointerLeave={onPointerLeaveVoice}
+          onLostPointerCapture={onLostPointerCaptureVoice}
+          onContextMenu={onContextMenuVoice}
+          onClick={onClickVoice}
+          disabled={inputDisabled}
+          aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
+          data-voice-trigger="embedded"
+          data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
+          data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
+          data-auto-dictate={autoDictate ? 'true' : 'false'}
+          data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
+          data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
+          title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
+          aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
+        >
+          <VoiceMicIcon mode={voiceVisualMode} size={useCompactInlineVoiceButton ? 14 : 16} autoDictate={autoDictate} />
+        </button>
+      )}
+      {showEmbeddedPasteButton && (
+        <button
+          ref={embeddedPasteButtonRef}
+          type="button"
+          class="btn btn-paste-embedded"
+          data-testid="composer-paste-btn"
+          data-native-paste-overlay={nativePasteOverlayActive ? 'active' : undefined}
+          disabled={inputDisabled}
+          aria-label={t('session.paste')}
+          title={t('session.paste')}
+          onPointerDown={(e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+          }}
+          onClick={onPasteClick}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            style={nativePasteOverlayActive ? { opacity: 0 } : undefined}
+          >
+            <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+          </svg>
+        </button>
+      )}
+      {embeddedAttachmentNode}
+      {showEmbeddedMobileSendButton && (
+        <button
+          type="button"
+          class="btn btn-primary btn-send-embedded-compact"
+          data-composer-send="mobile-compact"
+          disabled={sendDisabled}
+          aria-label={t('common.send')}
+          title={t('common.send')}
+          onPointerDown={(e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+          }}
+          onClick={onSend}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 19V5" />
+            <path d="M5 12l7-7 7 7" />
+          </svg>
+        </button>
+      )}
+    </div>
+  );
+});
+
+interface ComposerDesktopVoiceTriggerProps {
+  isMobileLayout: boolean;
+  voiceAvailable: boolean;
+  inlineDesktopVoice: boolean;
+  hasText: boolean;
+  inlineVoiceActive: boolean;
+  autoDictate: boolean;
+  composerFocusedRef: { current: boolean };
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  desktopVoiceButtonRef: { current: HTMLButtonElement | null };
+  pendingDesktopVoiceFocusRef: { current: boolean };
+  inputDisabled: boolean;
+  hasVoiceNotepadDraft: boolean;
+  onActivate: () => void;
+  onToggleAutoDictate: () => void;
+}
+
+const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
+  isMobileLayout,
+  voiceAvailable,
+  inlineDesktopVoice,
+  hasText,
+  inlineVoiceActive,
+  autoDictate,
+  composerFocusedRef,
+  subscribeFocus,
+  desktopVoiceButtonRef,
+  pendingDesktopVoiceFocusRef,
+  inputDisabled,
+  hasVoiceNotepadDraft,
+  onActivate,
+  onToggleAutoDictate,
+}: ComposerDesktopVoiceTriggerProps) {
+  const { t } = useTranslation();
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
+  const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
+  const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
+    ? 'active'
+    : (inlineReady ? 'inline' : 'overlay');
+  useLayoutEffect(() => {
+    if (isMobileLayout || !voiceAvailable || inputDisabled) {
+      pendingDesktopVoiceFocusRef.current = false;
+      return;
+    }
+    if (!pendingDesktopVoiceFocusRef.current) return;
+    pendingDesktopVoiceFocusRef.current = false;
+    const btn = desktopVoiceButtonRef.current;
+    if (!btn || !btn.isConnected || btn.disabled) return;
+    try {
+      btn.focus({ preventScroll: true });
+    } catch {
+      btn.focus();
+    }
+  }, [
+    isMobileLayout,
+    voiceAvailable,
+    inputDisabled,
+    pendingDesktopVoiceFocusRef,
+    desktopVoiceButtonRef,
+  ]);
+  if (isMobileLayout || !voiceAvailable) return null;
+  return (
+    <button
+      ref={desktopVoiceButtonRef}
+      class={`btn btn-voice${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={onActivate}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (inputDisabled) return;
+        onToggleAutoDictate();
+      }}
+      disabled={inputDisabled}
+      aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
+      data-voice-trigger="desktop"
+      data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
+      data-auto-dictate={autoDictate ? 'true' : 'false'}
+      data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
+      data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
+      title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
+      aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
+    >
+      <VoiceMicIcon mode={voiceVisualMode} size={15} autoDictate={autoDictate} />
+    </button>
+  );
+});
+
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+  const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
+  latestActiveSessionRef.current = activeSession;
+  const resolveLiveSession = useCallback(
+    () => getLatestSession?.() ?? latestActiveSessionRef.current,
+    [getLatestSession],
+  );
+  const resolvedVoiceHotwordProjectKey = useMemo(
+    () => (activeSession?.project ? encodeVoiceHotwordProjectKey(activeSession.project, serverId) : null),
+    [activeSession?.project, serverId],
+  );
   const baseOpenNodeGroups = useNodeGroupsNav(onOpenNodeGroups);
   const handleOpenNodeGroupsFromBrowser = useCallback(() => {
     onMobileFileBrowserClose?.();
@@ -2369,17 +3761,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [onMobileFileBrowserClose, baseOpenNodeGroups]);
   recordPerfRender(activeSession?.name?.startsWith('deck_sub_') ? 'SessionControls:sub' : 'SessionControls:main');
   const { t, i18n } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const deliveryModePref = usePref<SessionSendDeliveryMode>(SESSION_SEND_DELIVERY_USER_PREF_KEY, {
     parse: (raw) => Object.values(SESSION_SEND_DELIVERY_MODES).includes(raw as SessionSendDeliveryMode)
       ? raw as SessionSendDeliveryMode
       : null,
   });
   const deliveryMode = deliveryModePref.value ?? DEFAULT_SESSION_SEND_DELIVERY_MODE;
-  const directAppendMode = deliveryMode === SESSION_SEND_DELIVERY_MODES.APPEND;
+  const directAppendMode = nonDeveloperMode || deliveryMode === SESSION_SEND_DELIVERY_MODES.APPEND;
   const swipeBackRef = useSwipeBack(onMobileFileBrowserClose);
   const [hasText, setHasText] = useState(false);
+  const hasTextRef = useRef(false);
+  hasTextRef.current = hasText;
+  const lastComposerSelectionRef = useRef<{ start: number; end: number; textSnapshot: string } | null>(null);
   const [composerFocused, setComposerFocused] = useState(false);
   const composerFocusListenersRef = useRef<Set<(focused: boolean) => void>>(new Set());
+  const embeddedVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const embeddedPasteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const desktopVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pendingDesktopVoiceFocusRef = useRef(false);
   const subscribeComposerFocus = useCallback((listener: (focused: boolean) => void) => {
     composerFocusListenersRef.current.add(listener);
     return () => {
@@ -2401,13 +3801,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [voiceOverlayInitialText, setVoiceOverlayInitialText] = useState<string | null>(null);
   const [voiceOverlayAutoStart, setVoiceOverlayAutoStart] = useState(true);
   const [inlineVoiceActive, setInlineVoiceActive] = useState(false);
+  const [inlineVoiceExpanded, setInlineVoiceExpanded] = useState(false);
   const [inlineVoiceRecognizing, setInlineVoiceRecognizing] = useState(false);
   const [voiceModelLoading, setVoiceModelLoading] = useState(false);
   const [inlineVoiceLevel, setInlineVoiceLevel] = useState(0);
   const [inlineVoicePermissionTarget, setInlineVoicePermissionTarget] = useState<'mic' | 'speech' | null>(null);
   const inlineVoiceActiveRef = useRef(false);
   const inlineVoiceTokenRef = useRef(0);
+  const inlineVoicePolishTokenRef = useRef(0);
   const inlineVoiceDrainingTokenRef = useRef<number | null>(null);
+  const resolvedInlinePolishProjectRef = useRef<string | undefined>(undefined);
+  resolvedInlinePolishProjectRef.current = activeSession?.project?.trim() || undefined;
+  const resolvedInlinePolishLanguageRef = useRef<string | undefined>(undefined);
+  resolvedInlinePolishLanguageRef.current = (
+    i18n?.resolvedLanguage
+    || i18n?.language
+    || (typeof document !== 'undefined' ? document.documentElement?.lang : '')
+    || ''
+  ).trim() || undefined;
+  const quickDataDataRef = useRef(quickData.data);
+  quickDataDataRef.current = quickData.data;
+  const activeSessionIncognitoRef = useRef(false);
+  const publishComposerTextRef = useRef<(text: string) => void>(() => {});
+  const applyInlineVoiceSegmentUpdateRef = useRef<(
+    target: HTMLElement,
+    nextPartial: string,
+    options: {
+      preserveRobot: boolean;
+      restoreCaretInDom: boolean;
+      remapSelection: boolean;
+      historySnapshotText: string;
+    },
+  ) => string>(() => '');
   const inlineVoiceRecognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inlineVoiceRobotHostRef = useRef<HTMLSpanElement | null>(null);
   const programmaticVoiceWriteRef = useRef(false);
@@ -2418,6 +3843,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     partial: string;
     hasCommittedPartial: boolean;
     caretAfterSegment: number;
+    lastWrittenEditingText: string;
   }>({
     prefix: '',
     selectedText: '',
@@ -2425,8 +3851,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     partial: '',
     hasCommittedPartial: false,
     caretAfterSegment: 0,
+    lastWrittenEditingText: '',
   });
   const interruptInlineVoiceRef = useRef<(() => void) | null>(null);
+  const invalidateInlineVoiceRef = useRef<(() => void) | null>(null);
+  const writeComposerManualText = useCallback((el: HTMLElement | null, text: string) => {
+    imeComposingRef.current = false;
+    invalidateInlineVoiceRef.current?.();
+    if (el) setComposerElementText(el, text);
+  }, []);
   const [voiceHoldActive, setVoiceHoldActive] = useState(false);
   const [voiceHoldHudActive, setVoiceHoldHudActive] = useState(false);
   const [voiceHoldZone, setVoiceHoldZone] = useState<'send' | 'cancel' | 'edit'>('send');
@@ -2485,12 +3918,74 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const inlineVoiceServiceLabel = inlineVoiceActive
     ? formatActiveVoiceServiceLabel(activeVoiceService, t, isIosVoiceRuntime)
     : '';
+  const [voiceHudMount, setVoiceHudMount] = useState<{ root: HTMLElement; mode: string } | null>(null);
+  useEffect(() => {
+    if (!inlineVoiceActive && !voiceModelLoading) {
+      setVoiceHudMount(null);
+      return;
+    }
+    if (typeof document === 'undefined' || !document.body) {
+      setVoiceHudMount(null);
+      return;
+    }
+
+    let currentRoot: HTMLElement | null = null;
+    let attrObserver: MutationObserver | null = null;
+
+    const readVisibleHud = (): { root: HTMLElement; mode: string } | null => {
+      const el = document.getElementById('imcodes-voice-hud-root');
+      if (!el) return null;
+      const mode = el.getAttribute('data-mode') ?? '';
+      if (mode === 'hidden' || el.style.display === 'none') return null;
+      return { root: el, mode };
+    };
+
+    const syncHudMount = () => {
+      const el = document.getElementById('imcodes-voice-hud-root');
+      if (el !== currentRoot) {
+        attrObserver?.disconnect();
+        attrObserver = null;
+        currentRoot = el;
+        if (currentRoot && typeof MutationObserver !== 'undefined') {
+          attrObserver = new MutationObserver(() => {
+            syncHudMount();
+          });
+          attrObserver.observe(currentRoot, {
+            attributes: true,
+            attributeFilter: ['data-mode', 'style'],
+          });
+        }
+      }
+      const next = readVisibleHud();
+      setVoiceHudMount((prev) => {
+        if (prev?.root === next?.root && prev?.mode === next?.mode) return prev;
+        return next;
+      });
+    };
+
+    syncHudMount();
+    const bodyObserver = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          syncHudMount();
+        })
+      : null;
+    bodyObserver?.observe(document.body, { childList: true });
+
+    return () => {
+      bodyObserver?.disconnect();
+      attrObserver?.disconnect();
+      setVoiceHudMount(null);
+    };
+  }, [inlineVoiceActive, voiceModelLoading]);
   const voiceHoldServiceLabel = voiceHoldHudActive
     ? formatActiveVoiceServiceLabel(activeOrHoldVoiceService, t, isIosVoiceRuntime)
     : '';
   const voiceHoldFallbackReason = voiceHoldHudActive && activeOrHoldVoiceService?.isFallback
     ? formatRemoteVoiceFallbackReason(remoteVoiceFallbackNotice)
     : null;
+  const voiceHoldEarlyPrimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceHoldEarlyPrimeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceHoldReadinessUnsubRef = useRef<(() => void) | null>(null);
   const voiceHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldSlideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2498,6 +3993,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceHoldRecognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldDropTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldDropCancelRef = useRef<(() => void) | null>(null);
+  const voiceHoldAbortDrainRef = useRef<{ token: number; promise: Promise<void> } | null>(null);
+  const voiceHoldAbortSeqRef = useRef(0);
   const voiceHoldPointerRef = useRef<{
     id: number;
     startX: number;
@@ -2508,6 +4005,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     downAt: number;
     lastActivityAt: number;
     captureLost: boolean;
+    waitingForDrain: boolean;
   } | null>(null);
   const pendingMobileInitialEndFocusRef = useRef<{
     pointerId: number;
@@ -2515,8 +4013,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     startY: number;
     pointerType: string;
   } | null>(null);
+  const composerTapStateRef = useRef<{
+    x: number;
+    y: number;
+    moved: boolean;
+    holdActivated: boolean;
+    preFocusCaret: { node: Node; offset: number } | null;
+  } | null>(null);
+  const skipZoomCaretOnNextClickRef = useRef(false);
+  const pendingTouchClickFocusConfirmRef = useRef<{
+    until: number;
+    caret: { node: Node; offset: number } | null;
+    pendingAutoDictateActivation: boolean;
+  } | null>(null);
   const voiceHoldPendingRef = useRef(false);
   const didPrimeVoiceGestureRef = useRef(false);
+  const pendingPrimeCancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldActiveRef = useRef(false);
   const voiceHoldZoneRef = useRef<'send' | 'cancel' | 'edit'>('send');
   const voiceHoldTokenRef = useRef(0);
@@ -2524,34 +4036,72 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     id: number;
     baseText: string;
     transcript: string;
+    lastNonEmptyTranscript: string;
+    draftScope: string | null;
     zone: 'send' | 'cancel' | 'edit';
     phase: 'starting' | 'recording' | 'ended' | 'draining' | 'dropping' | 'failed' | 'settled';
     error: string | null;
     pointerType: string;
+    hudShownAt: number;
+    readyHapticFired: boolean;
     didStartRecording: boolean;
+    hadLiveAudio: boolean;
     settled: boolean;
     startSettled: boolean;
+    restoredToComposer: boolean;
+    pointerReleased: boolean;
     awaitingNativePermission: boolean;
     pointerEndedDuringPermissionPrompt: 'up' | 'cancel' | null;
     startPromise: Promise<boolean> | null;
     drainPromise: Promise<void> | null;
+    drainStartedAt: number | null;
+    interruptDrain: (() => void) | null;
+    shrinkDrainToFailed: (() => void) | null;
   } | null>(null);
+  const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
   const voiceHoldTranscriptRef = useRef<HTMLDivElement | null>(null);
   const inputDisabledRef = useRef(false);
+  const hasAttachmentOrDelegateRef = useRef(false);
   const voiceHoldReadyRef = useRef(false);
   const composerFocusedRef = useRef(false);
   const voiceWindowCleanupRef = useRef<(() => void) | null>(null);
   const voicePointerMoveHandlerRef = useRef<(event: PointerEvent) => void>(() => {});
   const voicePointerEndHandlerRef = useRef<(event: PointerEvent, cancelled?: boolean) => void>(() => {});
+  const voiceHoldInterruptHandlerRef = useRef<() => void>(() => {});
   const handledVoicePointerEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const touchTapCompatShieldCleanupRef = useRef<(() => void) | null>(null);
   const suppressComposerClickFocusRef = useRef(false);
   const suppressComposerClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressNextVoiceButtonClickRef = useRef(false);
-  const suppressNextVoiceButtonClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postVoiceHoldClickGuardUntilRef = useRef(0);
+  const embeddedVoicePressRef = useRef<{
+    status: 'idle' | 'active' | 'long_pressed' | 'cancelled';
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    timerId: ReturnType<typeof setTimeout> | null;
+    pointerType: string;
+    suppressTrailingClick: boolean;
+    suppressTimerId: ReturnType<typeof setTimeout> | null;
+  }>({
+    status: 'idle',
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    timerId: null,
+    pointerType: '',
+    suppressTrailingClick: false,
+    suppressTimerId: null,
+  });
+  const lastEmbeddedTouchPointerTsRef = useRef(0);
+  const suppressAutoDictateUntilBlurRef = useRef(false);
   const voiceOpenRef = useRef(voiceOpen);
   voiceOpenRef.current = voiceOpen;
+  const stopInlineVoiceRef = useRef<(options?: {
+    abort?: boolean;
+    restoreCaret?: boolean;
+    skipStateUpdate?: boolean;
+  }) => void>(() => {});
   const [menuOpen, setMenuOpen] = useState(false);
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
@@ -2577,6 +4127,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // Set for the input event immediately following a paste so pasted text ending
   // in `^name` never opens the inline machine picker (paste must not trigger).
   const machinePasteSuppressRef = useRef(false);
+  const [targetMachineOpen, setTargetMachineOpen] = useState(false);
+  const targetMachineRef = useRef<HTMLDivElement>(null);
+  const targetMachineButtonRef = useRef<HTMLButtonElement>(null);
+  const targetMachineDropdownRef = useRef<HTMLDivElement>(null);
+  const [targetMachineDropdownStyle, setTargetMachineDropdownStyle] = useState<JSX.CSSProperties | undefined>(undefined);
+  const [targetMachineSelections, setTargetMachineSelections] = useState<Record<string, { nodeId: string; displayName: string }>>({});
+  const pcAppLocalNodeBridge = getPcAppBridge()?.localNode;
+  const isPcAppRuntime = Boolean(pcAppLocalNodeBridge);
+  const [localNodeStatus, setLocalNodeStatus] = useState<PcAppLocalNodeStatus | null>(null);
+  const [localNodeInstallError, setLocalNodeInstallError] = useState<string | null>(null);
+  const [pendingLocalNodeActivation, setPendingLocalNodeActivation] = useState<{
+    epoch: number;
+    mode: 'target' | 'inline';
+    sessionKey: string | null;
+    origin: string;
+    serverId: string | null;
+    nodeId: string | null;
+    localBoundServerId: string | null;
+    inlineEpoch: number | null;
+    inlinePrefix: string | null;
+    deadlineAt: number;
+  } | null>(null);
+  const localNodeActivationEpochRef = useRef(0);
+  const inlineMachineIntentEpochRef = useRef(0);
+  const activeInlineMachinePrefixRef = useRef<string | null>(null);
+  const machinePickerOpenRef = useRef(false);
+  machinePickerOpenRef.current = machinePickerOpen;
   const currentTaskPairReferences = () => {
     const snapshot = (window as Window & { __imcodesTaskPairSnapshot?: { serverId?: string } }).__imcodesTaskPairSnapshot;
     return snapshot?.serverId && snapshot.serverId !== serverId ? [] : openTaskPairReferences(snapshot);
@@ -3037,8 +4614,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // participant role belongs to the recipient and must never turn the owner's
   // own composer into a share-scoped, read-only surface.
   const isShareScopedSession = !!sharedState && sharedState.outgoing !== true;
+  const isShellSession = activeSession?.agentType === 'shell' || activeSession?.agentType === 'script';
   const canSharedSessionSend = !isShareScopedSession
-    || (sharedState?.status === 'active' && sharedState.effectiveRole === 'participant');
+    || (sharedState?.status === 'active' && sharedState.effectiveRole === 'participant' && !isShellSession);
   const canManageSharedServer = canSharedActorManageServer(sharedState);
   // Session settings mutate the owner session, so shared access is a positive
   // role grant rather than a consequence of the menu being reachable. Active
@@ -3090,6 +4668,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.button !== 0 || window.innerWidth <= 640) return;
     event.preventDefault();
     stopComposerResize();
+    setInlineVoiceExpanded(false);
 
     const startY = event.clientY;
     const startHeight = clampComposerHeight(
@@ -3132,6 +4711,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.key === 'End') next = COMPOSER_HEIGHT_MAX_PX;
     if (next === null) return;
     event.preventDefault();
+    setInlineVoiceExpanded(false);
     persistComposerHeight(next);
   }, [sharedComposerHeight]);
 
@@ -3166,8 +4746,114 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // state is needed here.
   const {
     machines: machineAll,
+    loaded: machineLoaded,
+    refetch: refetchMachines,
   } = useMachines();
-  const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(machinePickerOpen);
+  const refreshLocalNodeStatus = useCallback(() => {
+    if (!pcAppLocalNodeBridge?.getStatus) return;
+    void pcAppLocalNodeBridge.getStatus()
+      .then((next) => setLocalNodeStatus(next))
+      .catch(() => {});
+  }, [pcAppLocalNodeBridge]);
+  useEffect(() => {
+    if (!pcAppLocalNodeBridge) return;
+    refreshLocalNodeStatus();
+    const unsubscribe = pcAppLocalNodeBridge.onChanged?.((next) => {
+      setLocalNodeStatus(next);
+    });
+    return () => unsubscribe?.();
+  }, [pcAppLocalNodeBridge, refreshLocalNodeStatus]);
+
+  // Refresh on each visible inline picker opening, not on query/group changes.
+  // The shared machine resource keeps its current snapshot while reloading.
+  const inlineMachinePickerVisible = machinePickerOpen && Boolean(activeSession);
+  useEffect(() => {
+    if (!inlineMachinePickerVisible) return;
+    void refetchMachines().catch(() => undefined);
+    refreshLocalNodeStatus();
+  }, [inlineMachinePickerVisible, refetchMachines, refreshLocalNodeStatus]);
+
+  const targetMachineSessionKey = activeSession?.name
+    ? `${serverId ?? ''}:${activeSession.name}`
+    : null;
+  const selectedTargetMachineRaw = targetMachineSessionKey
+    ? (targetMachineSelections[targetMachineSessionKey] ?? null)
+    : null;
+  const liveSelectedTargetMachine = useMemo(() => {
+    if (!selectedTargetMachineRaw) return null;
+    const matched = machineAll.find((m) => m.nodeId === selectedTargetMachineRaw.nodeId);
+    if (matched?.nodeId) {
+      return { nodeId: matched.nodeId, displayName: matched.displayName };
+    }
+    return machineLoaded ? null : selectedTargetMachineRaw;
+  }, [machineAll, machineLoaded, selectedTargetMachineRaw]);
+  useEffect(() => {
+    if (targetMachineSessionKey && machineLoaded && selectedTargetMachineRaw && !liveSelectedTargetMachine) {
+      setTargetMachineSelections((prev) => {
+        const copy = { ...prev };
+        delete copy[targetMachineSessionKey];
+        return copy;
+      });
+    }
+  }, [liveSelectedTargetMachine, machineLoaded, selectedTargetMachineRaw, targetMachineSessionKey]);
+  const applyTargetMachineSelection = useCallback((next: { nodeId: string; displayName: string } | null) => {
+    if (!targetMachineSessionKey) return;
+    setTargetMachineSelections((prev) => {
+      const copy = { ...prev };
+      if (next) copy[targetMachineSessionKey] = next;
+      else delete copy[targetMachineSessionKey];
+      return copy;
+    });
+  }, [targetMachineSessionKey]);
+  const invalidateInlineMachineIntent = useCallback(() => {
+    inlineMachineIntentEpochRef.current += 1;
+    activeInlineMachinePrefixRef.current = null;
+    setPendingLocalNodeActivation((prev) => (prev?.mode === 'inline' ? null : prev));
+  }, []);
+  const dismissInlineMachinePicker = useCallback(() => {
+    setMachinePickerOpen(false);
+    setMachineQuery('');
+    invalidateInlineMachineIntent();
+  }, [invalidateInlineMachineIntent]);
+  const invalidatePendingLocalNodeActivation = useCallback(() => {
+    localNodeActivationEpochRef.current += 1;
+    invalidateInlineMachineIntent();
+    setPendingLocalNodeActivation(null);
+  }, [invalidateInlineMachineIntent]);
+  const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
+    invalidatePendingLocalNodeActivation();
+    setLocalNodeInstallError(null);
+    applyTargetMachineSelection(next);
+  }, [applyTargetMachineSelection, invalidatePendingLocalNodeActivation]);
+  const currentWindowOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const latestTargetContextRef = useRef({
+    sessionKey: targetMachineSessionKey,
+    origin: currentWindowOrigin,
+    serverId: serverId ?? null,
+  });
+  latestTargetContextRef.current = {
+    sessionKey: targetMachineSessionKey,
+    origin: currentWindowOrigin,
+    serverId: serverId ?? null,
+  };
+  useEffect(() => {
+    dismissInlineMachinePicker();
+    invalidatePendingLocalNodeActivation();
+  }, [targetMachineSessionKey, currentWindowOrigin, serverId, dismissInlineMachinePicker, invalidatePendingLocalNodeActivation]);
+
+  const resolvedAgentServerName = useMemo(() => {
+    const direct = serverName?.trim();
+    if (direct) return direct;
+    try {
+      const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('rcc_server_name')?.trim() : '';
+      if (stored) return stored;
+    } catch {
+      // Ignore storage access failures.
+    }
+    return serverId?.trim() || null;
+  }, [serverId, serverName]);
+
+  const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(machinePickerOpen || targetMachineOpen);
   const machineGroups = useMemo(() => machineGroupsOf(machineAll), [machineAll]);
   const activeMachineGroup = useMemo(
     () => (machineGroups.length > 0 ? resolveMachineGroup(rememberedMachineGroup, machineAll) : MACHINE_GROUP_ALL),
@@ -3177,23 +4863,81 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     () => (machineGroups.length > 0 ? machinesInGroup(machineAll, activeMachineGroup) : machineAll),
     [activeMachineGroup, machineAll, machineGroups.length],
   );
-  const visibleMachines = useMemo(
-    () => filterMachines(machineGroupFiltered, machineQuery),
-    [machineGroupFiltered, machineQuery],
+  const targetMenuPinned = useMemo(
+    () => buildPinnedMachineEntries({
+      isPcApp: isPcAppRuntime,
+      localNodeStatus,
+      serverId,
+      serverName: resolvedAgentServerName,
+      machines: machineAll,
+    }),
+    [isPcAppRuntime, localNodeStatus, machineAll, resolvedAgentServerName, serverId],
   );
+  const targetMenuMachines = useMemo(
+    () => machineGroupFiltered.filter((m) => !targetMenuPinned.pinnedServerIds.has(m.serverId)),
+    [machineGroupFiltered, targetMenuPinned.pinnedServerIds],
+  );
+  const inlineMachinePinned = useMemo(
+    () => buildPinnedMachineEntries({
+      isPcApp: isPcAppRuntime,
+      localNodeStatus,
+      serverId,
+      serverName: resolvedAgentServerName,
+      machines: machineAll,
+      query: machineQuery,
+    }),
+    [isPcAppRuntime, localNodeStatus, machineAll, machineQuery, resolvedAgentServerName, serverId],
+  );
+  const selectInlineVisibleMachines = useCallback(
+    (groupId: string): GroupedMachineSearchResult[] => {
+      const grouped = searchMachinesAcrossGroups(
+        machineAll,
+        groupId,
+        machineQuery,
+        filterMachines,
+        t('controlled_nodes.group_direct'),
+      );
+      return machineQuery.trim()
+        ? grouped
+        : grouped.filter((entry) => !inlineMachinePinned.pinnedServerIds.has(entry.machine.serverId));
+    },
+    [inlineMachinePinned.pinnedServerIds, machineAll, machineQuery, t],
+  );
+  const visibleMachines = useMemo(
+    () => selectInlineVisibleMachines(activeMachineGroup),
+    [activeMachineGroup, selectInlineVisibleMachines],
+  );
+  const inlinePinnedCount = inlineMachinePinned.pinned.length;
+  const totalInlineMachineItems = inlinePinnedCount + visibleMachines.length;
+  const inlineMachineSelectableIndices = useMemo(() => {
+    const indices: number[] = [];
+    inlineMachinePinned.pinned.forEach((entry, idx) => {
+      const isMerged = entry.kind === 'this_computer_agent_node';
+      const isAgent = entry.kind === 'agent_node';
+      if (entry.nodeId || ((isAgent || isMerged) && entry.agentServerName) || (entry.kind === 'this_computer' && entry.needsInstall)) {
+        indices.push(idx);
+      }
+    });
+    visibleMachines.forEach((_, idx) => {
+      indices.push(inlinePinnedCount + idx);
+    });
+    return indices;
+  }, [inlineMachinePinned.pinned, inlinePinnedCount, visibleMachines]);
   const {
     activeIndex: activeMachineIndex,
     handleNavigationKey: handleMachineNavigationKey,
   } = useListboxNavigation({
     activeIndex: machineHighlightIdx,
     containerRef: machinePickerRef,
-    itemCount: visibleMachines.length,
+    itemCount: totalInlineMachineItems,
     open: machinePickerOpen,
+    selectableIndices: inlineMachineSelectableIndices,
     setActiveIndex: setMachineHighlightIdx,
   });
   const publishComposerText = useCallback((text: string) => {
     onComposerTextChange?.(text);
   }, [onComposerTextChange]);
+  publishComposerTextRef.current = publishComposerText;
   // History navigation state
   const histIdxRef = useRef(-1);   // -1 = not navigating; 0 = most recent
   const draftRef = useRef('');      // saved unsent text while navigating
@@ -3203,7 +4947,53 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachmentDraftRef = useRef<ComposerAttachmentRecord[]>([]);
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
+  activeSessionIncognitoRef.current = activeSessionIncognito;
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
+  composerDraftScopeRef.current = composerDraftScope;
+  const composerPasteServerIdRef = useRef<string | null>(null);
+  composerPasteServerIdRef.current = serverId ?? null;
+  const composerPasteSessionNameRef = useRef<string | null>(null);
+  composerPasteSessionNameRef.current = activeSession?.name ?? null;
+  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
+  const composerPasteOwnerKeyRef = useRef<string>(composerPasteOwnerKey);
+  const composerPasteEpochRef = useRef<number>(0);
+  const mobilePasteSeqRef = useRef<number>(0);
+  const nativePasteSeqRef = useRef<number>(0);
+  const syncedPasteSnapshotRef = useRef<{
+    owner: {
+      epoch: number;
+      ownerKey: string;
+      userId: string | null;
+      serverId: string | null;
+      sessionName: string | null;
+      draftScope: string | null;
+      incognito: boolean;
+    };
+    scopeEpoch: number;
+    pasteSeq: number;
+  } | null>(null);
+  if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
+    composerPasteOwnerKeyRef.current = composerPasteOwnerKey;
+    composerPasteEpochRef.current += 1;
+    mobilePasteSeqRef.current += 1;
+    nativePasteSeqRef.current += 1;
+    syncedPasteSnapshotRef.current = null;
+  }
+  const pasteOverlayOwnerIdRef = useRef<string>('');
+  if (!pasteOverlayOwnerIdRef.current) {
+    pasteOverlayOwnerIdRef.current = `composer-paste-${++composerPasteInstanceSeq}`;
+  }
+  const [nativePasteOverlaySupported, setNativePasteOverlaySupported] = useState(false);
+  const [nativePasteListenerReady, setNativePasteListenerReady] = useState(false);
+  const [nativePasteOverlayActive, setNativePasteOverlayActive] = useState(false);
+  const nativePasteOverlayActiveRef = useRef(false);
+  const lastClaimedPasteOwnerKeyRef = useRef<string | null>(null);
+  const schedulePasteOverlaySyncRef = useRef<(() => void) | null>(null);
+  const setNativePasteOverlayActiveSafe = useCallback((active: boolean) => {
+    if (nativePasteOverlayActiveRef.current === active) return;
+    nativePasteOverlayActiveRef.current = active;
+    setNativePasteOverlayActive(active);
+  }, []);
   useEffect(() => {
     histIdxRef.current = -1;
     draftRef.current = '';
@@ -3232,20 +5022,80 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceNotepadDraftScope, voiceOpen]);
   // File upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const relayFileInputRef = useRef<HTMLInputElement>(null);
+  const androidFileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const isAndroidRef = useRef(false);
+  const androidPickerGenerationRef = useRef(0);
+  const pendingAndroidPickerRequestsRef = useRef<Partial<Record<AndroidPickerInputKind, PendingAndroidPickerRequest>>>({});
+  const uploadMenuRef = useRef<HTMLDivElement>(null);
+  const [uploadMenuScope, setUploadMenuScope] = useState<UploadMenuScope | null>(null);
+  const uploadMenuScopeRef = useRef<UploadMenuScope | null>(null);
+  uploadMenuScopeRef.current = uploadMenuScope;
+  const [pendingUploadChoice, setPendingUploadChoice] = useState<PendingUploadChoice | null>(null);
+  const pendingUploadChoiceRef = useRef<PendingUploadChoice | null>(null);
+  const [rememberUploadDefault, setRememberUploadDefault] = useState(false);
+  const uploadChoiceDirectBtnRef = useRef<HTMLButtonElement>(null);
+  const wasUploadChoiceOpenRef = useRef(false);
+  const [, bumpRelayPrefsVersion] = useState(0);
+  useLayoutEffect(() => (
+    subscribeR2RelayState(() => {
+      const nextR2Enabled = isServerR2RelayEnabled();
+      const nextUserId = getFileRelayUser();
+      const existing = pendingUploadChoiceRef.current;
+      if (existing && (!nextR2Enabled || existing.scope.userId !== nextUserId)) {
+        pendingUploadChoiceRef.current = null;
+        setPendingUploadChoice(null);
+        setRememberUploadDefault(false);
+      }
+      const existingMenu = uploadMenuScopeRef.current;
+      if (
+        existingMenu
+        && (
+          existingMenu.userId !== nextUserId
+          || (!nextR2Enabled && (!isAndroidRef.current || existingMenu.androidMediaTransport !== FILE_RELAY_MODE.DIRECT))
+        )
+      ) {
+        uploadMenuScopeRef.current = null;
+        setUploadMenuScope(null);
+      }
+      for (const [kind, req] of Object.entries(pendingAndroidPickerRequestsRef.current) as Array<
+        [AndroidPickerInputKind, PendingAndroidPickerRequest | undefined]
+      >) {
+        if (!req) continue;
+        if (req.scope.userId !== nextUserId || (!nextR2Enabled && req.mode === FILE_RELAY_MODE.R2)) {
+          delete pendingAndroidPickerRequestsRef.current[kind];
+        }
+      }
+      bumpRelayPrefsVersion((v) => v + 1);
+    })
+  ), []);
+  // Read relay enablement and per-machine default synchronously during render so first-frame
+  // server/account transitions never reuse the previous machine's or account's transport default.
+  const r2RelayAvailable = isServerR2RelayEnabled();
+  const currentRelayUserId = getFileRelayUser();
+  const currentUploadChoiceScope: UploadScope = {
+    userId: currentRelayUserId,
+    serverId: serverId ?? null,
+    sessionName: activeSession?.name ?? null,
+  };
+  const effectiveDefaultUploadTransport = r2RelayAvailable && serverId
+    ? readServerDefaultUploadTransport(currentRelayUserId, serverId)
+    : null;
   const [uploadSnapshot, setUploadSnapshot] = useState(() => getComposerUploadSnapshot(composerUploadKey));
   const uploadRows = uploadSnapshot.uploads;
   // A row is pending until its resolved daemon path is attached to the
   // composer.  The path check closes the small render window between a
   // transfer settling and the attachment list update (and also fails closed
   // for any stale row restored from an older build).
-  const uploading = uploadRows.some((item) => (
-    item.status === 'uploading' || (item.status === 'done' && !item.attachmentPath)
-  ));
+  const uploading = uploadRows.some(isComposerUploadInProgress);
   const uploadNow = useNowTicker(uploading);
   const uploadError = uploadSnapshot.error;
   const [sendWarning, setSendWarning] = useState<string | null>(null);
   const [appendSuccessNotice, setAppendSuccessNotice] = useState<string | null>(null);
   const [deliveryModeNotice, setDeliveryModeNotice] = useState<{ append: boolean; message: string } | null>(null);
+  const [autoDictateToast, setAutoDictateToast] = useState<{ enabled: boolean; message: string } | null>(null);
   const [supervisionModeNotice, setSupervisionModeNotice] = useState<string | null>(null);
   const [effortClampNotice, setEffortClampNotice] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachmentRecord[]>([]);
@@ -3255,10 +5105,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sendWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appendSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deliveryModeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoDictateToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const supervisionModeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampAppliedRef = useRef<string | null>(null);
-  const [localTransportConfig, setLocalTransportConfig] = useState<Record<string, unknown> | null>(activeSession?.transportConfig ?? null);
+  const currentSupervisionKey = serverId && activeSession?.name ? `${serverId}::${activeSession.name}` : null;
+  const currentSupervisionKeyRef = useRef<string | null>(currentSupervisionKey);
+  currentSupervisionKeyRef.current = currentSupervisionKey;
+  const [localTransportConfigsByKey, setLocalTransportConfigsByKey] = useState<Record<string, Record<string, unknown> | null>>({});
+  const setLocalTransportConfigForKey = useCallback((sessionKey: string | null, config: Record<string, unknown> | null) => {
+    if (!sessionKey) return;
+    setLocalTransportConfigsByKey((prev) => ({ ...prev, [sessionKey]: config }));
+  }, []);
+  const prevActiveTransportRef = useRef<{ key: string | null; config: Record<string, unknown> | null | undefined }>({
+    key: currentSupervisionKey,
+    config: activeSession?.transportConfig,
+  });
+  useEffect(() => {
+    const prev = prevActiveTransportRef.current;
+    const nextConfig = activeSession?.transportConfig;
+    prevActiveTransportRef.current = { key: currentSupervisionKey, config: nextConfig };
+    if (!currentSupervisionKey) return;
+    if (prev.key === currentSupervisionKey && prev.config === nextConfig) return;
+    if (nextConfig !== undefined) {
+      setLocalTransportConfigsByKey((map) => {
+        if (!(currentSupervisionKey in map)) return map;
+        const copy = { ...map };
+        delete copy[currentSupervisionKey];
+        return copy;
+      });
+    }
+  }, [activeSession?.transportConfig, currentSupervisionKey]);
+  const localTransportConfig = currentSupervisionKey && currentSupervisionKey in localTransportConfigsByKey
+    ? localTransportConfigsByKey[currentSupervisionKey]
+    : null;
 
   const setComposerVoicePending = useCallback((pending: boolean) => {
     voiceHoldPendingRef.current = pending;
@@ -3273,6 +5153,39 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (mobileLayoutRef.current || voiceHoldReadyRef.current) {
       setComposerFocused((prev) => (prev === focused ? prev : focused));
     }
+  }, []);
+
+  const handleComposerBlur = useCallback((relatedTarget: EventTarget | null) => {
+    imeComposingRef.current = false;
+    if (relatedTarget !== desktopVoiceButtonRef.current) {
+      pendingDesktopVoiceFocusRef.current = false;
+    }
+    updateComposerFocused(false);
+  }, [updateComposerFocused]);
+
+  const clearDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+      pendingPrimeCancelTimerRef.current = null;
+    }
+  }, []);
+
+  const flushDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+      pendingPrimeCancelTimerRef.current = null;
+      cancelVoiceInputGesturePrime();
+    }
+  }, []);
+
+  const scheduleDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+    }
+    pendingPrimeCancelTimerRef.current = setTimeout(() => {
+      pendingPrimeCancelTimerRef.current = null;
+      cancelVoiceInputGesturePrime();
+    }, 0);
   }, []);
 
   /**
@@ -3298,6 +5211,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       updateComposerFocused(false);
       clearComposerVoiceTouchLock(el, inputDisabledRef.current || voiceHoldReadyRef.current);
       didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
       cancelVoiceInputGesturePrime();
       return false;
     }
@@ -3305,10 +5219,70 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       moveCaretToEnd(el);
     }
     updateComposerFocused(true);
+    const wasPrimed = didPrimeVoiceGestureRef.current;
     didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+    if (wasPrimed) {
+      scheduleDeferredPrimeCancel();
+    }
     return true;
-  }, [updateComposerFocused]);
+  }, [clearDeferredPrimeCancel, scheduleDeferredPrimeCancel, updateComposerFocused]);
+
+  const confirmPendingTouchFocus = useCallback((consume: boolean): boolean => {
+    const confirm = pendingTouchClickFocusConfirmRef.current;
+    if (!confirm) return false;
+    const el = divRef.current;
+    if (
+      !el
+      || !el.isConnected
+      || Date.now() > confirm.until
+      || inputDisabledRef.current
+      || voiceHoldPendingRef.current
+      || voiceHoldActiveRef.current
+      || suppressComposerClickFocusRef.current
+    ) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      return false;
+    }
+    if (consume) {
+      pendingTouchClickFocusConfirmRef.current = null;
+    }
+    if (document.activeElement !== el || el.getAttribute('contenteditable') !== 'true') {
+      const refocused = focusComposerForTyping(
+        confirm.caret === null ? { moveCursorToEnd: true } : undefined,
+      );
+      if (refocused && confirm.caret) {
+        applyContentEditableCaretTarget(el, confirm.caret);
+      }
+      return refocused;
+    }
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    if (!composerFocusedRef.current) {
+      updateComposerFocused(true);
+    }
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    const hasSelectionInEl = Boolean(sel && sel.rangeCount > 0 && sel.focusNode && el.contains(sel.focusNode));
+    if (inlineVoiceActiveRef.current) {
+      return true;
+    }
+    if (confirm.caret) {
+      const matchesConfirmCaret = hasSelectionInEl
+        && sel!.isCollapsed
+        && sel!.focusNode === confirm.caret.node
+        && sel!.focusOffset === confirm.caret.offset;
+      if (!matchesConfirmCaret) {
+        applyContentEditableCaretTarget(el, confirm.caret);
+      }
+    } else if (!hasSelectionInEl) {
+      moveCaretToEnd(el);
+    }
+    return true;
+  }, [focusComposerForTyping, updateComposerFocused]);
+  const focusComposerForTypingRef = useRef(focusComposerForTyping);
+  focusComposerForTypingRef.current = focusComposerForTyping;
 
   // Keep external inputRef and focus handler in sync so external callers can enter typing mode.
   useEffect(() => {
@@ -3319,52 +5293,92 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputRef) (inputRef as { current: HTMLDivElement | null }).current = null;
   }, [inputRef]);
 
+  const markImeActivity = useCallback(() => {
+    lastImeCompositionAtRef.current = Date.now();
+  }, []);
+
+  const handleComposerCompositionStart = useCallback(() => {
+    imeComposingRef.current = true;
+    cloudDocImeCommitAtRef.current = 0;
+    markImeActivity();
+    if (!programmaticVoiceWriteRef.current) {
+      invalidateInlineVoiceRef.current?.();
+    }
+  }, [markImeActivity]);
+
+  const handleComposerCompositionEnd = useCallback(() => {
+    const el = divRef.current;
+    imeComposingRef.current = false;
+    cloudDocImeCommitAtRef.current = Date.now();
+    markImeActivity();
+    if (!el) return;
+    // Re-run onInput now that composition committed. On many mobile IMEs the
+    // input event carrying the composed text fires WHILE isComposing is still
+    // true (so the inline `;` alias + `@` triggers were suppressed) and no
+    // input fires after compositionend — so a CJK query like `;服务` never
+    // registers (while a plain edit like deleting a char does). Dispatching a
+    // synthetic input re-evaluates the final committed text. Same pattern the
+    // pending-prefill effect uses.
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, [markImeActivity]);
+
+  const attachComposerDomRef = useCallback((node: HTMLDivElement | null) => {
+    const prev = divRef.current;
+    if (prev && prev !== node) {
+      imeComposingRef.current = false;
+      prev.removeEventListener('compositionstart', handleComposerCompositionStart);
+      prev.removeEventListener('compositionupdate', markImeActivity);
+      prev.removeEventListener('compositionend', handleComposerCompositionEnd);
+    }
+    divRef.current = node;
+    if (node && node !== prev) {
+      imeComposingRef.current = false;
+      node.addEventListener('compositionstart', handleComposerCompositionStart);
+      node.addEventListener('compositionupdate', markImeActivity);
+      node.addEventListener('compositionend', handleComposerCompositionEnd);
+    }
+  }, [handleComposerCompositionStart, markImeActivity, handleComposerCompositionEnd]);
+
+  useEffect(() => {
+    imeComposingRef.current = false;
+  }, [serverId, activeSession?.name]);
+
   useEffect(() => {
     const el = divRef.current;
     if (!el) return;
-    const markImeActivity = () => { lastImeCompositionAtRef.current = Date.now(); };
-    const handleCompositionStart = () => {
-      imeComposingRef.current = true;
-      cloudDocImeCommitAtRef.current = 0;
-      markImeActivity();
-      if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-        interruptInlineVoiceRef.current?.();
-      }
-    };
-    const handleCompositionEnd = () => {
-      imeComposingRef.current = false;
-      cloudDocImeCommitAtRef.current = Date.now();
-      markImeActivity();
-      // Re-run onInput now that composition committed. On many mobile IMEs the
-      // input event carrying the composed text fires WHILE isComposing is still
-      // true (so the inline `;` alias + `@` triggers were suppressed) and no
-      // input fires after compositionend — so a CJK query like `;服务` never
-      // registers (while a plain edit like deleting a char does). Dispatching a
-      // synthetic input re-evaluates the final committed text. Same pattern the
-      // pending-prefill effect uses.
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    };
-    const handleNativeBlur = () => {
-      updateComposerFocused(false);
+    const handleNativeBlur = (event: FocusEvent) => {
+      handleComposerBlur(event.relatedTarget);
       closeQuickSuggestions();
       closeCloudDocPicker();
     };
-    el.addEventListener('compositionstart', handleCompositionStart);
-    el.addEventListener('compositionupdate', markImeActivity);
-    el.addEventListener('compositionend', handleCompositionEnd);
-    el.addEventListener('blur', handleNativeBlur);
-    return () => {
-      el.removeEventListener('compositionstart', handleCompositionStart);
-      el.removeEventListener('compositionupdate', markImeActivity);
-      el.removeEventListener('compositionend', handleCompositionEnd);
-      el.removeEventListener('blur', handleNativeBlur);
+    const handleSelectionChange = () => {
+      if (typeof document === 'undefined' || document.activeElement !== el) return;
+      if (programmaticVoiceWriteRef.current || inlineVoiceActiveRef.current) return;
+      const sel = getComposerSelectionOffsets(el);
+      if (!sel) return;
+      lastComposerSelectionRef.current = {
+        start: sel.start,
+        end: sel.end,
+        textSnapshot: readComposerElementText(el, { preserveEditingLines: true }),
+      };
     };
-  }, [closeQuickSuggestions, closeCloudDocPicker]);
+    el.addEventListener('blur', handleNativeBlur);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('selectionchange', handleSelectionChange);
+    }
+    return () => {
+      el.removeEventListener('blur', handleNativeBlur);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('selectionchange', handleSelectionChange);
+      }
+    };
+  }, [closeQuickSuggestions, closeCloudDocPicker, handleComposerBlur]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      composerPasteEpochRef.current += 1;
     };
   }, []);
 
@@ -3373,7 +5387,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const nextText = `${readComposerElementText(divRef.current)}${pendingPrefillText}`;
     quickPhraseInputSuppressRef.current = true;
     closeQuickSuggestions();
-    setComposerElementText(divRef.current, nextText);
+    writeComposerManualText(divRef.current, nextText);
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
@@ -3416,6 +5430,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setDeliveryModeNotice(null);
     }, 2200);
   }, [t]);
+  const showAutoDictateToast = useCallback((enabled: boolean) => {
+    if (autoDictateToastTimerRef.current) clearTimeout(autoDictateToastTimerRef.current);
+    setAutoDictateToast({
+      enabled,
+      message: t(enabled ? 'voice.auto_dictate_enabled_toast' : 'voice.auto_dictate_disabled_toast'),
+    });
+    autoDictateToastTimerRef.current = setTimeout(() => {
+      autoDictateToastTimerRef.current = null;
+      setAutoDictateToast(null);
+    }, AUTO_DICTATE_TOAST_MS);
+  }, [t]);
   const showSupervisionModeNotice = useCallback((mode: SupervisionMode) => {
     if (supervisionModeNoticeTimerRef.current) clearTimeout(supervisionModeNoticeTimerRef.current);
     setSupervisionModeNotice(t('session.supervision.modeSaved', {
@@ -3447,10 +5472,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!draftKey || !divRef.current) return;
     const saved = safeSessionStorageGetItem(draftKey);
     if (saved) {
-      setComposerElementText(divRef.current, saved);
+      writeComposerManualText(divRef.current, saved);
       setHasText(!!saved.trim());
       publishComposerText(saved);
     } else {
+      setInlineVoiceExpanded(false);
       publishComposerText('');
     }
     syncMobileComposerMetrics();
@@ -3497,13 +5523,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (sendWarningTimerRef.current) clearTimeout(sendWarningTimerRef.current);
     if (appendSuccessTimerRef.current) clearTimeout(appendSuccessTimerRef.current);
     if (deliveryModeNoticeTimerRef.current) clearTimeout(deliveryModeNoticeTimerRef.current);
+    if (autoDictateToastTimerRef.current) clearTimeout(autoDictateToastTimerRef.current);
     if (supervisionModeNoticeTimerRef.current) clearTimeout(supervisionModeNoticeTimerRef.current);
     if (effortClampNoticeTimerRef.current) clearTimeout(effortClampNoticeTimerRef.current);
   }, []);
-
-  useEffect(() => {
-    setLocalTransportConfig(activeSession?.transportConfig ?? null);
-  }, [activeSession?.name, activeSession?.transportConfig]);
 
   useEffect(() => {
     setPendingTransportApproval((current) => {
@@ -3585,7 +5608,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && !compact
     && activeSession.role === 'brain'
     && !activeSession.name.startsWith('deck_sub_')
-    && activeSession.userCreated !== false;
+    && activeSession.userCreated !== false
+    && (!isShareScopedSession || canManageSharedServer);
   const canShowPinAction = !!activeSession
     && !subSessionId
     && !compact
@@ -3598,6 +5622,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // session. Viewers and inactive shares remain read-only.
   const disabled = participantControlDisabled;
   const modelSwitchDisabled = participantControlDisabled;
+  const [quickSdkSwitching, setQuickSdkSwitching] = useState(false);
+  const quickSdkSplitAllowed = isQuickSdkSwitchAllowed({
+    activeSession,
+    serverId,
+    activeSessionIncognito,
+    canSharedSessionSend,
+    modelSwitchDisabled,
+  });
+  const effectiveModelSwitchDisabled = modelSwitchDisabled || quickSdkSwitching;
+  useEffect(() => {
+    if (effectiveModelSwitchDisabled && modelOpen) {
+      setModelOpen(false);
+    }
+  }, [effectiveModelSwitchDisabled, modelOpen]);
   const isClaudeCode = activeSession?.agentType === 'claude-code' || activeSession?.agentType === 'claude-code-sdk';
   const isShellLike = activeSession?.agentType === 'shell' || activeSession?.agentType === 'script';
   const isTransport = effectiveRuntimeType === 'transport';
@@ -3607,6 +5645,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const quickSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
     : supervisionSnapshot?.mode ?? SUPERVISION_MODE.OFF;
+  const isPairEngineDisabledByDeployment = activeSession?.taskPairEngineEnvDisabled === true
+    || ws?.isTaskPairEngineEnvDisabled?.() === true;
+  const activeDaemonSupervisionMode = isShareScopedSession
+    ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
+    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? SUPERVISION_MODE.OFF;
+  const daemonTaskPairOffWhileSupposedlyOn = quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && activeSession?.taskPairEngineState === 'off'
+    && activeDaemonSupervisionMode === quickSupervisionMode;
+  const isPairEngineInactive = (quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && supervisionSnapshot?.pairEngine === 'legacy'
+    && supervisionSnapshot?.nonDeveloperAutoCollaboration !== 'on')
+    || daemonTaskPairOffWhileSupposedlyOn
+    || isPairEngineDisabledByDeployment;
+  const isNonDevSupervisionActive = quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && !isPairEngineInactive;
   const auditedSessionName = activeSession?.name ?? null;
   const supportsSupervisionSurface = !!(
     activeSession
@@ -3614,9 +5667,95 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && isTransport
     && isSupportedSupervisionTargetSessionType(activeSession.agentType)
   );
+  const {
+    loaded: nonDevDisabledPrefLoaded,
+    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
+    setSessionDisabled: setNonDevSupervisionDisabled,
+  } = useNonDevSupervisionDisabledSessions();
+  type SupervisionCoordEntry = {
+    tail: Promise<void>;
+    intentEpoch: number;
+    pendingAutoEpoch: number | null;
+    status: 'idle' | 'succeeded' | 'permanent_error' | 'transient_error';
+    transientAttempts: number;
+  };
+  const supervisionCoordinatorRef = useRef<Map<string, SupervisionCoordEntry>>(new Map());
+  const supervisionRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const [nonDevRetryTick, setNonDevRetryTick] = useState(0);
+  const prevConnectedForSupervisionRef = useRef<boolean>(connected);
+  const prevNonDevModeForSupervisionRef = useRef<boolean>(nonDeveloperMode);
+  const onTransportConfigSavedRef = useRef(onTransportConfigSaved);
+  onTransportConfigSavedRef.current = onTransportConfigSaved;
+  const showSendWarningRef = useRef(showSendWarning);
+  showSendWarningRef.current = showSendWarning;
+  const showSupervisionModeNoticeRef = useRef(showSupervisionModeNotice);
+  showSupervisionModeNoticeRef.current = showSupervisionModeNotice;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const getSupervisionCoord = useCallback((sessionKey: string): SupervisionCoordEntry => {
+    let entry = supervisionCoordinatorRef.current.get(sessionKey);
+    if (!entry) {
+      entry = {
+        tail: Promise.resolve(),
+        intentEpoch: 0,
+        pendingAutoEpoch: null,
+        status: 'idle',
+        transientAttempts: 0,
+      };
+      supervisionCoordinatorRef.current.set(sessionKey, entry);
+    }
+    return entry;
+  }, []);
+
+  const clearSupervisionRetryTimer = useCallback((sessionKey: string) => {
+    const existing = supervisionRetryTimersRef.current.get(sessionKey);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      supervisionRetryTimersRef.current.delete(sessionKey);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setOpenSpecAutoDetailsOpen(false);
+    setOpenSpecOpen(false);
+    setOpenSpecAutoLauncherChange(null);
+    setAutoOpen(false);
+    setP2pOpen(false);
+    setP2pConfigOpen(false);
+    setModelOpen(false);
+    setThinkingOpen(false);
+  }, [nonDeveloperMode]);
+
+  useEffect(() => () => {
+    for (const timer of supervisionRetryTimersRef.current.values()) clearTimeout(timer);
+    supervisionRetryTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    const wasConnected = prevConnectedForSupervisionRef.current;
+    prevConnectedForSupervisionRef.current = connected;
+    const wasNonDev = prevNonDevModeForSupervisionRef.current;
+    prevNonDevModeForSupervisionRef.current = nonDeveloperMode;
+    if ((!wasConnected && connected) || (!wasNonDev && nonDeveloperMode)) {
+      let resetAny = false;
+      for (const [key, entry] of supervisionCoordinatorRef.current.entries()) {
+        if (entry.status === 'transient_error' || entry.status === 'permanent_error') {
+          entry.status = 'idle';
+          entry.transientAttempts = 0;
+          entry.pendingAutoEpoch = null;
+          clearSupervisionRetryTimer(key);
+          resetAny = true;
+        }
+      }
+      if (resetAny) setNonDevRetryTick((n) => n + 1);
+    }
+  }, [clearSupervisionRetryTimer, connected, nonDeveloperMode]);
   const workflowControlsHidden = !!(hideWorkflowControls || subSessionId);
-  const canQuickPeerAudit = !workflowControlsHidden && supportsSupervisionSurface;
-  const canQuickViewSupervision = canQuickPeerAudit
+  const canQuickSupervision = !workflowControlsHidden && supportsSupervisionSurface;
+  const canQuickPeerAudit = canQuickSupervision && !nonDeveloperMode;
+  const canQuickViewSupervision = canQuickSupervision
     && canSessionRoleOwnAutomaticSupervision(activeSession?.role)
     && (!isShareScopedSession || (
       sharedState?.status === 'active'
@@ -3660,6 +5799,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? activeSession.ccPreset
       : undefined,
     activeSession?.name,
+    serverId,
   );
   const genericTransportModelSuggestions: readonly string[] = useMemo(() => {
     if (dynamicTransportModels.models.length > 0) {
@@ -3906,6 +6046,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (comboSkipPref.value === true) setSkipComboSendConfirm(true);
   }, [comboSkipPref.value]);
 
+  const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
+  const autoDictatePrefRef = useRef(autoDictatePref);
+  autoDictatePrefRef.current = autoDictatePref;
+  const autoDictateEnabled = autoDictatePref.value === true;
+  const [autoDictatePromptVisible, setAutoDictatePromptVisible] = useState(false);
+
   useEffect(() => {
     onQuickOpenChange?.(quickOpen);
     return () => onQuickOpenChange?.(false);
@@ -3917,6 +6063,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     || autoOpen
     || thinkingOpen
     || atPickerOpen
+    || targetMachineOpen
     || p2pOpen
     || p2pConfigOpen
     || openSpecOpen
@@ -4454,7 +6601,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // for the synthesized click can leave a model dropdown in front of the next
   // sub-session tap after the viewport/layout shifts.
   useEffect(() => {
-    if (!menuOpen && !modelOpen && !autoOpen && !p2pOpen && !thinkingOpen && !openSpecOpen) return;
+    if (!menuOpen && !modelOpen && !autoOpen && !p2pOpen && !thinkingOpen && !openSpecOpen && !targetMachineOpen) return;
     const handleOutsidePointer = (target: EventTarget | null) => {
       if (!(target instanceof Node)) return;
       if (menuOpen && menuRef.current && !menuRef.current.contains(target)) {
@@ -4497,6 +6644,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setOpenSpecExecuteMenu(null);
         setOpenSpecAutoLauncherChange(null);
       }
+      if (
+        targetMachineOpen
+        && targetMachineRef.current
+        && !targetMachineRef.current.contains(target)
+        && !targetMachineDropdownRef.current?.contains(target)
+      ) {
+        setTargetMachineOpen(false);
+      }
     };
     const handlePointerDown = (e: PointerEvent) => handleOutsidePointer(e.target);
     const handleTouchStart = (e: TouchEvent) => handleOutsidePointer(e.target);
@@ -4511,7 +6666,44 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       document.removeEventListener('touchstart', handleTouchStart, touchOptions);
       document.removeEventListener('mousedown', handleMouseDown, pointerOptions);
     };
-  }, [autoOpen, menuOpen, modelOpen, openSpecOpen, p2pOpen, thinkingOpen]);
+  }, [autoOpen, menuOpen, modelOpen, openSpecOpen, p2pOpen, targetMachineOpen, thinkingOpen]);
+
+  const updateTargetMachineDropdownPosition = useCallback(() => {
+    const anchor = targetMachineButtonRef.current;
+    if (!anchor || typeof window === 'undefined') return;
+    setTargetMachineDropdownStyle(
+      computeTargetMachineDropdownStyle(
+        anchor.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      ),
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!targetMachineOpen) return;
+    updateTargetMachineDropdownPosition();
+  }, [targetMachineOpen, updateTargetMachineDropdownPosition]);
+
+  useEffect(() => {
+    if (!targetMachineOpen || typeof window === 'undefined') return;
+    const onResizeOrScroll = () => updateTargetMachineDropdownPosition();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setTargetMachineOpen(false);
+      targetMachineButtonRef.current?.focus();
+    };
+    window.addEventListener('resize', onResizeOrScroll);
+    window.addEventListener('scroll', onResizeOrScroll, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('resize', onResizeOrScroll);
+      window.removeEventListener('scroll', onResizeOrScroll, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [targetMachineOpen, updateTargetMachineDropdownPosition]);
 
   const quickAutoModeClass = quickSupervisionMode === SUPERVISION_MODE.SUPERVISED
     ? 'shortcut-btn-auto-supervised shortcut-btn-auto-active'
@@ -4524,15 +6716,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? t('session.supervision.quickAuditLabel')
       : t('session.supervision.quickLabel');
 
-  const persistTransportConfig = useCallback(async (supervision: Partial<SessionSupervisionSnapshot>) => {
-    if (!serverId || !activeSession) return;
-    const persistedTransportConfig = await patchSessionSupervision(serverId, activeSession.name, supervision);
-    setLocalTransportConfig(persistedTransportConfig);
-    onTransportConfigSaved?.(persistedTransportConfig);
-  }, [activeSession, onTransportConfigSaved, serverId]);
+  const applyPersistedSupervisionForSession = useCallback((
+    sessionKey: string,
+    transportConfig: Record<string, unknown> | null,
+  ) => {
+    setLocalTransportConfigForKey(sessionKey, transportConfig);
+    if (currentSupervisionKeyRef.current === sessionKey) {
+      onTransportConfigSavedRef.current?.(transportConfig);
+    }
+  }, [setLocalTransportConfigForKey]);
 
   const handleQuickSupervisionModeSelect = useCallback(async (nextMode: SupervisionMode) => {
     if (!activeSession || !serverId || !canQuickControlSupervision) return;
+    const targetServerId = serverId;
+    const targetSessionName = activeSession.name;
+    const targetKey = `${targetServerId}::${targetSessionName}`;
 
     const openSettingsForMode = () => {
       setAutoOpen(false);
@@ -4544,25 +6742,119 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     };
 
+    const coord = getSupervisionCoord(targetKey);
+    clearSupervisionRetryTimer(targetKey);
+    coord.intentEpoch += 1;
+    const myEpoch = coord.intentEpoch;
+
     if (nextMode === SUPERVISION_MODE.OFF) {
+      setNonDevSupervisionDisabled(targetServerId, targetSessionName, true);
       const nextSnapshot = supervisionSnapshot
         ? (() => {
             const {
               auditTargetSessionName: _legacyTarget,
               auditTargetFingerprint: _legacyFingerprint,
               peerAuditPromptVersion: _legacyPrompt,
+              nonDeveloperAutoCollaboration: _previousNonDevIntent,
               ...automaticSnapshot
             } = supervisionSnapshot;
-            return { ...automaticSnapshot, mode: SUPERVISION_MODE.OFF };
+            return {
+              ...automaticSnapshot,
+              ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'off' as const } : {}),
+              mode: SUPERVISION_MODE.OFF,
+            };
           })()
-        : { mode: SUPERVISION_MODE.OFF };
-      try {
-        await persistTransportConfig(nextSnapshot);
-        setAutoOpen(false);
-        showSupervisionModeNotice(nextMode);
-      } catch {
-        showSendWarning(t('session.supervision.modeSaveFailed'));
+        : {
+            mode: SUPERVISION_MODE.OFF,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'off' as const } : {}),
+          };
+
+      const runOff = coord.tail.catch(() => undefined).then(async () => {
+        if (coord.intentEpoch !== myEpoch) return;
+        try {
+          const persistedTransportConfig = await patchSessionSupervision(targetServerId, targetSessionName, nextSnapshot);
+          if (coord.intentEpoch !== myEpoch) return;
+          coord.status = 'idle';
+          coord.transientAttempts = 0;
+          applyPersistedSupervisionForSession(targetKey, persistedTransportConfig);
+          setAutoOpen(false);
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSupervisionModeNoticeRef.current(nextMode);
+          }
+        } catch {
+          if (coord.intentEpoch !== myEpoch) return;
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+          }
+        }
+      });
+      coord.tail = runOff;
+      await runOff;
+      return;
+    }
+
+    setNonDevSupervisionDisabled(targetServerId, targetSessionName, false);
+
+    if (nonDeveloperMode && typeof autoResolveSessionSupervision === 'function') {
+      if (isPairEngineDisabledByDeployment) {
+        coord.status = 'permanent_error';
+        return;
       }
+      const initialSnapJson = JSON.stringify(supervisionSnapshot);
+      const runAutoOn = coord.tail.catch(() => undefined).then(async () => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (coord.intentEpoch !== myEpoch) return;
+          let resolved;
+          try {
+            resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
+          } catch (err) {
+            resolved = {
+              ok: false as const,
+              error: 'auto_resolve_failed',
+              message: err instanceof Error ? err.message : String(err),
+            };
+          }
+          if (coord.intentEpoch !== myEpoch) return;
+          if (resolved.ok) {
+            coord.status = 'succeeded';
+            coord.transientAttempts = 0;
+            applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+            setAutoOpen(false);
+            if (currentSupervisionKeyRef.current === targetKey) {
+              showSupervisionModeNoticeRef.current(nextMode);
+            }
+            return;
+          }
+          if (resolved.error === 'stale_session_version' || resolved.status === 409) {
+            if (resolved.transportConfig !== undefined) {
+              applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+            }
+            const returnedSnapJson = JSON.stringify(extractSessionSupervisionSnapshot(resolved.transportConfig ?? null));
+            // Only retry a still-valid explicit ON intent when supervision itself did not change concurrently.
+            if (attempt === 0 && returnedSnapJson === initialSnapJson) {
+              continue;
+            }
+            return;
+          }
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED) {
+            coord.status = 'permanent_error';
+            return;
+          }
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+            coord.status = 'permanent_error';
+            if (currentSupervisionKeyRef.current === targetKey) {
+              showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+            }
+            return;
+          }
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+          }
+          return;
+        }
+      });
+      coord.tail = runAutoOn;
+      await runAutoOn;
       return;
     }
 
@@ -4585,9 +6877,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         auditTargetSessionName: _legacyTarget,
         auditTargetFingerprint: _legacyFingerprint,
         peerAuditPromptVersion: _legacyPrompt,
+        nonDeveloperAutoCollaboration: _previousNonDevIntent,
         ...automaticSnapshot
       } = supervisionSnapshot;
-      nextSnapshot = { ...automaticSnapshot, mode: nextMode };
+      nextSnapshot = {
+        ...automaticSnapshot,
+        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+        mode: nextMode,
+      };
     } else {
       const defaults = supervisorDefaultsPref.value ?? (supervisorDefaultsPref.loaded ? null : await supervisorDefaultsPref.reload());
       if (!defaults) {
@@ -4596,6 +6893,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       nextSnapshot = {
         mode: nextMode,
+        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
         backend: defaults.backend,
         model: defaults.model,
         timeoutMs: defaults.timeoutMs,
@@ -4624,28 +6922,153 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
 
-    try {
-      await persistTransportConfig(nextSnapshot);
-      setAutoOpen(false);
-      showSupervisionModeNotice(nextMode);
-    } catch {
-      showSendWarning(t('session.supervision.modeSaveFailed'));
-    }
+    const runManualOn = coord.tail.catch(() => undefined).then(async () => {
+      if (coord.intentEpoch !== myEpoch) return;
+      try {
+        const persistedTransportConfig = await patchSessionSupervision(targetServerId, targetSessionName, nextSnapshot!);
+        if (coord.intentEpoch !== myEpoch) return;
+        coord.status = 'succeeded';
+        coord.transientAttempts = 0;
+        applyPersistedSupervisionForSession(targetKey, persistedTransportConfig);
+        setAutoOpen(false);
+        if (currentSupervisionKeyRef.current === targetKey) {
+          showSupervisionModeNoticeRef.current(nextMode);
+        }
+      } catch {
+        if (coord.intentEpoch !== myEpoch) return;
+        if (currentSupervisionKeyRef.current === targetKey) {
+          showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+        }
+      }
+    });
+    coord.tail = runManualOn;
+    await runManualOn;
   }, [
     activeSession,
+    applyPersistedSupervisionForSession,
     canQuickControlSupervision,
-    currentTransportConfig,
+    clearSupervisionRetryTimer,
+    getSupervisionCoord,
     hasInvalidSupervisionConfig,
+    i18n?.language,
+    i18n?.resolvedLanguage,
+    isPairEngineDisabledByDeployment,
+    nonDeveloperMode,
     onSettings,
-    persistTransportConfig,
     serverId,
+    setNonDevSupervisionDisabled,
     showSendWarning,
-    showSupervisionModeNotice,
     supervisionSnapshot,
     supervisorDefaultsPref.loaded,
     supervisorDefaultsPref.reload,
     supervisorDefaultsPref.value,
-    t,
+  ]);
+
+  // Non-Developer Mode: close developer popups immediately on entry, and automatically
+  // enable Background Supervision (supervised_audit) on eligible sessions unless the user
+  // manually turned it off for this session. Zero-touch resolves models from logged-in SDKs.
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setAutoOpen(false);
+    setPeerAuditOpen(false);
+    setOpenSpecOpen(false);
+    setModelOpen(false);
+    setThinkingOpen(false);
+    setP2pOpen(false);
+  }, [nonDeveloperMode]);
+
+  useEffect(() => {
+    if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
+    if (!serverId || !activeSession?.name || !connected) return;
+    if (isNonDevSupervisionActive || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
+    if (!nonDevDisabledPrefLoaded) return;
+    if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
+    if (typeof autoResolveSessionSupervision !== 'function') return;
+
+    const targetServerId = serverId;
+    const targetSessionName = activeSession.name;
+    const attemptKey = `${targetServerId}::${targetSessionName}`;
+    const coord = getSupervisionCoord(attemptKey);
+    if (coord.status === 'succeeded' || coord.status === 'permanent_error') return;
+    if (coord.status === 'transient_error' && coord.transientAttempts >= 3) return;
+    if (supervisionRetryTimersRef.current.has(attemptKey)) return;
+    if (coord.pendingAutoEpoch === coord.intentEpoch) return;
+
+    const myEpoch = coord.intentEpoch;
+    coord.pendingAutoEpoch = myEpoch;
+    const runAutoEnable = coord.tail.catch(() => undefined).then(async () => {
+      if (coord.intentEpoch !== myEpoch) return;
+      let resolved;
+      try {
+        resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
+      } catch (err) {
+        resolved = {
+          ok: false as const,
+          error: 'auto_resolve_failed',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (coord.pendingAutoEpoch === myEpoch) {
+        coord.pendingAutoEpoch = null;
+      }
+      if (coord.intentEpoch !== myEpoch) return;
+
+      if (resolved.ok) {
+        coord.status = 'succeeded';
+        coord.transientAttempts = 0;
+        applyPersistedSupervisionForSession(attemptKey, resolved.transportConfig);
+        return;
+      }
+      if (resolved.error === 'stale_session_version' || resolved.status === 409) {
+        coord.status = 'succeeded';
+        if (resolved.transportConfig) {
+          applyPersistedSupervisionForSession(attemptKey, resolved.transportConfig);
+        }
+        return;
+      }
+      if (
+        resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+        || resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET
+        || resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED
+      ) {
+        coord.status = 'permanent_error';
+        if (
+          resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+          && currentSupervisionKeyRef.current === attemptKey
+        ) {
+          showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+        }
+        return;
+      }
+      // Transient failure (daemon offline, timeout, 5xx, network) — bounded retry.
+      coord.status = 'transient_error';
+      coord.transientAttempts += 1;
+      if (coord.transientAttempts < 3) {
+        clearSupervisionRetryTimer(attemptKey);
+        const timer = setTimeout(() => {
+          supervisionRetryTimersRef.current.delete(attemptKey);
+          setNonDevRetryTick((n) => n + 1);
+        }, coord.transientAttempts * 1500);
+        supervisionRetryTimersRef.current.set(attemptKey, timer);
+      }
+    });
+    coord.tail = runAutoEnable;
+  }, [
+    activeSession?.name,
+    applyPersistedSupervisionForSession,
+    canQuickControlSupervision,
+    canQuickViewSupervision,
+    clearSupervisionRetryTimer,
+    connected,
+    getSupervisionCoord,
+    hasInvalidSupervisionConfig,
+    isNonDevSupervisionActive,
+    isNonDevSupervisionManuallyDisabled,
+    isPairEngineDisabledByDeployment,
+    nonDevDisabledPrefLoaded,
+    nonDevRetryTick,
+    nonDeveloperMode,
+    serverId,
   ]);
 
   const getText = () => (divRef.current ? readComposerElementText(divRef.current) : '').trim();
@@ -4668,9 +7091,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
 
+  const mobileComposerStyleRef = useRef<{
+    root: HTMLDivElement;
+    innerWidth: number;
+    cssZoom: string;
+    rootClassName: string;
+    styleCssText: string;
+    lineHeight: number;
+    verticalPadding: number;
+    multilineThreshold: number;
+  } | null>(null);
+  const mobileComposerMetricsSnapshotRef = useRef<{
+    root: HTMLDivElement;
+    html: string;
+    trailingCount: number;
+    clientWidth: number;
+    innerWidth: number;
+    cssZoom: string;
+    styleCssText: string;
+  } | null>(null);
+  const responsiveMetricsWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 0,
+  );
+  const responsiveComposerWidthRef = useRef<number>(0);
+
   const syncMobileComposerMetrics = useCallback(() => {
     if (typeof window === 'undefined' || window.innerWidth > 640) {
-      setMobileComposerMultiline(false);
+      mobileComposerMetricsSnapshotRef.current = null;
+      setMobileComposerMultiline((prev) => (prev ? false : prev));
       return;
     }
     // Skip the reflow while an IME is composing: reading scrollHeight to flip the
@@ -4681,60 +7129,137 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (imeComposingRef.current || mobileComposerExpandedRef.current) return;
     const root = divRef.current;
     if (!root) return;
-    const computed = window.getComputedStyle(root);
-    const lineHeight = Number.parseFloat(computed.lineHeight || '') || 20;
-    const verticalPadding = (Number.parseFloat(computed.paddingTop || '') || 0)
-      + (Number.parseFloat(computed.paddingBottom || '') || 0);
+    const innerWidth = window.innerWidth;
+    const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+    const cssZoom = docEl?.style?.zoom || '';
+    const rootClassName = docEl?.className || '';
+    const styleCssText = root.style?.cssText || '';
+    const childCount = root.childNodes.length;
+    const cachedStyle = mobileComposerStyleRef.current;
+    let verticalPadding: number;
+    let multilineThreshold: number;
+    if (
+      cachedStyle
+      && cachedStyle.root === root
+      && cachedStyle.innerWidth === innerWidth
+      && cachedStyle.cssZoom === cssZoom
+      && cachedStyle.rootClassName === rootClassName
+      && cachedStyle.styleCssText === styleCssText
+      && cachedStyle.verticalPadding > 0
+    ) {
+      verticalPadding = cachedStyle.verticalPadding;
+      multilineThreshold = cachedStyle.multilineThreshold;
+    } else {
+      const computed = window.getComputedStyle(root);
+      const lineHeight = Number.parseFloat(computed.lineHeight || '') || 20;
+      verticalPadding = (Number.parseFloat(computed.paddingTop || '') || 0)
+        + (Number.parseFloat(computed.paddingBottom || '') || 0);
+      multilineThreshold = lineHeight + verticalPadding + Math.max(lineHeight * 0.65, 12);
+      if (verticalPadding > 0) {
+        mobileComposerStyleRef.current = {
+          root,
+          innerWidth,
+          cssZoom,
+          rootClassName,
+          styleCssText,
+          lineHeight,
+          verticalPadding,
+          multilineThreshold,
+        };
+      }
+    }
     // When real styles are active (verticalPadding > 0) and the composer has no
     // child nodes at all, empty placeholder text must never trigger multiline.
     // (Keeps unstyled jsdom metric mocks where verticalPadding === 0 intact.)
-    if (verticalPadding > 0 && root.childNodes.length === 0) {
-      setMobileComposerMultiline(false);
+    if (verticalPadding > 0 && childCount === 0) {
+      mobileComposerMetricsSnapshotRef.current = null;
+      setMobileComposerMultiline((prev) => (prev ? false : prev));
       return;
     }
-    const currentHasText = !!readComposerElementText(root).trim();
-    const singleLineTrailingCount = serverId
-      ? (VoiceInput.isAvailable() && (inlineDesktopVoiceRef.current || !currentHasText) ? 2 : 1)
+    const hasEmbeddedVoice = VoiceInput.isAvailable();
+    const hasEmbeddedSend = readComposerElementText(root).trim().length > 0
+      || hasAttachmentOrDelegateRef.current;
+    const singleLineAttachmentSlots = serverId
+      ? (isServerR2RelayEnabled() ? 2 : 1)
       : 0;
+    const singleLineTrailingCount = singleLineAttachmentSlots
+      + (hasEmbeddedVoice ? 1 : 0)
+      + 1 // mobile paste button
+      + (hasEmbeddedSend ? 1 : 0);
+    const html = root.innerHTML;
+    const clientWidth = root.clientWidth;
+    responsiveComposerWidthRef.current = clientWidth;
+    const prevSnapshot = mobileComposerMetricsSnapshotRef.current;
+    if (
+      verticalPadding > 0
+      && prevSnapshot
+      && prevSnapshot.root === root
+      && prevSnapshot.html === html
+      && prevSnapshot.trailingCount === singleLineTrailingCount
+      && prevSnapshot.clientWidth === clientWidth
+      && prevSnapshot.innerWidth === innerWidth
+      && prevSnapshot.cssZoom === cssZoom
+      && prevSnapshot.styleCssText === styleCssText
+    ) {
+      return;
+    }
     // Require real second-line clearance beyond single-line font/ascender/subpixel
     // variance (mobile 16px * 1.45 = 23.2px + 14px padding = 37.2px for 1 line vs
     // 60.4px for 2 lines; ~52.3px avoids both false positives and late flips).
-    const multilineThreshold = lineHeight + verticalPadding + Math.max(lineHeight * 0.65, 12);
-    let measuredScrollHeight = root.scrollHeight;
+    let measuredScrollHeight: number;
+    const inMultilineDom = !!root.closest('.controls-mobile-multiline');
     if (singleLineTrailingCount > 0) {
       // Measure against the single-line trailing padding so removing the embedded
-      // attachment button in multiline mode does not reclaim padding-right width
-      // and cause single/multiline oscillation near the right edge.
+      // attachment button or switching multiline input to full-width bottom-bar
+      // layout does not reclaim padding-right width and cause single/multiline
+      // oscillation near the right edge.
       const desiredClass = `controls-input-with-trailing-${singleLineTrailingCount}`;
       const hasTrailing = root.classList.contains('controls-input-with-trailing');
       const hasDesired = root.classList.contains(desiredClass);
-      const otherClass = singleLineTrailingCount === 1
-        ? 'controls-input-with-trailing-2'
-        : 'controls-input-with-trailing-1';
-      const hasOther = root.classList.contains(otherClass);
-      if (!hasTrailing || !hasDesired || hasOther) {
+      const hasOther = [1, 2, 3, 4, 5].some(
+        (n) => n !== singleLineTrailingCount && root.classList.contains(`controls-input-with-trailing-${n}`),
+      );
+      if (!hasTrailing || !hasDesired || hasOther || inMultilineDom) {
         const prevClassName = root.className;
-        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2');
-        root.classList.add('controls-input-with-trailing', desiredClass);
+        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3', 'controls-input-with-trailing-4', 'controls-input-with-trailing-5');
+        root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass, 'controls-input-measuring-singleline');
         try {
           measuredScrollHeight = root.scrollHeight;
         } finally {
           root.className = prevClassName;
         }
+      } else {
+        measuredScrollHeight = root.scrollHeight;
       }
+    } else {
+      measuredScrollHeight = root.scrollHeight;
     }
-    setMobileComposerMultiline(measuredScrollHeight > multilineThreshold);
+    if (verticalPadding > 0) {
+      mobileComposerMetricsSnapshotRef.current = {
+        root,
+        html,
+        trailingCount: singleLineTrailingCount,
+        clientWidth,
+        innerWidth,
+        cssZoom,
+        styleCssText,
+      };
+    }
+    const nextMultiline = measuredScrollHeight > multilineThreshold;
+    setMobileComposerMultiline((prev) => (prev === nextMultiline ? prev : nextMultiline));
   }, [serverId]);
 
-  const fillInput = useCallback((text: string) => {
+  const fillInput = useCallback((text: string, focus = true) => {
+    dismissInlineMachinePicker();
     if (divRef.current) {
-      setComposerElementText(divRef.current, text);
-      focusComposerForTyping({ moveCursorToEnd: true });
+      writeComposerManualText(divRef.current, text);
+      if (focus) focusComposerForTyping({ moveCursorToEnd: true });
     }
+    if (!text.trim()) setInlineVoiceExpanded(false);
     setHasText(!!text.trim());
     publishComposerText(text);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [dismissInlineMachinePicker, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
   const selectQuickSuggestion = (value: string) => {
     const activeHistory = getNavigableHistory(
@@ -4762,7 +7287,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const selectSkillSuggestion = useCallback((skill: AgentSkillEntry) => {
     const current = divRef.current ? readComposerElementText(divRef.current) : '';
-    const before = current.replace(/(?:^|\s)\$[a-z0-9._-]*$/iu, (match) => match.startsWith(' ') ? ' ' : '');
+    const before = current.replace(/(?:^|\s)[$\uFF04][a-z0-9._-]*$/iu, (match) => (/^\s/.test(match) ? match[0]! : ''));
     fillInput(`${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `);
     closeQuickSuggestions();
   }, [closeQuickSuggestions]);
@@ -4770,12 +7295,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const appendToInput = (paths: string[]) => {
     if (!paths.length) return;
     closeQuickSuggestions();
+    dismissInlineMachinePicker();
     const suffix = paths.join(' ');
     let nextText = suffix;
     if (divRef.current) {
       const current = readComposerElementText(divRef.current);
       nextText = current ? `${current} ${suffix}` : suffix;
-      setComposerElementText(divRef.current, nextText);
+      writeComposerManualText(divRef.current, nextText);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     setHasText(true);
@@ -4792,14 +7318,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * `@别名` category.
    */
   const insertAliasMarker = useCallback((name: string) => {
+    invalidateInlineMachineIntent();
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
       // Strip a trailing inline `;query` fragment (the inline `;` autocomplete
       // path), keeping any boundary whitespace that preceded the `;`. When no
       // such fragment is present (the `@别名` path), the text is unchanged.
-      const stripped = current.replace(/(^|\s);[\p{L}\p{N}._-]{0,20}$/u, (_m, lead: string) => lead);
-      setComposerElementText(el, stripped);
+      const stripped = current.replace(/(^|\s)[;\uFF1B][\p{L}\p{N}._-]{0,20}$/u, (_m, lead: string) => lead);
+      writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertAliasMarkerAtCaret(name);
@@ -4807,7 +7334,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, syncMobileComposerMetrics]);
 
   const insertTaskPairReference = useCallback((title: string) => {
     const el = divRef.current;
@@ -4830,7 +7357,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * stray `^dep` before the inserted marker. Used by both the inline picker and
    * the `@machine` category.
    */
-  const insertMachineMarker = useCallback((nodeId: string, displayName: string) => {
+  const applyComposerMachineInsert = useCallback((nodeId: string, displayName: string) => {
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -4838,7 +7365,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // path), keeping any boundary whitespace. When no such fragment is present
       // (the `@machine` path), the text is unchanged.
       const stripped = stripInlineMachineTrigger(current);
-      setComposerElementText(el, stripped);
+      writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertMachineMarkerAtCaret(nodeId, displayName);
@@ -4847,6 +7374,274 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     publishComposerText(nextText);
     syncMobileComposerMetrics();
   }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+
+  const insertMachineMarker = useCallback((nodeId: string, displayName: string) => {
+    invalidatePendingLocalNodeActivation();
+    applyComposerMachineInsert(nodeId, displayName);
+  }, [applyComposerMachineInsert, invalidatePendingLocalNodeActivation]);
+
+  const insertAgentHostLabel = useCallback((agentHostName: string) => {
+    const el = divRef.current;
+    if (el) {
+      const current = readComposerElementText(el);
+      const stripped = stripInlineMachineTrigger(current);
+      writeComposerManualText(el, stripped);
+      focusComposerForTyping({ moveCursorToEnd: true });
+    }
+    invalidatePendingLocalNodeActivation();
+    insertPlainTextAtCaret(t('target_machine.agent_host_insert', { name: agentHostName }));
+    const nextText = el ? readComposerElementText(el) : '';
+    setHasText(!!nextText.trim());
+    publishComposerText(nextText);
+    syncMobileComposerMetrics();
+  }, [focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, syncMobileComposerMetrics, t]);
+
+  const handleOpenMachineRemoteDesktop = useCallback((machine: MachineListItem) => {
+    if (!canOpenRemoteDesktopMachine(machine)) return;
+    if (onOpenRemoteDesktop) {
+      onOpenRemoteDesktop(machine);
+    } else {
+      openRemoteDesktopWindow(machine.serverId);
+    }
+  }, [onOpenRemoteDesktop]);
+
+  const isLocalNodeActivationContextValid = useCallback((
+    attemptEpoch: number,
+    initiated: {
+      mode: 'target' | 'inline';
+      sessionKey: string | null;
+      origin: string;
+      serverId: string | null;
+      inlineEpoch: number | null;
+      inlinePrefix: string | null;
+    },
+  ): boolean => {
+    if (localNodeActivationEpochRef.current !== attemptEpoch) return false;
+    const ctx = latestTargetContextRef.current;
+    if (
+      ctx.sessionKey !== initiated.sessionKey
+      || ctx.origin !== initiated.origin
+      || ctx.serverId !== initiated.serverId
+    ) {
+      return false;
+    }
+    if (initiated.mode === 'inline') {
+      if (initiated.inlineEpoch !== inlineMachineIntentEpochRef.current) return false;
+      if (!machinePickerOpenRef.current) return false;
+      const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
+      if (matchInlineMachineTrigger(currentText) === null) return false;
+      if (stripInlineMachineTrigger(currentText) !== (initiated.inlinePrefix ?? '')) return false;
+    }
+    return true;
+  }, []);
+
+  const completeLocalNodeActivation = useCallback((
+    attemptEpoch: number,
+    initiated: {
+      mode: 'target' | 'inline';
+      sessionKey: string | null;
+      origin: string;
+      serverId: string | null;
+      inlineEpoch: number | null;
+      inlinePrefix: string | null;
+    },
+    mode: 'target' | 'inline',
+    matched: { nodeId: string; displayName: string },
+  ): boolean => {
+    if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) return false;
+    invalidatePendingLocalNodeActivation();
+    if (mode === 'target') {
+      applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
+      setTargetMachineOpen(false);
+    } else {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      applyComposerMachineInsert(matched.nodeId, matched.displayName);
+    }
+    return true;
+  }, [applyComposerMachineInsert, applyTargetMachineSelection, invalidatePendingLocalNodeActivation, isLocalNodeActivationContextValid]);
+
+  const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline') => {
+    if (!pcAppLocalNodeBridge?.installThisComputer) return;
+    const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
+    const inlinePrefix = mode === 'inline'
+      ? (machinePickerOpenRef.current && matchInlineMachineTrigger(currentText) !== null
+        ? stripInlineMachineTrigger(currentText)
+        : null)
+      : null;
+    if (mode === 'inline' && inlinePrefix === null) {
+      return;
+    }
+    activeInlineMachinePrefixRef.current = mode === 'inline' ? inlinePrefix : null;
+    const initiated = {
+      mode,
+      sessionKey: targetMachineSessionKey,
+      origin: typeof window !== 'undefined' ? window.location.origin : '',
+      serverId: serverId ?? null,
+      inlineEpoch: mode === 'inline' ? inlineMachineIntentEpochRef.current : null,
+      inlinePrefix,
+    };
+    const attemptEpoch = localNodeActivationEpochRef.current + 1;
+    localNodeActivationEpochRef.current = attemptEpoch;
+    setPendingLocalNodeActivation(null);
+    setLocalNodeInstallError(null);
+    try {
+      const res = await pcAppLocalNodeBridge.installThisComputer();
+      const ctxNow = latestTargetContextRef.current;
+      const sameServerOrigin = ctxNow.origin === initiated.origin && ctxNow.serverId === initiated.serverId;
+      if (!res.ok) {
+        if (isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+          setLocalNodeInstallError(t(`target_machine.error.${res.errorCode}`));
+        }
+        if (sameServerOrigin) refreshLocalNodeStatus();
+        return;
+      }
+      if (sameServerOrigin) refreshLocalNodeStatus();
+      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+        // Keep machine inventory current even after the inline draft insert was cancelled.
+        if (sameServerOrigin && localNodeActivationEpochRef.current === attemptEpoch) {
+          void refetchMachines();
+        }
+        return;
+      }
+      const refreshed = await refetchMachines();
+      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+        return;
+      }
+      const list = refreshed ?? machineAll;
+      const matched = (res.nodeId ? list.find((m) => m.nodeId === res.nodeId) : undefined)
+        ?? (res.localBoundServerId ? list.find((m) => m.hostServerId === res.localBoundServerId) : undefined);
+      if (matched?.nodeId && matched.online === true) {
+        completeLocalNodeActivation(attemptEpoch, initiated, mode, {
+          nodeId: matched.nodeId,
+          displayName: matched.displayName,
+        });
+        return;
+      }
+      setPendingLocalNodeActivation({
+        epoch: attemptEpoch,
+        mode,
+        sessionKey: initiated.sessionKey,
+        origin: initiated.origin,
+        serverId: initiated.serverId,
+        nodeId: res.nodeId ?? matched?.nodeId ?? null,
+        localBoundServerId: res.localBoundServerId ?? null,
+        inlineEpoch: initiated.inlineEpoch,
+        inlinePrefix: initiated.inlinePrefix,
+        deadlineAt: Date.now() + 45_000,
+      });
+    } catch {
+      if (isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+        setLocalNodeInstallError(t('target_machine.error.install_failed'));
+      }
+    }
+  }, [
+    completeLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    machineAll,
+    pcAppLocalNodeBridge,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    serverId,
+    t,
+    targetMachineSessionKey,
+  ]);
+
+  useEffect(() => {
+    if (!pendingLocalNodeActivation) return;
+    if (!isLocalNodeActivationContextValid(pendingLocalNodeActivation.epoch, pendingLocalNodeActivation)) {
+      setPendingLocalNodeActivation(null);
+      return;
+    }
+    const targetNodeId = pendingLocalNodeActivation.nodeId ?? localNodeStatus?.nodeId ?? null;
+    const targetBoundServerId = pendingLocalNodeActivation.localBoundServerId ?? localNodeStatus?.localBoundServerId ?? null;
+    const matched = (targetNodeId ? machineAll.find((m) => m.nodeId === targetNodeId) : undefined)
+      ?? (targetBoundServerId ? machineAll.find((m) => m.hostServerId === targetBoundServerId) : undefined);
+    if (matched?.nodeId && matched.online === true) {
+      completeLocalNodeActivation(
+        pendingLocalNodeActivation.epoch,
+        pendingLocalNodeActivation,
+        pendingLocalNodeActivation.mode,
+        { nodeId: matched.nodeId, displayName: matched.displayName },
+      );
+      return;
+    }
+    if (Date.now() >= pendingLocalNodeActivation.deadlineAt) {
+      invalidatePendingLocalNodeActivation();
+      setLocalNodeInstallError(t('target_machine.error.online_timeout'));
+      return;
+    }
+    const pendingSnapshot = pendingLocalNodeActivation;
+    const timer = window.setInterval(() => {
+      if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
+        setPendingLocalNodeActivation(null);
+        return;
+      }
+      if (Date.now() >= pendingSnapshot.deadlineAt) {
+        invalidatePendingLocalNodeActivation();
+        setLocalNodeInstallError(t('target_machine.error.online_timeout'));
+        return;
+      }
+      refreshLocalNodeStatus();
+      void refetchMachines().then((nextList) => {
+        if (!nextList) return;
+        if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
+          return;
+        }
+        const pollNodeId = pendingSnapshot.nodeId ?? localNodeStatus?.nodeId ?? null;
+        const pollBoundServerId = pendingSnapshot.localBoundServerId ?? localNodeStatus?.localBoundServerId ?? null;
+        const onlineMatch = (pollNodeId ? nextList.find((m) => m.nodeId === pollNodeId) : undefined)
+          ?? (pollBoundServerId ? nextList.find((m) => m.hostServerId === pollBoundServerId) : undefined);
+        if (onlineMatch?.nodeId && onlineMatch.online === true) {
+          completeLocalNodeActivation(
+            pendingSnapshot.epoch,
+            pendingSnapshot,
+            pendingSnapshot.mode,
+            { nodeId: onlineMatch.nodeId, displayName: onlineMatch.displayName },
+          );
+        }
+      }).catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [
+    completeLocalNodeActivation,
+    invalidatePendingLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    localNodeStatus?.localBoundServerId,
+    localNodeStatus?.nodeId,
+    machineAll,
+    pendingLocalNodeActivation,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    t,
+  ]);
+
+  const activateInlinePinnedEntry = useCallback((entry: PinnedMachineEntry): boolean => {
+    const isMerged = entry.kind === 'this_computer_agent_node';
+    const isAgent = entry.kind === 'agent_node';
+    const label = entry.kind === 'this_computer'
+      ? t('target_machine.this_computer')
+      : isMerged
+        ? t('target_machine.this_computer_agent_node')
+        : t('target_machine.agent_node');
+    if (entry.nodeId) {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      insertMachineMarker(entry.nodeId, entry.displayName || label);
+      return true;
+    }
+    if ((isAgent || isMerged) && entry.agentServerName) {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      insertAgentHostLabel(entry.agentServerName);
+      return true;
+    }
+    if (entry.kind === 'this_computer' && entry.needsInstall) {
+      void handleEnableThisComputer('inline');
+      return true;
+    }
+    return false;
+  }, [handleEnableThisComputer, insertAgentHostLabel, insertMachineMarker, t]);
 
   const toComposerReference = useCallback((path: string) => {
     const cwd = activeSession?.projectDir;
@@ -5121,16 +7916,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!trigger) return undefined;
     const rect = trigger.getBoundingClientRect();
     const viewport = window.visualViewport;
+    const effectiveWidth = viewport?.width ? Math.min(window.innerWidth, viewport.width) : window.innerWidth;
     return computeModelDropdownStyle(rect, {
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
       visualViewportWidth: viewport?.width,
       visualViewportHeight: viewport?.height,
       visualViewportOffsetTop: viewport?.offsetTop,
+      visualViewportOffsetLeft: viewport?.offsetLeft,
       safeAreaTop: readSafeAreaTopPx(),
       safeAreaBottom: readSafeAreaBottomPx(),
-    });
-  }, [modelLayoutTick, modelOpen]);
+      safeAreaLeft: readSafeAreaLeftPx(),
+      safeAreaRight: readSafeAreaRightPx(),
+    }, quickSdkSplitAllowed ? resolveQuickSdkDropdownOptions(effectiveWidth) : undefined);
+  }, [modelLayoutTick, modelOpen, quickSdkSplitAllowed]);
 
   const renderModelDropdown = useCallback((content: ComponentChildren) => {
     const dropdown = (
@@ -5798,9 +8597,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Resolved against the user's own composed body only (parity with aliases).
     // No fail-closed gate: an unresolved `^^(name)` marker stays literal/visible
     // and is simply not resolved — the server re-validates every serverId.
-    Object.assign(extra, buildMachineSendExtra(composerBody, machineAll));
+    if (!isShellLike) {
+      Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
+    }
     return { text, extra, ...(delegation ? { delegation } : {}) };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, machineAll, applySavedP2pConfigSelection, attachments, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
+  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
   const buildModeOnlySendPayload = useCallback((rawText: string, modeOverride?: string): PendingSendPayload | null => {
     const text = rawText.trim();
@@ -5835,9 +8636,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     Object.assign(extra, buildAliasSendExtra(cleanText, aliasAll));
     // Compose-time machine resolution — same contract as buildSendPayload, no
     // fail-closed gate (unresolved markers stay literal).
-    Object.assign(extra, buildMachineSendExtra(cleanText, machineAll));
+    if (!isShellLike) {
+      Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, liveSelectedTargetMachine));
+    }
     return { text: cleanText, extra };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
+  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
 
   const makeCommandId = useCallback(() => (
     globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -5867,7 +8670,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       if (!serverId) throw err;
-      void cancelSessionViaHttp(serverId, payload).catch((fallbackErr) => {
+      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+      ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
@@ -5909,9 +8717,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
   }, [activeSession?.name]);
 
-  const handleStopPress = useCallback(() => {
+  const handleStopPress = useCallback((options?: { haptic?: boolean }) => {
     const now = Date.now();
     if (now - stopPressGuardRef.current < 600) return; // dedupe pointerdown + click
+    if (options?.haptic) triggerHaptic('medium', 20);
     showStopFeedback();
     cancelActiveTransportTurn();
   }, [cancelActiveTransportTurn, showStopFeedback]);
@@ -5919,6 +8728,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const escapeKeyboardOwnerOpen = atPickerOpen
     || aliasPickerOpen
     || machinePickerOpen
+    || targetMachineOpen
     || taskPairPickerOpen
     || cloudDocPickerOpen
     || quickSuggestionKind !== null
@@ -5933,8 +8743,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     || openSpecOpen
     || !!mobileFileBrowserOpen;
 
-  const shouldProtectTransportEscape = useCallback((e: KeyboardEvent): boolean => {
+  const isSharedEscapeBlocked = useCallback((e: KeyboardEvent): boolean => {
     if (e.key !== 'Escape') return true;
+    if (e.repeat) return true;
     if (e.defaultPrevented) return true;
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return true;
     if (Date.now() - lastImeCompositionAtRef.current < IME_ESCAPE_CANCEL_GRACE_MS) return true;
@@ -5950,12 +8761,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     // If a different text entry owns focus (rename input, picker field, hidden
     // terminal helper textarea, etc.), Esc belongs to that owner, not to the
-    // transport turn. Window/body/chat-surface focus is allowed to cancel.
+    // composer voice input or transport turn. Window/body/chat-surface focus is allowed.
     if (target && isTextEntryKeyboardOwner(target) && !targetIsComposer) return true;
     if (active && isTextEntryKeyboardOwner(active) && !activeIsComposer) return true;
 
     return false;
   }, [escapeKeyboardOwnerOpen]);
+
+  const shouldProtectTransportEscape = useCallback((e: KeyboardEvent): boolean => {
+    if (isSharedEscapeBlocked(e)) return true;
+    return inlineVoiceActiveRef.current
+      || voiceHoldActiveRef.current
+      || voiceHoldPendingRef.current
+      || voiceModelLoading;
+  }, [isSharedEscapeBlocked, voiceModelLoading]);
 
   // Clear the optimistic state once the turn actually settles (session leaves
   // the running state) or after a safety timeout so a stuck turn re-enables it.
@@ -6030,13 +8849,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return commandId;
   }, [activeSession, ws]);
 
+  const getUploadSendWarning = useCallback(() => {
+    const { uploads } = getComposerUploadSnapshot(composerUploadKey);
+    const blockingUpload = uploads.find(blocksComposerUploadSend);
+    if (blockingUpload) {
+      return t(blockingUpload.status === 'error' ? 'upload.send_blocked_failed' : 'upload.uploading');
+    }
+    // The live transfer may have settled before its daemon path reaches the rendered draft.
+    if (uploading) return t('upload.uploading');
+    const choice = pendingUploadChoiceRef.current;
+    if (choice && !inputDisabledRef.current && serverId && isServerR2RelayEnabled()
+      && matchesUploadScope(choice.scope, {
+        userId: getFileRelayUser(),
+        serverId,
+        sessionName: activeSession?.name ?? null,
+      })) {
+      return t('upload.send_blocked_choice');
+    }
+    return null;
+  }, [activeSession?.name, composerUploadKey, serverId, t, uploading]);
+
   const finalizeSend = useCallback((
     payload: PendingSendPayload,
     options?: { clearComposer?: boolean; programmaticDelegation?: boolean; retainOnRejection?: boolean },
   ): 'accepted' | 'rejected' => {
     if (!activeSession) return 'rejected';
-    if (uploading && !options?.programmaticDelegation) {
-      showSendWarning(t('upload.uploading'));
+    const uploadWarning = options?.programmaticDelegation ? null : getUploadSendWarning();
+    if (uploadWarning) {
+      showSendWarning(uploadWarning);
       return 'rejected';
     }
     const isP2pSend = (
@@ -6049,7 +8889,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       && directAppendMode
       && !isP2pSend
       && !isDelegationSend
-      && !payload.text.trim().startsWith('/');
+      && !isSlashControlCommandText(payload.text);
     const effectiveSendExtra = directAppendRequested
       ? { ...payload.extra, deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND }
       : payload.extra;
@@ -6057,8 +8897,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       pendingAtTargetsRef.current = [];
       pendingConfigOverrideRef.current = null;
       setPendingDelegateTarget(null);
-      if (divRef.current) setComposerElementText(divRef.current, '');
+      if (divRef.current) writeComposerManualText(divRef.current, '');
+      lastComposerSelectionRef.current = null;
+      hasTextRef.current = false;
       setHasText(false);
+      setInlineVoiceExpanded(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
       setMobileComposerMultiline(false);
@@ -6072,6 +8915,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       atSelectionSnapshotRef.current = '';
       setAliasPickerOpen(false);
       setAliasQuery('');
+      dismissInlineMachinePicker();
       setQuickSuggestionKind(null);
       setQuickSuggestionQuery('');
       histIdxRef.current = -1;
@@ -6139,7 +8983,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       && !directAppendRequested
       && !isP2pSend
       && !isDelegationSend
-      && !payload.text.trim().startsWith('/');
+      && !isSlashControlCommandText(payload.text);
     if (shouldShowAsQueued) {
       const queuedAtMs = Date.now();
       setOptimisticQueuedEntries((prev) => {
@@ -6180,7 +9024,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearComposerState();
     }
     return localFailure ? 'rejected' : 'accepted';
-  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, draftKey, editingQueuedMessageId, effectiveRuntimeType, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue, uploading]);
+  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, getUploadSendWarning, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue]);
 
   const handleQueuedMessageEdit = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
@@ -6193,8 +9037,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQueuedMessageDelete = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
     if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
-      if (divRef.current) setComposerElementText(divRef.current, '');
+      dismissInlineMachinePicker();
+      if (divRef.current) writeComposerManualText(divRef.current, '');
+      lastComposerSelectionRef.current = null;
+      hasTextRef.current = false;
       setHasText(false);
+      setInlineVoiceExpanded(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
       setMobileComposerMultiline(false);
@@ -6279,13 +9127,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return true;
   }, [activeSession, incomingQueuedTransportEntries, isEditableQueuedEntry, onSend, queuedTransportEntries, sendQueuedMessageMutation, showSendWarning, transportQueueAppendFailedLabel]);
 
-  const handleStopButtonPress = useCallback(() => {
+  const handleStopButtonPress = useCallback((options?: { haptic?: boolean }) => {
+    if (!isTransport) {
+      if (!ws || !activeSession || inputDisabled || activeSession.state === 'stopped') return;
+      const now = Date.now();
+      if (now - stopPressGuardRef.current < 600) return;
+      if (options?.haptic) triggerHaptic('medium', 20);
+      showStopFeedback();
+      const interruptKey = (activeSession.agentType === 'codex' || isShellLike)
+        ? '\x03'
+        : '\x1b';
+      ws.sendInput(activeSession.name, interruptKey);
+      onAfterAction?.();
+      return;
+    }
     const queued = queuedTransportEntries.filter((entry) => entry.status !== 'failed');
     if (queued.length > 0) {
       if (pendingStopQueueRef.current) return;
       const now = Date.now();
       if (now - stopPressGuardRef.current < 600) return;
       stopPressGuardRef.current = now;
+      if (options?.haptic) triggerHaptic('medium', 20);
       const commandId = makeCommandId();
       const timer = setTimeout(() => {
         if (pendingStopQueueRef.current?.commandId !== commandId) return;
@@ -6305,8 +9167,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       return;
     }
-    handleStopPress();
-  }, [queuedTransportEntries, cancelActiveTransportTurn, handleStopPress, makeCommandId, showAppendSuccessNotice, showSendWarning, t]);
+    handleStopPress(options);
+  }, [activeSession, cancelActiveTransportTurn, handleStopPress, inputDisabled, isShellLike, isTransport, makeCommandId, onAfterAction, queuedTransportEntries, showAppendSuccessNotice, showSendWarning, showStopFeedback, t, ws]);
+
+  const handleInlineVoiceEscape = useCallback((e: KeyboardEvent): boolean => {
+    if (isSharedEscapeBlocked(e)) return false;
+    if (!inlineVoiceActiveRef.current) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    stopInlineVoiceRef.current({ abort: false, restoreCaret: true });
+    return true;
+  }, [isSharedEscapeBlocked]);
 
   // Escape and the visible Stop button must share the same queue-first policy.
   // Keeping a separate direct-cancel path here would let one Escape press skip
@@ -6329,11 +9200,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const enabled = !compact && (keyboardActive ?? true);
     if (!enabled) return;
     const handler = (e: KeyboardEvent) => {
+      if (handleInlineVoiceEscape(e)) return;
       handleTransportEscapeCancel(e);
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [compact, handleTransportEscapeCancel, keyboardActive]);
+  }, [compact, handleInlineVoiceEscape, handleTransportEscapeCancel, keyboardActive]);
 
   const handleQueuedMessageRetry = useCallback((entry: LocalQueuedTransportEntry) => {
     if (entry.status !== 'failed') return;
@@ -6434,6 +9306,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     clearSendWarning();
     const comboMode = typeof payload.extra.p2pMode === 'string' ? payload.extra.p2pMode : null;
     if (comboMode && isComboMode(comboMode) && !skipComboSendConfirm) {
+      const uploadWarning = getUploadSendWarning();
+      if (uploadWarning) {
+        showSendWarning(uploadWarning);
+        return 'rejected';
+      }
       setRememberComboSendChoice(false);
       const confirmation: PendingComboSendConfirmation = {
         payload,
@@ -6449,7 +9326,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'pending';
     }
     return finalizeSend(payload, options);
-  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, showSendWarning, skipComboSendConfirm, t]);
+  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, showSendWarning, skipComboSendConfirm, t]);
 
   const setVoiceInputModelLoadingHandler = useCallback(
     (cb: ((loading: boolean, variant?: string) => void) | null) => {
@@ -6459,6 +9336,104 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     },
     [],
   );
+  const setVoiceInputAudioLevelHandler = useCallback(
+    (cb: ((level: number) => void) | null) => {
+      if (Object.prototype.hasOwnProperty.call(VoiceInput, 'onAudioLevel')) {
+        VoiceInput.onAudioLevel?.(cb);
+      }
+    },
+    [],
+  );
+
+  const applyInlineVoiceSegmentUpdate = useCallback((
+    target: HTMLElement,
+    nextPartial: string,
+    options: {
+      preserveRobot: boolean;
+      restoreCaretInDom: boolean;
+      remapSelection: boolean;
+      historySnapshotText: string;
+    },
+  ): string => {
+    const seg = inlineVoiceSegmentRef.current;
+    const prevBeforeLen = seg.caretAfterSegment;
+    const prefixLen = seg.prefix.replace(/\r\n?/g, '\n').length;
+    const isFocused = typeof document !== 'undefined' && document.activeElement === target;
+    const liveSel = options.remapSelection ? getComposerSelectionOffsets(target) : null;
+    const savedSel = options.remapSelection
+      && !liveSel
+      && lastComposerSelectionRef.current?.textSnapshot === options.historySnapshotText
+      ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
+      : null;
+    const priorSel = options.remapSelection ? (liveSel ?? savedSel) : null;
+
+    seg.hasCommittedPartial = true;
+    seg.partial = nextPartial;
+    const needSep = seg.prefix.length > 0
+      && !/[\s\n]$/.test(seg.prefix)
+      && nextPartial.length > 0
+      && !/^[,.!?;:，。！？；：\s]/.test(nextPartial);
+    const sep = needSep ? ' ' : '';
+    const before = `${seg.prefix}${sep}${nextPartial}`;
+    const newBeforeLen = before.replace(/\r\n?/g, '\n').length;
+    seg.caretAfterSegment = newBeforeLen;
+
+    programmaticVoiceWriteRef.current = true;
+    try {
+      writeInlineVoiceSegmentDom(
+        target,
+        before,
+        seg.suffix,
+        options.preserveRobot ? inlineVoiceRobotHostRef.current : null,
+        options.restoreCaretInDom && isFocused,
+      );
+      const currentEditingAfterWrite = readComposerElementText(target, { preserveEditingLines: true });
+      seg.lastWrittenEditingText = currentEditingAfterWrite;
+      if (options.remapSelection) {
+        const mappedSel = remapSelectionAcrossInlineVoiceDrain(
+          priorSel,
+          prefixLen,
+          prevBeforeLen,
+          newBeforeLen,
+          currentEditingAfterWrite.length,
+        );
+        if (isFocused || liveSel !== null) {
+          setComposerSelectionOffsets(target, mappedSel.start, mappedSel.end);
+        }
+        lastComposerSelectionRef.current = {
+          start: mappedSel.start,
+          end: mappedSel.end,
+          textSnapshot: currentEditingAfterWrite,
+        };
+      }
+    } finally {
+      programmaticVoiceWriteRef.current = false;
+    }
+
+    const currentPlain = readComposerElementText(target);
+    const currentEditing = seg.lastWrittenEditingText;
+    const nextHasText = !!currentPlain.trim();
+    hasTextRef.current = nextHasText;
+    setHasText(nextHasText);
+    publishComposerTextRef.current(currentPlain);
+    syncHistoryEditOrDraft(
+      currentEditing,
+      getNavigableHistory(
+        quickDataDataRef.current,
+        activeSessionIncognitoRef.current ? undefined : resolveLiveSession()?.name ?? undefined,
+      ),
+    );
+    syncMobileComposerMetrics();
+    scrollComposerToInlineVoiceTail(
+      target,
+      options.preserveRobot ? inlineVoiceRobotHostRef.current : null,
+      0,
+      newBeforeLen >= currentEditing.length,
+      newBeforeLen,
+    );
+    return currentEditing;
+  }, [resolveLiveSession, syncHistoryEditOrDraft, syncMobileComposerMetrics]);
+  applyInlineVoiceSegmentUpdateRef.current = applyInlineVoiceSegmentUpdate;
 
   const stopInlineVoice = useCallback((options?: {
     abort?: boolean;
@@ -6468,6 +9443,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const abort = options?.abort ?? true;
     const wasActive = inlineVoiceActiveRef.current;
     const activeToken = inlineVoiceTokenRef.current;
+    inlineVoicePolishTokenRef.current += 1;
     if (abort) {
       inlineVoiceTokenRef.current += 1;
       inlineVoiceDrainingTokenRef.current = null;
@@ -6480,6 +9456,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       inlineVoiceRecognizingTimerRef.current = null;
     }
     inlineVoiceActiveRef.current = false;
+    if (
+      composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current)
+    ) {
+      suppressAutoDictateUntilBlurRef.current = true;
+    }
     if (!options?.skipStateUpdate) {
       setInlineVoiceActive(false);
       setInlineVoiceRecognizing(false);
@@ -6487,32 +9469,94 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setVoiceModelLoading(false);
     }
     if (wasActive) {
-      VoiceInput.onAudioLevel(null);
+      setVoiceInputAudioLevelHandler(null);
       setVoiceInputModelLoadingHandler(null);
     }
     const caretTarget = inlineVoiceSegmentRef.current.caretAfterSegment;
     detachInlineVoiceRobotHost(inlineVoiceRobotHostRef.current);
-    if (
-      options?.restoreCaret
-      && divRef.current
-      && typeof document !== 'undefined'
-      && document.activeElement === divRef.current
-    ) {
-      setComposerCaretOffset(divRef.current, caretTarget);
+    if (divRef.current) {
+      const stoppedText = readComposerElementText(divRef.current, { preserveEditingLines: true });
+      const clampedCaret = Math.min(caretTarget, stoppedText.length);
+      lastComposerSelectionRef.current = {
+        start: clampedCaret,
+        end: clampedCaret,
+        textSnapshot: stoppedText,
+      };
+      if (
+        options?.restoreCaret
+        && typeof document !== 'undefined'
+        && document.activeElement === divRef.current
+      ) {
+        setComposerCaretOffset(divRef.current, clampedCaret);
+      }
+      if (!stoppedText.trim()) {
+        setInlineVoiceExpanded(false);
+      } else {
+        scrollComposerToInlineVoiceTail(
+          divRef.current,
+          null,
+          0,
+          clampedCaret >= stoppedText.length,
+          clampedCaret,
+        );
+      }
     }
     if (wasActive) {
       void Promise.resolve(VoiceInput.stopListening({ abort }))
         .catch(() => {})
         .finally(() => {
-          if (!abort && inlineVoiceDrainingTokenRef.current === activeToken && inlineVoiceTokenRef.current === activeToken) {
-            inlineVoiceDrainingTokenRef.current = null;
-            inlineVoiceTokenRef.current += 1;
+          if (abort || inlineVoiceDrainingTokenRef.current !== activeToken || inlineVoiceTokenRef.current !== activeToken) {
+            return;
           }
+          inlineVoiceDrainingTokenRef.current = null;
+          const completedToken = ++inlineVoiceTokenRef.current;
+          if (!mountedRef.current || !hasNativeProPlugin()) return;
+          const target = divRef.current;
+          if (!target || !target.isConnected) return;
+          const seg = inlineVoiceSegmentRef.current;
+          const rawDictated = seg.partial;
+          if (!seg.hasCommittedPartial || !rawDictated.trim()) return;
+          const expectedSnapshot = readComposerElementText(target, { preserveEditingLines: true });
+          if (expectedSnapshot !== seg.lastWrittenEditingText) return;
+
+          const polishToken = ++inlineVoicePolishTokenRef.current;
+          const polishLanguage = resolvedInlinePolishLanguageRef.current;
+          const polishProject = resolvedInlinePolishProjectRef.current;
+          const polishContext = (polishLanguage || polishProject)
+            ? {
+                ...(polishLanguage ? { language: polishLanguage } : {}),
+                ...(polishProject ? { project: polishProject } : {}),
+              }
+            : undefined;
+
+          void polishTranscriptViaNativePro(rawDictated, polishContext)
+            .then((polished) => {
+              if (!mountedRef.current) return;
+              if (inlineVoicePolishTokenRef.current !== polishToken) return;
+              if (inlineVoiceTokenRef.current !== completedToken) return;
+              if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) return;
+              const liveEl = divRef.current;
+              if (!liveEl || !liveEl.isConnected) return;
+              const currentSnapshot = readComposerElementText(liveEl, { preserveEditingLines: true });
+              if (currentSnapshot !== expectedSnapshot) return;
+              if (!polished.trim() || polished === rawDictated) return;
+
+              applyInlineVoiceSegmentUpdateRef.current(liveEl, polished, {
+                preserveRobot: false,
+                restoreCaretInDom: false,
+                remapSelection: true,
+                historySnapshotText: expectedSnapshot,
+              });
+            })
+            .catch(() => {});
         });
     }
   }, []);
+  stopInlineVoiceRef.current = stopInlineVoice;
 
   const handleSend = useCallback(() => {
+    inlineVoicePolishTokenRef.current += 1;
+    suppressAutoDictateUntilBlurRef.current = false;
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
       stopInlineVoice({ abort: true, restoreCaret: false });
     }
@@ -6680,13 +9724,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const openStandardVoiceOverlay = useCallback(() => {
     if (inputDisabledRef.current) return;
+    clearDeferredPrimeCancel();
+    didPrimeVoiceGestureRef.current = false;
     if (!hasVoiceNotepadDraft && VoiceInput.isAvailable()) {
-      primeVoiceInputGesture({ deferAudioPause: false });
+      primeVoiceInputGesture({ deferAudioPause: false, projectKey: resolvedVoiceHotwordProjectKey });
     }
     setVoiceOverlayInitialText(null);
     setVoiceOverlayAutoStart(true);
     setVoiceOpen(true);
-  }, [hasVoiceNotepadDraft]);
+  }, [clearDeferredPrimeCancel, hasVoiceNotepadDraft, resolvedVoiceHotwordProjectKey]);
 
   const pulseInlineRecognizing = useCallback(() => {
     setInlineVoiceRecognizing(true);
@@ -6700,6 +9746,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
 
   const interruptInlineVoiceForManualEdit = useCallback(() => {
+    inlineVoicePolishTokenRef.current += 1;
     if (!inlineVoiceActiveRef.current && inlineVoiceDrainingTokenRef.current === null) return;
     const wasActive = inlineVoiceActiveRef.current;
     inlineVoiceTokenRef.current += 1;
@@ -6709,11 +9756,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       inlineVoiceRecognizingTimerRef.current = null;
     }
     inlineVoiceActiveRef.current = false;
+    if (
+      composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current)
+    ) {
+      suppressAutoDictateUntilBlurRef.current = true;
+    }
     setInlineVoiceActive(false);
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
-    VoiceInput.onAudioLevel(null);
+    setVoiceInputAudioLevelHandler(null);
     setVoiceInputModelLoadingHandler(null);
     // Detach the robot badge without rewriting root text so browser-inserted edits stay intact.
     detachInlineVoiceRobotHost(inlineVoiceRobotHostRef.current);
@@ -6722,16 +9775,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
   interruptInlineVoiceRef.current = interruptInlineVoiceForManualEdit;
+  const invalidateInlineVoiceIfPendingEdit = useCallback((options?: { onlyIfTextChanged?: boolean }) => {
+    if (programmaticVoiceWriteRef.current) return;
+    const el = divRef.current;
+    if (
+      options?.onlyIfTextChanged
+      && !imeComposingRef.current
+      && inlineVoiceActiveRef.current
+      && el
+      && readComposerElementText(el, { preserveEditingLines: true }) === inlineVoiceSegmentRef.current.lastWrittenEditingText
+    ) {
+      return;
+    }
+    inlineVoicePolishTokenRef.current += 1;
+    if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
+      interruptInlineVoiceForManualEdit();
+    }
+  }, [interruptInlineVoiceForManualEdit]);
+  invalidateInlineVoiceRef.current = invalidateInlineVoiceIfPendingEdit;
 
   const startInlineVoice = useCallback((): boolean => {
     if (inputDisabledRef.current || !VoiceInput.isAvailable()) return false;
     const el = divRef.current;
     if (!el || !el.isConnected) return false;
-    const existingSel = getComposerSelectionOffsets(el);
+    clearDeferredPrimeCancel();
+    didPrimeVoiceGestureRef.current = false;
+    const liveSel = getComposerSelectionOffsets(el);
+    const initialText = readComposerElementText(el, { preserveEditingLines: true });
+    const savedSel = !liveSel && lastComposerSelectionRef.current?.textSnapshot === initialText
+      ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
+      : null;
+    const existingSel = liveSel ?? savedSel;
     if (typeof document === 'undefined' || document.activeElement !== el) {
       focusComposerForTyping(existingSel ? undefined : { moveCursorToEnd: true });
+      clearDeferredPrimeCancel();
+      didPrimeVoiceGestureRef.current = false;
       if (existingSel) {
-        setComposerCaretOffset(el, existingSel.end);
+        setComposerSelectionOffsets(el, existingSel.start, existingSel.end);
       }
     }
     const fullText = readComposerElementText(el, { preserveEditingLines: true });
@@ -6749,36 +9829,46 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       partial: '',
       hasCommittedPartial: false,
       caretAfterSegment: start + selectedText.length,
+      lastWrittenEditingText: (prefix + selectedText + suffix).replace(/\r\n?/g, '\n'),
     };
 
     programmaticVoiceWriteRef.current = true;
     try {
       writeInlineVoiceSegmentDom(el, prefix + selectedText, suffix, robotHost, true);
+      inlineVoiceSegmentRef.current.lastWrittenEditingText = readComposerElementText(el, { preserveEditingLines: true });
     } finally {
       programmaticVoiceWriteRef.current = false;
     }
 
     const token = ++inlineVoiceTokenRef.current;
+    inlineVoicePolishTokenRef.current += 1;
     inlineVoiceDrainingTokenRef.current = null;
     inlineVoiceActiveRef.current = true;
     setInlineVoiceActive(true);
+    setInlineVoiceExpanded(true);
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
     setInlineVoicePermissionTarget(null);
-    primeVoiceInputGesture({ deferAudioPause: false });
+    readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
+    primeVoiceInputGesture({
+      deferAudioPause: false,
+      projectKey: resolvedVoiceHotwordProjectKey,
+      interruptPendingStop: true,
+    });
 
     setVoiceInputModelLoadingHandler((loading) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
       setVoiceModelLoading(loading);
     });
 
-    VoiceInput.onAudioLevel((rawLevel) => {
+    setVoiceInputAudioLevelHandler((rawLevel) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
       setInlineVoiceLevel(clampVoiceRobotLevel(rawLevel));
     });
 
     let started = false;
+    let errorReported = false;
     void Promise.resolve(VoiceInput.startListening(
       (partial) => {
         const isCurrentToken = inlineVoiceTokenRef.current === token;
@@ -6787,39 +9877,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const target = divRef.current;
         if (!target) return;
         const seg = inlineVoiceSegmentRef.current;
-        if (!partial && !seg.hasCommittedPartial) return;
-        seg.hasCommittedPartial = true;
-        seg.partial = partial;
-        const needSep = seg.prefix.length > 0
-          && !/[\s\n]$/.test(seg.prefix)
-          && partial.length > 0
-          && !/^[,.!?;:，。！？；：\s]/.test(partial);
-        const sep = needSep ? ' ' : '';
-        const before = `${seg.prefix}${sep}${partial}`;
-        seg.caretAfterSegment = before.length;
-
-        programmaticVoiceWriteRef.current = true;
-        try {
-          writeInlineVoiceSegmentDom(
-            target,
-            before,
-            seg.suffix,
-            inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-            typeof document !== 'undefined' && document.activeElement === target,
-          );
-        } finally {
-          programmaticVoiceWriteRef.current = false;
+        const isDraining = !inlineVoiceActiveRef.current;
+        if (isDraining) {
+          const currentDomEditing = readComposerElementText(target, { preserveEditingLines: true });
+          if (currentDomEditing !== seg.lastWrittenEditingText) {
+            inlineVoiceTokenRef.current += 1;
+            inlineVoiceDrainingTokenRef.current = null;
+            return;
+          }
         }
-
-        const currentPlain = readComposerElementText(target);
-        const currentEditing = readComposerElementText(target, { preserveEditingLines: true });
-        setHasText(!!currentPlain.trim());
-        publishComposerText(currentPlain);
-        syncHistoryEditOrDraft(
-          currentEditing,
-          getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
-        );
-        syncMobileComposerMetrics();
+        if (!partial && !seg.hasCommittedPartial) return;
+        applyInlineVoiceSegmentUpdate(target, partial, {
+          preserveRobot: inlineVoiceActiveRef.current,
+          restoreCaretInDom: !isDraining,
+          remapSelection: isDraining,
+          historySnapshotText: seg.lastWrittenEditingText,
+        });
         if (inlineVoiceActiveRef.current) {
           pulseInlineRecognizing();
         }
@@ -6839,6 +9912,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       },
       (err) => {
         if (inlineVoiceTokenRef.current !== token) return;
+        errorReported = true;
         stopInlineVoice({
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
@@ -6847,9 +9921,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (trimmedErr && /permission_denied|not-allowed/i.test(trimmedErr)) {
           setInlineVoicePermissionTarget(VoiceInput.getPcAppPermissionDeniedTarget?.() ?? 'mic');
         } else if (trimmedErr) {
-          showSendWarning(trimmedErr);
+          showSendWarning(formatInlineVoiceError(trimmedErr, t));
         }
       },
+      { projectKey: resolvedVoiceHotwordProjectKey, interruptPendingStop: true },
     )).then((ok) => {
       if (inlineVoiceTokenRef.current !== token) return;
       if (ok === false && inlineVoiceActiveRef.current) {
@@ -6857,6 +9932,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
+        if (!errorReported) {
+          showSendWarning(t('voice.network_error_stopped'));
+        }
       }
     }).catch(() => {
       if (inlineVoiceTokenRef.current !== token) return;
@@ -6865,22 +9943,50 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
+        if (!errorReported) {
+          showSendWarning(t('voice.network_error_stopped'));
+        }
       }
     });
 
     return true;
   }, [
-    activeSession?.name,
-    activeSessionIncognito,
+    applyInlineVoiceSegmentUpdate,
     focusComposerForTyping,
-    publishComposerText,
     pulseInlineRecognizing,
-    quickData.data,
+    resolvedVoiceHotwordProjectKey,
     showSendWarning,
     stopInlineVoice,
-    syncHistoryEditOrDraft,
-    syncMobileComposerMetrics,
+    t,
   ]);
+
+  const maybeTriggerAutoDictateOnComposerActivation = useCallback((userInitiated: boolean) => {
+    if (!userInitiated || inputDisabledRef.current || !VoiceInput.isAvailable()) return;
+    const activeHoldTx = voiceHoldTxRef.current;
+    const hasLiveVoiceHold = !!activeHoldTx
+      && (activeHoldTx.phase === 'starting' || activeHoldTx.phase === 'recording' || activeHoldTx.phase === 'ended');
+    if (
+      voiceHoldPendingRef.current
+      || voiceHoldActiveRef.current
+      || hasLiveVoiceHold
+      || inlineVoiceActiveRef.current
+      || composerTapStateRef.current?.holdActivated
+      || Date.now() < postVoiceHoldClickGuardUntilRef.current
+    ) {
+      return;
+    }
+    const pref = autoDictatePrefRef.current;
+    if (!pref.loaded) return;
+    if (pref.value === null) {
+      setAutoDictatePromptVisible(true);
+      return;
+    }
+    if (pref.value === true && !suppressAutoDictateUntilBlurRef.current) {
+      if (startInlineVoice()) {
+        suppressAutoDictateUntilBlurRef.current = true;
+      }
+    }
+  }, [startInlineVoice]);
 
   const handleQuickGrantVoicePermission = useCallback(async () => {
     const bridge = getPcAppBridge();
@@ -6900,7 +10006,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleVoiceButtonActivate = useCallback(() => {
     if (inputDisabledRef.current) return;
-    if (inlineDesktopVoiceRef.current || isNativeMacDesktop() || isPcAppInlineVoiceSupported()) {
+    const composerHasText = hasTextRef.current
+      || !!(divRef.current && readComposerElementText(divRef.current).trim());
+    const composerIsFocused = composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current);
+    if (
+      composerHasText
+      || composerIsFocused
+      || inlineVoiceActiveRef.current
+      || inlineDesktopVoiceRef.current
+      || isNativeMacDesktop()
+      || isPcAppInlineVoiceSupported()
+    ) {
       if (inlineVoiceActiveRef.current) {
         stopInlineVoice({ abort: false, restoreCaret: true });
       } else {
@@ -6910,6 +10027,229 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     openStandardVoiceOverlay();
   }, [openStandardVoiceOverlay, startInlineVoice, stopInlineVoice]);
+
+  const cancelEmbeddedVoiceTimer = useCallback(() => {
+    const press = embeddedVoicePressRef.current;
+    if (press.timerId !== null) {
+      clearTimeout(press.timerId);
+      press.timerId = null;
+    }
+  }, []);
+
+  const clearEmbeddedVoiceClickSuppression = useCallback(() => {
+    const press = embeddedVoicePressRef.current;
+    if (press.suppressTimerId !== null) {
+      clearTimeout(press.suppressTimerId);
+      press.suppressTimerId = null;
+    }
+    press.suppressTrailingClick = false;
+  }, []);
+
+  const armEmbeddedVoiceClickSuppression = useCallback(() => {
+    const press = embeddedVoicePressRef.current;
+    press.suppressTrailingClick = true;
+    if (press.suppressTimerId !== null) {
+      clearTimeout(press.suppressTimerId);
+    }
+    press.suppressTimerId = setTimeout(() => {
+      press.suppressTimerId = null;
+      press.suppressTrailingClick = false;
+    }, 400);
+  }, []);
+
+  const clearEmbeddedVoicePress = useCallback((options?: { keepSuppression?: boolean }) => {
+    cancelEmbeddedVoiceTimer();
+    const press = embeddedVoicePressRef.current;
+    press.status = 'idle';
+    press.pointerId = null;
+    press.pointerType = '';
+    if (!options?.keepSuppression) {
+      clearEmbeddedVoiceClickSuppression();
+    }
+  }, [cancelEmbeddedVoiceTimer, clearEmbeddedVoiceClickSuppression]);
+
+  const handleToggleAutoDictateFromMic = useCallback(() => {
+    if (inputDisabledRef.current) return;
+    const next = !(autoDictatePrefRef.current.value === true);
+    setAutoDictatePromptVisible(false);
+    void autoDictatePrefRef.current.save(next);
+    if (!next) {
+      suppressAutoDictateUntilBlurRef.current = true;
+      if (inlineVoiceActiveRef.current) {
+        stopInlineVoice({ abort: false, restoreCaret: true });
+      }
+    } else {
+      suppressAutoDictateUntilBlurRef.current = false;
+    }
+    showAutoDictateToast(next);
+    if (hasNativeProPlugin()) {
+      void triggerNativeProHapticSignature('step');
+    } else {
+      triggerHaptic('light', 12);
+    }
+  }, [showAutoDictateToast, stopInlineVoice]);
+
+  const isClientPointOutsideButton = useCallback((el: HTMLButtonElement, clientX?: number, clientY?: number): boolean => {
+    if (typeof clientX !== 'number' || typeof clientY !== 'number') return false;
+    const rect = el.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+  }, []);
+
+  const handleEmbeddedVoicePointerDown = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    if (inputDisabledRef.current) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    clearEmbeddedVoicePress();
+
+    const press = embeddedVoicePressRef.current;
+    const pointerType = e.pointerType ?? '';
+    const pointerId = e.pointerId ?? null;
+    press.status = 'active';
+    press.pointerId = pointerId;
+    press.startX = e.clientX ?? 0;
+    press.startY = e.clientY ?? 0;
+    press.pointerType = pointerType;
+    if (pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    } else {
+      lastEmbeddedTouchPointerTsRef.current = 0;
+    }
+    if (pointerId !== null && typeof e.currentTarget?.setPointerCapture === 'function') {
+      try {
+        e.currentTarget.setPointerCapture(pointerId);
+      } catch {
+        // Synthetic test events may lack an active browser pointerId.
+      }
+    }
+    press.timerId = setTimeout(() => {
+      const current = embeddedVoicePressRef.current;
+      current.timerId = null;
+      if (current.status !== 'active' || current.pointerId !== pointerId || inputDisabledRef.current) return;
+      current.status = 'long_pressed';
+      armEmbeddedVoiceClickSuppression();
+      handleToggleAutoDictateFromMic();
+    }, EMBEDDED_VOICE_LONG_PRESS_MS);
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
+
+  const handleEmbeddedVoicePointerMove = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.status !== 'active') return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    const dx = (e.clientX ?? 0) - press.startX;
+    const dy = (e.clientY ?? 0) - press.startY;
+    const movedPastThreshold = Math.hypot(dx, dy) > EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX;
+    const leftBoundsOnPointer = (press.pointerType === 'mouse' || press.pointerType === 'pen')
+      && isClientPointOutsideButton(e.currentTarget, e.clientX, e.clientY);
+    if (movedPastThreshold || leftBoundsOnPointer) {
+      cancelEmbeddedVoiceTimer();
+      press.status = 'cancelled';
+      armEmbeddedVoiceClickSuppression();
+    }
+  }, [armEmbeddedVoiceClickSuppression, cancelEmbeddedVoiceTimer, isClientPointOutsideButton]);
+
+  const handleEmbeddedVoicePointerUp = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const press = embeddedVoicePressRef.current;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerId !== null && typeof e.currentTarget?.hasPointerCapture === 'function') {
+      try {
+        if (e.currentTarget.hasPointerCapture(press.pointerId)) {
+          e.currentTarget.releasePointerCapture(press.pointerId);
+        }
+      } catch {
+        // Ignore synthetic events.
+      }
+    }
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
+    const prevStatus = press.status;
+    clearEmbeddedVoicePress({ keepSuppression: true });
+    if (prevStatus === 'cancelled' || prevStatus === 'long_pressed') {
+      armEmbeddedVoiceClickSuppression();
+      return;
+    }
+    if (prevStatus !== 'active' || inputDisabledRef.current) {
+      clearEmbeddedVoiceClickSuppression();
+      return;
+    }
+    if (isClientPointOutsideButton(e.currentTarget, e.clientX, e.clientY)) {
+      armEmbeddedVoiceClickSuppression();
+      return;
+    }
+    armEmbeddedVoiceClickSuppression();
+    handleVoiceButtonActivate();
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress, handleVoiceButtonActivate, isClientPointOutsideButton]);
+
+  const handleEmbeddedVoicePointerCancel = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
+    const hadGesture = press.status !== 'idle';
+    clearEmbeddedVoicePress({ keepSuppression: hadGesture });
+    if (hadGesture) {
+      armEmbeddedVoiceClickSuppression();
+    }
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoicePointerLeave = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.status !== 'active') return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerId !== null && typeof e.currentTarget?.hasPointerCapture === 'function') {
+      try {
+        if (e.currentTarget.hasPointerCapture(press.pointerId)) return;
+      } catch {
+        // Ignore synthetic events.
+      }
+    }
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
+    clearEmbeddedVoicePress({ keepSuppression: true });
+    armEmbeddedVoiceClickSuppression();
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoiceLostPointerCapture = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.status !== 'active') return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
+    clearEmbeddedVoicePress({ keepSuppression: true });
+    armEmbeddedVoiceClickSuppression();
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoiceClick = useCallback(() => {
+    cancelEmbeddedVoiceTimer();
+    const press = embeddedVoicePressRef.current;
+    if (press.suppressTrailingClick || press.status === 'cancelled' || press.status === 'long_pressed') {
+      clearEmbeddedVoicePress();
+      return;
+    }
+    clearEmbeddedVoicePress();
+    handleVoiceButtonActivate();
+  }, [cancelEmbeddedVoiceTimer, clearEmbeddedVoicePress, handleVoiceButtonActivate]);
+
+  const handleEmbeddedVoiceContextMenu = useCallback((e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (inputDisabledRef.current) return;
+    const press = embeddedVoicePressRef.current;
+    if (
+      press.status === 'long_pressed'
+      || press.pointerType === 'touch'
+      || (Date.now() - lastEmbeddedTouchPointerTsRef.current) < EMBEDDED_VOICE_TOUCH_CONTEXTMENU_GUARD_MS
+    ) {
+      return;
+    }
+    clearEmbeddedVoicePress();
+    handleToggleAutoDictateFromMic();
+  }, [clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
 
   const keyboardActiveRef = useRef(keyboardActive);
   keyboardActiveRef.current = keyboardActive;
@@ -6947,11 +10287,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     stopWithoutSubmit: handleMacVoiceShortcutStopOnly,
   }), [handleMacVoiceShortcutStopOnly, handleMacVoiceShortcutTrigger]);
 
+  const consumedVoiceOpenNonceRef = useRef<number | null>(null);
   useEffect(() => {
+    if (typeof pendingVoiceOpenNonce !== 'number') return;
+    if (consumedVoiceOpenNonceRef.current === pendingVoiceOpenNonce) return;
+    if (inputDisabled) return;
+    consumedVoiceOpenNonceRef.current = pendingVoiceOpenNonce;
+    onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
+    if (inlineVoiceActiveRef.current) {
+      focusComposerForTyping({ moveCursorToEnd: true });
+      return;
+    }
+    if (!startInlineVoice()) {
+      openStandardVoiceOverlay();
+    }
+  }, [focusComposerForTyping, inputDisabled, onPendingVoiceOpenConsumed, openStandardVoiceOverlay, pendingVoiceOpenNonce, startInlineVoice]);
+
+  useEffect(() => {
+    if (inputDisabled) {
+      pendingDesktopVoiceFocusRef.current = false;
+      updateComposerFocused(false);
+    }
     if (inputDisabled && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)) {
       stopInlineVoice({ abort: true, restoreCaret: false });
     }
-  }, [inputDisabled, stopInlineVoice]);
+  }, [inputDisabled, stopInlineVoice, updateComposerFocused]);
 
   useEffect(() => () => {
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
@@ -6982,7 +10342,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
 
-  const clearVoiceHoldTimers = useCallback(() => {
+  const clearVoiceHoldEarlyPrime = useCallback(() => {
+    if (voiceHoldEarlyPrimeTimerRef.current !== null) {
+      clearTimeout(voiceHoldEarlyPrimeTimerRef.current);
+      voiceHoldEarlyPrimeTimerRef.current = null;
+    }
+    if (voiceHoldEarlyPrimeRetryTimerRef.current !== null) {
+      clearTimeout(voiceHoldEarlyPrimeRetryTimerRef.current);
+      voiceHoldEarlyPrimeRetryTimerRef.current = null;
+    }
+    if (voiceHoldReadinessUnsubRef.current !== null) {
+      const unsub = voiceHoldReadinessUnsubRef.current;
+      voiceHoldReadinessUnsubRef.current = null;
+      unsub();
+    }
+  }, []);
+
+  const clearVoiceHoldTimers = useCallback((preserveDrop = false) => {
+    clearVoiceHoldEarlyPrime();
     if (voiceHoldTimerRef.current !== null) {
       clearTimeout(voiceHoldTimerRef.current);
       voiceHoldTimerRef.current = null;
@@ -6996,8 +10373,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(voiceHoldRecognizingTimerRef.current);
       voiceHoldRecognizingTimerRef.current = null;
     }
-    clearVoiceHoldDropTimer();
-  }, [clearVoiceHoldDropTimer, clearVoiceHoldStartTimeout]);
+    if (!preserveDrop) clearVoiceHoldDropTimer();
+  }, [clearVoiceHoldDropTimer, clearVoiceHoldEarlyPrime, clearVoiceHoldStartTimeout]);
+
+  const trackVoiceHoldAbortDrain = useCallback((stopTask: Promise<unknown>): Promise<void> => {
+    const token = ++voiceHoldAbortSeqRef.current;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const bounded = Promise.race([
+      Promise.resolve(stopTask).then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timer = null;
+          resolve();
+        }, 2_000);
+      }),
+    ]).finally(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (voiceHoldAbortDrainRef.current?.token === token) {
+        voiceHoldAbortDrainRef.current = null;
+      }
+    });
+    voiceHoldAbortDrainRef.current = { token, promise: bounded };
+    return bounded;
+  }, []);
 
   const clearComposerVoiceWindowListeners = useCallback(() => {
     voiceWindowCleanupRef.current?.();
@@ -7015,15 +10416,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.preventDefault();
       }
     };
+    let touchEndTimer: ReturnType<typeof setTimeout> | null = null;
+    const onWinTouchEnd = (event: TouchEvent) => {
+      const pointer = voiceHoldPointerRef.current;
+      if (pointer?.pointerType !== 'touch' || event.touches.length !== 0 || touchEndTimer !== null) return;
+      // Give pointerup/pointercancel precedence when the browser delivers both events.
+      touchEndTimer = setTimeout(() => {
+        touchEndTimer = null;
+        if (voiceHoldPointerRef.current === pointer) voiceHoldInterruptHandlerRef.current();
+      }, 32);
+    };
     window.addEventListener('pointermove', onWinPointerMove);
     window.addEventListener('pointerup', onWinPointerUp);
     window.addEventListener('pointercancel', onWinPointerCancel);
     window.addEventListener('touchmove', onWinTouchMove, { passive: false });
+    window.addEventListener('touchend', onWinTouchEnd);
+    window.addEventListener('touchcancel', onWinTouchEnd);
     voiceWindowCleanupRef.current = () => {
       window.removeEventListener('pointermove', onWinPointerMove);
       window.removeEventListener('pointerup', onWinPointerUp);
       window.removeEventListener('pointercancel', onWinPointerCancel);
       window.removeEventListener('touchmove', onWinTouchMove);
+      window.removeEventListener('touchend', onWinTouchEnd);
+      window.removeEventListener('touchcancel', onWinTouchEnd);
+      if (touchEndTimer !== null) clearTimeout(touchEndTimer);
     };
   }, [clearComposerVoiceWindowListeners]);
 
@@ -7040,12 +10456,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }, durationMs);
   }, []);
 
-  const releaseVoiceHoldInteraction = useCallback(() => {
+  const armPostVoiceHoldClickSuppression = useCallback((suppressFocus: boolean) => {
+    postVoiceHoldClickGuardUntilRef.current = Date.now() + 600;
+    if (!suppressFocus) return;
+    suppressComposerClickFocusRef.current = true;
+    if (suppressComposerClickTimerRef.current !== null) {
+      clearTimeout(suppressComposerClickTimerRef.current);
+    }
+    suppressComposerClickTimerRef.current = setTimeout(() => {
+      suppressComposerClickTimerRef.current = null;
+      suppressComposerClickFocusRef.current = false;
+    }, 500);
+  }, []);
+
+  const releaseVoiceHoldInteraction = useCallback((preserveDrop = false) => {
     voiceHoldPointerRef.current = null;
     setComposerVoicePending(false);
     voiceHoldActiveRef.current = false;
     voiceHoldLiveAudioRef.current = false;
-    clearVoiceHoldTimers();
+    clearVoiceHoldTimers(preserveDrop);
     clearComposerVoiceWindowListeners();
     clearComposerVoiceTouchLock(
       divRef.current,
@@ -7123,6 +10552,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     touchTapCompatShieldCleanupRef.current = null;
   }, []);
 
+  const confirmPendingTouchFocusAndAutoDictate = useCallback((): boolean => {
+    const pendingAutoDictateFromTap = Boolean(pendingTouchClickFocusConfirmRef.current?.pendingAutoDictateActivation);
+    const confirmed = confirmPendingTouchFocus(true);
+    if (confirmed && pendingAutoDictateFromTap) {
+      maybeTriggerAutoDictateOnComposerActivation(true);
+    }
+    return confirmed;
+  }, [confirmPendingTouchFocus, maybeTriggerAutoDictateOnComposerActivation]);
+
   /**
    * Focusing the composer synchronously on a short touch `pointerup` or failed-hold
    * click fallback (or initial mobile tap focus) can trigger `.input-focused` /
@@ -7152,11 +10590,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     };
     const onNewInteraction = () => {
+      pendingTouchClickFocusConfirmRef.current = null;
       cleanup();
     };
     const onCompatMouseDown = (ev: MouseEvent) => {
       const el = divRef.current;
-      if (el && document.activeElement === el) {
+      if (!el) return;
+      const targetInsideEl = ev.target instanceof Node && el.contains(ev.target);
+      if (document.activeElement === el || (pendingTouchClickFocusConfirmRef.current !== null && !targetInsideEl)) {
         ev.preventDefault();
       }
     };
@@ -7171,6 +10612,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
+        confirmPendingTouchFocusAndAutoDictate();
+      } else if (el && target instanceof Node && !el.contains(target)) {
+        pendingTouchClickFocusConfirmRef.current = null;
       }
       cleanup();
     };
@@ -7181,15 +10625,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     document.addEventListener('click', onCompatClick, true);
     timer = setTimeout(cleanup, 500);
     touchTapCompatShieldCleanupRef.current = cleanup;
-  }, [disarmTouchTapCompatMouseShield]);
+  }, [confirmPendingTouchFocusAndAutoDictate, disarmTouchTapCompatMouseShield]);
 
   /** Restore editability and focus the composer on any short tap or failed hold. */
-  const fallbackToComposerClick = useCallback((pointerType?: string) => {
+  const fallbackToComposerClick = useCallback((
+    pointerType?: string,
+    tapCoords?: { x: number; y: number; preFocusCaret?: { node: Node; offset: number } | null } | null,
+    options?: { triggerAutoDictate?: boolean },
+  ) => {
     pendingMobileInitialEndFocusRef.current = null;
+    skipZoomCaretOnNextClickRef.current = true;
+    const tapState = composerTapStateRef.current;
+    composerTapStateRef.current = null;
     if (!mountedRef.current || inputDisabledRef.current) {
+      pendingTouchClickFocusConfirmRef.current = null;
       didPrimeVoiceGestureRef.current = false;
-      didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
       return;
     }
     suppressComposerClickFocusRef.current = false;
@@ -7197,11 +10649,50 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(suppressComposerClickTimerRef.current);
       suppressComposerClickTimerRef.current = null;
     }
+    const el = divRef.current;
+    const resolvedTapCaret = (
+      el
+      && tapCoords
+      && !tapState?.moved
+      && !imeComposingRef.current
+      && (el.textContent?.length ?? 0) > 0
+    )
+      ? (
+          tapCoords.preFocusCaret
+          ?? tapState?.preFocusCaret
+          ?? (!(tapCoords.x === 0 && tapCoords.y === 0)
+            ? resolveContentEditableCaretAtPoint(el, tapCoords.x, tapCoords.y)
+            : null)
+        )
+      : null;
+    const shouldTriggerAutoDictate = options?.triggerAutoDictate === true;
     if (pointerType === 'touch') {
+      pendingTouchClickFocusConfirmRef.current = {
+        until: Date.now() + 600,
+        caret: resolvedTapCaret,
+        pendingAutoDictateActivation: shouldTriggerAutoDictate,
+      };
       armTouchTapCompatMouseShield();
+    } else {
+      pendingTouchClickFocusConfirmRef.current = null;
     }
-    focusComposerForTyping({ moveCursorToEnd: true });
-  }, [armTouchTapCompatMouseShield, focusComposerForTyping]);
+    const focused = focusComposerForTyping({ moveCursorToEnd: true });
+    if (!focused) {
+      didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
+      return;
+    }
+    if (pendingTouchClickFocusConfirmRef.current) {
+      pendingTouchClickFocusConfirmRef.current.pendingAutoDictateActivation = false;
+    }
+    if (el && resolvedTapCaret && el.getAttribute('contenteditable') === 'true') {
+      applyContentEditableCaretTarget(el, resolvedTapCaret);
+    }
+    if (shouldTriggerAutoDictate) {
+      maybeTriggerAutoDictateOnComposerActivation(true);
+    }
+  }, [armTouchTapCompatMouseShield, clearDeferredPrimeCancel, focusComposerForTyping, maybeTriggerAutoDictateOnComposerActivation]);
 
   const updateVoiceHoldZoneFromDx = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
@@ -7220,7 +10711,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       voiceHoldZoneRef.current = nextZone;
       setVoiceHoldZone(nextZone);
       if (hapticOnChange) {
-        try { navigator.vibrate?.(12); } catch { /* ignore */ }
+        triggerVoiceHoldHaptic('selection', 12);
       }
     }
   }, []);
@@ -7251,17 +10742,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
   }, [clearVoiceHoldDropTimer]);
 
-  const restoreVoiceHoldToComposer = useCallback((text: string, protectTouchCompat = false) => {
+  const restoreVoiceHoldToComposer = useCallback((text: string, protectTouchCompat = false, focus = true) => {
     if (!mountedRef.current) return;
     suppressComposerClickFocusRef.current = false;
     if (suppressComposerClickTimerRef.current !== null) {
       clearTimeout(suppressComposerClickTimerRef.current);
       suppressComposerClickTimerRef.current = null;
     }
+    suppressAutoDictateUntilBlurRef.current = true;
+    armPostVoiceHoldClickSuppression(false);
     if (protectTouchCompat && !inputDisabledRef.current) {
       armTouchTapCompatMouseShield();
     }
-    fillInput(text);
+    fillInput(text, focus);
     syncHistoryEditOrDraft(
       text,
       getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
@@ -7270,6 +10763,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [
     activeSession?.name,
     activeSessionIncognito,
+    armPostVoiceHoldClickSuppression,
     armTouchTapCompatMouseShield,
     draftKey,
     fillInput,
@@ -7277,11 +10771,130 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncHistoryEditOrDraft,
   ]);
 
+  const buildVoiceHoldCombinedText = (base: string, spoken: string): string => {
+    const trimmedSpoken = spoken.trim();
+    if (!trimmedSpoken) return base;
+    if (!base) return trimmedSpoken;
+    return `${base}${base.endsWith(' ') || base.endsWith('\n') ? '' : ' '}${trimmedSpoken}`;
+  };
+
+  const hasRecoverableVoiceHoldData = (
+    tx: NonNullable<typeof voiceHoldTxRef.current> | null | undefined,
+  ): boolean => Boolean(tx && (tx.hadLiveAudio || tx.transcript.trim() || tx.lastNonEmptyTranscript.trim()));
+
+  const rescueVoiceHoldToComposer = useCallback((
+    tx: NonNullable<typeof voiceHoldTxRef.current>,
+    preserveDraftEdits = false,
+  ) => {
+    if (
+      tx.restoredToComposer
+      || !mountedRef.current
+      || voiceHoldTxRef.current !== tx
+      || tx.draftScope !== composerDraftScopeRef.current
+    ) {
+      return;
+    }
+    const recoveredSpoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
+    const baseText = preserveDraftEdits && divRef.current ? readComposerElementText(divRef.current) : tx.baseText;
+    if (!recoveredSpoken) {
+      if (!baseText) return;
+      const currentComposer = divRef.current ? readComposerElementText(divRef.current) : '';
+      if (currentComposer === baseText) {
+        tx.restoredToComposer = true;
+        return;
+      }
+    }
+    tx.restoredToComposer = true;
+    const rescuedText = buildVoiceHoldCombinedText(baseText, recoveredSpoken);
+    restoreVoiceHoldToComposer(rescuedText, !preserveDraftEdits && tx.pointerType === 'touch', !preserveDraftEdits);
+  }, [restoreVoiceHoldToComposer]);
+
+  const releaseVoiceHoldCaptureOnly = useCallback(() => {
+    voiceHoldActiveRef.current = false;
+    voiceHoldLiveAudioRef.current = false;
+    clearVoiceHoldStartTimeout();
+    if (voiceHoldRecognizingTimerRef.current !== null) {
+      clearTimeout(voiceHoldRecognizingTimerRef.current);
+      voiceHoldRecognizingTimerRef.current = null;
+    }
+    VoiceInput.onAudioLevel(null);
+    setVoiceInputModelLoadingHandler(null);
+    if (mountedRef.current) {
+      setVoiceHoldLiveAudio(false);
+      setVoiceHoldRecognizing(false);
+      setVoiceHoldActive(false);
+      setVoiceModelLoading(false);
+    }
+  }, [clearVoiceHoldStartTimeout]);
+
+  const retireOrphanedVoiceHold = useCallback((options?: { preservePendingPointer?: boolean }) => {
+    const preservePtr = options?.preservePendingPointer === true && voiceHoldPointerRef.current !== null;
+    const tx = voiceHoldTxRef.current;
+    if (!tx && (!voiceHoldPointerRef.current || preservePtr)) return;
+    if (!preservePtr) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
+    }
+    if (tx && !tx.settled) {
+      rescueVoiceHoldToComposer(tx, true);
+      tx.settled = true;
+      tx.phase = 'settled';
+      tx.interruptDrain?.();
+      const abortTask = Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
+      void trackVoiceHoldAbortDrain(abortTask);
+      if (preservePtr) {
+        didPrimeVoiceGestureRef.current = false;
+      }
+    }
+    if (voiceHoldTxRef.current === tx) {
+      voiceHoldTxRef.current = null;
+    }
+    if (preservePtr) {
+      releaseVoiceHoldCaptureOnly();
+      closeVoiceHoldHud();
+      return;
+    }
+    armPostVoiceHoldClickSuppression(false);
+    resetVoiceHoldInteractionState();
+  }, [
+    armPostVoiceHoldClickSuppression,
+    clearDeferredPrimeCancel,
+    closeVoiceHoldHud,
+    releaseVoiceHoldCaptureOnly,
+    rescueVoiceHoldToComposer,
+    resetVoiceHoldInteractionState,
+    trackVoiceHoldAbortDrain,
+  ]);
+  voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
+
+  // Lifecycle events must still be observed after pointer listeners detach for the final drain.
+  useEffect(() => {
+    const interrupt = () => voiceHoldInterruptHandlerRef.current();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') interrupt();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', interrupt);
+    window.addEventListener('blur', interrupt);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', interrupt);
+      window.removeEventListener('blur', interrupt);
+    };
+  }, []);
+
   const finalizeVoiceHold = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
     outcome: 'send' | 'cancel' | 'edit' | 'failed',
   ): Promise<void> => {
     if (tx.drainPromise !== null) return tx.drainPromise;
+
+    const didPreRecordingFallback =
+      !tx.didStartRecording
+      && (outcome === 'failed' || outcome === 'cancel');
+    armPostVoiceHoldClickSuppression(!didPreRecordingFallback);
 
     const shouldKeepHudForDrain = outcome === 'send' || outcome === 'edit';
     if (shouldKeepHudForDrain) {
@@ -7298,15 +10911,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Any hold that never succeeded in active capture falls back to typing focus
     // (regardless of slide zone), whereas explicit slide-to-cancel after active
     // recording stops cleanly without popping open the keyboard.
-    const didPreRecordingFallback =
-      !tx.didStartRecording
-      && (outcome === 'failed' || outcome === 'cancel');
     if (didPreRecordingFallback) {
       fallbackToComposerClick(tx.pointerType);
     }
 
     const abortMode = outcome === 'cancel' || outcome === 'failed';
     if (outcome === 'cancel') {
+      if (tx.didStartRecording) {
+        triggerVoiceHoldHaptic('warning', 15);
+      }
       // Cancel discards immediately: detach the active transaction right away so
       // another hold or short tap never waits on slow/hung native stop/start drains.
       tx.settled = true;
@@ -7315,94 +10928,179 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         voiceHoldTxRef.current = null;
       }
       const stopTask = Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
-      tx.drainPromise = Promise.allSettled([
-        tx.startPromise ?? Promise.resolve(false),
-        stopTask,
-      ]).then(() => {});
+      tx.drainPromise = trackVoiceHoldAbortDrain(stopTask);
       return tx.drainPromise;
     }
 
     tx.phase = outcome === 'failed' ? 'failed' : 'draining';
+    tx.drainStartedAt = Date.now();
 
     tx.drainPromise = (async () => {
       let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      let startWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         // Always join the idempotent VoiceInput.stopListening() barrier BEFORE
         // awaiting startPromise:
         // 1. If native start is still pending (permission / first PCM / startingCall),
         //    stopListening immediately aborts it via the generation barrier.
-        // 2. For normal send/edit drains, await the finite stopListening() barrier
-        //    without an arbitrary timeout so delayed final tails are preserved and
-        //    delivered once, while keeping voiceHoldTxRef non-null against overlapping holds.
-        // 3. For failed outcomes, bound recovery with VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS.
-        const stopTask = Promise.resolve(
-          VoiceInput.stopListening(abortMode ? { abort: true } : undefined),
-        ).catch(() => {});
+        // Preserve a delayed final tail within the drain budget. A wedged provider
+        // or native bridge must still release the HUD and the composer.
+        let stopRejected = false;
+        const handleStopRejection = (err: unknown) => {
+          stopRejected = true;
+          if (!tx.settled && voiceHoldTxRef.current === tx && tx.error === null) {
+            tx.error = (err instanceof Error && err.message.trim()) || 'stop_failed';
+            tx.phase = 'failed';
+            if (mountedRef.current) {
+              setVoiceHoldError(tx.error);
+            }
+          }
+        };
+        let stopTask: Promise<void>;
+        try {
+          stopTask = Promise.resolve(
+            VoiceInput.stopListening(abortMode ? { abort: true } : undefined),
+          ).catch(handleStopRejection);
+        } catch (err) {
+          handleStopRejection(err);
+          stopTask = Promise.resolve();
+        }
         if (!tx.startPromise) {
           await Promise.resolve();
         }
+        if (tx.settled || voiceHoldTxRef.current !== tx) return;
         const work = (async () => {
           const started = tx.startPromise ? await tx.startPromise : false;
           await stopTask;
           return started;
         })();
 
-        let timedOut = false;
-        let started = false;
-        if (outcome === 'failed') {
-          const raceResult = await Promise.race([
-            work.then((ok) => ({ timedOut: false as const, started: ok })),
-            new Promise<{ timedOut: true; started: false }>((resolve) => {
-              drainTimer = setTimeout(() => {
+        const result = await Promise.race([
+          work,
+          new Promise<'timeout' | 'interrupted'>((resolve) => {
+            tx.interruptDrain = () => resolve('interrupted');
+            tx.shrinkDrainToFailed = () => {
+              if (startWatchdogTimer !== null) {
+                clearTimeout(startWatchdogTimer);
+                startWatchdogTimer = null;
+              }
+              if (drainTimer !== null) {
+                clearTimeout(drainTimer);
                 drainTimer = null;
-                resolve({ timedOut: true, started: false });
-              }, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS);
-            }),
-          ]);
-          if (drainTimer !== null) {
-            clearTimeout(drainTimer);
-            drainTimer = null;
-          }
-          timedOut = raceResult.timedOut;
-          started = raceResult.started;
-        } else {
-          started = await work;
+              }
+              const elapsed = tx.drainStartedAt != null ? Date.now() - tx.drainStartedAt : 0;
+              const remaining = Math.max(0, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS - elapsed);
+              drainTimer = setTimeout(() => resolve('timeout'), remaining);
+            };
+            drainTimer = setTimeout(
+              () => resolve('timeout'),
+              outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
+            );
+            if (
+              outcome !== 'failed'
+              && !hasRecoverableVoiceHoldData(tx)
+            ) {
+              startWatchdogTimer = setTimeout(() => {
+                startWatchdogTimer = null;
+                if (
+                  voiceHoldTxRef.current === tx
+                  && !tx.settled
+                  && !hasRecoverableVoiceHoldData(tx)
+                ) {
+                  if (tx.error === null) {
+                    tx.error = 'Speech recognition timed out';
+                    tx.phase = 'failed';
+                    if (mountedRef.current) {
+                      setVoiceHoldError(tx.error);
+                    }
+                  }
+                  resolve('timeout');
+                }
+              }, VOICE_HOLD_START_TIMEOUT_MS);
+            }
+          }),
+        ]);
+        if (startWatchdogTimer !== null) {
+          clearTimeout(startWatchdogTimer);
+          startWatchdogTimer = null;
         }
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        tx.interruptDrain = null;
+        tx.shrinkDrainToFailed = null;
+        if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
+        if (result === 'timeout') {
+          const hasPendingNewPointer = voiceHoldPointerRef.current !== null;
+          if (outcome !== 'failed' && tx.error === null && mountedRef.current) {
+            tx.error = 'Speech recognition timed out';
+            setVoiceHoldError(tx.error);
+          }
+          retireOrphanedVoiceHold({ preservePendingPointer: hasPendingNewPointer });
+          if (!hasPendingNewPointer && !didPreRecordingFallback && !tx.didStartRecording && mountedRef.current) {
+            fallbackToComposerClick(tx.pointerType);
+          }
+          return;
+        }
+        const started = result;
 
+        const spoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
         if (
-          timedOut
-          || tx.settled
+          stopRejected
           || outcome === 'failed'
           || tx.phase === 'failed'
           || !started
-          || (!tx.didStartRecording && !tx.transcript.trim())
+          || (!tx.didStartRecording && !spoken)
           || tx.error !== null
           || !mountedRef.current
         ) {
           if (
+            mountedRef.current
+            && outcome !== 'failed'
+            && tx.error === null
+            && (stopRejected || !started || (!tx.didStartRecording && !spoken))
+          ) {
+            const backendErr = readVoiceInputMethod<() => string | null>('getLastError')?.()?.trim();
+            tx.error = backendErr || (!started ? 'Speech recognition failed to start' : 'Speech recognition did not start');
+            setVoiceHoldError(tx.error);
+          }
+          rescueVoiceHoldToComposer(tx);
+          if (
             !didPreRecordingFallback
-            && (!started || !tx.didStartRecording || tx.error !== null || timedOut)
+            && (!started || !tx.didStartRecording || tx.error !== null || stopRejected)
             && !tx.didStartRecording
             && mountedRef.current
+            && voiceHoldPointerRef.current === null
           ) {
             fallbackToComposerClick(tx.pointerType);
           }
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
           return;
         }
 
-        const spoken = tx.transcript.trim();
-        const base = tx.baseText;
-        const combined = base
-          ? (spoken ? `${base}${base.endsWith(' ') || base.endsWith('\n') ? '' : ' '}${spoken}` : base)
-          : spoken;
+        const combined = buildVoiceHoldCombinedText(tx.baseText, spoken);
 
         if (outcome === 'edit') {
+          triggerVoiceHoldHaptic('light', 12);
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
+          if (voiceHoldPointerRef.current) {
+            // The first hold is opening the overlay; the composer can no longer
+            // adopt a second pointer's speculative capture.
+            releaseVoiceHoldInteraction();
+            didPrimeVoiceGestureRef.current = false;
+            cancelVoiceInputGesturePrime();
+          }
           setVoiceOverlayInitialText(combined);
           setVoiceOverlayAutoStart(false);
           setVoiceOpen(true);
@@ -7416,11 +11114,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             setVoiceHoldPhase('dropping');
           }
           const completed = await waitForVoiceHoldDrop();
-          if (!completed || tx.settled || !mountedRef.current) {
+          if (!completed || tx.settled || tx.error !== null || !mountedRef.current) {
+            if (!tx.settled && mountedRef.current && voiceHoldTxRef.current === tx) {
+              rescueVoiceHoldToComposer(tx);
+            }
             return;
           }
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
           const finalText = combined.trim();
           const restoreFromModal = () => restoreVoiceHoldToComposer(finalText, false);
@@ -7430,13 +11134,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           });
           if (sendOutcome === 'rejected') {
             restoreVoiceHoldToComposer(finalText, tx.pointerType === 'touch');
+          } else {
+            triggerVoiceHoldHaptic('success', 18);
           }
           return;
+        }
+        const backendErr = readVoiceInputMethod<() => string | null>('getLastError')?.()?.trim();
+        if (!spoken && (tx.hadLiveAudio || backendErr) && tx.error === null && mountedRef.current) {
+          tx.error = backendErr || 'No speech recognized';
+          setVoiceHoldError(tx.error);
+        } else if (tx.error === null && mountedRef.current) {
+          setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
         }
         tx.settled = true;
         tx.phase = 'settled';
         closeVoiceHoldHud();
       } finally {
+        tx.interruptDrain = null;
+        tx.shrinkDrainToFailed = null;
+        if (startWatchdogTimer !== null) {
+          clearTimeout(startWatchdogTimer);
+          startWatchdogTimer = null;
+        }
         if (drainTimer !== null) {
           clearTimeout(drainTimer);
           drainTimer = null;
@@ -7456,43 +11175,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     return tx.drainPromise;
   }, [
+    armPostVoiceHoldClickSuppression,
     closeVoiceHoldHud,
     fallbackToComposerClick,
     handleVoiceSend,
     releaseVoiceHoldInteraction,
+    rescueVoiceHoldToComposer,
     resetVoiceHoldInteractionState,
+    retireOrphanedVoiceHold,
     restoreVoiceHoldToComposer,
     waitForVoiceHoldDrop,
   ]);
-
-  const retireOrphanedVoiceHold = useCallback(() => {
-    const orphanTx = voiceHoldTxRef.current;
-    if (orphanTx && !orphanTx.settled && orphanTx.awaitingNativePermission) {
-      orphanTx.settled = true;
-      orphanTx.phase = 'settled';
-      if (voiceHoldTxRef.current === orphanTx) {
-        voiceHoldTxRef.current = null;
-      }
-      resetVoiceHoldInteractionState();
-      return;
-    }
-    if (
-      orphanTx
-      && !orphanTx.settled
-      && orphanTx.drainPromise === null
-      && (orphanTx.phase === 'starting' || orphanTx.phase === 'recording' || orphanTx.phase === 'ended')
-    ) {
-      void finalizeVoiceHold(orphanTx, 'cancel');
-      return;
-    }
-    didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
-    if (orphanTx && !orphanTx.settled && orphanTx.drainPromise !== null) {
-      releaseVoiceHoldInteraction();
-      return;
-    }
-    resetVoiceHoldInteractionState();
-  }, [finalizeVoiceHold, releaseVoiceHoldInteraction, resetVoiceHoldInteractionState]);
 
   const handleComposerVoiceLostPointerCapture = useCallback((event: PointerEvent) => {
     if (handledVoicePointerEventsRef.current.has(event)) return;
@@ -7501,45 +11194,65 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ptr = voiceHoldPointerRef.current;
     if (!ptr) return;
     if (event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    const tx = voiceHoldTxRef.current;
-    if (tx && (tx.settled || tx.phase === 'draining' || tx.phase === 'dropping' || tx.drainPromise !== null)) {
-      return;
-    }
     // Capture loss is non-terminal across pending/primed/starting/recording:
     // keep the hold timer, primed capture, and window pointerup/cancel tracking alive.
     ptr.captureLost = true;
   }, []);
 
   /** Transition a pending pointer press into active voice capture (shared by hold timer and slide promotion). */
-  const activateComposerVoiceHold = useCallback((
+  const activateComposerVoiceHold = useCallback(function activate(
     ptr: NonNullable<typeof voiceHoldPointerRef.current>,
     initialDx = 0,
     captureTarget?: EventTarget | null,
-  ) => {
-    clearVoiceHoldTimers();
+  ) {
+    if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
+    pendingTouchClickFocusConfirmRef.current = null;
+    clearDeferredPrimeCancel();
+    if (voiceHoldTxRef.current?.settled) {
+      voiceHoldTxRef.current = null;
+    }
+    const previous = voiceHoldTxRef.current;
+    clearVoiceHoldTimers(false);
+    if (previous) {
+      if (!previous.settled) {
+        rescueVoiceHoldToComposer(previous, true);
+        previous.settled = true;
+        previous.phase = 'settled';
+        previous.interruptDrain?.();
+      }
+      if (voiceHoldTxRef.current === previous) {
+        voiceHoldTxRef.current = null;
+      }
+      closeVoiceHoldHud();
+    }
     pendingMobileInitialEndFocusRef.current = null;
     didPrimeVoiceGestureRef.current = false;
     setComposerVoicePending(false);
-    if (!mountedRef.current || voiceHoldTxRef.current !== null) {
+    if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current) {
       voiceHoldPointerRef.current = null;
       clearComposerVoiceWindowListeners();
-      if (mountedRef.current && !inputDisabledRef.current) {
-        fallbackToComposerClick(ptr.pointerType);
-      } else {
-        clearComposerVoiceTouchLock(
-          divRef.current,
-          inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
-        );
-      }
+      cancelVoiceInputGesturePrime();
+      clearComposerVoiceTouchLock(
+        divRef.current,
+        inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
+      );
       return;
     }
+    setVoiceHoldError((prev) => (prev === null ? prev : null));
 
     // Dismiss any active keyboard, selection, or iOS magnifying loupe before starting voice capture.
+    suppressAutoDictateUntilBlurRef.current = false;
+    suppressComposerClickFocusRef.current = false;
+    if (suppressComposerClickTimerRef.current !== null) {
+      clearTimeout(suppressComposerClickTimerRef.current);
+      suppressComposerClickTimerRef.current = null;
+    }
     updateComposerFocused(false);
     applyComposerVoiceTouchLock(divRef.current, true);
     try { divRef.current?.blur(); } catch { /* ignore */ }
     try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
-    triggerVoiceHoldHaptic();
+    readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
+    triggerVoiceHoldHaptic('medium', 20);
 
     // Defer setPointerCapture until hold actually activates so normal taps and scrolling stay interference-free.
     const captureEl = captureTarget instanceof HTMLElement ? captureTarget : divRef.current;
@@ -7552,6 +11265,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       id: ++voiceHoldTokenRef.current,
       baseText: base,
       transcript: '',
+      lastNonEmptyTranscript: '',
+      draftScope: composerDraftScopeRef.current,
       zone: 'send' as 'send' | 'cancel' | 'edit',
       phase: 'starting' as 'starting' | 'recording' | 'ended' | 'draining' | 'dropping' | 'failed' | 'settled',
       error: null as string | null,
@@ -7559,15 +11274,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       hudShownAt: Date.now(),
       readyHapticFired: false,
       didStartRecording: false,
+      hadLiveAudio: false,
       settled: false,
       startSettled: false,
+      restoredToComposer: false,
+      pointerReleased: false,
       awaitingNativePermission: false,
       pointerEndedDuringPermissionPrompt: null as 'up' | 'cancel' | null,
       startPromise: null as Promise<boolean> | null,
       drainPromise: null as Promise<void> | null,
+      drainStartedAt: null as number | null,
+      interruptDrain: null as (() => void) | null,
+      shrinkDrainToFailed: null as (() => void) | null,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;
+    if (composerTapStateRef.current) {
+      composerTapStateRef.current.holdActivated = true;
+    }
+    armPostVoiceHoldClickSuppression(false);
     voiceHoldZoneRef.current = 'send';
     voiceHoldLiveAudioRef.current = false;
     voiceHoldDragXRef.current = 0;
@@ -7595,8 +11320,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (mountedRef.current) {
         setVoiceHoldError(tx.error);
       }
+      rescueVoiceHoldToComposer(tx);
       if (tx.drainPromise !== null) {
         closeVoiceHoldHud();
+        tx.shrinkDrainToFailed?.();
+        if (!tx.didStartRecording) {
+          void Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
+        }
         return;
       }
       void finalizeVoiceHold(tx, 'failed');
@@ -7641,9 +11371,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ) return;
         const raw = Math.max(0, Math.min(1, Number.isFinite(rawLevel) ? rawLevel : 0));
         const level = normalizeVoiceWaveformLevel(raw);
-        if (level > 0.02 && !voiceHoldLiveAudioRef.current) {
-          voiceHoldLiveAudioRef.current = true;
-          setVoiceHoldLiveAudio(true);
+        if (level > 0.02 || raw > 0.025) {
+          tx.hadLiveAudio = true;
+          if (!voiceHoldLiveAudioRef.current) {
+            voiceHoldLiveAudioRef.current = true;
+            setVoiceHoldLiveAudio(true);
+          }
         }
         if (raw > 0.025) pulseVoiceHoldRecognizing(1800);
         voiceHoldHudRef.current?.pushLevel(level);
@@ -7653,6 +11386,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         (partial) => {
           if (voiceHoldTxRef.current !== tx || tx.settled || tx.error !== null) return;
           tx.transcript = partial;
+          if (partial.trim()) {
+            tx.lastNonEmptyTranscript = partial;
+          }
           if (tx.phase === 'starting' && partial.trim()) {
             clearVoiceHoldStartTimeout(tx);
             tx.didStartRecording = true;
@@ -7682,7 +11418,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             tx.phase = 'recording';
             if (wasStarting && !tx.readyHapticFired && Date.now() - tx.hudShownAt >= 120) {
               tx.readyHapticFired = true;
-              triggerVoiceHoldHaptic();
+              triggerVoiceHoldHaptic('light', 12);
             }
             if (mountedRef.current) {
               setVoiceHoldPhase('recording');
@@ -7710,6 +11446,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         (err) => {
           failTransaction(err || 'permission_denied');
         },
+        { projectKey: resolvedVoiceHotwordProjectKey },
       ).then(
         (started) => {
           tx.startSettled = true;
@@ -7810,17 +11547,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     beginVoiceHoldCapture();
   }, [
     clearComposerVoiceWindowListeners,
+    clearDeferredPrimeCancel,
     clearVoiceHoldStartTimeout,
     closeVoiceHoldHud,
     fallbackToComposerClick,
     finalizeVoiceHold,
     pulseVoiceHoldRecognizing,
+    resolvedVoiceHotwordProjectKey,
+    retireOrphanedVoiceHold,
     updateVoiceHoldZoneFromDx,
   ]);
 
   const handleComposerVoicePointerDown = useCallback((event: PointerEvent) => {
     if (handledVoicePointerEventsRef.current.has(event)) return;
     handledVoicePointerEventsRef.current.add(event);
+    skipZoomCaretOnNextClickRef.current = false;
+    if (event.isPrimary !== false && (event.button === undefined || event.button === 0)) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      flushDeferredPrimeCancel();
+      const el = divRef.current;
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const isAlreadyFocused = !!el && (active === el || (active !== null && el.contains(active)));
+      const tapX = event.clientX ?? 0;
+      const tapY = event.clientY ?? 0;
+      // Resolve caret target before focus/focusin triggers mobile layout shift (e.g. hiding subcard-bar).
+      const preFocusCaret = el
+        && !isAlreadyFocused
+        && !imeComposingRef.current
+        && (el.textContent?.length ?? 0) > 0
+        && !(tapX === 0 && tapY === 0)
+        ? resolveContentEditableCaretAtPoint(el, tapX, tapY)
+        : null;
+      composerTapStateRef.current = { x: tapX, y: tapY, moved: false, holdActivated: false, preFocusCaret };
+      postVoiceHoldClickGuardUntilRef.current = 0;
+      if (!isAlreadyFocused) {
+        suppressAutoDictateUntilBlurRef.current = false;
+      }
+    }
     suppressComposerClickFocusRef.current = false;
     if (suppressComposerClickTimerRef.current !== null) {
       clearTimeout(suppressComposerClickTimerRef.current);
@@ -7831,11 +11594,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.button !== undefined && event.button !== 0) return;
     if (event.isPrimary === false) return;
 
-    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null) {
+    const priorTx = voiceHoldTxRef.current;
+    const drainStartedAt = priorTx?.drainStartedAt;
+    const staleDrain = drainStartedAt != null && Date.now() - drainStartedAt >= VOICE_HOLD_ORPHANED_DRAIN_MS;
+    const staleUnstartedOrFailedDrain = drainStartedAt != null
+      && Date.now() - drainStartedAt >= VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS
+      && (priorTx?.phase === 'failed' || !hasRecoverableVoiceHoldData(priorTx));
+    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null || staleDrain || staleUnstartedOrFailedDrain) {
       // A primary pointerdown cannot legitimately begin while a previous primary pointer
       // is still physically held; recover any orphaned pending/active lease whose
       // terminal pointerup/pointercancel was lost after capture loss or OS interruption.
       retireOrphanedVoiceHold();
+    }
+    if (voiceHoldTxRef.current && !voiceHoldActiveRef.current && !voiceHoldPendingRef.current) {
+      // Any new primary pointer gesture (including native focused taps while an earlier
+      // hold is still draining) detaches pointer-end ownership from the prior transaction.
+      voiceHoldTxRef.current.pointerReleased = true;
     }
 
     const el = divRef.current;
@@ -7883,16 +11657,75 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       downAt: now,
       lastActivityAt: now,
       captureLost: false,
+      waitingForDrain: false,
     };
     voiceHoldPointerRef.current = ptr;
     setComposerVoicePending(true);
     applyComposerVoiceTouchLock(el, false);
     attachComposerVoiceWindowListeners();
-    if (voiceHoldTxRef.current === null && shouldPrimeVoiceInputOnPointerDown()) {
-      didPrimeVoiceGestureRef.current = primeVoiceInputGesture({ deferAudioPause: true });
+    const prior = voiceHoldTxRef.current;
+    const activeAbortDrain = voiceHoldAbortDrainRef.current;
+    const canPrimeForHold = (tx: typeof voiceHoldTxRef.current): boolean =>
+      !tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed';
+    if (canPrimeForHold(prior) && shouldPrimeVoiceInputOnPointerDown()) {
+      didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
+        deferAudioPause: true,
+        projectKey: resolvedVoiceHotwordProjectKey,
+      });
     }
 
-    if (voiceHoldTimerRef.current !== null) clearTimeout(voiceHoldTimerRef.current);
+    clearVoiceHoldTimers(prior?.drainPromise != null);
+    if (!didPrimeVoiceGestureRef.current) {
+      const attemptLateSilentPrime = (allowBeforeDelay: boolean): boolean => {
+        if (
+          voiceHoldPointerRef.current !== ptr
+          || ptr.waitingForDrain
+          || !mountedRef.current
+          || inputDisabledRef.current
+          || voiceOpenRef.current
+        ) {
+          clearVoiceHoldEarlyPrime();
+          return false;
+        }
+        if (didPrimeVoiceGestureRef.current) {
+          clearVoiceHoldEarlyPrime();
+          return true;
+        }
+        if (!canPrimeForHold(voiceHoldTxRef.current)) return false;
+        const elapsed = Date.now() - ptr.downAt;
+        const ready = elapsed >= VOICE_HOLD_EARLY_PRIME_DELAY_MS
+          ? shouldPrimeVoiceInputEarlyHold()
+          : (allowBeforeDelay && shouldPrimeVoiceInputOnPointerDown());
+        if (!ready) return false;
+        didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
+          deferAudioPause: true,
+          projectKey: resolvedVoiceHotwordProjectKey,
+        });
+        if (didPrimeVoiceGestureRef.current) {
+          clearVoiceHoldEarlyPrime();
+        }
+        return didPrimeVoiceGestureRef.current;
+      };
+
+      if (activeAbortDrain) {
+        void activeAbortDrain.promise.finally(() => {
+          void attemptLateSilentPrime(true);
+        });
+      }
+
+      voiceHoldReadinessUnsubRef.current = subscribeVoiceInputReadiness(() => {
+        void attemptLateSilentPrime(true);
+      });
+      voiceHoldEarlyPrimeTimerRef.current = setTimeout(() => {
+        voiceHoldEarlyPrimeTimerRef.current = null;
+        void attemptLateSilentPrime(false);
+      }, VOICE_HOLD_EARLY_PRIME_DELAY_MS);
+      voiceHoldEarlyPrimeRetryTimerRef.current = setTimeout(() => {
+        voiceHoldEarlyPrimeRetryTimerRef.current = null;
+        void attemptLateSilentPrime(false);
+      }, VOICE_HOLD_EARLY_PRIME_RETRY_MS);
+    }
+
     voiceHoldTimerRef.current = setTimeout(() => {
       activateComposerVoiceHold(ptr, 0, el);
     }, VOICE_HOLD_UNFOCUSED_DELAY_MS);
@@ -7901,6 +11734,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceOpen,
     activateComposerVoiceHold,
     attachComposerVoiceWindowListeners,
+    clearVoiceHoldEarlyPrime,
+    clearVoiceHoldTimers,
+    flushDeferredPrimeCancel,
+    resolvedVoiceHotwordProjectKey,
     retireOrphanedVoiceHold,
     setComposerVoicePending,
   ]);
@@ -7909,10 +11746,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (handledVoicePointerEventsRef.current.has(event)) return;
     handledVoicePointerEventsRef.current.add(event);
     if (event.isPrimary === false) return;
+    const tap = composerTapStateRef.current;
+    if (tap && !tap.moved && Math.hypot((event.clientX ?? 0) - tap.x, (event.clientY ?? 0) - tap.y) > 6) {
+      tap.moved = true;
+    }
     const ptr = voiceHoldPointerRef.current;
     const tx = voiceHoldTxRef.current;
     if (ptr && event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    if (!ptr && !tx) {
+    if (!ptr && (!tx || tx.pointerReleased)) {
       const pendingEndFocus = pendingMobileInitialEndFocusRef.current;
       if (pendingEndFocus && (event.pointerId === undefined || event.pointerId === pendingEndFocus.pointerId)) {
         const dist = Math.hypot((event.clientX ?? 0) - pendingEndFocus.startX, (event.clientY ?? 0) - pendingEndFocus.startY);
@@ -7926,7 +11767,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ptr.lastActivityAt = Date.now();
     }
 
-    if (!tx) {
+    if (!tx || (ptr && tx.drainPromise !== null)) {
       if (!ptr) return;
       const dx = (event.clientX ?? 0) - ptr.startX;
       const dy = (event.clientY ?? 0) - ptr.startY;
@@ -7937,9 +11778,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         && Math.abs(dx) >= VOICE_HOLD_SLIDE_PROMOTE_PX
         && Math.abs(dx) > Math.abs(dy) * 1.2;
 
-      // Never start mic capture inside the <=140ms tap protection window;
-      // past 90ms recognize horizontal intent and promote once the tap guard clears.
+      // Never start mic capture inside the <=280ms tap protection window;
+      // past 180ms recognize horizontal intent and promote once the tap guard clears.
       if (hasHorizontalSlideIntent && elapsed >= VOICE_HOLD_TAP_GUARD_MS) {
+        ptr.slideIntentDx = dx;
         if (event.cancelable) event.preventDefault();
         activateComposerVoiceHold(ptr, dx, divRef.current);
         return;
@@ -7950,7 +11792,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const remainingMs = Math.max(1, VOICE_HOLD_TAP_GUARD_MS - elapsed);
           voiceHoldSlideTimerRef.current = setTimeout(() => {
             voiceHoldSlideTimerRef.current = null;
-            if (voiceHoldPointerRef.current !== ptr || voiceHoldTxRef.current !== null) return;
             activateComposerVoiceHold(ptr, ptr.slideIntentDx ?? 0, divRef.current);
           }, remainingMs);
         }
@@ -7965,7 +11806,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const isStrongVerticalScroll =
           Math.abs(dy) >= VOICE_HOLD_SCROLL_ABORT_PX
           && Math.abs(dy) > Math.abs(dx) * 1.5;
-        resetVoiceHoldInteractionState();
+        if (tx) releaseVoiceHoldInteraction(true);
+        else resetVoiceHoldInteractionState();
         if (!isStrongVerticalScroll) {
           fallbackToComposerClick(ptr.pointerType);
         } else {
@@ -7990,6 +11832,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activateComposerVoiceHold,
     fallbackToComposerClick,
     finalizeVoiceHold,
+    releaseVoiceHoldInteraction,
     resetVoiceHoldInteractionState,
     updateVoiceHoldZoneFromDx,
   ]);
@@ -8001,7 +11844,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ptr = voiceHoldPointerRef.current;
     const tx = voiceHoldTxRef.current;
     if (ptr && event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    if (!ptr && !tx) {
+    if (!ptr && (!tx || tx.pointerReleased)) {
       const pendingEndFocus = pendingMobileInitialEndFocusRef.current;
       if (
         pendingEndFocus
@@ -8019,22 +11862,65 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceHoldPointerRef.current = null;
     setComposerVoicePending(false);
 
-    if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null || !tx) {
-      clearVoiceHoldTimers();
+    if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null
+      || !tx || ptr?.waitingForDrain) {
+      const wasWaitingConfirmedHold = Boolean(ptr?.waitingForDrain);
+      clearVoiceHoldTimers(tx?.drainPromise != null);
       clearComposerVoiceWindowListeners();
+      if (wasWaitingConfirmedHold) {
+        if (!cancelled && mountedRef.current && !inputDisabledRef.current && !voiceOpenRef.current) {
+          setVoiceHoldError('Previous voice input is still finishing');
+          fallbackToComposerClick(resolvedPointerType);
+        } else if (cancelled) {
+          didPrimeVoiceGestureRef.current = false;
+          clearDeferredPrimeCancel();
+          cancelVoiceInputGesturePrime();
+          clearComposerVoiceTouchLock(
+            divRef.current,
+            inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
+          );
+          armPostVoiceHoldClickSuppression(false);
+        }
+        return;
+      }
       // Any short release or pending pointercancel before active recording focuses typing immediately,
       // then cleans up any primed gesture after focus is in place.
-      fallbackToComposerClick(resolvedPointerType);
+      // Resolve caret on pre-focus layout right before focusComposerForTyping triggers focusin shift.
+      const el = divRef.current;
+      const tapState = composerTapStateRef.current;
+      const tapX = event.clientX ?? ptr?.startX ?? 0;
+      const tapY = event.clientY ?? ptr?.startY ?? 0;
+      const preFocusCaret = !cancelled
+        && !tapState?.moved
+        && el
+        && document.activeElement !== el
+        && !imeComposingRef.current
+        && (el.textContent?.length ?? 0) > 0
+        && !(tapX === 0 && tapY === 0)
+        ? (tapState?.preFocusCaret ?? resolveContentEditableCaretAtPoint(el, tapX, tapY) ?? null)
+        : null;
+      const tapCoords = !cancelled
+        ? { x: tapX, y: tapY, preFocusCaret }
+        : null;
+      fallbackToComposerClick(resolvedPointerType, tapCoords, { triggerAutoDictate: !cancelled && !tapState?.moved });
       return;
     }
 
     clearComposerVoiceWindowListeners();
     if (tx.settled || tx.drainPromise !== null) {
+      tx.pointerReleased = true;
       if (!tx.didStartRecording && (tx.phase === 'failed' || tx.error !== null)) {
+        armPostVoiceHoldClickSuppression(false);
         fallbackToComposerClick(resolvedPointerType);
+      } else if (!tx.restoredToComposer) {
+        armPostVoiceHoldClickSuppression(true);
+        try { divRef.current?.blur(); } catch { /* ignore */ }
+      } else {
+        armPostVoiceHoldClickSuppression(false);
       }
       return;
     }
+    tx.pointerReleased = true;
     if (tx.awaitingNativePermission) {
       event.preventDefault();
       tx.pointerEndedDuringPermissionPrompt = cancelled ? 'cancel' : 'up';
@@ -8043,22 +11929,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     event.preventDefault();
     if ((cancelled || tx.error !== null) && !tx.didStartRecording) {
+      armPostVoiceHoldClickSuppression(false);
       try { divRef.current?.blur(); } catch { /* ignore */ }
       void finalizeVoiceHold(tx, 'failed');
       return;
     }
-    suppressComposerClickFocusRef.current = true;
-    if (suppressComposerClickTimerRef.current !== null) {
-      clearTimeout(suppressComposerClickTimerRef.current);
+    if (cancelled && tx.zone !== 'cancel') {
+      retireOrphanedVoiceHold();
+      return;
     }
-    suppressComposerClickTimerRef.current = setTimeout(() => {
-      suppressComposerClickTimerRef.current = null;
-      suppressComposerClickFocusRef.current = false;
-    }, 80);
+    armPostVoiceHoldClickSuppression(true);
     try { divRef.current?.blur(); } catch { /* ignore */ }
-    const finalZone: 'send' | 'cancel' | 'edit' = cancelled ? 'cancel' : tx.zone;
-    void finalizeVoiceHold(tx, tx.error !== null ? 'failed' : finalZone);
-  }, [armTouchTapCompatMouseShield, clearComposerVoiceWindowListeners, fallbackToComposerClick, finalizeVoiceHold]);
+    void finalizeVoiceHold(tx, tx.error !== null ? 'failed' : tx.zone);
+  }, [
+    armPostVoiceHoldClickSuppression,
+    armTouchTapCompatMouseShield,
+    clearComposerVoiceWindowListeners,
+    fallbackToComposerClick,
+    finalizeVoiceHold,
+    retireOrphanedVoiceHold,
+  ]);
 
   voicePointerMoveHandlerRef.current = handleComposerVoicePointerMove;
   voicePointerEndHandlerRef.current = handleComposerVoicePointerEnd;
@@ -8099,17 +11989,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         clearTimeout(suppressComposerClickTimerRef.current);
         suppressComposerClickTimerRef.current = null;
       }
-      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-        suppressNextVoiceButtonClickTimerRef.current = null;
-      }
-      suppressNextVoiceButtonClickRef.current = false;
+      clearEmbeddedVoicePress();
       suppressComposerClickFocusRef.current = false;
+      postVoiceHoldClickGuardUntilRef.current = 0;
       disarmTouchTapCompatMouseShield();
       clearVoiceHoldTimers();
       clearComposerVoiceWindowListeners();
       didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
       voiceHoldPointerRef.current = null;
       voiceHoldPendingRef.current = false;
       clearComposerVoiceTouchLock(divRef.current ?? initialEl, inputDisabledRef.current);
@@ -8117,17 +12005,49 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (tx) {
         tx.settled = true;
         tx.phase = 'settled';
+        tx.interruptDrain?.();
         voiceHoldTxRef.current = null;
       }
-      if (voiceHoldActiveRef.current) {
+      if (voiceHoldActiveRef.current || tx) {
         voiceHoldActiveRef.current = false;
         VoiceInput.onAudioLevel(null);
         setVoiceInputModelLoadingHandler(null);
         setVoiceModelLoading(false);
-        void VoiceInput.stopListening({ abort: true });
+        void VoiceInput.stopListening({ abort: true }).catch(() => {});
       }
     };
-  }, [clearComposerVoiceWindowListeners, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
+  }, [clearComposerVoiceWindowListeners, clearDeferredPrimeCancel, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
+
+  useLayoutEffect(() => {
+    if (!inlineVoiceActive && !inlineVoiceExpanded) return;
+    const target = divRef.current;
+    if (!target) return;
+    const scrollForCurrentSegment = (root: HTMLElement) => {
+      const liveSeg = inlineVoiceSegmentRef.current;
+      const currentText = readComposerElementText(root, { preserveEditingLines: true });
+      const atEnd = inlineVoiceActiveRef.current
+        ? liveSeg.suffix.length === 0
+        : liveSeg.caretAfterSegment >= currentText.length;
+      scrollComposerToInlineVoiceTail(
+        root,
+        inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
+        0,
+        atEnd,
+        liveSeg.caretAfterSegment,
+      );
+    };
+    scrollForCurrentSegment(target);
+    if (typeof requestAnimationFrame !== 'function') return;
+    const rafId = requestAnimationFrame(() => {
+      if (!mountedRef.current || !divRef.current) return;
+      scrollForCurrentSegment(divRef.current);
+    });
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [inlineVoiceActive, inlineVoiceExpanded]);
 
   useLayoutEffect(() => {
     if (!voiceHoldHudActive || voiceHoldPhase === 'dropping') return;
@@ -8137,6 +12057,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceHoldHudActive, voiceHoldPhase, voiceHoldText]);
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (imeComposingRef.current && shouldHealImeOnKeyDownEvent(e)) {
+      imeComposingRef.current = false;
+    }
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return;
 
     // When @ picker is open, it owns Enter/Arrow/Escape.
@@ -8224,32 +12147,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // When the inline `^` machine picker is open, it owns Enter/Tab/Arrow/Escape,
     // mirroring the alias picker. Online state never changes selectability.
     if (machinePickerOpen) {
-      const count = visibleMachines.length;
+      const selectableCount = inlineMachineSelectableIndices.length;
       if (handleMachineNavigationKey(e)) return;
       if (machineGroups.length > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault();
         e.stopPropagation();
         const delta = e.key === 'ArrowLeft' ? -1 : 1;
-        setMachineGroup(stepMachineGroupTab(machineAll, activeMachineGroup, delta));
-        setMachineHighlightIdx(0);
+        const nextGroup = stepMachineGroupTab(machineAll, activeMachineGroup, delta);
+        const nextGroupVisibleCount = selectInlineVisibleMachines(nextGroup).length;
+        setMachineGroup(nextGroup);
+        setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setMachinePickerOpen(false);
-        setMachineQuery('');
+        dismissInlineMachinePicker();
         return;
       }
-      if ((e.key === 'Tab' || e.key === 'Enter') && count > 0) {
+      if ((e.key === 'Tab' || e.key === 'Enter') && selectableCount > 0 && inlineMachineSelectableIndices.includes(activeMachineIndex)) {
         e.preventDefault();
         e.stopPropagation();
-        const chosen = visibleMachines[activeMachineIndex];
-        setMachinePickerOpen(false);
-        setMachineQuery('');
         machineJustClosedRef.current = true;
         setTimeout(() => { machineJustClosedRef.current = false; }, 150);
-        if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
+        if (activeMachineIndex < inlinePinnedCount) {
+          const pinnedEntry = inlineMachinePinned.pinned[activeMachineIndex];
+          if (pinnedEntry) activateInlinePinnedEntry(pinnedEntry);
+        } else {
+          const chosen = visibleMachines[activeMachineIndex - inlinePinnedCount]?.machine;
+          setMachinePickerOpen(false);
+          setMachineQuery('');
+          if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
+        }
         return;
       }
     }
@@ -8319,7 +12248,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
 
-    if (e.key === 'Escape' && handleTransportEscapeCancel(e)) {
+    if (e.key === 'Escape' && (handleInlineVoiceEscape(e) || handleTransportEscapeCancel(e))) {
       return;
     }
 
@@ -8416,15 +12345,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   // On mobile, focusing contenteditable can scroll the document body — force it back
   const handleFocus = () => {
+    pendingDesktopVoiceFocusRef.current = false;
+    if (inputDisabledRef.current) {
+      updateComposerFocused(false);
+      return;
+    }
     updateComposerFocused(true);
     if (window.scrollY !== 0) window.scrollTo(0, 0);
     if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
     if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
   };
 
-  const handleBlur = () => {
+  const handleBlur = (event: JSX.TargetedFocusEvent<HTMLDivElement>) => {
     pendingMobileInitialEndFocusRef.current = null;
-    updateComposerFocused(false);
+    composerTapStateRef.current = null;
+    skipZoomCaretOnNextClickRef.current = false;
+    suppressAutoDictateUntilBlurRef.current = false;
+    handleComposerBlur(event.relatedTarget);
     closeQuickSuggestions();
   };
 
@@ -8435,7 +12372,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       fromPersistedStore?: boolean;
       autoRetryEpoch?: string;
       autoRetryCount?: number;
+      preferRelay?: boolean;
     }>,
+    replaceIds: readonly string[] = [],
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
     setBackgroundTransferKeepAliveLabels({
@@ -8444,7 +12383,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
     const uploadKey = composerUploadKey;
     const uploadAttachmentDraftKey = attachmentDraftKey;
-    const uploadSessionName = isShareScopedSession && activeSession?.name ? activeSession.name : undefined;
+    const uploadScope: UploadScope = { userId: getFileRelayUser(), serverId, sessionName: activeSession?.name ?? null };
+    const uploadSessionName = activeSession?.name || undefined;
     const prepared = entries.map((entry) => {
       const now = Date.now();
       const id = createComposerUploadId();
@@ -8458,18 +12398,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         clientUploadId,
         fromPersistedStore: !!entry.fromPersistedStore,
         autoRetryCount: entry.autoRetryCount ?? 0,
+        preferRelay: !!entry.preferRelay,
         item: {
           id,
+          scope: uploadScope,
           name: entry.file.name || 'file',
           progress: 0,
           status: 'uploading' as const,
-          transport: FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
+          phase: 'preparing' as const,
+          transport: entry.preferRelay ? FILE_UPLOAD_TRANSPORT_MODE.RELAY : FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
           totalBytes: entry.file.size,
           startedAt: now,
           lastSampleAt: now,
           lastSampleBytes: 0,
           speedBps: 0,
           updatedAt: now,
+          ...(entry.preferRelay ? { preferRelay: true } : {}),
           ...(entry.autoRetryEpoch ? { lastAutoRetryEpoch: entry.autoRetryEpoch } : {}),
           ...(entry.autoRetryCount ? { autoRetryCount: entry.autoRetryCount } : {}),
         },
@@ -8479,7 +12423,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadRetryFiles.set(entry.item.id, entry.file);
       composerUploadClientIds.set(entry.item.id, entry.clientUploadId);
     }
-    addComposerUploadItems(uploadKey, prepared.map((entry) => entry.item));
+    for (const id of replaceIds) {
+      composerUploadRetryFiles.delete(id);
+      composerUploadClientIds.delete(id);
+    }
+    addComposerUploadItems(uploadKey, prepared.map((entry) => entry.item), replaceIds);
 
     const settledUploadIds: string[] = [];
     // Uploads run concurrently, but composer sequence numbers follow the
@@ -8488,8 +12436,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // subset in `prepared` order before the transient row becomes `done`.
     const completedAttachments = new Map<string, ComposerAttachmentRecord>();
     const uploadedAttachments = await Promise.all(prepared.map(async (entry): Promise<ComposerAttachmentRecord | null> => {
-      const { file: initialFile, clientUploadId, fromPersistedStore, autoRetryCount, item: uploadItem } = entry;
+      const { file: initialFile, clientUploadId, fromPersistedStore, autoRetryCount, preferRelay, item: uploadItem } = entry;
       let effectiveFile = initialFile;
+      let phase: ComposerUploadItem['phase'] = 'preparing';
+      const setPhase = (next: ComposerUploadItem['phase']) => {
+        phase = next;
+        updateComposerUploadItem(uploadKey, uploadItem.id, { phase: next });
+      };
       const attemptStartEpoch = getComposerUploadWakeEpoch();
       const abortController = new AbortController();
       const persistAbortController = new AbortController();
@@ -8498,7 +12451,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadAbortControllers.set(uploadItem.id, abortController);
       try {
         // Stream 4 MiB chunks into IndexedDB (up to 128 MiB total budget) on both
-        // web and native before starting transport so the CONNECTING row survives
+        // web and native before starting transport so the upload survives
         // app-switching, WebView reload, and OS temporary-URI eviction.
         if (!fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
           const persisted = await persistPendingUploadFile({
@@ -8508,6 +12461,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerKey: uploadKey,
             file: initialFile,
             signal: persistAbortController.signal,
+            ...(preferRelay ? { preferRelay: true } : {}),
           }).catch((err) => {
             if (err instanceof Error && (err.name === 'AbortError' || err.name === 'NotReadableError')) {
               throw err;
@@ -8524,10 +12478,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
         }
 
-        if (!connectedRef.current || isUploadEnvironmentSuspended()) {
+        setPhase(undefined);
+        if (
+          !connectedRef.current
+          || isUploadEnvironmentSuspended()
+          || getFileRelayUser() !== uploadScope.userId
+        ) {
           updateComposerUploadItem(uploadKey, uploadItem.id, {
             status: 'uploading',
-            transport: FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
             waitingForConnection: true,
           });
           return null;
@@ -8539,12 +12497,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ...(uploadSessionName ? { sessionName: uploadSessionName } : {}),
           file: effectiveFile,
           clientUploadId,
+          ...(preferRelay ? { preferRelay: true } : {}),
           onProgress: (pct) => {
             updateComposerUploadProgress(uploadKey, uploadItem.id, pct);
           },
           onMode: (transport) => {
             updateComposerUploadTransport(uploadKey, uploadItem.id, transport);
           },
+          onR2Phase: setPhase,
           signal: abortController.signal,
         });
         const daemonPath = typeof result.attachment?.daemonPath === 'string'
@@ -8606,7 +12566,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           settledUploadIds.push(uploadItem.id);
           return null;
         }
-        console.error('[upload] failed:', err);
+        console.error('[upload] failed', { phase: phase ?? 'transport' });
         const body = err instanceof Error ? err.message : String(err);
         let errorMessage: string;
         let retryable = true;
@@ -8670,15 +12630,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadClientIds.delete(id);
     }
     return successfulAttachments.length > 0;
-  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, isShareScopedSession, serverId, t, ws]);
+  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, serverId, t, ws]);
 
-  const uploadAttachmentFiles = useCallback(async (files: readonly File[]): Promise<boolean> => (
-    startComposerUploads(files.map((file) => ({ file })))
+  const uploadAttachmentFiles = useCallback(async (
+    files: readonly File[],
+    options?: { preferRelay?: boolean },
+  ): Promise<boolean> => (
+    startComposerUploads(files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })))
   ), [startComposerUploads]);
+  const uploadAttachmentFilesRef = useRef(uploadAttachmentFiles);
+  uploadAttachmentFilesRef.current = uploadAttachmentFiles;
 
 
   const handleCancelUpload = useCallback((item: ComposerUploadItem) => {
-    if (!window.confirm(t('upload.cancel_confirm', { name: item.name }))) return;
     const clientUploadId = composerUploadClientIds.get(item.id);
     if (clientUploadId) {
       recoveredPendingUploadIds.delete(clientUploadId);
@@ -8694,18 +12658,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadAbortControllers.delete(item.id);
       removeComposerUploadItems(composerUploadKey, [item.id]);
     }
-  }, [composerUploadKey, t]);
+  }, [composerUploadKey]);
 
   const handleRetryUpload = useCallback((item: ComposerUploadItem) => {
     const file = composerUploadRetryFiles.get(item.id);
     if (!file) return;
     const clientUploadId = composerUploadClientIds.get(item.id);
-    composerUploadRetryFiles.delete(item.id);
-    composerUploadClientIds.delete(item.id);
-    removeComposerUploadItems(composerUploadKey, [item.id]);
-    updateComposerUploadSnapshot(composerUploadKey, { error: null });
-    void startComposerUploads([{ file, clientUploadId, fromPersistedStore: true }]);
-  }, [composerUploadKey, startComposerUploads]);
+    void startComposerUploads([{
+      file,
+      clientUploadId,
+      fromPersistedStore: true,
+      ...(item.preferRelay ? { preferRelay: true } : {}),
+    }], [item.id]);
+  }, [startComposerUploads]);
 
   const handleDismissFailedUpload = useCallback((item: ComposerUploadItem) => {
     const clientUploadId = composerUploadClientIds.get(item.id);
@@ -8719,11 +12684,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [composerUploadKey]);
 
   const autoRetryFailedUploads = useCallback((waitingOnly = false) => {
-    if (!connected || isUploadEnvironmentSuspended()) return;
+    if (!connected || ws?.connected === false || isUploadEnvironmentSuspended()) return;
+    const scope: UploadScope = { userId: getFileRelayUser(), serverId: serverId ?? null, sessionName: activeSession?.name ?? null };
     const wakeEpoch = getComposerUploadWakeEpoch();
     const snapshot = getComposerUploadSnapshot(composerUploadKey);
     const candidates = snapshot.uploads.filter((item) => {
-      if (!composerUploadRetryFiles.has(item.id)) return false;
+      if (!matchesUploadScope(item.scope, scope) || !composerUploadRetryFiles.has(item.id)) return false;
       if (item.status === 'uploading' && item.waitingForConnection) return true;
       if (waitingOnly) return false;
       return item.status === 'error'
@@ -8738,29 +12704,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       fromPersistedStore?: boolean;
       autoRetryEpoch?: string;
       autoRetryCount?: number;
+      preferRelay?: boolean;
     }> = [];
-    const removeIds: string[] = [];
+    const replaceIds: string[] = [];
     for (const item of candidates) {
       const file = composerUploadRetryFiles.get(item.id);
       if (!file) continue;
       const clientUploadId = composerUploadClientIds.get(item.id);
-      composerUploadRetryFiles.delete(item.id);
-      composerUploadClientIds.delete(item.id);
-      removeIds.push(item.id);
+      replaceIds.push(item.id);
       entries.push({
         file,
         clientUploadId,
         fromPersistedStore: true,
+        ...(item.preferRelay ? { preferRelay: true } : {}),
         ...(item.status === 'error'
           ? { autoRetryEpoch: wakeEpoch, autoRetryCount: (item.autoRetryCount ?? 0) + 1 }
           : {}),
       });
     }
-    if (entries.length === 0) return;
-    removeComposerUploadItems(composerUploadKey, removeIds);
-    updateComposerUploadSnapshot(composerUploadKey, { error: null });
-    void startComposerUploads(entries);
-  }, [composerUploadKey, connected, startComposerUploads]);
+    void startComposerUploads(entries, replaceIds);
+  }, [activeSession?.name, composerUploadKey, connected, serverId, startComposerUploads, ws]);
 
   const autoRetryFailedUploadsRef = useRef(autoRetryFailedUploads);
   autoRetryFailedUploadsRef.current = autoRetryFailedUploads;
@@ -8777,6 +12740,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!connected) return;
     autoRetryFailedUploadsRef.current(wasConnected);
     const onWake = () => autoRetryFailedUploadsRef.current(false);
+    const unsubscribeNativeResume = subscribeToNativeUploadResume(() => {
+      // The native resume handler may replace a stale WebSocket in this turn.
+      queueMicrotask(() => {
+        if (mountedRef.current) autoRetryFailedUploadsRef.current(true);
+      });
+    });
     const onOnline = () => {
       composerUploadOnlineEpoch += 1;
       autoRetryFailedUploadsRef.current(false);
@@ -8790,6 +12759,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       window.addEventListener('online', onOnline);
     }
     return () => {
+      unsubscribeNativeResume();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onWake);
       }
@@ -8799,7 +12769,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         window.removeEventListener('online', onOnline);
       }
     };
-  }, [composerUploadKey, connected]);
+  }, [composerUploadKey, connected, currentRelayUserId, serverId]);
 
   useEffect(() => {
     if (!serverId || !composerUploadKey || activeSessionIncognito) return;
@@ -8825,6 +12795,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           file,
           clientUploadId: meta.clientUploadId,
           fromPersistedStore: true,
+          ...(meta.preferRelay ? { preferRelay: true } : {}),
         })),
       );
     });
@@ -9012,11 +12983,55 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pending.resolve('rejected');
   }, []);
 
-  const handleFileUpload = useCallback(async (files: FileList | null) => {
+  const handleFileUpload = useCallback(async (
+    files: FileList | null,
+    options?: { preferRelay?: boolean },
+  ) => {
     if (!files || files.length === 0) return;
     closeQuickSuggestions();
-    await uploadAttachmentFiles(Array.from(files));
+    await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
+
+  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop') => {
+    if (!files || files.length === 0 || inputDisabled) return;
+    // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
+    const snapshot = Array.from(files);
+    closeQuickSuggestions();
+    const liveR2Available = isServerR2RelayEnabled();
+    const liveUserId = getFileRelayUser();
+    const liveScope: UploadScope = {
+      userId: liveUserId,
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    const liveDefaultTransport = liveR2Available && serverId
+      ? readServerDefaultUploadTransport(liveUserId, serverId)
+      : null;
+    if (liveR2Available && serverId) {
+      if (liveDefaultTransport === FILE_RELAY_MODE.DIRECT) {
+        void uploadAttachmentFiles(snapshot);
+        return;
+      }
+      if (liveDefaultTransport === FILE_RELAY_MODE.R2) {
+        void uploadAttachmentFiles(snapshot, { preferRelay: true });
+        return;
+      }
+      const prev = pendingUploadChoiceRef.current;
+      const sameScopePrev = prev && matchesUploadScope(prev.scope, liveScope) ? prev : null;
+      if (!sameScopePrev) setRememberUploadDefault(false);
+      const next: PendingUploadChoice = {
+        files: sameScopePrev ? [...sameScopePrev.files, ...snapshot] : snapshot,
+        source,
+        scope: liveScope,
+      };
+      pendingUploadChoiceRef.current = next;
+      setPendingUploadChoice(next);
+      return;
+    }
+    void uploadAttachmentFiles(snapshot);
+  }, [activeSession?.name, closeQuickSuggestions, inputDisabled, serverId, uploadAttachmentFiles]);
+  const requestOrUploadFilesRef = useRef(requestOrUploadFiles);
+  requestOrUploadFilesRef.current = requestOrUploadFiles;
 
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -9037,7 +13052,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         : `${currentText}${currentText.endsWith('\n') || currentText.endsWith(' ') ? '' : '\n'}${sharedText}`;
       quickPhraseInputSuppressRef.current = true;
       closeQuickSuggestions();
-      setComposerElementText(divRef.current, nextText);
+      writeComposerManualText(divRef.current, nextText);
       setHasText(!!nextText.trim());
       publishComposerText(nextText);
       if (draftKey) safeSessionStorageSetItem(draftKey, nextText);
@@ -9096,8 +13111,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     e.stopPropagation();
     setFileDragActive(false);
     if (inputDisabled) return;
-    void handleFileUpload(e.dataTransfer?.files ?? null);
-  }, [handleFileUpload, inputDisabled]);
+    requestOrUploadFiles(e.dataTransfer?.files ?? null, 'drop');
+  }, [inputDisabled, requestOrUploadFiles]);
 
   useEffect(() => {
     const target = fileDropTargetRef?.current;
@@ -9114,67 +13129,229 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [fileDropTargetRef, handleFileDragEnter, handleFileDragLeave, handleFileDragOver, handleFileDrop]);
 
-  // Paste: upload files from clipboard, or insert plain text
-  const handlePaste = (e: Event) => {
-    const ce = e as ClipboardEvent;
-    if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-      interruptInlineVoiceForManualEdit();
+  const syncInlineMachinePicker = (text: string, allowTrigger: boolean) => {
+    const machineTrigger = allowTrigger ? matchInlineMachineTrigger(text) : null;
+    if (machineTrigger !== null) {
+      if (
+        activeInlineMachinePrefixRef.current !== null
+        && stripInlineMachineTrigger(text) !== activeInlineMachinePrefixRef.current
+      ) {
+        invalidateInlineMachineIntent();
+      }
+      setMachineQuery(machineTrigger);
+      setMachineHighlightIdx(0);
+      setMachinePickerOpen(true);
+    } else if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+      dismissInlineMachinePicker();
     }
-    closeQuickSuggestions();
-    const files = ce.clipboardData?.files;
-    if (files && files.length > 0) {
-      e.preventDefault();
-      void handleFileUpload(files);
-      return;
-    }
-    e.preventDefault();
-    const text = ce.clipboardData?.getData('text/plain') ?? '';
-    if (!text) return;
+  };
+
+  const captureComposerPasteOwner = () => ({
+    epoch: composerPasteEpochRef.current,
+    ownerKey: composerPasteOwnerKeyRef.current,
+    userId: getFileRelayUser(),
+    serverId: composerPasteServerIdRef.current,
+    sessionName: composerPasteSessionNameRef.current,
+    draftScope: composerDraftScopeRef.current,
+    incognito: activeSessionIncognitoRef.current,
+  });
+
+  const isCurrentComposerPasteOwner = (captured: ReturnType<typeof captureComposerPasteOwner>): boolean => {
+    if (!mountedRef.current || inputDisabledRef.current) return false;
+    if (composerPasteEpochRef.current !== captured.epoch) return false;
+    if (composerPasteOwnerKeyRef.current !== captured.ownerKey) return false;
+    if (getFileRelayUser() !== captured.userId) return false;
+    if (composerPasteServerIdRef.current !== captured.serverId) return false;
+    if (composerPasteSessionNameRef.current !== captured.sessionName) return false;
+    if (composerDraftScopeRef.current !== captured.draftScope) return false;
+    if (activeSessionIncognitoRef.current !== captured.incognito) return false;
+    return true;
+  };
+
+  const insertPastedText = (
+    rawText: string,
+    options?: { requireFocusedForExecCommand?: boolean },
+  ) => {
+    if (!rawText) return;
+    const text = convertRemoteDesktopCitationsToComposerReferences(rawText);
     if (text.length > INLINE_PASTE_TEXT_CHAR_LIMIT && !isShellLike) {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
       if (!serverId) {
         showSendWarning(t('upload.long_text_requires_attachment'));
         return;
       }
+      const pasteOwner = captureComposerPasteOwner();
       const fileName = buildPastedTextFileName();
       const textFile = new File([text], fileName, { type: 'text/plain' });
       void (async () => {
-        const uploaded = await uploadAttachmentFiles([textFile]);
-        if (uploaded) {
-          showSendWarning(t('upload.long_text_attached', { name: fileName }));
-          focusComposerForTyping();
+        const uploaded = await uploadAttachmentFilesRef.current([textFile]);
+        if (uploaded && isCurrentComposerPasteOwner(pasteOwner)) {
+          showSendWarningRef.current(tRef.current('upload.long_text_attached', { name: fileName }));
+          focusComposerForTypingRef.current();
         }
       })();
       return;
     }
-    // `execCommand('insertText')` fires a native `input` event; flag it so the
-    // inline `;` alias and `^` machine triggers are skipped for this paste-driven
-    // input (paste must never open either picker).
+    // `execCommand('insertText')` fires a native `input` event; flag it so
+    // paste never opens the inline `;` alias picker or a closed `^` machine
+    // picker. Only when `^` is already open outside IME composition and the
+    // pasted text is a single-token machine query fragment do we trim outer
+    // whitespace and allow `^` trigger updates; multi-word/multi-line prose,
+    // converted citations, and embedded `^` text keep raw bytes and dismiss.
+    const wasMachinePickerOpen = machinePickerOpenRef.current;
+    const trimmedPaste = text.trim();
+    const allowMachineTriggerPaste = (
+      wasMachinePickerOpen
+      && !imeComposingRef.current
+      && isInlineMachineQueryPaste(trimmedPaste)
+    );
+    const effectivePasteText = allowMachineTriggerPaste ? trimmedPaste : text;
+    if (!allowMachineTriggerPaste) {
+      dismissInlineMachinePicker();
+      machinePasteSuppressRef.current = true;
+    } else {
+      machinePasteSuppressRef.current = false;
+    }
     aliasPasteSuppressRef.current = true;
-    machinePasteSuppressRef.current = true;
     cloudDocPasteSuppressRef.current = true;
     quickPhraseInputSuppressRef.current = true;
     let inserted = false;
-    try {
-      inserted = document.execCommand('insertText', false, text);
-    } catch {
-      inserted = false;
+    const canExecInsert = !options?.requireFocusedForExecCommand || (!!divRef.current && (
+      document.activeElement === divRef.current
+      || divRef.current.contains(document.activeElement)
+    ));
+    if (canExecInsert) {
+      try {
+        inserted = document.execCommand('insertText', false, effectivePasteText);
+      } catch {
+        inserted = false;
+      }
     }
     if (!inserted && divRef.current) {
       const current = readComposerElementText(divRef.current, { preserveEditingLines: true });
-      const next = current + text;
-      setComposerElementText(divRef.current, next);
+      const next = current + effectivePasteText;
+      writeComposerManualText(divRef.current, next);
+      publishComposerText(next);
       syncHistoryEditOrDraft(
         next,
         getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
       );
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(divRef.current);
+        range.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      } catch { /* jsdom lacks Selection API */ }
+      syncInlineMachinePicker(next, allowMachineTriggerPaste);
     }
-    queueMicrotask(() => { quickPhraseInputSuppressRef.current = false; });
+    queueMicrotask(() => {
+      quickPhraseInputSuppressRef.current = false;
+      aliasPasteSuppressRef.current = false;
+      machinePasteSuppressRef.current = false;
+      cloudDocPasteSuppressRef.current = false;
+    });
     setHasText(!!(divRef.current ? readComposerElementText(divRef.current).trim() : ''));
     if (!inserted) syncMobileComposerMetrics();
   };
+  const insertPastedTextRef = useRef(insertPastedText);
+  insertPastedTextRef.current = insertPastedText;
+
+  // Paste: upload files from clipboard, or insert plain text
+  const handlePaste = (e: Event) => {
+    const ce = e as ClipboardEvent;
+    invalidateInlineVoiceIfPendingEdit();
+    closeQuickSuggestions();
+    const clipboard = ce.clipboardData;
+    const files = clipboard?.files;
+    const plainText = clipboard?.getData('text/plain') ?? '';
+    const chatText = files?.length ? readChatClipboardText(clipboard?.getData('text/html') ?? '', plainText) : null;
+    e.preventDefault();
+    if (files?.length && chatText === null) {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
+      requestOrUploadFiles(files, 'paste');
+      return;
+    }
+    insertPastedText(chatText ?? plainText);
+  };
+
+  const applyClipboardPasteResult = (result: ClipboardContentResult | { ok: false; reason: 'file_too_large' }) => {
+    if (!result.ok) {
+      showSendWarningRef.current(
+        tRef.current(
+          result.reason === 'file_too_large'
+            ? 'upload.file_too_large'
+            : result.reason === 'empty'
+              ? 'session.paste_empty'
+              : 'session.paste_unavailable',
+          result.reason === 'file_too_large' ? { max: 50 } : undefined,
+        ),
+      );
+      return;
+    }
+    if (result.kind === 'files') {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
+      requestOrUploadFilesRef.current(result.files, 'paste');
+      return;
+    }
+    insertPastedTextRef.current(result.text, { requireFocusedForExecCommand: true });
+  };
+
+  const handleMobilePasteClick = async () => {
+    if (inputDisabledRef.current || !mountedRef.current) return;
+    const capturedOwner = captureComposerPasteOwner();
+    const pasteSeq = ++mobilePasteSeqRef.current;
+    nativePasteSeqRef.current += 1;
+    syncedPasteSnapshotRef.current = null;
+    invalidateInlineVoiceIfPendingEdit();
+    closeQuickSuggestions();
+    const result = await readClipboardContent();
+    if (mobilePasteSeqRef.current !== pasteSeq) return;
+    if (!isCurrentComposerPasteOwner(capturedOwner)) return;
+    applyClipboardPasteResult(result);
+    schedulePasteOverlaySyncRef.current?.();
+  };
+
+  const handleNativePasteEventRef = useRef<(event: ParsedNativePasteEvent) => void>(() => {});
+  handleNativePasteEventRef.current = (event: ParsedNativePasteEvent) => {
+    if (event.ownerId !== pasteOverlayOwnerIdRef.current) return;
+    if (inputDisabledRef.current || !mountedRef.current) return;
+    const snap = syncedPasteSnapshotRef.current;
+    if (!snap) return;
+    if (event.scopeEpoch !== snap.scopeEpoch || event.pasteSeq !== snap.pasteSeq) return;
+    if (snap.scopeEpoch !== composerPasteEpochRef.current) return;
+    if (nativePasteSeqRef.current !== snap.pasteSeq) return;
+    if (!isCurrentComposerPasteOwner(snap.owner)) return;
+
+    mobilePasteSeqRef.current += 1;
+    nativePasteSeqRef.current += 1;
+    syncedPasteSnapshotRef.current = null;
+    invalidateInlineVoiceIfPendingEdit();
+    closeQuickSuggestions();
+    if (event.kind === 'files') {
+      applyClipboardPasteResult({ ok: true, kind: 'files', files: event.files });
+    } else if (event.kind === 'text') {
+      applyClipboardPasteResult({ ok: true, kind: 'text', text: event.text });
+    } else {
+      const reason = event.error === 'file_too_large'
+        ? 'file_too_large'
+        : event.error === 'read_failed'
+          ? 'unavailable'
+          : 'empty';
+      applyClipboardPasteResult({ ok: false, reason });
+    }
+    schedulePasteOverlaySyncRef.current?.();
+  };
 
   const handleShortcut = (data: string) => {
-    if (!ws || !activeSession) return;
+    if (!ws || !activeSession || inputDisabled) return;
     ws.sendInput(activeSession.name, data);
     onAfterAction?.();
   };
@@ -9214,29 +13391,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Main session
     if (isStop) {
       if (stopBlockedByPinned) {
-        try { window.alert(t('session.unpin_to_stop')); } catch { /* ignore */ }
+        onErrorToast?.(t('session.unpin_to_stop'));
         setMenuOpen(false); resetConfirm(); onAfterAction?.();
         return;
       }
-      // Main session stop: 3-level (warn → danger → dialog)
+      // Main session stop: 3-click inline escalation (warn → danger → execute)
       if (confirm !== action) { startConfirm(action, 1); return; }
       if (confirmLevel < 2) { startConfirm(action, 2); return; }
-      if (!window.confirm(t('session.confirm_stop_dialog'))) { resetConfirm(); return; }
       onStopProject
         ? onStopProject(activeSession.project)
         : ws.sendSessionCommand('stop', { project: activeSession.project });
       requestActiveTimelineRefreshAfterUserAction();
     } else {
-      // Main session restart/new: 1-click confirmation
+      // Main session restart/new: 2-click inline confirmation
       if (confirm !== action) { startConfirm(action, 1); return; }
-      if (!window.confirm(action === 'restart' ? t('session.confirm_restart_dialog') : t('session.confirm_new_dialog'))) { resetConfirm(); return; }
       ws.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
     }
     setMenuOpen(false); resetConfirm(); onAfterAction?.();
   };
 
   const dispatchModelSwitch = (nextModel: string): boolean => {
-    if (!ws || !activeSession) return false;
+    if (!ws || !activeSession || effectiveModelSwitchDisabled) return false;
     dispatchSessionModelSwitch({
       sendMessage: (text) => sendSessionMessage(text),
       setSubSessionModel: (sessionName, modelId, cwd) => ws.subSessionSetModel(sessionName, modelId, cwd),
@@ -9304,6 +13479,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   };
 
   const isMobileLayout = typeof window !== 'undefined' && window.innerWidth <= 640;
+  const isAndroid = isAndroidDevice();
+  isAndroidRef.current = isAndroid;
   const mobileLayoutRef = useRef(isMobileLayout);
   mobileLayoutRef.current = isMobileLayout;
   const isTouchMobileDevice = isMobileDevice();
@@ -9313,14 +13490,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncResponsiveLayout = () => {
-      const nextCompact = window.innerWidth <= 640;
+      const currentWidth = window.innerWidth;
+      const nextCompact = currentWidth <= 640;
       const nextTouchMobile = isMobileDevice();
+      const root = divRef.current;
+      const currentComposerWidth = root && (root.childNodes.length > 0 || (mobileComposerStyleRef.current?.verticalPadding ?? 0) === 0)
+        ? root.clientWidth
+        : responsiveComposerWidthRef.current;
+      const widthChanged = currentWidth !== responsiveMetricsWidthRef.current
+        || currentComposerWidth !== responsiveComposerWidthRef.current;
+      responsiveMetricsWidthRef.current = currentWidth;
+      responsiveComposerWidthRef.current = currentComposerWidth;
       if (nextCompact !== mobileLayoutRef.current || nextTouchMobile !== touchMobileDeviceRef.current) {
         mobileLayoutRef.current = nextCompact;
         touchMobileDeviceRef.current = nextTouchMobile;
         setResponsiveLayoutTick((tick) => tick + 1);
       }
-      if (nextCompact) syncMobileComposerMetrics();
+      if (nextCompact && widthChanged) syncMobileComposerMetrics();
     };
     return subscribeDeviceLayoutChange(syncResponsiveLayout, { includeResize: true });
   }, [syncMobileComposerMetrics]);
@@ -9386,7 +13572,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     window.addEventListener('focus', onWindowFocus);
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
-  const showEmbeddedVoiceButton = isMobileLayout && VoiceInput.isAvailable() && (inlineDesktopVoice || !hasText);
+  const voiceAvailable = VoiceInput.isAvailable();
+  const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
+  useEffect(() => {
+    if (inputDisabled || !showEmbeddedVoiceButton) {
+      clearEmbeddedVoicePress();
+    }
+  }, [clearEmbeddedVoicePress, inputDisabled, showEmbeddedVoiceButton]);
+  const hasSendContent = hasText || attachments.length > 0 || !!pendingDelegateTarget;
+  hasAttachmentOrDelegateRef.current = attachments.length > 0 || !!pendingDelegateTarget;
+  const showEmbeddedPasteButton = isMobileLayout;
+  const showEmbeddedMobileSendButton = isMobileLayout && hasSendContent;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -9395,7 +13591,578 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const showEmbeddedAttachmentButton = isMobileLayout
     && !!serverId
     && !showMobileStackedAttachmentButton;
-  const embeddedComposerActionCount = Number(showEmbeddedVoiceButton) + Number(showEmbeddedAttachmentButton);
+  const uploadActionLayout = 'split';
+  const showEmbeddedSplitUpload = showEmbeddedAttachmentButton && uploadActionLayout === 'split' && r2RelayAvailable;
+  const embeddedAttachmentColumnCount = showEmbeddedAttachmentButton
+    ? (showEmbeddedSplitUpload && !(mobileComposerMultiline && !mobileComposerExpanded) ? 2 : 1)
+    : 0;
+  const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
+    + Number(showEmbeddedPasteButton)
+    + embeddedAttachmentColumnCount
+    + Number(showEmbeddedMobileSendButton);
+  const uploadDisabled = inputDisabled || uploading;
+  const activePendingUploadChoice = (
+    pendingUploadChoice
+    && r2RelayAvailable
+    && !inputDisabled
+    && !!serverId
+    && matchesUploadScope(pendingUploadChoice.scope, currentUploadChoiceScope)
+  )
+    ? pendingUploadChoice
+    : null;
+  const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
+  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
+
+  useEffect(() => {
+    if (!isNativeIosRuntime() || !showEmbeddedPasteButton) {
+      setNativePasteOverlaySupported(false);
+      return;
+    }
+    let cancelled = false;
+    void isIosNativePasteControlSupported().then((supported) => {
+      if (!cancelled) setNativePasteOverlaySupported(supported);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showEmbeddedPasteButton]);
+
+  useEffect(() => {
+    if (!nativePasteOverlaySupported || !showEmbeddedPasteButton) {
+      setNativePasteListenerReady(false);
+      setNativePasteOverlayActiveSafe(false);
+      return;
+    }
+    const ownerId = pasteOverlayOwnerIdRef.current;
+    const { readyPromise, unregister } = registerIosPasteConsumer(ownerId, {
+      onPaste: (event) => handleNativePasteEventRef.current(event),
+      onOwnerChange: (confirmedOwnerId, meta) => {
+        setNativePasteOverlayActiveSafe(confirmedOwnerId === ownerId);
+        if (confirmedOwnerId === null && meta?.releasedOwnerId && meta.releasedOwnerId !== ownerId) {
+          schedulePasteOverlaySyncRef.current?.();
+        }
+      },
+    });
+    let cancelled = false;
+    void readyPromise.then((ready) => {
+      if (!cancelled) setNativePasteListenerReady(ready);
+    });
+    return () => {
+      cancelled = true;
+      setNativePasteListenerReady(false);
+      setNativePasteOverlayActiveSafe(false);
+      unregister();
+    };
+  }, [nativePasteOverlaySupported, setNativePasteOverlayActiveSafe, showEmbeddedPasteButton]);
+
+  const pasteOverlayBlocked = !nativePasteOverlaySupported
+    || !nativePasteListenerReady
+    || !showEmbeddedPasteButton
+    || inputDisabled
+    || overlayOpen
+    || activePendingUploadChoice !== null
+    || fileDragActive;
+
+  useEffect(() => {
+    const ownerId = pasteOverlayOwnerIdRef.current;
+    if (pasteOverlayBlocked) {
+      schedulePasteOverlaySyncRef.current = null;
+      nativePasteSeqRef.current += 1;
+      syncedPasteSnapshotRef.current = null;
+      setNativePasteOverlayActiveSafe(false);
+      void hideIosPasteOverlay(ownerId);
+      return;
+    }
+
+    let rafId: number | null = null;
+    let pendingIntent: NativePasteSyncIntent | null = null;
+    const hideNow = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingIntent = null;
+      nativePasteSeqRef.current += 1;
+      syncedPasteSnapshotRef.current = null;
+      setNativePasteOverlayActiveSafe(false);
+      void hideIosPasteOverlay(ownerId);
+    };
+
+    const runSync = () => {
+      const intent: NativePasteSyncIntent = pendingIntent ?? 'refresh';
+      rafId = null;
+      pendingIntent = null;
+      const btn = embeddedPasteButtonRef.current;
+      if (!btn || !mountedRef.current || inputDisabledRef.current) {
+        hideNow();
+        return;
+      }
+      const check = isElementTopmostForPasteOverlay(btn);
+      if (!check.visible || !check.rect) {
+        hideNow();
+        return;
+      }
+      if (!canSyncIosPasteOverlay(ownerId, intent)) {
+        return;
+      }
+      const colors = resolveOpaqueButtonColors(btn);
+      const scopeEpoch = composerPasteEpochRef.current;
+      const pasteSeq = nativePasteSeqRef.current;
+      syncedPasteSnapshotRef.current = {
+        owner: captureComposerPasteOwner(),
+        scopeEpoch,
+        pasteSeq,
+      };
+      void syncIosPasteOverlay({
+        ownerId,
+        scopeEpoch,
+        pasteSeq,
+        visible: true,
+        x: check.rect.left,
+        y: check.rect.top,
+        width: check.rect.width,
+        height: check.rect.height,
+        cornerRadius: colors.cornerRadius,
+        backgroundColor: colors.backgroundColor,
+        foregroundColor: colors.foregroundColor,
+        disabled: inputDisabledRef.current,
+        intent,
+      });
+    };
+
+    const scheduleSync = (intent: NativePasteSyncIntent = 'refresh') => {
+      if (intent === 'claim' || pendingIntent === null) {
+        pendingIntent = intent;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(runSync);
+    };
+    const scheduleRefreshSync = () => scheduleSync('refresh');
+    const scheduleClaimSync = () => scheduleSync('claim');
+    schedulePasteOverlaySyncRef.current = scheduleRefreshSync;
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') hideNow();
+      else scheduleRefreshSync();
+    };
+
+    if (lastClaimedPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
+      lastClaimedPasteOwnerKeyRef.current = composerPasteOwnerKey;
+      scheduleClaimSync();
+    } else {
+      scheduleRefreshSync();
+    }
+
+    const resizeObs = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => scheduleRefreshSync())
+      : null;
+    if (resizeObs) {
+      if (embeddedPasteButtonRef.current) resizeObs.observe(embeddedPasteButtonRef.current);
+      if (divRef.current) resizeObs.observe(divRef.current);
+    }
+
+    const mutationObs = typeof MutationObserver === 'function' && document.body
+      ? new MutationObserver((records) => {
+          const inputEl = divRef.current;
+          for (const rec of records) {
+            const target = rec.target;
+            if (inputEl && inputEl.contains(target)) continue;
+            if (target instanceof Element && target.closest('[data-testid="composer-paste-btn"]')) continue;
+            scheduleRefreshSync();
+            return;
+          }
+        })
+      : null;
+    mutationObs?.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal'],
+    });
+
+    const inputEl = divRef.current;
+    inputEl?.addEventListener('focusin', scheduleClaimSync);
+    window.addEventListener('resize', scheduleRefreshSync);
+    window.addEventListener('scroll', scheduleRefreshSync, true);
+    window.addEventListener('focus', scheduleRefreshSync);
+    window.addEventListener('blur', hideNow);
+    window.addEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
+    window.addEventListener('imcodes:native-host', scheduleRefreshSync);
+    window.addEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('transitionend', scheduleRefreshSync, true);
+    document.addEventListener('animationend', scheduleRefreshSync, true);
+    window.visualViewport?.addEventListener('resize', scheduleRefreshSync);
+    window.visualViewport?.addEventListener('scroll', scheduleRefreshSync);
+
+    return () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingIntent = null;
+      schedulePasteOverlaySyncRef.current = null;
+      resizeObs?.disconnect();
+      mutationObs?.disconnect();
+      inputEl?.removeEventListener('focusin', scheduleClaimSync);
+      window.removeEventListener('resize', scheduleRefreshSync);
+      window.removeEventListener('scroll', scheduleRefreshSync, true);
+      window.removeEventListener('focus', scheduleRefreshSync);
+      window.removeEventListener('blur', hideNow);
+      window.removeEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
+      window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
+      window.removeEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('transitionend', scheduleRefreshSync, true);
+      document.removeEventListener('animationend', scheduleRefreshSync, true);
+      window.visualViewport?.removeEventListener('resize', scheduleRefreshSync);
+      window.visualViewport?.removeEventListener('scroll', scheduleRefreshSync);
+      nativePasteSeqRef.current += 1;
+      syncedPasteSnapshotRef.current = null;
+      setNativePasteOverlayActiveSafe(false);
+      void hideIosPasteOverlay(ownerId);
+    };
+  }, [
+    composerPasteOwnerKey,
+    pasteOverlayBlocked,
+    setNativePasteOverlayActiveSafe,
+  ]);
+
+  useEffect(() => {
+    if (!pasteOverlayBlocked) {
+      schedulePasteOverlaySyncRef.current?.();
+    }
+  }, [
+    embeddedAttachmentColumnCount,
+    hasSendContent,
+    mobileComposerExpanded,
+    mobileComposerMultiline,
+    pasteOverlayBlocked,
+    showEmbeddedVoiceButton,
+  ]);
+  const clearPendingUploadChoice = useCallback(() => {
+    pendingUploadChoiceRef.current = null;
+    setPendingUploadChoice(null);
+    setRememberUploadDefault(false);
+  }, []);
+  const handleCancelUploadChoice = useCallback(() => {
+    if (!pendingUploadChoiceRef.current) return;
+    clearPendingUploadChoice();
+    focusComposerForTyping();
+  }, [clearPendingUploadChoice, focusComposerForTyping]);
+  const handleConfirmUploadChoice = useCallback((preferRelay: boolean) => {
+    const choice = pendingUploadChoiceRef.current;
+    if (!choice) return;
+    const shouldRemember = rememberUploadDefault;
+    const liveR2Available = isServerR2RelayEnabled();
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    if (
+      !liveR2Available
+      || inputDisabled
+      || !liveScope.serverId
+      || !matchesUploadScope(choice.scope, liveScope)
+    ) {
+      clearPendingUploadChoice();
+      focusComposerForTyping();
+      return;
+    }
+    if (shouldRemember) {
+      saveServerDefaultUploadTransport(
+        choice.scope.userId,
+        choice.scope.serverId,
+        preferRelay ? FILE_RELAY_MODE.R2 : FILE_RELAY_MODE.DIRECT,
+      );
+    }
+    void uploadAttachmentFiles(choice.files, preferRelay ? { preferRelay: true } : undefined);
+    clearPendingUploadChoice();
+    focusComposerForTyping();
+  }, [activeSession?.name, clearPendingUploadChoice, focusComposerForTyping, inputDisabled, rememberUploadDefault, serverId, uploadAttachmentFiles]);
+  const openUploadMenu = useCallback(() => {
+    const liveUserId = getFileRelayUser();
+    if (!isServerR2RelayEnabled() || !serverId || uploadDisabled) return;
+    const nextScope: UploadMenuScope = {
+      userId: liveUserId,
+      serverId,
+      sessionName: activeSession?.name ?? null,
+      androidMediaTransport: null,
+    };
+    uploadMenuScopeRef.current = nextScope;
+    setUploadMenuScope(nextScope);
+  }, [activeSession?.name, serverId, uploadDisabled]);
+  const closeUploadMenu = useCallback(() => {
+    uploadMenuScopeRef.current = null;
+    setUploadMenuScope(null);
+  }, []);
+  const toggleUploadMenu = useCallback(() => {
+    const cur = uploadMenuScopeRef.current;
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    if (cur && matchesUploadScope(cur, liveScope)) {
+      closeUploadMenu();
+    } else {
+      openUploadMenu();
+    }
+  }, [activeSession?.name, closeUploadMenu, openUploadMenu, serverId]);
+  const toggleAndroidMediaMenu = useCallback((transport: FileRelayMode) => {
+    if (!isAndroidRef.current || !serverId || uploadDisabled) return;
+    if (transport === FILE_RELAY_MODE.R2 && !isServerR2RelayEnabled()) return;
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId,
+      sessionName: activeSession?.name ?? null,
+    };
+    const cur = uploadMenuScopeRef.current;
+    if (cur && matchesUploadScope(cur, liveScope) && cur.androidMediaTransport === transport) {
+      closeUploadMenu();
+      return;
+    }
+    const nextScope: UploadMenuScope = {
+      ...liveScope,
+      androidMediaTransport: transport,
+    };
+    uploadMenuScopeRef.current = nextScope;
+    setUploadMenuScope(nextScope);
+  }, [activeSession?.name, closeUploadMenu, serverId, uploadDisabled]);
+  const uploadMenuOpen = (
+    uploadMenuScope !== null
+    && (r2RelayAvailable || (isAndroid && uploadMenuScope.androidMediaTransport === FILE_RELAY_MODE.DIRECT))
+    && !uploadDisabled
+    && !!serverId
+    && matchesUploadScope(uploadMenuScope, currentUploadChoiceScope)
+  );
+  const handleClearDefaultUploadTransport = useCallback((
+    expectedUserId: string | null,
+    expectedServerId: string | null,
+  ) => {
+    const liveUserId = getFileRelayUser();
+    const liveServerId = serverId ?? null;
+    const liveSessionName = activeSession?.name ?? null;
+    const liveMenuScope = uploadMenuScopeRef.current;
+    if (
+      !isServerR2RelayEnabled()
+      || !expectedUserId
+      || !expectedServerId
+      || expectedUserId !== liveUserId
+      || expectedServerId !== liveServerId
+      || !liveMenuScope
+      || liveMenuScope.userId !== expectedUserId
+      || liveMenuScope.serverId !== expectedServerId
+      || liveMenuScope.sessionName !== liveSessionName
+    ) {
+      closeUploadMenu();
+      return;
+    }
+    saveServerDefaultUploadTransport(expectedUserId, expectedServerId, null);
+  }, [activeSession?.name, closeUploadMenu, serverId]);
+  const resolveLiveDefaultUploadTransport = useCallback((): FileRelayMode | null => (
+    isServerR2RelayEnabled() && serverId ? getCurrentServerDefaultUploadTransport(serverId) : null
+  ), [serverId]);
+  useLayoutEffect(() => {
+    closeUploadMenu();
+    clearPendingUploadChoice();
+    pendingAndroidPickerRequestsRef.current = {};
+  }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
+  useEffect(() => {
+    if (!uploadMenuScope) return;
+    if (
+      uploadDisabled
+      || !serverId
+      || (!r2RelayAvailable && (!isAndroid || uploadMenuScope.androidMediaTransport !== FILE_RELAY_MODE.DIRECT))
+      || (!uploadMenuScope.androidMediaTransport && !effectiveDefaultUploadTransport)
+    ) {
+      closeUploadMenu();
+    }
+  }, [r2RelayAvailable, isAndroid, uploadDisabled, serverId, uploadMenuScope, effectiveDefaultUploadTransport, closeUploadMenu]);
+  useEffect(() => {
+    if (!r2RelayAvailable || inputDisabled || !serverId) {
+      clearPendingUploadChoice();
+      if (inputDisabled || !serverId) {
+        pendingAndroidPickerRequestsRef.current = {};
+      } else if (!r2RelayAvailable) {
+        for (const [kind, req] of Object.entries(pendingAndroidPickerRequestsRef.current) as Array<
+          [AndroidPickerInputKind, PendingAndroidPickerRequest | undefined]
+        >) {
+          if (req?.mode === FILE_RELAY_MODE.R2) {
+            delete pendingAndroidPickerRequestsRef.current[kind];
+          }
+        }
+      }
+    }
+  }, [r2RelayAvailable, inputDisabled, serverId, clearPendingUploadChoice]);
+  useLayoutEffect(() => {
+    const isOpen = !!activePendingUploadChoice;
+    if (isOpen && !wasUploadChoiceOpenRef.current) {
+      uploadChoiceDirectBtnRef.current?.focus();
+    }
+    wasUploadChoiceOpenRef.current = isOpen;
+    if (!isOpen) return;
+    const handleUploadChoiceEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCancelUploadChoice();
+      }
+    };
+    document.addEventListener('keydown', handleUploadChoiceEscape, true);
+    return () => {
+      document.removeEventListener('keydown', handleUploadChoiceEscape, true);
+    };
+  }, [activePendingUploadChoice, handleCancelUploadChoice]);
+  useLayoutEffect(() => {
+    if (!uploadMenuOpen) return;
+    const handlePointerOutside = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && uploadMenuRef.current?.contains(target)) return;
+      closeUploadMenu();
+    };
+    const handleKeyDownEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeUploadMenu();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerOutside, true);
+    document.addEventListener('mousedown', handlePointerOutside, true);
+    document.addEventListener('keydown', handleKeyDownEscape, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerOutside, true);
+      document.removeEventListener('mousedown', handlePointerOutside, true);
+      document.removeEventListener('keydown', handleKeyDownEscape, true);
+    };
+  }, [uploadMenuOpen, closeUploadMenu]);
+  const launchAndroidPicker = (
+    inputKind: AndroidPickerInputKind,
+    transport: FileRelayMode,
+    inputEl: HTMLInputElement | null,
+  ) => {
+    closeUploadMenu();
+    if (inputDisabled || !serverId || !inputEl) return;
+    if (transport === FILE_RELAY_MODE.R2 && !isServerR2RelayEnabled()) return;
+    const generation = ++androidPickerGenerationRef.current;
+    // Only one OS picker modal belongs to the latest explicit user trigger; replace any
+    // older unfulfilled request so stale callbacks across inputs can never hijack uploads.
+    pendingAndroidPickerRequestsRef.current = {
+      [inputKind]: {
+        generation,
+        inputKind,
+        scope: {
+          userId: getFileRelayUser(),
+          serverId,
+          sessionName: activeSession?.name ?? null,
+        },
+        mode: transport,
+      },
+    };
+    inputEl.click();
+  };
+  const triggerDirectFileUpload = () => {
+    closeUploadMenu();
+    fileInputRef.current?.click();
+  };
+  const triggerAndroidFileUpload = () => {
+    launchAndroidPicker('android_files', FILE_RELAY_MODE.DIRECT, androidFileInputRef.current);
+  };
+  const triggerRelayFileUpload = () => {
+    if (isAndroidRef.current) {
+      launchAndroidPicker('relay_files', FILE_RELAY_MODE.R2, relayFileInputRef.current);
+      return;
+    }
+    closeUploadMenu();
+    relayFileInputRef.current?.click();
+  };
+  const triggerCameraUpload = (transport?: FileRelayMode) => {
+    launchAndroidPicker('camera', transport ?? FILE_RELAY_MODE.DIRECT, cameraInputRef.current);
+  };
+  const triggerGalleryUpload = (transport?: FileRelayMode) => {
+    launchAndroidPicker('gallery', transport ?? FILE_RELAY_MODE.DIRECT, galleryInputRef.current);
+  };
+  const handleDirectUploadInputChange = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    void handleFileUpload(input.files);
+    input.value = '';
+  };
+  const handleAndroidPickerInputChange = (inputKind: AndroidPickerInputKind, e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const pending = pendingAndroidPickerRequestsRef.current[inputKind];
+    delete pendingAndroidPickerRequestsRef.current[inputKind];
+    const files = input.files;
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    if (
+      !pending
+      || pending.inputKind !== inputKind
+      || inputDisabled
+      || !liveScope.serverId
+      || !matchesUploadScope(pending.scope, liveScope)
+    ) {
+      input.value = '';
+      return;
+    }
+    if (pending.mode === FILE_RELAY_MODE.R2) {
+      if (isServerR2RelayEnabled()) {
+        void handleFileUpload(files, { preferRelay: true });
+      }
+      input.value = '';
+      return;
+    }
+    if (pending.mode === FILE_RELAY_MODE.DIRECT) {
+      void handleFileUpload(files);
+      input.value = '';
+      return;
+    }
+    input.value = '';
+  };
+  const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
+    ? t('r2_relay.upload_btn')
+    : effectiveDefaultUploadTransport === FILE_RELAY_MODE.DIRECT
+      ? t('upload.choice_direct_btn')
+      : null;
+  const sharedUploadActionProps = {
+    r2RelayAvailable,
+    uploadMenuOpen,
+    androidMediaTransport: uploadMenuScope?.androidMediaTransport ?? null,
+    onToggleMenu: toggleUploadMenu,
+    onToggleAndroidMediaMenu: isAndroid ? toggleAndroidMediaMenu : undefined,
+    onOpenMenu: openUploadMenu,
+    onDirectUpload: isAndroid ? triggerAndroidFileUpload : triggerDirectFileUpload,
+    onRelayUpload: triggerRelayFileUpload,
+    onTakePhoto: triggerCameraUpload,
+    onPhotoLibrary: triggerGalleryUpload,
+    showMediaActions: isAndroid,
+    takePhotoLabel: t('upload.take_photo'),
+    photoLibraryLabel: t('upload.photo_library'),
+    chooseFilesLabel: t('upload.upload_file'),
+    defaultTransport: effectiveDefaultUploadTransport,
+    resolveDefaultTransport: resolveLiveDefaultUploadTransport,
+    onClearDefaultTransport: () => handleClearDefaultUploadTransport(currentRelayUserId, serverId ?? null),
+    defaultCheckedLabel: defaultUploadModeLabel
+      ? t('upload.default_active_menu', { mode: defaultUploadModeLabel })
+      : undefined,
+    buttonTitle: defaultUploadModeLabel
+      ? t('upload.upload_menu_with_default', { mode: defaultUploadModeLabel })
+      : undefined,
+    menuRef: uploadMenuRef,
+    scope: currentUploadChoiceScope,
+    disabled: uploadDisabled,
+    uploading,
+    uploadingText: t('upload.uploading'),
+    directLabel: t(r2RelayAvailable ? 'upload.choice_direct_btn' : 'upload.upload_file'),
+    relayLabel: t('r2_relay.upload_btn'),
+    menuLabel: r2RelayAvailable ? t('upload.upload_menu') : t('upload.upload_file'),
+    preferAlignRight: isMobileLayout || isAndroid,
+  };
+  const showDeliveryModeToggle = isTransport && !nonDeveloperMode;
   const deliveryModeLabel = directAppendMode
     ? t('session.delivery_mode_append')
     : t('session.delivery_mode_queue');
@@ -9412,8 +14179,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
     if (isMobileLayout) showDeliveryModeNotice(append);
   };
-  const showOpenSpecControl = !workflowControlsHidden && !!openSpecChangesPath && !isShellLike;
-  const showCompactMetaControls = !!(showOpenSpecControl || isClaudeCode || isCodex || isQwen || supportsThinking || !isShellLike);
+  const showOpenSpecControl = !nonDeveloperMode && !workflowControlsHidden && !!openSpecChangesPath && !isShellLike;
+  const showFallbackModelTrigger = !isClaudeCode && !isCodex && !isQwen && !supportsGenericTransportModelSelect
+    && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed);
+  const showCompactMetaControls = showOpenSpecControl
+    || isClaudeCode || isCodex || isQwen || supportsGenericTransportModelSelect || showFallbackModelTrigger
+    || (!nonDeveloperMode && (supportsThinking || !isShellLike)) || canQuickViewSupervision;
   const composerSubSession = subSessionId
     ? subSessions?.find((session) => session.sessionName === activeSession?.name)
     : undefined;
@@ -9477,7 +14248,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     syncMobileComposerMetrics();
-  }, [hasText, isMobileLayout, mobileComposerExpanded, isTransport, serverId, syncMobileComposerMetrics]);
+  }, [hasText, isMobileLayout, mobileComposerExpanded, isTransport, serverId, r2RelayAvailable, syncMobileComposerMetrics]);
 
   useEffect(() => {
     if (voiceHoldReady) {
@@ -9486,19 +14257,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceHoldReady]);
 
   useEffect(() => {
-    if (!voiceHoldReady || composerFocusedRef.current) return;
-    prewarmVoiceInput({ requestPermission: false });
-    if (typeof document === 'undefined') return;
+    if (inputDisabled || voiceOpen) {
+      clearVoiceHoldEarlyPrime();
+    }
+  }, [clearVoiceHoldEarlyPrime, inputDisabled, voiceOpen]);
+
+  useEffect(() => {
+    if (!voiceHoldReady || typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (document.visibilityState === 'visible') {
+      prewarmVoiceInput({ requestPermission: false });
+    }
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        prewarmVoiceInput({ requestPermission: false });
+        prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    // Keep foreground prime permissions fresh ahead of the 300s cache TTL so the first hold
+    // after staying idle on screen still captures immediately at t=0.
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
+      }
+    }, 240_000);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(refreshInterval);
     };
-  }, [voiceHoldReady, composerFocused]);
+  }, [voiceHoldReady]);
 
   useEffect(() => {
     if ((!isMobileLayout && !isTouchMobileDevice) || typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -9565,6 +14351,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // Mobile browsers/WebViews often collapse the soft keyboard without blurring
       // document.activeElement. Exit edit mode explicitly so Hold-to-Talk recovers.
       pendingMobileInitialEndFocusRef.current = null;
+      pendingTouchClickFocusConfirmRef.current = null;
       hadKeyboardOpen = false;
       wasKbOpen = false;
       updateComposerFocused(false);
@@ -9622,7 +14409,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       </div>,
       document.body,
     )}
-    {deliveryModeNotice && typeof document !== 'undefined' && createPortal(
+    {!nonDeveloperMode && deliveryModeNotice && typeof document !== 'undefined' && createPortal(
       <div
         class={`queue-append-success-toast composer-delivery-mode-toast${deliveryModeNotice.append ? ' is-append' : ' is-queue'}`}
         role="status"
@@ -9632,6 +14419,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <ComposerDeliveryModeIcon append={deliveryModeNotice.append} />
         </span>
         <span>{deliveryModeNotice.message}</span>
+      </div>,
+      document.body,
+    )}
+    {autoDictateToast && typeof document !== 'undefined' && createPortal(
+      <div
+        class={`queue-append-success-toast controls-auto-dictate-toast${autoDictateToast.enabled ? ' is-enabled' : ' is-disabled'}`}
+        data-testid="auto-dictate-toast"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="queue-append-success-toast-icon" aria-hidden="true">
+          {autoDictateToast.enabled ? 'A' : 'I'}
+        </span>
+        <span>{autoDictateToast.message}</span>
       </div>,
       document.body,
     )}
@@ -9728,7 +14529,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>,
         document.body,
       )}
-      {openSpecAutoDetailsOpen && (
+      {!nonDeveloperMode && openSpecAutoDetailsOpen && (
         <OpenSpecAutoDeliverDetailsPanel
           projection={openSpecAutoProjection}
           stopPending={openSpecAutoDeliver.stopPending}
@@ -9738,9 +14539,303 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onContinue={() => { openSpecAutoDeliver.continueRun(); }}
         />
       )}
-      {/* Header control row — compact mode keeps meta controls and the
-          queue-aware transport Stop, but hides terminal shortcuts. */}
-      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport) && <div class="shortcuts-row">
+      {/* Header control row — compact mode keeps meta controls and Stop + Target Machine
+          adjacent, while hiding terminal shortcut keys cleanly. */}
+      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport || isShellLike) && (() => {
+        const stopControl = (
+          <button
+            type="button"
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}`}
+            title={isTransport && appendableQueuedTransportEntries.length > 0
+              ? `${t('session.stop_plain')} · ${t('session.transport_send_queued_count', { count: appendableQueuedTransportEntries.length })}`
+              : isTransport
+                ? `${t('session.stop_plain')} (/stop)`
+                : `${t('session.stop_plain')} (${(activeSession?.agentType === 'codex' || isShellLike) ? 'Ctrl+C' : 'Esc'})`}
+            aria-label={t('session.stop_plain')}
+            disabled={disabled || (!isTransport && inputDisabled) || activeSession?.state === 'stopped'}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              stopPointerActivationRef.current = true;
+              handleStopButtonPress({ haptic: true });
+            }}
+            onClick={(e) => {
+              // Pointer-origin clicks have detail > 0. Keyboard/programmatic
+              // clicks have detail 0 and still need to activate the button.
+              if (stopPointerActivationRef.current && e.detail > 0) {
+                stopPointerActivationRef.current = false;
+                return;
+              }
+              stopPointerActivationRef.current = false;
+              handleStopButtonPress({ haptic: true });
+            }}
+            style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
+          >
+            <span aria-hidden="true">■</span>
+            {isTransport && appendableQueuedTransportEntries.length > 0 && (
+              <span class="shortcut-btn-stop-queue-count" aria-hidden="true">
+                {appendableQueuedTransportEntries.length > 99 ? '99+' : appendableQueuedTransportEntries.length}
+              </span>
+            )}
+          </button>
+        );
+        const targetMachineControl = (
+          <>
+            <div class="shortcuts-target-machine" ref={targetMachineRef}>
+              <button
+                ref={targetMachineButtonRef}
+                type="button"
+                class={`shortcut-btn shortcut-btn-target-machine${liveSelectedTargetMachine ? ' is-locked' : ''}`}
+                data-testid="target-machine-btn"
+                aria-haspopup="menu"
+                aria-expanded={targetMachineOpen}
+                disabled={disabled}
+                title={liveSelectedTargetMachine
+                  ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
+                  : t('target_machine.button_title')}
+                aria-label={liveSelectedTargetMachine
+                  ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
+                  : t('target_machine.button_title')}
+                onClick={() => {
+                  setTargetMachineOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setLocalNodeInstallError(null);
+                      void refetchMachines();
+                      refreshLocalNodeStatus();
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <span class="shortcut-btn-target-machine-icon" aria-hidden="true">
+                  {liveSelectedTargetMachine ? '💻' : '🤖'}
+                </span>
+                <span class="shortcut-btn-target-machine-label">
+                  {liveSelectedTargetMachine ? liveSelectedTargetMachine.displayName : t('target_machine.agent_badge')}
+                </span>
+                <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
+              </button>
+              {liveSelectedTargetMachine && (
+                <button
+                  type="button"
+                  class="shortcut-btn-target-machine-clear"
+                  data-testid="target-machine-reset"
+                  title={t('target_machine.reset_to_agent')}
+                  aria-label={t('target_machine.reset_to_agent')}
+                  onClick={() => setCurrentTargetMachine(null)}
+                >×</button>
+              )}
+            </div>
+            {targetMachineOpen && typeof document !== 'undefined' && createPortal(
+              <div
+                ref={targetMachineDropdownRef}
+                class="menu-dropdown target-machine-dropdown"
+                role="menu"
+                data-testid="target-machine-menu"
+                aria-label={t('target_machine.menu_title')}
+                style={targetMachineDropdownStyle}
+              >
+                <div class="target-machine-menu-header">{t('target_machine.menu_title')}</div>
+                {targetMenuPinned.pinned.length > 0 && (
+                  <div class="controls-machine-pinned">
+                    {targetMenuPinned.pinned.map((entry) => {
+                      const isMerged = entry.kind === 'this_computer_agent_node';
+                      const isAgent = entry.kind === 'agent_node';
+                      const isSelected = isAgent || isMerged
+                        ? liveSelectedTargetMachine === null
+                        : Boolean(entry.nodeId && liveSelectedTargetMachine?.nodeId === entry.nodeId);
+                      const rowLabel = entry.kind === 'this_computer'
+                        ? t('target_machine.this_computer')
+                        : isMerged
+                          ? t('target_machine.this_computer_agent_node')
+                          : t('target_machine.agent_node');
+                      const subLabel = entry.boundToDifferentServer
+                        ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                        : entry.unsupportedPlatform
+                          ? t('target_machine.unsupported_platform')
+                          : entry.machine
+                            ? `${entry.machine.displayName} · ${entry.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}`
+                            : entry.nodeId
+                              ? entry.nodeId
+                              : (isAgent || isMerged)
+                                ? (entry.agentServerName ? `${entry.agentServerName} · ${t('target_machine.pure_daemon_hint')}` : t('target_machine.pure_daemon_hint'))
+                                : null;
+                      const canSelect = isAgent || isMerged || Boolean(entry.nodeId);
+                      const rdMachine = entry.machine && canOpenRemoteDesktopMachine(entry.machine) ? entry.machine : null;
+                      return (
+                        <div key={entry.kind} class="target-machine-row-wrap">
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
+                            data-testid={`target-machine-pinned-${entry.kind}`}
+                            disabled={!canSelect && !entry.needsInstall}
+                            onClick={() => {
+                              if (isAgent || isMerged) {
+                                setCurrentTargetMachine(null);
+                                setTargetMachineOpen(false);
+                              } else if (entry.nodeId) {
+                                setCurrentTargetMachine({
+                                  nodeId: entry.nodeId,
+                                  displayName: entry.displayName || rowLabel,
+                                });
+                                setTargetMachineOpen(false);
+                              } else if (entry.needsInstall) {
+                                void handleEnableThisComputer('target');
+                              }
+                            }}
+                          >
+                            <span class="target-machine-row-main">
+                              <span class="target-machine-row-title">
+                                <span aria-hidden="true">{entry.kind === 'this_computer' ? '💻 ' : isMerged ? '💻 · 🤖 ' : '🤖 '}</span>
+                                <span>{rowLabel}</span>
+                                {entry.online !== null && (
+                                  <span
+                                    class="target-machine-status-dot"
+                                    style={{ background: entry.online ? '#22c55e' : '#64748b' }}
+                                    title={entry.online ? t('machine.online') : t('machine.offline')}
+                                  />
+                                )}
+                              </span>
+                              {entry.machine?.remark && (
+                                <span class="target-machine-row-remark server-remark-subtitle" title={entry.machine.remark}>
+                                  {entry.machine.remark}
+                                </span>
+                              )}
+                              {subLabel && <span class="target-machine-row-sub">{subLabel}</span>}
+                              {!isMerged && entry.needsInstall && (
+                                <span class="target-machine-install-cta">
+                                  {localNodeStatus?.installing
+                                    ? t('target_machine.enabling')
+                                    : pendingLocalNodeActivation
+                                      ? t('target_machine.waiting_online')
+                                      : t('target_machine.enable_this_computer')}
+                                </span>
+                              )}
+                            </span>
+                            <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
+                          </button>
+                          {isMerged && entry.needsInstall && (
+                            <button
+                              type="button"
+                              class="target-machine-inline-install-btn"
+                              data-testid="target-machine-enable-this-computer"
+                              disabled={Boolean(localNodeStatus?.installing || pendingLocalNodeActivation)}
+                              onClick={() => { void handleEnableThisComputer('target'); }}
+                            >
+                              {localNodeStatus?.installing
+                                ? t('target_machine.enabling')
+                                : pendingLocalNodeActivation
+                                  ? t('target_machine.waiting_online')
+                                  : t('target_machine.enable_this_computer')}
+                            </button>
+                          )}
+                          {rdMachine && (
+                            <button
+                              type="button"
+                              class="target-machine-rd-btn"
+                              title={t('target_machine.open_remote_desktop')}
+                              aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
+                              onClick={() => {
+                                setTargetMachineOpen(false);
+                                handleOpenMachineRemoteDesktop(rdMachine);
+                              }}
+                            >🖥</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {pendingLocalNodeActivation && (
+                      <div class="target-machine-install-status" role="status" data-testid="target-machine-waiting-online">
+                        {t('target_machine.waiting_online')}
+                      </div>
+                    )}
+                    {localNodeInstallError && (
+                      <div class="target-machine-install-error" role="alert">{localNodeInstallError}</div>
+                    )}
+                  </div>
+                )}
+                {machineGroups.length > 0 && (
+                  <div class="controlled-nodes-group-filter controls-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
+                    <MachineGroupTabs
+                      machines={machineAll}
+                      group={activeMachineGroup}
+                      onSelect={(nextGroup) => setMachineGroup(nextGroup)}
+                      testIdPrefix="target-machine-group"
+                    />
+                  </div>
+                )}
+                {targetMenuMachines.length > 0 ? (
+                  <>
+                    <div class="target-machine-section-label">{t('target_machine.other_machines')}</div>
+                    {targetMenuMachines.map((m) => {
+                      const isSelected = Boolean(m.nodeId && liveSelectedTargetMachine?.nodeId === m.nodeId);
+                      const rdMachine = canOpenRemoteDesktopMachine(m) ? m : null;
+                      return (
+                        <div key={m.serverId} class="target-machine-row-wrap">
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
+                            data-target-machine-node-id={m.nodeId}
+                            disabled={!m.nodeId}
+                            onClick={() => {
+                              if (!m.nodeId) return;
+                              setCurrentTargetMachine({ nodeId: m.nodeId, displayName: m.displayName });
+                              setTargetMachineOpen(false);
+                            }}
+                          >
+                            <span class="target-machine-row-main">
+                              <span class="target-machine-row-title">
+                                <span
+                                  class="target-machine-status-dot"
+                                  style={{ background: m.online ? '#22c55e' : '#64748b' }}
+                                  title={m.online ? t('machine.online') : t('machine.offline')}
+                                />
+                                <span>{m.displayName}</span>
+                              </span>
+                              {m.remark && (
+                                <span class="target-machine-row-remark server-remark-subtitle" title={m.remark}>
+                                  {m.remark}
+                                </span>
+                              )}
+                              <span class="target-machine-row-sub">
+                                {m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}{!m.online ? ` · ${t('machine.offline')}` : ''}
+                              </span>
+                            </span>
+                            <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
+                          </button>
+                          {rdMachine && (
+                            <button
+                              type="button"
+                              class="target-machine-rd-btn"
+                              title={t('target_machine.open_remote_desktop')}
+                              aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
+                              onClick={() => {
+                                setTargetMachineOpen(false);
+                                handleOpenMachineRemoteDesktop(rdMachine);
+                              }}
+                            >🖥</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
+                ) : (
+                  machineAll.length === 0 && targetMenuPinned.pinned.length === 0 && (
+                    <div class="target-machine-empty">{t('machine.empty')}</div>
+                  )
+                )}
+              </div>,
+              (document.fullscreenElement && targetMachineRef.current && document.fullscreenElement.contains(targetMachineRef.current))
+                ? document.fullscreenElement
+                : document.body,
+            )}
+          </>
+        );
+        return (<div class="shortcuts-row">
         {(!compact || isTransport) && <div class={`shortcuts${isTransport ? ' shortcuts-transport' : ''}`}>
           {/* Quick input trigger — shown here (before Esc) when shell terminal hides input row */}
           {isShellLike && (
@@ -9750,69 +14845,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onClick={() => setQuickOpen((o) => !o)}
             >⚡</button>
           )}
-          {/* Transport sessions: single Stop button instead of terminal shortcuts */}
+          {/* Transport sessions: Stop + Target Machine; full terminal sessions: shortcuts + Stop + Target Machine */}
           {isTransport ? (
-            <button
-              class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}`}
-              title={appendableQueuedTransportEntries.length > 0
-                ? `${t('session.stop_plain')} · ${t('session.transport_send_queued_count', { count: appendableQueuedTransportEntries.length })}`
-                : `${t('session.stop_plain')} (/stop)`}
-              aria-label={t('session.stop_plain')}
-              disabled={disabled || activeSession?.state === 'stopped'}
-              onPointerDown={(e) => {
-                e.preventDefault();
-                stopPointerActivationRef.current = true;
-                handleStopButtonPress();
-              }}
-              onClick={(e) => {
-                // Pointer-origin clicks have detail > 0. Keyboard/programmatic
-                // clicks have detail 0 and still need to activate the button.
-                if (stopPointerActivationRef.current && e.detail > 0) {
-                  stopPointerActivationRef.current = false;
-                  return;
+            <>
+              {stopControl}
+              {targetMachineControl}
+            </>
+          ) : (
+            <>
+              {SHORTCUTS.map((s) => {
+                // Mobile: collapse the separate ↑/↓ buttons into one drag D-pad
+                // (rendered once at the ↑ slot; ↓ is folded in). It sends the
+                // same standard arrow sequences down the same handleShortcut path,
+                // so ncdu/vim/less TUI handling is inherited unchanged, and adds
+                // left/right. Desktop keeps the discrete buttons.
+                if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.down) return null;
+                if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.up) {
+                  return (
+                    <MobileDpad
+                      key="dpad"
+                      disabled={disabled}
+                      title={t('chat.dpad.title')}
+                      ariaLabel={t('chat.dpad.title')}
+                      onDirection={(seq) => handleShortcut(seq)}
+                    />
+                  );
                 }
-                stopPointerActivationRef.current = false;
-                handleStopButtonPress();
-              }}
-              style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
-            >
-              <span aria-hidden="true">■</span>
-              {appendableQueuedTransportEntries.length > 0 && (
-                <span class="shortcut-btn-stop-queue-count" aria-hidden="true">
-                  {appendableQueuedTransportEntries.length > 99 ? '99+' : appendableQueuedTransportEntries.length}
-                </span>
-              )}
-            </button>
-          ) : SHORTCUTS.map((s) => {
-            // Mobile: collapse the separate ↑/↓ buttons into one drag D-pad
-            // (rendered once at the ↑ slot; ↓ is folded in). It sends the
-            // same standard arrow sequences down the same handleShortcut path,
-            // so ncdu/vim/less TUI handling is inherited unchanged, and adds
-            // left/right. Desktop keeps the discrete buttons.
-            if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.down) return null;
-            if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.up) {
-              return (
-                <MobileDpad
-                  key="dpad"
-                  disabled={disabled}
-                  title={t('chat.dpad.title')}
-                  ariaLabel={t('chat.dpad.title')}
-                  onDirection={(seq) => handleShortcut(seq)}
-                />
-              );
-            }
-            return (
-              <button
-                key={s.label}
-                class={`shortcut-btn${s.wide ? ' shortcut-btn-wide' : ''}`}
-                title={s.title}
-                disabled={disabled}
-                onClick={() => handleShortcut(s.data)}
-              >
-                {s.label}
-              </button>
-            );
-          })}
+                return (
+                  <button
+                    key={s.label}
+                    class={`shortcut-btn${s.wide ? ' shortcut-btn-wide' : ''}`}
+                    title={s.title}
+                    disabled={disabled}
+                    onClick={() => handleShortcut(s.data)}
+                  >
+                    {s.label}
+                  </button>
+                );
+              })}
+              {stopControl}
+              {targetMachineControl}
+            </>
+          )}
           <ComposerTargetBubble
             visibleBase={showComposerTargetBase}
             composerFocusedRef={composerFocusedRef}
@@ -9822,14 +14896,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerTargetName={composerTargetName}
           />
         </div>}
+        {/* Compact terminal sessions omit .shortcuts keys while keeping Stop + Target Machine adjacent */}
+        {!isTransport && compact && (
+          <div class="shortcuts-terminal-stop-group">
+            {stopControl}
+            {targetMachineControl}
+          </div>
+        )}
 
         {!isShellLike && (
         <div class={`shortcuts-meta-scroll${autoOpen || modelOpen || thinkingOpen ? ' has-open-menu' : ''}`}>
         {/* Quick peer delegation reuses the ordinary @agent orchestration path.
             It stays separate from automatic supervision state and remains
             visible while Auto is off. */}
-        {canQuickPeerAudit && (
+        {(canQuickPeerAudit || canQuickViewSupervision) && (
           <div class="shortcuts-model shortcuts-model-supervision" ref={autoRef}>
+            {canQuickPeerAudit && (
             <button
               class="shortcut-btn shortcut-btn-icon shortcut-btn-peer-audit"
               data-testid="peer-audit-icon"
@@ -9854,58 +14936,85 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </svg>
               <span class="shortcut-btn-peer-audit-label">{t('peerAuditQuick.shortLabel')}</span>
             </button>
+            )}
             {canQuickViewSupervision && <>
-            <button
-              class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}
-              onClick={() => setAutoOpen((open) => !open)}
-              disabled={participantControlDisabled}
-              title={t('session.supervision.quickTitle')}
-              aria-label={t('session.supervision.quickLabel')}
-              aria-haspopup="menu"
-              aria-expanded={autoOpen}
-            >
-              <span
-                class="shortcut-btn-auto-dot"
-                aria-hidden="true"
-              />
-              <span class="shortcut-btn-auto-label">{quickSupervisionLabel}</span>
-              <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
-            </button>
-            <SupervisionHeartbeatBadge
-              mode={quickSupervisionMode}
-              heartbeat={activeSession?.supervisionHeartbeat}
-            />
-            {canQuickViewSupervision && autoOpen && (
-              <div class="menu-dropdown menu-dropdown-auto">
+            {!nonDeveloperMode ? (
+              <>
                 <button
-                  class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.OFF ? 'menu-item-active' : ''}`}
-                  onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.OFF); }}
-                  disabled={!canQuickControlSupervision}
+                  class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}
+                  onClick={() => setAutoOpen((open) => !open)}
+                  disabled={participantControlDisabled}
+                  title={t('session.supervision.quickTitle')}
+                  aria-label={t('session.supervision.quickLabel')}
+                  aria-haspopup="menu"
+                  aria-expanded={autoOpen}
                 >
-                  {quickSupervisionMode === SUPERVISION_MODE.OFF ? '● ' : '○ '}{t('session.supervision.mode.off')}
+                  <span
+                    class="shortcut-btn-auto-dot"
+                    aria-hidden="true"
+                  />
+                  <span class="shortcut-btn-auto-label">{quickSupervisionLabel}</span>
+                  <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
                 </button>
-                <button
-                  class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? 'menu-item-active' : ''}`}
-                  onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.SUPERVISED_AUDIT); }}
-                  disabled={!canQuickControlSupervision}
-                >
-                  {quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? '● ' : '○ '}{t('session.supervision.mode.supervised_audit')}
-                </button>
-                {!!onSettings && canOpenSessionSettings && (
-                  <>
-                    <div class="menu-divider" />
+                <SupervisionHeartbeatBadge
+                  mode={quickSupervisionMode}
+                  heartbeat={activeSession?.supervisionHeartbeat}
+                />
+                {canQuickViewSupervision && autoOpen && (
+                  <div class="menu-dropdown menu-dropdown-auto">
                     <button
-                      class="menu-item"
-                      onClick={() => {
-                        setAutoOpen(false);
-                        onSettings?.({ surface: 'supervision' });
-                      }}
+                      class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.OFF ? 'menu-item-active' : ''}`}
+                      onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.OFF); }}
+                      disabled={!canQuickControlSupervision}
                     >
-                      {t('session.supervision.settingsTitle')}
+                      {quickSupervisionMode === SUPERVISION_MODE.OFF ? '● ' : '○ '}{t('session.supervision.mode.off')}
                     </button>
-                  </>
+                    <button
+                      class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? 'menu-item-active' : ''}`}
+                      onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.SUPERVISED_AUDIT); }}
+                      disabled={!canQuickControlSupervision}
+                    >
+                      {quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? '● ' : '○ '}{t('session.supervision.mode.supervised_audit')}
+                    </button>
+                    {!!onSettings && canOpenSessionSettings && (
+                      <>
+                        <div class="menu-divider" />
+                        <button
+                          class="menu-item"
+                          onClick={() => {
+                            setAutoOpen(false);
+                            onSettings?.({ surface: 'supervision' });
+                          }}
+                        >
+                          {t('session.supervision.settingsTitle')}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 )}
-              </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                class={`shortcut-btn shortcut-btn-nondev-supervision ${isNonDevSupervisionActive ? 'is-on' : 'is-off'}`}
+                data-testid="nondev-supervision-toggle"
+                aria-pressed={isNonDevSupervisionActive}
+                disabled={participantControlDisabled || !canQuickControlSupervision || isPairEngineDisabledByDeployment}
+                onClick={() => {
+                  const next = isNonDevSupervisionActive
+                    ? SUPERVISION_MODE.OFF
+                    : SUPERVISION_MODE.SUPERVISED_AUDIT;
+                  void handleQuickSupervisionModeSelect(next);
+                }}
+                title={t('non_dev_mode.supervision_toggle_hint')}
+              >
+                <span class="shortcut-btn-auto-dot" aria-hidden="true" />
+                <span>
+                  {isNonDevSupervisionActive
+                    ? t('non_dev_mode.supervision_on')
+                    : t('non_dev_mode.supervision_off')}
+                </span>
+              </button>
             )}
             </>}
           </div>
@@ -9967,7 +15076,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 });
               }}
               disabled={disabled}
-              title="OpenSpec changes"
+              title={t('openspec.changes_title')}
               style={{ color: '#f97316', fontSize: 10, fontWeight: 600 }}
             >
               {t('openspec.title')}
@@ -10160,28 +15269,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
+              data-testid="session-model-trigger"
               ref={modelButtonRef}
               onClick={() => toggleModelMenu({
                 refreshDynamic: activeSession?.agentType === 'claude-code-sdk',
               })}
-              disabled={modelSwitchDisabled}
+              disabled={effectiveModelSwitchDisabled}
               title={displayedClaudeModel ? `Model: ${displayedClaudeModel}` : 'Model: Unknown — tap to select'}
               style={{ color: displayedClaudeModel ? '#a78bfa' : '#6b7280', fontSize: 10 }}
             >
-              {claudePinnedModel ? (shortModelLabel(claudePinnedModel) ?? claudePinnedModel) : (displayedClaudeModel ?? 'unknown')}
+              {quickSdkSwitching
+                ? t('session.quickSwitch.switching')
+                : (claudePinnedModel ? (shortModelLabel(claudePinnedModel) ?? claudePinnedModel) : (displayedClaudeModel ?? 'unknown'))}
             </button>
             {modelOpen && renderModelDropdown(
-              <>
-                {claudeModelSuggestions.map((m) => (
-                  <button
-                    key={m}
-                    class={`menu-item ${displayedClaudeModel === m ? 'menu-item-active' : ''}`}
-                    onClick={() => handleModelSelect(m)}
-                  >
-                    {displayedClaudeModel === m ? '● ' : '○ '}{m.charAt(0).toUpperCase() + m.slice(1)}
-                  </button>
-                ))}
-              </>
+              <QuickSdkModelMenu
+                ws={ws}
+                activeSession={activeSession}
+                serverId={serverId}
+                subSessionId={subSessionId}
+                modelOpen={modelOpen}
+                splitAllowed={quickSdkSplitAllowed}
+                disabled={effectiveModelSwitchDisabled}
+                switching={quickSdkSwitching}
+                onSwitchingChange={setQuickSdkSwitching}
+                currentSdk={activeSession?.agentType ?? 'claude-code'}
+                currentModel={displayedClaudeModel}
+                sameSdkItems={claudeModelSuggestions.map((m) => ({
+                  id: m,
+                  label: m.charAt(0).toUpperCase() + m.slice(1),
+                }))}
+                onSelectSameSdkModel={(m) => handleModelSelect(m as ModelChoice)}
+                onClose={() => setModelOpen(false)}
+                onAfterAction={onAfterAction}
+                onSessionSaved={onSessionSaved}
+                getLiveSession={resolveLiveSession}
+                onSessionSwitchCommit={onSessionSwitchCommit}
+                onOpenCcPresetManager={onOpenCcPresetManager}
+                onSwitchError={showSendWarning}
+              />
             )}
           </div>
         )}
@@ -10189,35 +15315,46 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
+              data-testid="session-model-trigger"
               ref={modelButtonRef}
               onClick={() => toggleModelMenu({
                 refreshDynamic: activeSession?.agentType === 'codex-sdk',
               })}
-              disabled={modelSwitchDisabled}
+              disabled={effectiveModelSwitchDisabled}
               title={displayedCodexModel ? `Model: ${displayedCodexModel}` : 'Model: default — tap to select'}
               style={{ color: displayedCodexModel ? '#34d399' : '#6b7280', fontSize: 10 }}
             >
-              {shortModelLabel(displayedCodexModel) ?? displayedCodexModel ?? 'default'}
+              {quickSdkSwitching
+                ? t('session.quickSwitch.switching')
+                : (shortModelLabel(displayedCodexModel) ?? displayedCodexModel ?? 'default')}
             </button>
             {modelOpen && renderModelDropdown(
-              <>
-                {codexModelSuggestions.map((m) => (
-                  <button
-                    key={m}
-                    class={`menu-item ${displayedCodexModel === m ? 'menu-item-active' : ''}`}
-                    onClick={() => handleCodexModelSelect(m)}
-                  >
-                    {displayedCodexModel === m ? '● ' : '○ '}{m}
-                  </button>
-                ))}
-              </>
+              <QuickSdkModelMenu
+                ws={ws}
+                activeSession={activeSession}
+                serverId={serverId}
+                subSessionId={subSessionId}
+                modelOpen={modelOpen}
+                splitAllowed={quickSdkSplitAllowed}
+                disabled={effectiveModelSwitchDisabled}
+                switching={quickSdkSwitching}
+                onSwitchingChange={setQuickSdkSwitching}
+                currentSdk={activeSession?.agentType ?? 'codex'}
+                currentModel={displayedCodexModel}
+                sameSdkItems={codexModelSuggestions.map((m) => ({ id: m }))}
+                onSelectSameSdkModel={(m) => handleCodexModelSelect(m as CodexModelChoice)}
+                onClose={() => setModelOpen(false)}
+                onAfterAction={onAfterAction}
+                onSessionSaved={onSessionSaved}
+                getLiveSession={resolveLiveSession}
+                onSessionSwitchCommit={onSessionSwitchCommit}
+                onOpenCcPresetManager={onOpenCcPresetManager}
+                onSwitchError={showSendWarning}
+              />
             )}
           </div>
         )}
-        {/* Codex keeps Fast on the thread, so a session switched to it anywhere
-            stays there through every resume. Say so where the model is shown,
-            and make the same chip the way back out. */}
-        {isCodex && isCodexFastServiceTier(activeSession?.serviceTier) && (
+        {!nonDeveloperMode && isCodex && isCodexFastServiceTier(activeSession?.serviceTier) && (
           <button
             class="shortcut-btn shortcut-btn-fast-warning"
             onClick={() => {
@@ -10234,29 +15371,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
+              data-testid="session-model-trigger"
               ref={modelButtonRef}
               onClick={() => setModelOpen((o) => !o)}
-              disabled={modelSwitchDisabled}
+              disabled={effectiveModelSwitchDisabled}
               title={qwenModel
                 ? t('session.qwen_model_title', { tier: qwenTierLabel, model: qwenModel })
                 : t('session.qwen_source_title', { tier: qwenTierLabel })}
               style={{ color: qwenModel ? '#f59e0b' : '#6b7280', fontSize: 10 }}
             >
-              {qwenTierLabel}
+              {quickSdkSwitching ? t('session.quickSwitch.switching') : qwenTierLabel}
             </button>
             {modelOpen && renderModelDropdown(
-              <>
-                {qwenChoices.map((m) => (
-                  <button
-                    key={m.id}
-                    class={`menu-item ${qwenModel === m.id ? 'menu-item-active' : ''}`}
-                    onClick={() => handleQwenModelSelect(m.id as QwenModelChoice)}
-                    title={m.description || m.id}
-                  >
-                    {qwenModel === m.id ? '● ' : '○ '}{m.id}
-                  </button>
-                ))}
-              </>
+              <QuickSdkModelMenu
+                ws={ws}
+                activeSession={activeSession}
+                serverId={serverId}
+                subSessionId={subSessionId}
+                modelOpen={modelOpen}
+                splitAllowed={quickSdkSplitAllowed}
+                disabled={effectiveModelSwitchDisabled}
+                switching={quickSdkSwitching}
+                onSwitchingChange={setQuickSdkSwitching}
+                currentSdk={activeSession?.agentType ?? 'qwen'}
+                currentModel={qwenModel}
+                sameSdkItems={qwenChoices.map((m) => ({
+                  id: m.id,
+                  title: m.description || m.id,
+                }))}
+                onSelectSameSdkModel={(m) => handleQwenModelSelect(m as QwenModelChoice)}
+                onClose={() => setModelOpen(false)}
+                onAfterAction={onAfterAction}
+                onSessionSaved={onSessionSaved}
+                getLiveSession={resolveLiveSession}
+                onSessionSwitchCommit={onSessionSwitchCommit}
+                onOpenCcPresetManager={onOpenCcPresetManager}
+                onSwitchError={showSendWarning}
+              />
             )}
           </div>
         )}
@@ -10264,30 +15415,92 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
+              data-testid="session-model-trigger"
               ref={modelButtonRef}
               onClick={() => toggleModelMenu({ refreshDynamic: true })}
-              disabled={modelSwitchDisabled}
+              disabled={effectiveModelSwitchDisabled}
               title={genericTransportModel ? `Model: ${genericTransportModel}` : 'Model: default — tap to select'}
               style={{ color: genericTransportModel ? '#34d399' : '#6b7280', fontSize: 10 }}
             >
-              {shortModelLabel(genericTransportModel) ?? genericTransportModel ?? 'default'}
+              {quickSdkSwitching
+                ? t('session.quickSwitch.switching')
+                : (shortModelLabel(genericTransportModel) ?? genericTransportModel ?? 'default')}
             </button>
             {modelOpen && renderModelDropdown(
-              <>
-                {genericTransportModelSuggestions.map((m) => (
-                  <button
-                    key={m}
-                    class={`menu-item ${genericTransportModel === m ? 'menu-item-active' : ''}`}
-                    onClick={() => handleGenericTransportModelSelect(m)}
-                  >
-                    {genericTransportModel === m ? '● ' : '○ '}{m}
-                  </button>
-                ))}
-              </>
+              <QuickSdkModelMenu
+                ws={ws}
+                activeSession={activeSession}
+                serverId={serverId}
+                subSessionId={subSessionId}
+                modelOpen={modelOpen}
+                splitAllowed={quickSdkSplitAllowed}
+                disabled={effectiveModelSwitchDisabled}
+                switching={quickSdkSwitching}
+                onSwitchingChange={setQuickSdkSwitching}
+                currentSdk={activeSession?.agentType ?? ''}
+                currentModel={genericTransportModel}
+                sameSdkItems={genericTransportModelSuggestions.map((m) => ({ id: m }))}
+                onSelectSameSdkModel={handleGenericTransportModelSelect}
+                onClose={() => setModelOpen(false)}
+                onAfterAction={onAfterAction}
+                onSessionSaved={onSessionSaved}
+                getLiveSession={resolveLiveSession}
+                onSessionSwitchCommit={onSessionSwitchCommit}
+                onOpenCcPresetManager={onOpenCcPresetManager}
+                onSwitchError={showSendWarning}
+              />
             )}
           </div>
         )}
-        {supportsThinking && (
+        {showFallbackModelTrigger && activeSession && (
+          <div class="shortcuts-model" ref={modelRef}>
+            {(() => {
+              const choice = findQuickSdkChoice(
+                getQuickSwitchableSdkGroups(activeSession.agentType, subSessionId ? 'sub-session' : 'new-session'),
+                activeSession.agentType,
+              );
+              const sdkLabel = choice ? getSessionAgentLabel(t, choice) : activeSession.agentType;
+              return (
+                <button
+                  class="shortcut-btn"
+                  data-testid="session-model-trigger"
+                  ref={modelButtonRef}
+                  onClick={() => toggleModelMenu({ refreshDynamic: false })}
+                  disabled={effectiveModelSwitchDisabled}
+                  title={`SDK: ${sdkLabel}`}
+                  style={{ color: '#22d3ee', fontSize: 10 }}
+                >
+                  {quickSdkSwitching ? t('session.quickSwitch.switching') : (shortModelLabel(genericTransportModel) ?? genericTransportModel ?? sdkLabel)}
+                </button>
+              );
+            })()}
+            {modelOpen && renderModelDropdown(
+              <QuickSdkModelMenu
+                ws={ws}
+                activeSession={activeSession}
+                serverId={serverId}
+                subSessionId={subSessionId}
+                modelOpen={modelOpen}
+                splitAllowed={quickSdkSplitAllowed}
+                disabled={effectiveModelSwitchDisabled}
+                switching={quickSdkSwitching}
+                onSwitchingChange={setQuickSdkSwitching}
+                currentSdk={activeSession.agentType}
+                currentModel={genericTransportModel}
+                sameSdkItems={genericTransportModel ? [{ id: genericTransportModel }] : []}
+                onSelectSameSdkModel={() => setModelOpen(false)}
+                onClose={() => setModelOpen(false)}
+                onAfterAction={onAfterAction}
+                onSessionSaved={onSessionSaved}
+                getLiveSession={resolveLiveSession}
+                onSessionSwitchCommit={onSessionSwitchCommit}
+                onOpenCcPresetManager={onOpenCcPresetManager}
+                onSwitchError={showSendWarning}
+              />
+            )}
+          </div>
+        )}
+        {!nonDeveloperMode && supportsThinking && (
           <div class="shortcuts-model" ref={thinkingRef}>
             <button
               class="shortcut-btn"
@@ -10313,8 +15526,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {/* P2P mode selector — hidden for shell/script sessions */}
-        {!isShellLike && <div class="shortcuts-model" ref={p2pRef}>
+        {/* P2P mode selector — hidden for shell/script sessions or Non-Developer Mode */}
+        {!nonDeveloperMode && !isShellLike && <div class="shortcuts-model" ref={p2pRef}>
           <button
             class={`shortcut-btn p2p-mode-btn${p2pMode === 'solo' ? ' p2p-mode-btn-solo' : ''}`}
             data-onboarding="p2p-mode"
@@ -10539,7 +15752,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>}
         </div>
         )}
-      </div>}
+      </div>); })()}
 
       {pendingTransportApproval && effectiveRuntimeType === 'transport' && (
         <div
@@ -10551,8 +15764,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             alignItems: 'center',
             gap: 8,
             borderRadius: 8,
-            border: '1px solid rgba(96,165,250,0.35)',
-            background: 'rgba(30,41,59,0.82)',
+            border: '1px solid rgba(56, 189, 248, 0.35)',
+            background: 'rgba(20, 24, 31, 0.88)',
             color: '#e2e8f0',
             fontSize: 12,
             lineHeight: 1.25,
@@ -10653,13 +15866,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   {t(`upload.transport.${item.transport}`)}
                 </span>
                 {item.status === 'uploading' && (
-                  <button
-                    type="button"
-                    class="composer-upload-cancel"
-                    onClick={() => handleCancelUpload(item)}
+                  <ConfirmButton
+                    label={t('upload.cancel')}
+                    confirmLabel={t('upload.cancel')}
                     title={t('upload.cancel')}
-                    aria-label={t('upload.cancel_named', { name: item.name })}
-                  >{t('upload.cancel')}</button>
+                    confirmTitle={t('upload.cancel_confirm', { name: item.name })}
+                    ariaLabel={t('upload.cancel_named', { name: item.name })}
+                    confirmAriaLabel={t('upload.cancel_confirm', { name: item.name })}
+                    className="composer-upload-cancel"
+                    confirmClassName="composer-upload-cancel composer-upload-cancel-armed"
+                    confirmStyle={{ color: '#f87171', borderColor: 'rgba(248,113,113,0.45)' }}
+                    resetKey={item.id}
+                    onConfirm={() => handleCancelUpload(item)}
+                  />
                 )}
                 {item.status === 'error' && (
                   <div class="composer-upload-error-actions">
@@ -10696,6 +15915,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 </div>
                 <span data-testid="composer-upload-progress" class="composer-upload-progress-value">{item.progress}%</span>
                 <div data-testid="composer-upload-stats" class="composer-upload-stats">
+                  {item.phase && <span data-testid="composer-upload-phase">{t(`upload.phase.${item.phase}`)}</span>}
+                  {item.waitingForConnection && <span>{t('upload.phase.waiting')}</span>}
                   <span>{t('upload.transferred', {
                     transferred: formatTransferBytes(transferredBytes),
                     total: formatTransferBytes(item.totalBytes),
@@ -10728,33 +15949,64 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>
       )}
 
-      {(voiceModelLoading || (inlineVoiceActive && inlineVoiceServiceLabel)) && (
-        <div class="voice-inline-chips">
-          {inlineVoiceActive && inlineVoiceServiceLabel && (
-            <div
-              data-testid="inline-voice-service-chip"
-              class="voice-active-service-chip"
-              role="status"
-              aria-live="polite"
-              title={inlineVoiceServiceLabel}
-            >
-              <span class="voice-active-service-dot" aria-hidden="true" />
-              <span class="voice-active-service-text">{inlineVoiceServiceLabel}</span>
-            </div>
-          )}
-          {voiceModelLoading && (
-            <div
-              data-testid="voice-model-loading-chip"
-              class="voice-model-loading-chip"
-              role="status"
-              aria-live="polite"
-            >
-              <span class="voice-model-loading-dot" aria-hidden="true" />
-              <span>{t('voice.loading_model')}</span>
-            </div>
-          )}
-        </div>
-      )}
+      {(() => {
+        const serviceChip = inlineVoiceActive && inlineVoiceServiceLabel ? (
+          <div
+            data-testid="inline-voice-service-chip"
+            class="voice-active-service-chip"
+            role={voiceHudMount ? undefined : 'status'}
+            aria-live={voiceHudMount ? undefined : 'polite'}
+            title={inlineVoiceServiceLabel}
+          >
+            <span class="voice-active-service-dot" aria-hidden="true" />
+            <span class="voice-active-service-text">{inlineVoiceServiceLabel}</span>
+          </div>
+        ) : null;
+        const showLoadingChip = voiceModelLoading && voiceHudMount?.mode !== 'loading';
+        const showFallbackOverlay = (!voiceHudMount && Boolean(serviceChip)) || showLoadingChip;
+        // `#imcodes-voice-hud-root` carries `aria-hidden="true"` in PC App, so keep an
+        // accessible zero-height status inside `.controls-wrapper` whenever the model
+        // badge is portaled into the HUD or the HUD suppresses the visual loading chip.
+        const srStatusParts: string[] = [];
+        if (voiceHudMount && inlineVoiceActive && inlineVoiceServiceLabel) {
+          srStatusParts.push(inlineVoiceServiceLabel);
+        }
+        if (voiceModelLoading && !showLoadingChip) {
+          srStatusParts.push(t('voice.loading_model'));
+        }
+        return (
+          <>
+            {voiceHudMount && serviceChip && createPortal(serviceChip, voiceHudMount.root)}
+            {srStatusParts.length > 0 && (
+              <div
+                data-testid="voice-hud-sr-status"
+                class="voice-sr-status"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                {srStatusParts.join(' · ')}
+              </div>
+            )}
+            {showFallbackOverlay && (
+              <div class="voice-inline-chips">
+                {!voiceHudMount && serviceChip}
+                {showLoadingChip && (
+                  <div
+                    data-testid="voice-model-loading-chip"
+                    class="voice-model-loading-chip"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span class="voice-model-loading-dot" aria-hidden="true" />
+                    <span>{t('voice.loading_model')}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {voiceHoldError && (
         <div
@@ -10835,6 +16087,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onClick={() => setInlineVoicePermissionTarget(null)}
             >
               ×
+            </button>
+          </span>
+        </div>
+      )}
+
+      {autoDictatePromptVisible && autoDictatePref.loaded && autoDictatePref.value === null && !inputDisabled && voiceAvailable && !inlineVoiceActive && (
+        <div
+          data-testid="auto-dictate-prompt"
+          class="auto-dictate-prompt"
+          role="region"
+          aria-label={t('voice.auto_dictate_prompt_title')}
+        >
+          <span class="auto-dictate-prompt-text">{t('voice.auto_dictate_prompt_title')}</span>
+          <span class="auto-dictate-prompt-actions">
+            <button
+              type="button"
+              data-testid="auto-dictate-enable-btn"
+              class="btn btn-primary auto-dictate-prompt-btn"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setAutoDictatePromptVisible(false);
+                void autoDictatePref.save(true);
+                suppressAutoDictateUntilBlurRef.current = false;
+                if (startInlineVoice()) {
+                  suppressAutoDictateUntilBlurRef.current = true;
+                }
+              }}
+            >
+              {t('voice.auto_dictate_enable')}
+            </button>
+            <button
+              type="button"
+              data-testid="auto-dictate-decline-btn"
+              class="btn btn-secondary auto-dictate-prompt-btn"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setAutoDictatePromptVisible(false);
+                void autoDictatePref.save(false);
+              }}
+            >
+              {t('voice.auto_dictate_decline')}
             </button>
           </span>
         </div>
@@ -11007,7 +16300,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           />
         </div>
 
-        {!isMobileLayout && isTransport && (
+        {!isMobileLayout && showDeliveryModeToggle && (
           <button
             type="button"
             class={`composer-delivery-mode composer-delivery-mode-desktop${directAppendMode ? ' is-append' : ' is-queue'}`}
@@ -11055,9 +16348,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             sessionName={isShareScopedSession ? activeSession.name : undefined}
             onSelectFile={(path) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const nextText = `${before}@${path} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
@@ -11077,8 +16370,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectDelegateAgent={(session) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               setPendingDelegateTarget({ session, label: buildDelegateLabel(session) });
               pendingAtTargetsRef.current = [];
               pendingConfigOverrideRef.current = null;
@@ -11101,11 +16394,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSelectAgent={(session, mode) => {
               setPendingDelegateTarget(null);
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
               const nextText = `${before}${label} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               pendingAtTargetsRef.current.push({ session, mode, label });
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -11128,11 +16421,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setPendingDelegateTarget(null);
               // Show @@all(config) — daemon expands per config. Store custom rounds + config override.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
               const nextText = `${before}${label} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               pendingAtTargetsRef.current.push({ session: '__all__', mode: 'config', label });
               // Store custom config + rounds for handleSend
               pendingConfigOverrideRef.current = { config, rounds, modeOverride };
@@ -11157,8 +16450,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // and launch the discussion directly (reuses the member-gated
               // combo launcher with the chosen round count).
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               setHasText(before.trim().length > 0);
               setAtPickerOpen(false);
               setAtPickerStage('choose');
@@ -11170,8 +16463,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // @别名 → strip the trailing `@query` fragment, then insert the
               // `;;(name)` marker via the shared value-secret helper.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
                 const range = document.createRange();
@@ -11190,8 +16483,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // @machine → strip the trailing `@query` fragment, then insert the
               // stable marker plus its human-readable display note.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
                 const range = document.createRange();
@@ -11208,9 +16501,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectSkill={(skill) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `;
-              if (divRef.current) setComposerElementText(divRef.current, nextText);
+              if (divRef.current) writeComposerManualText(divRef.current, nextText);
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
@@ -11361,14 +16654,120 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               <div style={aliasPickerGroupLabelStyle}>
                 {t('machine.category')} {machineQuery ? `— "${machineQuery}"` : ''}
               </div>
+              {inlineMachinePinned.pinned.length > 0 && (
+                <div class="controls-machine-pinned">
+                  {inlineMachinePinned.pinned.map((entry: PinnedMachineEntry, pinnedIdx: number) => {
+                    const isMerged = entry.kind === 'this_computer_agent_node';
+                    const isSelectable = inlineMachineSelectableIndices.includes(pinnedIdx);
+                    const hl = isSelectable && pinnedIdx === activeMachineIndex;
+                    const label = entry.kind === 'this_computer'
+                      ? t('target_machine.this_computer')
+                      : isMerged
+                        ? t('target_machine.this_computer_agent_node')
+                        : t('target_machine.agent_node');
+                    return (
+                      <div
+                        key={entry.kind}
+                        class="target-machine-row-wrap"
+                        role={isSelectable ? 'option' : undefined}
+                        aria-selected={isSelectable ? (hl ? 'true' : 'false') : undefined}
+                        data-hl={hl ? 'true' : undefined}
+                        style={hl ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
+                        data-testid={`controls-machine-pinned-${entry.kind}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          activateInlinePinnedEntry(entry);
+                        }}
+                        onMouseEnter={() => {
+                          if (isSelectable) setMachineHighlightIdx(pinnedIdx);
+                        }}
+                      >
+                        <span aria-hidden="true">{entry.kind === 'this_computer' ? '💻' : isMerged ? '💻·🤖' : '🤖'}</span>
+                        {entry.online !== null && (
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: '50%',
+                              flexShrink: 0,
+                              background: entry.online ? '#22c55e' : '#64748b',
+                            }}
+                          />
+                        )}
+                        <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+                            <span style={aliasPickerDimStyle}>
+                              {entry.boundToDifferentServer
+                                ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                                : entry.unsupportedPlatform
+                                  ? t('target_machine.unsupported_platform')
+                                  : entry.nodeId
+                                    ? `${entry.displayName ? `${entry.displayName} · ` : ''}${entry.nodeId}`
+                                    : entry.needsInstall && !isMerged
+                                      ? (localNodeStatus?.installing
+                                        ? t('target_machine.enabling')
+                                        : pendingLocalNodeActivation
+                                          ? t('target_machine.waiting_online')
+                                          : t('target_machine.enable_this_computer'))
+                                      : (entry.agentServerName ? `${entry.agentServerName}` : t('target_machine.pure_daemon_hint'))}
+                            </span>
+                          </span>
+                          {entry.machine?.remark && (
+                            <span
+                              class="server-remark-subtitle"
+                              title={entry.machine.remark}
+                              style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                            >
+                              {entry.machine.remark}
+                            </span>
+                          )}
+                        </span>
+                        {isMerged && entry.needsInstall && (
+                          <button
+                            type="button"
+                            class="target-machine-inline-install-btn"
+                            data-testid="controls-machine-enable-this-computer"
+                            disabled={Boolean(localNodeStatus?.installing || pendingLocalNodeActivation)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleEnableThisComputer('inline');
+                            }}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                          >
+                            {localNodeStatus?.installing
+                              ? t('target_machine.enabling')
+                              : pendingLocalNodeActivation
+                                ? t('target_machine.waiting_online')
+                                : t('target_machine.enable_this_computer')}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {pendingLocalNodeActivation && (
+                    <div class="target-machine-install-status" role="status" data-testid="target-machine-waiting-online">
+                      {t('target_machine.waiting_online')}
+                    </div>
+                  )}
+                  {localNodeInstallError && (
+                    <div class="target-machine-install-error" role="alert">{localNodeInstallError}</div>
+                  )}
+                </div>
+              )}
               {machineGroups.length > 0 && (
                 <div class="controlled-nodes-group-filter controls-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
                   <MachineGroupTabs
                     machines={machineAll}
                     group={activeMachineGroup}
                     onSelect={(nextGroup) => {
+                      const nextGroupVisibleCount = selectInlineVisibleMachines(nextGroup).length;
                       setMachineGroup(nextGroup);
-                      setMachineHighlightIdx(0);
+                      setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
                     }}
                     testIdPrefix="controls-machine-group"
                     preventBlur
@@ -11380,8 +16779,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   {machineQuery ? t('machine.no_results') : (machineAll.length > 0 ? t('controlled_nodes.team_machines_empty') : t('machine.empty'))}
                 </div>
               )}
-              {visibleMachines.map((m, idx) => {
-                const hl = idx === activeMachineIndex;
+              {visibleMachines.map(({ machine: m, isOtherGroup, groupLabels }, idx) => {
+                const itemIdx = inlinePinnedCount + idx;
+                const hl = itemIdx === activeMachineIndex;
+                const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
                 return (
                   <div
                     key={m.serverId}
@@ -11389,6 +16790,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     aria-selected={hl ? 'true' : 'false'}
                     data-machine-node-id={m.nodeId}
                     data-machine-online={m.online ? 'true' : 'false'}
+                    data-other-group={isOtherGroup ? 'true' : undefined}
                     data-hl={hl ? 'true' : undefined}
                     style={hl ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                     // Use mousedown so selecting doesn't blur the composer first.
@@ -11398,7 +16800,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       setMachineQuery('');
                       if (m.nodeId) insertMachineMarker(m.nodeId, m.displayName);
                     }}
-                    onMouseEnter={() => setMachineHighlightIdx(idx)}
+                    onMouseEnter={() => setMachineHighlightIdx(itemIdx)}
                   >
                     <span
                       style={{
@@ -11410,9 +16812,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       }}
                       title={m.online ? undefined : t('machine.offline')}
                     />
-                    <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{m.displayName}</span>
-                    <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
-                    {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
+                    <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
+                        <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
+                        {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
+                        {otherGroupLabel && (
+                          <span
+                            class="controlled-node-other-group-badge"
+                            data-testid={`controls-machine-other-group-${m.serverId}`}
+                            title={otherGroupLabel}
+                          >
+                            {otherGroupLabel}
+                          </span>
+                        )}
+                      </span>
+                      {m.remark && (
+                        <span
+                          class="server-remark-subtitle"
+                          title={m.remark}
+                          style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                        >
+                          {m.remark}
+                        </span>
+                      )}
+                    </span>
                   </div>
                 );
               })}
@@ -11539,8 +16963,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           serviceLabel={voiceHoldServiceLabel}
           fallbackReason={voiceHoldFallbackReason}
           transcriptRef={voiceHoldTranscriptRef}
+          onClose={retireOrphanedVoiceHold}
         />
-        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
+        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${showEmbeddedMobileSendButton ? ' controls-composer-with-send-compact' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
           {!isMobileLayout && !compact && (
             <>
               <div
@@ -11548,7 +16973,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 role="separator"
                 tabIndex={0}
                 aria-orientation="horizontal"
-                aria-label="Resize message input from top edge"
+                aria-label={t('session.composer_resize_top_edge_aria')}
                 aria-valuemin={COMPOSER_HEIGHT_MIN_PX}
                 aria-valuemax={COMPOSER_HEIGHT_MAX_PX}
                 aria-valuenow={sharedComposerHeight ?? undefined}
@@ -11559,34 +16984,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             </>
           )}
           <div
-            ref={divRef}
-            class={`controls-input${inputDisabled ? ' controls-input-disabled' : ''}${p2pMode !== 'solo' ? ' controls-input-p2p' : ''}${embeddedComposerActionCount > 0 ? ` controls-input-with-trailing controls-input-with-trailing-${embeddedComposerActionCount}` : ''}${fileDragActive ? ' controls-input-file-drag-over' : ''}`}
+            ref={attachComposerDomRef}
+            class={`controls-input${inputDisabled ? ' controls-input-disabled' : ''}${p2pMode !== 'solo' ? ' controls-input-p2p' : ''}${embeddedComposerActionCount > 0 ? ` controls-input-with-trailing controls-input-with-trailing-${embeddedComposerActionCount}` : ''}${inlineVoiceActive || inlineVoiceExpanded ? ' controls-input-inline-voice-expanded' : ''}${fileDragActive ? ' controls-input-file-drag-over' : ''}`}
             data-onboarding="chat-input"
             contenteditable={inputDisabled || voiceHoldActive || (voiceHoldReady && !(composerFocused || composerFocusedRef.current)) ? 'false' : 'true'}
             role="textbox"
             aria-multiline="true"
-            aria-label="Message input"
+            aria-label={t('session.message_input_aria')}
             data-placeholder={placeholder}
             spellcheck={false}
             enterkeyhint={isMobileLayout ? 'send' : undefined}
             style={{
               ...(p2pMode !== 'solo' ? { borderColor: getP2pModeColor(p2pMode), boxShadow: `0 0 0 1px ${getP2pModeColor(p2pMode)}40` } : {}),
-              ...(sharedComposerHeight !== null && !isMobileLayout && !compact ? {
-                height: `${sharedComposerHeight}px`,
-                minHeight: `${sharedComposerHeight}px`,
-                maxHeight: `${sharedComposerHeight}px`,
-              } : {}),
+              ...(sharedComposerHeight !== null && !isMobileLayout && !compact ? (
+                inlineVoiceActive || inlineVoiceExpanded
+                  ? {
+                      height: 'auto',
+                      minHeight: `${sharedComposerHeight}px`,
+                      maxHeight: `${Math.max(sharedComposerHeight, 240)}px`,
+                    }
+                  : {
+                      height: `${sharedComposerHeight}px`,
+                      minHeight: `${sharedComposerHeight}px`,
+                      maxHeight: `${sharedComposerHeight}px`,
+                    }
+              ) : {}),
             }}
             onFocus={handleFocus}
             onBlur={handleBlur}
-            onClick={() => {
+            onClick={(event) => {
               const el = divRef.current;
+              const tapState = composerTapStateRef.current;
+              composerTapStateRef.current = null;
+              const skipZoomCaretForInitialVoiceTap = skipZoomCaretOnNextClickRef.current;
+              skipZoomCaretOnNextClickRef.current = false;
               if (!el || suppressComposerClickFocusRef.current) {
                 pendingMobileInitialEndFocusRef.current = null;
+                pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
               if (inputDisabledRef.current) {
                 pendingMobileInitialEndFocusRef.current = null;
+                pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
               if (
@@ -11595,7 +17034,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               ) {
                 retireOrphanedVoiceHold();
               }
-              if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) return;
+              if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) {
+                pendingTouchClickFocusConfirmRef.current = null;
+                return;
+              }
+              if (confirmPendingTouchFocusAndAutoDictate()) {
+                pendingMobileInitialEndFocusRef.current = null;
+                return;
+              }
               const shouldMoveInitialMobileToEnd = pendingMobileInitialEndFocusRef.current !== null;
               pendingMobileInitialEndFocusRef.current = null;
               const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 640;
@@ -11610,21 +17056,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     : undefined,
                 );
               }
+              const clickX = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.x : event.clientX;
+              const clickY = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.y : event.clientY;
+              if (
+                !skipZoomCaretForInitialVoiceTap
+                && !inlineVoiceActiveRef.current
+                && !imeComposingRef.current
+                && !tapState?.moved
+                && !event.shiftKey
+                && event.detail <= 1
+                && !(clickX === 0 && clickY === 0 && event.detail === 0)
+                && (el.textContent?.length ?? 0) > 0
+                && el.getAttribute('contenteditable') === 'true'
+              ) {
+                const appliedPreFocus = tapState?.preFocusCaret
+                  ? applyContentEditableCaretTarget(el, tapState.preFocusCaret)
+                  : false;
+                if (!appliedPreFocus) {
+                  placeContentEditableCaretAtPoint(el, clickX, clickY);
+                }
+              }
+              const postHoldClickBlocked = !!tapState?.holdActivated || Date.now() < postVoiceHoldClickGuardUntilRef.current;
+              maybeTriggerAutoDictateOnComposerActivation(
+                !postHoldClickBlocked && !tapState?.moved && (event.button === undefined || event.button === 0),
+              );
             }}
             onPointerDown={handleComposerVoicePointerDown}
             onPointerMove={handleComposerVoicePointerMove}
             onPointerUp={(e) => handleComposerVoicePointerEnd(e, false)}
             onPointerCancel={(e) => handleComposerVoicePointerEnd(e, true)}
+            onTouchEnd={() => confirmPendingTouchFocus(false)}
             onContextMenu={(e) => {
               pendingMobileInitialEndFocusRef.current = null;
+              pendingTouchClickFocusConfirmRef.current = null;
               if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) {
                 e.preventDefault();
               }
             }}
             onInput={(event) => {
-              if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-                interruptInlineVoiceForManualEdit();
-              }
+              invalidateInlineVoiceIfPendingEdit({ onlyIfTextChanged: true });
               const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
               const editingText = divRef.current
                 ? readComposerElementText(divRef.current, { preserveEditingLines: true })
@@ -11633,7 +17103,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 editingText,
                 getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
               );
-              setHasText(!!currentText.trim());
+              const nextHasText = !!currentText.trim();
+              hasTextRef.current = nextHasText;
+              setHasText(nextHasText);
+              if (!nextHasText) {
+                setInlineVoiceExpanded(false);
+              }
+              if (divRef.current && !programmaticVoiceWriteRef.current) {
+                const liveSel = getComposerSelectionOffsets(divRef.current);
+                if (liveSel) {
+                  lastComposerSelectionRef.current = {
+                    start: liveSel.start,
+                    end: liveSel.end,
+                    textSnapshot: editingText,
+                  };
+                }
+              }
               publishComposerText(currentText);
               syncMobileComposerMetrics();
               if (sendWarning) clearSendWarning();
@@ -11644,8 +17129,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
               // Detect @/@@: use end of text (contentEditable anchorOffset is unreliable)
               const text = currentText;
+              const inputEvent = event as InputEvent;
+              if (imeComposingRef.current && shouldHealImeOnInputEvent(inputEvent)) {
+                imeComposingRef.current = false;
+              }
               const inputIsComposing = imeComposingRef.current
-                || (event as InputEvent).isComposing === true;
+                || inputEvent.isComposing === true;
               const suppressQuickPhrase = quickPhraseInputSuppressRef.current;
               quickPhraseInputSuppressRef.current = false;
               const pasteSuppressed = aliasPasteSuppressRef.current;
@@ -11661,8 +17150,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 setAtQuery('');
                 setAliasPickerOpen(false);
                 setAliasQuery('');
-                setMachinePickerOpen(false);
-                setMachineQuery('');
+                dismissInlineMachinePicker();
                 setTaskPairPickerOpen(false);
                 setTaskPairQuery('');
                 closeQuickSuggestions();
@@ -11673,7 +17161,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // text as the topic. (Single-agent @@ selection was removed — it
               // had little value vs. the combo/flow team discussion.) Strip the
               // @@ trigger but keep the preceding text as the topic.
-              const doubleAt = text.match(/@@[\w-]*$/);
+              const doubleAt = !inputIsComposing ? text.match(/[@\uFF20]{2}[\w-]*$/) : null;
               const cloudDocTrigger = !doubleAt && !inputIsComposing && !cloudDocPasteSuppressed
                 ? matchInlineCloudDocTrigger(text)
                 : null;
@@ -11683,8 +17171,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 && !cloudDocPasteSuppressed;
 
               if (doubleAt) {
-                const before = text.replace(/@@[\w-]*$/, '');
-                if (divRef.current) setComposerElementText(divRef.current, before);
+                const before = text.replace(/[@\uFF20]{2}[\w-]*$/, '');
+                if (divRef.current) writeComposerManualText(divRef.current, before);
                 setHasText(!!before.trim());
                 closeCompetingPickersForCloudDoc();
                 if (cloudDocPickerOpen) closeCloudDocPicker();
@@ -11747,8 +17235,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   }
                 }
 
-                // Single @ → choose stage (files + agents menu)
-                const singleAt = text.match(/@([^\s@]*)$/);
+                // Single @ / fullwidth ＠ → choose stage (files + agents menu)
+                const singleAt = text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
                 if (singleAt) {
                   const query = singleAt[1];
                   if (!atPickerOpen) {
@@ -11783,7 +17271,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // Inline `;` alias autocomplete. Independent of the @ trigger.
                 // Suppressed during IME composition and on the input event that
                 // immediately follows a paste (both must not open the picker).
-                const aliasTrigger = (imeComposingRef.current || pasteSuppressed)
+                const aliasTrigger = (inputIsComposing || pasteSuppressed)
                   ? null
                   : matchInlineAliasTrigger(text);
                 if (aliasTrigger !== null) {
@@ -11797,18 +17285,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
                 // Inline `^` machine autocomplete. Independent of the `@`/`;`
                 // triggers. Suppressed during IME composition and on the input
-                // event immediately following a paste (both must not open it).
-                const machineTrigger = (imeComposingRef.current || machinePasteSuppressed)
-                  ? null
-                  : matchInlineMachineTrigger(text);
-                if (machineTrigger !== null) {
-                  setMachineQuery(machineTrigger);
-                  setMachineHighlightIdx(0);
-                  setMachinePickerOpen(true);
-                } else if (machinePickerOpen) {
-                  setMachinePickerOpen(false);
-                  setMachineQuery('');
-                }
+                // event immediately following a paste when the picker was closed.
+                syncInlineMachinePicker(text, !(inputIsComposing || machinePasteSuppressed));
 
                 const taskPairTrigger = inputIsComposing ? null : matchTaskPairReferenceTrigger(text);
                 const taskPairMatches = taskPairTrigger === null
@@ -11831,91 +17309,69 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onDragLeave={handleFileDragLeave}
             onDrop={handleFileDrop}
           />
-          {embeddedComposerActionCount > 0 && (
-            <div class="controls-composer-trailing-actions">
-              {showEmbeddedVoiceButton && (
-                <button
-                  class={`btn btn-voice btn-voice-embedded${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
-                  // Open on pointerdown (fires synchronously at touch-start) so the
-                  // tap is never lost to the ~300ms click delay or to a re-render
-                  // unmounting this conditionally-rendered button mid-gesture, and
-                  // suppress the trailing synthetic click on the same tap.
-                  onPointerDown={(e) => {
-                    if (e.button !== undefined && e.button !== 0) return;
-                    e.preventDefault();
-                    suppressNextVoiceButtonClickRef.current = true;
-                    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-                    }
-                    suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
-                      suppressNextVoiceButtonClickTimerRef.current = null;
-                      suppressNextVoiceButtonClickRef.current = false;
-                    }, 400);
-                    handleVoiceButtonActivate();
-                  }}
-                  onClick={() => {
-                    if (suppressNextVoiceButtonClickRef.current) {
-                      suppressNextVoiceButtonClickRef.current = false;
-                      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-                        suppressNextVoiceButtonClickTimerRef.current = null;
-                      }
-                      return;
-                    }
-                    handleVoiceButtonActivate();
-                  }}
-                  disabled={inputDisabled}
-                  aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
-                  data-voice-trigger="embedded"
-                  data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
-                  data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-                  title={hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input')}
-                  aria-label={t('voice.voice_input')}
-                >
-                  🎙
-                </button>
-              )}
-              {showEmbeddedAttachmentButton && (
-                <button
-                  class="btn btn-voice btn-attachment-embedded"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={inputDisabled || uploading}
-                  title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                  aria-label={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                >
-                  {uploading ? '…' : '\u{1F4CE}'}
-                </button>
-              )}
-            </div>
-          )}
+          <ComposerTrailingActionsSection
+            isMobileLayout={isMobileLayout}
+            voiceAvailable={voiceAvailable}
+            inlineDesktopVoice={inlineDesktopVoice}
+            hasText={hasText}
+            inlineVoiceActive={inlineVoiceActive}
+            autoDictate={autoDictateEnabled}
+            composerFocusedRef={composerFocusedRef}
+            subscribeFocus={subscribeComposerFocus}
+            embeddedVoiceButtonRef={embeddedVoiceButtonRef}
+            embeddedPasteButtonRef={embeddedPasteButtonRef}
+            nativePasteOverlayActive={nativePasteOverlayActive}
+            inputDisabled={inputDisabled}
+            sendDisabled={sendDisabled}
+            showEmbeddedMobileSendButton={showEmbeddedMobileSendButton}
+            hasVoiceNotepadDraft={hasVoiceNotepadDraft}
+            onPointerDownVoice={handleEmbeddedVoicePointerDown}
+            onPointerMoveVoice={handleEmbeddedVoicePointerMove}
+            onPointerUpVoice={handleEmbeddedVoicePointerUp}
+            onPointerCancelVoice={handleEmbeddedVoicePointerCancel}
+            onPointerLeaveVoice={handleEmbeddedVoicePointerLeave}
+            onLostPointerCaptureVoice={handleEmbeddedVoiceLostPointerCapture}
+            onContextMenuVoice={handleEmbeddedVoiceContextMenu}
+            onClickVoice={handleEmbeddedVoiceClick}
+            onPasteClick={handleMobilePasteClick}
+            onSend={handleSend}
+            embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
+              <ComposerUploadAction
+                layout={uploadActionLayout}
+                buttonClass="btn btn-voice btn-attachment-embedded"
+                {...sharedUploadActionProps}
+                uploadingGlyph="…"
+                preferOpenDown={isMobileLayout && mobileComposerExpanded}
+                preventPointerBlur
+              />
+            ) : null}
+          />
         </div>
-        {isMobileLayout && isTransport && (
+        {isMobileLayout && (showMobileStackedAttachmentButton || showDeliveryModeToggle) && (
           <div class="composer-mobile-side-actions">
             {showMobileStackedAttachmentButton && (
+              <ComposerUploadAction
+                layout={uploadActionLayout}
+                buttonClass="btn btn-voice btn-attachment-mobile-stacked"
+                {...sharedUploadActionProps}
+                uploadingGlyph="…"
+                preferOpenDown={false}
+                preventPointerBlur
+              />
+            )}
+            {showDeliveryModeToggle && (
               <button
                 type="button"
-                class="btn btn-voice btn-attachment-mobile-stacked"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => fileInputRef.current?.click()}
-                disabled={inputDisabled || uploading}
-                title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                aria-label={uploading ? t('upload.uploading') : t('upload.upload_file')}
+                class={`composer-delivery-mode composer-delivery-mode-mobile${directAppendMode ? ' is-append' : ' is-queue'}`}
+                onClick={handleDeliveryModeToggle}
+                aria-pressed={directAppendMode}
+                aria-label={`${deliveryModeLabel}: ${deliveryModeDescription}`}
+                title={deliveryModeDescription}
+                disabled={inputDisabled}
               >
-                {uploading ? '…' : '\u{1F4CE}'}
+                <ComposerDeliveryModeIcon append={directAppendMode} />
               </button>
             )}
-            <button
-              type="button"
-              class={`composer-delivery-mode composer-delivery-mode-mobile${directAppendMode ? ' is-append' : ' is-queue'}`}
-              onClick={handleDeliveryModeToggle}
-              aria-pressed={directAppendMode}
-              aria-label={`${deliveryModeLabel}: ${deliveryModeDescription}`}
-              title={deliveryModeDescription}
-              disabled={inputDisabled}
-            >
-              <ComposerDeliveryModeIcon append={directAppendMode} />
-            </button>
           </div>
         )}
         {serverId && (
@@ -11925,39 +17381,82 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               type="file"
               multiple
               style={{ display: 'none' }}
-              onChange={(e) => {
-                const input = e.target as HTMLInputElement;
-                void handleFileUpload(input.files);
-                input.value = '';
-              }}
+              onChange={handleDirectUploadInputChange}
             />
+            {r2RelayAvailable && (
+              <input
+                ref={relayFileInputRef}
+                data-testid="composer-r2-upload-input"
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (isAndroidRef.current) {
+                    handleAndroidPickerInputChange('relay_files', e);
+                    return;
+                  }
+                  const input = e.target as HTMLInputElement;
+                  void handleFileUpload(input.files, { preferRelay: true });
+                  input.value = '';
+                }}
+              />
+            )}
+            {isAndroid && (
+              <>
+                <input
+                  ref={cameraInputRef}
+                  data-testid="composer-camera-upload-input"
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleAndroidPickerInputChange('camera', e)}
+                />
+                <input
+                  ref={galleryInputRef}
+                  data-testid="composer-gallery-upload-input"
+                  type="file"
+                  accept="image/*,video/*"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleAndroidPickerInputChange('gallery', e)}
+                />
+                <input
+                  ref={androidFileInputRef}
+                  data-testid="composer-android-file-upload-input"
+                  type="file"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleAndroidPickerInputChange('android_files', e)}
+                />
+              </>
+            )}
             {!isMobileLayout && (
-              <button
-                class="btn btn-voice"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={inputDisabled || uploading}
-                title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-              >
-                {uploading ? '...' : '\u{1F4CE}'}
-              </button>
+              <ComposerUploadAction
+                layout={uploadActionLayout}
+                buttonClass="btn btn-voice"
+                {...sharedUploadActionProps}
+                uploadingGlyph="..."
+              />
             )}
           </>
         )}
-        {!isMobileLayout && VoiceInput.isAvailable() && (
-          <button
-            class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => handleVoiceButtonActivate()}
-            disabled={inputDisabled}
-            aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
-            data-voice-trigger="desktop"
-            data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
-            data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-            title={hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input')}
-          >
-            🎙
-          </button>
-        )}
+        <ComposerDesktopVoiceTrigger
+          isMobileLayout={isMobileLayout}
+          voiceAvailable={voiceAvailable}
+          inlineDesktopVoice={inlineDesktopVoice}
+          hasText={hasText}
+          inlineVoiceActive={inlineVoiceActive}
+          autoDictate={autoDictateEnabled}
+          composerFocusedRef={composerFocusedRef}
+          subscribeFocus={subscribeComposerFocus}
+          desktopVoiceButtonRef={desktopVoiceButtonRef}
+          pendingDesktopVoiceFocusRef={pendingDesktopVoiceFocusRef}
+          inputDisabled={inputDisabled}
+          hasVoiceNotepadDraft={hasVoiceNotepadDraft}
+          onActivate={() => handleVoiceButtonActivate()}
+          onToggleAutoDictate={handleToggleAutoDictateFromMic}
+        />
         {showPcVoiceMicSelect && (() => {
           const resolvedAutoPhysical = pcVoiceDevices.find((d) => d.isDefault && d.isPhysical)
             ?? pcVoiceDevices.find((d) => d.isPhysical)
@@ -11997,7 +17496,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <button
             class="btn btn-primary"
             onClick={handleSend}
-            disabled={inputDisabled || uploading || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected}
+            disabled={sendDisabled}
           >
             {t('common.send')}
           </button>
@@ -12081,7 +17580,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     <SessionActionMenuIcon kind="settings" />
                     <span class="session-action-menu-label">{t('session.settings')}</span>
                   </button>
-                  {supportsSupervisionSurface && (
+                  {supportsSupervisionSurface && !nonDeveloperMode && (
                     <button
                       class="menu-item session-action-menu-item"
                       onClick={() => { onSettings({ surface: 'supervision' }); setMenuOpen(false); }}
@@ -12091,6 +17590,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     </button>
                   )}
                 </>
+              )}
+              {(onOpenVoiceHotwordsSettings || hasVoiceHotwordsSettingsHandler()) && (
+                <button
+                  class="menu-item session-action-menu-item"
+                  data-testid="session-menu-voice-hotwords"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    if (onOpenVoiceHotwordsSettings) {
+                      onOpenVoiceHotwordsSettings(resolvedVoiceHotwordProjectKey);
+                    } else {
+                      openVoiceHotwordsSettings(resolvedVoiceHotwordProjectKey);
+                    }
+                  }}
+                >
+                  <SessionActionMenuIcon kind="settings" />
+                  <span class="session-action-menu-label">{t('settings.voice_hotwords_title')}</span>
+                </button>
               )}
               {canShowCloneGroupAction && (
                 <button
@@ -12281,6 +17797,131 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>
       </div>
     )}
+    {activePendingUploadChoice && (() => {
+      const files = activePendingUploadChoice.files;
+      const totalBytes = files.reduce((sum, file) => sum + (Number.isFinite(file.size) ? file.size : 0), 0);
+      const summaryText = files.length === 1
+        ? t('upload.choice_single', {
+            name: files[0]?.name || 'file',
+            size: formatByteSize(totalBytes),
+          })
+        : t('upload.choice_multi', {
+            count: files.length,
+            size: formatByteSize(totalBytes),
+          });
+      const previewFiles = files.length > 1 ? files.slice(0, 3) : [];
+      const extraFileCount = Math.max(0, files.length - previewFiles.length);
+      return (
+        <div
+          class="ask-dialog-overlay"
+          data-testid="upload-transport-choice-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              handleCancelUploadChoice();
+            }
+          }}
+          onPaste={(e) => {
+            const files = (e as ClipboardEvent).clipboardData?.files;
+            if (!files || files.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            requestOrUploadFiles(files, 'paste');
+          }}
+          onDragEnter={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDragOver={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDrop={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setFileDragActive(false);
+            requestOrUploadFiles(de.dataTransfer?.files ?? null, 'drop');
+          }}
+        >
+          <div
+            class="ask-dialog upload-choice-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="upload-choice-dialog-title"
+            data-testid="upload-transport-choice-dialog"
+            tabIndex={-1}
+          >
+            <h2 id="upload-choice-dialog-title" class="upload-choice-title">
+              {t('upload.choice_title')}
+            </h2>
+            <div class="upload-choice-summary" data-testid="upload-choice-summary">
+              {summaryText}
+            </div>
+            {previewFiles.length > 0 && (
+              <div class="upload-choice-file-list" data-testid="upload-choice-file-list">
+                {previewFiles.map((file, idx) => (
+                  <div class="upload-choice-file-item" key={`${file.name}-${file.size}-${idx}`} title={file.name}>
+                    {file.name || `file-${idx + 1}`}
+                  </div>
+                ))}
+                {extraFileCount > 0 && (
+                  <div class="upload-choice-file-item">
+                    {t('upload.choice_more', { count: extraFileCount })}
+                  </div>
+                )}
+              </div>
+            )}
+            <div class="upload-choice-hint">{t('upload.choice_hint')}</div>
+            <label class="upload-choice-remember">
+              <input
+                type="checkbox"
+                data-testid="upload-choice-remember-checkbox"
+                checked={rememberUploadDefault}
+                onChange={(e) => setRememberUploadDefault((e.target as HTMLInputElement).checked)}
+              />
+              <span class="upload-choice-remember-text">
+                <span>{t('upload.choice_remember_label')}</span>
+                <span class="upload-choice-remember-hint">{t('upload.choice_remember_hint')}</span>
+              </span>
+            </label>
+            <div class="ask-actions upload-choice-actions">
+              <button
+                type="button"
+                class="ask-btn-cancel"
+                data-testid="upload-choice-cancel-btn"
+                onClick={handleCancelUploadChoice}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                class="upload-choice-relay-btn"
+                data-testid="upload-choice-relay-btn"
+                onClick={() => handleConfirmUploadChoice(true)}
+              >
+                <ComposerRelayUploadIcon />
+                <span>{t('r2_relay.upload_btn')}</span>
+              </button>
+              <button
+                ref={uploadChoiceDirectBtnRef}
+                type="button"
+                class="ask-btn-submit"
+                data-testid="upload-choice-direct-btn"
+                onClick={() => handleConfirmUploadChoice(false)}
+              >
+                {t('upload.choice_direct_btn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    })()}
     {inlineVoiceActive && inlineVoiceRobotHostRef.current && createPortal(
       <VoiceStreamingRobot active={inlineVoiceActive || inlineVoiceRecognizing} level={inlineVoiceLevel} />,
       inlineVoiceRobotHostRef.current,
@@ -12296,6 +17937,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onSendNotepad={handleVoiceNotepadSend}
       draftScope={voiceNotepadDraftScope}
       sessionLabel={composerTargetName}
+      projectKey={resolvedVoiceHotwordProjectKey}
+      onOpenHotwordsSettings={(onOpenVoiceHotwordsSettings || hasVoiceHotwordsSettingsHandler())
+        ? () => {
+            if (onOpenVoiceHotwordsSettings) {
+              onOpenVoiceHotwordsSettings(resolvedVoiceHotwordProjectKey);
+            } else {
+              openVoiceHotwordsSettings(resolvedVoiceHotwordProjectKey);
+            }
+          }
+        : undefined}
       autoStartListening={voiceOverlayAutoStart}
       initialText={voiceOverlayInitialText !== null ? voiceOverlayInitialText : (divRef.current ? readComposerElementText(divRef.current) : '')}
     />

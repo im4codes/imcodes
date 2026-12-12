@@ -18,6 +18,7 @@ import {
   TASK_PAIR_NO_AUDITOR,
 } from '../../shared/task-pair.js';
 import { taskPairChecklistCounts } from '../../shared/task-pair-checklist.js';
+import { buildGlobalTaskAuditSummary } from '../../shared/task-pair-brief.js';
 import {
   supervisionConsoleStatusGroup,
   type SupervisionConsoleSessionState,
@@ -75,6 +76,7 @@ export function buildPairConsoleRow(
     decisionRequest?: TaskPairDecisionRecord;
     latestDecision?: TaskPairDecisionRecord;
     dependencyTitles?: Record<string, string>;
+    completedDepIds?: readonly string[];
   },
 ): SupervisionTaskConsolePairUpsert {
   const pair = stored.state;
@@ -104,7 +106,7 @@ export function buildPairConsoleRow(
       decisionRevision: taskPairDecisionRevision(pair),
       ...(options.latestDecision ? { latestDecision: options.latestDecision } : {}),
       ...(options.decisionRequest ? { decisionRequest: options.decisionRequest } : {}),
-      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, options.dependencyTitles) } : {}),
+      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, options.dependencyTitles, options.completedDepIds) } : {}),
       status: pair.status,
       flags: [...pair.flags],
       ...(pair.flagSides ? { flagSides: { ...pair.flagSides } } : {}),
@@ -122,10 +124,13 @@ export function buildPairConsoleRow(
       ...(pair.executor ? (() => { const p = resolve?.(pair.executor!, pair.updatedAt); return { executorLabel: p?.label, executorModel: p?.model ?? pair.executorModel, executorThinking: p?.thinking ?? pair.executorThinking, executorState: p?.state }; })() : pair.executorModel || pair.executorThinking ? { executorModel: pair.executorModel, executorThinking: pair.executorThinking } : {}),
       ...(pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? (() => { const p = resolve?.(pair.auditor!, pair.updatedAt); return { auditorLabel: p?.label, auditorModel: p?.model ?? pair.auditorModel, auditorThinking: p?.thinking ?? pair.auditorThinking, auditorState: p?.state }; })() : pair.auditor === TASK_PAIR_NO_AUDITOR ? { auditorModel: TASK_PAIR_NO_AUDITOR } : pair.auditorModel || pair.auditorThinking ? { auditorModel: pair.auditorModel, auditorThinking: pair.auditorThinking } : {}),
       ...(pair.lastVerdict ? { severityCounts: { ...pair.lastVerdict.counts }, lastVerdict: pair.lastVerdict.verb } : {}),
+      lastAudit: buildGlobalTaskAuditSummary(pair.lastVerdict, pair.blocking) ?? null,
       ...(pair.flags.includes('waiting_for_capacity') ? { waitingReason: pair.capacityWaitReason ?? null } : {}),
-      ...(pair.brief
+      ...(pair.brief !== undefined
         ? {
-          ...(options.inlineBrief ? { brief: pair.brief } : { briefRevision: taskPairBriefRevision(pair.brief) }),
+          ...(pair.brief
+            ? (options.inlineBrief ? { brief: pair.brief } : { briefRevision: taskPairBriefRevision(pair.brief) })
+            : {}),
           checklist: taskPairChecklistCounts(pair.brief),
         }
         : {}),

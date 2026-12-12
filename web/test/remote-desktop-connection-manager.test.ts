@@ -707,4 +707,24 @@ describe('RemoteDesktopConnectionManager', () => {
 
     vi.useRealTimers();
   });
+
+  it('preserves 2-arg createClient arity when accountUserId is omitted and forwards explicit null or companion userId when set', () => {
+    const createClientArgs: unknown[][] = [];
+    const manager = new RemoteDesktopConnectionManager({
+      createClient: (...args: unknown[]) => {
+        createClientArgs.push(args);
+        return new FakeConnectionClient(args[1] as ConstructorParameters<typeof FakeConnectionClient>[0]);
+      },
+    });
+
+    manager.connection({ serverId: 'server-single' });
+    manager.connection({ serverId: 'server-primary', accountUserId: null });
+    manager.connection({ serverId: 'server-comp', accountUserId: 'usr-comp' });
+
+    expect(createClientArgs[0]).toHaveLength(2);
+    expect(createClientArgs[1]).toHaveLength(3);
+    expect(createClientArgs[1]?.[2]).toEqual({ accountUserId: null });
+    expect(createClientArgs[2]).toHaveLength(3);
+    expect(createClientArgs[2]?.[2]).toEqual({ accountUserId: 'usr-comp' });
+  });
 });

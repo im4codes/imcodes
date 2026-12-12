@@ -170,6 +170,52 @@ export function normalizeAgyModelId(rawModel?: string | null): string | undefine
   return trimmed;
 }
 
+const AGY_CLAUDE_MODEL_RE = /^claude-(?:opus|sonnet)-(?:5-5(?:-(?:low|medium|high))?|\d+(?:[.-]\d+)*-thinking)$/i;
+
+/**
+ * Filters known foreign SDK / preset model IDs out when entering or launching
+ * `agy-sdk` so cross-provider switches fall back to AGY's default model while
+ * keeping valid AGY models (including `gpt-oss-*`, `gemini-*`, AGY Claude
+ * models) and test stub IDs intact.
+ */
+export function sanitizeAgyStartupModel(rawModel?: string | null): string | undefined {
+  const normalized = normalizeAgyModelId(rawModel);
+  if (!normalized) return undefined;
+  const lower = normalized.toLowerCase();
+
+  if (
+    isAgyModelId(lower)
+    || /^gpt-oss-/i.test(lower)
+    || AGY_CLAUDE_MODEL_RE.test(lower)
+  ) {
+    return normalized;
+  }
+
+  const isForeignModel =
+    lower === 'default'
+    || lower === 'auto'
+    || lower === 'coder-model'
+    || lower === 'opus'
+    || lower === 'sonnet'
+    || lower === 'haiku'
+    || lower === 'fable'
+    || lower.includes('[1m]')
+    || /^gpt-\d/i.test(lower)
+    || /^o\d(?:$|[-_.])/i.test(lower)
+    || /^codex(?:$|[-_.])/i.test(lower)
+    || /^claude-/i.test(lower)
+    || /^qwen/i.test(lower)
+    || /^kimi/i.test(lower)
+    || /^deepseek/i.test(lower)
+    || /^grok/i.test(lower)
+    || /^muse/i.test(lower)
+    || /^minimax/i.test(lower)
+    || /^glm/i.test(lower)
+    || /^hy\d/i.test(lower)
+    || lower.includes('/');
+  return isForeignModel ? undefined : normalized;
+}
+
 /**
  * Resolves the effective AGY model id for runtime/CLI execution, falling back to
  * `AGY_DEFAULT_MODEL_ID` whenever no explicit model was selected or a bare backend
@@ -192,3 +238,36 @@ export const AGY_NATIVE_START_NOT_ATTEMPTED = 'agyNativeStartNotAttempted' as co
 
 /** An RPC rejection without a returned native id is not proof of non-creation. */
 export const AGY_NATIVE_START_RECOVERY_HINT = 'Use Start over (session_restart reset=true) to explicitly create a new conversation. The previous native creation outcome is unknown; automatic fresh retry is disabled.';
+
+export const AGY_UNRECOVERABLE_SESSION_MESSAGE =
+  'This Antigravity session cannot auto-resume (missing native session id). Use /handoff or Start over to create a new conversation.';
+
+export interface AgySessionRecoverabilityInput {
+  agentType?: string | null;
+  providerId?: string | null;
+  providerResumeId?: string | null;
+  agyNativeSessionState?: AgyNativeSessionState | string | null;
+  hasLiveRuntime?: boolean | (() => boolean);
+}
+
+/**
+ * True when an `agy-sdk` session cannot safely auto-start or auto-resume
+ * (no live bound runtime, no persisted `providerResumeId`, and no explicit
+ * `UNSTARTED` proof). Recovery requires `/handoff` or `Start over (reset=true)`.
+ */
+export function isUnrecoverableAgySession(input: AgySessionRecoverabilityInput): boolean {
+  if (input.agentType !== AGY_SDK_PROVIDER_ID && input.providerId !== AGY_SDK_PROVIDER_ID) {
+    return false;
+  }
+  if (typeof input.providerResumeId === 'string' && input.providerResumeId.trim().length > 0) {
+    return false;
+  }
+  if (input.agyNativeSessionState === AGY_NATIVE_SESSION_STATE.UNSTARTED) {
+    return false;
+  }
+  const hasLiveRuntime = typeof input.hasLiveRuntime === 'function'
+    ? input.hasLiveRuntime()
+    : input.hasLiveRuntime;
+  if (hasLiveRuntime) return false;
+  return true;
+}

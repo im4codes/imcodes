@@ -9,6 +9,12 @@ import { ensureContextNamespace, writeContextObservation, writeProcessedProjecti
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import { projectionOwnerCache } from '../../src/daemon/memory-projection-owner-cache.js';
 import { setMemoryInjectionEnabled } from '../../src/context/memory-injection-toggle.js';
+import { getContextStoreClient } from '../../src/store/context-store-worker-client.js';
+import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
+import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
+import { __clearSshEndpointCacheForTests } from '../../src/repo/detector.js';
+import { setRepoExecFile } from '../../src/repo/repo-exec.js';
+import { GitOriginRepositoryIdentityService } from '../../src/agent/repository-identity-service.js';
 
 const detectRepoMock = vi.hoisted(() => vi.fn());
 
@@ -34,6 +40,8 @@ describe('resolveTransportContextBootstrap', () => {
   beforeEach(() => {
     detectRepoMock.mockReset();
     __clearOriginUrlCacheForTests();
+    __clearSshEndpointCacheForTests();
+    setRepoExecFile(null);
     resetMemoryShortRefsForTests();
     projectionOwnerCache.clear();
     configureSharedContextRuntime(null);
@@ -46,6 +54,8 @@ describe('resolveTransportContextBootstrap', () => {
   });
 
   afterEach(async () => {
+    setRepoExecFile(null);
+    __clearSshEndpointCacheForTests();
     await cleanupIsolatedSharedContextDb(tempDir);
     if (tempProjectDir) await rm(tempProjectDir, { recursive: true, force: true });
     tempProjectDir = undefined;
@@ -833,18 +843,56 @@ describe('resolveTransportContextBootstrap', () => {
       projectId: 'github.com/acme/repo',
       userId: 'user-1',
     });
-    const sharedStartup = await buildTransportStartupMemory({
+    const unverifiedLocalSharedStartup = await buildTransportStartupMemory({
       scope: 'project_shared',
       projectId: 'github.com/acme/repo',
       enterpriseId: 'ent-1',
       workspaceId: 'ws-1',
     });
+    const sharedStartup = await buildTransportStartupMemory({
+      scope: 'project_shared',
+      projectId: 'github.com/acme/repo',
+      enterpriseId: 'ent-1',
+      workspaceId: 'ws-1',
+    }, {
+      remoteItems: [
+        {
+          id: 'proj-shared-ws1',
+          type: 'processed',
+          scope: 'project_shared',
+          projectId: 'github.com/acme/repo',
+          enterpriseId: 'ent-1',
+          workspaceId: 'ws-1',
+          projectionClass: 'recent_summary',
+          summary: 'Shared startup memory',
+          createdAt: now - 90,
+          updatedAt: now - 40,
+          hitCount: 0,
+        },
+        {
+          id: 'proj-shared-other-ws',
+          type: 'processed',
+          scope: 'project_shared',
+          projectId: 'github.com/acme/repo',
+          enterpriseId: 'ent-1',
+          workspaceId: 'ws-other',
+          projectionClass: 'recent_summary',
+          summary: 'Cross-workspace secret memory',
+          createdAt: now - 80,
+          updatedAt: now - 30,
+          hitCount: 0,
+        },
+      ],
+    });
 
     expect(personalStartup?.items).toHaveLength(1);
     expect(personalStartup?.items[0]?.summary).toContain('Personal');
     expect(personalStartup?.injectedText).toContain('reference only');
+    // Unverified local SQLite project_shared rows must never be trusted offline.
+    expect(unverifiedLocalSharedStartup?.items ?? []).toHaveLength(0);
     expect(sharedStartup?.items).toHaveLength(1);
     expect(sharedStartup?.items[0]?.summary).toContain('Shared');
+    expect(sharedStartup?.injectedText).not.toContain('Cross-workspace secret memory');
   });
   describe('a backend that never answers cannot hold the bootstrap', () => {
     /** Accepts the request and never replies; only the caller's abort signal ends it. */
@@ -915,5 +963,234 @@ describe('resolveTransportContextBootstrap', () => {
       onNamespaceResolved: () => { throw new Error('observer bug'); },
     });
     expect(result.namespace).toEqual({ scope: 'personal', projectId: 'github.com/acme/repo' });
+  });
+
+  it('short-circuits context-store RPCs when daemon memory is disabled while preserving Managed Skills and recovers when re-enabled', async () => {
+    const switchPath = join(tempDir, 'memory-daemon-switch.json');
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', switchPath);
+    vi.stubEnv(memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.skills), '1');
+
+    tempProjectDir = await mkdtemp(join(tmpdir(), 'runtime-skill-disable-'));
+    const skillDir = join(tempProjectDir, '.imc', 'skills', 'testing');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(join(tempProjectDir, '.imc', 'skills', SKILL_REGISTRY_FILE_NAME), JSON.stringify({
+      schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+      generatedAt: 1000,
+      entries: [{
+        schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+        key: 'testing/managed-check',
+        layer: 'project_escape_hatch',
+        metadata: {
+          schemaVersion: 1,
+          name: 'managed-check',
+          category: 'testing',
+          description: 'Verify managed skill still injects when daemon memory is off.',
+        },
+        path: join(skillDir, 'managed-check.md'),
+        displayPath: '.imc/skills/testing/managed-check.md',
+        uri: makeSkillUri('project_escape_hatch', 'testing/managed-check'),
+        fingerprint: 'managed-check-fp',
+        updatedAt: 1000,
+      }],
+    }, null, 2));
+
+    const namespace = {
+      scope: 'personal' as const,
+      projectId: 'github.com/acme/repo',
+    };
+    ensureContextNamespace(namespace);
+    writeProcessedProjection({
+      namespace,
+      class: 'durable_memory_candidate',
+      sourceEventIds: ['evt-disable-1'],
+      summary: 'Stored startup memory that must stay skipped when memory daemon is off',
+      content: {},
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const runSpy = vi.spyOn(getContextStoreClient(), 'run');
+    try {
+      setMemoryDaemonEnabled(false);
+
+      const disabledBootstrap = await resolveTransportContextBootstrap({
+        projectDir: tempProjectDir,
+        transportConfig: { sharedContextNamespace: namespace },
+      });
+      expect(runSpy).not.toHaveBeenCalled();
+      expect(disabledBootstrap.localProcessedFreshness).toBeUndefined();
+      expect(disabledBootstrap.diagnostics).toContain('daemon-memory:disabled');
+      expect(disabledBootstrap.startupMemory?.injectedText).toContain('testing/managed-check');
+      expect(disabledBootstrap.startupMemory?.injectedText).not.toContain('Stored startup memory');
+
+      const directStartup = await buildTransportStartupMemory(namespace, {
+        projectDir: tempProjectDir,
+        skillsFeatureEnabled: true,
+      });
+      expect(runSpy).not.toHaveBeenCalled();
+      expect(directStartup?.injectedText).toContain('testing/managed-check');
+      expect(directStartup?.injectedText).not.toContain('Stored startup memory');
+
+      // Re-enabling immediately restores full startup memory & context-store RPCs (no stale disable cache).
+      setMemoryDaemonEnabled(true);
+      const reenabledBootstrap = await resolveTransportContextBootstrap({
+        projectDir: tempProjectDir,
+        transportConfig: { sharedContextNamespace: namespace },
+      });
+      expect(runSpy).toHaveBeenCalled();
+      expect(reenabledBootstrap.localProcessedFreshness).toBe('fresh');
+      expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Stored startup memory that must stay skipped when memory daemon is off');
+    } finally {
+      runSpy.mockRestore();
+    }
+  });
+
+  it('when memory_injection_set is disabled: global user_private preferences and project memories disappear while Managed Skills remain injected', async () => {
+    vi.stubEnv(memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.skills), '1');
+
+    tempProjectDir = await mkdtemp(join(tmpdir(), 'runtime-skill-injection-toggle-'));
+    const skillDir = join(tempProjectDir, '.imc', 'skills', 'testing');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(join(tempProjectDir, '.imc', 'skills', SKILL_REGISTRY_FILE_NAME), JSON.stringify({
+      schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+      generatedAt: 1000,
+      entries: [{
+        schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+        key: 'testing/always-skill',
+        layer: 'project_escape_hatch',
+        metadata: {
+          schemaVersion: 1,
+          name: 'always-skill',
+          category: 'testing',
+          description: 'Skill that remains injected even when memory injection is disabled.',
+        },
+        path: join(skillDir, 'always-skill.md'),
+        displayPath: '.imc/skills/testing/always-skill.md',
+        uri: makeSkillUri('project_escape_hatch', 'testing/always-skill'),
+        fingerprint: 'always-skill-fp',
+        updatedAt: 1000,
+      }],
+    }, null, 2));
+
+    const namespace = {
+      scope: 'personal' as const,
+      projectId: 'github.com/acme/repo',
+      userId: 'owner-1',
+    };
+    const nsRow = ensureContextNamespace(namespace);
+
+    // 1. Write project observation
+    writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-proj-obs',
+      content: { text: 'Project fact that must disappear when injection is off' },
+      state: 'active',
+      now: Date.now(),
+    });
+
+    // 2. Write global user_private preference
+    const globalNs = ensureContextNamespace({ scope: 'user_private', userId: 'owner-1' });
+    writeContextObservation({
+      namespaceId: globalNs.id,
+      scope: 'user_private',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-global-pref',
+      content: { text: 'Global user preference that must disappear when injection is off' },
+      state: 'active',
+      now: Date.now(),
+    });
+
+    // 3. Normal bootstrap with memory injection enabled (default)
+    const enabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('Project fact that must disappear');
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('Global user preference that must disappear');
+
+    // 4. Disable memory injection
+    await setMemoryInjectionEnabled(namespace, false);
+
+    const disabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    // Managed Skills remain injected!
+    expect(disabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    // Global user preference & project fact have disappeared!
+    expect(disabledBootstrap.startupMemory?.injectedText).not.toContain('Project fact that must disappear');
+    expect(disabledBootstrap.startupMemory?.injectedText).not.toContain('Global user preference that must disappear');
+
+    // 5. Re-enable memory injection restores memory
+    await setMemoryInjectionEnabled(namespace, true);
+    const reenabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Project fact that must disappear');
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Global user preference that must disappear');
+  });
+
+  it('uses async non-blocking SSH alias resolution in production bootstrap when cold sync resolution cannot resolve aliases', async () => {
+    const originUrl = 'git@gitlab-custom-bootstrap:org/sub/repo.git';
+    detectRepoMock.mockResolvedValue({
+      info: {
+        remoteUrl: originUrl,
+      },
+    });
+
+    // Counterexample: on a cold cache, sync resolve() stays non-blocking and isolates unverified aliases.
+    const coldService = new GitOriginRepositoryIdentityService();
+    const coldSync = coldService.resolve({ originUrl });
+    expect(coldSync.sshVerified).toBe(false);
+    expect(coldSync.key).not.toBe('gitlab-custom-bootstrap/org/sub/repo');
+    expect(coldSync.key).not.toBe('10.20.30.211:2222/org/sub/repo');
+
+    let timerTickedWhileSshPending = false;
+    const sshMock = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { stdout: 'hostname 10.20.30.211\nport 2222\n', stderr: '' };
+    });
+    setRepoExecFile({
+      offMain: sshMock as never,
+      offMainIdempotent: sshMock as never,
+    });
+
+    const bootstrapPromise = resolveTransportContextBootstrap({
+      projectDir: '/tmp/project-ssh-alias',
+      transportConfig: {},
+    });
+    setTimeout(() => {
+      timerTickedWhileSshPending = true;
+    }, 5);
+
+    const result = await bootstrapPromise;
+    expect(timerTickedWhileSshPending).toBe(true);
+    expect(sshMock).toHaveBeenCalledWith('ssh', ['-G', 'git@gitlab-custom-bootstrap'], { timeout: 3000 });
+    expect(result.namespace).toEqual({
+      scope: 'personal',
+      projectId: '10.20.30.211:2222/org/sub/repo',
+    });
+  });
+
+  it('falls back safely without throwing URIError when originUrl has malformed percent-encoding', async () => {
+    detectRepoMock.mockResolvedValue({
+      info: {
+        remoteUrl: 'ssh://%ZZ@gitlab.corp.com/org/sub/repo.git',
+      },
+    });
+    const result = await resolveTransportContextBootstrap({
+      projectDir: '/tmp/malformed-ssh-bootstrap',
+      transportConfig: {},
+    });
+    expect(result.namespace.scope).toBe('personal');
+    expect(result.namespace.projectId).toMatch(/^local\/[0-9a-f]{12}$/);
+    expect(result.diagnostics).toContain('namespace:local-fallback');
   });
 });

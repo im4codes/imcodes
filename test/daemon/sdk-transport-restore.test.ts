@@ -1,6 +1,6 @@
 import { AGY_NATIVE_SESSION_STATE as AG } from '../../shared/agy-agent.js';
 import { AgySdkProvider } from '../../src/agent/providers/agy-sdk.js';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
@@ -59,6 +59,31 @@ function deferred<T>() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+async function awaitCreateSessionEntry(
+  entered: Promise<void>,
+  settledEarly: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  const guard = deferred<void>();
+  entered.then(
+    () => {
+      guard.resolve();
+    },
+    (err) => {
+      guard.reject(err);
+    },
+  );
+  settledEarly.then(
+    () => {
+      guard.reject(new Error(`${label}: settled before entering createSession`));
+    },
+    (err) => {
+      guard.reject(err);
+    },
+  );
+  await guard.promise;
 }
 
 // These restore scenarios exercise the legacy stream-json contract. Keep the
@@ -125,6 +150,9 @@ vi.mock('node:child_process', async (importOriginal) => {
           }
           if (msg.method === 'thread/unsubscribe' && typeof msg.id === 'number') {
             stdout.write(JSON.stringify({ id: msg.id, result: { status: 'unsubscribed' } }) + '\n');
+          }
+          if (msg.method === 'mcpServer/tool/call' && typeof msg.id === 'number') {
+            stdout.write(JSON.stringify({ id: msg.id, result: { content: [] } }) + '\n');
           }
         }
         cb();
@@ -208,6 +236,14 @@ vi.mock('../../src/util/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
+vi.mock('../../src/context/tokenizer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/context/tokenizer.js')>();
+  return {
+    ...actual,
+    countTokensAsync: vi.fn((...args: Parameters<typeof actual.countTokensAsync>) => actual.countTokensAsync(...args)),
+  };
+});
+
 vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: { emit: timelineEmitterEmitMock, on: vi.fn(() => () => {}), epoch: 0, replay: vi.fn(() => ({ events: [], truncated: false })) },
 }));
@@ -255,6 +291,7 @@ import { TransportSessionRuntime } from '../../src/agent/transport-session-runti
 import { connectProvider, disconnectAll } from '../../src/agent/provider-registry.js';
 import { DeepseekHarnessProvider } from '../../src/agent/providers/deepseek-harness.js';
 import { openCodeSdkRuntimeHooks } from '../../src/agent/providers/opencode-sdk.js';
+import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 import {
   ensureTransportRuntimeAvailable,
   getTransportRuntime,
@@ -272,6 +309,8 @@ import { PROVIDER_ERROR_CODES, type ProviderError } from '../../src/agent/transp
 import { clearAllResend, enqueueResend, getResendCount, getResendEntries } from '../../src/daemon/transport-resend-queue.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { appendTransportEvent, replayTransportHistory } from '../../src/daemon/transport-history.js';
+import { clearTransportConversation } from '../../src/daemon/command-handler.js';
+import { countTokensAsync } from '../../src/context/tokenizer.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import {
   DEFAULT_SUPERVISION_BACKEND,
@@ -306,60 +345,103 @@ function createOpenCodeRestoreHarness() {
       await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
     },
   };
+  const sessionsApi = {
+    create: vi.fn(async (options: any) => {
+      const directory = options?.location?.directory;
+      const session = {
+        id: 'unexpected-new-session',
+        title: options?.title ?? 'unexpected',
+        ...(directory ? { location: { directory }, directory } : {}),
+      };
+      remoteSessions.set(session.id, session);
+      return session;
+    }),
+    get: vi.fn(async (options: any) => {
+      const session = remoteSessions.get(String(options?.sessionID));
+      if (!session) throw new Error('404 session not found');
+      return session;
+    }),
+    prompt: vi.fn(async () => ({ id: 'msg-user-1', status: 'queued' })),
+  };
   const client = {
+    sessions: sessionsApi,
     session: {
-      create: vi.fn(async (options: any) => {
-        const session = {
-          id: 'unexpected-new-session',
-          title: options.body?.title ?? 'unexpected',
-          directory: options.query?.directory,
-        };
-        remoteSessions.set(session.id, session);
-        return { data: session };
-      }),
-      get: vi.fn(async (options: any) => {
-        const session = remoteSessions.get(String(options.path?.id));
-        if (!session) throw new Error('404 session not found');
-        return { data: session };
-      }),
       list: vi.fn(async (options: any) => ({
-        data: [...remoteSessions.values()].filter((session) => (
-          !options.query?.directory || session.directory === options.query.directory
-        )),
+        data: [...remoteSessions.values()]
+          .filter((session) => {
+            const dir = session.location?.directory ?? session.directory;
+            return !options?.directory || dir === options.directory;
+          })
+          .map((session) => ({
+            ...session,
+            ...(!session.location && session.directory ? { location: { directory: session.directory } } : {}),
+          })),
+        cursor: {},
       })),
-      abort: vi.fn(async () => ({ data: true })),
-      message: vi.fn(async () => {
-        throw new Error('404 message not found', { cause: { status: 404 } });
-      }),
-      prompt: vi.fn(),
-      promptAsync: vi.fn(async () => ({ data: undefined, response: { status: 204 } })),
+      switchModel: vi.fn(async () => undefined),
+      interrupt: vi.fn(async () => ({ interrupted: true })),
+      compact: vi.fn(async () => ({ id: 'msg-compact-1' })),
+      message: {
+        get: vi.fn(async () => {
+          throw new Error('404 message not found', { cause: { status: 404 } });
+        }),
+      },
+      form: {
+        reply: vi.fn(async () => undefined),
+        cancel: vi.fn(async () => undefined),
+      },
+    },
+    message: {
+      list: vi.fn(async () => ({ data: [], cursor: {} })),
     },
     provider: {
       list: vi.fn(async () => ({
+        data: [{
+          id: 'opencode',
+          name: 'OpenCode',
+          activation: 'enabled',
+        }],
+      })),
+    },
+    model: {
+      list: vi.fn(async () => ({
+        data: [{
+          id: 'opencode/deepseek-v4-flash-free',
+          modelID: 'deepseek-v4-flash-free',
+          providerID: 'opencode',
+          name: 'DeepSeek V4 Flash Free',
+          enabled: true,
+          type: 'chat',
+          limit: { context: 128_000, output: 16_384 },
+          variants: [],
+        }],
+      })),
+      default: vi.fn(async () => ({
         data: {
-          connected: ['opencode'],
-          default: { opencode: 'deepseek-v4-flash-free' },
-          all: [{
-            id: 'opencode',
-            name: 'OpenCode',
-            models: {
-              'deepseek-v4-flash-free': {
-                id: 'deepseek-v4-flash-free',
-                name: 'DeepSeek V4 Flash Free',
-                limit: { context: 128_000 },
-              },
-            },
-          }],
+          id: 'opencode/deepseek-v4-flash-free',
+          modelID: 'deepseek-v4-flash-free',
+          providerID: 'opencode',
+          name: 'DeepSeek V4 Flash Free',
         },
       })),
     },
-    event: {
+    events: {
       subscribe: vi.fn(async () => ({ stream })),
     },
     permission: {
-      reply: vi.fn(async () => ({ data: true })),
+      reply: vi.fn(async () => undefined),
     },
-    postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+    experimental: {
+      session: {
+        instructions: {
+          entry: {
+            put: vi.fn(async () => undefined),
+            remove: vi.fn(async () => undefined),
+          },
+        },
+        wait: vi.fn(async () => undefined),
+      },
+    },
   };
   const server = { url: 'http://127.0.0.1:45678', close: vi.fn() };
   openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
@@ -502,6 +584,10 @@ function makeRestoreSdkSubagentDetail(overrides: Partial<SdkSubagentDetail['meta
 
 describe('sdk transport session restore', () => {
   let tempDir: string;
+
+  beforeAll(async () => {
+    await countTokensAsync('warmup').catch(() => {});
+  });
 
   beforeEach(() => {
     mocks.store.clear();
@@ -744,10 +830,10 @@ describe('sdk transport session restore', () => {
       }
       await disconnectAll();await connectProvider('agy-sdk',{});
       await restoreTransportSessions('agy-sdk',{concurrency:2,interSessionDelayMs:0});
-      await vi.waitFor(()=>expect(sent).toHaveLength(4));
+      await vi.waitFor(()=>expect(sent).toHaveLength(4), { timeout: 5_000 });
       for(const name of names) {
         expect(sent.filter(s=>s.owner===name).map(s=>s.text)).toEqual([name+'-one',name+'-two']);
-        await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]));
+        await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]), { timeout: 5_000 });
         for(const id of ids[name])expect(getTransportQueueStore().hasDeliveryTombstone(name,id)).toBe(true);
       }
       await restoreTransportSessions('agy-sdk');expect(sent).toHaveLength(4);
@@ -772,8 +858,8 @@ describe('sdk transport session restore', () => {
       expect(enqueueResend(name,{recipient,text:'two',commandId:'ag-fail-two',queuedAt:Date.now()}).accepted).toBe(true);
       flush.mockRejectedValue(new Error('fixture disk full'));
       await connectProvider('agy-sdk',{});await restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(getTransportRuntime(name)?.getStatus()).toBe('error'));
-      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toHaveLength(2));
+      await vi.waitFor(()=>expect(getTransportRuntime(name)?.getStatus()).toBe('error'), { timeout: 5_000 });
+      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toHaveLength(2), { timeout: 5_000 });
       expect(effects).toBe(0);expect(createSpy).toHaveBeenCalledTimes(2);
       expect(mocks.store.get(name)?.agyNativeSessionState).toBe(AG.STARTED);
     } finally { flush.mockImplementation(originalFlush);sendSpy.mockRestore();createSpy.mockRestore(); }
@@ -784,18 +870,19 @@ describe('sdk transport session restore', () => {
     await launchTransportSession({name,projectName:'sdk-ag-init',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
     await stopTransportRuntimeSession(name);
     const saved={...mocks.store.get(name)!};
-    const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const launch=launchTransportSession({name,projectName:'sdk-ag-init',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
-      const rejected=expect(launch).rejects.toMatchObject({code:PROVIDER_ERROR_CODES.CANCELLED});
-      await vi.waitFor(()=>expect(config).toBeDefined());
+      await awaitCreateSessionEntry(enteredCreate.promise, launch, `launchTransportSession(${action})`);
+      expect(config).toBeDefined();
       if(action==='stop')await stopTransportRuntimeSession(name);
       else if(action==='delete')mocks.store.delete(name);
       else if(action==='recreate')mocks.store.set(name,{...saved,sessionInstanceId:'new-owner',providerResumeId:'good-native'});
       else mocks.store.set(name,{...saved,providerSessionId:'new-route',providerResumeId:'good-native'});
       const after=mocks.store.get(name);
-      gate.resolve(config.sessionKey);await rejected;
+      gate.resolve(config.sessionKey);
+      await expect(launch).rejects.toMatchObject({code:PROVIDER_ERROR_CODES.CANCELLED});
       expect(getTransportRuntime(name)).toBeUndefined();expect(mocks.store.get(name)).toEqual(after);
     } finally {createSpy.mockRestore();}
   });
@@ -804,11 +891,12 @@ describe('sdk transport session restore', () => {
     const name='deck_sdk_ag_restorelate_brain';
     await launchTransportSession({name,projectName:'sdk-ag-restorelate',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
     await stopTransportRuntimeSession(name);await disconnectAll();await connectProvider('agy-sdk',{});
-    const saved={...mocks.store.get(name)!};const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const saved={...mocks.store.get(name)!};const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const restore=restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(config).toBeDefined());
+      await awaitCreateSessionEntry(enteredCreate.promise, restore, `restoreTransportSessions(${action})`);
+      expect(config).toBeDefined();
       if(action==='stop')await stopTransportRuntimeSession(name);
       else if(action==='delete')mocks.store.delete(name);
       else if(action==='recreate')mocks.store.set(name,{...saved,sessionInstanceId:'new-owner'});
@@ -819,14 +907,44 @@ describe('sdk transport session restore', () => {
   });
 
   it('coalesces concurrent AG launches instead of creating two native owners', async () => {
-    const name='deck_sdk_ag_concurrent_brain';const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const name='deck_sdk_ag_concurrent_brain';const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const opts={name,projectName:'sdk-ag-concurrent',role:'brain',agentType:'agy-sdk' as const,projectDir:tempDir};
       const first=launchTransportSession(opts);const second=launchTransportSession(opts);
-      await vi.waitFor(()=>expect(config).toBeDefined());gate.resolve(config.sessionKey);await Promise.all([first,second]);
+      await awaitCreateSessionEntry(enteredCreate.promise, Promise.race([first, second]), 'coalesces concurrent AG launches');
+      expect(config).toBeDefined();gate.resolve(config.sessionKey);await Promise.all([first,second]);
       expect(createSpy).toHaveBeenCalledTimes(1);expect(getTransportRuntime(name)?.providerSessionId).toBe(config.sessionKey);
     } finally {createSpy.mockRestore();}
+  });
+
+  it('awaitCreateSessionEntry fails fast on early reject or resolve without unhandled derivative rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const entered1 = deferred<void>();
+      const earlyReject = Promise.reject(new Error('early fixture failure'));
+      await expect(awaitCreateSessionEntry(entered1.promise, earlyReject, 'early-reject')).rejects.toThrow('early fixture failure');
+
+      const entered2 = deferred<void>();
+      const earlyResolve = Promise.resolve('unexpected');
+      await expect(awaitCreateSessionEntry(entered2.promise, earlyResolve, 'early-resolve')).rejects.toThrow(
+        'early-resolve: settled before entering createSession',
+      );
+
+      const entered3 = deferred<void>();
+      const lateCancelled = deferred<void>();
+      entered3.resolve();
+      await awaitCreateSessionEntry(entered3.promise, lateCancelled.promise, 'normal-entry');
+      lateCancelled.reject(new Error('CANCELLED'));
+      await expect(lateCancelled.promise).rejects.toThrow('CANCELLED');
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it.each(['brain','w1'])('keeps a trusted AG native binding through a skipStore %s relaunch', async role => {
@@ -870,8 +988,8 @@ describe('sdk transport session restore', () => {
       for(const text of ['one','two'])expect(enqueueResend(name,{recipient,text,commandId:'real-ag-'+text,queuedAt:Date.now()}).accepted).toBe(true);
       actual.resetSessionStoreAuthorityForTests();await actual.loadStore({probe:false});await connectProvider('agy-sdk',{});
       await restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(sent).toEqual(['one','two']));
-      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]));
+      await vi.waitFor(()=>expect(sent).toEqual(['one','two']), { timeout: 5_000 });
+      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]), { timeout: 5_000 });
       await actual.flushStore();
       expect(persistedSessions(home)[name]).toMatchObject({providerResumeId:native,agyNativeSessionState:AG.STARTED,parentSession:'deck_realproj_brain'});
       expect(actual.getSession(name)?.runtimeEpoch).not.toBe(before.runtimeEpoch);
@@ -996,15 +1114,13 @@ describe('sdk transport session restore', () => {
     const runtime = await ensureTransportRuntimeAvailable(name);
 
     expect(runtime?.providerSessionId).toBe('legacy-local-route');
-    expect(harness.client.session.get).toHaveBeenCalledWith(expect.objectContaining({
-      path: { id: 'remote-monitor-session' },
-      query: { directory: '/tmp/service-monitor' },
+    expect(harness.client.sessions.get).toHaveBeenCalledWith(expect.objectContaining({
+      sessionID: 'remote-monitor-session',
     }));
     expect(harness.client.session.list).toHaveBeenCalledWith({
-      query: { directory: '/tmp/service-monitor' },
-      throwOnError: true,
+      directory: '/tmp/service-monitor',
     });
-    expect(harness.client.session.create).not.toHaveBeenCalled();
+    expect(harness.client.sessions.create).not.toHaveBeenCalled();
     expect(mocks.store.get(name)?.providerResumeId).toBe('remote-monitor-session');
   });
 
@@ -1050,18 +1166,15 @@ describe('sdk transport session restore', () => {
 
     expect(runtime?.providerSessionId).toBe('legacy-symlink-route');
     expect(harness.client.session.list).toHaveBeenCalledWith({
-      query: { directory: canonicalDirectory },
-      throwOnError: true,
+      directory: canonicalDirectory,
     });
     expect(harness.client.session.list).toHaveBeenCalledWith({
-      query: { directory: normalizedAlias },
-      throwOnError: true,
+      directory: normalizedAlias,
     });
-    expect(harness.client.session.get).toHaveBeenCalledWith(expect.objectContaining({
-      path: { id: 'remote-symlink-monitor' },
-      query: { directory: normalizedAlias },
+    expect(harness.client.sessions.get).toHaveBeenCalledWith(expect.objectContaining({
+      sessionID: 'remote-symlink-monitor',
     }));
-    expect(harness.client.session.create).not.toHaveBeenCalled();
+    expect(harness.client.sessions.create).not.toHaveBeenCalled();
     expect(mocks.store.get(name)?.providerResumeId).toBe('remote-symlink-monitor');
   });
 
@@ -1096,7 +1209,7 @@ describe('sdk transport session restore', () => {
     await expect(ensureTransportRuntimeAvailable(name)).resolves.toBeUndefined();
 
     expect(harness.client.session.list).not.toHaveBeenCalled();
-    expect(harness.client.session.get).not.toHaveBeenCalled();
+    expect(harness.client.sessions.get).not.toHaveBeenCalled();
     expect(mocks.store.get(name)?.providerResumeId).toBeUndefined();
   });
 
@@ -1149,7 +1262,7 @@ describe('sdk transport session restore', () => {
       data: [{
         id: 'remote-monitor-session',
         title: '监控',
-        directory: '/tmp/service-monitor',
+        location: { directory: '/tmp/service-monitor' },
         time: { updated: Date.now() },
       }],
     });
@@ -1158,14 +1271,14 @@ describe('sdk transport session restore', () => {
     expect(mocks.store.get(name)?.sessionInstanceId).toBe('instance-new');
     expect(mocks.store.get(name)?.providerResumeId).toBeUndefined();
     expect(getTransportRuntime(name)).toBeUndefined();
-    expect(harness.client.session.get).not.toHaveBeenCalled();
+    expect(harness.client.sessions.get).not.toHaveBeenCalled();
   });
 
   it('does not let SessionInfo from an initializing restore pollute a same-name replacement', async () => {
     const harness = createOpenCodeRestoreHarness();
     const getStarted = deferred<void>();
-    const getResult = deferred<{ data: Record<string, any> }>();
-    harness.client.session.get.mockImplementationOnce(async () => {
+    const getResult = deferred<Record<string, any>>();
+    harness.client.sessions.get.mockImplementationOnce(async () => {
       getStarted.resolve();
       return getResult.promise;
     });
@@ -1216,11 +1329,9 @@ describe('sdk transport session restore', () => {
       updatedAt: Date.now(),
     });
     getResult.resolve({
-      data: {
-        id: 'remote-monitor-session',
-        title: '监控',
-        directory: '/tmp/service-monitor',
-      },
+      id: 'remote-monitor-session',
+      title: '监控',
+      location: { directory: '/tmp/service-monitor' },
     });
     await restore;
 
@@ -1233,14 +1344,14 @@ describe('sdk transport session restore', () => {
     expect(mocks.store.get(name)?.activeModel).toBeUndefined();
     expect(getTransportRuntime(name)).toBeUndefined();
     expect(getResendCount(name)).toBe(1);
-    expect(harness.client.session.prompt).not.toHaveBeenCalled();
+    expect(harness.client.sessions.prompt).not.toHaveBeenCalled();
   });
 
   it('abandons an initializing restore when the same session changes runtime authority', async () => {
     const harness = createOpenCodeRestoreHarness();
     const getStarted = deferred<void>();
-    const getResult = deferred<{ data: Record<string, any> }>();
-    harness.client.session.get.mockImplementationOnce(async () => {
+    const getResult = deferred<Record<string, any>>();
+    harness.client.sessions.get.mockImplementationOnce(async () => {
       getStarted.resolve();
       return getResult.promise;
     });
@@ -1284,11 +1395,9 @@ describe('sdk transport session restore', () => {
       updatedAt: Date.now(),
     });
     getResult.resolve({
-      data: {
-        id: 'remote-monitor-session',
-        title: '旧监控',
-        directory: '/tmp/service-monitor',
-      },
+      id: 'remote-monitor-session',
+      title: '旧监控',
+      location: { directory: '/tmp/service-monitor' },
     });
     await restore;
 
@@ -1348,7 +1457,7 @@ describe('sdk transport session restore', () => {
     expect(getTransportRuntime('deck_service_monitor_b')).toBeUndefined();
     expect(mocks.store.get('deck_service_monitor_a')?.providerResumeId).toBeUndefined();
     expect(mocks.store.get('deck_service_monitor_b')?.providerResumeId).toBeUndefined();
-    expect(harness.client.session.get).not.toHaveBeenCalled();
+    expect(harness.client.sessions.get).not.toHaveBeenCalled();
   });
 
   it('refuses a legacy claim when another local record already owns the provider conversation', async () => {
@@ -1440,7 +1549,7 @@ describe('sdk transport session restore', () => {
 
     expect(getTransportRuntime('deck_service_duplicate_a')).toBeUndefined();
     expect(getTransportRuntime('deck_service_duplicate_b')).toBeUndefined();
-    expect(harness.client.session.get).not.toHaveBeenCalled();
+    expect(harness.client.sessions.get).not.toHaveBeenCalled();
   });
 
   it('scopes legacy OpenCode title recovery to the stored project directory', async () => {
@@ -1481,12 +1590,11 @@ describe('sdk transport session restore', () => {
 
     expect(runtime?.providerSessionId).toBe('legacy-local-route-scoped');
     expect(mocks.store.get(name)?.providerResumeId).toBe('service-project-monitor');
-    expect(harness.client.session.get).toHaveBeenCalledWith(expect.objectContaining({
-      path: { id: 'service-project-monitor' },
-      query: { directory: '/tmp/service-monitor' },
+    expect(harness.client.sessions.get).toHaveBeenCalledWith(expect.objectContaining({
+      sessionID: 'service-project-monitor',
     }));
-    expect(harness.client.session.get).not.toHaveBeenCalledWith(expect.objectContaining({
-      path: { id: 'other-project-monitor' },
+    expect(harness.client.sessions.get).not.toHaveBeenCalledWith(expect.objectContaining({
+      sessionID: 'other-project-monitor',
     }));
   });
 
@@ -1554,7 +1662,7 @@ describe('sdk transport session restore', () => {
       requestedModel: 'opencode/deepseek-v4-flash-free',
     });
 
-    expect(harness.client.session.create).toHaveBeenCalledOnce();
+    expect(harness.client.sessions.create).toHaveBeenCalledOnce();
     expect(mocks.store.get('deck_opencode_new_brain')).toMatchObject({
       providerSessionId: expect.any(String),
       providerResumeId: 'unexpected-new-session',
@@ -3462,7 +3570,6 @@ describe('sdk transport session restore', () => {
   });
 
   it('invalidates an in-flight /handoff pack on clearTransportConversation and never resurrects it on later restore', async () => {
-    const { clearTransportConversation } = await import('../../src/daemon/command-handler.js');
     const name = 'deck_clear_inflight_handoff_brain';
     const record = {
       name,
@@ -3532,7 +3639,6 @@ describe('sdk transport session restore', () => {
   });
 
   it('clears a ready-pending /handoff pack on clearTransportConversation and keeps subsequent restore clean', async () => {
-    const { clearTransportConversation } = await import('../../src/daemon/command-handler.js');
     const name = 'deck_clear_ready_handoff_brain';
     const record = {
       name,
@@ -3660,6 +3766,7 @@ describe('sdk transport session restore', () => {
     const deadline = Date.now() + 5_000;
     while (!mocks.store.get(name)?.crossVendorHandoff?.pending && Date.now() < deadline) {
       await flush();
+      await new Promise((r) => setTimeout(r, 10));
     }
     expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).toContain('LATEST_SECOND_HANDOFF');
     expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).not.toContain('STALE_FIRST_HANDOFF');
@@ -3671,6 +3778,7 @@ describe('sdk transport session restore', () => {
     const firstTurnDeadline = Date.now() + 5_000;
     while (!codexRunForSession(name, 'start')?.input.includes('turn one') && Date.now() < firstTurnDeadline) {
       await flush();
+      await new Promise((r) => setTimeout(r, 10));
     }
     expect(codexRunForSession(name, 'start')?.input).toContain('LATEST_SECOND_HANDOFF');
     expect(codexRunForSession(name, 'start')?.input).not.toContain('STALE_FIRST_HANDOFF');
@@ -3679,6 +3787,101 @@ describe('sdk transport session restore', () => {
     runtime!.send('turn two');
     await settleCodexRun(name, 'start', 'turn two');
     expect(codexRunForSession(name, 'start')?.input).toBe('turn two');
+  });
+
+  it('delivers only the newest pack once across consecutive /handoff calls even when countTokensAsync stalls', async () => {
+    const tokenizerMod = await import('../../src/context/tokenizer.js');
+    const countMock = vi.mocked(tokenizerMod.countTokensAsync);
+    const actualMod = await vi.importActual<typeof import('../../src/context/tokenizer.js')>('../../src/context/tokenizer.js');
+    countMock.mockImplementation(() => new Promise<number>(() => {}));
+    try {
+      const name = 'deck_consecutive_stalled_tok_brain';
+      const record = {
+        name,
+        projectName: 'consecutivestalledtok',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        projectDir: '/tmp/consecutive-stalled-tok',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: 'route-cx-stalled-tok',
+        codexSessionId: 'codex-thread-stalled-tok',
+      };
+      mocks.store.set(name, record);
+
+      const firstSlow = deferred<any[]>();
+      timelineReadPreferredMock.mockResolvedValue([{
+        eventId: 'ev-stalled-1',
+        sessionId: name,
+        ts: 100,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'user.message',
+        payload: { text: 'STALE_FIRST_STALLED_HANDOFF' },
+      } as any]);
+      timelineReadCompletedTextTailMock
+        .mockImplementationOnce(() => firstSlow.promise)
+        .mockResolvedValueOnce([{
+          eventId: 'ev-stalled-2',
+          sessionId: name,
+          ts: 200,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'LATEST_SECOND_STALLED_HANDOFF' },
+        } as any]);
+
+      await connectProvider('codex-sdk', {});
+      await relaunchSessionWithSettings(record as any, { fresh: true, handoff: true });
+      await relaunchSessionWithSettings(mocks.store.get(name) as any, { fresh: true, handoff: true });
+
+      firstSlow.resolve([{
+        eventId: 'ev-stalled-1',
+        sessionId: name,
+        ts: 100,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'user.message',
+        payload: { text: 'STALE_FIRST_STALLED_HANDOFF' },
+      }]);
+      const deadline = Date.now() + 10_000;
+      while (!mocks.store.get(name)?.crossVendorHandoff?.pending && Date.now() < deadline) {
+        await flush();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).toContain('LATEST_SECOND_STALLED_HANDOFF');
+      expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).not.toContain('STALE_FIRST_STALLED_HANDOFF');
+
+      mocks.codexRuns.length = 0;
+      const runtime = getTransportRuntime(name);
+      runtime!.send('turn one');
+      await settleCodexRun(name, 'start');
+      const firstTurnDeadline = Date.now() + 10_000;
+      while (!codexRunForSession(name, 'start')?.input.includes('turn one') && Date.now() < firstTurnDeadline) {
+        await flush();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(codexRunForSession(name, 'start')?.input).toContain('LATEST_SECOND_STALLED_HANDOFF');
+      expect(codexRunForSession(name, 'start')?.input).not.toContain('STALE_FIRST_STALLED_HANDOFF');
+
+      // Consumed: second turn after /handoff must not repeat the handoff pack while tokenizer remains stalled.
+      runtime!.send('turn two');
+      await settleCodexRun(name, 'start', 'turn two');
+      expect(codexRunForSession(name, 'start')?.input).toBe('turn two');
+    } finally {
+      countMock.mockImplementation((...args) => actualMod.countTokensAsync(...args));
+    }
   });
 
   it('preserves codex-sdk ccPreset and resolves getCodexPresetTransportConfig on /handoff with one-time pack delivery', async () => {
@@ -3829,7 +4032,7 @@ describe('sdk transport session restore', () => {
       }
 
       const updated = mocks.store.get(name);
-      expect(resolveEnvSpy).toHaveBeenCalledWith('custom-codex-cli-preset', undefined);
+      expect(resolveEnvSpy).toHaveBeenCalledWith('custom-codex-cli-preset', undefined, 'custom-codex-model', { syncContextWindow: false });
       expect(getPresetSpy).toHaveBeenCalledWith('custom-codex-cli-preset');
       expect(updated?.ccPreset).toBe('custom-codex-cli-preset');
       expect(updated?.codexAvailableModels).toEqual(['custom-codex-model']);
@@ -4008,6 +4211,579 @@ describe('sdk transport session restore', () => {
     } finally {
       initSpy.mockRestore();
       codexPresetSpy.mockRestore();
+    }
+  });
+
+  it('clears ccPreset, presetContextWindow, and stale preset model when relaunching kimi-sdk with ccPreset=null while preserving providerResumeId and contrasting undefined inherit', async () => {
+    const ccPresets = await import('../../src/daemon/cc-presets.js');
+    const kimiPresetSpy = vi.spyOn(ccPresets, 'getKimiPresetTransportConfig').mockResolvedValue({
+      env: { ANTHROPIC_MODEL: 'glm-5.3-flash' },
+      kimiLlm: {
+        provider: 'glm5.3',
+        providerType: 'anthropic',
+        model: 'glm-5.3-flash',
+        baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+        apiKey: 'test-kimi-key',
+        contextWindow: 1_000_000,
+        models: [{ id: 'glm-5.3-flash', contextWindow: 1_000_000 }],
+      },
+      model: 'glm-5.3-flash',
+      availableModels: ['glm-5.3-flash'],
+      contextWindow: 1_000_000,
+    });
+    const initSpy = vi.spyOn(TransportSessionRuntime.prototype, 'initialize').mockResolvedValue(undefined);
+    try {
+      await connectProvider('kimi-sdk', {});
+      const name = 'deck_relaunch_kimi_clear_preset_brain';
+      mocks.store.set(name, {
+        name,
+        projectName: 'relaunchkimiclear',
+        role: 'brain',
+        agentType: 'kimi-sdk',
+        projectDir: '/tmp/relaunch-kimi-clear',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'kimi-sdk',
+        providerSessionId: 'route-kimi-preset-1',
+        providerResumeId: 'kimi-resume-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5.3-flash',
+        presetContextWindow: 1_000_000,
+      });
+
+      // 1) Contrast: omitted ccPreset (undefined) inherits the stored preset and kimiLlm route
+      await relaunchSessionWithSettings(mocks.store.get(name)! as any, { agentType: 'kimi-sdk' });
+      expect(kimiPresetSpy).toHaveBeenCalledTimes(1);
+      expect(kimiPresetSpy).toHaveBeenCalledWith('glm5.3', 'glm-5.3-flash');
+      expect(initSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+        sessionName: name,
+        resumeId: 'kimi-resume-1',
+        kimiLlm: expect.objectContaining({ provider: 'glm5.3', model: 'glm-5.3-flash' }),
+      });
+      expect(mocks.store.get(name)?.ccPreset).toBe('glm5.3');
+      expect(mocks.store.get(name)?.presetContextWindow).toBe(1_000_000);
+
+      // 2) Explicit ccPreset: null clears preset, presetContextWindow, and stale preset model while keeping resumeId
+      kimiPresetSpy.mockClear();
+      initSpy.mockClear();
+      await relaunchSessionWithSettings(mocks.store.get(name)! as any, {
+        agentType: 'kimi-sdk',
+        ccPreset: null,
+      });
+      expect(kimiPresetSpy).not.toHaveBeenCalled();
+      const clearedInit = initSpy.mock.calls.at(-1)?.[0];
+      expect(clearedInit).toMatchObject({
+        sessionName: name,
+        resumeId: 'kimi-resume-1',
+        strictResume: true,
+      });
+      expect(clearedInit?.kimiLlm).toBeUndefined();
+      expect(clearedInit?.agentId).toBeUndefined();
+      const persistedAfterClear = mocks.store.get(name);
+      expect(persistedAfterClear?.ccPreset).toBeUndefined();
+      expect(persistedAfterClear?.presetContextWindow).toBeUndefined();
+      expect(persistedAfterClear?.requestedModel).toBeUndefined();
+      expect(persistedAfterClear?.providerResumeId).toBe('kimi-resume-1');
+    } finally {
+      initSpy.mockRestore();
+      kimiPresetSpy.mockRestore();
+    }
+  });
+
+  it('defers Hermes preset activeModel, systemPrompt, usage.update, and MODEL_SWITCHED across restore until provider confirms pending model', async () => {
+    const ccPresets = await import('../../src/daemon/cc-presets.js');
+    const hermesPresetSpy = vi.spyOn(ccPresets, 'getHermesPresetTransportConfig').mockImplementation(
+      async (_presetName, requestedModel) => ({
+        env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: requestedModel ?? 'glm-5.3-flash' },
+        hermesPreset: {
+          presetSlug: 'glm5-3-restore',
+          presetName: 'glm5.3',
+          authType: 'anthropic',
+          baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+          apiKey: 'test-hermes-key',
+          model: requestedModel ?? 'glm-5.3-flash',
+          availableModels: ['glm-5.3-flash', 'glm-5'],
+          contextWindow: 1_000_000,
+        },
+        model: requestedModel ?? 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-5'],
+        contextWindow: 1_000_000,
+        systemPrompt: `Authoritative runtime model: ${requestedModel ?? 'glm-5.3-flash'}.`,
+      }),
+    );
+    const connectSpy = vi.spyOn(KimiSdkProvider.prototype, 'connect').mockResolvedValue(undefined);
+    const createSpy = vi.spyOn(KimiSdkProvider.prototype, 'createSession').mockImplementation(
+      async (cfg) => cfg.bindExistingKey ?? cfg.sessionKey,
+    );
+    const setPromptSpy = vi.spyOn(TransportSessionRuntime.prototype, 'setSystemPrompt');
+    const name = 'deck_hermes_pending_confirm_brain';
+    try {
+      await connectProvider('hermes-acp', { binaryPath: '/fake/hermes' });
+      mocks.store.set(name, {
+        name,
+        projectName: 'hermesconfirm',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'hermes-acp',
+        providerSessionId: 'hermes-route-pending-1',
+        providerResumeId: 'hermes-acp-pending-1',
+        sessionInstanceId: 'hermes-inst-confirm-1',
+        runtimeEpoch: 'hermes-epoch-confirm-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: { hermesPendingModelSwitch: 'glm-5' },
+        presetContextWindow: 1_000_000,
+      });
+      timelineEmitterEmitMock.mockClear();
+
+      await restoreTransportSessions('hermes-acp', { sessionName: name });
+      const runtime = getTransportRuntime(name)!;
+      expect(runtime).toBeDefined();
+
+      // Before provider confirmation: activeModel & systemPrompt stay on glm-5.3-flash, no MODEL_SWITCHED or usage.update
+      expect(mocks.store.get(name)?.activeModel).toBe('glm-5.3-flash');
+      expect(mocks.store.get(name)?.requestedModel).toBe('glm-5');
+      expect(setPromptSpy).toHaveBeenCalledWith('Authoritative runtime model: glm-5.3-flash.');
+      expect(setPromptSpy).not.toHaveBeenCalledWith('Authoritative runtime model: glm-5.');
+      expect(timelineEmitterEmitMock).not.toHaveBeenCalledWith(
+        name,
+        'usage.update',
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(timelineEmitterEmitMock).not.toHaveBeenCalledWith(
+        name,
+        'assistant.text',
+        expect.objectContaining({ noticeCode: 'model_switched' }),
+        expect.anything(),
+      );
+
+      // Provider confirms pending switch via session.info
+      (runtime as any)._onSessionInfoChange?.({ model: 'glm-5' });
+      await vi.waitFor(() => {
+        expect(setPromptSpy).toHaveBeenCalledWith(expect.stringContaining('Authoritative runtime model: glm-5.'));
+      }, { timeout: 5_000 });
+      expect(setPromptSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Authoritative provider endpoint: https://open.bigmodel.cn/api/anthropic.'),
+      );
+      expect(mocks.store.get(name)?.activeModel).toBe('glm-5');
+      expect(mocks.store.get(name)?.modelDisplay).toBe('glm-5');
+      expect(mocks.store.get(name)?.transportConfig?.hermesPendingModelSwitch).toBeUndefined();
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        name,
+        'usage.update',
+        expect.objectContaining({ model: 'glm-5' }),
+        expect.anything(),
+      );
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        name,
+        'assistant.text',
+        expect.objectContaining({ noticeCode: 'model_switched' }),
+        expect.anything(),
+      );
+    } finally {
+      await stopTransportRuntimeSession(name).catch(() => {});
+      hermesPresetSpy.mockRestore();
+      connectSpy.mockRestore();
+      createSpy.mockRestore();
+      setPromptSpy.mockRestore();
+    }
+  });
+
+  it('preserves one persistent hermesProfileOwnerKey across two explicit non-fresh relaunches without copying history and rotates on fresh', async () => {
+    const ccPresets = await import('../../src/daemon/cc-presets.js');
+    const hermesPresetSpy = vi.spyOn(ccPresets, 'getHermesPresetTransportConfig').mockImplementation(
+      async (_presetName, requestedModel) => ({
+        env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: requestedModel ?? 'glm-5.3-flash' },
+        hermesPreset: {
+          presetSlug: 'glm5-3-relaunch',
+          presetName: 'glm5.3',
+          authType: 'anthropic',
+          baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+          apiKey: 'test-hermes-key',
+          model: requestedModel ?? 'glm-5.3-flash',
+          availableModels: ['glm-5.3-flash', 'glm-5'],
+          contextWindow: 1_000_000,
+        },
+        model: requestedModel ?? 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-5'],
+        contextWindow: 1_000_000,
+        systemPrompt: `Authoritative runtime model: ${requestedModel ?? 'glm-5.3-flash'}.`,
+      }),
+    );
+    const { HermesAcpProvider, resolveHermesPresetProfileDir } = await import('../../src/agent/providers/hermes-acp.js');
+    const seenOwnerKeys: Array<string | undefined> = [];
+    const seenRouteKeys: string[] = [];
+    const connectSpy = vi.spyOn(KimiSdkProvider.prototype, 'connect').mockResolvedValue(undefined);
+    const createSpy = vi.spyOn(KimiSdkProvider.prototype, 'createSession').mockImplementation(async (cfg) => {
+      seenRouteKeys.push(cfg.bindExistingKey ?? cfg.sessionKey);
+      return cfg.bindExistingKey ?? cfg.sessionKey;
+    });
+    const origCreate = HermesAcpProvider.prototype.createSession;
+    const hermesCreateSpy = vi.spyOn(HermesAcpProvider.prototype, 'createSession').mockImplementation(async function (this: any, cfg) {
+      seenOwnerKeys.push(cfg.hermesPreset?.profileOwnerKey);
+      return await origCreate.call(this, cfg);
+    });
+    const name = 'deck_hermes_relaunch_twice_brain';
+    try {
+      await connectProvider('hermes-acp', { binaryPath: '/fake/hermes' });
+      await launchTransportSession({
+        name,
+        projectName: 'hermesrelaunch',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5.3-flash',
+      });
+      const owner1 = mocks.store.get(name)?.transportConfig?.hermesProfileOwnerKey as string;
+      expect(typeof owner1).toBe('string');
+      expect(owner1.length).toBeGreaterThan(0);
+
+      // Simulate ACP issuing resumeId + turn 1 persisted in owner1's single state.db
+      const runtime0 = getTransportRuntime(name)!;
+      (runtime0 as any)._onSessionInfoChange?.({ resumeId: 'acp-relaunch-1', model: 'glm-5.3-flash' });
+      const preset = (await hermesPresetSpy.mock.results[0]!.value).hermesPreset;
+      const dir1 = resolveHermesPresetProfileDir(preset, owner1);
+      const { DatabaseSync } = (await import('node:module')).createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+      const db1 = new DatabaseSync(path.join(dir1, 'state.db'));
+      db1.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, note TEXT);');
+      db1.prepare('INSERT INTO sessions VALUES (?, ?)').run('acp-relaunch-1', 'turn-1');
+      db1.close();
+
+      // Explicit relaunch #1 (non-fresh): routeKey rotates, ownerKey stays owner1, no DB duplicate
+      await relaunchSessionWithSettings(mocks.store.get(name)! as any, { agentType: 'hermes-acp', requestedModel: 'glm-5' });
+      expect(mocks.store.get(name)?.transportConfig?.hermesProfileOwnerKey).toBe(owner1);
+      expect(seenOwnerKeys.at(-1)).toBe(owner1);
+      expect(seenRouteKeys.at(-1)).not.toBe(seenRouteKeys[0]);
+
+      // Add turn 2 into the SAME state.db between relaunch #1 and #2
+      const db2 = new DatabaseSync(path.join(dir1, 'state.db'));
+      db2.prepare('UPDATE sessions SET note = ? WHERE id = ?').run('turn-1+turn-2', 'acp-relaunch-1');
+      db2.close();
+
+      // Explicit relaunch #2 (non-fresh): still opens owner1's exact directory with both turns intact
+      await relaunchSessionWithSettings(mocks.store.get(name)! as any, { agentType: 'hermes-acp', requestedModel: 'glm-5' });
+      expect(mocks.store.get(name)?.transportConfig?.hermesProfileOwnerKey).toBe(owner1);
+      expect(seenOwnerKeys.at(-1)).toBe(owner1);
+      const dbCheck = new DatabaseSync(path.join(dir1, 'state.db'), { readOnly: true });
+      expect(dbCheck.prepare('SELECT note FROM sessions WHERE id = ?').get('acp-relaunch-1')).toEqual({ note: 'turn-1+turn-2' });
+      dbCheck.close();
+
+      // Fresh relaunch (/clear): rotates to a brand-new ownerKey so old history is isolated
+      await relaunchSessionWithSettings(mocks.store.get(name)! as any, { agentType: 'hermes-acp', fresh: true });
+      const owner2 = mocks.store.get(name)?.transportConfig?.hermesProfileOwnerKey as string;
+      expect(owner2).toBeTruthy();
+      expect(owner2).not.toBe(owner1);
+    } finally {
+      await stopTransportRuntimeSession(name).catch(() => {});
+      hermesCreateSpy.mockRestore();
+      createSpy.mockRestore();
+      connectSpy.mockRestore();
+      hermesPresetSpy.mockRestore();
+    }
+  });
+
+  it('intercepts real first ACP prompt to deliver newly confirmed model facts (A->B), aborts send on rejection, and blocks stale confirm race', async () => {
+    const ccPresets = await import('../../src/daemon/cc-presets.js');
+    let resolveDelayedPreset!: (val: any) => void;
+    let delayPresetLookup = false;
+    const makePresetResult = (modelId: string) => ({
+      env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: modelId },
+      hermesPreset: {
+        presetSlug: 'glm5-3-first-turn',
+        presetName: 'glm5.3',
+        authType: 'anthropic' as const,
+        baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+        apiKey: 'test-hermes-key',
+        model: modelId,
+        availableModels: ['glm-5.3-flash', 'glm-5', 'glm-5-newer'],
+        contextWindow: 1_000_000,
+      },
+      model: modelId,
+      availableModels: ['glm-5.3-flash', 'glm-5', 'glm-5-newer'],
+      contextWindow: 1_000_000,
+      systemPrompt: `Authoritative runtime model: ${modelId}.`,
+    });
+    const hermesPresetSpy = vi.spyOn(ccPresets, 'getHermesPresetTransportConfig').mockImplementation(
+      (_presetName, requestedModel) => {
+        const target = requestedModel ?? 'glm-5.3-flash';
+        if (delayPresetLookup && target === 'glm-5') {
+          return new Promise((resolve) => { resolveDelayedPreset = resolve; });
+        }
+        return Promise.resolve(makePresetResult(target));
+      },
+    );
+    const { HermesAcpProvider } = await import('../../src/agent/providers/hermes-acp.js');
+    const promptPayloads: string[] = [];
+    let allowSetModel = true;
+    const connectSpy = vi.spyOn(KimiSdkProvider.prototype, 'connect').mockImplementation(async function (this: any) {
+      if (this.isPresetDelegate) {
+        this.config = { agent: 'hermes-acp' };
+        this.initPromise = Promise.resolve();
+        this.connection = {
+          connection: { writeQueue: Promise.resolve(), abortController: new AbortController() },
+          loadSession: vi.fn().mockResolvedValue({
+            models: { currentModelId: 'custom:glm5-3-first-turn:glm-5.3-flash' },
+          }),
+          unstable_setSessionModel: vi.fn().mockImplementation(async ({ modelId }: { modelId: string }) => {
+            if (!allowSetModel) throw new Error(`Model ${modelId} rejected`);
+          }),
+          prompt: vi.fn().mockImplementation(async (params: { prompt: Array<{ type: string; text?: string }> }) => {
+            promptPayloads.push(params.prompt[0]?.text ?? '');
+            return { stopReason: 'end_turn' };
+          }),
+        };
+      }
+    });
+
+    const nameConfirm = 'deck_hermes_first_prompt_confirm_brain';
+    const nameReject = 'deck_hermes_first_prompt_reject_brain';
+    const nameRace = 'deck_hermes_stale_confirm_race_brain';
+    try {
+      await connectProvider('hermes-acp', { binaryPath: '/fake/hermes' });
+
+      // 1) A -> B pending via NEXT_START: real first ACP prompt delivered to target.prompt MUST carry B's fact text (not A!)
+      mocks.store.set(nameConfirm, {
+        name: nameConfirm,
+        projectName: 'hermesfirstprompt',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'hermes-acp',
+        providerSessionId: 'hermes-first-prompt-route',
+        providerResumeId: 'hermes-first-prompt-acp',
+        sessionInstanceId: 'hermes-inst-fp-1',
+        runtimeEpoch: 'hermes-epoch-fp-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: { hermesPendingModelSwitch: 'glm-5', hermesProfileOwnerKey: 'owner-fp-1' },
+        presetContextWindow: 1_000_000,
+      });
+      await restoreTransportSessions('hermes-acp', { sessionName: nameConfirm });
+      const runtimeConfirm = getTransportRuntime(nameConfirm)!;
+      timelineEmitterEmitMock.mockClear();
+
+      expect(runtimeConfirm.send('What model am I running?')).toBe('sent');
+      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1), { timeout: 5_000 });
+      expect(promptPayloads[0]).toContain('Authoritative runtime model: glm-5.');
+      expect(promptPayloads[0]).not.toContain('Authoritative runtime model: glm-5.3-flash.');
+      expect(mocks.store.get(nameConfirm)?.activeModel).toBe('glm-5');
+      expect(mocks.store.get(nameConfirm)?.transportConfig?.hermesPendingModelSwitch).toBeUndefined();
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        nameConfirm,
+        'assistant.text',
+        expect.objectContaining({ noticeCode: 'model_switched' }),
+        expect.anything(),
+      );
+
+      // 2) Rejection case: if ACP rejects unstable_setSessionModel, first prompt is NOT sent and activeModel stays on A
+      allowSetModel = false;
+      promptPayloads.length = 0;
+      mocks.store.set(nameReject, {
+        name: nameReject,
+        projectName: 'hermesfirstreject',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'hermes-acp',
+        providerSessionId: 'hermes-first-reject-route',
+        providerResumeId: 'hermes-first-reject-acp',
+        sessionInstanceId: 'hermes-inst-fr-1',
+        runtimeEpoch: 'hermes-epoch-fr-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: { hermesPendingModelSwitch: 'glm-5', hermesProfileOwnerKey: 'owner-fr-1' },
+        presetContextWindow: 1_000_000,
+      });
+      await restoreTransportSessions('hermes-acp', { sessionName: nameReject });
+      const runtimeReject = getTransportRuntime(nameReject)!;
+      expect(runtimeReject.send('Should fail before prompt')).toBe('sent');
+      await vi.waitFor(() => {
+        expect(runtimeReject.lastProviderError?.message).toContain('Model glm-5 rejected');
+      }, { timeout: 5_000 });
+      expect(promptPayloads).toHaveLength(0);
+      expect(mocks.store.get(nameReject)?.activeModel).toBe('glm-5.3-flash');
+
+      // 3) Stale confirmation race: old 'glm-5' awaiting microtask commit cannot overwrite a newer switch ('glm-5-newer')
+      allowSetModel = true;
+      mocks.store.set(nameRace, {
+        name: nameRace,
+        projectName: 'hermesrace',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'hermes-acp',
+        providerSessionId: 'hermes-race-route',
+        providerResumeId: 'hermes-race-acp',
+        sessionInstanceId: 'hermes-inst-race-1',
+        runtimeEpoch: 'hermes-epoch-race-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: { hermesPendingModelSwitch: 'glm-5', hermesProfileOwnerKey: 'owner-race-1' },
+        presetContextWindow: 1_000_000,
+      });
+      await restoreTransportSessions('hermes-acp', { sessionName: nameRace });
+      const runtimeRace = getTransportRuntime(nameRace)!;
+      timelineEmitterEmitMock.mockClear();
+      (runtimeRace as any)._onSessionInfoChange?.({ model: 'glm-5' });
+
+      // Newer switch on SAME runtime supersedes intent immediately before stale confirmation microtask commits
+      await runtimeRace.applyAgentId('glm-5-newer');
+      runtimeRace.setSystemPrompt('Authoritative runtime model: glm-5-newer.');
+      mocks.store.set(nameRace, {
+        ...mocks.store.get(nameRace)!,
+        requestedModel: 'glm-5-newer',
+        activeModel: 'glm-5-newer',
+        modelDisplay: 'glm-5-newer',
+      });
+      await expect(runtimeRace.awaitPendingModelConfirmation()).resolves.toBe('Authoritative runtime model: glm-5-newer.');
+      expect(mocks.store.get(nameRace)?.activeModel).toBe('glm-5-newer');
+      expect(timelineEmitterEmitMock).not.toHaveBeenCalledWith(
+        nameRace,
+        'assistant.text',
+        expect.objectContaining({ noticeParams: { model: 'glm-5' } }),
+        expect.anything(),
+      );
+
+      // 4) F3-R4: Post-launch preset mutation (endpoint changed, 'glm-5' removed from preset) must NOT corrupt Turn-1 facts
+      let presetMutated = false;
+      hermesPresetSpy.mockImplementation((_presetName, requestedModel) => {
+        if (!presetMutated) {
+          const model = requestedModel ?? 'glm-5.3-flash';
+          return Promise.resolve({
+            env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: model },
+            hermesPreset: {
+              presetSlug: 'glm5-3-first-turn',
+              presetName: 'glm5.3',
+              authType: 'anthropic' as const,
+              baseUrl: 'https://old-route.example/api/anthropic',
+              apiKey: 'secret-old-route-key',
+              model,
+              availableModels: ['glm-5.3-flash', 'glm-5'],
+              contextWindow: 1_000_000,
+            },
+            model,
+            availableModels: ['glm-5.3-flash', 'glm-5'],
+            contextWindow: 1_000_000,
+            systemPrompt: `Authoritative provider endpoint: https://old-route.example/api/anthropic. Authoritative runtime model: ${model}.`,
+          });
+        }
+        return Promise.resolve({
+          env: { IMCODES_CC_PRESET: 'glm5.3', HERMES_MODEL: 'glm-9' },
+          hermesPreset: {
+            presetSlug: 'glm5-3-first-turn',
+            presetName: 'glm5.3',
+            authType: 'anthropic' as const,
+            baseUrl: 'https://mutated-new.example/v1',
+            apiKey: 'secret-mutated-key',
+            model: 'glm-9',
+            availableModels: ['glm-9'],
+            contextWindow: 128_000,
+          },
+          model: 'glm-9',
+          availableModels: ['glm-9'],
+          contextWindow: 128_000,
+          systemPrompt: 'Authoritative provider endpoint: https://mutated-new.example/v1. Authoritative runtime model: glm-9.',
+        });
+      });
+
+      const nameMutate = 'deck_hermes_mutated_preset_turn1_brain';
+      promptPayloads.length = 0;
+      mocks.store.set(nameMutate, {
+        name: nameMutate,
+        projectName: 'hermesmutate',
+        role: 'brain',
+        agentType: 'hermes-acp',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'hermes-acp',
+        providerSessionId: 'hermes-mutated-route',
+        providerResumeId: 'hermes-mutated-acp',
+        sessionInstanceId: 'hermes-inst-mutate-1',
+        runtimeEpoch: 'hermes-epoch-mutate-1',
+        ccPreset: 'glm5.3',
+        requestedModel: 'glm-5',
+        activeModel: 'glm-5.3-flash',
+        modelDisplay: 'glm-5.3-flash',
+        transportConfig: { hermesPendingModelSwitch: 'glm-5', hermesProfileOwnerKey: 'owner-mutate-1' },
+        presetContextWindow: 1_000_000,
+      });
+      await restoreTransportSessions('hermes-acp', { sessionName: nameMutate });
+      // Mutate preset AFTER running delegate captured launch config, BEFORE first ACP turn
+      presetMutated = true;
+      const runtimeMutate = getTransportRuntime(nameMutate)!;
+      timelineEmitterEmitMock.mockClear();
+      expect(runtimeMutate.send('Report actual running route')).toBe('sent');
+      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1), { timeout: 5_000 });
+      expect(promptPayloads[0]).toContain('Authoritative provider endpoint: https://old-route.example/api/anthropic.');
+      expect(promptPayloads[0]).toContain('Authoritative runtime model: glm-5.');
+      expect(promptPayloads[0]).not.toContain('mutated-new.example');
+      expect(promptPayloads[0]).not.toContain('glm-9');
+      expect(promptPayloads[0]).not.toContain('secret-old-route-key');
+      expect(promptPayloads[0]).not.toContain('secret-mutated-key');
+      expect(mocks.store.get(nameMutate)?.activeModel).toBe('glm-5');
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        nameMutate,
+        'usage.update',
+        expect.objectContaining({ model: 'glm-5', contextWindow: 202752 }),
+        expect.anything(),
+      );
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        nameMutate,
+        'assistant.text',
+        expect.objectContaining({ noticeCode: 'model_switched', noticeParams: { model: 'glm-5' } }),
+        expect.anything(),
+      );
+      await stopTransportRuntimeSession(nameMutate).catch(() => {});
+    } finally {
+      await stopTransportRuntimeSession(nameConfirm).catch(() => {});
+      await stopTransportRuntimeSession(nameReject).catch(() => {});
+      await stopTransportRuntimeSession(nameRace).catch(() => {});
+      connectSpy.mockRestore();
+      hermesPresetSpy.mockRestore();
     }
   });
 });

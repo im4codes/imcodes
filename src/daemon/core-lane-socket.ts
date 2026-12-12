@@ -1,10 +1,20 @@
-import { Worker } from 'node:worker_threads';
+import type { Worker } from 'node:worker_threads';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 import { join } from 'node:path';
+import { spawnWorkerWithSafeExecArgv } from '../util/worker-exec-argv.js';
 
 type Kind = 'open' | 'message' | 'error' | 'close';
 type Listener = (event: Event & { data?: unknown; message?: string; code?: number; reason?: string }) => void;
 export type CoreLanePriority = 'priority' | 'normal';
+export type CoreLaneConnectionToken = {
+  worker: Worker;
+  socketGen: number;
+};
+export type CoreLaneDiagnostic = {
+  code: string;
+  detail?: string;
+};
+
 export type CoreLaneSocketOptions = {
   auth?: string;
   daemonVersion?: string;
@@ -15,6 +25,7 @@ export type CoreLaneSocketOptions = {
   inboundInboxPath?: string;
   maxQueueBytes?: number;
   priorityReserveBytes?: number;
+  onDiagnostic?: (diagnostic: CoreLaneDiagnostic) => void;
 };
 
 const DEFAULT_QUEUE_BYTES = 8 * 1024 * 1024;
@@ -41,6 +52,7 @@ export class CoreLaneSocket {
   private respawnTimer?: ReturnType<typeof setTimeout>;
   private respawnAttempt = 0;
   private workerFailureHandled = false;
+  private activeSocketGen = 0;
   /**
    * Commit requests must survive a worker generation change.  The worker
    * owns the durable inbox, so a commit posted just as that worker exits can
@@ -61,31 +73,48 @@ export class CoreLaneSocket {
   private spawnWorker(): void {
     if (this.stopping) return;
     const workerFile = 'server-link-worker-bootstrap.mjs';
-    const worker = new Worker(new URL(`./${workerFile}`, import.meta.url), {
+    const workerOptions: CoreLaneSocketOptions = { ...this.options };
+    delete workerOptions.onDiagnostic;
+    const worker = spawnWorkerWithSafeExecArgv(new URL(`./${workerFile}`, import.meta.url), {
       // The worker gets the resolved path in its init message: it must not re-derive the state directory from homedir().
-      workerData: { url: this.url, ...this.options, inboundInboxPath: this.options.inboundInboxPath ?? join(imcodesStateDir(), 'core-lane-inbound.jsonl') },
-      execArgv: process.execArgv,
+      workerData: { url: this.url, ...workerOptions, inboundInboxPath: this.options.inboundInboxPath ?? join(imcodesStateDir(), 'core-lane-inbound.jsonl') },
     });
     this.worker = worker;
     this.workerFailureHandled = false;
     this.readyState = 0;
+    this.activeSocketGen = 0;
     worker.on('message', (message: {
-      event: Kind | 'drained' | 'reconnecting' | 'liveness_timeout' | 'inbound_committed';
+      event: Kind | 'drained' | 'reconnecting' | 'liveness_timeout' | 'inbound_committed' | 'worker_diagnostic';
       data?: unknown;
       binary?: boolean;
       message?: string;
-      code?: number;
+      code?: string | number;
       reason?: string;
       bytes?: number;
       inboundId?: string;
+      detail?: string;
+      socketGen?: number;
     }) => {
       if (worker !== this.worker) return;
+      if (message.event === 'worker_diagnostic') {
+        this.options.onDiagnostic?.({
+          code: typeof message.code === 'string' ? message.code : 'worker_diagnostic',
+          ...(typeof message.detail === 'string' ? { detail: message.detail } : {}),
+        });
+        return;
+      }
       if (message.event === 'open') {
         this.readyState = CoreLaneSocket.OPEN;
         this.respawnAttempt = 0;
+        this.activeSocketGen = typeof message.socketGen === 'number' && message.socketGen > 0
+          ? message.socketGen
+          : this.activeSocketGen + 1;
         this.flushPending();
       }
-      if (message.event === 'close') this.readyState = CoreLaneSocket.CLOSED;
+      if (message.event === 'close') {
+        this.readyState = CoreLaneSocket.CLOSED;
+        this.activeSocketGen = 0;
+      }
       if (message.event === 'drained') {
         this.bufferedAmount = Math.max(0, this.bufferedAmount - Number(message.bytes ?? 0));
         return;
@@ -97,7 +126,7 @@ export class CoreLaneSocket {
       const event = Object.assign(new Event(message.event), {
         data: message.binary ? Buffer.from(message.data as ArrayBuffer) : message.data,
         message: message.message,
-        code: message.code,
+        code: typeof message.code === 'number' ? message.code : undefined,
         reason: message.reason,
         inboundId: message.inboundId,
       });
@@ -136,6 +165,7 @@ export class CoreLaneSocket {
     if (this.workerFailureHandled || this.stopping || worker !== this.worker) return;
     this.workerFailureHandled = true;
     this.readyState = CoreLaneSocket.CLOSED;
+    this.activeSocketGen = 0;
     const closeEvent = Object.assign(new Event('close'), { code, reason });
     for (const listener of this.listeners.get('close') ?? []) listener(closeEvent);
     if (this.respawnTimer) return;
@@ -165,6 +195,35 @@ export class CoreLaneSocket {
     listeners.add(listener);
   }
 
+  getConnectionToken(): CoreLaneConnectionToken | null {
+    if (this.stopping || this.readyState !== CoreLaneSocket.OPEN || this.activeSocketGen <= 0 || !this.worker) {
+      return null;
+    }
+    return { worker: this.worker, socketGen: this.activeSocketGen };
+  }
+
+  private postOpenSend(payload: string | Uint8Array, priority: CoreLanePriority, expectedSocketGen?: number): void {
+    const bytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.byteLength;
+    const normalLimit = this.maxQueueBytes - this.priorityReserveBytes;
+    const normalCapExceeded = priority === 'normal' && this.bufferedAmount + bytes > normalLimit;
+    if (normalCapExceeded || this.bufferedAmount + bytes > this.maxQueueBytes) {
+      throw new Error(`core lane ${priority} queue is full`);
+    }
+    this.bufferedAmount += bytes;
+    const msg = expectedSocketGen !== undefined
+      ? { type: 'send', payload, expectedSocketGen }
+      : { type: 'send', payload };
+    if (typeof payload === 'string') this.worker.postMessage(msg);
+    else this.worker.postMessage(msg, [payload.buffer as ArrayBuffer]);
+  }
+
+  sendIfSameConnection(token: CoreLaneConnectionToken, payload: string | Uint8Array, priority: CoreLanePriority = 'normal'): boolean {
+    if (this.stopping || this.readyState !== CoreLaneSocket.OPEN) return false;
+    if (this.worker !== token.worker || this.activeSocketGen !== token.socketGen) return false;
+    this.postOpenSend(payload, priority, token.socketGen);
+    return true;
+  }
+
   send(payload: string | Uint8Array, priority: CoreLanePriority = 'normal'): void {
     const bytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.byteLength;
     if (typeof payload !== 'string' && this.readyState !== CoreLaneSocket.OPEN) {
@@ -183,13 +242,7 @@ export class CoreLaneSocket {
       }
       return;
     }
-    const normalCapExceeded = priority === 'normal' && this.bufferedAmount + bytes > normalLimit;
-    if (normalCapExceeded || this.bufferedAmount + bytes > this.maxQueueBytes) {
-      throw new Error(`core lane ${priority} queue is full`);
-    }
-    this.bufferedAmount += bytes;
-    if (typeof payload === 'string') this.worker.postMessage({ type: 'send', payload });
-    else this.worker.postMessage({ type: 'send', payload }, [payload.buffer as ArrayBuffer]);
+    this.postOpenSend(payload, priority);
   }
 
   updateAuthorizedSessions(sessions: readonly string[]): void {

@@ -139,20 +139,124 @@ export interface PcAppUpdaterBridge {
   subscribe?: (listener: (status: PcAppAutoUpdateStatus) => void) => () => void;
 }
 
+export interface PcAppClipboardBridge {
+  writeText?: (text: string) => Promise<boolean>;
+  readText?: () => Promise<string | null>;
+}
+
+export interface PcAppPasskeyAuthResult {
+  ok: boolean;
+  nonce?: string;
+  userId?: string;
+  error?: string;
+}
+
+export interface PcAppAuthBridge {
+  startPasskeyAuth?: (options?: {
+    action?: 'login' | 'register';
+    displayName?: string;
+    deviceName?: string;
+  }) => Promise<PcAppPasskeyAuthResult>;
+  cancelPasskeyAuth?: () => Promise<boolean>;
+}
+
+export interface PcAppLocalTunnelBridge {
+  open?: (options: { wsUrl: string }) => Promise<{ tunnelId: string; localPort: number; localUrl?: string }>;
+  close?: (options: { tunnelId: string }) => Promise<boolean>;
+  closeAll?: () => Promise<boolean>;
+  navigate?: (options: { tunnelId: string; delta: -1 | 1 }) => Promise<boolean>;
+  subscribeClosed?: (listener: (event: { tunnelId: string; reason?: string }) => void) => () => void;
+}
+
+export type PcAppLocalNodeInstallErrorCode =
+  | 'untrusted_origin'
+  | 'not_authenticated'
+  | 'unsupported_platform'
+  | 'mint_failed'
+  | 'download_failed'
+  | 'admin_required'
+  | 'elevation_declined'
+  | 'install_failed'
+  | 'in_flight';
+
+export interface PcAppLocalNodeStatus {
+  currentOrigin: string | null;
+  nodeId: string | null;
+  identityServerOrigin: string | null;
+  boundToDifferentServer: boolean;
+  localBoundServerId: string | null;
+  canInstallThisComputer: boolean;
+  installing: boolean;
+}
+
+export type PcAppLocalNodeInstallResult =
+  | { ok: true; nodeId: string | null; localBoundServerId: string | null }
+  | { ok: false; errorCode: PcAppLocalNodeInstallErrorCode };
+
+export interface PcAppLocalNodeBridge {
+  getStatus?: () => Promise<PcAppLocalNodeStatus>;
+  installThisComputer?: () => Promise<PcAppLocalNodeInstallResult>;
+  onChanged?: (listener: (status: PcAppLocalNodeStatus) => void) => () => void;
+}
+
+export interface PcAppDeepLinkBridge {
+  consumeLaunchUrl?: () => Promise<string | null>;
+  ack?: (rawUrl: string) => Promise<unknown> | unknown;
+  subscribe?: (listener: (rawUrl: string) => void) => () => void;
+}
+
+export type PcAppWebBundleState =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'downloaded'
+  | 'up_to_date'
+  | 'unavailable'
+  | 'error';
+
+export interface PcAppWebBundleStatus {
+  state: PcAppWebBundleState;
+  origin: string | null;
+  version: number | null;
+  activeVersion: number | null;
+  pendingVersion: number | null;
+  buildTime: string | null;
+  error: string | null;
+}
+
+export interface PcAppWebBundleBridge {
+  getStatus?: () => Promise<PcAppWebBundleStatus>;
+  check?: () => Promise<PcAppWebBundleStatus>;
+  applyAndReload?: (options?: { bypassActiveIfNoPending?: boolean }) => Promise<{ ok: boolean }>;
+  subscribe?: (listener: (status: PcAppWebBundleStatus) => void) => () => void;
+}
+
+export interface PcAppShortcutsBridge {
+  setRecording?: (recording: boolean) => Promise<boolean | void> | void;
+  setRemoteDesktopCapture?: (active: boolean) => Promise<boolean | void> | void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
   appVersion?: string;
   downloads?: PcAppDownloadsBridge;
   updater?: PcAppUpdaterBridge;
+  clipboard?: PcAppClipboardBridge;
+  auth?: PcAppAuthBridge;
+  localTunnel?: PcAppLocalTunnelBridge;
+  localNode?: PcAppLocalNodeBridge;
+  webBundle?: PcAppWebBundleBridge;
+  deepLink?: PcAppDeepLinkBridge;
+  shortcuts?: PcAppShortcutsBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;
     requestPermissions?: () => Promise<PcAppVoicePermissions>;
     openPrivacySettings?: (target: 'microphone' | 'speech') => Promise<boolean>;
-    startListening?: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
+    startListening?: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     supportsPcmFinalize?: boolean;
-    finalizePcmListening?: (options: { locale?: string; pcmBase64: string }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
+    finalizePcmListening?: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     stopListening?: (options?: { abort?: boolean }) => Promise<void>;
     getSpeechModel?: () => Promise<PcAppSpeechModelChoice>;
     setSpeechModel?: (model: PcAppSpeechModelChoice) => Promise<PcAppSpeechModelStatus>;
@@ -164,7 +268,7 @@ export interface PcAppBridge {
     setSelectedInputDevice?: (uid: string) => Promise<string>;
     subscribe?: (listener: (event: PcAppVoiceEvent) => void) => () => void;
     getRemoteProviderInfo?: () => Promise<PcAppRemoteVoiceProviderInfo | null>;
-    startRemoteSession?: (options: { sessionId: string; locale?: string }) => Promise<{ ok: boolean; error?: string }>;
+    startRemoteSession?: (options: { sessionId: string; locale?: string; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string }>;
     pushRemotePcm?: (options: { sessionId: string; pcmBase64: string }) => Promise<{ ok: boolean; error?: string }>;
     stopRemoteSession?: (options: { sessionId: string; abort?: boolean }) => Promise<{ ok: boolean; error?: string }>;
     subscribeRemoteEvents?: (listener: (event: PcAppRemoteVoiceEvent) => void) => () => void;
@@ -207,7 +311,14 @@ export function readNativePlatformEnvironment(): NativePlatformEnvironment {
 export function getPcAppBridge(env: NativePlatformEnvironment = readNativePlatformEnvironment()): PcAppBridge | null {
   const bridge = env.pcApp;
   if (!bridge || typeof bridge !== 'object') return null;
-  if (bridge.isElectron !== true && typeof bridge.voice !== 'object' && typeof bridge.downloads !== 'object' && typeof bridge.updater !== 'object') return null;
+  if (
+    bridge.isElectron !== true
+    && typeof bridge.voice !== 'object'
+    && typeof bridge.downloads !== 'object'
+    && typeof bridge.updater !== 'object'
+    && typeof bridge.clipboard !== 'object'
+    && typeof bridge.deepLink !== 'object'
+  ) return null;
   return bridge;
 }
 
@@ -303,6 +414,106 @@ export function isDesignedForIpadMac(env: NativePlatformEnvironment = readNative
     return false;
   }
   return true;
+}
+
+/**
+ * Detects whether the current environment is a mobile phone (iPhone, iPod, Android phone),
+ * excluding desktop browsers, Electron PC App, Mac Catalyst, Designed-for-iPad Mac,
+ * iPad, and wide Android tablets.
+ */
+export function isMobilePhone(env: NativePlatformEnvironment = readNativePlatformEnvironment()): boolean {
+  if (isNativeMacDesktop(env) || isPcAppDesktop(env)) return false;
+
+  const navigatorLike = env.navigator;
+  const ua = navigatorLike?.userAgent ?? '';
+  const platform = [
+    navigatorLike?.platform,
+    navigatorLike?.userAgentData?.platform,
+  ].filter(Boolean).join(' ');
+
+  // iPads (both mobile Safari UA and desktop-mode iPadOS UA with 'iPad' platform) are tablets, not phones.
+  if (/\biPad\b/i.test(ua) || /\biPad\b/i.test(platform)) {
+    return false;
+  }
+
+  // iPhones and iPods are always mobile phones (both native Capacitor and mobile browsers).
+  if (/\b(iPhone|iPod)\b/i.test(ua) || /\b(iPhone|iPod)\b/i.test(platform)) {
+    return true;
+  }
+
+  // iPadOS desktop mode: exposes Macintosh / MacIntel with multi-touch (> 1) without iPhone/iPod tokens.
+  const maxTouchPoints = navigatorLike?.maxTouchPoints ?? 0;
+  if (maxTouchPoints > 1 && (/Macintosh|Mac OS X/i.test(ua) || /MacIntel|Mac/i.test(platform))) {
+    return false;
+  }
+
+  // Explicit Tablet token in UA or platform (must take precedence before Mobile or width fallbacks).
+  if (/\bTablet\b/i.test(ua) || /\bTablet\b/i.test(platform)) {
+    return false;
+  }
+
+  const nativePlatform = getNativePlatform(env);
+
+  // Android phone handling (both native Capacitor and mobile browsers):
+  if (nativePlatform === 'android' || /\bAndroid\b/i.test(ua)) {
+    if (/\bMobile\b/i.test(ua)) return true;
+    if (typeof env.innerWidth === 'number' && env.innerWidth > 0) {
+      return env.innerWidth < 768;
+    }
+    return nativePlatform === 'android';
+  }
+
+  // Capacitor iOS fallback when UA lacks explicit iPhone/iPad tokens (e.g. synthetic test env):
+  if (nativePlatform === 'ios') {
+    if (typeof env.innerWidth === 'number' && env.innerWidth > 0) {
+      return env.innerWidth < 768;
+    }
+    return false;
+  }
+
+  // Other mobile phone web browsers (e.g. Windows Phone, etc.)
+  return /\bMobile\b/i.test(ua);
+}
+
+/**
+ * Returns true when running inside the Capacitor Android app or an Android browser,
+ * so Android-specific upload options (camera capture, system gallery picker, file chooser)
+ * can be surfaced without altering iOS or desktop upload controls.
+ */
+export function isAndroidDevice(env: NativePlatformEnvironment = readNativePlatformEnvironment()): boolean {
+  if (isNativeMacDesktop(env) || isPcAppDesktop(env)) return false;
+
+  const nativePlatform = getNativePlatform(env);
+  if (nativePlatform === 'android') return true;
+  if (nativePlatform !== null) return false;
+
+  const navigatorLike = env.navigator;
+  const ua = navigatorLike?.userAgent ?? '';
+  const platform = [
+    navigatorLike?.platform,
+    navigatorLike?.userAgentData?.platform,
+  ].filter(Boolean).join(' ');
+  if (/\b(iPhone|iPad|iPod)\b/i.test(ua) || /\b(iPhone|iPad|iPod)\b/i.test(platform)) {
+    return false;
+  }
+  return /\bAndroid\b/i.test(ua) || /\bAndroid\b/i.test(platform);
+}
+
+/**
+ * Returns true on constrained native mobile runtimes (iPhone, iPad, Android via Capacitor,
+ * or synthetic `data-native-platform="ios"|"android"`), excluding desktop browsers,
+ * Electron PC App, and macOS Designed-for-iPad / Mac Catalyst shells.
+ */
+export function isConstrainedMobileRuntime(
+  env: NativePlatformEnvironment = readNativePlatformEnvironment(),
+  root: HTMLElement | undefined = globalThis.document?.documentElement,
+): boolean {
+  if (isNativeMacDesktop(env) || isPcAppDesktop(env)) return false;
+  if (root?.classList?.contains(IOS_MAC_DESKTOP_CLASS)) return false;
+  const nativePlatform = getNativePlatform(env);
+  if (nativePlatform === 'ios' || nativePlatform === 'android') return true;
+  const attrPlatform = root?.getAttribute?.('data-native-platform');
+  return attrPlatform === 'ios' || attrPlatform === 'android';
 }
 
 /**

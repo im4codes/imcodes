@@ -2,12 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import { isNative } from '../native.js';
 import {
-  buildLocalWebPreviewProxyUrl,
-  closeLocalWebPreview,
-  createLocalWebPreview,
+  buildLocalTcpTunnelWsUrl,
   normalizeLocalWebPreviewPath,
+  requestLocalTcpTunnelTicket,
 } from '../api.js';
-import { stripPreviewAccessTokenFromUpstreamPath } from '@shared/preview-policy.js';
+import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
+import {
+  closeLocalTcpTunnel,
+  isLocalTcpTunnelSupported,
+  navigateLocalTcpTunnel,
+  openLocalTcpTunnel,
+  subscribeLocalTcpTunnelClosed,
+  type OpenedLocalTcpTunnel,
+} from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
 
 interface Props {
@@ -17,8 +24,8 @@ interface Props {
   onDraftChange?: (draft: { port: string; path: string }) => void;
 }
 
-interface ActivePreview {
-  previewId: string;
+interface ActivePreview extends OpenedLocalTcpTunnel {
+  targetPort: number;
   previewUrl: string;
 }
 
@@ -29,13 +36,10 @@ const LOCAL_PATH_KEY = 'imcodes_local_preview_path';
 // MRU history lists (port and path are independent).
 const LOCAL_PORT_HISTORY_KEY = 'imcodes_local_preview_port_history';
 const LOCAL_PATH_HISTORY_KEY = 'imcodes_local_preview_path_history';
+const DOWNLOAD_APP_URL = 'https://im.codes';
 
 function parsePort(text: string): number | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  if (!/^\d+$/.test(trimmed)) return null;
-  const port = Number(trimmed);
-  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+  return parseTcpTunnelPort(text);
 }
 
 /** History dedup/normalize key for a port: the parsePort output as a string. */
@@ -44,15 +48,12 @@ function normalizePortForHistory(raw: string): string | null {
   return port === null ? null : String(port);
 }
 
-/**
- * History dedup/normalize key for a path: strip the access token first (so it
- * never lands in localStorage), then run the same normalization the proxy uses.
- */
+/** History dedup/normalize key for a path: normalized document path starting with `/`. */
 function normalizePathForHistory(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const stripped = stripPreviewAccessTokenFromUpstreamPath(normalizeLocalWebPreviewPath(trimmed));
-  return stripped || null;
+  const normalized = normalizeLocalWebPreviewPath(trimmed);
+  return normalized || null;
 }
 
 interface InputWithHistoryProps {
@@ -65,12 +66,6 @@ interface InputWithHistoryProps {
   inputMode?: 'numeric' | 'text';
 }
 
-/**
- * A text input with a click/focus-triggered MRU history dropdown (capability
- * local-web-preview-input-history). Mouse selection is the MVP; arrow-key /
- * Enter / Esc navigation is provided as a SHOULD-level enhancement. All
- * readable text (aria-label) goes through `t()`.
- */
 function InputWithHistory({ value, onValue, history, historyLabelKey, placeholder, inputMode }: InputWithHistoryProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -89,7 +84,6 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
     close();
   }, [onValue, close]);
 
-  // Close when focus/click leaves the field+dropdown.
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent | TouchEvent) => {
@@ -149,7 +143,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
           style={{
             position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 20, margin: '2px 0 0', padding: 4,
             listStyle: 'none', maxHeight: 180, overflowY: 'auto',
-            background: '#0f172a', border: '1px solid #334155', borderRadius: 6, boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+            background: '#14181f', border: '1px solid rgba(255, 255, 255, 0.16)', borderRadius: 6, boxShadow: '0 8px 20px rgba(0,0,0,0.48)',
           }}
         >
           {history.map((item, index) => (
@@ -162,7 +156,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
               style={{
                 padding: '4px 8px', borderRadius: 4, cursor: 'pointer', fontSize: 12,
                 color: '#e2e8f0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                background: index === activeIndex ? '#1e293b' : 'transparent',
+                background: index === activeIndex ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
               }}
             >
               {item}
@@ -176,42 +170,67 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
 
 export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Props) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const tunnelSupported = isLocalTcpTunnelSupported();
 
-  // Independent MRU histories for port and path (migrating any legacy single
-  // value into history[0]). Written only on successful preview creation.
   const portHistory = useLocalPreviewInputHistory(LOCAL_PORT_HISTORY_KEY, normalizePortForHistory, LOCAL_PORT_KEY);
   const pathHistory = useLocalPreviewInputHistory(LOCAL_PATH_HISTORY_KEY, normalizePathForHistory, LOCAL_PATH_KEY);
-  // `commit` is referentially stable across renders (keyed only on storageKey),
-  // so depending on these keeps `openPreview` stable.
   const commitPort = portHistory.commit;
   const commitPath = pathHistory.commit;
 
-  // Controlled props must NOT clobber local history with their empty initial
-  // values: seed from the prop when it is explicitly provided, otherwise from
-  // the most-recent history entry (history[0]).
   const [portText, setPortText] = useState(() => (port !== undefined ? String(port) : (portHistory.mostRecent ?? '')));
   const [pathText, setPathText] = useState(() => (path !== undefined ? path : (pathHistory.mostRecent ?? '/')));
   const [preview, setPreview] = useState<ActivePreview | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(false);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
+
   const requestSeqRef = useRef(0);
   const currentPreviewRef = useRef<ActivePreview | null>(null);
+  const inFlightPortRef = useRef<number | null>(null);
+  const pendingOpenSeqsRef = useRef<Set<number>>(new Set());
+  const earlyClosedTunnelsRef = useRef<Set<string>>(new Set());
   const autoOpenAttemptedRef = useRef(false);
+  const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
-  // Only sync from a controlled prop when it is explicitly provided (!== undefined);
-  // never overwrite locally-restored input with an empty/default initial value.
   useEffect(() => {
-    if (port !== undefined) setPortText(String(port));
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (port === undefined) return;
+    const nextPortText = String(port);
+    setPortText(nextPortText);
+    const nextNum = parsePort(nextPortText);
+    const active = currentPreviewRef.current;
+    const portChanged = (active && nextNum !== active.targetPort)
+      || (inFlightPortRef.current !== null && nextNum !== inFlightPortRef.current);
+    if (portChanged) {
+      requestSeqRef.current += 1;
+      inFlightPortRef.current = null;
+      currentPreviewRef.current = null;
+      setPreview(null);
+      setIframeLoaded(false);
+      setLoading(false);
+      setError(null);
+      autoOpenAttemptedRef.current = false;
+      if (active) {
+        void closeLocalTcpTunnel(active).catch(() => {});
+      }
+    }
   }, [port]);
 
   useEffect(() => {
     if (path !== undefined) setPathText(path);
   }, [path]);
 
-  // Use ref to avoid infinite loop: onDraftChange is a new closure every render
-  // from the pinned panel registry, so including it in deps would cause re-render cycles.
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
   useEffect(() => {
@@ -220,11 +239,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
 
   const normalizedPath = useMemo(() => normalizeLocalWebPreviewPath(pathText), [pathText]);
   const parsedPort = useMemo(() => parsePort(portText), [portText]);
-  const isReady = !!serverId && parsedPort !== null;
+  const isReady = tunnelSupported && !!serverId && parsedPort !== null;
 
   const closePreview = useCallback(async (previewToClose: ActivePreview | null = currentPreviewRef.current) => {
     const next = previewToClose;
     requestSeqRef.current += 1;
+    inFlightPortRef.current = null;
     currentPreviewRef.current = null;
     setPreview(null);
     setIframeLoaded(false);
@@ -232,69 +252,112 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     setError(null);
     if (!next) return;
     try {
-      await closeLocalWebPreview(serverId, next.previewId);
+      await closeLocalTcpTunnel(next);
     } catch {
-      // Closing a stale preview is best-effort only.
+      // Closing a stale tunnel is best-effort only.
     }
-  }, [serverId]);
+  }, []);
 
-  const openPreview = useCallback(async () => {
+  const openPreview = useCallback(async (forceRefresh = false) => {
+    if (!tunnelSupported) return null;
     const portNum = parsePort(portText);
     if (!serverId) {
-      setError(t('localWebPreview.noServer'));
+      setError(tRef.current('localWebPreview.noServer'));
       return null;
     }
     if (portNum === null) {
-      setError(t('localWebPreview.invalidPort'));
+      setError(tRef.current('localWebPreview.invalidPort'));
       return null;
     }
 
+    const existing = currentPreviewRef.current;
+    if (existing && existing.targetPort === portNum && !forceRefresh) {
+      const nextUrl = `http://127.0.0.1:${existing.localPort}${normalizedPath}`;
+      const updated: ActivePreview = { ...existing, previewUrl: nextUrl };
+      currentPreviewRef.current = updated;
+      setPreview(updated);
+      setIframeLoaded(false);
+      setReloadNonce((n) => n + 1);
+      commitPort(portText);
+      commitPath(pathText);
+      return updated;
+    }
+
+    // Invalidate & close any stale/previous-port or refreshing tunnel before minting a fresh ticket.
+    if (existing) {
+      currentPreviewRef.current = null;
+      setPreview(null);
+      setIframeLoaded(false);
+      void closeLocalTcpTunnel(existing).catch(() => {});
+    }
+
     const seq = ++requestSeqRef.current;
+    inFlightPortRef.current = portNum;
     setLoading(true);
     setError(null);
 
     try {
-      const response = await createLocalWebPreview(serverId, portNum, normalizedPath);
-      if (seq !== requestSeqRef.current) {
-        try {
-          await closeLocalWebPreview(serverId, response.previewId);
-        } catch {
-          // ignore stale request cleanup failures
-        }
+      const ticketRes = await requestLocalTcpTunnelTicket(serverId, portNum);
+      if (seq !== requestSeqRef.current || !mountedRef.current) {
         return null;
       }
 
-      // Always build absolute URL — server returns a relative path that breaks
-      // on iOS Capacitor where the origin is capacitor://localhost, not the remote server.
-      const previewUrl = buildLocalWebPreviewProxyUrl(serverId, response.previewId, normalizedPath, response.previewAccessToken);
-      const nextPreview = { previewId: response.previewId, previewUrl };
+      const wsUrl = buildLocalTcpTunnelWsUrl(ticketRes.wsPath, ticketRes.ticket);
+      pendingOpenSeqsRef.current.add(seq);
+      const opened = await openLocalTcpTunnel({ wsUrl });
+      const closedBeforeDelivery = earlyClosedTunnelsRef.current.delete(opened.tunnelId);
+      if (closedBeforeDelivery) {
+        void closeLocalTcpTunnel(opened).catch(() => {});
+        if (seq === requestSeqRef.current && mountedRef.current) {
+          inFlightPortRef.current = null;
+          setError(tRef.current('localWebPreview.openFailed'));
+        }
+        return null;
+      }
+      if (seq !== requestSeqRef.current || !mountedRef.current) {
+        void closeLocalTcpTunnel(opened).catch(() => {});
+        return null;
+      }
+
+      const previewUrl = `http://127.0.0.1:${opened.localPort}${normalizedPath}`;
+      const nextPreview: ActivePreview = {
+        ...opened,
+        targetPort: portNum,
+        previewUrl,
+      };
       const previous = currentPreviewRef.current;
       currentPreviewRef.current = nextPreview;
+      inFlightPortRef.current = null;
       setPreview(nextPreview);
       setIframeLoaded(false);
+      setReloadNonce((n) => n + 1);
 
-      // Record successful inputs into their MRU histories (normalized/stripped
-      // inside the validators). Write only on success, never on keystroke.
       commitPort(portText);
       commitPath(pathText);
 
-      if (previous && previous.previewId !== response.previewId) {
-        void closeLocalWebPreview(serverId, previous.previewId).catch(() => {});
+      if (previous && previous.tunnelId !== nextPreview.tunnelId) {
+        void closeLocalTcpTunnel(previous).catch(() => {});
       }
 
       return nextPreview;
     } catch (err) {
-      if (seq === requestSeqRef.current) {
-        const message = err instanceof Error && err.message ? err.message : t('localWebPreview.openFailed');
+      if (seq === requestSeqRef.current && mountedRef.current) {
+        inFlightPortRef.current = null;
+        const message = err instanceof Error && err.message ? err.message : tRef.current('localWebPreview.openFailed');
         setError(message);
       }
       return null;
     } finally {
-      if (seq === requestSeqRef.current) {
+      pendingOpenSeqsRef.current.delete(seq);
+      if (pendingOpenSeqsRef.current.size === 0) {
+        earlyClosedTunnelsRef.current.clear();
+      }
+      if (seq === requestSeqRef.current && mountedRef.current) {
+        inFlightPortRef.current = null;
         setLoading(false);
       }
     }
-  }, [normalizedPath, pathText, portText, serverId, t, commitPort, commitPath]);
+  }, [tunnelSupported, normalizedPath, pathText, portText, serverId, commitPort, commitPath]);
 
   const handleSubmit = useCallback((e: Event) => {
     e.preventDefault();
@@ -302,6 +365,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   }, [openPreview]);
 
   const handleOpenInNewTab = useCallback(async () => {
+    if (!tunnelSupported) return;
     const existing = currentPreviewRef.current;
     const url = existing?.previewUrl ?? (await openPreview())?.previewUrl;
     if (!url) return;
@@ -311,56 +375,117 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     } else {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
-  }, [openPreview]);
+  }, [tunnelSupported, openPreview]);
 
   const handleClosePreview = useCallback(() => {
     void closePreview();
   }, [closePreview]);
 
-  /**
-   * Drive the iframe's own session history rather than an app-level URL stack,
-   * so in-page link navigations the user makes *inside* the preview are part of
-   * the same history — an app-level stack would only know about the addresses
-   * this panel opened and would silently skip those.
-   *
-   * The proxy URL is same-origin by default (`getApiBaseUrl()` falls back to
-   * `window.location.origin`) and the sandbox grants `allow-same-origin`, so
-   * `contentWindow.history` is reachable. A custom API host makes the frame
-   * cross-origin, where touching `history` throws a SecurityError — swallow it
-   * and no-op instead of breaking the toolbar.
-   */
   const navigateHistory = useCallback((delta: -1 | 1) => {
-    try {
-      iframeRef.current?.contentWindow?.history.go(delta);
-    } catch {
-      // Cross-origin preview: browsers forbid history access. Nothing to do.
-    }
+    const active = currentPreviewRef.current;
+    if (!active) return;
+    void (async () => {
+      const handledByHost = await navigateLocalTcpTunnel({
+        tunnelId: active.tunnelId,
+        transport: active.transport,
+        delta,
+      });
+      if (handledByHost) return;
+      try {
+        iframeRef.current?.contentWindow?.history.go(delta);
+      } catch {
+        // Cross-origin 127.0.0.1 loopback frame restricts direct contentWindow history traversal.
+      }
+    })();
   }, []);
 
   useEffect(() => {
+    if (!tunnelSupported) return;
+    return subscribeLocalTcpTunnelClosed((ev) => {
+      if (!mountedRef.current) return;
+      const active = currentPreviewRef.current;
+      if (!active || active.tunnelId !== ev.tunnelId) {
+        if (pendingOpenSeqsRef.current.size > 0 && ev.tunnelId) {
+          earlyClosedTunnelsRef.current.add(ev.tunnelId);
+        }
+        return;
+      }
+      requestSeqRef.current += 1;
+      inFlightPortRef.current = null;
+      currentPreviewRef.current = null;
+      setPreview(null);
+      setIframeLoaded(false);
+      setLoading(false);
+      setError(tRef.current('localWebPreview.openFailed'));
+    });
+  }, [tunnelSupported]);
+
+  useEffect(() => {
     requestSeqRef.current += 1;
+    inFlightPortRef.current = null;
+    const prev = currentPreviewRef.current;
     currentPreviewRef.current = null;
     setPreview(null);
     setLoading(false);
     setIframeLoaded(false);
     setError(null);
     autoOpenAttemptedRef.current = false;
+    if (prev) {
+      void closeLocalTcpTunnel(prev).catch(() => {});
+    }
     return () => {
       const next = currentPreviewRef.current;
       currentPreviewRef.current = null;
       if (!next) return;
-      void closeLocalWebPreview(serverId, next.previewId).catch(() => {});
+      void closeLocalTcpTunnel(next).catch(() => {});
     };
   }, [serverId]);
 
   useEffect(() => {
-    if (autoOpenAttemptedRef.current) return;
+    if (!tunnelSupported || autoOpenAttemptedRef.current) return;
+    if (port !== undefined && parsePort(String(port)) !== parsedPort) return;
     autoOpenAttemptedRef.current = true;
     if (!isReady) return;
     void openPreview();
-  }, [isReady, openPreview]);
+  }, [tunnelSupported, isReady, openPreview, port, parsedPort]);
 
-  const [collapsed, setCollapsed] = useState(false);
+  if (!tunnelSupported) {
+    return (
+      <div
+        data-testid="local-web-preview-app-required"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 12,
+          height: '100%',
+          minHeight: 0,
+          padding: 24,
+          textAlign: 'center',
+          color: '#cbd5e1',
+          background: '#080b10',
+        }}
+      >
+        <div style={{ fontSize: 32 }}>🖥️</div>
+        <div style={{ fontSize: 15, fontWeight: 600, color: '#f1f5f9' }}>
+          {t('localWebPreview.appRequiredTitle')}
+        </div>
+        <div style={{ maxWidth: 380, fontSize: 13, lineHeight: 1.55, color: '#94a3b8' }}>
+          {t('localWebPreview.appRequiredDesc')}
+        </div>
+        <a
+          class="btn btn-primary"
+          href={DOWNLOAD_APP_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ textDecoration: 'none' }}
+        >
+          {t('localWebPreview.downloadApp')}
+        </a>
+      </div>
+    );
+  }
 
   const previewStatus = preview
     ? `${t('localWebPreview.previewing')} ${preview.previewUrl}`
@@ -420,7 +545,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
             >
               <span aria-hidden="true">→</span>
             </button>
-            <button class="btn btn-secondary" type="button" onClick={() => void openPreview()} disabled={!isReady || loading}>
+            <button class="btn btn-secondary" type="button" onClick={() => void openPreview(true)} disabled={!isReady || loading}>
               {t('localWebPreview.refresh')}
             </button>
             <button class="btn btn-secondary" type="button" onClick={() => void handleOpenInNewTab()} disabled={!isReady || loading}>
@@ -430,7 +555,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
               {t('localWebPreview.closePreview')}
             </button>
             <span style={{ fontSize: 11, color: '#64748b' }}>
-              {t('localWebPreview.sandboxNote')}
+              {preview ? preview.previewUrl : t('localWebPreview.sandboxNote')}
             </span>
           </div>
 
@@ -443,7 +568,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       )}
 
       {collapsed && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', background: '#1e293b', borderBottom: '1px solid #334155', flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', background: '#14181f', borderBottom: '1px solid rgba(255, 255, 255, 0.09)', flexShrink: 0 }}>
           <button
             class="btn btn-secondary"
             type="button"
@@ -466,33 +591,32 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           >
             <span aria-hidden="true">→</span>
           </button>
-          <button class="btn btn-secondary" type="button" onClick={() => void openPreview()} disabled={!isReady || loading} style={{ padding: '2px 8px', fontSize: 11 }}>
+          <button class="btn btn-secondary" type="button" onClick={() => void openPreview(true)} disabled={!isReady || loading} style={{ padding: '2px 8px', fontSize: 11 }}>
             {t('localWebPreview.refresh')}
           </button>
           <span style={{ flex: 1, fontSize: 11, color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            :{portText}{pathText !== '/' ? pathText : ''}
+            {preview ? preview.previewUrl : `:${portText}${pathText !== '/' ? pathText : ''}`}
           </span>
-          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title="Expand toolbar">▾</button>
+          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title={t('remote_desktop.expand_toolbar')}>▾</button>
         </div>
       )}
 
-      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: '#020617', border: collapsed ? 'none' : '1px solid #1e293b', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
+      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: '#080b10', border: collapsed ? 'none' : '1px solid rgba(255, 255, 255, 0.12)', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
         {!collapsed && preview && (
           <button
             onClick={() => setCollapsed(true)}
-            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(15,23,42,0.7)', border: '1px solid #334155', borderRadius: 4, color: '#94a3b8', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
-            title="Collapse toolbar"
+            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(20,24,31,0.78)', border: '1px solid rgba(255,255,255,0.14)', borderRadius: 4, color: '#94a3b8', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
+            title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}
         {preview ? (
           <iframe
-            key={preview.previewId}
+            key={`${preview.tunnelId}:${reloadNonce}`}
             ref={iframeRef}
             src={preview.previewUrl}
             title={t('localWebPreview.title')}
-            sandbox="allow-forms allow-modals allow-popups allow-same-origin allow-scripts"
             referrerPolicy="no-referrer"
-            style={{ width: '100%', height: '100%', border: 'none', background: '#020617' }}
+            style={{ width: '100%', height: '100%', border: 'none', background: '#080b10' }}
             onLoad={() => setIframeLoaded(true)}
           />
         ) : (
@@ -503,7 +627,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
         )}
 
         {preview && !iframeLoaded && (
-          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#020617', color: '#94a3b8', pointerEvents: 'none' }}>
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#080b10', color: '#94a3b8', pointerEvents: 'none' }}>
             {t('localWebPreview.opening')}
           </div>
         )}

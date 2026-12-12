@@ -258,7 +258,7 @@ describe('FileBrowser nav quick search', () => {
     fireEvent.click(checkboxes[1]);
     expect(view.getByText('util.ts')).toBeTruthy();
 
-    fireEvent.click(view.container.querySelector('.fb-footer .btn-primary')!);
+    fireEvent.click(view.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')!);
     expect(onConfirm).toHaveBeenCalledWith(['/proj/src/deep/app.ts', '/proj/src/deep/util.ts']);
   });
 
@@ -358,7 +358,7 @@ describe('FileBrowser nav quick search', () => {
     expect(offlineView.queryByText('beta.ts')).toBeNull();
 
     // Navigating (goUp) clears active search and restores directory browsing
-    fireEvent.click(offlineView.getByTitle('Go up'));
+    fireEvent.click(offlineView.getByTitle('file_browser.go_up'));
     expect(offlineInput.value).toBe('');
     cleanup();
 
@@ -384,5 +384,25 @@ describe('FileBrowser nav quick search', () => {
     expect(drives.searchRequests()).toHaveLength(0);
     expect(drivesView.getByText('D:\\')).toBeTruthy();
     expect(drivesView.queryByText('C:\\')).toBeNull();
+    cleanup();
+
+    // Disconnecting during debounce must not start the 5s loading timer or send file.search
+    const dropWs = makeWs({ connected: true });
+    const dropView = render(
+      <FileBrowser ws={dropWs.ws} mode="file-single" layout="panel" initialPath="/proj" />,
+    );
+    dropWs.respondLs(
+      dropWs.lsCalls[0].requestId,
+      [{ name: 'alpha.ts', isDir: false }],
+      '/proj',
+    );
+    const dropInput = dropView.getByTestId('fb-nav-search-input') as HTMLInputElement;
+    fireEvent.input(dropInput, { target: { value: 'alpha' } });
+    (dropWs.ws as { connected: boolean }).connected = false;
+    act(() => { vi.advanceTimersByTime(FILE_BROWSER_FILTER_DEBOUNCE_MS + 50); });
+    expect(dropWs.searchRequests()).toHaveLength(0);
+    expect(dropView.queryByText('file_browser.searching')).toBeNull();
+    act(() => { vi.advanceTimersByTime(5500); });
+    expect(dropView.queryByRole('alert')).toBeNull();
   });
 });

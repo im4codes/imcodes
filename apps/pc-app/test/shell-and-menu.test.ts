@@ -6,11 +6,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CookieLike, CookiesChangeEventLike } from '../src/bind.js';
 import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
-import { buildAppMenuTemplate, type MenuItemOptionsLike } from '../src/menu.js';
+import { buildAppMenuTemplate, matchPcAppMenuShortcut, type MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
-import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 import type { PcAppRemoteVoiceEvent, PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/voice-ipc.js';
 
 function createFakeShellWindow(opts: {
@@ -40,6 +40,7 @@ function createFakeShellWindow(opts: {
     reload: vi.fn(),
     reloadIgnoringCache: vi.fn(),
     toggleDevTools: vi.fn(),
+    setIgnoreMenuShortcuts: vi.fn(),
     executeJavaScript: vi.fn(async () => undefined),
     session,
   });
@@ -1533,6 +1534,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(worker1.stdin.write).toHaveBeenCalledWith(JSON.stringify({ cmd: 'abort' }) + '\n');
     expect(worker1.stdin.write).not.toHaveBeenCalledWith(JSON.stringify({ cmd: 'shutdown' }) + '\n');
     expect(worker1.kill).not.toHaveBeenCalled();
+    worker1.stdout.emit('data', '{"type":"end"}\n');
 
     const afterCloseInfo = await shell.voice.getRemoteProviderInfo();
     expect(afterCloseInfo).toEqual(expect.objectContaining({
@@ -1716,6 +1718,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       userDataDir: tempDir,
       bindDeps: { imcodesHome },
       voiceDeps: {
+        arch: 'arm64',
         isMlxSupported: true,
         mlxHelperPath: mlxBin,
         useResidentMlxWorker: true,
@@ -1743,7 +1746,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
 
     // Connected to matching bound origin -> localServerId included
-    await shell.addAndSelectServer('https://deck.example.com', 'Zhinet');
+    await shell.addAndSelectServer('https://deck.example.com', 'Example Server');
     const matchingInfo = await shell.voice.getRemoteProviderInfo();
     expect(matchingInfo).toMatchObject({
       deviceName: 'M3 Laptop',
@@ -1764,5 +1767,567 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(mismatchInfo).not.toHaveProperty('localServerId');
 
     await shell.voice.dispose();
+  });
+
+  it('matches PC App menu accelerators in before-input-event across win32/darwin while preserving IME and shell pass-through', () => {
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'S', code: 'KeyS', control: true, shift: true }, 'win32')).toBe('switch-server');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'N', code: 'KeyN', control: true, shift: true }, 'linux')).toBe('add-server');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: ',', code: 'Comma', control: true }, 'win32')).toBe('open-settings');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'r', code: 'KeyR', control: true }, 'win32')).toBe('reload');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'R', code: 'KeyR', control: true, shift: true }, 'win32')).toBe('force-reload');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true }, 'win32')).toBe('toggle-devtools');
+
+    // macOS uses Command (meta) — Option+Cmd+I still matches via KeyI even when Option remaps `key`
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'ˆ', code: 'KeyI', meta: true, alt: true }, 'darwin')).toBe('toggle-devtools');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: ',', code: 'Comma', meta: true }, 'darwin')).toBe('open-settings');
+    // macOS Ctrl+R (bash reverse-i-search) must NOT be intercepted
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'r', code: 'KeyR', control: true }, 'darwin')).toBeNull();
+    // Normal shell keys, keyUp, and IME composition pass through untouched
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'c', code: 'KeyC', control: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyUp', key: 'r', code: 'KeyR', control: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'Process', code: 'KeyS', control: true, shift: true, isComposing: true }, 'win32')).toBeNull();
+
+    // Windows/Linux AltGr (`Ctrl+Alt` + KeyI producing composed text or AltGraph modifier) must NOT trigger DevTools
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: '→', code: 'KeyI', control: true, alt: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'í', code: 'KeyI', control: true, alt: true }, 'linux')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true, modifiers: ['control', 'alt', 'altgr'] }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true }, 'win32', { altGraphActive: true })).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true }, 'win32')).toBeNull();
+  });
+
+  it('suspends native before-input-event and menu shortcuts during shortcut recording, restores on exit/navigation, and ignores Win32 AltGraph lifecycle', async () => {
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const fakeIpcMain = {
+      handle: vi.fn((channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => {
+        handlers.set(channel, listener);
+      }),
+      removeHandler: vi.fn((channel: string) => {
+        handlers.delete(channel);
+      }),
+    };
+    const promptAddServer = vi.fn().mockResolvedValue(null);
+    const onOpenSettings = vi.fn();
+
+    const shell = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: fakeIpcMain,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onOpenSettings,
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    const setRecordingHandler = handlers.get(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+    expect(setRecordingHandler).toBeDefined();
+
+    // Untrusted/non-top-frame IPC caller is rejected without suspending menu shortcuts
+    const untrustedResult = await setRecordingHandler!(
+      { sender: { id: 'other' }, senderFrame: { id: 'subframe' } },
+      true,
+    );
+    expect(untrustedResult).toBe(false);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).not.toHaveBeenCalledWith(true);
+
+    // Trusted top-frame enters recording -> menu shortcuts ignored & before-input-event passes combos to DOM recorder
+    const trustedEvent = {
+      sender: createdWin.webContents,
+      senderFrame: (createdWin.webContents as { mainFrame?: unknown }).mainFrame,
+    };
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenCalledWith(true);
+
+    const recAddEvent = { preventDefault: vi.fn() };
+    const recCommaEvent = { preventDefault: vi.fn() };
+    const recReloadEvent = { preventDefault: vi.fn() };
+    const recSwitchEvent = { preventDefault: vi.fn() };
+    const recDevToolsEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', recAddEvent, { type: 'keyDown', key: 'N', code: 'KeyN', control: true, shift: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recCommaEvent, { type: 'keyDown', key: ',', code: 'Comma', control: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recReloadEvent, { type: 'keyDown', key: 'r', code: 'KeyR', control: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recSwitchEvent, { type: 'keyDown', key: 'S', code: 'KeyS', control: true, shift: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recDevToolsEvent, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(recAddEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recCommaEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recReloadEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recSwitchEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recDevToolsEvent.preventDefault).not.toHaveBeenCalled();
+    expect(promptAddServer).not.toHaveBeenCalled();
+    expect(onOpenSettings).not.toHaveBeenCalled();
+    expect(createdWin.webContents.reload).not.toHaveBeenCalled();
+    expect(createdWin.webContents.toggleDevTools).not.toHaveBeenCalled();
+
+    // Exiting recording restores native shortcuts cleanly and same keys execute immediately
+    expect(await setRecordingHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    const activeReloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', activeReloadEvent, { type: 'keyDown', key: 'r', code: 'KeyR', control: true });
+    expect(activeReloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reload).toHaveBeenCalledOnce();
+
+    // Navigating away while recording resets recording state automatically
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Remote desktop capture IPC enforces top-frame trust, shares setIgnoreMenuShortcuts union with recording, and resets on navigation/crash
+    const setRemoteDesktopCaptureHandler = handlers.get(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    expect(setRemoteDesktopCaptureHandler).toBeDefined();
+    expect(await setRemoteDesktopCaptureHandler!(
+      { sender: { id: 'other' }, senderFrame: { id: 'subframe' } },
+      true,
+    )).toBe(false);
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, 'bad' as never)).toBe(false);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Entering remote desktop capture disables Edit/View/Window native menu accelerators without breaking recording state
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // If recording also starts and stops while remote desktop capture remains active, menu shortcuts stay suppressed
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(await setRecordingHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Blurring/leaving remote desktop restores native menu accelerators
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Navigation and render-process crash automatically clear remote desktop capture
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    createdWin.webContentsEmitter.emit('render-process-gone');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Same-origin standalone Remote Desktop child window is allowed for capture IPC, scoped to its own webContents, and resets cleanly
+    const childEmitter = new EventEmitter();
+    const childTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    childTopFrame.top = childTopFrame;
+    const childWebContents = Object.assign(childEmitter, {
+      getURL: () => childTopFrame.url,
+      mainFrame: childTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    createdWin.webContentsEmitter.emit('did-create-window', { webContents: childWebContents });
+    const childTrustedEvent = { sender: childWebContents, senderFrame: childTopFrame };
+
+    // Child window can capture & release shortcuts on its own webContents without mutating mainWindow
+    const mainCallCountBeforeChild = createdWin.webContents.setIgnoreMenuShortcuts.mock.calls.length;
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenCalledTimes(mainCallCountBeforeChild);
+
+    // Child window still cannot call setRecording (main-window-only)
+    expect(await setRecordingHandler!(childTrustedEvent, true)).toBe(false);
+
+    // Main-window same-origin reload/did-navigate clears only mainWindow's own capture and
+    // preserves registered same-origin child standalone Remote Desktop windows and their capture state.
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    const childCallsBeforeMainReload = childWebContents.setIgnoreMenuShortcuts.mock.calls.length;
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenCalledTimes(childCallsBeforeMainReload);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, false)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Cross-origin child frame remains rejected, and child navigation/crash/destruction reset capture cleanly
+    expect(await setRemoteDesktopCaptureHandler!(
+      {
+        sender: childWebContents,
+        senderFrame: { url: 'https://deck.example.com/iframe', parent: childTopFrame, top: childTopFrame, detached: false, isDestroyed: () => false },
+      },
+      true,
+    )).toBe(false);
+    childTopFrame.url = 'https://evil.example.com/phish';
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(false);
+    childTopFrame.url = 'https://deck.example.com/remote-desktop-standalone';
+
+    // Child navigation, crash, and destruction reset capture state cleanly
+    childEmitter.emit('did-navigate');
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    childEmitter.emit('render-process-gone');
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    childEmitter.emit('destroyed');
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(false);
+
+    // AltGraph key lifecycle (keyDown AltGraph -> keyDown KeyI -> keyUp AltGraph) never toggles DevTools
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true });
+    const altGrI = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', altGrI, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(altGrI.preventDefault).not.toHaveBeenCalled();
+    expect(createdWin.webContents.toggleDevTools).not.toHaveBeenCalled();
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyUp', key: 'AltGraph', code: 'AltRight' });
+
+    // Real Ctrl+Alt+i afterwards opens DevTools
+    const realDevTools = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', realDevTools, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(realDevTools.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.toggleDevTools).toHaveBeenCalledOnce();
+
+    await shell.dispose();
+  });
+
+  it('executes PC App shortcuts at highest priority via webContents before-input-event and respects open-settings origin guard', async () => {
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const promptAddServer = vi.fn().mockResolvedValue(null);
+    const onOpenSettings = vi.fn();
+
+    const shell = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onOpenSettings,
+    });
+
+    await shell.ensureWindow();
+
+    // Welcome screen (no active trusted origin): CmdOrCtrl+, must remain disabled (not prevented, not called)
+    const noOriginCommaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', noOriginCommaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+    });
+    expect(noOriginCommaEvent.preventDefault).not.toHaveBeenCalled();
+    expect(onOpenSettings).not.toHaveBeenCalled();
+
+    // Select a trusted server origin -> all PC App shortcuts execute and call preventDefault
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    expect(createdWin.webContents.getURL()).toBe('https://deck.example.com');
+
+    const commaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', commaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+    });
+    expect(commaEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+
+    // Auto-repeat prevents default without re-invoking action
+    const repeatCommaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', repeatCommaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+      isAutoRepeat: true,
+    });
+    expect(repeatCommaEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+
+    const reloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', reloadEvent, {
+      type: 'keyDown',
+      key: 'r',
+      code: 'KeyR',
+      control: true,
+    });
+    expect(reloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reload).toHaveBeenCalledOnce();
+
+    const forceReloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', forceReloadEvent, {
+      type: 'keyDown',
+      key: 'R',
+      code: 'KeyR',
+      control: true,
+      shift: true,
+    });
+    expect(forceReloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reloadIgnoringCache).toHaveBeenCalledOnce();
+
+    const devToolsEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', devToolsEvent, {
+      type: 'keyDown',
+      key: 'i',
+      code: 'KeyI',
+      control: true,
+      alt: true,
+    });
+    expect(devToolsEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.toggleDevTools).toHaveBeenCalledOnce();
+
+    // Unbound / shell keydown (Ctrl+C) is not intercepted
+    const ctrlCEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', ctrlCEvent, {
+      type: 'keyDown',
+      key: 'c',
+      code: 'KeyC',
+      control: true,
+    });
+    expect(ctrlCEvent.preventDefault).not.toHaveBeenCalled();
+
+    // CmdOrCtrl+Shift+S opens server switcher (welcome screen) & CmdOrCtrl+Shift+N opens Add Server prompt
+    const switchEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', switchEvent, {
+      type: 'keyDown',
+      key: 'S',
+      code: 'KeyS',
+      control: true,
+      shift: true,
+    });
+    expect(switchEvent.preventDefault).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(createdWin.webContents.getURL().startsWith('data:text/html')).toBe(true);
+    });
+
+    const addEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', addEvent, {
+      type: 'keyDown',
+      key: 'N',
+      code: 'KeyN',
+      control: true,
+      shift: true,
+    });
+    expect(addEvent.preventDefault).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(promptAddServer).toHaveBeenCalledOnce();
+    });
+
+    await shell.voice.dispose();
+  });
+
+  it('completes mainWindow closed cleanup and reopens cleanly even when win.webContents throws after destruction', async () => {
+    const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+    const windows: Array<{
+      win: ReturnType<typeof createFakeShellWindow>;
+      close: () => void;
+    }> = [];
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: {
+        handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
+          ipcHandlers.set(channel, handler);
+        },
+        removeHandler: (channel: string) => {
+          ipcHandlers.delete(channel);
+        },
+      },
+      createMainWindow: (opts) => {
+        const inner = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const liveWebContents = inner.webContents;
+        let destroyed = false;
+        const electronLikeWin: ReturnType<typeof createFakeShellWindow> = {
+          ...inner,
+          isDestroyed: () => destroyed,
+          get webContents() {
+            if (destroyed) {
+              throw new Error('Object has been destroyed');
+            }
+            return liveWebContents;
+          },
+          close: () => {
+            destroyed = true;
+            inner.emitter.emit('closed');
+            inner.webContentsEmitter.emit('destroyed');
+          },
+        };
+        windows.push({
+          win: inner,
+          close: () => electronLikeWin.close?.(),
+        });
+        return electronLikeWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer: async () => null,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    const first = windows[0]!;
+    const firstTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    firstTopFrame.top = firstTopFrame;
+    first.win.webContents.mainFrame = firstTopFrame;
+
+    // Arm remote desktop capture and verify child capture guard stays safe even across main window close.
+    const setRemoteDesktopCaptureHandler = ipcHandlers.get(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    expect(setRemoteDesktopCaptureHandler).toBeTypeOf('function');
+    expect(await setRemoteDesktopCaptureHandler!({ sender: first.win.webContents, senderFrame: firstTopFrame }, true)).toBe(true);
+    expect(first.win.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Register a child window so we can verify isTrustedTopLevelWindowSender never touches destroyed mainWindow.webContents.
+    const childEmitter = new EventEmitter();
+    const childTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    childTopFrame.top = childTopFrame;
+    const childWebContents = Object.assign(childEmitter, {
+      getURL: () => childTopFrame.url,
+      mainFrame: childTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    first.win.webContentsEmitter.emit('did-create-window', { webContents: childWebContents });
+
+    const clearSpy = vi.spyOn(shell.deepLink, 'clearRendererReady');
+    const voiceSpy = vi.spyOn(shell.voice, 'stopRemoteSession');
+    const tunnelSpy = vi.spyOn(shell.tcpTunnel, 'closeAll');
+
+    // Simulate closing when webContents is destroyed before BrowserWindow 'closed' runs.
+    let closedThrow: unknown = null;
+    try {
+      first.close();
+    } catch (err) {
+      closedThrow = err;
+    }
+    expect(closedThrow).toBeNull();
+    expect(shell.getMainWindow()).toBeNull();
+    expect(clearSpy).toHaveBeenCalledOnce();
+    expect(voiceSpy).toHaveBeenCalledWith({ sessionId: '*', abort: true });
+    expect(tunnelSpy).toHaveBeenCalledOnce();
+
+    // Stale main/child capture calls after mainWindow closed fail closed without throwing.
+    expect(await setRemoteDesktopCaptureHandler!({ sender: first.win.webContents, senderFrame: firstTopFrame }, true)).toBe(false);
+    expect(await setRemoteDesktopCaptureHandler!({ sender: childWebContents, senderFrame: childTopFrame }, true)).toBe(false);
+
+    // Reopening creates a fresh live main window and restores capture IPC cleanly.
+    const reopened = await shell.ensureWindow();
+    expect(shell.getMainWindow()).toBe(reopened);
+    expect(windows).toHaveLength(2);
+    await shell.selectServer('https://deck.example.com');
+    const second = windows[1]!;
+    const secondTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    secondTopFrame.top = secondTopFrame;
+    second.win.webContents.mainFrame = secondTopFrame;
+    expect(await setRemoteDesktopCaptureHandler!({ sender: second.win.webContents, senderFrame: secondTopFrame }, true)).toBe(true);
+    expect(second.win.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Verify isTrustedTopLevelWindowSender never reads mainWindow.webContents when mainWindow
+    // is already destroyed but not yet nulled (closing race before 'closed' fires).
+    const raceChildEmitter = new EventEmitter();
+    const raceChildTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    raceChildTopFrame.top = raceChildTopFrame;
+    const raceChildWebContents = Object.assign(raceChildEmitter, {
+      getURL: () => raceChildTopFrame.url,
+      mainFrame: raceChildTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    second.win.webContentsEmitter.emit('did-create-window', { webContents: raceChildWebContents });
+    let capturedBeforeNullResult: boolean | undefined;
+    // Spy via isDestroyed flipping before 'closed': once 'closed' runs it completes cleanly too.
+    second.close();
+    capturedBeforeNullResult = await setRemoteDesktopCaptureHandler!(
+      { sender: raceChildWebContents, senderFrame: raceChildTopFrame },
+      true,
+    );
+    expect(capturedBeforeNullResult).toBe(false);
+    expect(shell.getMainWindow()).toBeNull();
+
+    await shell.dispose();
   });
 });

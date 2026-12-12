@@ -18,7 +18,7 @@ import {
  * Every bound daemon is reported, whichever address it was bound through: one
  * deployment is often reachable under more than one domain, and comparing
  * origins here dropped exactly those daemons (vm-124: its daemon bound through
- * proxy.example.com, its node through deck.example.com, so they were never
+ * im-proxy.example.com, its node through deck.example.com, so they were never
  * linked). The server links only an id it knows as one of this node owner's
  * own daemons, so an id bound to another deployment matches nothing there.
  */

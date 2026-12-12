@@ -239,30 +239,21 @@ class WorkerEmbeddingEngine implements EmbeddingEngine {
 // Load lifecycle state (engine-agnostic).
 let engineReady = false;
 let loadingPromise: Promise<void> | null = null;
-/** Sticky flag set when semantic search is permanently unavailable for this
- *  process. Two failure modes set it:
- *
- *    1. `ERR_MODULE_NOT_FOUND` — `@huggingface/transformers` (an optional
- *       dep) wasn't installed, e.g. the user's npm install skipped its
- *       onnxruntime-node postinstall under restrictive networks.
- *
- *    2. `ERR_DLOPEN_FAILED` — `onnxruntime-node`'s native binary cannot be
- *       loaded. On Windows this typically means either:
- *         - The CPU is missing AVX-512 / AVX-VNNI required by the prebuilt
- *           onnxruntime.dll. We pin to onnxruntime-node@1.20.1 in the
- *           package.json overrides specifically because 1.21+ Windows
- *           prebuilds were compiled with /arch:AVX512, breaking every
- *           Broadwell-EP and earlier x86 CPU. If even 1.20.1 fails, the CPU
- *           is older than Haswell (no AVX2) — semantic search is genuinely
- *           unsupported.
- *         - DirectML.dll has been removed and System32's copy is
- *           ABI-incompatible with the bundled onnxruntime.dll.
- *
- *  Both modes are deterministic: re-trying the import on every call burns
- *  CPU and re-emits the same warning forever. Stickying the flag means we
- *  log once and then quietly return null on subsequent calls. */
+/** Dependency failures are deterministic until the installation changes.
+ * Throttle retries, but allow an explicitly repaired installation to recover
+ * without restarting the daemon. The worker is recreated on retry because
+ * Node may cache failed ESM loads in the old process. */
+const DEPENDENCY_RETRY_MS = 60_000;
 let unavailable = false;
 let unavailableReason: string | null = null;
+let dependencyRetryAt = 0;
+
+function missingPackageName(message: string): string | null {
+  // Node's ESM and CJS errors name the missing specifier. Do not forward
+  // filesystem paths (or arbitrary error text) in daemon.stats.
+  const match = message.match(/Cannot find (?:package|module) ['"]?((?:@[\w.-]+\/)?[\w.-]+)(?=['"\s]|$)/);
+  return match?.[1] ?? null;
+}
 
 // ── Float32 ⇄ Buffer helpers ────────────────────────────────────────────────
 // Used by the persistent embedding store in context-store.ts to stash the
@@ -288,9 +279,7 @@ export function decodeEmbedding(buf: Buffer | Uint8Array | null | undefined): Fl
   return out;
 }
 
-/** Sticky failure codes — these are deterministic per-machine, so retrying
- *  burns CPU without ever recovering. See the unavailableReason doc above. */
-const STICKY_FAILURE_CODES: ReadonlySet<string> = new Set([
+const DEPENDENCY_FAILURE_CODES: ReadonlySet<string> = new Set([
   'ERR_MODULE_NOT_FOUND',
   'MODULE_NOT_FOUND',
   'ERR_DLOPEN_FAILED',
@@ -298,44 +287,40 @@ const STICKY_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 async function ensureEngineLoaded(): Promise<void> {
   if (engineReady) return;
-  if (unavailable) throw new Error(`embedding model unavailable (${unavailableReason ?? 'unknown'})`);
   if (loadingPromise) return loadingPromise;
+  if (unavailable && Date.now() < dependencyRetryAt) {
+    throw new Error(`embedding model unavailable (${unavailableReason ?? 'unknown'})`);
+  }
 
   loadingPromise = (async () => {
     try {
       await getEngine().load();
       engineReady = true;
+      unavailable = false;
+      unavailableReason = null;
+      dependencyRetryAt = 0;
     } catch (err) {
       loadingPromise = null;
       const code = (err as { code?: string } | null)?.code;
-      // Deterministic failures get the sticky treatment so we don't re-try
-      // (and re-warn) on every embedding call for the rest of the process.
-      // Transient failures (network, OOM during model download) keep the
-      // retry path so a blip doesn't permanently kill semantic search.
-      if (code && STICKY_FAILURE_CODES.has(code)) {
+      const message = err instanceof Error ? err.message : String(err);
+      const sharpNativeFailure = /Could not load the ["']?sharp["']? module/i.test(message);
+      if ((code && DEPENDENCY_FAILURE_CODES.has(code)) || sharpNativeFailure) {
+        const missing = code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND'
+          ? missingPackageName(message) : null;
         unavailable = true;
-        unavailableReason = code;
-        if (code === 'ERR_DLOPEN_FAILED') {
-          // Almost always: onnxruntime.dll's prebuilt binary uses AVX-512 /
-          // AVX-VNNI instructions this CPU doesn't have (true on every x86
-          // CPU older than Skylake-X server / Ice Lake desktop), or the
-          // bundled DirectML.dll was stripped and System32's copy is ABI-
-          // incompatible. Print actionable detail; users with old hardware
-          // need to know "your CPU is too old for the bundled binary"
-          // rather than seeing a cryptic stack trace.
-          logger.warn(
-            { code, message: (err as { message?: string }).message },
-            'onnxruntime native binding failed to load (DLL init error). '
-              + 'Likely cause: CPU lacks AVX2 / AVX-512, or bundled DirectML.dll is missing. '
-              + 'Semantic memory recall disabled for this process.',
-          );
-        } else {
-          logger.warn(
-            { code },
-            '@huggingface/transformers not installed — semantic search disabled (install the optional dep to enable)',
-          );
-        }
+        unavailableReason = missing ? `${code}: ${missing}` : (code ?? 'sharp_native_load_failed');
+        dependencyRetryAt = Date.now() + DEPENDENCY_RETRY_MS;
+        logger.warn(
+          { code, missingPackage: missing, message },
+          'Local embedding dependency failed to load — check the missing package or native runtime above. '
+            + 'Run npm run repair:embedding in the imcodes package root; local embedding will retry after a cooldown. Server fallback remains available.',
+        );
+        // Discard the failed worker, not just its cached loadingPromise.
+        // A fresh process will resolve a newly installed dependency.
+        try { engine?.dispose(); } catch { /* best-effort worker cleanup */ }
+        engine = null;
       } else {
+        if (unavailable) dependencyRetryAt = Date.now() + DEPENDENCY_RETRY_MS;
         logger.warn({ err }, 'Failed to load embedding model — will retry on next call');
       }
       throw err;
@@ -353,6 +338,7 @@ export function _resetEmbeddingStateForTests(): void {
   loadingPromise = null;
   unavailable = false;
   unavailableReason = null;
+  dependencyRetryAt = 0;
   forcedEmbeddingModeForTests = null;
   embeddingCache.clear();
   inFlightEmbeddings.clear();
@@ -560,8 +546,8 @@ export async function generateEmbeddingsDirect(texts: string[]): Promise<(Float3
   return results as (Float32Array | null)[];
 }
 
-/** Returns the sticky-failure reason (e.g. 'ERR_DLOPEN_FAILED') if embedding
- *  has been permanently disabled this process, else null. Useful for
+/** Returns the dependency-failure reason (e.g. 'ERR_DLOPEN_FAILED') while local
+ *  embedding is unavailable, else null. Useful for
  *  surfacing actionable diagnostics in memory-recall code paths so the UI
  *  can degrade gracefully instead of silently returning empty results. */
 export function getEmbeddingUnavailableReason(): string | null {

@@ -6,7 +6,7 @@ import { imcodesStateDir } from '../../../util/imcodes-state-dir.js';
 
 export const PI_BINARY_ENV = 'IMCODES_PI_BIN';
 export const PI_DEFAULT_BINARY = 'pi';
-export const PI_SUPPORTED_PACKAGE = '@earendil-works/pi-coding-agent@1.6.0';
+export const PI_SUPPORTED_PACKAGE = '@earendil-works/pi-coding-agent@1.7.0';
 export const PI_INSTALL_COMMAND = `npm install -g --ignore-scripts ${PI_SUPPORTED_PACKAGE}`;
 
 export function resolvePiBinary(): string {
@@ -46,7 +46,11 @@ export function buildPiRpcArgs(options: {
   args.push('--extension', resolvePiExtensionEntry());
   if (!options.incognito && options.sessionName) args.push('--name', options.sessionName);
   if (options.llm?.provider) args.push('--provider', options.llm.provider);
-  const model = options.requestedModel?.trim() || options.llm?.model;
+  const rawModel = options.requestedModel?.trim() || options.llm?.model;
+  const providerPrefix = options.llm?.provider ? `${options.llm.provider}/` : '';
+  const model = providerPrefix && rawModel?.startsWith(providerPrefix)
+    ? rawModel.slice(providerPrefix.length)
+    : rawModel;
   if (model) args.push('--model', model);
   if (options.effort) args.push('--thinking', options.effort);
   return args;

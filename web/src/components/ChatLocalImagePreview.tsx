@@ -59,12 +59,14 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   // moves independently of it as the user pages.
   const [shownPath, setShownPath] = useState(path);
   const [shown, setShown] = useState<PreviewState>({ status: 'loading' });
+  const [retryTick, setRetryTick] = useState(0);
   const onLoadFailedRef = useRef<(() => void) | undefined>(undefined);
 
   useEffect(() => {
     let cancelled = false;
     setPreview({ status: 'loading' });
     setLightboxOpen(false);
+    onLoadFailedRef.current = undefined;
 
     loadImagePreview(path)
       .then((result) => {
@@ -88,7 +90,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     return () => {
       cancelled = true;
     };
-  }, [loadImagePreview, path]);
+  }, [loadImagePreview, path, retryTick]);
 
   // Loads whatever the viewer is currently paged to. When that is this
   // thumbnail's own path the already-resolved preview is reused, so opening
@@ -143,13 +145,29 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   if (preview.status === 'error') {
     // tsk_5rf R3: rendering null made a failed preview indistinguishable from a
     // message that never had an image, so a dead handle looked like nothing was
-    // ever there. Surface a visible, labelled failure instead.
+    // ever there. Surface a visible, labelled failure with one-tap retry.
     return (
       <span
         class="chat-local-image-preview chat-local-image-preview-error"
         title={path}
       >
-        <span class="chat-local-image-preview-error-label">{t('file_browser.preview_error')}</span>
+        <span class="chat-local-image-preview-error-row">
+          <span class="chat-local-image-preview-error-label">{t('file_browser.preview_error')}</span>
+          <button
+            type="button"
+            class="chat-local-image-preview-retry-btn"
+            data-copy-ignore="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              const onLoadFailed = onLoadFailedRef.current;
+              onLoadFailedRef.current = undefined;
+              onLoadFailed?.();
+              setRetryTick((n) => n + 1);
+            }}
+          >
+            {t('appUpdate.retry', 'Retry')}
+          </button>
+        </span>
         {caption && <span class="chat-local-image-preview-caption">{caption}</span>}
       </span>
     );
@@ -181,7 +199,6 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           src={preview.dataUrl}
           alt={preview.alt}
           title={path}
-          loading="lazy"
           {...{ [CHAT_IMAGE_PATH_ATTR]: path }}
           onLoad={() => {
             setPreview((current) => (current.status === 'pending'
@@ -191,7 +208,9 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           onError={() => {
             // A dead or expired handle must fail loudly, drop the element, and
             // evict the cached URL so the next attempt mints a fresh handle.
-            onLoadFailedRef.current?.();
+            const onLoadFailed = onLoadFailedRef.current;
+            onLoadFailedRef.current = undefined;
+            onLoadFailed?.();
             setPreview({ status: 'error' });
             setLightboxOpen(false);
           }}

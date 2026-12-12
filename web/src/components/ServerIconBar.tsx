@@ -1,5 +1,6 @@
 import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { FoldedServerToggle } from './FoldedServerToggle.js';
 import { getServerPresence } from '../unified-server-projection.js';
 import type { SharedStateSummary } from '../tab-sharing-ui.js';
 import type { SharedEntrySummary } from '../api.js';
@@ -11,6 +12,7 @@ import { buildServerIconLabels } from '@shared/server-icon-label.js';
 interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   daemonVersion?: string | null;
@@ -18,12 +20,15 @@ interface ServerInfo {
   createdAt?: number;
   isSharedIn?: boolean;
   sharedEntry?: SharedEntrySummary;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 interface Props {
   servers: ServerInfo[];
   activeServerId: string | null;
   onSelectServer: (id: string, name: string) => void;
+  onPrewarmServer?: (id: string) => void;
   onOpenSharedEntry?: (entry: SharedEntrySummary) => void;
   onServerContextMenu?: (server: ServerInfo, x: number, y: number) => void;
   sidebarCollapsed?: boolean;
@@ -36,6 +41,9 @@ interface Props {
   sharedServerStates?: ReadonlyMap<string, SharedStateSummary>;
   returnHintServerId?: string | null;
   pinnedServerIds?: ReadonlySet<string>;
+  foldedServerIds?: ReadonlySet<string>;
+  foldedOpen?: boolean;
+  onToggleFolded?: () => void;
   pushEnabledServerIds?: ReadonlySet<string>;
 }
 
@@ -43,6 +51,7 @@ export function ServerIconBar({
   servers,
   activeServerId,
   onSelectServer,
+  onPrewarmServer,
   onOpenSharedEntry,
   onServerContextMenu,
   sidebarCollapsed,
@@ -55,12 +64,126 @@ export function ServerIconBar({
   sharedServerStates,
   returnHintServerId = null,
   pinnedServerIds,
+  foldedServerIds,
+  foldedOpen = false,
+  onToggleFolded,
   pushEnabledServerIds,
 }: Props) {
   const { t } = useTranslation();
   // One short label per server, unique across the list; recomputed when a server is added, renamed or removed.
   const namesKey = servers.map((server) => server.name).join('\u0000');
   const labels = useMemo(() => buildServerIconLabels(servers.map((server) => server.name)), [namesKey]);
+
+  const renderServer = (server: ServerInfo, label: (typeof labels)[number]) => {
+    const isActive = server.id === activeServerId;
+    const presence = getServerPresence(server);
+    const presenceColor = presence === 'online' ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
+    const presenceLabel = presence === 'online'
+      ? t('server.online', { defaultValue: 'Online' })
+      : presence === 'offline'
+        ? t('server.offline', { defaultValue: 'Offline' })
+        : t('server.status_unknown', { defaultValue: 'Status unknown' });
+    const sharedState = sharedServerStates?.get(server.id) ?? null;
+    const isPinned = !foldedServerIds?.has(server.id) && pinnedServerIds?.has(server.id);
+    const isSharedIn = Boolean(server.isSharedIn);
+    const remark = server.remark?.trim() || null;
+    const accessibleName = remark ? `${server.name} — ${remark}` : server.name;
+    return (
+      <button
+        key={server.id}
+        class={`server-icon server-icon-server${isActive ? ' server-icon-active' : ''}${server.id === returnHintServerId ? ' server-icon-return-hint' : ''}${isSharedIn ? ' server-icon-shared-in' : ''}`}
+        title={accessibleName}
+        aria-label={accessibleName}
+        aria-pressed={isActive}
+        onPointerDown={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
+        onMouseEnter={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
+        onFocus={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
+        onClick={() => {
+          if (isSharedIn) {
+            if (server.sharedEntry && onOpenSharedEntry) {
+              onOpenSharedEntry(server.sharedEntry);
+            }
+            return;
+          }
+          onSelectServer(server.id, server.name);
+        }}
+        onContextMenu={(e: MouseEvent) => {
+          e.preventDefault();
+          onServerContextMenu?.(server, e.clientX, e.clientY);
+        }}
+      >
+        <span class={`server-icon-letter server-icon-label-${label.size}`} aria-hidden="true">
+          {label.lines.map((line, lineIndex) => <span key={lineIndex} class="server-icon-line">{line}</span>)}
+        </span>
+        <span
+          class="server-icon-accessible-name"
+          style={{
+            position: 'absolute',
+            width: 1,
+            height: 1,
+            padding: 0,
+            margin: -1,
+            overflow: 'hidden',
+            clip: 'rect(0,0,0,0)',
+            whiteSpace: 'nowrap',
+            border: 0,
+          }}
+        >
+          {accessibleName}
+        </span>
+        {isPinned && (
+          <span
+            class="server-icon-pin"
+            aria-label={t('session.pinned', { defaultValue: 'Pinned' })}
+            title={t('session.pinned', { defaultValue: 'Pinned' })}
+          >
+            📌
+          </span>
+        )}
+        {isSharedIn ? (
+          <SharedStateIndicator variant="shared-in" iconOnly />
+        ) : (
+          <SharedStateIndicator state={sharedState} iconOnly variant="shared-out" />
+        )}
+        {!isSharedIn && isDaemonUpgradeAvailable(server.daemonVersion, server.latestDaemonVersion) && (
+          <span class="server-icon-upgrade" aria-label={t('server.daemon_upgrade_available')} title={t('server.daemon_upgrade_available')}>↥</span>
+        )}
+        {!isSharedIn && pushEnabledServerIds && (
+          <PushStatusBadge enabled={pushEnabledServerIds.has(server.id)} />
+        )}
+        {server.accountBadge && (
+          <span
+            class="server-icon-account-badge"
+            data-testid={`server-icon-account-badge-${server.id}`}
+            title={server.accountBadge}
+          >
+            {server.accountBadge}
+          </span>
+        )}
+        <span
+          class={`server-icon-dot server-icon-dot-${presence}`}
+          style={{ background: presenceColor }}
+          title={presenceLabel}
+          aria-label={presenceLabel}
+        />
+      </button>
+    );
+  };
+  const foldedServers: { server: ServerInfo; label: (typeof labels)[number] }[] = [];
+  const visibleIcons = servers.flatMap((server, index) => {
+    const label = labels[index]!;
+    if (foldedServerIds?.has(server.id)) {
+      foldedServers.push({ server, label });
+      return [];
+    }
+    return [renderServer(server, label)];
+  });
 
   return (
     <div class="server-icon-bar" role="navigation" aria-label={t('sidebar.serverNav')}>
@@ -74,88 +197,17 @@ export function ServerIconBar({
           {sidebarCollapsed ? '☰' : '‹'}
         </button>
       )}
-      {servers.map((server, index) => {
-        const label = labels[index]!;
-        const isActive = server.id === activeServerId;
-        const presence = getServerPresence(server);
-        const presenceColor = presence === 'online' ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-        const presenceLabel = presence === 'online'
-          ? t('server.online', { defaultValue: 'Online' })
-          : presence === 'offline'
-            ? t('server.offline', { defaultValue: 'Offline' })
-            : t('server.status_unknown', { defaultValue: 'Status unknown' });
-        const sharedState = sharedServerStates?.get(server.id) ?? null;
-        const isPinned = pinnedServerIds?.has(server.id) ?? false;
-        const isSharedIn = Boolean(server.isSharedIn);
-        return (
-          <button
-            key={server.id}
-            class={`server-icon server-icon-server${isActive ? ' server-icon-active' : ''}${server.id === returnHintServerId ? ' server-icon-return-hint' : ''}${isSharedIn ? ' server-icon-shared-in' : ''}`}
-            title={server.name}
-            aria-label={server.name}
-            aria-pressed={isActive}
-            onClick={() => {
-              if (isSharedIn) {
-                if (server.sharedEntry && onOpenSharedEntry) {
-                  onOpenSharedEntry(server.sharedEntry);
-                }
-                return;
-              }
-              onSelectServer(server.id, server.name);
-            }}
-            onContextMenu={(e: MouseEvent) => {
-              e.preventDefault();
-              onServerContextMenu?.(server, e.clientX, e.clientY);
-            }}
-          >
-            <span class={`server-icon-letter server-icon-label-${label.size}`} aria-hidden="true">
-              {label.lines.map((line, lineIndex) => <span key={lineIndex} class="server-icon-line">{line}</span>)}
-            </span>
-            <span
-              class="server-icon-accessible-name"
-              style={{
-                position: 'absolute',
-                width: 1,
-                height: 1,
-                padding: 0,
-                margin: -1,
-                overflow: 'hidden',
-                clip: 'rect(0,0,0,0)',
-                whiteSpace: 'nowrap',
-                border: 0,
-              }}
-            >
-              {server.name}
-            </span>
-            {isPinned && (
-              <span
-                class="server-icon-pin"
-                aria-label={t('session.pinned', { defaultValue: 'Pinned' })}
-                title={t('session.pinned', { defaultValue: 'Pinned' })}
-              >
-                📌
-              </span>
-            )}
-            {isSharedIn ? (
-              <SharedStateIndicator variant="shared-in" iconOnly />
-            ) : (
-              <SharedStateIndicator state={sharedState} iconOnly variant="shared-out" />
-            )}
-            {!isSharedIn && isDaemonUpgradeAvailable(server.daemonVersion, server.latestDaemonVersion) && (
-              <span class="server-icon-upgrade" aria-label={t('server.daemon_upgrade_available')} title={t('server.daemon_upgrade_available')}>↥</span>
-            )}
-            {!isSharedIn && pushEnabledServerIds && (
-              <PushStatusBadge enabled={pushEnabledServerIds.has(server.id)} />
-            )}
-            <span
-              class={`server-icon-dot server-icon-dot-${presence}`}
-              style={{ background: presenceColor }}
-              title={presenceLabel}
-              aria-label={presenceLabel}
-            />
-          </button>
-        );
-      })}
+      {visibleIcons}
+      {onToggleFolded && (
+        <FoldedServerToggle
+          compact
+          count={foldedServers.length}
+          open={foldedOpen}
+          containsActive={foldedServers.some(({ server }) => server.id === activeServerId)}
+          onToggle={onToggleFolded}
+        />
+      )}
+      {foldedOpen && foldedServers.map(({ server, label }) => renderServer(server, label))}
 
       {/* Spacer — push bottom icons down */}
       <div style={{ flex: 1 }} />

@@ -44,16 +44,16 @@ vi.mock('../src/cost-tracker.js', () => ({
 
 vi.mock('../src/hooks/usePref.js', () => ({
   parseBooleanish: (raw: unknown) => (raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : null),
-  usePref: () => ({
-    value: toolPref.value,
-    rawValue: toolPref.value,
+  usePref: (key?: string) => ({
+    value: key === 'show_tool_calls' ? toolPref.value : false,
+    rawValue: key === 'show_tool_calls' ? toolPref.value : false,
     loaded: true,
     loading: false,
     stale: false,
     error: null,
-    save: toolPref.save,
+    save: key === 'show_tool_calls' ? toolPref.save : vi.fn(async () => undefined),
     set: () => undefined,
-    reload: async () => toolPref.value,
+    reload: async () => (key === 'show_tool_calls' ? toolPref.value : false),
   }),
 }));
 
@@ -120,6 +120,7 @@ describe('UsageFooter', () => {
 
     const footer = container.querySelector('.session-usage-footer') as HTMLDivElement;
     const ctxBar = container.querySelector('.session-ctx-bar');
+    const metaRow = container.querySelector('.session-usage-meta');
     const statsRow = container.querySelector('.session-usage-stats');
     const liveStatus = container.querySelector('.session-live-status-inline.running');
     const children = Array.from(footer.children);
@@ -128,7 +129,8 @@ describe('UsageFooter', () => {
     expect(liveStatus?.textContent).toContain('⚙️');
     expect(liveStatus?.textContent).toContain('Agent working...');
     expect(container.querySelector('.session-repo-branch-summary')).toBeNull();
-    expect(children.indexOf(ctxBar as Element)).toBeLessThan(children.indexOf(statsRow as Element));
+    expect(children.indexOf(ctxBar as Element)).toBeLessThan(children.indexOf(metaRow as Element));
+    expect(metaRow?.contains(statsRow)).toBe(true);
   });
 
   it('hides internal transport activity reasons from the user-facing working status', () => {

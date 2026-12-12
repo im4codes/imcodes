@@ -12,6 +12,11 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import { CRON_COMPLETION_POLICY } from '../../shared/cron-types.js';
+import {
+  CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
+  CRON_RESTRICTED_ACTOR_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+} from '../../shared/shared-machine-authority.js';
 
 const endpoint = {
   serverId: 'srv-bound',
@@ -574,5 +579,56 @@ describe('cron MCP client', () => {
       cronExpr: '*/5 * * * *',
       shortIntervalReason: 'User requested 5m canary deployment polling window',
     });
+  });
+
+  it('routes restricted external-CLI crons to the dedicated cron-restricted endpoint and never falls back to /cron on legacy rejection', async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(okJson({ id: 'job-ext-cli' }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'forbidden', reason: 'daemon_token_route_not_allowed' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+
+    const result = await cronMcpCreateSelf({
+      name: 'Restricted check',
+      cronExpr: '*/20 * * * *',
+      projectName: 'proj',
+      targetRole: 'brain',
+      message: 'check status',
+    }, {
+      ...boundIdentity,
+      fetchImpl,
+      deviceTimezone: 'America/Denver',
+      loadSharedMachineAuthority: async () => { throw new Error('should_not_be_called_directly'); },
+      loadCronAuthority: async () => ({ authority: null, restrictedExternalCli: true }),
+    });
+
+    expect(result.status).toBe('ok');
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/api/server/srv-bound/cron-restricted');
+    expect(url).not.toContain('/api/server/srv-bound/cron?');
+    const headers = init.headers as Record<string, string>;
+    expect(headers[CRON_RESTRICTED_ACTOR_HEADER]).toBe(CRON_RESTRICTED_ACTOR_EXTERNAL_CLI);
+    expect(headers[DEVICE_TIMEZONE_HEADER]).toBe('America/Denver');
+    expect(headers[SHARED_MACHINE_AUTHORITY_HEADER]).toBeUndefined();
+
+    const legacyRejected = await cronMcpCreateSelf({
+      name: 'Legacy rejected check',
+      cronExpr: '*/20 * * * *',
+      projectName: 'proj',
+      targetRole: 'brain',
+      message: 'check status',
+    }, {
+      ...boundIdentity,
+      fetchImpl,
+      loadCronAuthority: async () => ({ authority: null, restrictedExternalCli: true }),
+    });
+
+    expect(legacyRejected).toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((fetchImpl.mock.calls[1] as [string, RequestInit])[0]).toContain('/api/server/srv-bound/cron-restricted');
   });
 });

@@ -1028,8 +1028,12 @@ func runHotkeyCommand() -> Int32 {
 // MARK: - Non-Activating Floating Voice Overlay (NSPanel)
 
 final class GlobalVoiceOverlayController {
-  private let panelWidth: CGFloat = 364
+  private let minPanelWidth: CGFloat = 364
+  private let maxPanelWidth: CGFloat = 680
   private let basePanelHeight: CGFloat = 56
+  private let compactSingleLineTextHeight: CGFloat = 18
+  private let maxTextHeight: CGFloat = 132
+  private let textFont = NSFont.systemFont(ofSize: 12, weight: .regular)
   private let barCount = 16
 
   private let panel: NSPanel
@@ -1046,7 +1050,7 @@ final class GlobalVoiceOverlayController {
   init(initialIconPath: String?) {
     let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
     let p = NSPanel(
-      contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: basePanelHeight),
+      contentRect: NSRect(x: 0, y: 0, width: minPanelWidth, height: basePanelHeight),
       styleMask: style,
       backing: .buffered,
       defer: false
@@ -1062,7 +1066,7 @@ final class GlobalVoiceOverlayController {
     p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     self.panel = p
 
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: basePanelHeight))
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: minPanelWidth, height: basePanelHeight))
     container.wantsLayer = true
     container.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.88).cgColor
     container.layer?.cornerRadius = 16
@@ -1081,32 +1085,30 @@ final class GlobalVoiceOverlayController {
     dotView.layer?.cornerRadius = 4.5
     dotView.layer?.backgroundColor = NSColor.systemOrange.cgColor
     dotView.frame = NSRect(x: 16, y: 24, width: 9, height: 9)
-    dotView.autoresizingMask = [.minYMargin]
     container.addSubview(dotView)
 
     titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
     titleLabel.textColor = NSColor(calibratedWhite: 0.98, alpha: 1.0)
     titleLabel.lineBreakMode = .byTruncatingTail
     titleLabel.frame = NSRect(x: 32, y: 19, width: 128, height: 18)
-    titleLabel.autoresizingMask = [.minYMargin]
     container.addSubview(titleLabel)
 
-    let barsStartX: CGFloat = panelWidth - 16 - CGFloat(barCount) * 5.5
+    let barsStartX: CGFloat = minPanelWidth - 16 - CGFloat(barCount) * 5.5
     for i in 0..<barCount {
       let bar = NSView(frame: NSRect(x: barsStartX + CGFloat(i) * 5.5, y: 24, width: 3, height: 4))
       bar.wantsLayer = true
       bar.layer?.cornerRadius = 1.5
       bar.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.85).cgColor
-      bar.autoresizingMask = [.minYMargin]
       container.addSubview(bar)
       barViews.append(bar)
       barHistory.append(0)
     }
 
-    textLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+    textLabel.font = textFont
     textLabel.textColor = NSColor(calibratedRed: 0.88, green: 0.92, blue: 0.98, alpha: 0.95)
-    textLabel.maximumNumberOfLines = 2
-    textLabel.lineBreakMode = .byTruncatingHead
+    textLabel.maximumNumberOfLines = 0
+    textLabel.lineBreakMode = .byWordWrapping
+    textLabel.usesSingleLineMode = false
     textLabel.isHidden = true
     container.addSubview(textLabel)
 
@@ -1133,12 +1135,47 @@ final class GlobalVoiceOverlayController {
     return NSScreen.main ?? NSScreen.screens.first
   }
 
-  private func reposition(height: CGFloat) {
-    let frame = targetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    let x = round(frame.midX - panelWidth / 2)
-    let y = round(frame.minY + 28)
-    panel.setFrame(NSRect(x: x, y: y, width: panelWidth, height: height), display: true)
-    panel.contentView?.frame = NSRect(x: 0, y: 0, width: panelWidth, height: height)
+  private func measureTextHeight(_ text: String, maxWidth: CGFloat) -> CGFloat {
+    let attrs: [NSAttributedString.Key: Any] = [.font: textFont]
+    let rect = (text as NSString).boundingRect(
+      with: NSSize(width: maxWidth, height: CGFloat.greatestFiniteMagnitude),
+      options: [.usesLineFragmentOrigin, .usesFontLeading],
+      attributes: attrs
+    )
+    return ceil(rect.height)
+  }
+
+  private func fitTailTextIfNeeded(_ text: String, maxWidth: CGFloat, maxHeight: CGFloat) -> (String, CGFloat) {
+    let singleLineHeight = ceil(("Ag中" as NSString).size(withAttributes: [.font: textFont]).height)
+    let fullHeight = measureTextHeight(text, maxWidth: maxWidth)
+    if fullHeight <= singleLineHeight + 2 {
+      return (text, min(compactSingleLineTextHeight, max(16, fullHeight + 1)))
+    }
+    if fullHeight <= maxHeight {
+      return (text, min(maxHeight, fullHeight + 4))
+    }
+    let chars = Array(text)
+    var low = 0
+    var high = chars.count
+    var best = String(chars.suffix(min(chars.count, 32)))
+    while low <= high {
+      let mid = (low + high) / 2
+      let candidate = "..." + String(chars[mid..<chars.count])
+      if measureTextHeight(candidate, maxWidth: maxWidth) <= maxHeight {
+        best = candidate
+        high = mid - 1
+      } else {
+        low = mid + 1
+      }
+    }
+    return (best, maxHeight)
+  }
+
+  private func reposition(width: CGFloat, height: CGFloat, in screenFrame: NSRect) {
+    let x = round(max(screenFrame.minX + 8, min(screenFrame.midX - width / 2, screenFrame.maxX - width - 8)))
+    let y = round(max(screenFrame.minY + 8, min(screenFrame.minY + 28, screenFrame.maxY - height - 8)))
+    panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+    panel.contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
   }
 
   func show(state: String, title: String, text: String, level: Double, iconPath: String? = nil) {
@@ -1164,20 +1201,57 @@ final class GlobalVoiceOverlayController {
       barHistory = Array(repeating: 0.0, count: barCount)
     }
 
-    let hasText = !trimmedText.isEmpty
-    let textHeight: CGFloat = hasText ? 34 : 0
-    let totalHeight = basePanelHeight + (hasText ? textHeight + 6 : 0)
-    reposition(height: totalHeight)
-
-    let topRowY = totalHeight - 36
+    let screenFrame = targetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let availMaxWidth = max(200.0, screenFrame.width - 48.0)
+    let upperWidth = min(maxPanelWidth, availMaxWidth)
+    let lowerWidth = min(minPanelWidth, upperWidth)
     let contentLeftX: CGFloat = hasLogo ? 50 : 16
-    if hasLogo {
-      logoView.frame = NSRect(x: 14, y: topRowY - 3, width: 28, height: 28)
-    }
-    dotView.frame = NSRect(x: contentLeftX, y: topRowY + 5, width: 9, height: 9)
-    titleLabel.frame = NSRect(x: contentLeftX + 15, y: topRowY + 1, width: panelWidth - contentLeftX - 15 - CGFloat(barCount) * 5.5 - 22, height: 18)
+    let horizontalMargins = contentLeftX + 16.0
 
-    let barsStartX: CGFloat = panelWidth - 16 - CGFloat(barCount) * 5.5
+    let hasText = !trimmedText.isEmpty
+    var currentWidth = lowerWidth
+    var textHeight: CGFloat = 0
+    var displayText = ""
+
+    if hasText {
+      let attrs: [NSAttributedString.Key: Any] = [.font: textFont]
+      let lines = trimmedText.components(separatedBy: .newlines)
+      var widestLine: CGFloat = 0
+      for line in lines {
+        let w = (line as NSString).size(withAttributes: attrs).width
+        if w > widestLine { widestLine = w }
+      }
+      let desiredWidth = ceil(widestLine) + horizontalMargins + 12.0
+      currentWidth = min(upperWidth, max(lowerWidth, desiredWidth))
+      let textMaxWidth = max(120.0, currentWidth - horizontalMargins)
+      let effectiveMaxTextHeight = min(maxTextHeight, max(44.0, screenFrame.height - basePanelHeight - 64.0))
+      (displayText, textHeight) = fitTailTextIfNeeded(
+        trimmedText,
+        maxWidth: textMaxWidth,
+        maxHeight: effectiveMaxTextHeight
+      )
+    }
+
+    let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0
+    let rawTotalHeight = basePanelHeight + extraTextHeight
+    let totalHeight = min(max(basePanelHeight, rawTotalHeight), max(basePanelHeight, screenFrame.height - 56.0))
+    let clampedTextHeight = hasText ? min(textHeight, max(compactSingleLineTextHeight, totalHeight - 38.0)) : 0.0
+    reposition(width: currentWidth, height: totalHeight, in: screenFrame)
+
+    let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)
+    if hasLogo {
+      logoView.frame = NSRect(x: 14, y: hasText ? (topRowY - 5.0) : (topRowY - 3.0), width: 28, height: 28)
+    }
+    let barsWidth = CGFloat(barCount) * 5.5
+    let barsStartX: CGFloat = currentWidth - 16 - barsWidth
+    dotView.frame = NSRect(x: contentLeftX, y: topRowY + 5, width: 9, height: 9)
+    titleLabel.frame = NSRect(
+      x: contentLeftX + 15,
+      y: topRowY + 1,
+      width: max(40.0, barsStartX - (contentLeftX + 15) - 8.0),
+      height: 18
+    )
+
     for i in 0..<barCount {
       let bar = barViews[i]
       bar.isHidden = !showBars
@@ -1194,9 +1268,14 @@ final class GlobalVoiceOverlayController {
     }
 
     if hasText {
-      textLabel.stringValue = trimmedText
+      textLabel.stringValue = displayText
       textLabel.isHidden = false
-      textLabel.frame = NSRect(x: contentLeftX, y: 8, width: panelWidth - contentLeftX - 16, height: textHeight)
+      textLabel.frame = NSRect(
+        x: contentLeftX,
+        y: 8,
+        width: max(120.0, currentWidth - horizontalMargins),
+        height: clampedTextHeight
+      )
     } else {
       textLabel.stringValue = ""
       textLabel.isHidden = true
@@ -1318,7 +1397,16 @@ func runPasteCommand(args: [String]) -> Int32 {
 
   let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
   let trusted = AXIsProcessTrustedWithOptions(options)
+  var postTrusted = CGPreflightPostEventAccess()
+  if !postTrusted && prompt {
+    _ = CGRequestPostEventAccess()
+    postTrusted = CGPreflightPostEventAccess()
+  }
   if !trusted {
+    emitJson(["type": "error", "code": "accessibility_denied"])
+    return 1
+  }
+  if !postTrusted {
     emitJson(["type": "error", "code": "accessibility_denied"])
     return 1
   }
@@ -1333,14 +1421,18 @@ func runPasteCommand(args: [String]) -> Int32 {
     text = ""
   }
 
-  waitForModifierRelease()
-
   let utf16 = Array(text.utf16)
   if utf16.isEmpty && !sendEnter {
     emitJson(["type": "ok", "length": 0, "trusted": true])
     return 0
   }
 
+  waitForModifierRelease()
+
+  // Keep the helper alive briefly after posting CGEvents so WindowServer can
+  // complete async TCCAccessRequest() against our live Mach connection before exit.
+  let pastePostEventSettleMicroseconds: useconds_t = 150_000
+  var postedEvent = false
   var offset = 0
   let chunkSize = 16
   while offset < utf16.count {
@@ -1357,6 +1449,7 @@ func runPasteCommand(args: [String]) -> Int32 {
       }
       down.post(tap: .cghidEventTap)
       up.post(tap: .cghidEventTap)
+      postedEvent = true
     }
     offset = end
     if offset < utf16.count {
@@ -1374,7 +1467,12 @@ func runPasteCommand(args: [String]) -> Int32 {
       retUp.flags = []
       retDown.post(tap: .cghidEventTap)
       retUp.post(tap: .cghidEventTap)
+      postedEvent = true
     }
+  }
+
+  if postedEvent {
+    usleep(pastePostEventSettleMicroseconds)
   }
 
   emitJson(["type": "ok", "length": utf16.count, "trusted": true])

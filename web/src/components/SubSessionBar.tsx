@@ -20,11 +20,12 @@ import {
   formatStatNumber,
   formatUptime,
 } from '../util/daemon-stats-format.js';
-import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'preact/hooks';
 import type { JSX } from 'preact';
 import { createPortal, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { SubSessionCard } from './SubSessionCard.js';
+import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import type { WsClient } from '../ws-client.js';
 import type { TerminalDiff } from '../types.js';
@@ -43,10 +44,14 @@ import { EmbeddingStatusIcon } from './EmbeddingStatusIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
 import type { SharedStateSummary } from '../tab-sharing-ui.js';
 import type { EmbeddingStatus } from '@shared/embedding-status.js';
-import { SUBSESSION_BAR_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
+import { SUBSESSION_BAR_MAX_EXPANDED_CARDS, SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
 import type { DiskUsage } from '@shared/disk-usage.js';
 import type { MemoryShortRefHealth } from '@shared/memory-short-ref-health.js';
 import { formatDaemonVersionMobile, formatDaemonVersionShort, getBuildTimeCompact } from '../util/format-version.js';
+import { triggerHaptic } from '../util/haptics.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
+import { isBarActiveDiscussion } from '../discussion-reconcile.js';
+import { isOpenSpecAutoDeliverActiveProjection } from '../openspec-auto-deliver.js';
 import { isAuthoritativeUsageContextWindowSource, type UsageContextWindowSource } from '@shared/usage-context-window.js';
 import { resolveQuickAgentDelegationModel } from '../quick-agent-delegation-model.js';
 import {
@@ -97,6 +102,14 @@ import {
   probeDirectConnectivity,
   subscribeDirectFileConnectionStatus,
 } from '../direct-file-transfer.js';
+import { SubSessionRenameDialog } from './SubSessionRenameDialog.js';
+
+const EDITABLE_CONTEXT_MENU_SELECTOR =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+
+const SUBSESSION_CONTEXT_MENU_MAX_WIDTH = 260;
+const SUBSESSION_CONTEXT_MENU_ESTIMATED_HEIGHT = 180;
+const SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN = 8;
 
 function cpuClass(cpu: number | null | undefined): string {
   const severity = cpuSeverity(cpu);
@@ -137,7 +150,7 @@ interface CollapsedSubSessionButtonProps {
   onEntryDragStart: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
   onEntryDragOver: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
   onEntryDragEnd: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
-  onContextMenu: (id: string, event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
+  onContextMenu: (id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => void;
   pinned: boolean;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }
@@ -185,8 +198,18 @@ interface Props {
   onOpenSpecAutoStop?: () => void;
   onOpenSpecAutoToggleCompact?: () => void;
   onOpenSpecAutoHide?: () => void;
+  nonDevActiveAutoDeliverRuns?: Array<{
+    runId: string;
+    sessionName?: string | null;
+    stopPending?: boolean;
+    failed?: boolean;
+  }>;
+  onStopAutoDeliverRun?: (runId: string) => void;
 
   discussions?: DiscussionSummary[];
+  nonDevActiveDiscussions?: DiscussionSummary[];
+  nonDevStoppingDiscussionIds?: ReadonlySet<string>;
+  nonDevFailedStopDiscussionIds?: ReadonlySet<string>;
   /**
    * Total number of in-progress P2P discussions across the whole
    * daemon (NOT scoped to the active session). The scoped
@@ -463,12 +486,19 @@ function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpe
       )}
       <SharedStateIndicator state={sharedState} iconOnly />
       {compactModel && <span class="subsession-card-model" title={modelTitle}>{compactModel}</span>}
-      {sub.ccPresetId && <span class="subsession-card-custom-api" title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
-      {/* tsk_5zv: a static running mark so the running state never depends on the
-          bottom marquee alone - it survives prefers-reduced-motion and reads at a
-          glance next to idle/starting. */}
-      {isVisuallyBusy(sub.state, false) && <span class="subcard-running" aria-hidden="true">●</span>}
-      {sub.state === 'starting' && <span class="subsession-card-badge">…</span>}
+      {(sub.ccPresetId || isVisuallyBusy(sub.state, false) || sub.state === 'starting' || sub.state === 'error') && (
+        <span class="subsession-card-marks">
+          {sub.ccPresetId && <span class="subsession-card-custom-api" title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
+          {/* tsk_5zv: a static running mark so the running state never depends on the
+              bottom marquee alone - it survives prefers-reduced-motion and reads at a
+              glance next to idle/starting. */}
+          {isVisuallyBusy(sub.state, false) && <span class="subcard-running" aria-hidden="true">●</span>}
+          {sub.state === 'starting' && <span class="subsession-card-badge">…</span>}
+          {sub.state === 'error' && (
+            <span class="subsession-card-badge" aria-label={t('session.state_error')} title={t('session.state_error')}>⚠️</span>
+          )}
+        </span>
+      )}
       {pinned && <span class="subsession-card-pin" aria-label={t('session.pinned', { defaultValue: 'Pinned' })}>📌</span>}
       {ctxPct > 0 && (
         <span class="subsession-card-ctx" style={{ width: '100%' }}>
@@ -845,11 +875,35 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewAutoDeliver, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, openSpecAutoProjection, openSpecAutoStopPending = false, openSpecAutoCompact = false, onOpenSpecAutoView, onOpenSpecAutoStop, onOpenSpecAutoToggleCompact, onOpenSpecAutoHide, discussions = [], totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewAutoDeliver, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, openSpecAutoProjection, openSpecAutoStopPending = false, openSpecAutoCompact = false, onOpenSpecAutoView, onOpenSpecAutoStop, onOpenSpecAutoToggleCompact, onOpenSpecAutoHide, nonDevActiveAutoDeliverRuns, onStopAutoDeliverRun, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const activeDiscussions = useMemo(
+    () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
+    [discussions, nonDevActiveDiscussions],
+  );
+  const openSpecAutoIsActive = isOpenSpecAutoDeliverActiveProjection(openSpecAutoProjection);
+  const activeNonDevAutoDeliverRuns = useMemo(() => {
+    if (nonDevActiveAutoDeliverRuns && nonDevActiveAutoDeliverRuns.length > 0) {
+      return nonDevActiveAutoDeliverRuns;
+    }
+    if (
+      openSpecAutoProjection
+      && openSpecAutoProjection.visibility !== 'conflict'
+      && openSpecAutoIsActive
+      && openSpecAutoProjection.canStop !== false
+    ) {
+      return [{
+        runId: openSpecAutoProjection.runId,
+        stopPending: openSpecAutoStopPending,
+      }];
+    }
+    return [];
+  }, [nonDevActiveAutoDeliverRuns, openSpecAutoIsActive, openSpecAutoProjection, openSpecAutoStopPending]);
   recordPerfRender('SubSessionBar');
   const { t } = useTranslation();
   const isMobile = !desktopLayoutCapable;
-  const isTeamDiscussionRail = desktopLayoutCapable
+  const isTeamDiscussionRail = !nonDeveloperMode
+    && desktopLayoutCapable
     && teamDiscussionLayout === TEAM_DISCUSSION_LAYOUT.RIGHT;
   const [layout, setLayout] = useState<Layout>(() => load('rcc_subcard_layout', 'single'));
   const [internalCollapsed, setInternalCollapsed] = useState(() => load(SUBSESSION_BAR_COLLAPSED_STORAGE_KEY, true));
@@ -865,8 +919,17 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const [stats, setStats] = useState<DaemonStats | null>(null);
   const [directFileConnectionStatus, setDirectFileConnectionStatus] = useState<DirectFileConnectionStatus>(DIRECT_FILE_CONNECTION_STATUS.NONE);
   const [showDaemonDetails, setShowDaemonDetails] = useState(false);
-  const [subSessionContextMenu, setSubSessionContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [subSessionContextMenu, setSubSessionContextMenu] = useState<{
+    seq: number;
+    id: string;
+    rawX: number;
+    rawY: number;
+    x: number;
+    y: number;
+  } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuSeqRef = useRef(0);
+  const [renameTarget, setRenameTarget] = useState<{ id: string; label: string | null } | null>(null);
   const showMobileFooter = isMobile && !!daemonBadgeState;
   const localClockNow = useNowTicker(showMobileFooter || (!!stats && (desktopLayoutCapable || showDaemonDetails)));
   const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
@@ -903,7 +966,9 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     startX: number;
     startY: number;
     moved: boolean;
-  }>({ id: null, active: false, startX: 0, startY: 0, moved: false });
+    lastSwapOverId: string | null;
+    initialOrder: string[] | null;
+  }>({ id: null, active: false, startX: 0, startY: 0, moved: false, lastSwapOverId: null, initialOrder: null });
   const expandedTouchRef = useRef<{
     id: string | null;
     startX: number;
@@ -1162,9 +1227,10 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const currentExpandedPreviewBudget = expandedPreviewKeyRef.current === orderedSessionIdsKey
     ? expandedPreviewBudget
     : EXPANDED_PREVIEW_INITIAL_COUNT;
+  const maxExpandedCards = isMobile ? SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS : SUBSESSION_BAR_MAX_EXPANDED_CARDS;
   const { cardSessions: expandedCardSessions, overflowSessions: expandedOverflowSessions } = useMemo(
-    () => selectPrioritizedExpandedSessions(orderedSessions, openIds, focusedSubId, SUBSESSION_BAR_MAX_EXPANDED_CARDS),
-    [orderedSessions, openIds, focusedSubId],
+    () => selectPrioritizedExpandedSessions(orderedSessions, openIds, focusedSubId, maxExpandedCards),
+    [orderedSessions, openIds, focusedSubId, maxExpandedCards],
   );
   const hydratedExpandedPreviewIds = useMemo(
     () => new Set(expandedCardSessions.slice(0, currentExpandedPreviewBudget).map((sub) => sub.id)),
@@ -1329,14 +1395,16 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
 
   const openSubSessionContextMenuAt = useCallback((id: string, clientX: number, clientY: number) => {
     suppressEntryClickRef.current = true;
-    const menuWidth = 190;
-    const menuHeight = 180;
-    const x = Math.max(8, Math.min(clientX, window.innerWidth - menuWidth - 8));
-    const y = Math.max(8, Math.min(clientY, window.innerHeight - menuHeight - 8));
-    setSubSessionContextMenu({ id, x, y });
+    const seq = ++contextMenuSeqRef.current;
+    const margin = SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN;
+    const x = Math.max(margin, Math.min(clientX, window.innerWidth - SUBSESSION_CONTEXT_MENU_MAX_WIDTH - margin));
+    const y = Math.max(margin, Math.min(clientY, window.innerHeight - SUBSESSION_CONTEXT_MENU_ESTIMATED_HEIGHT - margin));
+    setSubSessionContextMenu({ seq, id, rawX: clientX, rawY: clientY, x, y });
   }, []);
 
-  const handleSubSessionContextMenu = useCallback((id: string, event: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+  const handleSubSessionContextMenu = useCallback((id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => {
+    const target = event.target as Element | null;
+    if (target?.closest(EDITABLE_CONTEXT_MENU_SELECTOR)) return;
     event.preventDefault();
     event.stopPropagation();
     if (!desktopLayoutCapableRef.current) return;
@@ -1348,13 +1416,48 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     ? subSessions.find((sub) => sub.id === subSessionContextMenu.id)
     : undefined;
 
+  const hasToggleSubSessionPin = Boolean(onToggleSubSessionPin);
+  useLayoutEffect(() => {
+    if (!subSessionContextMenu || !contextSubSession || !contextMenuRef.current) return;
+    const rect = contextMenuRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const margin = SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN;
+    const clampedX = Math.floor(Math.max(
+      margin,
+      Math.min(subSessionContextMenu.rawX, Math.max(margin, window.innerWidth - Math.ceil(rect.width) - margin)),
+    ));
+    const clampedY = Math.floor(Math.max(
+      margin,
+      Math.min(subSessionContextMenu.rawY, Math.max(margin, window.innerHeight - Math.ceil(rect.height) - margin)),
+    ));
+    if (clampedX !== subSessionContextMenu.x || clampedY !== subSessionContextMenu.y) {
+      setSubSessionContextMenu((prev) => (
+        prev && prev.seq === subSessionContextMenu.seq
+          ? { ...prev, x: clampedX, y: clampedY }
+          : prev
+      ));
+    }
+  }, [
+    contextSubSession?.id,
+    hasToggleSubSessionPin,
+    subSessionContextMenu?.seq,
+  ]);
+
+  const closeRenameDialog = useCallback(() => {
+    setRenameTarget(null);
+  }, []);
+
   const renameFromContextMenu = useCallback(() => {
     const sub = contextSubSession;
     closeSubSessionContextMenu();
     if (!sub || !onRenameSubSession) return;
-    const label = window.prompt(t('session.rename_plain', 'Rename sub-session'), sub.label ?? '');
-    if (label !== null) onRenameSubSession(sub.id, label.trim() || null);
-  }, [closeSubSessionContextMenu, contextSubSession, onRenameSubSession, t]);
+    setRenameTarget({ id: sub.id, label: sub.label ?? null });
+  }, [closeSubSessionContextMenu, contextSubSession, onRenameSubSession]);
+
+  const submitRenameDialog = useCallback((id: string, label: string | null) => {
+    if (!onRenameSubSession) return;
+    onRenameSubSession(id, label);
+  }, [onRenameSubSession]);
 
   useEffect(() => {
     save(P2P_MOBILE_COMPACT_STORAGE_KEY, p2pHidden);
@@ -1404,14 +1507,17 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     const activateDrag = (id: string) => {
       td.id = id;
       td.active = true;
+      td.lastSwapOverId = null;
       getEntryGestureController(id).cancelTouchSequence();
       const initialOrder = orderedSessionsRef.current.map((s) => s.id);
+      td.initialOrder = initialOrder;
       dragOrderRef.current = initialOrder;
       setDragOrder(initialOrder);
       const btn = el.querySelector(`[data-sub-id="${id}"]`) as HTMLElement | null;
       if (btn) { btn.style.transform = 'scale(1.18)'; btn.style.boxShadow = '0 0 10px rgba(251,191,36,0.6)'; btn.style.borderColor = '#f59e0b'; btn.style.zIndex = '2'; }
       el.style.overflowX = 'hidden';
       window.getSelection()?.removeAllRanges();
+      triggerHaptic('medium', 20);
     };
 
     const onMove = (e: TouchEvent) => {
@@ -1438,9 +1544,16 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         ? document.elementFromPoint(touch.clientX, touch.clientY)
         : null;
       const overId = findBtnId(targetEl);
-      if (overId && overId !== td.id) {
-        td.moved = true;
-        moveSubSessionInDragOrder(td.id, overId);
+      if (overId === td.id) {
+        td.lastSwapOverId = null;
+      } else if (overId && overId !== td.lastSwapOverId) {
+        const ids = dragOrderRef.current ?? orderedSessionsRef.current.map((s) => s.id);
+        if (ids.includes(td.id) && ids.includes(overId)) {
+          td.moved = true;
+          td.lastSwapOverId = overId;
+          moveSubSessionInDragOrder(td.id, overId);
+          triggerHaptic('light', 10);
+        }
       }
     };
 
@@ -1449,6 +1562,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       td.id = null;
       td.active = false;
       td.moved = false;
+      td.lastSwapOverId = null;
+      td.initialOrder = null;
       td.startX = 0;
       td.startY = 0;
     };
@@ -1465,7 +1580,18 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         if (btn) { btn.style.transform = ''; btn.style.boxShadow = ''; btn.style.borderColor = ''; btn.style.zIndex = ''; }
         el.style.overflowX = '';
         getEntryGestureController(td.id).cancelTouchSequence();
-        if (moved && dragOrderRef.current) syncOrderToServer(dragOrderRef.current);
+        if (moved && dragOrderRef.current) {
+          syncOrderToServer(dragOrderRef.current);
+          const initialOrder = td.initialOrder;
+          const orderChanged = Boolean(
+            initialOrder
+            && dragOrderRef.current.length === initialOrder.length
+            && dragOrderRef.current.some((id, idx) => id !== initialOrder[idx]),
+          );
+          if (orderChanged) {
+            triggerHaptic('success', 18);
+          }
+        }
       } else if (endedId && moved) {
         getEntryGestureController(endedId).cancelTouchSequence();
       } else if (endedId) {
@@ -1509,6 +1635,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       td.id = null;
       td.active = false;
       td.moved = false;
+      td.lastSwapOverId = null;
+      td.initialOrder = null;
       el.removeEventListener('touchstart', onStart);
       el.removeEventListener('touchmove', onMove);
       el.removeEventListener('touchend', onEnd);
@@ -1788,31 +1916,63 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     </div>
   ) : null;
 
-  const renderTeamDiscussionCards = (rail: boolean) => (
-    <div class={`discussion-panel${isMobile ? ' discussion-panel-mobile' : ''}${!isMobile && p2pDesktopCompact ? ' discussion-panel-desktop-compact' : ''}${rail ? ' discussion-panel-rail' : ''}`}>
-      {discussions.map((discussion) => (
-        <P2pProgressCard
-          key={discussion.id}
-          discussion={discussion}
-          compact={!isMobile && !p2pDesktopCompact && !rail}
-          mobile={isMobile}
-          ultraCompact={rail || (!isMobile && p2pDesktopCompact)}
-          hidden={isMobile && p2pHidden}
-          onToggleHide={isMobile ? () => setP2pHidden((value) => !value) : undefined}
-          onStopDiscussion={onStopDiscussion}
-          onClick={discussion.fileId && onViewDiscussion ? () => onViewDiscussion(discussion.fileId!) : undefined}
-        />
-      ))}
-    </div>
-  );
+  const renderTeamDiscussionCards = (rail: boolean) => {
+    const visibleList = nonDeveloperMode ? activeDiscussions : discussions;
+    if (visibleList.length === 0) return null;
+    if (nonDeveloperMode) {
+      return (
+        <div class="nondev-active-automation-stop-group">
+          {visibleList.map((discussion) => {
+            const isStopping = nonDevStoppingDiscussionIds?.has(discussion.id) === true;
+            const isFailed = nonDevFailedStopDiscussionIds?.has(discussion.id) === true;
+            return (
+              <button
+                key={discussion.id}
+                type="button"
+                class="shortcut-btn nondev-active-automation-stop-btn"
+                data-testid="nondev-active-discussion-stop"
+                data-discussion-id={discussion.id}
+                data-stop-failed={isFailed ? 'true' : undefined}
+                onClick={() => onStopDiscussion?.(discussion.id)}
+                disabled={!onStopDiscussion || isStopping}
+                title={t('non_dev_mode.stop_active_automation')}
+              >
+                <span aria-hidden="true">⏹</span>
+                <span>{t('non_dev_mode.stop_active_automation')}</span>
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+    return (
+      <div class={`discussion-panel${isMobile ? ' discussion-panel-mobile' : ''}${!isMobile && p2pDesktopCompact ? ' discussion-panel-desktop-compact' : ''}${rail ? ' discussion-panel-rail' : ''}`}>
+        {visibleList.map((discussion) => (
+          <P2pProgressCard
+            key={discussion.id}
+            discussion={discussion}
+            compact={!isMobile && !p2pDesktopCompact && !rail}
+            mobile={isMobile}
+            ultraCompact={rail || (!isMobile && p2pDesktopCompact)}
+            hidden={isMobile && p2pHidden}
+            onToggleHide={isMobile ? () => setP2pHidden((value) => !value) : undefined}
+            onStopDiscussion={onStopDiscussion}
+            onClick={discussion.fileId && onViewDiscussion ? () => onViewDiscussion(discussion.fileId!) : undefined}
+          />
+        ))}
+      </div>
+    );
+  };
 
-  const teamDiscussionRail = isTeamDiscussionRail && teamDiscussionRailHost && discussions.length > 0
+  const teamDiscussionRail = isTeamDiscussionRail
+    && teamDiscussionRailHost
+    && (nonDeveloperMode ? activeDiscussions.length > 0 : discussions.length > 0)
     ? createPortal(
       <div class="team-discussion-rail" data-testid="team-discussion-rail">
         <div class="team-discussion-rail-header">
           <span class="team-discussion-rail-title">{t('discussion.team_label')}</span>
-          <span class="team-discussion-rail-count">{discussions.length}</span>
-          {renderTeamDiscussionLayoutControls()}
+          <span class="team-discussion-rail-count">{(nonDeveloperMode ? activeDiscussions : discussions).length}</span>
+          {!nonDeveloperMode && renderTeamDiscussionLayoutControls()}
         </div>
         <div class="team-discussion-rail-scroll" data-testid="team-discussion-rail-scroll">
           {renderTeamDiscussionCards(true)}
@@ -1875,7 +2035,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         {!isVerticalRail && <button class="subcard-toolbar-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t('subsessionBar.show') : t('subsessionBar.hide')}>
           {collapsed ? '▲' : '▼'}
         </button>}
-        {isMobile && discussions.length > 0 && (
+        {!nonDeveloperMode && isMobile && discussions.length > 0 && (
           <button
             class={`subcard-toolbar-btn${p2pHidden ? ' subcard-toolbar-btn-active' : ''}`}
             data-testid="p2p-compact-toggle"
@@ -1886,7 +2046,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             Team {p2pHidden ? '▾' : '▴'}
           </button>
         )}
-        {!isMobile && discussions.length > 0 && (
+        {!nonDeveloperMode && !isMobile && discussions.length > 0 && (
           <button
             class={`subcard-toolbar-btn${p2pDesktopCompact ? ' subcard-toolbar-btn-active' : ''}`}
             data-testid="p2p-desktop-compact-toggle"
@@ -2054,12 +2214,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             </button>
           );
         })()}
-        {inlineMobileFooterInToolbar && (
-          <>
-            {renderMobileFooterStatus(true)}
-            <span class="subcard-toolbar-spacer" aria-hidden="true" />
-          </>
-        )}
+        {inlineMobileFooterInToolbar && renderMobileFooterStatus(true)}
         {onNew && (
           <button
             class={`subcard-toolbar-add${desktopLayoutCapable ? ' subcard-toolbar-add-desktop' : ''}`}
@@ -2070,7 +2225,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             {desktopLayoutCapable ? t('subsessionBar.add_sub_session_short') : '+'}
           </button>
         )}
-        {onViewAutoDeliver && !isMobile && (
+        {!nonDeveloperMode && onViewAutoDeliver && !isMobile && (
           <button
             class={`subcard-toolbar-btn subcard-toolbar-btn-auto${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-testid="subsession-auto-deliver-status"
@@ -2082,7 +2237,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             {desktopLayoutCapable && <span class="subcard-toolbar-btn-label">{autoDeliverButtonLabel}</span>}
           </button>
         )}
-        {onViewDiscussions && (
+        {!nonDeveloperMode && onViewDiscussions && (
           <button
             class={`subcard-toolbar-btn subcard-toolbar-btn-discussions${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-onboarding="discussion-history"
@@ -2139,7 +2294,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             )}
           </button>
         )}
-        {onViewRepo && (
+        {!nonDeveloperMode && onViewRepo && (
           <button
             class={`subcard-toolbar-btn${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-onboarding="repo-page"
@@ -2230,31 +2385,54 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
 
-      {openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (
-        <div class="openspec-auto-subsession-progress">
-          <OpenSpecAutoDeliverRunBar
-            projection={openSpecAutoProjection}
-            stopPending={openSpecAutoStopPending}
-            compact={openSpecAutoCompact}
-            onView={onOpenSpecAutoView ?? onViewAutoDeliver ?? (() => {})}
-            onStop={onOpenSpecAutoStop ?? (() => {})}
-            onToggleCompact={onOpenSpecAutoToggleCompact}
-            onHide={onOpenSpecAutoHide}
-          />
+      {nonDeveloperMode && activeNonDevAutoDeliverRuns.length > 0 && (
+        <div class="openspec-auto-subsession-progress nondev-active-automation-stop-group">
+          {activeNonDevAutoDeliverRuns.map((run) => (
+            <button
+              key={run.runId}
+              type="button"
+              class="shortcut-btn nondev-active-automation-stop-btn"
+              data-testid="nondev-active-openspec-stop"
+              data-run-id={run.runId}
+              data-stop-failed={run.failed ? 'true' : undefined}
+              disabled={run.stopPending === true || (!onStopAutoDeliverRun && !onOpenSpecAutoStop)}
+              onClick={() => {
+                if (onStopAutoDeliverRun) onStopAutoDeliverRun(run.runId);
+                else onOpenSpecAutoStop?.();
+              }}
+              title={t('non_dev_mode.stop_active_automation')}
+            >
+              <span aria-hidden="true">⏹</span>
+              <span>{t('non_dev_mode.stop_active_automation')}</span>
+            </button>
+          ))}
         </div>
+      )}
+      {!nonDeveloperMode && openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (
+          <div class="openspec-auto-subsession-progress">
+            <OpenSpecAutoDeliverRunBar
+              projection={openSpecAutoProjection}
+              stopPending={openSpecAutoStopPending}
+              compact={openSpecAutoCompact}
+              onView={onOpenSpecAutoView ?? onViewAutoDeliver ?? (() => {})}
+              onStop={onOpenSpecAutoStop ?? (() => {})}
+              onToggleCompact={onOpenSpecAutoToggleCompact}
+              onHide={onOpenSpecAutoHide}
+            />
+          </div>
       )}
 
       {/* Empty state: no sub-sessions and expanded */}
-      {!collapsed && subSessions.length === 0 && discussions.length === 0 && onNew && (
+      {!collapsed && subSessions.length === 0 && (nonDeveloperMode ? activeDiscussions.length === 0 : discussions.length === 0) && onNew && (
         <div class="subcard-empty-state">
           {t('subsessionBar.empty_prefix')} <strong>+</strong> {t('subsessionBar.empty_suffix')}
         </div>
       )}
 
       {/* Discussions panel — above sub-session buttons */}
-      {discussions.length > 0 && !isTeamDiscussionRail && (
+      {(nonDeveloperMode ? activeDiscussions.length > 0 : discussions.length > 0) && !isTeamDiscussionRail && (
         <div class="team-discussion-bottom" data-testid="team-discussion-bottom">
-          {!isMobile && renderTeamDiscussionLayoutControls()}
+          {!nonDeveloperMode && !isMobile && renderTeamDiscussionLayoutControls()}
           {renderTeamDiscussionCards(false)}
         </div>
       )}
@@ -2309,6 +2487,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 onTouchCancel={() => handleExpandedEntryTouchCancel(sub.id)}
                 onClick={(event) => handleEntryClick(sub.id, event)}
                 onDblClick={(event) => handleEntryDoubleClick(sub.id, event)}
+                onContextMenu={(event) => handleSubSessionContextMenu(sub.id, event)}
                 onDragStart={(e) => {
                   const target = e.target as Element | null;
                   if (!desktopLayoutCapable || shouldIgnoreSubSessionEntryGestureTarget(target, e.currentTarget as Element)) {
@@ -2406,42 +2585,79 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
           t={t}
         />
       )}
-      {subSessionContextMenu && contextSubSession && createPortal(
-        <div
-          ref={contextMenuRef}
-          class="subsession-context-menu"
-          data-testid="subsession-context-menu"
-          role="menu"
-          style={{ position: 'fixed', left: subSessionContextMenu.x, top: subSessionContextMenu.y, zIndex: 20000 }}
-          onMouseDown={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          <button type="button" role="menuitem" data-testid="subsession-context-rename" onClick={renameFromContextMenu}>
-            {t('session.rename_plain', 'Rename')}
-          </button>
-          {onToggleSubSessionPin && (
+      {subSessionContextMenu && contextSubSession && (() => {
+        const isContextPinned = Boolean(
+          pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
+        );
+        return createPortal(
+          <div
+            ref={contextMenuRef}
+            class="subsession-context-menu"
+            data-testid="subsession-context-menu"
+            role="menu"
+            style={{ position: 'fixed', left: subSessionContextMenu.x, top: subSessionContextMenu.y, zIndex: 20000 }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.preventDefault()}
+          >
             <button
               type="button"
               role="menuitem"
-              data-testid="subsession-context-pin"
-              onClick={() => {
-                onToggleSubSessionPin(contextSubSession.id);
-                closeSubSessionContextMenu();
-              }}
+              class="session-action-menu-item"
+              data-testid="subsession-context-rename"
+              onClick={renameFromContextMenu}
             >
-              {pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName)
-                ? t('session.unpin_plain', 'Unpin')
-                : t('session.pin_plain', 'Pin')}
+              <SessionActionMenuIcon kind="rename" />
+              <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
             </button>
-          )}
-          <button type="button" role="menuitem" onClick={() => { closeSubSessionContextMenu(); onRestart(contextSubSession.id); }}>
-            {t('session.restart', 'Restart')}
-          </button>
-          <button type="button" role="menuitem" onClick={() => { closeSubSessionContextMenu(); onClose(contextSubSession.id); }}>
-            {t('session.close', 'Close')}
-          </button>
-        </div>,
-        document.body,
+            {onToggleSubSessionPin && (
+              <button
+                type="button"
+                role="menuitem"
+                class="session-action-menu-item"
+                data-testid="subsession-context-pin"
+                onClick={() => {
+                  onToggleSubSessionPin(contextSubSession.id);
+                  closeSubSessionContextMenu();
+                }}
+              >
+                <SessionActionMenuIcon kind={isContextPinned ? 'unpin' : 'pin'} />
+                <span class="session-action-menu-label">
+                  {isContextPinned ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              class="session-action-menu-item"
+              data-testid="subsession-context-restart"
+              onClick={() => { closeSubSessionContextMenu(); onRestart(contextSubSession.id); }}
+            >
+              <SessionActionMenuIcon kind="restart" />
+              <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="session-action-menu-item subsession-context-menu-danger"
+              data-testid="subsession-context-close"
+              onClick={() => { closeSubSessionContextMenu(); onClose(contextSubSession.id); }}
+            >
+              <SessionActionMenuIcon kind="close" />
+              <span class="session-action-menu-label">{t('common.close')}</span>
+            </button>
+          </div>,
+          document.body,
+        );
+      })()}
+      {renameTarget && (
+        <SubSessionRenameDialog
+          targetId={renameTarget.id}
+          initialLabel={renameTarget.label}
+          exists={Boolean(onRenameSubSession) && subSessions.some((sub) => sub.id === renameTarget.id)}
+          onSubmit={submitRenameDialog}
+          onClose={closeRenameDialog}
+        />
       )}
     </div>
     </>

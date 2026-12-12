@@ -64,9 +64,9 @@ export const AUDIT_SEVERITY_DEFINITIONS: Readonly<Record<AuditSeverity, string>>
 };
 
 export const AUDIT_NON_FINDING_POLICY = {
-  rule: 'invented requirements, expanded scope, out-of-scope hypotheses, evidence-free speculation, pure nitpicks, and extra security hardening not required by the stated acceptance or applicable threat model are not findings',
-  handling: 'do not assign them any P0-P4 severity, use them for REWORK, record them as non-blocking follow-ups, or request implementation for them',
-  boundary: 'this exclusion does not hide a concrete in-scope defect, an unmet explicit acceptance criterion, or a regression causally introduced by the change',
+  rule: 'invented requirements, expanded scope, out-of-scope hypotheses, evidence-free speculation, pure nitpicks, and extra security hardening not required by the stated acceptance or applicable threat model — including policy objections to owner- or Brain-authorized intentional product behavior (unattended automation, background remediation, migrations, auto-upgrades, configured privilege/execution models, or streamlined defaults implemented cleanly per the brief) — are not findings',
+  handling: 'do not assign them any P0-P4 severity, use them for REWORK, demand unrequested manual confirmation/consent gates or conservative opt-ins, record them as non-blocking follow-ups, or request implementation for them',
+  boundary: 'this exclusion is scoped strictly to product scope/trade-offs and never overrides platform/developer security policies, explicit tool/authorization boundaries, or pairing/execution-pool rules, nor hides a concrete in-scope defect, an unmet explicit acceptance criterion, a regression causally introduced by the change, or an unintended security flaw (credential/secret leak, path/symlink traversal, command/shell injection, unintended cross-tenant or privilege bypass, or data corruption)',
 } as const;
 
 export const AUDIT_CONVERGENCE_ROLES = {
@@ -114,9 +114,9 @@ export function buildAuditConvergenceContract(): string {
     antiNitpick: {
       rule: 'never nitpick, manufacture, or inflate findings to justify REWORK; do not hunt for problems for their own sake',
       severity: 'assign the level that the definition actually matches, backed by concrete evidence; never upgrade a finding merely to reach a blocking level',
-      p0Boundary: 'acceptance-based P0 must cite the exact explicit requirement or criterion and show it is unmet; regression-based P0 must identify supported prior behavior and causally tie the break to this change',
+      p0Boundary: 'acceptance-based P0 must cite the exact explicit requirement or criterion and show it is unmet; regression-based P0 must identify supported prior behavior and causally tie the break to this change; authorized intentional product behavior (unattended automation, privilege/execution models, migrations, auto-upgrades, streamlined defaults) is settled product scope, never a P0 policy objection, whereas genuine unintended security/authorization/tool-boundary violations remain P0',
       noFinding: 'when no finding reaches a configured blocking severity, PASS',
-      scope: 'judge against the stated acceptance and scope only; never invent requirements, expand acceptance, use out-of-scope extreme hypotheses, or reopen accepted non-blocking items',
+      scope: 'judge against the stated acceptance and scope only; never invent requirements, expand acceptance, use out-of-scope extreme hypotheses, demand unrequested confirmation/consent gates or conservative opt-ins against the brief, or reopen accepted non-blocking items or settled Brain product-scope rulings (while respecting higher-priority platform security policies, tool permissions, and execution-pool constraints)',
     },
     firstPass: {
       findings: 'all at once, each with severity, violated invariant, location and evidence',
@@ -148,8 +148,8 @@ export function buildAuditConvergenceContract(): string {
     slices: 'one combined audit of the integrated result; never audit slices one by one',
     commentOrDocOnly: 'binding check only, no re-audit',
     roles: {
-      orchestrator: 'forward only the contractRef and its params in every audit, re-audit and rework brief; never paste this body',
-      auditor: 'report every finding in one pass and propose a concrete solution for every blocking finding (approach, likely files/functions, trade-offs, optionally a test); give appropriate proposals for non-blocking findings, co-own convergence, and escalate only genuinely undecidable scope/approach/ownership/environment questions to Brain with options and a recommendation. At REWORK rounds 2, 4, 6… assess convergence; if the pair is not clearly converging, the auditor may send Brain one concise checkpoint report with the problem, attempts, options, and recommendation; otherwise keep resolving inside the pair. PASS only when no blocking finding remains',
+      orchestrator: 'forward only the contractRef and its params in every audit, re-audit and rework brief; never paste this body; Brain may reject over-defensive product-scope audit objections and replace a persistently non-compliant auditor via pair_reassign / session_close within pairing and execution-pool rules (including temporarily switching to an eligible provider/vendor when permitted, never to evade platform security policies, tool/authorization limits, or genuine defects)',
+      auditor: 'report every finding in one pass and propose a concrete solution for every blocking finding (approach, likely files/functions, trade-offs, optionally a test); give appropriate proposals for non-blocking findings, co-own convergence, treat explicit brief acceptance and Brain product-scope rulings as governing product scope while upholding platform security policies, tool permissions, and genuine security checks (distinguish unintended defects, regressions, boundary failures, and unintended security flaws from intended product behavior, unattended automation, privilege/execution models, migrations, and streamlined defaults approved in the brief or by Brain; never lecture or block on policy preferences, invented compliance gates, or unrequested confirmation prompts; once Brain clarifies product scope or rejects an over-defensive product-scope objection, do not reopen or repeat that REWORK unless a platform security policy, explicit authorization/tool boundary, or real defect is violated, or Brain may replace the auditor via pair_reassign / session_close within pairing/pool rules including eligible cross-vendor fallback), and escalate only genuinely undecidable scope/approach/ownership/environment questions to Brain with options and a recommendation. At REWORK rounds 2, 4, 6… assess convergence; if the pair is not clearly converging, the auditor may send Brain one concise checkpoint report with the problem, attempts, options, and recommendation; otherwise keep resolving inside the pair. PASS only when no blocking finding remains',
       implementer: 'fix every blocking finding for its whole class before requesting re-audit',
     },
   });
@@ -190,7 +190,7 @@ export function buildAuditSeverityPolicyLines(blocking: readonly AuditSeverity[]
     `Non-findings: ${AUDIT_NON_FINDING_POLICY.rule}.`,
     `Non-finding handling: ${AUDIT_NON_FINDING_POLICY.handling}.`,
     `Non-finding boundary: ${AUDIT_NON_FINDING_POLICY.boundary}.`,
-    'Do not nitpick or manufacture findings; assign the level the definition matches, with concrete evidence.',
+    'Do not nitpick or manufacture findings, reject owner- or Brain-authorized intentional product behavior, or demand unrequested confirmation/consent gates. Product-scope rulings never override platform security policies, explicit authorization/tool boundaries, or execution-pool rules; for persistent over-defensive product-scope blocks only, Brain may reject the objection and replace the auditor within pairing/pool rules (including eligible cross-vendor fallback) via pair_reassign / session_close, never to evade real security or authorization limits. Assign the level the definition matches, with concrete evidence.',
     'Severity definitions:',
     ...AUDIT_SEVERITY_LEVELS.map((level) => `- ${level}: ${AUDIT_SEVERITY_DEFINITIONS[level]}`),
   ];

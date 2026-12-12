@@ -2,31 +2,28 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
+**自托管、源码可用、零厂商绑定的 AI Force 工作台：跨厂商 Task Pairs 与执行池、内网穿透受控节点与 Computer Use、内置 4K 远程桌面、云文档 + ONLYOFFICE，以及电脑/桌面实时团队协作。**
 
-**给 AI agent 的 IM。AI 远程桌面、共享记忆、OpenSpec 自动交付、托管 MCP 工具、受监督执行，以及跨模型审计。**
-
-> 三个臭皮匠，顶个诸葛亮。<br>
-> 三个诸葛亮，谈笑定阴阳。<br>
+> 别再只和一个 AI 对话，指挥一整支 AI Force。<br>
+> 一座工作台，调遣所有模型与机器。<br>
 > — IM.codes
 
-IM.codes 不只连接 AI agent 的 coding session，也把 agent 连接到真正执行工作的电脑。把支持的机器注册成受限的**被控节点（Controlled Nodes）**，一个 AI 或一组 AI 就能通过有作用域的命令、文件传输和 Computer Use 直接操作一台或多台电脑；需要人工查看或接管时，具备条件的 Windows 节点还可以直接从桌面浏览器或手机打开远程桌面。
+IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工作台。**自托管、源码可用（[BSL 1.1](#许可证)）、零厂商绑定** —— 记忆、代码、文档与工具都在自己手里，任何模型与供应商随时自由切换（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
-在机器控制之外，IM.codes 还为 coding agent 提供跨 provider 共享的记忆层和托管 MCP 工具面，把已完成工作沉淀成可复用上下文，贯通 [Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、GitHub Copilot、Cursor、OpenCode、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent) 等。终端、文件与 Git 视图、localhost 预览、通知、多 agent 工作流、OpenSpec 自动交付、Auto supervision 和跨模型 Team 审计，让人和 AI 的工作保持可见、可控、可衔接。
+> **说明：** 本文件是简体中文翻译版。**英文 README（`../README.md`）是规范版本。** 若内容存在差异，以英文版为准。
 
-> **说明：** 本文件是中文翻译版。**英文 README（`../README.md`）是规范版本。** 若内容存在差异，以英文版为准。
+## 核心支柱总览
 
-支持多个 agent 通过 CLI 和 SDK 两种方式接入。
+| 核心支柱 | 解决什么问题 |
+|---|---|
+| **Task Pairs 与跨厂商执行池（Pair）** | 旗舰 Brain 拆解需求为依赖 Brief 与编号清单，从跨厂商执行池调度隔离的 `Executor × Auditor` 配对（原生 Split View），消除单模型盲点，跨供应商分散使用量、遇限额按执行池配置切换，通过结构化 `PASS` / `REWORK` 收敛。 |
+| **受控节点与 AI Computer Use（OCU）** | 无需公网 IP、VPN 或端口映射，把内网 Linux、Windows、macOS 机器接入为 AI 可操作节点；支持有作用域的 `exec_remote`、直连/中继文件传输及 `computer_use_call` 类型化 GUI/CDP 浏览器自动化（`^^(nodeId)`）。 |
+| **内置 4K 远程桌面（远桌）** | 直接内置于 IM.codes，在许可范围内使用无需额外购买第三方远程桌面服务。浏览器或手机随时连接 Windows、macOS、Linux 桌面，支持 4 分屏多机桌面墙，人类始终拥有最终控制权。 |
+| **云文档与协同编辑（ONLYOFFICE）** | 内置云文档 + ONLYOFFICE + DocBuilder。统一存放规范、Runbook 与 AI Skills，用 `&` 选择器直接注入对话，协同创建、转换、编辑与分享 DOCX/XLSX/PPTX/Markdown。 |
+| **电脑/桌面实时协作** | 按人或分组在团队开发机、受控节点、实时会话/子会话与云文档上实时协作（`viewer` 或 `participant`），支持一键撤销；私有分组可将个人与家庭设备彻底隔离。 |
+| **三屏协同与 iPhone Duo** | 桌面、平板、**iPhone Duo / 折叠屏双屏**、手机与 Apple Watch 无缝衔接，标签与面板跨端同步。 |
 
-## 被控节点：AI 远程桌面
-
-无需把每台电脑都配置成完整的 IM.codes source server，就能把支持的机器接入为 AI 可操作的被控节点。
-
-- **一个 AI，控制多台电脑。** 注册多台机器，让一个 agent 或一组 agent 直接操作这些电脑完成工作。
-- **执行真实电脑操作。** 运行有作用域的命令、传输单个文件，并通过类型化 Computer Use 工具操作桌面应用。
-- **需要人工时随时远程接管。** 从浏览器或手机打开具备条件的 Windows 节点，直接查看画面或进行远程控制。
-- **权限明确，随时可撤销。** 每台节点使用独立凭证，不混入普通 server/session 列表，所有者可以关闭执行权限或直接撤销节点。
-
-## 截图
+## 截图展示
 
 ### 桌面端
 
@@ -35,6 +32,9 @@ IM.codes 不只连接 AI agent 的 coding session，也把 agent 连接到真正
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
 </p>
 
 ### iPad / 平板
@@ -44,18 +44,25 @@ IM.codes 不只连接 AI agent 的 coding session，也把 agent 连接到真正
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-ipad3.png"><img src="../landing/imcodes-ipad3.png" width="48%" /></a>
 </p>
 
-### 手机
+### iPhone Duo / 折叠屏
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo1.png"><img src="../landing/imcodes-duo1.png" width="48%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-duo2.png"><img src="../landing/imcodes-duo2.png" width="48%" /></a>
+</p>
+
+### 手机端
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
 </p>
 
 ### Apple Watch
@@ -66,14 +73,49 @@ IM.codes 不只连接 AI agent 的 coding session，也把 agent 连接到真正
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-watch2.png"><img src="../landing/imcodes-watch2.png" width="31%" /></a>
 </p>
 
-
 手表支持会话快速查看、未读计数、推送通知，以及直接在手腕上快速回复。
+
+## Task Pairs 与跨厂商执行池
+
+不再把希望寄托在单一对话窗口的单模型输出，而是像工程团队一样调度一整支 AI Force。
+
+- **Brain 拆解与依赖管理。** 旗舰 Brain 将需求拆解为带依赖关系的 Brief 与编号 `[ ][ ]` 清单（`pair_create`、`pair_task_update`），在隔离的 git worktree 或任务目录中并发推进。
+- **跨厂商执行池。** 在 Claude Code、Codex、Antigravity CLI、Qwen 等之间混编旗舰与次主力模型，交叉补齐单模型盲点，并跨供应商分散使用量、遇限额按执行池配置切换。
+- **原生 Split View（Executor × Auditor）。** 左侧实现、右侧审计实时同屏可见，配合实时清单勾选与结构化 `PASS` / `REWORK` 收敛（`pair_verdict`）。
+- **Global Task Mode 与零绑定。** 跨服务器编排多阶段任务流水线，随时自由切换模型与供应商。
+
+## 受控节点与内置 4K 远程桌面
+
+把内网 Linux、Windows 和 macOS 电脑变成 AI 可直接操作、人类随时可接管的节点——无需公网 IP、VPN 或端口映射。
+
+- **一支 AI Force，掌控多台机器。** 输入 `^`（或 `^^(nodeId)`）即可在对话中指定目标机器，执行有作用域的 `exec_remote` 命令、直连/中继传输文件，并通过 `computer_use_call` 与 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）操作桌面软件或 CDP 浏览器。
+- **内置 4K 远程桌面。** 从浏览器或手机直接打开 Windows、macOS、Linux 远程桌面，支持触控手势、虚拟鼠标与画质切换。
+- **四分屏多机桌面墙。** 同屏监看与接管多达四台主机画面，关键时刻人类始终握有最高控制权。
+- **权限隔离，随时撤销。** 每台节点使用独立凭证，不混入普通会话列表，权限可一键关闭或撤销。
+
+## 云文档与协同编辑
+
+用内置云文档（ONLYOFFICE + DocBuilder）把项目规范、Runbook、架构说明和 AI Skills 与代码管理在一起。
+
+- **`&` 选择器一键注入对话。** 在输入框输入 `&` 即可选择并注入任何云文档，SDK Agent 也能通过托管 `cloud_docs` MCP 工具列表、读取、编辑、转换与分享文档。
+- **ONLYOFFICE + DocBuilder。** 在线协同编辑 DOCX、XLSX、PPTX 与 Markdown，支持格式转换与团队权限共享。
+
+## 电脑、服务器与桌面实时团队协作
+
+按人或分组在团队开发电脑、受控节点、实时会话、子会话与云文档上开展实时协作——如同在同一个项目上使用远程桌面和结对编程——同时守住基础设施控制权。
+
+- **分级角色。** `viewer` 适合只读旁观与审阅；`participant` 可在授权团队开发机上实时结对协作、向覆盖会话发送 prompt 或操作节点，协作消息自动标注真人 actor。
+- **一键撤销与私有分组。** 随时降级或撤销协作权限，并通过私有分组将个人与家庭电脑与团队协作工作空间彻底隔离。
 
 ## 下载
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-支持 iPhone、iPad 和 Apple Watch。也可以通过 [Web App](https://app.im.codes) 使用。
+- **iOS、iPadOS 与 Apple Watch：** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424)（支持手腕查看会话列表、未读计数与快捷回复）
+- **网页版：** [app.im.codes](https://app.im.codes)
+- **Android 最新版（R2 CDN）：** [APK（Google Play）](https://im.codes/api/downloads/latest/android-with-fcm) · [APK（无谷歌独立版）](https://im.codes/api/downloads/latest/android-without-fcm)
+- **桌面端安装包最新版（R2 CDN）：** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **历史版本：** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## 为什么做这个
 
@@ -98,7 +140,7 @@ IM.codes 不只连接 AI agent 的 coding session，也把 agent 连接到真正
 
 ## 协作编程
 
-把当前标签页、子会话或整台 source server 分享给其他用户。`viewer` 适合只读 review；`participant` 可以向覆盖范围内的会话发送 prompt。Shared message 会标注真人 actor，权限可在 UI 中降级或撤销。
+邀请协作者加入当前标签页、子会话或团队开发服务器开展实时协作。`viewer` 适合只读 review；`participant` 可以在覆盖范围内的会话中实时结对协作并发送 prompt。协作消息会标注真人 actor，权限可在 UI 中降级或撤销。
 
 ## 共享代理上下文与记忆
 
@@ -113,14 +155,14 @@ IM.codes 会持续把已完成的代理工作沉淀成可复用记忆，并在�
 
 ## 托管 MCP 工具
 
-IM.codes 会向支持的 SDK 型 provider 暴露由 daemon 管理的 stdio MCP server。Agent 可以使用同一个运行时作用域内的工具面完成记忆、agent-to-agent 消息和定时 follow-up，而不需要接触原始认证 token 或临时 shell 命令。
+IM.codes 会向支持的 SDK 型 provider 暴露由 daemon 管理的 stdio MCP server。Agent 可以使用同一个运行时作用域内的工具面完成记忆、Task Pairs 与执行池编排、受控节点与 Computer Use（OCU）、云文档、agent 间消息、定时调度、Capabilities 管理、私有别名、消息置顶、语音热词及 P2P 端口转发，而不需要接触原始认证 token 或临时 shell 命令。
 
-- **记忆召回与来源。** `search_memory` 会在当前调用者绑定的记忆命名空间中搜索过往工作、项目历史、决策、偏好、bug、commit、部署和既往讨论上下文。`list_memory_summaries` 可无查询拉取最近紧凑摘要。结果包含紧凑 ref 和 `projectionId`；当模型需要精确的历史指令、bug 细节、commit/部署上下文或来源证据时，`get_memory_sources` 可把相关命中展开成来源片段。
-- **记忆写入。** `save_observation` 把有用事实、决策或实现备注保存为用户私有的候选记忆；`save_preference` 通过显式偏好路径保存稳定的用户偏好。
-- **Agent 消息。** `send_list_targets` 列出当前项目内的兄弟会话，`send_message` 通过同一套受保护的 `imcodes send` 管线发送有作用域的消息、可选文件路径引用、回复请求或广播。
-- **Cron 调度。** `cron_create`、`cron_list`、`cron_update` 和 `cron_delete` 管理未来的结构化发送任务，可用于提醒、周期性检查、委托 review 或定时团队 follow-up，并支持目标、session、project、过期时间和时区字段。
-- **运行时身份与安全。** 工具调用在运行时绑定到当前 IM.codes session、project、user 和 server。Agent 不能伪造 namespace、user、server、token 或路由字段；记忆、Send 和 Cron 都同时受底层功能门控和 MCP kill-switch 保护。
-- **运维可见性。** Shared Context UI 会按托管 provider 显示 MCP 就绪状态、工具族门控、降级原因、更新时间和 daemon 脱敏后的最近工具调用，方便确认模型是否真的可用 Memory、Send 和 Cron。
+- **记忆召回、来源与写入。** `search_memory` 与 `list_memory_summaries` 在绑定命名空间中检索过往工作与紧凑摘要，`get_memory_sources` 将命中展开成来源片段；`save_observation` 与 `save_preference` 保存事实、决策与用户偏好。
+- **Task Pairs 与执行池。** `pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update` 以及 `execution_pool_get` / `execution_pool_set` 跨供应商协同独立的 Executor × Auditor 配对流程。
+- **受控节点与 AI Computer Use。** `list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs` 和 `computer_use_call` 安全操作内网机器与桌面/浏览器自动化。
+- **云文档与协同工具。** `cloud_docs` 支持列表、读取、创建、转换、编辑与分享 ONLYOFFICE / DocBuilder 文档，并配套私有别名（`resolve_alias`、`save_alias`）、Capability 管理（`capability_*`）、消息置顶、语音热词与 P2P 端口转发（`p2p_*`、`port_forward_*`）。
+- **Agent 消息与 Cron 调度。** `send_list_targets` 与 `send_im_message`（`send_message`）通过受保护的 `imcodes send` 管线协同兄弟会话；`cron_create`、`cron_list`、`cron_update`、`cron_delete`（及 `cron_*_self`）管理带目标、过期时间与时区的结构化定时任务。
+- **运行时身份与运维可见性。** 工具调用在运行时绑定到当前 session、project、user 和 server，无法伪造路由或命名空间字段；Shared Context UI 按托管 provider 展示就绪状态、工具族门控、降级原因与脱敏调用记录。
 
 ## 受监督执行与 Auto Audit
 
@@ -143,11 +185,11 @@ IM.codes 可用你自己的 supervisor 提示词对支持的 agent session 做�
 
 注册一台或多台电脑，输入 `^` 选择目标（或直接插入 `^^(name)`），获授权的 agent 就能在选中的机器上执行任务。它可以运行有作用域的命令、传输单个文件，并调用类型化 Computer Use 工具，适合在同一段对话里操作和协调一组电脑。执行能力由所有者启用并可随时撤销，每台节点使用独立凭证，也不会混入普通 server/session 列表。下载链接会过期，但已经下载的安装包可以保留，并重复用于注册多台机器。
 
-### 远程桌面控制
+### 内置 4K 远程桌面
 
-具备条件的 Windows 被控节点可以向获授权的所有者与参与者提供浏览器远程桌面。支持控制/观看模式、显示器和清晰度切换，也允许多个获授权用户共同查看或控制；手机端提供触控导航和虚拟鼠标，方便从手机或平板完整操作桌面。
+受支持的 **Windows、macOS 和 Linux** 被控节点与服务器可直接向获授权的所有者与参与者提供浏览器及移动端实时 4K 远程桌面——还支持四分屏多机桌面墙，同屏监看并操控多达四台主机。支持控制/观看模式、显示器与分辨率/清晰度切换，也允许多名获授权用户协同查看或操作；移动端提供触控导航与虚拟鼠标，方便从手机或平板完整控制桌面。
 
-远程桌面会自动选择可用连接，权限可随时撤销。**目前远程桌面支持 Windows；macOS 与 Linux 被控节点仍可使用其他节点能力，远程桌面支持正在规划中。**
+远程桌面会自动选择最优连接并在直连不可用时自动回退。权限可随时撤消，关键时刻人类始终拥有最终控制权。
 
 ### Computer Use 与浏览器自动化
 
@@ -177,23 +219,23 @@ IM.codes 可用你自己的 supervisor 提示词对支持的 agent session 做�
 
 ### 协作编程
 
-把实时 session 分享给另一个人做 pair programming，或邀请多人进入有作用域的 server 工作区，并用 viewer/participant 区分权限。
+在实时 session 中与队友一起进行 pair programming 实时协作，或邀请多人进入有作用域的开发机/server 工作区，并用 viewer/participant 区分权限。
 
 ### 跨模型审计与团队讨论
 
 单模型输出不应被盲目信任。团队讨论让多个 agent——跨不同 provider 和思维风格——在写代码之前就对同一代码库进行协作分析。每轮遵循可自定义的多阶段流程，每个 agent 读取所有前序贡献并在此基础上输出。不同模型捕获不同类别的问题：一个发现竞态条件，另一个指出遗漏的 migration，第三个质疑 API 设计。这种跨 provider 交叉审查能在实现前发现单个模型常漏掉的问题，减少返工。
 
-内置模式包括 `audit`（结构化 audit → review → plan 流水线）、`review`、`discuss` 和 `brainstorm`，也可以自定义阶段序列。侧边栏中的环形进度条会显示 round / hop 完成情况。支持 Claude Code、Codex、Gemini CLI 和 Qwen，也兼容带 sandbox 的 agent。通过 `@@all(config)` 或 UI 配置参与者、轮次、模式和团队设置。
+内置模式包括 `audit`（结构化 audit → review → plan 流水线）、`review`、`discuss` 和 `brainstorm`，也可以自定义阶段序列。侧边栏中的环形进度条会显示 round / hop 完成情况。支持 Claude Code、Codex、Antigravity CLI 和 Qwen，也兼容带 sandbox 的 agent。通过 `@@all(config)` 或 UI 配置参与者、轮次、模式和团队设置。
 
 ### 流式 Transport Agents
 
-对 [OpenClaw](https://openclaw.com) 和 [Qwen](https://github.com/QwenLM/qwen-agent) 这类 transport 型 agent，提供原生流式输出支持。这些 agent 通过网络协议（WebSocket 或本地 SDK）连接，而不是通过终端抓取，从而能提供实时 delta 更新、工具调用跟踪和会话恢复。
+为 15+ 种 CLI 与 SDK/transport 型 agent 提供原生流式输出支持——涵盖 [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript)、[Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript)、Antigravity CLI（`agy-sdk`）、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes ACP、Pi、Muse Code 与 CodeBuddy。Transport 型 agent 通过网络协议、ACP 或本地 SDK 连接，而不是依赖终端抓取，从而提供结构化事件流、实时 delta 更新、工具调用跟踪与会话恢复。
 
 > **OpenClaw 说明：** `imcodes connect openclaw` 目前只在 macOS 上验证过。
 
 ### 托管 MCP 工具面
 
-支持的 SDK provider 可以自动获得 IM.codes 托管的十工具 MCP 面：记忆搜索/来源查看、观察记录和偏好写入、Scoped Send，以及 Cron 调度。UI 会按 provider 上报 ready/degraded 状态，让你知道某个模型是否真的可用 Memory、Send 和 Cron。
+支持的 SDK 与 ACP provider 会自动获得运行时作用域的 IM.codes 托管 MCP 工具面，涵盖记忆（搜索、摘要、来源展开、观察与偏好写入）、Task Pairs 与执行池、受控节点与 AI Computer Use（OCU）、云文档（`cloud_docs`）、Agent 消息（`send_im_message` / `send_list_targets`）、Cron 调度（`cron_*`）、Capabilities、私有别名、消息置顶、语音热词及 P2P 端口转发。UI 会按 provider 上报 ready/degraded 状态，让你清楚每个模型实际可用的工具族。
 
 ### Agent 到 Agent 通信
 
@@ -279,7 +321,7 @@ daemon 可以通过 npm 自升级。也可以从 Web UI 为单台设备或全部
 - 不是另一个 AI IDE
 - 不是聊天壳子
 - 不只是远程终端客户端
-- 不是 Claude Code、Codex、Gemini CLI、OpenClaw 或 Qwen 的替代品
+- 不是 Claude Code、Codex、Antigravity CLI、OpenClaw 或 Qwen 的替代品
 - 它是围绕这些工具的消息与控制层
 
 ## 架构
@@ -291,11 +333,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Gemini CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 等)
         ↔ imcodes send (agent-to-agent)
 ```
 
-Daemon 运行在你的开发机上，通过 tmux 管理进程型 agent，并通过网络协议或本地 SDK 管理 transport 型 agent（例如 Claude Code SDK、Codex SDK、OpenClaw gateway 和 Qwen）。它也负责托管 MCP server，向支持的 SDK provider 暴露运行时作用域内的记忆、Send 和 Cron 工具。Agent 之间可以用 `imcodes send` 互相通信。Server 负责在你的设备与 daemon 之间中转连接。所有数据都留在你自己的基础设施里。
+Daemon 运行在你的开发机与内网受控节点上，通过 tmux/ConPTY 管理进程型 agent，并通过网络协议、ACP 或本地 SDK 管理 transport 型 agent（包含 Claude Code SDK、Codex SDK、Antigravity CLI、OpenClaw gateway、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 与 CodeBuddy）。它也负责托管 MCP server，向支持的 provider 暴露运行时作用域内的记忆、Task Pairs、受控节点/OCU、云文档、Send、Cron、Capabilities、别名、置顶、语音热词及 P2P 工具。Agent 之间可以用 `imcodes send` 互相通信。自托管 Server 负责在多端设备与 daemon 之间中转连接、云文档和 4K 远程桌面流。所有数据都留在你自己的基础设施里。
 
 ## 安装
 
@@ -437,11 +479,11 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - **Windows（实验性）**：通过 ConPTY 原生支持（Windows 10+ 内置）。运行 `irm https://im.codes/install.ps1 | iex`（兜底 `npm install -g imcodes`）即可，不需要额外软件。WSL 也可用。
 - Node.js >= 22
 - 终端复用器：[tmux](https://github.com/tmux/tmux)（Linux/macOS）。Windows 使用 ConPTY（自动检测，系统内置）。
-- 至少安装一个 AI coding agent：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenClaw](https://openclaw.com) 或 [Qwen](https://github.com/QwenLM/qwen-agent)
+- 至少安装一个 AI coding agent：[Claude Code](https://github.com/anthropics/claude-code)（CLI 或 SDK）、[Codex](https://github.com/openai/codex)（CLI 或 SDK）、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 或 CodeBuddy
 
 ## 关于
 
-这是一个个人项目。我自己几乎没写代码——它基本由 [Claude Code](https://github.com/anthropics/claude-code) 构建完成，[Codex](https://github.com/openai/codex) 和 [Gemini CLI](https://github.com/google-gemini/gemini-cli) 也提供了大量贡献。
+这是一个个人项目。我自己几乎没写代码——它基本由 [Claude Code](https://github.com/anthropics/claude-code) 构建完成，[Codex](https://github.com/openai/codex) 和 Antigravity CLI 也提供了大量贡献。
 
 ## 免责声明
 

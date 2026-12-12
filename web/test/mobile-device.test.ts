@@ -49,6 +49,59 @@ describe('shared mobile layout detection', () => {
     expect(isMobileDevice({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', width: 1024, pointerCoarse: true, maxTouchPoints: 5 })).toBe(true);
   });
 
+  it('keeps coarse touchscreen Windows PCs and Electron PC App shells in the desktop shell', () => {
+    // Windows 2-in-1 / tablet mode Chromium reports Windows NT + Win32 + coarse + maxTouchPoints > 0
+    const winTouchTabletMode = {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+      platform: 'Win32',
+      userAgentDataPlatform: 'Windows',
+      width: 1280,
+      pointerCoarse: true,
+      hoverFinePointer: false,
+      maxTouchPoints: 10,
+    };
+    expect(isMobileDevice(winTouchTabletMode)).toBe(false);
+    expect(isMobileLayout(winTouchTabletMode)).toBe(false);
+
+    // Electron PC App with preload bridge or Electron UA stays desktop even with coarse + touch on Linux/Windows/macOS
+    for (const pcAppEnv of [
+      {
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+        platform: 'Linux x86_64',
+        pcApp: { isElectron: true },
+      },
+      {
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Electron/34.0.0 Safari/537.36',
+        platform: 'Linux x86_64',
+      },
+      {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Electron/34.0.0 Safari/537.36',
+        platform: 'MacIntel',
+        pcApp: { isElectron: true },
+      },
+    ]) {
+      expect(isMobileDevice({
+        ...pcAppEnv,
+        width: 1280,
+        pointerCoarse: true,
+        hoverFinePointer: false,
+        maxTouchPoints: 10,
+      })).toBe(false);
+    }
+
+    // Real mobile UAs & native iOS/Android still return true
+    expect(isMobileDevice({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)',
+      pointerCoarse: true,
+      maxTouchPoints: 5,
+    })).toBe(true);
+    expect(isMobileDevice({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15',
+      pointerCoarse: false,
+      maxTouchPoints: 5,
+    })).toBe(true);
+  });
+
   it('keeps Capacitor iOS running on macOS in the desktop shell while keeping real iOS/Android mobile', () => {
     // Mac Designed-for-iPad with Swift nativeHost signal (even if WebKit reports iPad UA and narrow width)
     const macAppNarrow = {

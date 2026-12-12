@@ -4,15 +4,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, cleanup } from '@testing-library/preact';
 
-const createLocalWebPreview = vi.fn();
-const closeLocalWebPreview = vi.fn();
-const buildLocalWebPreviewProxyUrl = vi.fn((serverId: string, previewId: string, path: string) => `/api/server/${serverId}/local-web/${previewId}${path}`);
+const requestLocalTcpTunnelTicket = vi.fn();
+const openLocalTcpTunnel = vi.fn();
+const closeLocalTcpTunnel = vi.fn();
+const buildLocalTcpTunnelWsUrl = vi.fn((wsPath: string, ticket: string) => `wss://app.im.codes${wsPath}?ticket=${ticket}`);
 const normalizeLocalWebPreviewPath = vi.fn((path: string) => (path.startsWith('/') ? path : `/${path}`));
 
+vi.mock('../../src/local-tcp-tunnel.js', () => ({
+  isLocalTcpTunnelSupported: () => true,
+  openLocalTcpTunnel: (...args: unknown[]) => openLocalTcpTunnel(...args),
+  closeLocalTcpTunnel: (...args: unknown[]) => closeLocalTcpTunnel(...args),
+  navigateLocalTcpTunnel: async () => false,
+  subscribeLocalTcpTunnelClosed: () => () => {},
+}));
+
 vi.mock('../../src/api.js', () => ({
-  createLocalWebPreview: (...args: unknown[]) => createLocalWebPreview(...args),
-  closeLocalWebPreview: (...args: unknown[]) => closeLocalWebPreview(...args),
-  buildLocalWebPreviewProxyUrl: (...args: unknown[]) => buildLocalWebPreviewProxyUrl(...args),
+  requestLocalTcpTunnelTicket: (...args: unknown[]) => requestLocalTcpTunnelTicket(...args),
+  buildLocalTcpTunnelWsUrl: (...args: unknown[]) => buildLocalTcpTunnelWsUrl(...args),
   normalizeLocalWebPreviewPath: (...args: unknown[]) => normalizeLocalWebPreviewPath(...args),
 }));
 
@@ -56,26 +64,35 @@ afterEach(async () => {
 
 describe('LocalWebPreviewPanel', () => {
   beforeEach(() => {
-    createLocalWebPreview.mockResolvedValue({
-      previewId: 'preview1',
-      previewUrl: '/api/server/server1/local-web/preview1/',
+    requestLocalTcpTunnelTicket.mockResolvedValue({
+      ok: true,
+      ticket: 'tok-1',
+      serverId: 'server1',
+      port: 3000,
+      wsPath: '/api/server/server1/tcp-tunnel',
+      expiresAt: 1_900_000_000_000,
     });
-    closeLocalWebPreview.mockResolvedValue({ ok: true });
+    openLocalTcpTunnel.mockResolvedValue({
+      tunnelId: 'tun-1',
+      localPort: 45678,
+      transport: 'pc-app',
+    });
+    closeLocalTcpTunnel.mockResolvedValue(undefined);
   });
 
-  it('renders sandboxed iframe with allow-same-origin after open', async () => {
+  it('renders loopback 127.0.0.1 iframe without restrictive sandbox after open', async () => {
     render(<LocalWebPreviewPanel serverId="server1" port="3000" path="/" />);
 
     await act(async () => {
       await Promise.resolve();
     });
 
-    const iframe = await screen.findByTitle('Local Web Preview');
-    expect(iframe?.getAttribute('sandbox')).toContain('allow-scripts');
-    expect(iframe?.getAttribute('sandbox')).toContain('allow-same-origin');
+    const iframe = (await screen.findByTitle('Local Web Preview')) as HTMLIFrameElement;
+    expect(iframe.src).toBe('http://127.0.0.1:45678/');
+    expect(iframe.getAttribute('sandbox')).toBeNull();
   });
 
-  it('opens the active preview url in a new tab', async () => {
+  it('opens the active loopback url in a new tab', async () => {
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
     render(<LocalWebPreviewPanel serverId="server1" port="3000" path="/docs" />);
 
@@ -84,10 +101,10 @@ describe('LocalWebPreviewPanel', () => {
     });
 
     fireEvent.click(screen.getByText('Open in new tab'));
-    expect(openSpy).toHaveBeenCalledWith('/api/server/server1/local-web/preview1/docs', '_blank', 'noopener,noreferrer');
+    expect(openSpy).toHaveBeenCalledWith('http://127.0.0.1:45678/docs', '_blank', 'noopener,noreferrer');
   });
 
-  it('recreates preview when refresh is clicked after path edit', async () => {
+  it('re-opens fresh tunnel and updates loopback iframe path when refresh is clicked after path edit', async () => {
     render(<LocalWebPreviewPanel serverId="server1" port="3000" path="/" />);
 
     await act(async () => {
@@ -98,6 +115,14 @@ describe('LocalWebPreviewPanel', () => {
     fireEvent.input(inputs[1] as HTMLInputElement, { currentTarget: { value: '/storybook' }, target: { value: '/storybook' } });
     fireEvent.click(screen.getByText('Refresh'));
 
-    expect(createLocalWebPreview).toHaveBeenLastCalledWith('server1', 3000, '/storybook');
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const iframe = (await screen.findByTitle('Local Web Preview')) as HTMLIFrameElement;
+    expect(iframe.src).toBe('http://127.0.0.1:45678/storybook');
+    expect(openLocalTcpTunnel).toHaveBeenCalledTimes(2);
+    expect(closeLocalTcpTunnel).toHaveBeenCalledTimes(1);
   });
 });

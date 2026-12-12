@@ -56,6 +56,7 @@ import {
   isObservationState,
   normalizeObservationText,
   normalizeObservationSourceIds,
+  observationSearchHaystack,
   type ContextObservationInput,
   type ObservationClass,
   type ObservationState,
@@ -105,6 +106,8 @@ let archiveBackfillScheduledForPath: string | null = null;
 const PANEL_READ_CACHE_TTL_MS = 250;
 const panelReadCache = new Map<string, { expiresAt: number; value: unknown }>();
 const PROCESSED_NOISE_BACKFILL_CURSOR_KEY = 'processed_noise_backfill_rowid';
+const PROCESSED_NOISE_CLASSIFIER_VERSION_KEY = 'processed_noise_classifier_version';
+const PROCESSED_NOISE_CLASSIFIER_VERSION = '2';
 
 function panelCacheKey(kind: string, filters: unknown): string {
   return `${kind}:${JSON.stringify(filters ?? {})}`;
@@ -399,12 +402,13 @@ export function backfillNamespaceFilterColumnsBatch(limit = 256): void {
 }
 
 function initializeProcessedNoiseBackfillState(database: DatabaseSyncInstance): void {
-  if (internalGetContextMeta(database, 'processed_noise_backfill_complete') !== undefined) return;
-  // A newly-created empty table has no legacy rows to classify. Marking it
-  // complete keeps normal test/CLI writes visible immediately; existing stores
-  // retain the conservative rowid fence until idle maintenance classifies them.
-  const row = database.prepare('SELECT 1 AS present FROM context_processed_local LIMIT 1').get() as { present?: number } | undefined;
-  if (!row) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
+  if (internalGetContextMeta(database, PROCESSED_NOISE_CLASSIFIER_VERSION_KEY) === PROCESSED_NOISE_CLASSIFIER_VERSION) return;
+  // Older stores classified only request failures. Reuse the bounded cursor
+  // pass and visibility fence to reclassify their rows with the new patterns.
+  const row = database.prepare('SELECT 1 AS present FROM context_processed_local LIMIT 1').get();
+  internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, '0');
+  internalSetContextMeta(database, 'processed_noise_backfill_complete', row ? '0' : '1');
+  internalSetContextMeta(database, PROCESSED_NOISE_CLASSIFIER_VERSION_KEY, PROCESSED_NOISE_CLASSIFIER_VERSION);
 }
 
 function ensureDb(): DatabaseSyncInstance {
@@ -626,6 +630,8 @@ function ensureDb(): DatabaseSyncInstance {
       ON context_observations(scope, state, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_context_observations_namespace_state
       ON context_observations(namespace_id, state, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_context_observations_namespace_state_projection_updated
+      ON context_observations(namespace_id, state, COALESCE(projection_id, ''), updated_at DESC, id ASC);
 
     CREATE TABLE IF NOT EXISTS observation_promotion_audit (
       id TEXT PRIMARY KEY,
@@ -867,8 +873,47 @@ function ensureDb(): DatabaseSyncInstance {
   if (!db.prepare('SELECT 1 FROM context_processed_local LIMIT 1').get()) {
     for (const ddl of SUMMARY_LOOKUP_INDEX_DDL) db.exec(ddl);
   }
+  registerSearchFunctions(db);
   scheduleArchiveBackfillIfNeeded(db, dbPath);
   return db;
+}
+
+function registerSearchFunctions(database: DatabaseSyncInstance): void {
+  if (typeof database.function !== 'function') return;
+  database.function(
+    'imcodes_obs_matches_query',
+    { deterministic: true },
+    (obsClass: unknown, contentJson: unknown, sourceIdsJson: unknown, queryText: unknown) => {
+      const query = typeof queryText === 'string' ? queryText : '';
+      if (!query.trim()) return 1;
+      const haystack = observationSearchHaystack({
+        observationClass: typeof obsClass === 'string' ? obsClass : '',
+        content: parseJson<Record<string, unknown>>(contentJson, {}),
+        sourceEventIds: parseJson<string[]>(sourceIdsJson, []),
+      });
+      return memoryTextMatchesQuery(haystack, query) ? 1 : 0;
+    },
+  );
+  database.function(
+    'imcodes_proj_matches_query',
+    { deterministic: true },
+    (summary: unknown, contentJson: unknown, projClass: unknown, sourceIdsJson: unknown, queryText: unknown) => {
+      const query = typeof queryText === 'string' ? queryText : '';
+      if (!query.trim()) return 1;
+      const content = projectionSemanticContent(parseJson<Record<string, unknown>>(contentJson, {}));
+      const contentRecord = content && typeof content === 'object' && !Array.isArray(content)
+        ? content as Record<string, unknown>
+        : undefined;
+      const sourceIds = parseJson<string[]>(sourceIdsJson, []);
+      const haystack = [
+        typeof summary === 'string' ? summary : '',
+        contentRecord ? JSON.stringify(contentRecord) : undefined,
+        typeof projClass === 'string' ? projClass : undefined,
+        ...sourceIds,
+      ].filter((value): value is string => typeof value === 'string' && value.length > 0).join(' ').toLowerCase();
+      return memoryTextMatchesQuery(haystack, query) ? 1 : 0;
+    },
+  );
 }
 
 /** Expressions the summary-lookup indexes are built on. The lookup queries MUST
@@ -926,16 +971,24 @@ export function backfillProcessedNoiseBatch(limit = 256): { processed: number; d
   const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
   const cursor = Number(internalGetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY) ?? 0) || 0;
   const rows = database.prepare(`
-    SELECT rowid, summary FROM context_processed_local
+    SELECT rowid, id, summary FROM context_processed_local
     WHERE rowid > ? ORDER BY rowid ASC LIMIT ?
-  `).all(cursor, safeLimit) as Array<{ rowid: number; summary: string }>;
+  `).all(cursor, safeLimit) as Array<{ rowid: number; id: string; summary: string }>;
   if (rows.length === 0) {
     internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
     clearPanelReadCache();
     return { processed: 0, done: true };
   }
   const update = database.prepare('UPDATE context_processed_local SET is_noise = ? WHERE rowid = ?');
-  for (const row of rows) update.run(isMemoryNoiseSummary(row.summary) ? 1 : 0, row.rowid);
+  const noiseIds: string[] = [];
+  for (const row of rows) {
+    const isNoise = isMemoryNoiseSummary(row.summary);
+    update.run(isNoise ? 1 : 0, row.rowid);
+    if (isNoise) noiseIds.push(row.id);
+  }
+  // The replication reader excludes noise. Drop newly classified noise from
+  // its pending queue too, including rows the older purge cursor has passed.
+  removeProjectionIdsFromReplicationState(database, noiseIds);
   internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, String(rows[rows.length - 1]!.rowid));
   const done = rows.length < safeLimit;
   if (done) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
@@ -1150,7 +1203,9 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
     | { id: string; source_event_ids_json: string; created_at: number; projection_id: string | null; state: string }
     | undefined;
   const mergedSourceIds = mergeSourceIds(parseJson<string[]>(prior?.source_event_ids_json, []), sourceEventIds);
-  const state = input.state ?? (prior?.state as ObservationState | undefined) ?? 'active';
+  const state = (input.state === 'candidate' && (prior?.state === 'active' || prior?.state === 'promoted'))
+    ? (prior.state as ObservationState)
+    : (input.state ?? (prior?.state as ObservationState | undefined) ?? 'active');
   database.prepare(`
     INSERT INTO context_observations (
       id, namespace_id, scope, class, origin, fingerprint, content_json, text_hash,
@@ -1162,7 +1217,11 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
       content_json = excluded.content_json,
       source_event_ids_json = excluded.source_event_ids_json,
       projection_id = COALESCE(excluded.projection_id, context_observations.projection_id),
-      state = excluded.state,
+      state = CASE
+        WHEN excluded.state = 'candidate' AND context_observations.state IN ('active', 'promoted')
+          THEN context_observations.state
+        ELSE excluded.state
+      END,
       confidence = excluded.confidence,
       updated_at = excluded.updated_at
   `).run(
@@ -1813,7 +1872,10 @@ export function resetContextStoreForTests(): void {
   archiveBackfillTimer = null;
   archiveBackfillScheduledForPath = null;
   resetArchiveBackfillSchedulingForTests();
-  if (db) db.close();
+  if (db) {
+    turnUsageSyncBackfillState.delete(db);
+    db.close();
+  }
   db = null;
   currentDbPath = null;
   stagedReconciledForPath = null;
@@ -2480,16 +2542,50 @@ function readTurnUsageSyncRecordForDb(database: DatabaseSyncInstance, rowid: num
   };
 }
 
+interface TurnUsageSyncBackfillState {
+  complete: boolean;
+  maxUsageId: number;
+  dataVersion: number;
+}
+
+// Per-connection steady-state cache for usage-sync backfill. Keyed on the
+// live DatabaseSync instance so closing/reopening automatically resets it, and
+// fenced by `PRAGMA data_version` so external-connection writes invalidate it.
+const turnUsageSyncBackfillState = new WeakMap<DatabaseSyncInstance, TurnUsageSyncBackfillState>();
+
+function readDbDataVersion(database: DatabaseSyncInstance): number {
+  return Number((database.prepare('PRAGMA data_version').get() as { data_version: number | bigint }).data_version);
+}
+
 export function backfillTurnUsageSyncMetadata(limit = 500): { backfilled: number } {
   const database = ensureDb();
   const newestUsage = database.prepare('SELECT id FROM context_turn_usage ORDER BY id DESC LIMIT 1').get() as { id: number } | undefined;
-  if (!newestUsage) return { backfilled: 0 };
-  const existingSync = database.prepare('SELECT turn_usage_rowid FROM context_turn_usage_sync WHERE turn_usage_rowid = ?').get(newestUsage.id);
-  if (existingSync) {
-    const uCount = (database.prepare('SELECT COUNT(*) as c FROM context_turn_usage').get() as { c: number }).c;
-    const sCount = (database.prepare('SELECT COUNT(*) as c FROM context_turn_usage_sync').get() as { c: number }).c;
-    if (uCount === sCount) return { backfilled: 0 };
+  const currentDataVersion = readDbDataVersion(database);
+  if (!newestUsage) {
+    turnUsageSyncBackfillState.set(database, {
+      complete: true,
+      maxUsageId: 0,
+      dataVersion: currentDataVersion,
+    });
+    return { backfilled: 0 };
   }
+  const cached = turnUsageSyncBackfillState.get(database);
+  const existingSync = database.prepare('SELECT turn_usage_rowid FROM context_turn_usage_sync WHERE turn_usage_rowid = ?').get(newestUsage.id);
+  if (existingSync && cached?.complete && cached.dataVersion === currentDataVersion) {
+    if (newestUsage.id !== cached.maxUsageId) {
+      turnUsageSyncBackfillState.set(database, {
+        complete: true,
+        maxUsageId: newestUsage.id,
+        dataVersion: currentDataVersion,
+      });
+    }
+    return { backfilled: 0 };
+  }
+  // Cold start, PRAGMA data_version change, or missing newest sync: clear any stale
+  // complete mark and directly probe for actual missing usage rows (never rely on
+  // COUNT(*) equality, which can be masked by orphan sync rows when foreign_keys=OFF).
+  turnUsageSyncBackfillState.delete(database);
+  const boundedLimit = Math.max(1, Math.min(5000, Math.trunc(limit)));
   const rows = database.prepare(`
     SELECT u.id
     FROM context_turn_usage u
@@ -2500,7 +2596,15 @@ export function backfillTurnUsageSyncMetadata(limit = 500): { backfilled: number
     -- backlog fills in behind it (was ASC → recent data starved for hours).
     ORDER BY u.id DESC
     LIMIT ?
-  `).all(Math.max(1, Math.min(5000, Math.trunc(limit)))) as Array<{ id: number }>;
+  `).all(boundedLimit) as Array<{ id: number }>;
+  if (rows.length === 0) {
+    turnUsageSyncBackfillState.set(database, {
+      complete: true,
+      maxUsageId: newestUsage.id,
+      dataVersion: currentDataVersion,
+    });
+    return { backfilled: 0 };
+  }
   let backfilled = 0;
   database.exec('BEGIN IMMEDIATE');
   try {
@@ -2511,7 +2615,12 @@ export function backfillTurnUsageSyncMetadata(limit = 500): { backfilled: number
     }
     database.exec('COMMIT');
   } catch (error) {
-    database.exec('ROLLBACK');
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // ignore rollback failure
+    }
+    turnUsageSyncBackfillState.delete(database);
     throw error;
   }
   return { backfilled };
@@ -2714,8 +2823,10 @@ export function recordTurnUsage(input: TurnUsageRecord): void {
   if (inputTokens === 0 && cacheTokens === 0 && outputTokens === 0 && input.costUsd == null) {
     return;
   }
+  let database: DatabaseSyncInstance | null = null;
+  let inTransaction = false;
   try {
-    const database = ensureDb();
+    database = ensureDb();
     const createdAt = input.createdAt ?? Date.now();
     const costUsdMicros = normalizeCostUsdMicros(input.costUsd ?? null);
     const sessionKind = input.sessionKind ?? 'main';
@@ -2728,6 +2839,8 @@ export function recordTurnUsage(input: TurnUsageRecord): void {
     // change). A pure replay (identical values on restart) yields the same
     // payload hash and is therefore a no-op / idempotent. Rows without an
     // event_id don't match the partial unique index, so they always insert.
+    database.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
     database.prepare(`
       INSERT INTO context_turn_usage (
         created_at, session_name, agent_type, model,
@@ -2776,10 +2889,22 @@ export function recordTurnUsage(input: TurnUsageRecord): void {
       ).get(input.sessionName) as { id: number } | undefined;
       rowid = latest?.id ?? null;
     }
-    if (rowid != null) {
-      ensureTurnUsageSyncMetadataForDb(database, rowid);
+    if (rowid == null || !ensureTurnUsageSyncMetadataForDb(database, rowid)) {
+      throw new Error('Failed to persist turn usage sync metadata atomically');
     }
+    database.exec('COMMIT');
+    inTransaction = false;
   } catch (err) {
+    if (database && inTransaction) {
+      try {
+        database.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+    }
+    if (database) {
+      turnUsageSyncBackfillState.delete(database);
+    }
     // Never break the timeline emitter — log + counter only.
     incrementCounter('mem.turn_usage.record_failed', {});
     warnOncePerHour('mem.turn_usage.record_failed', {
@@ -3730,6 +3855,24 @@ export function claimContextJob(jobId: string, now = Date.now()): boolean {
 }
 
 /**
+ * Atomically return a running job claimed by this coordinator back to `pending`
+ * (for example, when memory was disabled mid-materialization and is later
+ * re-enabled). Never touches completed/failed rows.
+ */
+export function releaseClaimedContextJob(jobId: string, now = Date.now()): boolean {
+  clearPanelReadCache();
+  const database = ensureDb();
+  const result = database.prepare(`
+    UPDATE context_jobs
+    SET status = 'pending',
+        updated_at = ?,
+        error = NULL
+    WHERE id = ? AND status = 'running'
+  `).run(now, jobId) as { changes?: number };
+  return (result.changes ?? 0) === 1;
+}
+
+/**
  * Transaction-free body of {@link updateContextJob}: updates a context job row
  * directly on `database` with NO ensureDb. This function does not itself open a
  * transaction (the public wrapper did not either).
@@ -3778,8 +3921,11 @@ export function countConsecutiveFailedJobs(target: ContextTargetRef): number {
  * Called before committing a successful SDK compression to remove the
  * placeholder local-fallback summary from prior failed attempts.
  */
-export function deleteTentativeProjections(namespace: ContextNamespace, projectionClass: ProcessedContextClass): number {
-  const database = ensureDb();
+function deleteTentativeProjectionsForDb(
+  database: DatabaseSyncInstance,
+  namespace: ContextNamespace,
+  projectionClass: ProcessedContextClass,
+): number {
   const namespaceKey = serializeContextNamespace(namespace);
   // Scan matching rows and delete those with content.tentative === true
   const rows = database.prepare(
@@ -3794,6 +3940,10 @@ export function deleteTentativeProjections(namespace: ContextNamespace, projecti
     }
   }
   return deleted;
+}
+
+export function deleteTentativeProjections(namespace: ContextNamespace, projectionClass: ProcessedContextClass): number {
+  return deleteTentativeProjectionsForDb(ensureDb(), namespace, projectionClass);
 }
 
 /**
@@ -3829,6 +3979,15 @@ export function writeProcessedProjectionForDb(
   if (input.id) {
     const prior = database.prepare('SELECT source_event_ids_json, created_at FROM context_processed_local WHERE id = ?')
       .get(input.id) as { source_event_ids_json: string; created_at: number } | undefined;
+    const candidateFingerprint = input.preserveSummaryFingerprint ? projectionFingerprint(summaryForDb) : null;
+    const fingerprintConflict = candidateFingerprint
+      ? Boolean(
+          database.prepare(
+            'SELECT 1 FROM context_processed_local WHERE namespace_key = ? AND class = ? AND summary_fingerprint = ? AND id <> ? LIMIT 1',
+          ).get(namespaceKey, input.class, candidateFingerprint, input.id),
+        )
+      : false;
+    const summaryFingerprintForDb = candidateFingerprint && !fingerprintConflict ? candidateFingerprint : null;
     const sourceEventIds = mergeSourceIds(parseJson<string[]>(prior?.source_event_ids_json, []), input.sourceEventIds);
     const projection: ProcessedContextProjection = {
       id: input.id,
@@ -3846,7 +4005,7 @@ export function writeProcessedProjectionForDb(
       INSERT INTO context_processed_local (
         id, namespace_key, scope, enterprise_id, workspace_id, user_id, project_id,
         class, source_event_ids_json, summary, content_json, content_hash, origin, created_at, updated_at, summary_fingerprint, is_noise
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         namespace_key = excluded.namespace_key,
         scope = excluded.scope,
@@ -3862,7 +4021,7 @@ export function writeProcessedProjectionForDb(
         origin = excluded.origin,
         updated_at = excluded.updated_at,
         is_noise = excluded.is_noise,
-        summary_fingerprint = NULL
+        summary_fingerprint = excluded.summary_fingerprint
     `).run(
       projection.id,
       namespaceKey,
@@ -3875,6 +4034,7 @@ export function writeProcessedProjectionForDb(
       originForDb,
       projection.createdAt,
       projection.updatedAt,
+      summaryFingerprintForDb,
       isMemoryNoiseSummary(projection.summary) ? 1 : 0,
     );
     syncProjectionSourcesForDb(database, projection.id, projection.sourceEventIds);
@@ -4015,7 +4175,9 @@ export function writeProcessedProjection(input: WriteProcessedProjectionInput): 
   throw lastBusyError instanceof Error ? lastBusyError : new Error(String(lastBusyError));
 }
 
-export type WriteProcessedProjectionInput = Omit<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'> & Partial<Pick<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>>;
+export type WriteProcessedProjectionInput = Omit<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>
+  & Partial<Pick<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>>
+  & { preserveSummaryFingerprint?: boolean };
 
 export interface MaterializationCommitInput {
   archiveEvents: LocalContextEvent[];
@@ -4042,6 +4204,47 @@ export interface MaterializationCommitResult {
   durableProjection?: ProcessedContextProjection;
 }
 
+export interface MaterializationAbandonInput {
+  deleteTentativeNamespace?: ContextNamespace;
+  archiveEvents: LocalContextEvent[];
+  archivedAt: number;
+  deleteStagedEventIds: string[];
+  completeJobId: string;
+  completedAt: number;
+  completionError?: string;
+  clearDirty: ContextTargetRef;
+}
+
+export interface MaterializationAbandonResult {
+  abandoned: boolean;
+  paused?: boolean;
+}
+
+function runImmediateWithBusyRetry<T>(
+  database: DatabaseSyncInstance,
+  source: string,
+  fn: () => T,
+): T {
+  let lastBusyError: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      database.exec('BEGIN IMMEDIATE');
+      const result = fn();
+      database.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { database.exec('ROLLBACK'); } catch { /* ignore */ }
+      if (!isSqliteBusy(error)) throw error;
+      lastBusyError = error;
+      if (attempt === 2) break;
+      sleepSync(25 * (attempt + 1));
+    }
+  }
+  incrementCounter('mem.write.retry_exhausted', { source });
+  warnOncePerHour(`${source}.sqlite_busy`, { error: lastBusyError instanceof Error ? lastBusyError.message : String(lastBusyError) });
+  throw lastBusyError instanceof Error ? lastBusyError : new Error(String(lastBusyError));
+}
+
 /** Run the post-SDK materialization commit bundle as ONE atomic transaction:
  *  archive events + write summary projection (+ optional durable) + set
  *  replication state + delete staged events + complete job + clear dirty. A
@@ -4051,39 +4254,50 @@ export interface MaterializationCommitResult {
 export function commitMaterialization(input: MaterializationCommitInput): MaterializationCommitResult {
   assertMemoryDaemonEnabled();
   const database = ensureDb();
-  let lastBusyError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      database.exec('BEGIN IMMEDIATE');
-      archiveEventsForMaterializationForDb(database, input.archiveEvents, input.archivedAt);
-      const summary = writeProcessedProjectionForDb(database, input.summaryProjection);
-      const durable = input.durableProjection ? writeProcessedProjectionForDb(database, input.durableProjection) : undefined;
-      const pendingProjectionIds = Array.from(new Set([
-        ...input.replication.priorPendingProjectionIds,
-        summary.id,
-        ...(durable ? [durable.id] : []),
-      ]));
-      setReplicationStateForDb(database, input.replication.namespace, {
-        pendingProjectionIds,
-        lastReplicatedAt: input.replication.lastReplicatedAt,
-        lastError: input.replication.lastError,
-      });
-      deleteStagedEventsByIdsForDb(database, input.deleteStagedEventIds);
-      updateContextJobForDb(database, input.completeJobId, 'completed', { now: input.completedAt });
-      clearDirtyTargetForDb(database, input.clearDirty);
-      database.exec('COMMIT');
-      return { summaryProjection: summary, durableProjection: durable };
-    } catch (error) {
-      try { database.exec('ROLLBACK'); } catch { /* ignore */ }
-      if (!isSqliteBusy(error)) throw error;
-      lastBusyError = error;
-      if (attempt === 2) break;
-      sleepSync(25 * (attempt + 1));
+  return runImmediateWithBusyRetry(database, 'commitMaterialization', () => {
+    archiveEventsForMaterializationForDb(database, input.archiveEvents, input.archivedAt);
+    const summary = writeProcessedProjectionForDb(database, input.summaryProjection);
+    const durable = input.durableProjection ? writeProcessedProjectionForDb(database, input.durableProjection) : undefined;
+    const pendingProjectionIds = Array.from(new Set([
+      ...input.replication.priorPendingProjectionIds,
+      summary.id,
+      ...(durable ? [durable.id] : []),
+    ]));
+    setReplicationStateForDb(database, input.replication.namespace, {
+      pendingProjectionIds,
+      lastReplicatedAt: input.replication.lastReplicatedAt,
+      lastError: input.replication.lastError,
+    });
+    deleteStagedEventsByIdsForDb(database, input.deleteStagedEventIds);
+    updateContextJobForDb(database, input.completeJobId, 'completed', { now: input.completedAt });
+    clearDirtyTargetForDb(database, input.clearDirty);
+    return { summaryProjection: summary, durableProjection: durable };
+  });
+}
+
+/**
+ * Atomically abandon a filtered/exhausted materialization batch in ONE
+ * transaction. When daemon memory is disabled before execution, returns
+ * `{ abandoned: false, paused: true }` without deleting staged events or
+ * mutating job/dirty state so the batch can resume cleanly once re-enabled.
+ */
+export function abandonMaterializationBatch(input: MaterializationAbandonInput): MaterializationAbandonResult {
+  if (!isMemoryDaemonEnabled()) return { abandoned: false, paused: true };
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'abandonMaterializationBatch', () => {
+    if (!isMemoryDaemonEnabled()) return { abandoned: false, paused: true };
+    if (input.deleteTentativeNamespace) {
+      deleteTentativeProjectionsForDb(database, input.deleteTentativeNamespace, 'recent_summary');
     }
-  }
-  incrementCounter('mem.write.retry_exhausted', { source: 'commitMaterialization' });
-  warnOncePerHour('commitMaterialization.sqlite_busy', { error: lastBusyError instanceof Error ? lastBusyError.message : String(lastBusyError) });
-  throw lastBusyError instanceof Error ? lastBusyError : new Error(String(lastBusyError));
+    archiveEventsForMaterializationForDb(database, input.archiveEvents, input.archivedAt);
+    deleteStagedEventsByIdsForDb(database, input.deleteStagedEventIds);
+    updateContextJobForDb(database, input.completeJobId, 'completed', {
+      now: input.completedAt,
+      ...(input.completionError ? { error: input.completionError } : {}),
+    });
+    clearDirtyTargetForDb(database, input.clearDirty);
+    return { abandoned: true };
+  });
 }
 
 export function ensureContextNamespace(input: CanonicalNamespaceInput | ContextNamespace, now = Date.now()): ContextNamespaceRow {
@@ -4130,15 +4344,25 @@ export function writeContextObservation(input: ContextObservationInput): Context
   }
 }
 
-export function listContextObservations(filters: {
+export interface ContextObservationQueryFilters {
   namespaceId?: string;
   namespaceIds?: readonly string[];
   scope?: MemoryScope;
   class?: ObservationClass;
   state?: ObservationState | readonly ObservationState[];
   projectionId?: string;
+  withoutProjection?: boolean;
+  after?: number;
+  before?: number;
+  query?: string;
   limit?: number;
-} = {}): ContextObservationRow[] {
+  offset?: number;
+}
+
+function buildObservationQueryWhere(
+  database: DatabaseSyncInstance,
+  filters: ContextObservationQueryFilters,
+): { empty: true } | { empty: false; where: string; params: Array<string | number>; jsTextFilter?: string } {
   const namespaceIds = filters.namespaceIds === undefined
     ? undefined
     : [...new Set(filters.namespaceIds.filter((id) => typeof id === 'string' && id.length > 0))];
@@ -4147,14 +4371,14 @@ export function listContextObservations(filters: {
     : typeof filters.state === 'string'
       ? [filters.state]
       : [...new Set(filters.state)];
-  const limit = filters.limit === undefined
-    ? undefined
-    : Number.isFinite(filters.limit)
-      ? Math.max(0, Math.min(10_000, Math.floor(filters.limit)))
-      : 0;
-  if (namespaceIds?.length === 0 || states?.length === 0 || limit === 0) return [];
+  if (
+    namespaceIds?.length === 0
+    || states?.length === 0
+    || (filters.withoutProjection && filters.projectionId)
+  ) {
+    return { empty: true };
+  }
 
-  const database = ensureDb();
   const conditions: string[] = [];
   const params: Array<string | number> = [];
   if (filters.namespaceId) {
@@ -4180,18 +4404,175 @@ export function listContextObservations(filters: {
   if (filters.projectionId) {
     conditions.push('projection_id = ?');
     params.push(filters.projectionId);
+  } else if (filters.withoutProjection) {
+    conditions.push("COALESCE(projection_id, '') = ''");
+  }
+  if (typeof filters.after === 'number' && Number.isFinite(filters.after)) {
+    conditions.push('created_at >= ?');
+    params.push(filters.after);
+  }
+  if (typeof filters.before === 'number' && Number.isFinite(filters.before)) {
+    conditions.push('created_at <= ?');
+    params.push(filters.before);
+  }
+  const trimmedQuery = filters.query?.trim();
+  let jsTextFilter: string | undefined;
+  if (trimmedQuery) {
+    if (typeof database.function === 'function') {
+      conditions.push('imcodes_obs_matches_query(class, content_json, source_event_ids_json, ?) = 1');
+      params.push(trimmedQuery);
+    } else {
+      jsTextFilter = trimmedQuery;
+    }
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const limitSql = limit === undefined ? '' : 'LIMIT ?';
-  if (limit !== undefined) params.push(limit);
-  const rows = database.prepare(`
-    SELECT *
-      FROM context_observations
-      ${where}
-     ORDER BY updated_at DESC, id ASC
-     ${limitSql}
-  `).all(...params) as Array<Record<string, unknown>>;
-  return rows.map(observationRowFromDb);
+  return { empty: false, where, params, jsTextFilter };
+}
+
+function observationMatchesJsTextFilter(row: ContextObservationRow, query: string): boolean {
+  const haystack = observationSearchHaystack({
+    observationClass: row.class,
+    content: row.content,
+    sourceEventIds: row.sourceEventIds,
+  });
+  return memoryTextMatchesQuery(haystack, query);
+}
+
+export function listContextObservations(filters: ContextObservationQueryFilters = {}): ContextObservationRow[] {
+  const limit = filters.limit === undefined
+    ? undefined
+    : Number.isFinite(filters.limit)
+      ? Math.max(0, Math.floor(filters.limit))
+      : 0;
+  if (limit === 0) return [];
+  const offset = filters.offset !== undefined && Number.isFinite(filters.offset)
+    ? Math.max(0, Math.floor(filters.offset))
+    : 0;
+
+  const database = ensureDb();
+  const built = buildObservationQueryWhere(database, filters);
+  if (built.empty) return [];
+
+  if (!built.jsTextFilter) {
+    const queryParams = [...built.params];
+    let paginationSql = '';
+    if (limit !== undefined) {
+      paginationSql = offset > 0 ? 'LIMIT ? OFFSET ?' : 'LIMIT ?';
+      queryParams.push(limit);
+      if (offset > 0) queryParams.push(offset);
+    } else if (offset > 0) {
+      paginationSql = 'LIMIT -1 OFFSET ?';
+      queryParams.push(offset);
+    }
+    const rows = database.prepare(`
+      SELECT *
+        FROM context_observations
+        ${built.where}
+       ORDER BY updated_at DESC, id ASC
+       ${paginationSql}
+    `).all(...queryParams) as Array<Record<string, unknown>>;
+    return rows.map(observationRowFromDb);
+  }
+
+  // Fallback for runtimes without DatabaseSync.prototype.function(): scan in keyset batches.
+  const matched: ContextObservationRow[] = [];
+  let cursorUpdatedAt: number | undefined;
+  let cursorId: string | undefined;
+  let skipped = 0;
+  const batchSize = 256;
+  for (;;) {
+    const batchConditions = built.where ? [built.where.slice('WHERE '.length)] : [];
+    const batchParams = [...built.params];
+    if (cursorUpdatedAt !== undefined && cursorId !== undefined) {
+      batchConditions.push('(updated_at < ? OR (updated_at = ? AND id > ?))');
+      batchParams.push(cursorUpdatedAt, cursorUpdatedAt, cursorId);
+    }
+    const batchWhere = batchConditions.length > 0 ? `WHERE ${batchConditions.join(' AND ')}` : '';
+    const batch = database.prepare(`
+      SELECT *
+        FROM context_observations
+        ${batchWhere}
+       ORDER BY updated_at DESC, id ASC
+       LIMIT ?
+    `).all(...batchParams, batchSize) as Array<Record<string, unknown>>;
+    if (batch.length === 0) break;
+    for (const raw of batch) {
+      const obs = observationRowFromDb(raw);
+      if (observationMatchesJsTextFilter(obs, built.jsTextFilter)) {
+        if (skipped < offset) {
+          skipped++;
+        } else {
+          matched.push(obs);
+          if (limit !== undefined && matched.length >= limit) return matched;
+        }
+      }
+    }
+    const last = batch[batch.length - 1]!;
+    cursorUpdatedAt = Number(last.updated_at);
+    cursorId = String(last.id);
+    if (batch.length < batchSize) break;
+  }
+  return matched;
+}
+
+export function countContextObservationsByNamespace(
+  filters: Omit<ContextObservationQueryFilters, 'limit' | 'offset'> = {},
+): { total: number; countsByNamespace: Map<string, number> } {
+  const countsByNamespace = new Map<string, number>();
+  const database = ensureDb();
+  const built = buildObservationQueryWhere(database, filters);
+  if (built.empty) return { total: 0, countsByNamespace };
+
+  if (!built.jsTextFilter) {
+    const rows = database.prepare(`
+      SELECT namespace_id, COUNT(*) AS count
+        FROM context_observations
+        ${built.where}
+       GROUP BY namespace_id
+    `).all(...built.params) as Array<{ namespace_id: string; count: number }>;
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count) || 0;
+      if (count <= 0) continue;
+      countsByNamespace.set(String(row.namespace_id), count);
+      total += count;
+    }
+    return { total, countsByNamespace };
+  }
+
+  let total = 0;
+  let cursorUpdatedAt: number | undefined;
+  let cursorId: string | undefined;
+  const batchSize = 256;
+  for (;;) {
+    const batchConditions = built.where ? [built.where.slice('WHERE '.length)] : [];
+    const batchParams = [...built.params];
+    if (cursorUpdatedAt !== undefined && cursorId !== undefined) {
+      batchConditions.push('(updated_at < ? OR (updated_at = ? AND id > ?))');
+      batchParams.push(cursorUpdatedAt, cursorUpdatedAt, cursorId);
+    }
+    const batchWhere = batchConditions.length > 0 ? `WHERE ${batchConditions.join(' AND ')}` : '';
+    const batch = database.prepare(`
+      SELECT *
+        FROM context_observations
+        ${batchWhere}
+       ORDER BY updated_at DESC, id ASC
+       LIMIT ?
+    `).all(...batchParams, batchSize) as Array<Record<string, unknown>>;
+    if (batch.length === 0) break;
+    for (const raw of batch) {
+      const obs = observationRowFromDb(raw);
+      if (observationMatchesJsTextFilter(obs, built.jsTextFilter)) {
+        countsByNamespace.set(obs.namespaceId, (countsByNamespace.get(obs.namespaceId) ?? 0) + 1);
+        total++;
+      }
+    }
+    const last = batch[batch.length - 1]!;
+    cursorUpdatedAt = Number(last.updated_at);
+    cursorId = String(last.id);
+    if (batch.length < batchSize) break;
+  }
+  return { total, countsByNamespace };
 }
 
 export function listStartupContextObservations(namespaceIds: readonly string[], limit: number): ContextObservationRow[] {
@@ -4450,6 +4831,148 @@ export function updateProcessedProjectionSummary(input: {
     try { database.exec('ROLLBACK'); } catch { /* ignore */ }
     throw error;
   }
+}
+
+const PURGEABLE_SHARED_SCOPES_SQL = "('project_shared', 'workspace_shared', 'org_shared')";
+
+function deleteObservationsByIdsForDb(database: DatabaseSyncInstance, observationIds: readonly string[]): number {
+  const uniqueIds = Array.from(new Set(observationIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  database.prepare(`DELETE FROM observation_promotion_audit WHERE observation_id IN (${placeholders})`).run(...uniqueIds);
+  const deleted = database.prepare(`DELETE FROM context_observations WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
+  return deleted.changes ?? 0;
+}
+
+export function retireProcessedProjectionsByIds(projectionIds: readonly string[]): number {
+  const uniqueIds = Array.from(new Set(projectionIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  clearPanelReadCache();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'retireProcessedProjectionsByIds', () => {
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const obsRows = database
+      .prepare(`SELECT id FROM context_observations WHERE projection_id IN (${placeholders})`)
+      .all(...uniqueIds) as Array<{ id: string }>;
+    deleteObservationsByIdsForDb(database, obsRows.map((row) => row.id));
+    const deleted = database.prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
+    removeProjectionIdsFromReplicationState(database, uniqueIds);
+    return deleted.changes ?? 0;
+  });
+}
+
+export interface PurgeSharedMemoryByScopeInput {
+  scope?: string | null;
+  enterpriseId?: string | null;
+  workspaceId?: string | null;
+  projectId?: string | null;
+  actorUserId?: string | null;
+}
+
+export interface PurgeSharedMemoryByScopeResult {
+  deletedProjections: number;
+  deletedObservations: number;
+}
+
+function normalizePurgeFilterValue(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Purge cached shared processed projections and shared observations matching a
+ * scope/container/actor ACL invalidation filter. Never deletes owner-private
+ * (`personal` or `user_private`) rows or non-matching workspaces/projects/users.
+ */
+export function purgeSharedMemoryByScope(input: PurgeSharedMemoryByScopeInput): PurgeSharedMemoryByScopeResult {
+  const scope = normalizePurgeFilterValue(input.scope);
+  const enterpriseId = normalizePurgeFilterValue(input.enterpriseId);
+  const hasWorkspaceId = Object.prototype.hasOwnProperty.call(input, 'workspaceId') && input.workspaceId !== undefined;
+  const workspaceId = hasWorkspaceId ? normalizePurgeFilterValue(input.workspaceId) : undefined;
+  const projectId = normalizePurgeFilterValue(input.projectId);
+  const actorUserId = normalizePurgeFilterValue(input.actorUserId);
+
+  // Fail closed against wiping personal/user_private or empty wildcard calls.
+  if (scope && scope !== 'project_shared' && scope !== 'workspace_shared' && scope !== 'org_shared') {
+    return { deletedProjections: 0, deletedObservations: 0 };
+  }
+  if (!scope && !enterpriseId && !hasWorkspaceId && !projectId && !actorUserId) {
+    return { deletedProjections: 0, deletedObservations: 0 };
+  }
+
+  clearPanelReadCache();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'purgeSharedMemoryByScope', () => {
+    const projClauses = [`scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`];
+    const projParams: string[] = [];
+    if (scope) { projClauses.push('scope = ?'); projParams.push(scope); }
+    if (enterpriseId) { projClauses.push('enterprise_id = ?'); projParams.push(enterpriseId); }
+    if (hasWorkspaceId) {
+      if (workspaceId === null) {
+        projClauses.push('workspace_id IS NULL');
+      } else if (workspaceId) {
+        projClauses.push('workspace_id = ?');
+        projParams.push(workspaceId);
+      }
+    }
+    if (projectId) { projClauses.push('project_id = ?'); projParams.push(projectId); }
+    if (actorUserId) { projClauses.push('user_id = ?'); projParams.push(actorUserId); }
+
+    const projRows = database
+      .prepare(`SELECT id FROM context_processed_local WHERE ${projClauses.join(' AND ')}`)
+      .all(...projParams) as Array<{ id: string }>;
+    const projIds = projRows.map((row) => row.id);
+
+    const obsClauses = [
+      `o.scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`,
+      `ns.scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`,
+    ];
+    const obsParams: string[] = [];
+    if (scope) { obsClauses.push('o.scope = ?'); obsParams.push(scope); }
+    if (enterpriseId) { obsClauses.push('ns.org_id = ?'); obsParams.push(enterpriseId); }
+    if (hasWorkspaceId) {
+      if (workspaceId === null) {
+        obsClauses.push('ns.workspace_id IS NULL');
+      } else if (workspaceId) {
+        obsClauses.push('ns.workspace_id = ?');
+        obsParams.push(workspaceId);
+      }
+    }
+    if (projectId) { obsClauses.push('ns.project_id = ?'); obsParams.push(projectId); }
+    if (actorUserId) { obsClauses.push('ns.user_id = ?'); obsParams.push(actorUserId); }
+
+    const matchedObsRows = database
+      .prepare(`
+        SELECT o.id
+        FROM context_observations o
+        JOIN context_namespaces ns ON ns.id = o.namespace_id
+        WHERE ${obsClauses.join(' AND ')}
+      `)
+      .all(...obsParams) as Array<{ id: string }>;
+    const linkedObsRows = projIds.length > 0
+      ? (database
+          .prepare(`SELECT id FROM context_observations WHERE scope IN ${PURGEABLE_SHARED_SCOPES_SQL} AND projection_id IN (${projIds.map(() => '?').join(', ')})`)
+          .all(...projIds) as Array<{ id: string }>)
+      : [];
+
+    const deletedObservations = deleteObservationsByIdsForDb(database, [
+      ...matchedObsRows.map((row) => row.id),
+      ...linkedObsRows.map((row) => row.id),
+    ]);
+
+    let deletedProjections = 0;
+    if (projIds.length > 0) {
+      const placeholders = projIds.map(() => '?').join(', ');
+      const deleted = database
+        .prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`)
+        .run(...projIds) as { changes?: number };
+      deletedProjections = deleted.changes ?? 0;
+      removeProjectionIdsFromReplicationState(database, projIds);
+    }
+
+    return { deletedProjections, deletedObservations };
+  });
 }
 
 export function promoteContextObservation(input: {
@@ -5030,6 +5553,278 @@ export interface ProcessedProjectionStats {
   pendingJobCount: number;
 }
 
+function projectionFromPanelRow(row: Record<string, unknown>): ProcessedContextProjection {
+  return {
+    id: String(row.id),
+    namespace: parseNamespaceKey(String(row.namespace_key)),
+    class: String(row.class) as ProcessedContextClass,
+    origin: isMemoryOrigin(row.origin) ? row.origin : undefined,
+    sourceEventIds: parseJson<string[]>(row.source_event_ids_json, []),
+    summary: String(row.summary),
+    content: parseJson<Record<string, unknown>>(row.content_json, {}),
+    contentHash: typeof row.content_hash === 'string' && row.content_hash ? row.content_hash : undefined,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    hitCount: typeof row.hit_count === 'number' ? row.hit_count : 0,
+    lastUsedAt: typeof row.last_used_at === 'number' ? row.last_used_at : undefined,
+    status: typeof row.status === 'string' ? row.status as ProcessedContextProjectionStatus : 'active',
+  };
+}
+
+export interface ProcessedProjectionNamespaceFilter {
+  scope?: ContextScope | MemoryScope;
+  enterpriseId?: string;
+  workspaceId?: string;
+  userId?: string;
+  projectId?: string;
+  includeLegacyPersonalOwner?: boolean;
+  exactEmptyFields?: boolean;
+}
+
+export interface ProcessedProjectionSearchFilters {
+  namespaceFilters: readonly ProcessedProjectionNamespaceFilter[];
+  rowUserId?: string;
+  rowIncludeLegacyPersonalOwner?: boolean;
+  projectionClass?: ProcessedContextClass;
+  includeArchived?: boolean;
+  after?: number;
+  before?: number;
+  query?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function appendExactEmptyFieldFilterSql(
+  conditions: string[],
+  params: (string | number)[],
+  column: string,
+  value: string | undefined,
+): void {
+  if (hasFilterValue(value)) {
+    conditions.push(`${column} = ?`);
+    params.push(value);
+  } else {
+    conditions.push(`(${column} IS NULL OR TRIM(${column}) = '')`);
+  }
+}
+
+function appendProcessedNamespaceGroupSql(
+  conditions: string[],
+  params: (string | number)[],
+  namespaceFilters: readonly ProcessedProjectionNamespaceFilter[],
+): boolean {
+  if (namespaceFilters.length === 0) return false;
+  const branches: string[] = [];
+  for (const filter of namespaceFilters) {
+    const branchConds: string[] = [];
+    if (filter.exactEmptyFields) {
+      if (filter.projectId === undefined) {
+        branchConds.push('1 = 0');
+      } else {
+        if (hasFilterValue(filter.scope)) {
+          branchConds.push('scope = ?');
+          params.push(filter.scope);
+        }
+        appendExactEmptyFieldFilterSql(branchConds, params, 'enterprise_id', filter.enterpriseId);
+        appendExactEmptyFieldFilterSql(branchConds, params, 'workspace_id', filter.workspaceId);
+        appendExactEmptyFieldFilterSql(branchConds, params, 'project_id', filter.projectId);
+        if (hasFilterValue(filter.userId)) {
+          if (filter.includeLegacyPersonalOwner && filter.scope === 'personal') {
+            branchConds.push("(user_id = ? OR user_id IS NULL OR TRIM(user_id) = '' OR user_id = ?)");
+            params.push(filter.userId, LEGACY_DAEMON_LOCAL_USER_ID);
+          } else {
+            branchConds.push('user_id = ?');
+            params.push(filter.userId);
+          }
+        } else if (filter.includeLegacyPersonalOwner && filter.scope === 'personal') {
+          branchConds.push("(user_id IS NULL OR TRIM(user_id) = '' OR user_id = ?)");
+          params.push(LEGACY_DAEMON_LOCAL_USER_ID);
+        } else {
+          branchConds.push("(user_id IS NULL OR TRIM(user_id) = '')");
+        }
+      }
+    } else {
+      appendNamespaceFilterSql(branchConds, params, filter);
+    }
+    branches.push(branchConds.length > 0 ? `(${branchConds.join(' AND ')})` : '1 = 1');
+  }
+  conditions.push(`(${branches.join(' OR ')})`);
+  return true;
+}
+
+function buildProcessedSearchWhere(
+  database: DatabaseSyncInstance,
+  filters: ProcessedProjectionSearchFilters,
+): { empty: true } | { empty: false; where: string; params: Array<string | number>; jsTextFilter?: string } {
+  const conditions: string[] = [];
+  const params: Array<string | number> = [];
+  if (!filters.includeArchived) {
+    conditions.push("status = 'active'");
+  }
+  if (!appendProcessedNamespaceGroupSql(conditions, params, filters.namespaceFilters)) {
+    return { empty: true };
+  }
+  if (filters.rowUserId) {
+    if (filters.rowIncludeLegacyPersonalOwner) {
+      conditions.push("(user_id = ? OR (scope = 'personal' AND (user_id IS NULL OR TRIM(user_id) = '' OR user_id = ?)))");
+      params.push(filters.rowUserId, LEGACY_DAEMON_LOCAL_USER_ID);
+    } else {
+      conditions.push('user_id = ?');
+      params.push(filters.rowUserId);
+    }
+  }
+  if (filters.projectionClass) {
+    conditions.push('class = ?');
+    params.push(filters.projectionClass);
+  }
+  appendProcessedNoiseVisibilitySql(database, conditions, params);
+  if (typeof filters.after === 'number' && Number.isFinite(filters.after)) {
+    conditions.push('created_at >= ?');
+    params.push(filters.after);
+  }
+  if (typeof filters.before === 'number' && Number.isFinite(filters.before)) {
+    conditions.push('created_at <= ?');
+    params.push(filters.before);
+  }
+  const trimmedQuery = filters.query?.trim();
+  let jsTextFilter: string | undefined;
+  if (trimmedQuery) {
+    if (typeof database.function === 'function') {
+      conditions.push('imcodes_proj_matches_query(summary, content_json, class, source_event_ids_json, ?) = 1');
+      params.push(trimmedQuery);
+    } else {
+      jsTextFilter = trimmedQuery;
+    }
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  return { empty: false, where, params, jsTextFilter };
+}
+
+function projectionMatchesJsTextFilter(projection: ProcessedContextProjection, query: string): boolean {
+  const content = projectionSemanticContent(projection.content);
+  const contentRecord = content && typeof content === 'object' && !Array.isArray(content)
+    ? content as Record<string, unknown>
+    : undefined;
+  const haystack = [
+    projection.summary,
+    contentRecord ? JSON.stringify(contentRecord) : undefined,
+    projection.class,
+    ...projection.sourceEventIds,
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0).join(' ').toLowerCase();
+  return memoryTextMatchesQuery(haystack, query);
+}
+
+export function countProcessedProjectionsForSearch(
+  filters: Omit<ProcessedProjectionSearchFilters, 'limit' | 'offset'>,
+): {
+  total: number;
+  recentSummaryCount: number;
+  durableCandidateCount: number;
+  projectIds: Set<string>;
+} {
+  const projectIds = new Set<string>();
+  const database = ensureDb();
+  const built = buildProcessedSearchWhere(database, filters);
+  if (built.empty) {
+    return { total: 0, recentSummaryCount: 0, durableCandidateCount: 0, projectIds };
+  }
+
+  if (!built.jsTextFilter) {
+    const rows = database.prepare(`
+      SELECT COALESCE(project_id, '') AS project_id, class, COUNT(*) AS count
+        FROM context_processed_local
+        ${built.where}
+       GROUP BY COALESCE(project_id, ''), class
+    `).all(...built.params) as Array<{ project_id: string; class: string; count: number }>;
+    let total = 0;
+    let recentSummaryCount = 0;
+    let durableCandidateCount = 0;
+    for (const row of rows) {
+      const count = Number(row.count) || 0;
+      if (count <= 0) continue;
+      total += count;
+      if (row.class === 'recent_summary') recentSummaryCount += count;
+      if (row.class === 'durable_memory_candidate') durableCandidateCount += count;
+      projectIds.add(String(row.project_id ?? ''));
+    }
+    return { total, recentSummaryCount, durableCandidateCount, projectIds };
+  }
+
+  const rows = database.prepare(`
+    SELECT id, namespace_key, class, origin, source_event_ids_json,
+           summary, content_json, content_hash, created_at, updated_at, hit_count,
+           last_used_at, status
+      FROM context_processed_local
+      ${built.where}
+  `).all(...built.params) as Array<Record<string, unknown>>;
+  let total = 0;
+  let recentSummaryCount = 0;
+  let durableCandidateCount = 0;
+  for (const raw of rows) {
+    const projection = projectionFromPanelRow(raw);
+    if (!projectionMatchesJsTextFilter(projection, built.jsTextFilter)) continue;
+    total++;
+    if (projection.class === 'recent_summary') recentSummaryCount++;
+    if (projection.class === 'durable_memory_candidate') durableCandidateCount++;
+    projectIds.add(projection.namespace.projectId ?? '');
+  }
+  return { total, recentSummaryCount, durableCandidateCount, projectIds };
+}
+
+export function listProcessedProjectionsForSearch(
+  filters: ProcessedProjectionSearchFilters,
+): ProcessedContextProjection[] {
+  const limit = filters.limit === undefined
+    ? undefined
+    : Number.isFinite(filters.limit)
+      ? Math.max(0, Math.floor(filters.limit))
+      : 0;
+  if (limit === 0) return [];
+  const offset = filters.offset !== undefined && Number.isFinite(filters.offset)
+    ? Math.max(0, Math.floor(filters.offset))
+    : 0;
+
+  const database = ensureDb();
+  const built = buildProcessedSearchWhere(database, filters);
+  if (built.empty) return [];
+
+  if (!built.jsTextFilter) {
+    const queryParams = [...built.params];
+    let paginationSql = '';
+    if (limit !== undefined) {
+      paginationSql = offset > 0 ? 'LIMIT ? OFFSET ?' : 'LIMIT ?';
+      queryParams.push(limit);
+      if (offset > 0) queryParams.push(offset);
+    } else if (offset > 0) {
+      paginationSql = 'LIMIT -1 OFFSET ?';
+      queryParams.push(offset);
+    }
+    const rows = database.prepare(`
+      SELECT id, namespace_key, class, origin, source_event_ids_json,
+             summary, content_json, content_hash, created_at, updated_at, hit_count,
+             last_used_at, status
+        FROM context_processed_local
+        ${built.where}
+       ORDER BY CASE WHEN class = 'durable_memory_candidate' THEN 0 ELSE 1 END ASC, updated_at DESC
+       ${paginationSql}
+    `).all(...queryParams) as Array<Record<string, unknown>>;
+    return rows.map(projectionFromPanelRow);
+  }
+
+  const rows = database.prepare(`
+    SELECT id, namespace_key, class, origin, source_event_ids_json,
+           summary, content_json, content_hash, created_at, updated_at, hit_count,
+           last_used_at, status
+      FROM context_processed_local
+      ${built.where}
+     ORDER BY CASE WHEN class = 'durable_memory_candidate' THEN 0 ELSE 1 END ASC, updated_at DESC
+  `).all(...built.params) as Array<Record<string, unknown>>;
+  const matched = rows
+    .map(projectionFromPanelRow)
+    .filter((projection) => projectionMatchesJsTextFilter(projection, built.jsTextFilter!));
+  return limit === undefined ? matched.slice(offset) : matched.slice(offset, offset + limit);
+}
+
 export function queryProcessedProjections(filters: ProcessedProjectionQuery = {}): ProcessedContextProjection[] {
   const cached = panelCacheGet<ProcessedContextProjection[]>('records', filters);
   if (cached) return cached;
@@ -5079,24 +5874,7 @@ export function queryProcessedProjections(filters: ProcessedProjectionQuery = {}
   const rows = database.prepare(sql).all(...params, candidateLimit) as Array<Record<string, unknown>>;
 
   const filtered = rows
-    .map((row) => {
-      const namespace = parseNamespaceKey(String(row.namespace_key));
-      return {
-        id: String(row.id),
-        namespace,
-        class: String(row.class) as ProcessedContextClass,
-        origin: isMemoryOrigin(row.origin) ? row.origin : undefined,
-        sourceEventIds: parseJson<string[]>(row.source_event_ids_json, []),
-        summary: String(row.summary),
-        content: parseJson<Record<string, unknown>>(row.content_json, {}),
-        contentHash: typeof row.content_hash === 'string' && row.content_hash ? row.content_hash : undefined,
-        createdAt: Number(row.created_at),
-        updatedAt: Number(row.updated_at),
-        hitCount: typeof row.hit_count === 'number' ? row.hit_count : 0,
-        lastUsedAt: typeof row.last_used_at === 'number' ? row.last_used_at : undefined,
-        status: typeof row.status === 'string' ? row.status as ProcessedContextProjectionStatus : 'active',
-      } satisfies ProcessedContextProjection;
-    })
+    .map(projectionFromPanelRow)
     .filter((projection) => !normalizedQuery || memoryTextMatchesQuery(
       `${projection.summary}\n${JSON.stringify(projectionSemanticContent(projection.content))}`,
       normalizedQuery,
@@ -5379,10 +6157,18 @@ export function getLocalProcessedFreshness(namespace: ContextNamespace, now = Da
  */
 export function setReplicationStateForDb(database: DatabaseSyncInstance, namespace: ContextNamespace, state: Omit<ContextReplicationState, 'namespace'>): ContextReplicationState {
   const namespaceKey = serializeContextNamespace(namespace);
+  // A materialization or replication poll may have captured pending ids
+  // before the noise reclassification batch ran. Do not re-enqueue known
+  // noise on a stale state write; genuinely missing ids still report errors.
+  const noiseIds = new Set((database.prepare(`
+    SELECT id FROM context_processed_local
+    WHERE namespace_key = ? AND is_noise = 1
+      AND id IN (SELECT value FROM json_each(?))
+  `).all(namespaceKey, JSON.stringify(state.pendingProjectionIds)) as Array<{ id: string }>).map(row => row.id));
   const value: ContextReplicationState = {
     namespace,
     lastReplicatedAt: state.lastReplicatedAt,
-    pendingProjectionIds: state.pendingProjectionIds,
+    pendingProjectionIds: state.pendingProjectionIds.filter(id => !noiseIds.has(id)),
     lastError: state.lastError,
   };
   database.prepare(`
@@ -5456,37 +6242,70 @@ function mapJobRecord(row: Record<string, unknown>, namespace: ContextNamespace)
 }
 
 const RECENT_SUMMARY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DURABLE_CANDIDATE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+const STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 /**
  * Archive stale local memories:
  * - recent_summary older than 30 days with hit_count=0 → status='archived'
- * - durable_memory_candidate NEVER auto-archived
+ * - durable_memory_candidate older than 90 days with hit_count=0 → status='archived'
+ * - orphan context_observations with state='candidate' older than 30 days → state='archived'
  * - Age measured from last_used_at (falls back to updated_at if never used)
  */
 export function pruneLocalMemory(now = Date.now()): { archived: number } {
   clearPanelReadCache();
   const database = ensureDb();
-  const cutoff = now - RECENT_SUMMARY_MAX_AGE_MS;
+  const summaryCutoff = now - RECENT_SUMMARY_MAX_AGE_MS;
+  const durableCutoff = now - DURABLE_CANDIDATE_MAX_AGE_MS;
+  const observationCutoff = now - STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS;
 
-  const result = database.prepare(`
+  const summaryResult = database.prepare(`
     UPDATE context_processed_local
     SET status = 'archived'
     WHERE class = 'recent_summary'
       AND status = 'active'
       AND hit_count = 0
       AND COALESCE(last_used_at, updated_at) < ?
-  `).run(cutoff);
+  `).run(summaryCutoff);
 
-  const archived = (result as { changes: number }).changes ?? 0;
+  const durableResult = database.prepare(`
+    UPDATE context_processed_local
+    SET status = 'archived'
+    WHERE class = 'durable_memory_candidate'
+      AND status = 'active'
+      AND hit_count = 0
+      AND COALESCE(last_used_at, updated_at) < ?
+  `).run(durableCutoff);
+
+  const observationResult = database.prepare(`
+    UPDATE context_observations
+    SET state = 'archived'
+    WHERE state = 'candidate'
+      AND projection_id IS NULL
+      AND updated_at < ?
+  `).run(observationCutoff);
+
+  const archived = ((summaryResult as { changes: number }).changes ?? 0)
+    + ((durableResult as { changes: number }).changes ?? 0)
+    + ((observationResult as { changes: number }).changes ?? 0);
   return { archived };
 }
 
 /**
  * Restore a previously archived projection back to active status.
  */
-export function restoreArchivedMemory(id: string): boolean {
+export function restoreArchivedMemory(id: string, now = Date.now()): boolean {
   clearPanelReadCache();
   const database = ensureDb();
+  const row = database.prepare('SELECT class FROM context_processed_local WHERE id = ?').get(id) as { class?: string } | undefined;
+  if (row?.class === 'durable_memory_candidate') {
+    const result = database.prepare(`
+      UPDATE context_processed_local
+      SET status = 'active', updated_at = ?
+      WHERE id = ? AND status = 'archived'
+    `).run(now, id);
+    return ((result as { changes: number }).changes ?? 0) > 0;
+  }
   const result = database.prepare(`
     UPDATE context_processed_local
     SET status = 'active'
@@ -5502,13 +6321,16 @@ export function restoreArchivedMemory(id: string): boolean {
 export function archiveMemory(id: string): boolean {
   clearPanelReadCache();
   const database = ensureDb();
-  const result = database.prepare(`
-    UPDATE context_processed_local
-    SET status = 'archived'
-    WHERE id = ? AND status = 'active'
-  `).run(id);
-
-  return ((result as { changes: number }).changes ?? 0) > 0;
+  return runImmediateWithBusyRetry(database, 'archiveMemory', () => {
+    const result = database.prepare(`
+      UPDATE context_processed_local
+      SET status = 'archived'
+      WHERE id = ? AND status = 'active'
+    `).run(id);
+    const changed = ((result as { changes: number }).changes ?? 0) > 0;
+    if (changed) removeProjectionIdsFromReplicationState(database, [id]);
+    return changed;
+  });
 }
 
 

@@ -1,24 +1,73 @@
 import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import { isNoAuditorSentinel, type GlobalTaskAuditSummary, type GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import { parseTaskPairChecklist } from '@shared/task-pair-checklist.js';
-import { TASK_PAIR_BRIEF_ERROR, type TaskPairBriefResponse } from '@shared/task-pair-brief.js';
+import {
+  TASK_PAIR_BRIEF_ERROR,
+  type GlobalTaskAuditDetail,
+  type TaskPairBriefResponse,
+} from '@shared/task-pair-brief.js';
 import { fetchServerTaskPairBrief } from '../api.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import type { GlobalTaskJumpContext } from '../global-task-mode-store.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
-import './global-task-mode-brief.css';
 
-export type GlobalTaskBriefTab = 'checklist' | 'brief';
+export type GlobalTaskBriefTab = 'checklist' | 'audit' | 'brief';
 
 interface CachedBriefEntry {
   response: TaskPairBriefResponse;
   fetchedAt: number;
   updatedAt: number;
+  fetchedTaskChecklistKey?: string;
+  fetchedTaskAuditKey?: string;
 }
 
 const briefResponseCache = new Map<string, CachedBriefEntry>();
+
+function checklistFingerprint(checklist: { total?: number; implemented?: number; audited?: number } | undefined): string {
+  if (!checklist) return '0:0:0';
+  const total = Math.max(0, Number(checklist.total ?? 0) || 0);
+  const implemented = Math.max(0, Number(checklist.implemented ?? 0) || 0);
+  const audited = Math.max(0, Number(checklist.audited ?? 0) || 0);
+  return `${total}:${implemented}:${audited}`;
+}
+
+function auditFingerprint(audit: { verb?: string; round?: number } | undefined): string {
+  if (!audit) return '';
+  return `${audit.verb ?? ''}:${Number(audit.round ?? 0) || 0}`;
+}
+
+function isBriefSnapshotFreshForTask(
+  entry: {
+    updatedAt: number;
+    response: TaskPairBriefResponse;
+    fetchedTaskChecklistKey?: string;
+    fetchedTaskAuditKey?: string;
+  },
+  task: GlobalTaskSummaryRow,
+): boolean {
+  if (!entry.response.ok) return false;
+  if (task.updatedAt > entry.updatedAt) return false;
+  if (task.updatedAt < entry.updatedAt) return true;
+  const taskChecklistKey = checklistFingerprint(task.checklist);
+  const taskAuditKey = auditFingerprint(task.lastAudit);
+  if (
+    entry.fetchedTaskChecklistKey !== undefined
+    && taskChecklistKey !== entry.fetchedTaskChecklistKey
+    && (!entry.response.checklist || checklistFingerprint(entry.response.checklist) !== taskChecklistKey)
+  ) {
+    return false;
+  }
+  if (
+    entry.fetchedTaskAuditKey !== undefined
+    && taskAuditKey !== entry.fetchedTaskAuditKey
+    && (!entry.response.lastAudit || auditFingerprint(entry.response.lastAudit) !== taskAuditKey)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function clearGlobalTaskBriefCache(): void {
   briefResponseCache.clear();
@@ -102,11 +151,19 @@ export function GlobalTaskBriefModal({
     key: string;
     response: TaskPairBriefResponse;
     updatedAt: number;
+    fetchedTaskChecklistKey?: string;
+    fetchedTaskAuditKey?: string;
   } | null>(() => {
     if (!currentKey) return null;
     const cached = briefResponseCache.get(currentKey);
     return cached?.response.ok
-      ? { key: currentKey, response: cached.response, updatedAt: cached.updatedAt }
+      ? {
+          key: currentKey,
+          response: cached.response,
+          updatedAt: cached.updatedAt,
+          fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+          fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+        }
       : null;
   });
   const [errorState, setErrorState] = useState<{ key: string; code: string } | null>(null);
@@ -116,6 +173,8 @@ export function GlobalTaskBriefModal({
   const inFlightRef = useRef<{
     key: string;
     requestedUpdatedAt: number;
+    requestedChecklistKey: string;
+    requestedAuditKey: string;
     force: boolean;
     controller: AbortController;
   } | null>(null);
@@ -129,9 +188,15 @@ export function GlobalTaskBriefModal({
   ) => {
     const key = briefCacheKey(targetTask.serverId, targetTask.taskId);
     const cached = briefResponseCache.get(key);
-    const stale = cached ? (targetTask.updatedAt > cached.updatedAt) : true;
+    const stale = cached ? !isBriefSnapshotFreshForTask(cached, targetTask) : true;
     if (!forceRefresh && cached && cached.response.ok && !stale) {
-      setLoadedBrief({ key, response: cached.response, updatedAt: cached.updatedAt });
+      setLoadedBrief({
+        key,
+        response: cached.response,
+        updatedAt: cached.updatedAt,
+        fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+        fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+      });
       setLoading(false);
       return;
     }
@@ -140,6 +205,8 @@ export function GlobalTaskBriefModal({
     const flight = {
       key,
       requestedUpdatedAt: targetTask.updatedAt,
+      requestedChecklistKey: checklistFingerprint(targetTask.checklist),
+      requestedAuditKey: auditFingerprint(targetTask.lastAudit),
       force: forceRefresh,
       controller: new AbortController(),
     };
@@ -152,7 +219,13 @@ export function GlobalTaskBriefModal({
     if (cached?.response.ok) {
       setLoadedBrief((prev) => (prev?.key === key
         ? prev
-        : { key, response: cached.response, updatedAt: cached.updatedAt }));
+        : {
+            key,
+            response: cached.response,
+            updatedAt: cached.updatedAt,
+            fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+            fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+          }));
     }
 
     let res: TaskPairBriefResponse;
@@ -175,19 +248,38 @@ export function GlobalTaskBriefModal({
         flight.requestedUpdatedAt,
         typeof res.updatedAt === 'number' ? res.updatedAt : 0,
       );
-      briefResponseCache.set(key, {
+      const entry: CachedBriefEntry = {
         response: res,
         fetchedAt: Date.now(),
         updatedAt: effectiveUpdatedAt,
+        fetchedTaskChecklistKey: flight.requestedChecklistKey,
+        fetchedTaskAuditKey: flight.requestedAuditKey,
+      };
+      briefResponseCache.set(key, entry);
+      setLoadedBrief({
+        key,
+        response: res,
+        updatedAt: effectiveUpdatedAt,
+        fetchedTaskChecklistKey: flight.requestedChecklistKey,
+        fetchedTaskAuditKey: flight.requestedAuditKey,
       });
-      setLoadedBrief({ key, response: res, updatedAt: effectiveUpdatedAt });
       setErrorState(null);
 
       const latestTask = latestTaskRef.current;
+      const taskMutatedMidFlight = Boolean(
+        latestTask
+        && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
+        && (
+          latestTask.updatedAt > flight.requestedUpdatedAt
+          || checklistFingerprint(latestTask.checklist) !== flight.requestedChecklistKey
+          || auditFingerprint(latestTask.lastAudit) !== flight.requestedAuditKey
+        ),
+      );
       if (
         latestTask
         && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
-        && latestTask.updatedAt > effectiveUpdatedAt
+        && taskMutatedMidFlight
+        && !isBriefSnapshotFreshForTask(entry, latestTask)
       ) {
         void startFetch(latestTask, false);
         return;
@@ -210,7 +302,11 @@ export function GlobalTaskBriefModal({
       !terminalDenial
       && latestTask
       && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
-      && latestTask.updatedAt > Math.max(flight.requestedUpdatedAt, cachedUpdatedAt)
+      && (
+        latestTask.updatedAt > Math.max(flight.requestedUpdatedAt, cachedUpdatedAt)
+        || checklistFingerprint(latestTask.checklist) !== flight.requestedChecklistKey
+        || auditFingerprint(latestTask.lastAudit) !== flight.requestedAuditKey
+      )
     ) {
       void startFetch(latestTask, false, { preserveError: true });
       return;
@@ -250,7 +346,13 @@ export function GlobalTaskBriefModal({
     }
     const cached = briefResponseCache.get(currentKey);
     setLoadedBrief(cached?.response.ok
-      ? { key: currentKey, response: cached.response, updatedAt: cached.updatedAt }
+      ? {
+          key: currentKey,
+          response: cached.response,
+          updatedAt: cached.updatedAt,
+          fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+          fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+        }
       : null);
     setErrorState(null);
     setLoading(false);
@@ -260,11 +362,20 @@ export function GlobalTaskBriefModal({
     };
   }, [currentKey]);
 
-  // Trigger initial load and coalesce live updatedAt changes for the same open task.
+  // Trigger initial load and coalesce live updatedAt or same-millisecond checklist/audit refreshes.
   useEffect(() => {
     if (!task) return;
     syncBrief(task);
-  }, [currentKey, task?.updatedAt, syncBrief]);
+  }, [
+    currentKey,
+    task?.updatedAt,
+    task?.checklist.total,
+    task?.checklist.implemented,
+    task?.checklist.audited,
+    task?.lastAudit?.verb,
+    task?.lastAudit?.round,
+    syncBrief,
+  ]);
 
   useEffect(() => {
     if (!task) return;
@@ -294,7 +405,7 @@ export function GlobalTaskBriefModal({
 
   if (!task) return null;
 
-  const briefIsFresh = Boolean(activeEntry && activeEntry.updatedAt >= task.updatedAt);
+  const briefIsFresh = Boolean(activeEntry && isBriefSnapshotFreshForTask(activeEntry, task));
   const summaryChecklist = briefIsFresh && activeBrief?.ok && activeBrief.checklist
     ? activeBrief.checklist
     : task.checklist;
@@ -303,10 +414,202 @@ export function GlobalTaskBriefModal({
   const auditDone = Math.min(total, Math.max(0, summaryChecklist.audited));
   const implPct = total > 0 ? Math.round((implDone / total) * 100) : 0;
   const auditPct = total > 0 ? Math.round((auditDone / total) * 100) : 0;
+  const hasAuditProgress = !(isNoAuditorSentinel(task.auditor) || isNoAuditorSentinel(task.auditorModel)) || auditDone > 0;
   const hasBriefOk = Boolean(activeBrief?.ok);
+  const cachedAudit: GlobalTaskAuditSummary | undefined = task.lastAudit;
+  const rawDetailAudit: GlobalTaskAuditDetail | undefined = briefIsFresh && activeBrief?.ok
+    ? activeBrief.lastAudit
+    : undefined;
+  const detailMatchesCard = Boolean(
+    rawDetailAudit
+    && (!cachedAudit || (
+      rawDetailAudit.round === cachedAudit.round
+      && rawDetailAudit.verb === cachedAudit.verb
+      && rawDetailAudit.counts.p0 === cachedAudit.counts.p0
+      && rawDetailAudit.counts.p1 === cachedAudit.counts.p1
+      && rawDetailAudit.counts.p2 === cachedAudit.counts.p2
+      && rawDetailAudit.counts.p3 === cachedAudit.counts.p3
+      && rawDetailAudit.counts.p4 === cachedAudit.counts.p4
+      && rawDetailAudit.blockingCount === cachedAudit.blockingCount
+    ))
+    && !(!cachedAudit && rawDetailAudit.verb === 'PASS' && (task.status === 'working' || task.status === 'queued')),
+  );
+  const detailAudit: GlobalTaskAuditDetail | undefined = detailMatchesCard ? rawDetailAudit : undefined;
+  const effectiveAudit = detailAudit ?? cachedAudit;
+  const auditTabBadge = effectiveAudit
+    ? (effectiveAudit.blockingCount > 0 ? effectiveAudit.blockingCount : effectiveAudit.findingsCount)
+    : 0;
   const fetchError = activeErrorCode
     ? formatBriefFetchError(activeErrorCode, (key, defaultValue) => t(key, { defaultValue }))
     : null;
+
+  const renderAuditTabContent = () => {
+    if (!effectiveAudit) {
+      if (loading) {
+        return (
+          <div class="global-task-brief-hud-loading" data-testid="global-task-brief-loading">
+            <span class="global-task-brief-hud-spinner" aria-hidden="true" />
+            <span>{t('taskMode.brief_loading', 'Syncing brief & checklist from daemon…')}</span>
+          </div>
+        );
+      }
+      if (fetchError) return null;
+      return (
+        <div class="global-task-brief-hud-empty" data-testid="global-task-audit-empty">
+          {t('taskMode.audit_empty', 'No audit feedback recorded for this task yet.')}
+        </div>
+      );
+    }
+
+    const isRework = effectiveAudit.verb === 'REWORK';
+    const blockingSet = new Set(effectiveAudit.blocking.map((b) => b.toUpperCase()));
+    const blockingItems = (['P0', 'P1', 'P2', 'P3', 'P4'] as const)
+      .filter((lvl) => blockingSet.has(lvl))
+      .map((lvl) => ({ lvl, count: effectiveAudit.counts[lvl.toLowerCase() as keyof typeof effectiveAudit.counts] ?? 0 }))
+      .filter((entry) => entry.count > 0);
+    const blockingText = blockingItems.length > 0
+      ? blockingItems.map((entry) => `${entry.lvl} ×${entry.count}`).join(' · ')
+      : (effectiveAudit.blockingCount > 0 ? `${effectiveAudit.blocking[0] ?? 'P0'} ×${effectiveAudit.blockingCount}` : '');
+    const verdictLabel = isRework
+      ? (effectiveAudit.round > 0
+        ? t('taskMode.audit_verdict_rework_round', { round: effectiveAudit.round, defaultValue: `Rework · R${effectiveAudit.round}` })
+        : t('taskMode.audit_verdict_rework', 'Rework'))
+      : (effectiveAudit.round > 0
+        ? t('taskMode.audit_verdict_pass_round', { round: effectiveAudit.round, defaultValue: `Passed · R${effectiveAudit.round}` })
+        : t('taskMode.audit_verdict_pass', 'Passed'));
+
+    return (
+      <div class="global-task-audit-detail" data-testid="global-task-audit-detail">
+        <div class={`global-task-audit-summary-panel ${isRework ? 'is-rework' : 'is-pass'}`}>
+          <div class="global-task-audit-summary-badges">
+            <span class={`global-task-audit-verdict-badge ${isRework ? 'is-rework' : 'is-pass'}`}>
+              {verdictLabel}
+            </span>
+            {blockingText && (
+              <span class="global-task-audit-blocking-badge" data-testid="global-task-audit-modal-blocking">
+                {t('taskMode.audit_blocking_pending', { items: blockingText, defaultValue: `${blockingText} pending` })}
+              </span>
+            )}
+            {(['P0', 'P1', 'P2', 'P3', 'P4'] as const).map((lvl) => {
+              const count = effectiveAudit.counts[lvl.toLowerCase() as keyof typeof effectiveAudit.counts] ?? 0;
+              if (count === 0 && lvl !== 'P0') return null;
+              return (
+                <span key={lvl} class={`global-task-audit-sev-pill is-${lvl.toLowerCase()}`}>
+                  {lvl}: {count}
+                </span>
+              );
+            })}
+          </div>
+
+          {effectiveAudit.summary && (
+            <div class="global-task-audit-meta-note" data-testid="global-task-audit-summary-text">
+              <span class="global-task-audit-meta-label">{t('taskMode.audit_label_summary', 'Summary')}:</span>
+              <span>{effectiveAudit.summary}</span>
+            </div>
+          )}
+          {detailAudit?.reason && detailAudit.reason !== effectiveAudit.summary && (
+            <div class="global-task-audit-meta-note">
+              <span class="global-task-audit-meta-label">{t('taskMode.audit_label_reason', 'Reason')}:</span>
+              <span>{detailAudit.reason}</span>
+            </div>
+          )}
+          {detailAudit?.nextStep && (
+            <div class="global-task-audit-meta-note">
+              <span class="global-task-audit-meta-label">{t('taskMode.audit_label_next_step', 'Next step')}:</span>
+              <span>{detailAudit.nextStep}</span>
+            </div>
+          )}
+        </div>
+
+        {detailAudit ? (
+          detailAudit.findings.length > 0 ? (
+            <>
+              <div class="global-task-audit-findings-list" data-testid="global-task-audit-findings-list">
+                {detailAudit.findings.map((finding) => {
+                  const sevClass = finding.severity ? ` is-${finding.severity.toLowerCase()}` : '';
+                  return (
+                    <div
+                      key={finding.index}
+                      class={`global-task-audit-finding-card${finding.blocking ? ' is-blocking' : ''}`}
+                      data-testid={`global-task-audit-finding-${finding.index}`}
+                    >
+                      <div class="global-task-audit-finding-head">
+                        <span class="global-task-audit-finding-index">{finding.index}</span>
+                        {finding.severity && (
+                          <span class={`global-task-audit-sev-pill${sevClass}`}>[{finding.severity}]</span>
+                        )}
+                        {finding.blocking && (
+                          <span class="global-task-audit-blocking-tag">
+                            {t('taskMode.audit_blocking_tag', 'Blocking')}
+                          </span>
+                        )}
+                        {finding.location && (
+                          <code class="global-task-audit-finding-location">{finding.location}</code>
+                        )}
+                      </div>
+                      {finding.summary && (
+                        <div class="global-task-audit-finding-desc">{finding.summary}</div>
+                      )}
+                      {finding.invariant && (
+                        <div class="global-task-audit-finding-sub">
+                          <span class="global-task-audit-meta-label">{t('taskMode.audit_label_invariant', 'Invariant')}:</span>
+                          <span>{finding.invariant}</span>
+                        </div>
+                      )}
+                      {finding.evidence && (
+                        <div class="global-task-audit-finding-sub">
+                          <span class="global-task-audit-meta-label">{t('taskMode.audit_label_evidence', 'Evidence')}:</span>
+                          <span>{finding.evidence}</span>
+                        </div>
+                      )}
+                      {finding.proposal && (
+                        <div class="global-task-audit-finding-proposal">
+                          <span class="global-task-audit-meta-label">{t('taskMode.audit_label_proposal', 'Fix proposal')}:</span>
+                          <span>{finding.proposal}</span>
+                        </div>
+                      )}
+                      {finding.tradeoffs && (
+                        <div class="global-task-audit-finding-sub">
+                          <span class="global-task-audit-meta-label">{t('taskMode.audit_label_tradeoffs', 'Trade-offs')}:</span>
+                          <span>{finding.tradeoffs}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {detailAudit.noticeText && (
+                <details class="global-task-audit-raw-toggle" data-testid="global-task-audit-raw-toggle">
+                  <summary>{t('taskMode.audit_label_raw_notice', 'Full audit reply')}</summary>
+                  <div class="global-task-audit-raw-notice" data-testid="global-task-audit-raw-notice">
+                    {detailAudit.noticeText}
+                  </div>
+                </details>
+              )}
+            </>
+          ) : detailAudit.noticeText ? (
+            <div class="global-task-audit-raw-notice" data-testid="global-task-audit-raw-notice">
+              <div class="global-task-audit-meta-label">{t('taskMode.audit_label_raw_notice', 'Full audit reply')}</div>
+              <div>{detailAudit.noticeText}</div>
+            </div>
+          ) : (
+            <div class="global-task-brief-hud-empty" data-testid="global-task-audit-empty-findings">
+              {t('taskMode.audit_empty', 'No audit feedback recorded for this task yet.')}
+            </div>
+          )
+        ) : loading ? (
+          <div class="global-task-brief-hud-loading" data-testid="global-task-brief-loading">
+            <span class="global-task-brief-hud-spinner" aria-hidden="true" />
+            <span>{t('taskMode.brief_loading', 'Syncing brief & checklist from daemon…')}</span>
+          </div>
+        ) : (
+          <div class="global-task-brief-hud-empty" data-testid="global-task-audit-cached-only">
+            {t('taskMode.audit_cached_only_notice', 'Showing cached summary from card (detailed findings unavailable).')}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const handleCopy = () => {
     if (!briefText.trim()) return;
@@ -377,17 +680,21 @@ export function GlobalTaskBriefModal({
                 <span class="global-task-brief-hud-impl-text">
                   {t('taskMode.progress_impl', { done: implDone, total })}
                 </span>
-                <span class="global-task-brief-hud-audit-text">
-                  {t('taskMode.progress_audit', { done: auditDone, total })}
-                </span>
+                {hasAuditProgress && (
+                  <span class="global-task-brief-hud-audit-text">
+                    {t('taskMode.progress_audit', { done: auditDone, total })}
+                  </span>
+                )}
               </div>
               <span class="global-task-brief-hud-pct">
-                {total > 0 ? `${implPct}% / ${auditPct}%` : '—'}
+                {total > 0 ? (hasAuditProgress ? `${implPct}% / ${auditPct}%` : `${implPct}%`) : '—'}
               </span>
             </div>
             <div class="global-task-brief-hud-track" aria-hidden="true">
               <div class="global-task-brief-hud-impl-bar" style={{ width: `${implPct}%` }} />
-              <div class="global-task-brief-hud-audit-bar" style={{ width: `${auditPct}%` }} />
+              {hasAuditProgress && (
+                <div class="global-task-brief-hud-audit-bar" style={{ width: `${auditPct}%` }} />
+              )}
             </div>
           </div>
         </header>
@@ -403,6 +710,19 @@ export function GlobalTaskBriefModal({
               onClick={() => setActiveTab('checklist')}
             >
               {t('taskMode.brief_tab_checklist', 'Checklist')} ({total})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'audit'}
+              class={`global-task-brief-hud-tab${activeTab === 'audit' ? ' is-active' : ''}`}
+              data-testid="global-task-brief-tab-audit"
+              onClick={() => setActiveTab('audit')}
+            >
+              {t('taskMode.brief_tab_audit', 'Audit Feedback')}
+              {auditTabBadge > 0 && (
+                <span class="global-task-audit-tab-count">{auditTabBadge}</span>
+              )}
             </button>
             <button
               type="button"
@@ -452,7 +772,9 @@ export function GlobalTaskBriefModal({
             </div>
           )}
 
-          {loading && !hasBriefOk ? (
+          {activeTab === 'audit' ? (
+            renderAuditTabContent()
+          ) : loading && !hasBriefOk ? (
             <div class="global-task-brief-hud-loading" data-testid="global-task-brief-loading">
               <span class="global-task-brief-hud-spinner" aria-hidden="true" />
               <span>{t('taskMode.brief_loading', 'Syncing brief & checklist from daemon…')}</span>
@@ -527,21 +849,23 @@ export function GlobalTaskBriefModal({
           >
             {t('common.close', 'Close')}
           </button>
-          <button
-            type="button"
-            class="global-task-brief-hud-btn-primary"
-            data-testid="global-task-brief-open-session"
-            onClick={() => {
-              onClose();
-              onJumpToSession(task.serverId, task.brainSession, {
-                taskId: task.taskId,
-                title: task.title,
-                status: task.status,
-              });
-            }}
-          >
-            {t('taskMode.enter_session', 'Open session')}
-          </button>
+          {task.brainSession.trim() && (
+            <button
+              type="button"
+              class="global-task-brief-hud-btn-primary"
+              data-testid="global-task-brief-open-session"
+              onClick={() => {
+                onClose();
+                onJumpToSession(task.serverId, task.brainSession, {
+                  taskId: task.taskId,
+                  title: task.title,
+                  status: task.status,
+                });
+              }}
+            >
+              {t('taskMode.enter_session', 'Open session')}
+            </button>
+          )}
         </footer>
       </section>
     </div>
