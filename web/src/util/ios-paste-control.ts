@@ -1,5 +1,6 @@
 import type { Plugin, PluginListenerHandle } from '@capacitor/core';
 import { base64ToFile, type RawSharedFileItem } from '../services/share-receiver.js';
+import { getActiveCssZoom, getDomRectToLayoutScale } from '../ui-scale.js';
 
 export type NativePasteSyncIntent = 'claim' | 'refresh';
 
@@ -490,7 +491,35 @@ export function isElementTopmostForPasteOverlay(el: HTMLElement): { visible: boo
   if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.05) {
     return { visible: false };
   }
-  const rect = el.getBoundingClientRect();
+  const rawRect = el.getBoundingClientRect();
+  if (!Number.isFinite(rawRect.left) || !Number.isFinite(rawRect.top) || rawRect.width < 4 || rawRect.height < 4) {
+    return { visible: false };
+  }
+  const zoom = getActiveCssZoom(el.ownerDocument);
+  const rectScale = getDomRectToLayoutScale(el);
+  const visualScale = (Number.isFinite(zoom) && zoom > 0 && Number.isFinite(rectScale) && rectScale > 0)
+    ? (zoom / rectScale)
+    : 1;
+  const rect = Math.abs(visualScale - 1) <= 0.0005
+    ? rawRect
+    : (typeof DOMRect === 'function'
+        ? new DOMRect(
+            rawRect.left * visualScale,
+            rawRect.top * visualScale,
+            rawRect.width * visualScale,
+            rawRect.height * visualScale,
+          )
+        : ({
+            left: rawRect.left * visualScale,
+            top: rawRect.top * visualScale,
+            width: rawRect.width * visualScale,
+            height: rawRect.height * visualScale,
+            right: (rawRect.left + rawRect.width) * visualScale,
+            bottom: (rawRect.top + rawRect.height) * visualScale,
+            x: rawRect.left * visualScale,
+            y: rawRect.top * visualScale,
+            toJSON() { return this; },
+          } as DOMRect));
   if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top) || rect.width < 4 || rect.height < 4) {
     return { visible: false };
   }

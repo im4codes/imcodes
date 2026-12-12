@@ -13786,6 +13786,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     window.addEventListener('blur', hideNow);
     window.addEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
     window.addEventListener('imcodes:native-host', scheduleRefreshSync);
+    window.addEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
     document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('transitionend', scheduleRefreshSync, true);
     document.addEventListener('animationend', scheduleRefreshSync, true);
@@ -13808,6 +13809,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       window.removeEventListener('blur', hideNow);
       window.removeEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
       window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
+      window.removeEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       document.removeEventListener('transitionend', scheduleRefreshSync, true);
       document.removeEventListener('animationend', scheduleRefreshSync, true);

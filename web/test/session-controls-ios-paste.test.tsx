@@ -184,6 +184,8 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
   afterEach(() => {
     cleanup();
     setGlobalCapacitor(false);
+    document.documentElement.style.zoom = '';
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -517,5 +519,60 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(pluginMocks.syncOverlay).not.toHaveBeenCalled();
     expect(screen.getByTestId('composer-paste-btn').getAttribute('data-native-paste-overlay')).toBeNull();
+  });
+
+  it('resyncs native overlay geometry immediately when imcodes:uiScaleChanged updates CSS zoom <= 95%', async () => {
+    const view = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-zoom-sync"
+        activeSession={makeSession('sess-zoom')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    Object.defineProperty(pasteBtn, 'offsetWidth', { configurable: true, value: 28 });
+    Object.defineProperty(pasteBtn, 'offsetHeight', { configurable: true, value: 28 });
+    let currentRect = new DOMRect(300, 770, 28, 28);
+    pasteBtn.getBoundingClientRect = () => currentRect;
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => pasteBtn,
+    });
+
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1));
+    const initialSync = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(initialSync.width).toBe(28);
+    expect(initialSync.height).toBe(28);
+
+    // Simulate mobile scale change to 85% via UI_SCALE_EVENT (zoom = 0.85 -> 23.8x23.8 button rect)
+    document.documentElement.style.zoom = '0.85';
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.85');
+    currentRect = new DOMRect(315, 785, 23.8, 23.8);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('imcodes:uiScaleChanged', { detail: { scale: 85, zoom: 0.85 } }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
+    const zoomedSync = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(zoomedSync.x).toBeCloseTo(315, 2);
+    expect(zoomedSync.y).toBeCloseTo(785, 2);
+    expect(zoomedSync.width).toBeCloseTo(23.8, 2);
+    expect(zoomedSync.height).toBeCloseTo(23.8, 2);
+
+    // Verify paste still routes cleanly at updated pasteSeq
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId: String(zoomedSync.ownerId),
+        scopeEpoch: zoomedSync.scopeEpoch,
+        pasteSeq: zoomedSync.pasteSeq,
+        kind: 'text',
+        text: 'pasted-at-85',
+      });
+    });
+    expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('pasted-at-85');
+    view.unmount();
   });
 });

@@ -753,17 +753,19 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.notifyListeners("nativePaste", data: payload)
                 }
             }
+            if !overlay.frame.equalTo(frameInHost) {
+                overlay.frame = frameInHost
+            }
             overlay.updateAppearance(
                 cornerRadius: CGFloat(cornerRadius.isFinite ? max(0, cornerRadius) : 0),
                 size: frameInHost.size,
                 backgroundColor: Self.parseCssColor(backgroundColor),
                 foregroundColor: Self.parseCssColor(foregroundColor)
             )
-            if !overlay.frame.equalTo(frameInHost) {
-                overlay.frame = frameInHost
-            }
             overlay.isHidden = false
             hostView.bringSubviewToFront(overlay)
+            overlay.setNeedsLayout()
+            overlay.layoutIfNeeded()
             self.resolveOverlayState(call, extra: [
                 "ok": true,
                 "visible": true,
@@ -880,6 +882,8 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
     private static let maxImageSide: CGFloat = 4096
     private static let pasteWorkQueue = DispatchQueue(label: "com.imcodes.native-paste-read", qos: .userInitiated)
 
+    private static let minRenderableSide: CGFloat = 36.0
+
     var ownerId: String = ""
     var scopeEpoch: Int = 0
     var pasteSeq: Int = 0
@@ -888,6 +892,8 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
 
     private var pasteControl: UIPasteControl?
     private var styleSignature: String = ""
+    private var desiredCornerRadius: CGFloat = 0
+    private var desiredUseCapsule: Bool = true
     private var emptyTapRecognizer: UITapGestureRecognizer?
     private var latestTapGeneration: Int = 0
 
@@ -902,6 +908,7 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
+        clipsToBounds = true
         pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: Self.supportedTypeIdentifiers)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyFallbackTap))
@@ -922,8 +929,13 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         backgroundColor: UIColor?,
         foregroundColor: UIColor?
     ) {
-        let minDim = max(1, min(size.width, size.height))
-        let useCapsule = cornerRadius >= (minDim * 0.45)
+        let effectiveSize = (bounds.width > 0 && bounds.height > 0) ? bounds.size : size
+        let minDim = max(1, min(effectiveSize.width, effectiveSize.height))
+        let clampedRadius = cornerRadius.isFinite ? max(0, cornerRadius) : 0
+        let useCapsule = clampedRadius >= (minDim * 0.45)
+        desiredCornerRadius = clampedRadius
+        desiredUseCapsule = useCapsule
+
         let resolvedBg = backgroundColor ?? UIColor(red: 30.0 / 255.0, green: 41.0 / 255.0, blue: 59.0 / 255.0, alpha: 1.0)
         let resolvedFg = foregroundColor ?? UIColor(red: 203.0 / 255.0, green: 213.0 / 255.0, blue: 225.0 / 255.0, alpha: 1.0)
         let nextSig = "\(useCapsule ? "capsule" : "fixed")|\(Self.colorSignature(resolvedBg))|\(Self.colorSignature(resolvedFg))"
@@ -938,19 +950,52 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
 
             let control = UIPasteControl(configuration: config)
             control.target = self
-            control.frame = bounds
-            control.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             addSubview(control)
             pasteControl = control
             styleSignature = nextSig
-        } else if let control = pasteControl, !control.frame.equalTo(bounds) {
-            control.frame = bounds
         }
+        applyCornerMask()
+        layoutPasteControl()
+    }
+
+    private func applyCornerMask() {
+        let minDim = max(0, min(bounds.width, bounds.height))
+        clipsToBounds = true
+        layer.cornerRadius = desiredUseCapsule ? (minDim * 0.5) : min(desiredCornerRadius, minDim * 0.5)
+        layer.cornerCurve = desiredUseCapsule ? .circular : .continuous
+    }
+
+    private func layoutPasteControl() {
+        guard let control = pasteControl else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w >= 4, h >= 4 else {
+            control.transform = .identity
+            control.frame = bounds
+            return
+        }
+        if w >= Self.minRenderableSide && h >= Self.minRenderableSide {
+            control.transform = .identity
+            if !control.frame.equalTo(bounds) {
+                control.frame = bounds
+            }
+            return
+        }
+        // UIPasteControl .iconOnly on iOS 26.5 requires >= 34pt unscaled bounds (34.33pt intrinsic height);
+        // below that threshold pasteboardd skips icon slot rendering and paints a blank blue box.
+        let scale = min(w / Self.minRenderableSide, h / Self.minRenderableSide)
+        let ctrlW = max(Self.minRenderableSide, w / scale)
+        let ctrlH = max(Self.minRenderableSide, h / scale)
+        control.transform = .identity
+        control.bounds = CGRect(x: 0, y: 0, width: ctrlW, height: ctrlH)
+        control.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        control.transform = CGAffineTransform(scaleX: scale, y: scale)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        pasteControl?.frame = bounds
+        applyCornerMask()
+        layoutPasteControl()
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {

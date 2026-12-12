@@ -49,6 +49,20 @@ describe('iOS NativePasteControlPlugin contract', () => {
     expect(pluginSrc).toContain('NativePasteBoundedReader.loadBoundedFilePayload(');
     expect(pluginSrc).toContain('UIApplication.willResignActiveNotification');
     expect(pluginSrc).toContain('UIApplication.didEnterBackgroundNotification');
+    expect(pluginSrc).toContain('private static let minRenderableSide: CGFloat = 36.0');
+    expect(pluginSrc).toContain('clipsToBounds = true');
+    expect(pluginSrc).toContain('layer.cornerRadius =');
+    expect(pluginSrc).toContain('CGAffineTransform(scaleX: scale, y: scale)');
+    expect(pluginSrc).toContain('layoutPasteControl()');
+    const syncStart = pluginSrc.indexOf('@objc func syncOverlay(');
+    const hideStart = pluginSrc.indexOf('@objc func hideOverlay(');
+    expect(syncStart).toBeGreaterThan(0);
+    expect(hideStart).toBeGreaterThan(syncStart);
+    const syncSlice = pluginSrc.slice(syncStart, hideStart);
+    const setFrameIdx = syncSlice.indexOf('overlay.frame = frameInHost');
+    const updateAppIdx = syncSlice.indexOf('overlay.updateAppearance(');
+    expect(setFrameIdx).toBeGreaterThan(0);
+    expect(updateAppIdx).toBeGreaterThan(setFrameIdx);
 
     // Bounded media section must never fall back to unbounded memory/image loaders
     const mediaSectionStart = pluginSrc.indexOf('private static func loadBoundedMediaItem(');

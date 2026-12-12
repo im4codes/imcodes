@@ -89,6 +89,8 @@ describe('ios-paste-control utility', () => {
 
   afterEach(() => {
     setCapacitorEnv(undefined);
+    document.documentElement.style.zoom = '';
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
     vi.restoreAllMocks();
   });
 
@@ -622,5 +624,55 @@ describe('ios-paste-control utility', () => {
 
     btn.style.display = 'none';
     expect(isElementTopmostForPasteOverlay(btn).visible).toBe(false);
+  });
+
+  it('normalizes rect and viewport hit-testing under CSS zoom (0.95 / 0.85 / 1.25) across WebKit rect modes', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 430 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 932 });
+
+    const btn = document.createElement('button');
+    document.body.appendChild(btn);
+    Object.defineProperty(btn, 'offsetWidth', { configurable: true, value: 28 });
+    Object.defineProperty(btn, 'offsetHeight', { configurable: true, value: 28 });
+
+    // Mode 1: Modern WebKit/Blink where getBoundingClientRect() is already scaled by zoom (e.g. 0.85)
+    document.documentElement.style.zoom = '0.85';
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.85');
+    btn.getBoundingClientRect = () => new DOMRect(385.8, 884.4, 23.8, 23.8);
+    const hitPoints1: Array<[number, number]> = [];
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: (px: number, py: number) => {
+        hitPoints1.push([px, py]);
+        return btn;
+      },
+    });
+    const resScaled = isElementTopmostForPasteOverlay(btn);
+    expect(resScaled.visible).toBe(true);
+    expect(resScaled.rect?.left).toBeCloseTo(385.8, 2);
+    expect(resScaled.rect?.width).toBeCloseTo(23.8, 2);
+    expect(hitPoints1[0]?.[0]).toBeCloseTo(385.8 + 11.9, 2);
+    expect(hitPoints1[0]?.[1]).toBeCloseTo(884.4 + 11.9, 2);
+
+    // Mode 2: Unscaled getBoundingClientRect() under zoom=0.95 (offsetWidth === rect.width -> scale by 0.95)
+    document.documentElement.style.zoom = '0.95';
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.95');
+    btn.getBoundingClientRect = () => new DOMRect(380, 880, 28, 28);
+    const hitPoints2: Array<[number, number]> = [];
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: (px: number, py: number) => {
+        hitPoints2.push([px, py]);
+        return btn;
+      },
+    });
+    const resUnscaled = isElementTopmostForPasteOverlay(btn);
+    expect(resUnscaled.visible).toBe(true);
+    expect(resUnscaled.rect?.left).toBeCloseTo(380 * 0.95, 2);
+    expect(resUnscaled.rect?.top).toBeCloseTo(880 * 0.95, 2);
+    expect(resUnscaled.rect?.width).toBeCloseTo(28 * 0.95, 2);
+    expect(resUnscaled.rect?.height).toBeCloseTo(28 * 0.95, 2);
+    expect(hitPoints2[0]?.[0]).toBeCloseTo((380 + 14) * 0.95, 2);
+    expect(hitPoints2[0]?.[1]).toBeCloseTo((880 + 14) * 0.95, 2);
   });
 });
