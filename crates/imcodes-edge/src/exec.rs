@@ -1164,8 +1164,12 @@ fn build_powershell_script(command: &str) -> String {
 }
 
 const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
-const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
-    r#"chcp.com 65001 >nul 2>&1 & cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#;
+
+fn build_windows_cmd_bootstrap_raw_arg() -> String {
+    let chcp = crate::user_context::trusted_windows_chcp_path();
+    let cmd = crate::user_context::trusted_windows_cmd_path();
+    format!(r#""{chcp}" 65001 >nul 2>&1 & "{cmd}" /d /s /c "!IMCODES_EDGE_CMD!""#)
+}
 
 #[cfg(unix)]
 fn build_unix_exec_scope_args(
@@ -1379,7 +1383,7 @@ fn build_shell_command_with_user(
             #[cfg(windows)]
             {
                 let _ = (scope, scope_unit);
-                let mut c = Command::new("powershell.exe");
+                let mut c = Command::new(crate::user_context::trusted_windows_powershell_path());
                 c.args([
                     "-NoLogo",
                     "-NoProfile",
@@ -1423,9 +1427,9 @@ fn build_shell_command_with_user(
                 if command.trim().is_empty() {
                     return Err("invalid_command".to_string());
                 }
-                let mut c = Command::new("cmd.exe");
+                let mut c = Command::new(crate::user_context::trusted_windows_cmd_path());
                 c.args(["/d", "/v:on", "/c"]);
-                c.raw_arg(WINDOWS_CMD_BOOTSTRAP_RAW_ARG);
+                c.raw_arg(build_windows_cmd_bootstrap_raw_arg());
                 c.env(WINDOWS_CMD_BOOTSTRAP_ENV, command);
                 c.creation_flags(CREATE_NO_WINDOW);
                 c
@@ -3058,8 +3062,11 @@ mod tests {
         assert!(chcp_pos < reset_pos && reset_pos < cmd_pos);
 
         assert_eq!(WINDOWS_CMD_BOOTSTRAP_ENV, "IMCODES_EDGE_CMD");
-        assert!(WINDOWS_CMD_BOOTSTRAP_RAW_ARG.contains("chcp.com 65001 >nul 2>&1"));
-        assert!(WINDOWS_CMD_BOOTSTRAP_RAW_ARG.contains(r#"cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#));
+        let raw_arg = build_windows_cmd_bootstrap_raw_arg();
+        assert!(raw_arg.contains(&crate::user_context::trusted_windows_chcp_path()));
+        assert!(raw_arg.contains(&crate::user_context::trusted_windows_cmd_path()));
+        assert!(raw_arg.contains(r#"65001 >nul 2>&1"#));
+        assert!(raw_arg.contains(r#"/d /s /c "!IMCODES_EDGE_CMD!""#));
         assert_eq!(
             build_shell_command(default_shell(), "echo ok\0bad", None).unwrap_err(),
             "invalid_command"
@@ -4205,12 +4212,23 @@ mod tests {
     fn windows_build_shell_command_uses_raw_arg_bypass_and_valid_cmd_quotes() {
         let cmd = build_shell_command("cmd", "echo \"hello\"", None).expect("cmd command");
         let std_cmd = cmd.as_std();
-        assert_eq!(std_cmd.get_program(), "cmd.exe");
+        assert_eq!(
+            std_cmd.get_program(),
+            std::ffi::OsStr::new(&crate::user_context::trusted_windows_cmd_path())
+        );
         let cmd_args: Vec<String> = std_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(cmd_args, vec!["/d", "/v:on", "/c", WINDOWS_CMD_BOOTSTRAP_RAW_ARG]);
+        assert_eq!(
+            cmd_args,
+            vec![
+                "/d".to_string(),
+                "/v:on".to_string(),
+                "/c".to_string(),
+                build_windows_cmd_bootstrap_raw_arg()
+            ]
+        );
         assert!(std_cmd.get_envs().any(|(k, v)| {
             k == std::ffi::OsStr::new(WINDOWS_CMD_BOOTSTRAP_ENV)
                 && v == Some(std::ffi::OsStr::new("echo \"hello\""))
@@ -4228,7 +4246,10 @@ mod tests {
 
         let ps = build_shell_command("powershell", "exit 0", None).expect("ps command");
         let std_ps = ps.as_std();
-        assert_eq!(std_ps.get_program(), "powershell.exe");
+        assert_eq!(
+            std_ps.get_program(),
+            std::ffi::OsStr::new(&crate::user_context::trusted_windows_powershell_path())
+        );
         let ps_args: Vec<String> = std_ps
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

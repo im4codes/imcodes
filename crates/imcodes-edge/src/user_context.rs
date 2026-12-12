@@ -1114,8 +1114,43 @@ fn split_windows_profile_drive(profile_dir: &str) -> Option<(String, String)> {
     }
 }
 
-/// Sanitizes a Windows `PATH` for elevated (`LocalSystem`) processes by stripping user-profile
-/// and user-writable subdirectories (`\Users\...`, `%USERPROFILE%`, `.local\bin`, `.cargo\bin`, etc.).
+/// Returns a validated drive-anchored Windows `%SystemRoot%` (defaulting to `C:\Windows`).
+#[allow(dead_code)]
+pub fn trusted_windows_system_root() -> String {
+    if let Ok(raw) = std::env::var("SystemRoot") {
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']).replace('/', "\\");
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+        {
+            return trimmed;
+        }
+    }
+    r"C:\Windows".to_string()
+}
+
+/// Returns the trusted absolute path to `cmd.exe` under `%SystemRoot%\System32`.
+#[allow(dead_code)]
+pub fn trusted_windows_cmd_path() -> String {
+    format!(r"{}\System32\cmd.exe", trusted_windows_system_root())
+}
+
+/// Returns the trusted absolute path to `chcp.com` under `%SystemRoot%\System32`.
+#[allow(dead_code)]
+pub fn trusted_windows_chcp_path() -> String {
+    format!(r"{}\System32\chcp.com", trusted_windows_system_root())
+}
+
+/// Returns the trusted absolute path to `powershell.exe` under `%SystemRoot%\System32\WindowsPowerShell\v1.0`.
+#[allow(dead_code)]
+pub fn trusted_windows_powershell_path() -> String {
+    format!(
+        r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
+        trusted_windows_system_root()
+    )
+}
+
+/// Sanitizes a Windows `PATH` for elevated (`LocalSystem`) processes by stripping user-profile,
+/// relative (`.`), UNC, and user-writable subdirectories (`\Users\...`, `%USERPROFILE%`, `.local\bin`, `.cargo\bin`, etc.).
 pub fn sanitize_trusted_system_windows_path(
     process_path: Option<&str>,
     user_profile_dir: Option<&str>,
@@ -1131,6 +1166,12 @@ pub fn sanitize_trusted_system_windows_path(
             return true;
         }
         let norm = cleaned.trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
+        let bytes = norm.as_bytes();
+        let is_drive_rooted =
+            bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+        if !is_drive_rooted {
+            return true;
+        }
         if norm.contains("\\users\\")
             || norm.ends_with("\\users")
             || norm.starts_with("%userprofile%")
@@ -1327,6 +1368,12 @@ pub fn plan_windows_user_env(
                 env.push(("PATH".to_string(), merged_path));
             }
         } else {
+            // Prevent elevated SYSTEM shells (cmd.exe / SearchPath) from implicitly searching
+            // user-writable cwd before PATH when running in user profile directories.
+            env.push((
+                "NoDefaultCurrentDirectoryInExePath".to_string(),
+                "1".to_string(),
+            ));
             let trusted_path =
                 sanitize_trusted_system_windows_path(process_path, Some(profile));
             if !trusted_path.is_empty() {
@@ -1344,6 +1391,10 @@ pub fn plan_windows_user_env(
 
     // Headless SYSTEM with no local user profile resolved: keep trusted PATH & populate HOME if unset.
     if !allow_user_search_path {
+        env.push((
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string(),
+        ));
         let trusted_path = sanitize_trusted_system_windows_path(process_path, None);
         if !trusted_path.is_empty() {
             env.push(("PATH".to_string(), trusted_path));
@@ -2386,7 +2437,7 @@ bob:x:1001:1001::/home/bob:/bin/zsh
         assert!(!path.to_ascii_lowercase().contains("systemprofile"));
 
         // 2. Staying SYSTEM (headless terminal fallback or exec_remote): retains profile/home/cwd,
-        //    but isolates PATH to trusted system directories ONLY (no user-writable dirs).
+        //    isolates PATH to trusted drive-anchored system dirs ONLY, and disables implicit cwd search.
         let sys_exec_plan = plan_windows_user_env(
             true,
             false,
@@ -2395,7 +2446,7 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             &token_env,
             Some(r"C:\Windows\system32\config\systemprofile"),
             None,
-            Some(r"C:\Users\k\.cargo\bin;C:\Windows\system32;C:\Windows"),
+            Some(r".;.\bin;\\evil\share;C:\Users\k\.cargo\bin;C:\Windows\system32;C:\Windows"),
             None,
             |_| true,
         );
@@ -2403,6 +2454,10 @@ bob:x:1001:1001::/home/bob:/bin/zsh
         assert!(sys_exec_plan
             .env
             .contains(&("HOME".to_string(), r"C:\Users\k".to_string())));
+        assert!(sys_exec_plan.env.contains(&(
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string()
+        )));
         let sys_path = sys_exec_plan
             .env
             .iter()
@@ -2412,9 +2467,14 @@ bob:x:1001:1001::/home/bob:/bin/zsh
         assert!(!sys_path.to_ascii_lowercase().contains(r"c:\users\"));
         assert!(!sys_path.to_ascii_lowercase().contains(".local\\bin"));
         assert!(!sys_path.to_ascii_lowercase().contains(".cargo\\bin"));
+        assert!(!sys_path.split(';').any(|p| p == "." || p == r".\bin" || p.starts_with(r"\\")));
         assert!(sys_path.contains(r"C:\Windows\system32"));
+        assert!(!plan.env.iter().any(|(k, _)| k == "NoDefaultCurrentDirectoryInExePath"));
+        assert!(trusted_windows_cmd_path().ends_with(r"\System32\cmd.exe"));
+        assert!(trusted_windows_powershell_path().ends_with(r"\System32\WindowsPowerShell\v1.0\powershell.exe"));
 
-        // 3. Headless fallback when user profile dir is missing still avoids crashing and sets HOME.
+        // 3. Headless fallback when user profile dir is missing still avoids crashing, sets HOME,
+        //    and disables implicit cwd search.
         let headless = plan_windows_user_env(
             true,
             false,
@@ -2423,11 +2483,15 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             &[],
             Some(r"C:\Windows\system32\config\systemprofile"),
             None,
-            Some(r"C:\Users\evil\.local\bin;C:\Windows\system32"),
+            Some(r".;C:\Users\evil\.local\bin;C:\Windows\system32"),
             None,
             |_| false,
         );
         assert_eq!(headless.default_cwd, None);
+        assert!(headless.env.contains(&(
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string()
+        )));
         assert!(headless.env.contains(&(
             "HOME".to_string(),
             r"C:\Windows\system32\config\systemprofile".to_string()
@@ -2439,6 +2503,7 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             .map(|(_, v)| v.as_str())
             .unwrap();
         assert!(!headless_path.to_ascii_lowercase().contains(r"c:\users\"));
+        assert!(!headless_path.split(';').any(|p| p == "."));
         assert!(headless_path.contains(r"C:\Windows\system32"));
     }
 }

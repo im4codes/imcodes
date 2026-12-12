@@ -3465,7 +3465,7 @@ fn resolve_shell_spec_for_user_with(
 fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
     match hint {
         "default" | "powershell" => Ok(ShellSpec {
-            executable: "powershell.exe".to_string(),
+            executable: crate::user_context::trusted_windows_powershell_path(),
             args: vec!["-NoLogo".to_string()],
             label: "powershell".to_string(),
             env: Vec::new(),
@@ -3473,7 +3473,7 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
             windows_user_token: None,
         }),
         "cmd" => Ok(ShellSpec {
-            executable: "cmd.exe".to_string(),
+            executable: crate::user_context::trusted_windows_cmd_path(),
             args: Vec::new(),
             label: "cmd".to_string(),
             env: Vec::new(),
@@ -4516,7 +4516,7 @@ mod platform_pty {
         }
     }
 
-    fn build_unicode_env_block(extra_env: &[(String, String)]) -> Vec<u16> {
+    pub(super) fn build_unicode_env_block(extra_env: &[(String, String)]) -> Vec<u16> {
         let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let ks = k.to_string_lossy().into_owned();
@@ -4669,6 +4669,16 @@ mod platform_pty {
                 ));
             }
 
+            let app_w: Option<Vec<u16>> = if std::path::Path::new(&shell.executable).is_absolute() {
+                Some(
+                    std::ffi::OsStr::new(&shell.executable)
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect(),
+                )
+            } else {
+                None
+            };
             let mut cmdline = quote_windows_arg(&shell.executable);
             for arg in &shell.args {
                 cmdline.push(' ');
@@ -4732,7 +4742,7 @@ mod platform_pty {
                     if let Some(ref launch_token) = shell.windows_user_token {
                         match crate::remote_desktop::windows_session::create_process_as_user_raw(
                             launch_token.as_raw(),
-                            ptr::null(),
+                            app_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
                             cmdline_w.as_mut_ptr(),
                             0,
                             conpty_creation_flags(),
@@ -4750,7 +4760,7 @@ mod platform_pty {
                             }
                         }
                     } else if CreateProcessW(
-                        ptr::null(),
+                        app_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
                         cmdline_w.as_mut_ptr(),
                         ptr::null(),
                         ptr::null(),
@@ -8255,5 +8265,40 @@ mod tests {
             "expected ~/.local/bin in PATH, got {:?}",
             parts[3]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_terminal_uses_trusted_launchers_and_disables_cwd_implicit_search() {
+        let cmd_spec = resolve_shell_spec("cmd").unwrap();
+        assert_eq!(
+            cmd_spec.executable,
+            crate::user_context::trusted_windows_cmd_path()
+        );
+        let ps_spec = resolve_shell_spec("powershell").unwrap();
+        assert_eq!(
+            ps_spec.executable,
+            crate::user_context::trusted_windows_powershell_path()
+        );
+
+        let fallback_plan = crate::user_context::plan_windows_user_env(
+            true,
+            false,
+            Some("k"),
+            Some(r"C:\Users\k"),
+            &[],
+            Some(r"C:\Windows\system32\config\systemprofile"),
+            None,
+            Some(r"C:\Windows\system32;C:\Windows"),
+            Some(r"C:\Users\k\project"),
+            |_| true,
+        );
+        assert!(fallback_plan.env.contains(&(
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string()
+        )));
+        let env_block = platform_pty::build_unicode_env_block(&fallback_plan.env);
+        let decoded = String::from_utf16_lossy(&env_block);
+        assert!(decoded.contains("NoDefaultCurrentDirectoryInExePath=1"));
     }
 }
