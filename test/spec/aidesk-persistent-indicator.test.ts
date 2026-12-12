@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { COMMON_GENERATED_HEADER, renderHeader } from '../../scripts/generate-remote-desktop-brand-asset.mjs';
 import { AIDESK_PRODUCT_NAME } from '../../shared/aidesk-product.js';
 import { REMOTE_DESKTOP_LOCAL_WORKER_MSG } from '../../shared/remote-desktop-local-management.js';
-import { readSourceAsync } from '../helpers/read-source.js';
+import { readSource, readSourceAsync } from '../helpers/read-source.js';
 import { NATIVE_COMPILE_TEST_TIMEOUT_MS, runNative } from './support/native-exec.js';
 
 describe('aiDesk persistent local affordance', () => {
@@ -45,7 +47,7 @@ describe('aiDesk persistent local affordance', () => {
     expect(source).toContain('LocalIndicatorEdge::kRight');
   });
 
-  it('starts Linux with an idle edge corner, never auto-expands on connect, serializes Draw/Resize, and animates input activity', async () => {
+  it('anchors Linux at the bottom-right corner with branded aiDesk.to rendering, serialized Draw/Resize, and activity animation', async () => {
     const main = await readSourceAsync('native/linux-remote-desktop/linux_remote_desktop_worker_main.cc');
     const source = await readSourceAsync('native/linux-remote-desktop/linux_x11_backend.cc');
     const adapters = await readSourceAsync('native/linux-remote-desktop/linux_platform_adapters.cc');
@@ -53,13 +55,31 @@ describe('aiDesk persistent local affordance', () => {
     const drawBlock = source.slice(source.indexOf('void X11DisclosureAdapter::DrawLocked()'), source.indexOf('void X11DisclosureAdapter::ResizeDisclosureLocked()'));
     const loopBlock = source.slice(source.indexOf('void X11DisclosureAdapter::RedrawLoop()'), source.indexOf('bool X11DisclosureAdapter::Show('));
     expect(main).toContain('adapters->disclosure().Show(0, 0)');
-    expect(source).toContain('kDisclosureHeight = 34');
-    expect(source).toContain('kDisclosureMargin = 0');
-    expect(source).toContain('screen_width - width - kDisclosureMargin');
+    expect(source).toContain('../remote-desktop-common/brand_logo_generated.h');
+    expect(source).toContain('<X11/extensions/shape.h>');
+    expect(source).toContain('kDisclosureExpandedWidth = 320');
+    expect(source).toContain('kDisclosureExpandedHeight = 84');
+    expect(source).toContain('kLocalIndicatorCollapsedHeight');
+    expect(source).toContain('kDisclosureMargin = 14');
+    expect(source).toContain('_NET_WORKAREA');
+    expect(source).toContain('ResolveDisclosureWorkArea');
+    expect(source).toContain('ComputeDisclosureGeometry');
+    expect(source).toContain('ApplyRoundedShapeLocked');
+    expect(source).toContain('XShapeQueryExtension');
+    expect(source).toContain('XShapeCombineMask');
+    expect(source).toContain('DrawX11BrandLogo');
+    expect(source).toContain('kSurfaceR = 5');
+    expect(source).toContain('DisclosureRgb{50, 196, 255}');
+    expect(source).toContain('DisclosureRgb{242, 169, 59}');
+    expect(source).toContain('DisclosureRgb{244, 80, 112}');
+    expect(source).toContain('DisclosureRgb{129, 139, 151}');
+    expect(source).toContain('common::kAiDeskProductName');
+    expect(source).toContain('IDLE - CLICK TO OPEN PANEL');
+    expect(source).toContain('REMOTE ACCESS PAUSED');
+    expect(drawBlock).not.toContain('"ai"');
+    expect(source).not.toContain('\\xE2\\x97\\x8F');
     expect(source).toContain('(void)Show(0, 0)');
     expect(showBlock).not.toContain('collapsed_ = false');
-    expect(source).toContain('kDisclosureViewingBackground');
-    expect(source).toContain('kDisclosureIdleBackground');
     expect(source).toContain('SetAccessPaused');
     expect(source).toContain('access_paused_.load()');
     expect(source).toContain('LocalIndicatorBadgeText(viewers)');
@@ -69,17 +89,181 @@ describe('aiDesk persistent local affordance', () => {
     expect(source).toContain('activity_state_.RecordEvent(');
     expect(source).toContain('state_mutex_');
     expect(source).toContain('activity_mutex_');
-    // DrawLocked must only paint actual_window_width_ and never overwrite it.
+    // DrawLocked must only paint actual_window_width_/height_ and never overwrite them.
     expect(drawBlock).not.toContain('actual_window_width_ =');
+    expect(drawBlock).not.toContain('actual_window_height_ =');
     expect(drawBlock).toContain('const int width = actual_window_width_;');
+    expect(drawBlock).toContain('const int height = actual_window_height_;');
     // Expose before pending resize must trigger ResizeDisclosureLocked rather than clipping.
-    expect(loopBlock).toContain('if (DesiredWidthLocked() != actual_window_width_)');
+    expect(loopBlock).toContain('if (DesiredWidthLocked() != actual_window_width_ ||');
     expect(adapters).toContain('SetActivityCallback');
     expect(source).toContain('XCheckWindowEvent');
     expect(source).toContain('collapse_deadline_ms_');
-    expect(source).toContain('collapsed_ = !collapsed');
+    expect(source).toContain('next_collapsed = !collapsed');
     expect(source).toContain('LocalIndicatorEdge::kRight');
   });
+
+  it('keeps the shared Linux/common generated brand header synced with the canonical logo', async () => {
+    expect(COMMON_GENERATED_HEADER.endsWith('brand_logo_generated.h')).toBe(true);
+    expect(readSource(COMMON_GENERATED_HEADER)).toBe(await renderHeader());
+  });
+
+  it.skipIf(process.platform !== 'linux' || !existsSync('/usr/include/X11/Xlib.h'))(
+    'computes bottom-right _NET_WORKAREA geometry and renders branded X11 surface cleanly on Linux',
+    async () => {
+      const rootDir = resolve(__dirname, '..', '..');
+      const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-linux-disclosure-'));
+      let xvfbProc: ReturnType<typeof spawn> | null = null;
+      try {
+        const cppPath = resolve(dir, 'disclosure_test.cc');
+        const binPath = resolve(dir, 'disclosure_test');
+        writeFileSync(
+          cppPath,
+          [
+            '#include <cassert>',
+            '#include <chrono>',
+            '#include <cstdio>',
+            '#include <thread>',
+            '#include <X11/Xatom.h>',
+            '#include <X11/Xlib.h>',
+            '#include <X11/Xutil.h>',
+            '#include <X11/extensions/XTest.h>',
+            `#include "${resolve(rootDir, 'native/linux-remote-desktop/linux_x11_backend.h')}"`,
+            'namespace rd = imcodes::remote_desktop::linux_platform;',
+            'static Window FindIndicator(Display* dpy, Window root, int w, int h) {',
+            '  Window r = 0, p = 0; Window* c = nullptr; unsigned int n = 0;',
+            '  if (XQueryTree(dpy, root, &r, &p, &c, &n) == 0) return 0;',
+            '  Window found = 0;',
+            '  for (unsigned int i = 0; i < n; ++i) {',
+            '    XWindowAttributes a{};',
+            '    if (XGetWindowAttributes(dpy, c[i], &a) && a.override_redirect &&',
+            '        a.map_state == IsViewable && a.width == w && a.height == h) {',
+            '      found = c[i];',
+            '    }',
+            '  }',
+            '  if (c) XFree(c);',
+            '  return found;',
+            '}',
+            'int main(int argc, char** argv) {',
+            '  // Boundary checks for _NET_WORKAREA parsing & tiny screens.',
+            '  const auto fb = rd::ParseNetWorkarea(nullptr, 0, 0, false, 1920, 1080);',
+            '  assert(fb.x == 0 && fb.y == 0 && fb.width == 1920 && fb.height == 1080);',
+            '  const unsigned long bad[] = {2000, 0, 500, 500};',
+            '  const auto fb2 = rd::ParseNetWorkarea(bad, 4, 0, false, 1920, 1080);',
+            '  assert(fb2.width == 1920 && fb2.height == 1080);',
+            '  const unsigned long multi[] = {0, 0, 1920, 1080, 10, 30, 1900, 1000};',
+            '  const auto wa1 = rd::ParseNetWorkarea(multi, 8, 1, true, 1920, 1080);',
+            '  assert(wa1.x == 10 && wa1.y == 30 && wa1.width == 1900 && wa1.height == 1000);',
+            '  const auto tiny = rd::ComputeDisclosureGeometry(320, 84, 0, 0, 300, 70, 14);',
+            '  assert(tiny.x == 0 && tiny.y == 0 && tiny.width == 300 && tiny.height == 70);',
+            '  if (argc > 1 && std::string(argv[1]) == "--live-x11") {',
+            '    auto conn = rd::X11Connection::Open();',
+            '    assert(conn != nullptr);',
+            '    Display* dpy = static_cast<Display*>(conn->display());',
+            '    const int s = DefaultScreen(dpy);',
+            '    const int sw = DisplayWidth(dpy, s), sh = DisplayHeight(dpy, s);',
+            '    const Atom wa = XInternAtom(dpy, "_NET_WORKAREA", False);',
+            '    const unsigned long prop[4] = {0UL, 24UL, static_cast<unsigned long>(sw), static_cast<unsigned long>(sh - 64)};',
+            '    XChangeProperty(dpy, RootWindow(dpy, s), wa, XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<const unsigned char*>(prop), 4);',
+            '    XSync(dpy, False);',
+            '    rd::X11DisclosureAdapter adapter(conn);',
+            '    assert(adapter.Show(0, 0));',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(150));',
+            '    const Window win = FindIndicator(dpy, RootWindow(dpy, s), 54, 38);',
+            '    assert(win != 0);',
+            '    XWindowAttributes attrs{};',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.x == sw - 54 - 14 && attrs.y == 24 + (sh - 64) - 38 - 14);',
+            '    if (DefaultDepth(dpy, s) >= 24) {',
+            '      XImage* img = XGetImage(dpy, win, 0, 0, 54, 38, AllPlanes, ZPixmap);',
+            '      assert(img != nullptr);',
+            '      assert((XGetPixel(img, 0, 19) & 0xffffff) == 0x32C4FF);',
+            '      assert((XGetPixel(img, 3, 19) & 0xffffff) == 0x05101D);',
+            '      XDestroyImage(img);',
+            '    }',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 15, attrs.y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 320 && attrs.height == 84);',
+            '    assert(attrs.x == sw - 320 - 14 && attrs.y == 24 + (sh - 64) - 84 - 14);',
+            '    adapter.Hide();',
+            '  }',
+            '  return 0;',
+            '}',
+          ].join('\n'),
+        );
+        const compile = await runNative(
+          'g++',
+          [
+            '-std=c++20',
+            '-Wall',
+            '-Wextra',
+            '-Werror',
+            `-I${rootDir}`,
+            cppPath,
+            resolve(rootDir, 'native/linux-remote-desktop/linux_x11_backend.cc'),
+            resolve(rootDir, 'native/linux-remote-desktop/linux_capability_probe.cc'),
+            resolve(rootDir, 'native/remote-desktop-common/value_types.cc'),
+            resolve(rootDir, 'native/remote-desktop-common/input_ledger.cc'),
+            '-lX11',
+            '-lXext',
+            '-lXtst',
+            '-lXfixes',
+            '-lXrandr',
+            '-lpthread',
+            '-o',
+            binPath,
+          ],
+          { encoding: 'utf8' },
+        );
+        expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+        const unitRun = await runNative(binPath, [], { encoding: 'utf8' });
+        expect(unitRun.status, `${unitRun.stdout}\n${unitRun.stderr}`).toBe(0);
+
+        const hasXvfb = spawnSync('which', ['Xvfb'], { encoding: 'utf8' }).status === 0;
+        if (hasXvfb) {
+          const displayNum = await new Promise<string>((resolveDisplay, rejectDisplay) => {
+            const proc = spawn('Xvfb', ['-displayfd', '1', '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            xvfbProc = proc;
+            let buf = '';
+            const timer = setTimeout(() => rejectDisplay(new Error('Xvfb startup timed out')), 5000);
+            proc.stdout?.on('data', (chunk) => {
+              buf += chunk.toString();
+              const line = buf.split('\n')[0]?.trim();
+              if (line && /^\d+$/.test(line)) {
+                clearTimeout(timer);
+                resolveDisplay(`:${line}`);
+              }
+            });
+            proc.once('exit', (code) => {
+              clearTimeout(timer);
+              rejectDisplay(new Error(`Xvfb exited early with ${code}`));
+            });
+          });
+          const liveRun = await runNative(binPath, ['--live-x11'], {
+            encoding: 'utf8',
+            env: { ...process.env, DISPLAY: displayNum },
+          });
+          expect(liveRun.status, `${liveRun.stdout}\n${liveRun.stderr}`).toBe(0);
+        }
+      } finally {
+        if (xvfbProc) {
+          try {
+            xvfbProc.kill('SIGTERM');
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    NATIVE_COMPILE_TEST_TIMEOUT_MS,
+  );
 
   it('shows only the user-facing macOS role in Dock and renders a robot tray icon when controlling', async () => {
     const app = await readSourceAsync('native/macos-remote-desktop/aidesk_agent_main.mm');

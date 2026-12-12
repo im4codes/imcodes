@@ -26,6 +26,9 @@ export const CANONICAL_LOGO = resolve(ROOT, 'web', 'public', 'imcodes-brand-logo
 export const GENERATED_HEADER = resolve(
   ROOT, 'native', 'windows-remote-desktop', 'brand_logo_generated.h',
 );
+export const COMMON_GENERATED_HEADER = resolve(
+  ROOT, 'native', 'remote-desktop-common', 'brand_logo_generated.h',
+);
 /**
  * 20 logical px at 100/150/200/300% DPI. The indicator picks the nearest size
  * at or above what the monitor needs, so every common scale gets exact pixels
@@ -200,15 +203,20 @@ inline constexpr int kLogoBitmapCount =
 const isCheck = process.argv.includes('--check');
 if (import.meta.url === `file://${process.argv[1]}`) {
   const rendered = await renderHeader();
+  const targets = [GENERATED_HEADER, COMMON_GENERATED_HEADER];
   if (isCheck) {
-    const current = await readFile(GENERATED_HEADER, 'utf8').catch(() => '');
-    if (current !== rendered) {
-      console.error('brand_logo_generated.h is stale; run: node scripts/generate-remote-desktop-brand-asset.mjs');
-      process.exit(1);
+    for (const target of targets) {
+      const current = await readFile(target, 'utf8').catch(() => '');
+      if (current !== rendered) {
+        console.error(`${target} is stale; run: node scripts/generate-remote-desktop-brand-asset.mjs`);
+        process.exit(1);
+      }
     }
     console.log('brand_logo_generated.h matches the canonical logo');
   } else {
-    await writeFile(GENERATED_HEADER, rendered);
-    console.log(`wrote ${GENERATED_HEADER}`);
+    for (const target of targets) {
+      await writeFile(target, rendered);
+      console.log(`wrote ${target}`);
+    }
   }
 }

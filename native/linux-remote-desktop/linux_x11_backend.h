@@ -234,8 +234,8 @@ class X11DisplayAdapter final : public common::DisplayAdapter {
 
 /**
  * The on-screen "you are being watched/controlled" indicator: a small,
- * always-on-top, override-redirect window in the screen's top-right corner,
- * shown for as long as a session has a viewer or controller attached.
+ * always-on-top, override-redirect window in the screen's bottom-right corner,
+ * shown for as long as a session is active or ready.
  *
  * This is a genuine consent/transparency surface, not a cosmetic one --
  * macOS and Windows both ship a real one (a signed helper process and a
@@ -243,6 +243,22 @@ class X11DisplayAdapter final : public common::DisplayAdapter {
  * requires it precisely so a session cannot become viewable without it. A
  * physically-present user at a Linux desktop deserves the same visibility.
  */
+struct X11Rect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+};
+
+[[nodiscard]] X11Rect ParseNetWorkarea(
+    const unsigned long* items, unsigned long item_count,
+    unsigned long desktop_index, bool has_desktop_index,
+    int screen_width, int screen_height) noexcept;
+
+[[nodiscard]] X11Rect ComputeDisclosureGeometry(
+    int desired_width, int desired_height, int work_x, int work_y,
+    int work_width, int work_height, int margin) noexcept;
+
 class X11DisclosureAdapter final : public common::DisclosureAdapter {
  public:
   explicit X11DisclosureAdapter(std::shared_ptr<X11Connection> connection) noexcept;
@@ -259,7 +275,9 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void RedrawLoop();
   void DrawLocked();
   void ResizeDisclosureLocked();
+  void ApplyRoundedShapeLocked(int width, int height, bool collapsed) noexcept;
   [[nodiscard]] int DesiredWidthLocked() const noexcept;
+  [[nodiscard]] int DesiredHeightLocked() const noexcept;
   void SnapshotActivity(std::int64_t now_ms, bool* active, int* frame) const noexcept;
 
   std::shared_ptr<X11Connection> connection_;
@@ -276,7 +294,8 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   std::atomic<bool> collapsed_{true};
   std::atomic<std::int64_t> collapse_deadline_ms_{0};
   common::LocalIndicatorActivityState activity_state_{};
-  int actual_window_width_ = 54;
+  int actual_window_width_ = common::kLocalIndicatorIdleWidth;
+  int actual_window_height_ = common::kLocalIndicatorCollapsedHeight;
   int last_drawn_frame_ = -1;
 };
 

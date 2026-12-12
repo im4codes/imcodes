@@ -1,5 +1,6 @@
 #include "linux_x11_backend.h"
 #include "../remote-desktop-common/aidesk_product_name.h"
+#include "../remote-desktop-common/brand_logo_generated.h"
 #include "../remote-desktop-common/data_channel_constants.h"
 #include "../remote-desktop-common/local_indicator_visuals.h"
 #include "../posix-shared/local_management_open_window_posix.h"
@@ -27,6 +28,7 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/shape.h>
 #include <X11/keysym.h>
 
 namespace imcodes::remote_desktop::linux_platform {
@@ -1618,17 +1620,312 @@ bool X11DisplayAdapter::SetScale(std::string_view, double) {
 // ── X11DisclosureAdapter ────────────────────────────────────────────────────
 
 namespace {
-constexpr int kDisclosureWidth = 300;
-constexpr int kDisclosureHeight = 34;
-constexpr int kDisclosureMargin = 0;
-// A strong, unmistakable color -- the same "this is being watched" register
-// screen-recording indicators everywhere use, not a color that could be
-// mistaken for ordinary desktop chrome.
-constexpr unsigned long kDisclosureBackground = 0xC0392B;  // 0xRRGGBB
-constexpr unsigned long kDisclosureViewingBackground = 0xC27A13;
-constexpr unsigned long kDisclosureIdleBackground = 0x1677A8;
-constexpr unsigned long kDisclosureForeground = 0xFFFFFF;
+constexpr int kDisclosureExpandedWidth = 320;
+constexpr int kDisclosureExpandedHeight = 84;
+constexpr int kDisclosureCollapsedHeight =
+    common::kLocalIndicatorCollapsedHeight;
+constexpr int kDisclosureMargin = 14;
+constexpr int kDisclosureCollapsedRadius = 12;
+constexpr int kDisclosureExpandedRadius = 16;
+constexpr int kDisclosureLogoSize = 20;
+constexpr std::uint8_t kSurfaceR = 5;
+constexpr std::uint8_t kSurfaceG = 16;
+constexpr std::uint8_t kSurfaceB = 29;
+
+struct DisclosureRgb {
+  std::uint8_t r;
+  std::uint8_t g;
+  std::uint8_t b;
+};
+
+struct DisclosurePalette {
+  DisclosureRgb surface;
+  DisclosureRgb border;
+  DisclosureRgb title;
+  DisclosureRgb detail;
+  DisclosureRgb collapse_fill;
+  DisclosureRgb collapse_border;
+  DisclosureRgb collapse_arrow;
+};
+
+DisclosurePalette CurrentDisclosurePalette(bool paused, std::uint32_t viewers,
+                                           std::uint32_t controllers) noexcept {
+  const DisclosureRgb border = paused
+      ? DisclosureRgb{129, 139, 151}
+      : controllers > 0
+      ? DisclosureRgb{244, 80, 112}
+      : viewers > 0 ? DisclosureRgb{242, 169, 59}
+                    : DisclosureRgb{50, 196, 255};
+  return DisclosurePalette{
+      DisclosureRgb{kSurfaceR, kSurfaceG, kSurfaceB},
+      border,
+      DisclosureRgb{227, 247, 255},
+      DisclosureRgb{137, 177, 205},
+      DisclosureRgb{10, 35, 55},
+      DisclosureRgb{43, 111, 149},
+      DisclosureRgb{119, 213, 255},
+  };
+}
+
+unsigned long PackMaskChannel(unsigned long mask, std::uint8_t val) noexcept {
+  if (mask == 0) return 0;
+  int shift = 0;
+  while (((mask >> shift) & 1UL) == 0 && shift < 32) ++shift;
+  const unsigned long max_val = mask >> shift;
+  const unsigned long scaled =
+      (static_cast<unsigned long>(val) * max_val + 127UL) / 255UL;
+  return (scaled << shift) & mask;
+}
+
+unsigned long ResolveX11ColorPixel(Display* display, int screen,
+                                   DisclosureRgb rgb) noexcept {
+  Visual* visual = DefaultVisual(display, screen);
+  if (visual != nullptr && visual->c_class == TrueColor &&
+      visual->red_mask != 0 && visual->green_mask != 0 &&
+      visual->blue_mask != 0) {
+    unsigned long pixel = PackMaskChannel(visual->red_mask, rgb.r) |
+                          PackMaskChannel(visual->green_mask, rgb.g) |
+                          PackMaskChannel(visual->blue_mask, rgb.b);
+    if (DefaultDepth(display, screen) == 32) {
+      const unsigned long rgb_masks =
+          visual->red_mask | visual->green_mask | visual->blue_mask;
+      pixel |= (~rgb_masks) & 0xFFFFFFFFUL;
+    }
+    return pixel;
+  }
+  XColor color{};
+  color.red = static_cast<unsigned short>(rgb.r) * 257U;
+  color.green = static_cast<unsigned short>(rgb.g) * 257U;
+  color.blue = static_cast<unsigned short>(rgb.b) * 257U;
+  color.flags = DoRed | DoGreen | DoBlue;
+  if (XAllocColor(display, DefaultColormap(display, screen), &color) != 0) {
+    return color.pixel;
+  }
+  return (rgb.r > 128 || rgb.g > 128 || rgb.b > 128)
+      ? WhitePixel(display, screen)
+      : BlackPixel(display, screen);
+}
+
+const imcodes::rd::brand::LogoBitmap* SelectX11LogoBitmap(int wanted) noexcept {
+  const imcodes::rd::brand::LogoBitmap* best = nullptr;
+  for (int i = 0; i < imcodes::rd::brand::kLogoBitmapCount; ++i) {
+    const auto& candidate = imcodes::rd::brand::kLogoBitmaps[i];
+    if (candidate.size >= wanted && (!best || candidate.size < best->size)) {
+      best = &candidate;
+    }
+  }
+  if (best != nullptr) return best;
+  for (int i = 0; i < imcodes::rd::brand::kLogoBitmapCount; ++i) {
+    if (best == nullptr ||
+        imcodes::rd::brand::kLogoBitmaps[i].size > best->size) {
+      best = &imcodes::rd::brand::kLogoBitmaps[i];
+    }
+  }
+  return best;
+}
+
+bool DrawX11BrandLogo(Display* display, int screen, Window window, GC gc,
+                      int x, int y, int wanted_size) noexcept {
+  Visual* visual = DefaultVisual(display, screen);
+  const int depth = DefaultDepth(display, screen);
+  if (visual == nullptr || visual->c_class != TrueColor ||
+      (depth != 24 && depth != 32) || visual->red_mask == 0 ||
+      visual->green_mask == 0 || visual->blue_mask == 0) {
+    return false;
+  }
+  const auto* bitmap = SelectX11LogoBitmap(wanted_size);
+  if (bitmap == nullptr || bitmap->premultiplied_bgra == nullptr ||
+      bitmap->size <= 0) {
+    return false;
+  }
+  const int size = bitmap->size;
+  XImage* img = XCreateImage(
+      display, visual, static_cast<unsigned int>(depth), ZPixmap, 0, nullptr,
+      static_cast<unsigned int>(size), static_cast<unsigned int>(size), 32, 0);
+  if (img == nullptr || img->bytes_per_line <= 0) {
+    if (img != nullptr) XDestroyImage(img);
+    return false;
+  }
+  img->data = static_cast<char*>(std::calloc(
+      static_cast<std::size_t>(img->bytes_per_line),
+      static_cast<std::size_t>(size)));
+  if (img->data == nullptr) {
+    XDestroyImage(img);
+    return false;
+  }
+  const unsigned long rgb_masks =
+      visual->red_mask | visual->green_mask | visual->blue_mask;
+  const unsigned long alpha_fill =
+      (depth == 32) ? ((~rgb_masks) & 0xFFFFFFFFUL) : 0UL;
+  for (int py = 0; py < size; ++py) {
+    for (int px = 0; px < size; ++px) {
+      const std::size_t off =
+          (static_cast<std::size_t>(py) * static_cast<std::size_t>(size) +
+           static_cast<std::size_t>(px)) *
+          4U;
+      const int pb = bitmap->premultiplied_bgra[off + 0];
+      const int pg = bitmap->premultiplied_bgra[off + 1];
+      const int pr = bitmap->premultiplied_bgra[off + 2];
+      const int a = bitmap->premultiplied_bgra[off + 3];
+      const int inv_a = 255 - a;
+      const std::uint8_t out_r = static_cast<std::uint8_t>(
+          std::min(255, pr + (kSurfaceR * inv_a + 127) / 255));
+      const std::uint8_t out_g = static_cast<std::uint8_t>(
+          std::min(255, pg + (kSurfaceG * inv_a + 127) / 255));
+      const std::uint8_t out_b = static_cast<std::uint8_t>(
+          std::min(255, pb + (kSurfaceB * inv_a + 127) / 255));
+      const unsigned long pixel = PackMaskChannel(visual->red_mask, out_r) |
+                                  PackMaskChannel(visual->green_mask, out_g) |
+                                  PackMaskChannel(visual->blue_mask, out_b) |
+                                  alpha_fill;
+      XPutPixel(img, px, py, pixel);
+    }
+  }
+  XPutImage(display, window, gc, img, 0, 0, x, y,
+            static_cast<unsigned int>(size), static_cast<unsigned int>(size));
+  XDestroyImage(img);
+  return true;
+}
+
+void FillRoundedRect(Display* display, Drawable drawable, GC gc, int x, int y,
+                     int width, int height, int radius) noexcept {
+  if (width <= 0 || height <= 0) return;
+  const int r = std::max(0, std::min(radius, std::min(width, height) / 2));
+  if (r == 0) {
+    XFillRectangle(display, drawable, gc, x, y,
+                   static_cast<unsigned int>(width),
+                   static_cast<unsigned int>(height));
+    return;
+  }
+  const int d = r * 2;
+  XFillArc(display, drawable, gc, x, y, static_cast<unsigned int>(d),
+           static_cast<unsigned int>(d), 90 * 64, 90 * 64);
+  XFillArc(display, drawable, gc, x + width - d, y,
+           static_cast<unsigned int>(d), static_cast<unsigned int>(d), 0,
+           90 * 64);
+  XFillArc(display, drawable, gc, x, y + height - d,
+           static_cast<unsigned int>(d), static_cast<unsigned int>(d),
+           180 * 64, 90 * 64);
+  XFillArc(display, drawable, gc, x + width - d, y + height - d,
+           static_cast<unsigned int>(d), static_cast<unsigned int>(d),
+           270 * 64, 90 * 64);
+  if (width > d) {
+    XFillRectangle(display, drawable, gc, x + r, y,
+                   static_cast<unsigned int>(width - d),
+                   static_cast<unsigned int>(height));
+  }
+  if (height > d) {
+    XFillRectangle(display, drawable, gc, x, y + r,
+                   static_cast<unsigned int>(width),
+                   static_cast<unsigned int>(height - d));
+  }
+}
+
+X11Rect ResolveDisclosureWorkArea(Display* display, int screen) noexcept {
+  const int screen_w = std::max(1, DisplayWidth(display, screen));
+  const int screen_h = std::max(1, DisplayHeight(display, screen));
+  const Window root = RootWindow(display, screen);
+  const Atom workarea_atom = XInternAtom(display, "_NET_WORKAREA", True);
+  if (workarea_atom == None) return X11Rect{0, 0, screen_w, screen_h};
+
+  unsigned long desktop_idx = 0;
+  bool has_desktop = false;
+  const Atom current_desktop_atom =
+      XInternAtom(display, "_NET_CURRENT_DESKTOP", True);
+  if (current_desktop_atom != None) {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* data = nullptr;
+    if (XGetWindowProperty(display, root, current_desktop_atom, 0, 1, False,
+                           XA_CARDINAL, &actual_type, &actual_format,
+                           &nitems, &bytes_after, &data) == Success &&
+        data != nullptr) {
+      if (actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 1) {
+        desktop_idx = *reinterpret_cast<const unsigned long*>(data);
+        has_desktop = true;
+      }
+      XFree(data);
+    }
+  }
+
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long nitems = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  X11Rect result{0, 0, screen_w, screen_h};
+  if (XGetWindowProperty(display, root, workarea_atom, 0, 64, False,
+                         XA_CARDINAL, &actual_type, &actual_format,
+                         &nitems, &bytes_after, &data) == Success &&
+      data != nullptr) {
+    if (actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 4) {
+      result = ParseNetWorkarea(
+          reinterpret_cast<const unsigned long*>(data), nitems,
+          desktop_idx, has_desktop, screen_w, screen_h);
+    }
+    XFree(data);
+  }
+  return result;
+}
 }  // namespace
+
+X11Rect ParseNetWorkarea(const unsigned long* items,
+                         unsigned long item_count,
+                         unsigned long desktop_index,
+                         bool has_desktop_index,
+                         int screen_width,
+                         int screen_height) noexcept {
+  const int safe_sw = std::max(1, screen_width);
+  const int safe_sh = std::max(1, screen_height);
+  const X11Rect fallback{0, 0, safe_sw, safe_sh};
+  if (items == nullptr || item_count < 4) return fallback;
+  unsigned long base = 0;
+  if (has_desktop_index) {
+    if (desktop_index <= (item_count - 4) / 4) {
+      base = desktop_index * 4;
+    } else if (item_count != 4) {
+      return fallback;
+    }
+  }
+  const unsigned long raw_x = items[base + 0];
+  const unsigned long raw_y = items[base + 1];
+  const unsigned long raw_w = items[base + 2];
+  const unsigned long raw_h = items[base + 3];
+  if (raw_x >= static_cast<unsigned long>(safe_sw) ||
+      raw_y >= static_cast<unsigned long>(safe_sh) ||
+      raw_w == 0 || raw_h == 0 ||
+      raw_w > static_cast<unsigned long>(safe_sw) ||
+      raw_h > static_cast<unsigned long>(safe_sh)) {
+    return fallback;
+  }
+  const int wx = static_cast<int>(raw_x);
+  const int wy = static_cast<int>(raw_y);
+  const int ww = std::min(static_cast<int>(raw_w), safe_sw - wx);
+  const int wh = std::min(static_cast<int>(raw_h), safe_sh - wy);
+  if (ww < common::kLocalIndicatorIdleWidth ||
+      wh < common::kLocalIndicatorCollapsedHeight) {
+    return fallback;
+  }
+  return X11Rect{wx, wy, ww, wh};
+}
+
+X11Rect ComputeDisclosureGeometry(int desired_width, int desired_height,
+                                  int work_x, int work_y,
+                                  int work_width, int work_height,
+                                  int margin) noexcept {
+  const int safe_ww = std::max(1, work_width);
+  const int safe_wh = std::max(1, work_height);
+  const int safe_margin = std::max(0, margin);
+  const int clamped_w = std::max(1, std::min(desired_width, safe_ww));
+  const int clamped_h = std::max(1, std::min(desired_height, safe_wh));
+  const int x =
+      std::max(work_x, work_x + safe_ww - clamped_w - safe_margin);
+  const int y =
+      std::max(work_y, work_y + safe_wh - clamped_h - safe_margin);
+  return X11Rect{x, y, clamped_w, clamped_h};
+}
 
 X11DisclosureAdapter::X11DisclosureAdapter(
     std::shared_ptr<X11Connection> connection) noexcept
@@ -1683,7 +1980,7 @@ void X11DisclosureAdapter::SnapshotActivity(std::int64_t now_ms,
 }
 
 int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
-  if (!collapsed_.load()) return kDisclosureWidth;
+  if (!collapsed_.load()) return kDisclosureExpandedWidth;
   bool activity_active = false;
   int frame = 0;
   SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
@@ -1692,18 +1989,52 @@ int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
                                               activity_active);
 }
 
+int X11DisclosureAdapter::DesiredHeightLocked() const noexcept {
+  return collapsed_.load() ? kDisclosureCollapsedHeight
+                           : kDisclosureExpandedHeight;
+}
+
 void X11DisclosureAdapter::NotifyActivity() noexcept {
   std::lock_guard<std::mutex> lock(activity_mutex_);
   activity_state_.RecordEvent(NowMicroseconds() / 1000);
 }
 
+void X11DisclosureAdapter::ApplyRoundedShapeLocked(int width, int height,
+                                                   bool collapsed) noexcept {
+  Display* display = Dpy(connection_);
+  if (display == nullptr || window_ == 0 || width <= 0 || height <= 0) return;
+  int shape_event = 0;
+  int shape_error = 0;
+  if (XShapeQueryExtension(display, &shape_event, &shape_error) == 0) return;
+  Pixmap mask = XCreatePixmap(display, window_, static_cast<unsigned int>(width),
+                              static_cast<unsigned int>(height), 1);
+  if (mask == 0) return;
+  GC mask_gc = XCreateGC(display, mask, 0, nullptr);
+  if (mask_gc == nullptr) {
+    XFreePixmap(display, mask);
+    return;
+  }
+  XSetForeground(display, mask_gc, 0);
+  XFillRectangle(display, mask, mask_gc, 0, 0,
+                 static_cast<unsigned int>(width),
+                 static_cast<unsigned int>(height));
+  XSetForeground(display, mask_gc, 1);
+  const int radius =
+      collapsed ? kDisclosureCollapsedRadius : kDisclosureExpandedRadius;
+  FillRoundedRect(display, mask, mask_gc, 0, 0, width, height, radius);
+  XShapeCombineMask(display, window_, ShapeBounding, 0, 0, mask, ShapeSet);
+  XFreeGC(display, mask_gc);
+  XFreePixmap(display, mask);
+}
+
 void X11DisclosureAdapter::DrawLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
-  const std::string text = text_;
+  const int screen = DefaultScreen(display);
   GC gc = reinterpret_cast<GC>(gc_);
   const auto viewers = viewers_.load();
   const auto controllers = controllers_.load();
+  const bool paused = access_paused_.load();
   const bool collapsed = collapsed_.load();
   bool activity_active = false;
   int frame = 0;
@@ -1711,50 +2042,111 @@ void X11DisclosureAdapter::DrawLocked() {
   // Draw strictly against the already-presented X11 window geometry; only
   // ResizeDisclosureLocked / XCreateWindow updates actual_window_width_.
   const int width = actual_window_width_;
+  const int height = actual_window_height_;
   last_drawn_frame_ = activity_active ? frame : -1;
-  const unsigned long background = access_paused_.load()
-      ? 0x747E89
-      : controllers > 0
-      ? kDisclosureBackground
-      : viewers > 0 ? kDisclosureViewingBackground : kDisclosureIdleBackground;
-  XSetForeground(display, gc, background);
-  XFillRectangle(display, window_, gc, 0, 0, width, kDisclosureHeight);
-  XSetForeground(display, gc, kDisclosureForeground);
+
+  const DisclosurePalette palette =
+      CurrentDisclosurePalette(paused, viewers, controllers);
+  const unsigned long surface_pixel =
+      ResolveX11ColorPixel(display, screen, palette.surface);
+  const unsigned long border_pixel =
+      ResolveX11ColorPixel(display, screen, palette.border);
+  const unsigned long title_pixel =
+      ResolveX11ColorPixel(display, screen, palette.title);
+  const unsigned long detail_pixel =
+      ResolveX11ColorPixel(display, screen, palette.detail);
+
+  const int radius =
+      collapsed ? kDisclosureCollapsedRadius : kDisclosureExpandedRadius;
+  XSetForeground(display, gc, border_pixel);
+  XFillRectangle(display, window_, gc, 0, 0,
+                 static_cast<unsigned int>(width),
+                 static_cast<unsigned int>(height));
+  if (width > 4 && height > 4) {
+    XSetForeground(display, gc, surface_pixel);
+    FillRoundedRect(display, window_, gc, 2, 2, width - 4, height - 4,
+                    std::max(1, radius - 2));
+  }
+
   if (collapsed) {
+    XSetForeground(display, gc, border_pixel);
     const char arrow[] = {common::LocalIndicatorExpandChevron(
         common::LocalIndicatorEdge::kRight), '\0'};
-    XDrawString(display, window_, gc, 7, kDisclosureHeight / 2 + 5,
-                arrow, 1);
+    XDrawString(display, window_, gc, 7, height / 2 + 5, arrow, 1);
     const std::string badge = common::LocalIndicatorBadgeText(viewers);
     if (width >= common::kLocalIndicatorActiveWidth &&
         (viewers > 0 || controllers > 0 || activity_active)) {
-      DrawX11TinyRobot(display, window_, gc, 20, 7, frame, activity_active,
-                       background, kDisclosureForeground);
+      DrawX11TinyRobot(display, window_, gc, 20, 9, frame, activity_active,
+                       surface_pixel, border_pixel);
       if (!badge.empty()) {
-        XFillArc(display, window_, gc, 46, 5, 24, 24, 0, 360 * 64);
-        XSetForeground(display, gc, background);
+        XSetForeground(display, gc, border_pixel);
+        XFillArc(display, window_, gc, 46, 7, 24, 24, 0, 360 * 64);
+        XSetForeground(display, gc, surface_pixel);
         XDrawString(display, window_, gc, badge.size() > 1 ? 51 : 55,
-                    kDisclosureHeight / 2 + 5, badge.c_str(),
+                    height / 2 + 5, badge.c_str(),
                     static_cast<int>(badge.size()));
       } else {
-        XFillArc(display, window_, gc, 54, 13, 8, 8, 0, 360 * 64);
+        XSetForeground(display, gc, border_pixel);
+        XFillArc(display, window_, gc, 54, 15, 8, 8, 0, 360 * 64);
       }
     } else if (!badge.empty()) {
-      XFillArc(display, window_, gc, 26, 5, 24, 24, 0, 360 * 64);
-      XSetForeground(display, gc, background);
+      XSetForeground(display, gc, border_pixel);
+      XFillArc(display, window_, gc, 26, 7, 24, 24, 0, 360 * 64);
+      XSetForeground(display, gc, surface_pixel);
       XDrawString(display, window_, gc, badge.size() > 1 ? 31 : 35,
-                  kDisclosureHeight / 2 + 5, badge.c_str(),
+                  height / 2 + 5, badge.c_str(),
                   static_cast<int>(badge.size()));
-    } else {
-      const char* idle = access_paused_.load() ? "||" : "ai";
-      XDrawString(display, window_, gc, 28, kDisclosureHeight / 2 + 5, idle, 2);
+    } else if (!DrawX11BrandLogo(display, screen, window_, gc, 25,
+                                 (height - kDisclosureLogoSize) / 2,
+                                 kDisclosureLogoSize)) {
+      XSetForeground(display, gc, border_pixel);
+      XFillArc(display, window_, gc, 33, height / 2 - 4, 8, 8, 0, 360 * 64);
     }
   } else {
-    XDrawString(display, window_, gc, 12, kDisclosureHeight / 2 + 5,
-                text.c_str(), static_cast<int>(text.size()));
+    const int logo_x = 16;
+    const int logo_y = 14;
+    if (!DrawX11BrandLogo(display, screen, window_, gc, logo_x, logo_y,
+                          kDisclosureLogoSize)) {
+      XSetForeground(display, gc, border_pixel);
+      XFillArc(display, window_, gc, logo_x + 4, logo_y + 4, 12, 12, 0,
+               360 * 64);
+    }
+
+    XSetForeground(display, gc, title_pixel);
+    const std::string heading = (width >= 260)
+        ? (std::string(common::kAiDeskProductName) + " - Remote Desktop")
+        : std::string(common::kAiDeskProductName);
+    XDrawString(display, window_, gc, logo_x + kDisclosureLogoSize + 10, 29,
+                heading.c_str(), static_cast<int>(heading.size()));
+
+    XSetForeground(display, gc, detail_pixel);
+    const std::string status = paused
+        ? "REMOTE ACCESS PAUSED"
+        : (viewers == 0 && controllers == 0)
+        ? "IDLE - CLICK TO OPEN PANEL"
+        : std::to_string(viewers) + " VIEWING - " +
+              std::to_string(controllers) + " CONTROLLING";
+    XDrawString(display, window_, gc, 18, 60, status.c_str(),
+                static_cast<int>(status.size()));
+
+    const int btn_w = 26;
+    const int btn_h = 24;
+    const int btn_x = std::max(0, width - btn_w - 14);
+    const int btn_y = 14;
+    const unsigned long collapse_fill =
+        ResolveX11ColorPixel(display, screen, palette.collapse_fill);
+    const unsigned long collapse_border =
+        ResolveX11ColorPixel(display, screen, palette.collapse_border);
+    const unsigned long collapse_arrow =
+        ResolveX11ColorPixel(display, screen, palette.collapse_arrow);
+    XSetForeground(display, gc, collapse_border);
+    FillRoundedRect(display, window_, gc, btn_x, btn_y, btn_w, btn_h, 8);
+    XSetForeground(display, gc, collapse_fill);
+    FillRoundedRect(display, window_, gc, btn_x + 1, btn_y + 1, btn_w - 2,
+                    btn_h - 2, 7);
+    XSetForeground(display, gc, collapse_arrow);
     const char collapse[] = {'>', '\0'};
-    XDrawString(display, window_, gc, width - 18,
-                kDisclosureHeight / 2 + 5, collapse, 1);
+    XDrawString(display, window_, gc, btn_x + 10, btn_y + 16, collapse, 1);
   }
   XFlush(display);
 }
@@ -1763,11 +2155,17 @@ void X11DisclosureAdapter::ResizeDisclosureLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
   const int screen = DefaultScreen(display);
-  const int width = DesiredWidthLocked();
-  XMoveResizeWindow(display, window_,
-                    DisplayWidth(display, screen) - width - kDisclosureMargin,
-                    kDisclosureMargin, width, kDisclosureHeight);
-  actual_window_width_ = width;
+  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+  const bool collapsed = collapsed_.load();
+  const X11Rect geom = ComputeDisclosureGeometry(
+      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
+      work.height, kDisclosureMargin);
+  XMoveResizeWindow(display, window_, geom.x, geom.y,
+                    static_cast<unsigned int>(geom.width),
+                    static_cast<unsigned int>(geom.height));
+  actual_window_width_ = geom.width;
+  actual_window_height_ = geom.height;
+  ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
   XMapRaised(display, window_);
   DrawLocked();
 }
@@ -1794,12 +2192,14 @@ void X11DisclosureAdapter::RedrawLoop() {
         if (event.type == ButtonPress && event.xbutton.button == Button1) {
           const bool collapsed = collapsed_.load();
           const int width = actual_window_width_;
-          if (collapsed || event.xbutton.x >= width - 30) {
-            collapsed_ = !collapsed;
-            collapse_deadline_ms_ = !collapsed && viewers_.load() > 0
-                ? NowMicroseconds() / 1000 +
-                      common::kLocalIndicatorAutoCollapseDelayMs
-                : 0;
+          if (collapsed || event.xbutton.x >= std::max(width / 2, width - 48)) {
+            const bool next_collapsed = !collapsed;
+            collapsed_ = next_collapsed;
+            collapse_deadline_ms_ =
+                (!next_collapsed && viewers_.load() > 0)
+                    ? NowMicroseconds() / 1000 +
+                          common::kLocalIndicatorAutoCollapseDelayMs
+                    : 0;
             ResizeDisclosureLocked();
             saw_expose = false;
             continue;
@@ -1808,7 +2208,8 @@ void X11DisclosureAdapter::RedrawLoop() {
         }
       }
       if (saw_expose) {
-        if (DesiredWidthLocked() != actual_window_width_) {
+        if (DesiredWidthLocked() != actual_window_width_ ||
+            DesiredHeightLocked() != actual_window_height_) {
           ResizeDisclosureLocked();
         } else {
           DrawLocked();
@@ -1825,7 +2226,8 @@ void X11DisclosureAdapter::RedrawLoop() {
         bool activity_active = false;
         int frame = 0;
         SnapshotActivity(now_ms, &activity_active, &frame);
-        if (DesiredWidthLocked() != actual_window_width_) {
+        if (DesiredWidthLocked() != actual_window_width_ ||
+            DesiredHeightLocked() != actual_window_height_) {
           ResizeDisclosureLocked();
         } else if (activity_active ? frame != last_drawn_frame_
                                    : last_drawn_frame_ != -1) {
@@ -1859,11 +2261,12 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   if (display == nullptr) return false;
 
   std::lock_guard<std::mutex> lock(state_mutex_);
-  text_ = viewers == 0
-      ? (access_paused_.load() ? "||" : "ai")
-      : "\xE2\x97\x8F " + std::string(common::kAiDeskProductName) + ": " +
-            std::to_string(viewers) +
-            " viewer(s), " + std::to_string(controllers) + " controlling";
+  text_ = access_paused_.load()
+      ? "REMOTE ACCESS PAUSED"
+      : viewers == 0
+      ? "IDLE - CLICK TO OPEN PANEL"
+      : std::to_string(viewers) + " VIEWING - " +
+            std::to_string(controllers) + " CONTROLLING";
   viewers_.store(viewers);
   controllers_.store(controllers);
   if (viewers == 0) {
@@ -1877,10 +2280,11 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   }
 
   const int screen = DefaultScreen(display);
-  const int screen_width = DisplayWidth(display, screen);
-  const int width = DesiredWidthLocked();
-  const int x = screen_width - width - kDisclosureMargin;
-  const int y = kDisclosureMargin;
+  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+  const bool collapsed = collapsed_.load();
+  const X11Rect geom = ComputeDisclosureGeometry(
+      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
+      work.height, kDisclosureMargin);
 
   XSetWindowAttributes attributes;
   attributes.override_redirect = True;  // Bypasses the window manager
@@ -1891,16 +2295,21 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
                                         // able to see needs, without
                                         // depending on any particular WM's
                                         // cooperation with "always on top".
-  attributes.background_pixel = kDisclosureBackground;
+  attributes.background_pixel = ResolveX11ColorPixel(
+      display, screen, DisclosureRgb{kSurfaceR, kSurfaceG, kSurfaceB});
   attributes.event_mask = ExposureMask | ButtonPressMask;
   window_ = XCreateWindow(
-      display, DefaultRootWindow(display), x, y, width,
-      kDisclosureHeight, 0, CopyFromParent, InputOutput, CopyFromParent,
-      CWOverrideRedirect | CWBackPixel | CWEventMask, &attributes);
+      display, DefaultRootWindow(display), geom.x, geom.y,
+      static_cast<unsigned int>(geom.width),
+      static_cast<unsigned int>(geom.height), 0, CopyFromParent, InputOutput,
+      CopyFromParent, CWOverrideRedirect | CWBackPixel | CWEventMask,
+      &attributes);
   if (window_ == 0) return false;
-  actual_window_width_ = width;
+  actual_window_width_ = geom.width;
+  actual_window_height_ = geom.height;
   gc_ = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(
       XCreateGC(display, window_, 0, nullptr)));
+  ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
   XMapRaised(display, window_);
   DrawLocked();
 
@@ -1918,10 +2327,16 @@ void X11DisclosureAdapter::Hide() noexcept {
 void X11DisclosureAdapter::SetAccessPaused(bool paused) noexcept {
   std::lock_guard<std::mutex> lock(state_mutex_);
   access_paused_ = paused;
-  if (viewers_.load() == 0) {
-    text_ = paused ? "||" : "ai";
-  }
-  if (DesiredWidthLocked() != actual_window_width_) {
+  const auto viewers = viewers_.load();
+  const auto controllers = controllers_.load();
+  text_ = paused
+      ? "REMOTE ACCESS PAUSED"
+      : viewers == 0
+      ? "IDLE - CLICK TO OPEN PANEL"
+      : std::to_string(viewers) + " VIEWING - " +
+            std::to_string(controllers) + " CONTROLLING";
+  if (DesiredWidthLocked() != actual_window_width_ ||
+      DesiredHeightLocked() != actual_window_height_) {
     ResizeDisclosureLocked();
   } else {
     DrawLocked();

@@ -60,6 +60,7 @@ $ExpectedSources = @(
 )
 $ExpectedCommonSources = @(
   'aidesk_product_name.h',
+  'brand_logo_generated.h',
   'audio_loopback_buffer.h',
   'local_management_types.h',
   'local_management_open_window.h',
