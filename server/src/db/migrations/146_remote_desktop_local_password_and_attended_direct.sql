@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- Local single-machine connection passwords (lifetime + single-use with
 -- flash-disconnect recovery) and passwordless direct attended connections via
 -- active public IDs.
@@ -66,7 +67,7 @@ ALTER TABLE remote_desktop_guest_sessions
     OR (actor_kind = 'attended_link')
   );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_rd_guest_sessions_one_live_direct_attended
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_rd_guest_sessions_one_live_direct_attended
   ON remote_desktop_guest_sessions(host_id, browser_key_hash)
   WHERE link_id IS NULL
     AND actor_kind = 'attended_link'
