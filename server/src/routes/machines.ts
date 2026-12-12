@@ -113,6 +113,7 @@ import {
 import {
   evaluateWindowsControlledNodeTransition,
   hasWindowsControlledNodeTransitionConfig,
+  resolveAuthoritativeControlledNodeDaemonVersion,
 } from '../services/windows-controlled-node-transition.js';
 
 /** A node only has to reach its own disk, so this stays short. */
@@ -624,17 +625,23 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth({ allowBindOnlyKey: true }
     arch: string | null;
     abi_profile: unknown;
     daemon_version: string | null;
+    status?: string | null;
+    last_heartbeat_at?: number | null;
+    controlled_transition_auth_generation?: string | null;
   }>(
-    'SELECT node_role, revoked_at, os, arch, abi_profile, daemon_version FROM servers WHERE id = $1',
+    `SELECT node_role, revoked_at, os, arch, abi_profile, daemon_version,
+            status, last_heartbeat_at, controlled_transition_auth_generation
+       FROM servers WHERE id = $1`,
     [serverId],
   );
   if (!row || row.revoked_at !== null || row.node_role !== NODE_ROLE.CONTROLLED) {
     return c.json({ error: 'not_found' }, 404);
   }
   const existingBridge = WsBridge.find(serverId);
-  const effectiveDaemonVersion = existingBridge?.isDaemonConnected?.()
-    ? existingBridge.getDaemonVersion?.() ?? null
-    : row.daemon_version;
+  const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+    liveBridge: existingBridge,
+    dbRow: row,
+  });
   const availability = await resolveControlledNodeUpgradeArtifactAvailability({
     os: row.os,
     arch: row.arch,

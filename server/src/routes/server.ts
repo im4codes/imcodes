@@ -63,7 +63,10 @@ import { globalTaskHub } from '../services/global-task-hub.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { normalizeServerRemarkInput, sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { resolveControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
-import { hasWindowsControlledNodeTransitionConfig } from '../services/windows-controlled-node-transition.js';
+import {
+  hasWindowsControlledNodeTransitionConfig,
+  resolveAuthoritativeControlledNodeDaemonVersion,
+} from '../services/windows-controlled-node-transition.js';
 import { sha256Hex, randomHex } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
 import { z } from 'zod';
@@ -1236,6 +1239,9 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     arch?: string | null;
     abi_profile?: unknown;
     daemon_version?: string | null;
+    status?: string | null;
+    last_heartbeat_at?: number | null;
+    controlled_transition_auth_generation?: string | null;
   }) | null;
   let controlledUpgradeTargetVersion: string | undefined;
   if (srv?.node_role === NODE_ROLE.CONTROLLED) {
@@ -1245,9 +1251,10 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     }
     if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
       const existingBridge = WsBridge.find?.(serverId);
-      const effectiveDaemonVersion = existingBridge?.isDaemonConnected?.()
-        ? existingBridge.getDaemonVersion?.() ?? null
-        : srv.daemon_version;
+      const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+        liveBridge: existingBridge,
+        dbRow: srv,
+      });
       const availability = await resolveControlledNodeUpgradeArtifactAvailability({
         os: srv.os,
         arch: srv.arch,

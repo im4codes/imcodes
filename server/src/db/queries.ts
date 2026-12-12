@@ -811,14 +811,32 @@ export async function updateServerHeartbeat(
   daemonVersion?: string | null,
   controlledCapabilities?: readonly string[],
   runtimeArch?: string | null,
-  options?: { clearDaemonVersion?: boolean },
-): Promise<void> {
+  options?: {
+    clearDaemonVersion?: boolean;
+    controlledTransitionAuthGeneration?: string | null;
+  },
+): Promise<boolean> {
   const heartbeatAt = Date.now();
   const staleCutoff = heartbeatAt - MACHINE_PRESENCE_STALENESS_MS;
   const clearDaemonVersion = options?.clearDaemonVersion === true;
+  const hasAuthGenOption = options?.controlledTransitionAuthGeneration !== undefined;
   const normalizedVersion = typeof daemonVersion === 'string' && daemonVersion.trim()
     ? daemonVersion.trim()
     : null;
+  const normalizedAuthGen = typeof options?.controlledTransitionAuthGeneration === 'string'
+    && options.controlledTransitionAuthGeneration.trim()
+    ? options.controlledTransitionAuthGeneration.trim()
+    : null;
+  const params: unknown[] = [
+    heartbeatAt,
+    'online',
+    normalizedVersion,
+    controlledCapabilities !== undefined ? JSON.stringify(controlledCapabilities) : null,
+    id,
+    controlledCapabilities !== undefined ? runtimeArch ?? null : null,
+    staleCutoff,
+    ...(hasAuthGenOption ? [normalizedAuthGen] : []),
+  ];
   // All assignment expressions read the old row. A fresh heartbeat keeps
   // the start of the current online period; a gap at the presence boundary
   // starts a new period, even if the slower offline cron has not run yet.
@@ -827,23 +845,20 @@ export async function updateServerHeartbeat(
   // When `clearDaemonVersion` is set (authoritative WS auth), a missing
   // version clears any stale persisted `daemon_version` so older/legacy
   // reconnects are never classified as already upgraded.
-  await db.execute(
+  const result = await db.execute(
     `UPDATE servers SET last_heartbeat_at = $1, status = $2,
          last_online_at = CASE
            WHEN status IS DISTINCT FROM $2 OR last_online_at IS NULL
              OR last_heartbeat_at IS NULL OR last_heartbeat_at <= $7
            THEN $1 ELSE last_online_at END,
          daemon_version = ${clearDaemonVersion ? '$3' : 'COALESCE($3, daemon_version)'},
+         ${hasAuthGenOption ? 'controlled_transition_auth_generation = $8,' : ''}
          controlled_capabilities = COALESCE($4::jsonb, controlled_capabilities),
          arch = COALESCE($6, arch)
        WHERE id = $5 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)`,
-    [
-      heartbeatAt, 'online',
-      normalizedVersion,
-      controlledCapabilities !== undefined ? JSON.stringify(controlledCapabilities) : null,
-      id, controlledCapabilities !== undefined ? runtimeArch ?? null : null, staleCutoff,
-    ],
+    params,
   );
+  return result && typeof result.changes === 'number' ? result.changes > 0 : true;
 }
 
 export async function updateServerStatus(db: Database, id: string, status: string, nowMs = Date.now()): Promise<void> {
@@ -852,7 +867,9 @@ export async function updateServerStatus(db: Database, id: string, status: strin
          last_offline_at = CASE WHEN $1 = 'offline' AND status = 'online'
            THEN $3 ELSE last_offline_at END,
          last_online_at = CASE WHEN $1 = 'online' AND (status IS DISTINCT FROM 'online' OR last_online_at IS NULL)
-           THEN $3 ELSE last_online_at END
+           THEN $3 ELSE last_online_at END,
+         controlled_transition_auth_generation = CASE WHEN $1 = 'offline'
+           THEN NULL ELSE controlled_transition_auth_generation END
        WHERE id = $2`,
     [status, id, nowMs],
   );

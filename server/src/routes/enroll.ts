@@ -35,6 +35,7 @@ import {
   buildWindowsTransitionDistributionEnv,
   evaluateWindowsControlledNodeTransition,
   normalizeControlledNodeOsAlias,
+  resolveAuthoritativeControlledNodeDaemonVersion,
   resolveWindowsTransitionArtifactDir,
   verifyWindowsTransitionalBundle,
   type VerifiedWindowsTransitionalBundle,
@@ -2091,9 +2092,13 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     arch: string | null;
     abi_profile?: unknown;
     daemon_version: string | null;
+    status?: string | null;
+    last_heartbeat_at?: number | null;
+    controlled_transition_auth_generation?: string | null;
     owner_status: string | null;
   }>(
     `SELECT id, token_hash, node_role, revoked_at, os, arch, abi_profile, daemon_version,
+            status, last_heartbeat_at, controlled_transition_auth_generation,
             (SELECT u.status FROM users u WHERE u.id = servers.user_id) AS owner_status
        FROM servers WHERE id = $1`,
     [serverId],
@@ -2191,9 +2196,18 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     ...(extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>) as Record<string, string | undefined>),
   };
   const liveBridge = WsBridge.find?.(server.id);
-  const effectiveDaemonVersion = liveBridge?.isDaemonConnected?.()
-    ? liveBridge.getDaemonVersion?.() ?? null
-    : server.daemon_version;
+  const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+    liveBridge,
+    dbRow: {
+      node_role: server.node_role,
+      os: srvOs ?? normalizedManifestOs,
+      daemon_version: server.daemon_version,
+      status: server.status,
+      last_heartbeat_at: server.last_heartbeat_at,
+      controlled_transition_auth_generation: server.controlled_transition_auth_generation,
+    },
+    env: runtimeEnv,
+  });
   const transitionDecision = evaluateWindowsControlledNodeTransition({
     nodeRole: server.node_role,
     os: srvOs ?? normalizedManifestOs,
