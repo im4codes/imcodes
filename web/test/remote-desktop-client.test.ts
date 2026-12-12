@@ -1847,6 +1847,27 @@ describe('RemoteDesktopClient', () => {
     // ...and as itself, immediately, once the worker says it takes it.
     socket.receive({ ...status, qualityPreference: true, qualityUltra: true });
     await vi.waitFor(() => expect(qualityControls().at(-1)).toMatchObject(ultra));
+
+    // Unlimited FPS is capped at 60 until the worker advertises `qualityFpsUncapped`.
+    const unlimited = { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' } as const;
+    expect(client.setQualityPreference(unlimited)).toBe(true);
+    expect(qualityControls().at(-1)).toMatchObject({ maxHeight: 0, maxFps: 60, maxBitrateBps: 0, priority: 'balanced' });
+    socket.receive({ ...status, qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    await vi.waitFor(() => expect(qualityControls().at(-1)).toMatchObject(unlimited));
+
+    // On a direct route, `unlimited` is never capped at 15 Mbps by latencyGuard,
+    // while relayed routes keep protection and clear any relay guard cap on upgrade to direct.
+    socket.receive({
+      ...status,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      qualityPreference: true,
+      qualityUltra: true,
+      qualityFpsUncapped: true,
+    });
+    const sentBeforeDirectLatency = qualityControls().length;
+    for (let i = 13; i <= 18; i += 1) await sample(i, 0.4);
+    expect(qualityControls()).toHaveLength(sentBeforeDirectLatency);
     client.stop();
   });
 

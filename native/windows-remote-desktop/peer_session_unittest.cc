@@ -253,11 +253,21 @@ TEST(PeerSessionTest,
   Json::Value clean_quality = BaseControlFrame(2, "set_quality_preference");
   clean_quality["maxHeight"] = 720;
   clean_quality["maxFps"] = 15;
-  clean_quality["maxBitrateBps"] = kMaxViewerVideoBitrateBps;
+  clean_quality["maxBitrateBps"] = kLegacyMaxViewerVideoBitrateBps;
   clean_quality["priority"] = "framerate";
   PeerSessionTestAccessor::ReceiveControlData(*session, clean_quality);
   EXPECT_EQ(PeerSessionTestAccessor::ViewerBitrateCeiling(*session),
-            kMaxViewerVideoBitrateBps);
+            kLegacyMaxViewerVideoBitrateBps);
+
+  // Unlimited preference stays capped on non-direct routes and unlocks only on direct.
+  Json::Value unlimited = BaseControlFrame(2, "set_quality_preference");
+  unlimited["maxHeight"] = 0;
+  unlimited["maxFps"] = 0;
+  unlimited["maxBitrateBps"] = 0;
+  unlimited["priority"] = "balanced";
+  PeerSessionTestAccessor::ReceiveControlData(*session, unlimited);
+  EXPECT_EQ(PeerSessionTestAccessor::ViewerBitrateCeiling(*session),
+            kPerPeerVideoBitrateBps);
 
   Json::Value polluted_keepalive = BaseControlFrame(3, kKeepaliveKind);
   polluted_keepalive["enabled"] = true;

@@ -350,11 +350,18 @@ export const REMOTE_DESKTOP_DISPLAY_ROTATION = {
 } as const;
 
 export const REMOTE_DESKTOP_QUALITY_PRESET = {
+  P2160_240: '2160p240',
+  P2160_120: '2160p120',
+  P2160_60: '2160p60',
+  P1440_120: '1440p120',
+  P1080_240: '1080p240',
   P2160_30: '2160p30',
   P1440_60: '1440p60',
+  P1080_120: '1080p120',
   P2160_15: '2160p15',
   P1440_30: '1440p30',
   P1080_60: '1080p60',
+  P720_120: '720p120',
   P1080_30: '1080p30',
   P1080_15: '1080p15',
   P720_60: '720p60',
@@ -385,16 +392,17 @@ export type RemoteDesktopQualityPriority =
 export const REMOTE_DESKTOP_QUALITY_MAX_HEIGHTS = [0, 720, 1080, 1440, 2160] as const;
 /** Minimum encoded height for a source that can provide a full HD frame. */
 export const REMOTE_DESKTOP_QUALITY_MIN_HEIGHT = 1080;
-export const REMOTE_DESKTOP_QUALITY_MAX_FPS = [15, 30, 60] as const;
+export const REMOTE_DESKTOP_QUALITY_MAX_FPS = [0, 15, 30, 60, 120, 240] as const;
 
 /** Per-viewer quality preference sent with `set_quality_preference`. */
 export interface RemoteDesktopQualityPreference {
   maxHeight: typeof REMOTE_DESKTOP_QUALITY_MAX_HEIGHTS[number];
+  /** 0 = unlimited on P2P direct links (capped for relayed/non-direct links). */
   maxFps: typeof REMOTE_DESKTOP_QUALITY_MAX_FPS[number];
   /**
-   * 0 = the default per-viewer ceiling (BITRATE_CAP.MAX_BPS). Above it the
-   * ceiling is RAISED, up to BITRATE_CAP.MAX_VIEWER_BPS (Ultra); only workers
-   * advertising `qualityUltra` accept that.
+   * 0 = uncapped on P2P direct links (capped at `MAX_BPS` or relay cap for
+   * non-direct links). Above `MAX_BPS` it raises the explicit ceiling up to
+   * `MAX_VIEWER_BPS`.
    */
   maxBitrateBps: number;
   priority: RemoteDesktopQualityPriority;
@@ -407,6 +415,8 @@ export const REMOTE_DESKTOP_QUALITY_MODE = {
   SHARP: 'sharp',
   /** 4K: 2160p with a raised bitrate ceiling. */
   ULTRA: 'ultra',
+  /** Direct P2P only: uncapped FPS and video bitrate governed by live BWE. */
+  UNLIMITED: 'unlimited',
   SAVER: 'saver',
   CUSTOM: 'custom',
 } as const;
@@ -421,6 +431,7 @@ export const REMOTE_DESKTOP_QUALITY_MODE_FLOORS = Object.freeze({
   balanced: { minHeight: 1080, targetBitrateBps: 10_000_000 },
   sharp: { minHeight: 1080, targetBitrateBps: 15_000_000 },
   ultra: { minHeight: 2160, targetBitrateBps: 30_000_000 },
+  unlimited: { minHeight: 1080, targetBitrateBps: 0 },
   saver: { minHeight: 1080, targetBitrateBps: 1_800_000 },
 } as const);
 
@@ -435,6 +446,8 @@ export const REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES: Readonly<Record<
   balanced: { maxHeight: 1440, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.balanced.targetBitrateBps, priority: 'balanced' },
   sharp: { maxHeight: 0, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.sharp.targetBitrateBps, priority: 'resolution' },
   ultra: { maxHeight: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.ultra.minHeight, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.ultra.targetBitrateBps, priority: 'resolution' },
+  // Direct P2P only: no resolution/FPS/bitrate ceiling; non-direct routes cap in native core.
+  unlimited: { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' },
   // Saver lowers bitrate and frame rate, never the 1080p resolution floor.
   saver: { maxHeight: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.saver.minHeight, maxFps: 15, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.saver.targetBitrateBps, priority: 'balanced' },
 });
@@ -442,10 +455,10 @@ export const REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES: Readonly<Record<
 /** Bounds for a viewer-chosen bitrate cap (matches the native ladder). */
 export const REMOTE_DESKTOP_QUALITY_BITRATE_CAP = {
   MIN_BPS: 350_000,
-  /** The default per-viewer ceiling (kPerPeerVideoBitrateBps); relay caps stay within it. */
+  /** The default per-viewer / relay ceiling (kPerPeerVideoBitrateBps); relay caps stay within it. */
   MAX_BPS: 15_000_000,
-  /** The most a viewer may raise its own stream to (kMaxViewerVideoBitrateBps). */
-  MAX_VIEWER_BPS: 30_000_000,
+  /** The uncapped direct headroom ceiling (kMaxViewerVideoBitrateBps). */
+  MAX_VIEWER_BPS: 200_000_000,
 } as const;
 
 export const REMOTE_DESKTOP_ENCODER_CLASS = {
@@ -579,9 +592,9 @@ export const REMOTE_DESKTOP_LIMITS = {
   MAX_POINTER_EVENTS_PER_SECOND: 240,
   MAX_KEYBOARD_EVENTS_PER_SECOND: 120,
   MAX_MONITOR_CHANGES_PER_MINUTE: 30,
-  /** One viewer's stream at most (an Ultra viewer's raised ceiling). */
-  MAX_VIDEO_BITRATE_BPS: 30_000_000,
-  MAX_AGGREGATE_VIDEO_BITRATE_BPS: 60_000_000,
+  /** One viewer's stream at most (uncapped direct P2P headroom). */
+  MAX_VIDEO_BITRATE_BPS: 200_000_000,
+  MAX_AGGREGATE_VIDEO_BITRATE_BPS: 800_000_000,
   MAX_DISTINCT_CAPTURE_SOURCES: 4,
   MAX_GPU_CAPTURE_SURFACES: 4,
   MAX_WORKER_MEMORY_BYTES: 1024 * 1024 * 1024,
@@ -589,11 +602,18 @@ export const REMOTE_DESKTOP_LIMITS = {
 } as const;
 
 export const REMOTE_DESKTOP_QUALITY_LADDER = [
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_240, width: 3840, height: 2160, fps: 240, targetBitrateBps: 80_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_120, width: 3840, height: 2160, fps: 120, targetBitrateBps: 45_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_60, width: 3840, height: 2160, fps: 60, targetBitrateBps: 24_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P1440_120, width: 2560, height: 1440, fps: 120, targetBitrateBps: 22_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_240, width: 1920, height: 1080, fps: 240, targetBitrateBps: 18_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_30, width: 3840, height: 2160, fps: 30, targetBitrateBps: 15_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1440_60, width: 2560, height: 1440, fps: 60, targetBitrateBps: 14_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_120, width: 1920, height: 1080, fps: 120, targetBitrateBps: 13_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_15, width: 3840, height: 2160, fps: 15, targetBitrateBps: 12_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1440_30, width: 2560, height: 1440, fps: 30, targetBitrateBps: 10_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_60, width: 1920, height: 1080, fps: 60, targetBitrateBps: 9_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P720_120, width: 1280, height: 720, fps: 120, targetBitrateBps: 7_500_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_30, width: 1920, height: 1080, fps: 30, targetBitrateBps: 6_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_15, width: 1920, height: 1080, fps: 15, targetBitrateBps: 1_800_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P720_60, width: 1280, height: 720, fps: 60, targetBitrateBps: 4_800_000 },
@@ -804,6 +824,8 @@ export interface RemoteDesktopStatus {
   qualityPreference?: boolean;
   /** ...including maxHeight 2160 and a raised bitrate ceiling (Ultra). */
   qualityUltra?: boolean;
+  /** ...including maxFps 0/120/240 and uncapped direct P2P bitrate. */
+  qualityFpsUncapped?: boolean;
   viewerCount?: number;
   controllerCount?: number;
   /**
@@ -1331,13 +1353,14 @@ export function validateRemoteDesktopDaemonMessage(value: unknown): RemoteDeskto
       : invalid();
   }
   if (value.type === REMOTE_DESKTOP_MSG.STATUS) {
-    if (!hasExactKeys(value, ['type', 'requestId', 'sessionId', 'capability', 'mode', 'inputEpoch', 'state', 'inputEnabled'], ['route', 'selectedDisplayId', 'layoutRevision', 'viewerCount', 'controllerCount', 'signInScreen', 'unlockAvailable', 'autoUnlockSucceeded', 'inputBlocked', 'atomicButtonClick', 'qualityPreference', 'qualityUltra', 'peerConnected', 'dataChannelsReady', 'mediaStarted', 'firstFramePresented'])
+    if (!hasExactKeys(value, ['type', 'requestId', 'sessionId', 'capability', 'mode', 'inputEpoch', 'state', 'inputEnabled'], ['route', 'selectedDisplayId', 'layoutRevision', 'viewerCount', 'controllerCount', 'signInScreen', 'unlockAvailable', 'autoUnlockSucceeded', 'inputBlocked', 'atomicButtonClick', 'qualityPreference', 'qualityUltra', 'qualityFpsUncapped', 'peerConnected', 'dataChannelsReady', 'mediaStarted', 'firstFramePresented'])
       || (value.signInScreen !== undefined && typeof value.signInScreen !== 'boolean')
       || (value.autoUnlockSucceeded !== undefined && value.autoUnlockSucceeded !== true)
       || (value.unlockAvailable !== undefined && typeof value.unlockAvailable !== 'boolean')
       || (value.atomicButtonClick !== undefined && typeof value.atomicButtonClick !== 'boolean')
       || (value.qualityPreference !== undefined && typeof value.qualityPreference !== 'boolean')
       || (value.qualityUltra !== undefined && typeof value.qualityUltra !== 'boolean')
+      || (value.qualityFpsUncapped !== undefined && typeof value.qualityFpsUncapped !== 'boolean')
       || (value.peerConnected !== undefined && typeof value.peerConnected !== 'boolean')
       || (value.dataChannelsReady !== undefined && typeof value.dataChannelsReady !== 'boolean')
       || (value.mediaStarted !== undefined && typeof value.mediaStarted !== 'boolean')
@@ -1654,21 +1677,41 @@ export function normalizeRemoteDesktopQualityPreference(
 }
 
 /**
- * The same preference for a worker that does not advertise `qualityUltra`,
- * which refuses 2160 and a raised ceiling. Its ladder tops out at 2160, so
- * native picks the same rungs; the bitrate falls back to its default ceiling.
+ * Adapt a viewer preference to what an older worker actually accepts:
+ * - without `qualityUltra`: refuses `2160` height and bitrate above 15 Mbps (`MAX_BPS`).
+ * - without `qualityFpsUncapped`: refuses `maxFps` outside `[15, 30, 60]` and bitrate above 30 Mbps.
+ */
+export function adaptRemoteDesktopQualityPreference(
+  preference: RemoteDesktopQualityPreference,
+  capabilities: { qualityUltra?: boolean; qualityFpsUncapped?: boolean },
+): RemoteDesktopQualityPreference {
+  const normalized = normalizeRemoteDesktopQualityPreference(preference);
+  const qualityUltra = capabilities.qualityUltra === true;
+  const qualityFpsUncapped = capabilities.qualityFpsUncapped === true;
+  const maxBitrateLimit = qualityUltra ? 30_000_000 : REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_BPS;
+  return {
+    ...normalized,
+    maxHeight: !qualityUltra && normalized.maxHeight === 2160 ? 0 : normalized.maxHeight,
+    maxFps: !qualityFpsUncapped && (normalized.maxFps === 0 || normalized.maxFps > 60)
+      ? 60
+      : normalized.maxFps,
+    maxBitrateBps: (!qualityUltra || !qualityFpsUncapped) && normalized.maxBitrateBps > maxBitrateLimit
+      ? 0
+      : normalized.maxBitrateBps,
+  };
+}
+
+/**
+ * The same preference for a worker that does not advertise `qualityUltra` or
+ * `qualityFpsUncapped`: falls back within legacy ceilings and `<= 60` fps.
  */
 export function legacyRemoteDesktopQualityPreference(
   preference: RemoteDesktopQualityPreference,
 ): RemoteDesktopQualityPreference {
-  const normalized = normalizeRemoteDesktopQualityPreference(preference);
-  return {
-    ...normalized,
-    maxHeight: normalized.maxHeight === 2160 ? 0 : normalized.maxHeight,
-    maxBitrateBps: normalized.maxBitrateBps > REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_BPS
-      ? 0
-      : normalized.maxBitrateBps,
-  };
+  return adaptRemoteDesktopQualityPreference(preference, {
+    qualityUltra: false,
+    qualityFpsUncapped: false,
+  });
 }
 
 function validateClipboard(value: Record<string, unknown>): boolean {

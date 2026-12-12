@@ -52,8 +52,9 @@ int main() {
               quality.width == 1280 && quality.height == 718 &&
               quality.fps == 30 && quality.bitrate_bps == 15'000'000,
           "Windows quality-ladder fixture remains byte-for-byte compatible");
-  Require(rd::ClampAggregateVideoBitrate(15'000'000, 0, 50'000'000) ==
-              10'000'000,
+  Require(rd::ClampAggregateVideoBitrate(15'000'000, 0,
+                                         rd::kAggregateVideoBitrateBps -
+                                             10'000'000) == 10'000'000,
           "aggregate bitrate reservation remains bounded");
   return 0;
 }

@@ -434,6 +434,31 @@ void SetAudioCarriesBooleanAndNothingElse() {
         "set_audio with extra text field is refused");
 }
 
+void SetQualityPreferenceAcceptsUnlimitedAndHighFps() {
+  const std::string type = R"({"type":"remote_desktop.data.control",)";
+  rd::DataChannelMessage message;
+  Check(Accepts(type + Correlation() +
+                    R"(,"kind":"set_quality_preference","maxHeight":0,"maxFps":0,"maxBitrateBps":0,"priority":"balanced"})",
+                &message) &&
+            message.control.max_fps == 0 &&
+            message.control.max_bitrate_bps == 0,
+        "set_quality_preference accepts maxFps=0 and maxBitrateBps=0");
+  Check(Accepts(type + Correlation() +
+                    R"(,"kind":"set_quality_preference","maxHeight":2160,"maxFps":120,"maxBitrateBps":200000000,"priority":"resolution"})",
+                &message) &&
+            message.control.max_fps == 120 &&
+            message.control.max_bitrate_bps == 200000000,
+        "set_quality_preference accepts 120 fps and uncapped direct bitrate");
+  Check(Accepts(type + Correlation() +
+                    R"(,"kind":"set_quality_preference","maxHeight":1080,"maxFps":240,"maxBitrateBps":0,"priority":"framerate"})",
+                &message) &&
+            message.control.max_fps == 240,
+        "set_quality_preference accepts 240 fps");
+  Check(Rejects(type + Correlation() +
+                R"(,"kind":"set_quality_preference","maxHeight":1080,"maxFps":45,"maxBitrateBps":0,"priority":"balanced"})"),
+        "set_quality_preference still rejects invalid fps");
+}
+
 int main() {
   PointerMoveRequiresBothCoordinatesAndNothingElse();
   PointerButtonAndWheelAreConstrainedByKind();
@@ -446,6 +471,7 @@ int main() {
   HeldInputDeclaresWhatTheViewerHolds();
   SetClipboardSyncCarriesBooleanAndNothingElse();
   SetAudioCarriesBooleanAndNothingElse();
+  SetQualityPreferenceAcceptsUnlimitedAndHighFps();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d data-channel payload failure(s)\n", g_failures);

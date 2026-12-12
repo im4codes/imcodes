@@ -19,7 +19,7 @@ namespace imcodes::remote_desktop::macos {
 namespace {
 
 constexpr std::uint32_t kMaximumTimeoutMs = 30'000;
-constexpr std::uint32_t kMaximumFrameRate = 120;
+constexpr std::uint32_t kMaximumFrameRate = 240;
 constexpr std::uint32_t kMaximumPendingFrames = 8;
 constexpr std::uint32_t kMaximumDisplays = 32;
 

@@ -266,6 +266,8 @@ common::QualitySelection PeerSession::WindowsQualityLadder::Select(
        static_cast<std::uint32_t>(selected.height)},
       static_cast<std::uint32_t>(selected.fps),
       selected.bitrate_bps,
+      0,
+      selected.meets_preference_floor,
   };
 }
 
@@ -495,11 +497,10 @@ bool PeerSession::Initialize() {
   if (parameters.encodings.empty()) return false;
   for (webrtc::RtpEncodingParameters& encoding : parameters.encodings) {
     encoding.min_bitrate_bps = static_cast<int>(kMinVideoBitrateBps);
-    // The hard per-viewer maximum, set once: after negotiation a changed
-    // bound reconfigures the encoder. The viewer's own ceiling (15 Mbps, or
-    // Ultra's 30) is the estimator bound, ApplyTransportBitratePolicy.
+    // The hard per-viewer maximum headroom, set once: left unset, libwebrtc
+    // caps at 2.5 Mbps. Route-specific limits (`relay_cap_bps`, non-direct cap,
+    // or uncapped direct P2P) move the estimator bound (ApplyTransportBitratePolicy).
     encoding.max_bitrate_bps = static_cast<int>(kMaxViewerVideoBitrateBps);
-    encoding.max_framerate = 30.0;
   }
   parameters.degradation_preference =
       webrtc::DegradationPreference::MAINTAIN_RESOLUTION;
@@ -536,8 +537,10 @@ bool PeerSession::Initialize() {
 
 bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
   if (!peer_) return false;
-  // A route change reseeds the estimate; a viewer ceiling change (Ultra) only
-  // moves the bound and keeps the running estimate.
+  viewer_bitrate_ceiling_bps_ =
+      ViewerVideoBitrateCeiling(transport_core_.viewer_preference(), direct);
+  // A route change reseeds the estimate; a viewer ceiling change (Ultra/Unlimited)
+  // only moves the bound and keeps the running estimate.
   const bool reseed = !direct_bitrate_policy_.has_value() ||
                       *direct_bitrate_policy_ != direct;
   if (!reseed && applied_bitrate_ceiling_bps_ == viewer_bitrate_ceiling_bps_) {
@@ -832,6 +835,9 @@ bool PeerSession::EmitLocalIceCandidate(
 }
 
 bool PeerSession::ApplyQuality(const common::QualitySelection& selection) {
+  if (source_ && selection.frame_rate > 0) {
+    source_->SetTargetFps(static_cast<int>(selection.frame_rate));
+  }
   // Quality selection is a per-transport decision.  The Media Foundation
   // encoder is asynchronous and its legacy diagnostics are process-wide, so
   // comparing them here made the second viewer race the first viewer's
@@ -1331,7 +1337,8 @@ void PeerSession::HandleControl(const std::string& channel,
     const std::string priority = root["priority"].asString();
     if (!(height == 0 || height == 720 || height == 1080 || height == 1440 ||
           height == 2160) ||
-        !(fps == 15 || fps == 30 || fps == 60) ||
+        !(fps == 0 || fps == 15 || fps == 30 || fps == 60 || fps == 120 ||
+          fps == 240) ||
         !(bitrate == 0 || (bitrate >= kMinVideoBitrateBps &&
                            bitrate <= kMaxViewerVideoBitrateBps)) ||
         !(priority == "framerate" || priority == "balanced" ||
@@ -1352,7 +1359,18 @@ void PeerSession::HandleControl(const std::string& channel,
       (void)SendControlRejected("set_quality_preference", kRejectQualityUnavailable);
       return;
     }
-    const uint32_t ceiling = ViewerVideoBitrateCeiling(preference);
+    const bool direct =
+        transport_core_.path() == common::TransportPath::kDirect;
+    if (source_) {
+      if (const auto& selected = transport_core_.diagnostics().quality;
+          selected.has_value() && selected->frame_rate > 0) {
+        source_->SetTargetFps(static_cast<int>(selected->frame_rate));
+      } else {
+        const int effective_fps = EffectiveMaxFps(preference.max_fps, direct);
+        source_->SetTargetFps(effective_fps > 0 ? effective_fps : 240);
+      }
+    }
+    const uint32_t ceiling = ViewerVideoBitrateCeiling(preference, direct);
     if (ceiling != viewer_bitrate_ceiling_bps_) {
       viewer_bitrate_ceiling_bps_ = ceiling;
       if (direct_bitrate_policy_.has_value()) {
@@ -1914,6 +1932,8 @@ void PeerSession::SendStatus(const char* state, bool input_enabled) {
   root["qualityPreference"] = true;
   // ...including Ultra: maxHeight 2160 and a raised bitrate ceiling.
   root["qualityUltra"] = true;
+  // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
+  root["qualityFpsUncapped"] = true;
   if (!input_enabled) {
     // A session that is connected and controlling but cannot type is the most
     // opaque state this protocol has: every control greys out with nothing to

@@ -807,6 +807,49 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       { maxHeight: 1440, maxFps: 30, maxBitrateBps: 10_000_000, priority: 'balanced' },
       { latencyGuard: true },
     );
+
+    // Selecting the standalone `unlimited` mode keeps direct-only uncapped preference
+    // and warns when route is not `direct`.
+    await act(async () => { fireEvent.click(trigger(reopened)); await Promise.resolve(); });
+    await act(async () => {
+      fireEvent.click(reopened.getByRole('radio', { name: /quality_short_unlimited/ }));
+      await Promise.resolve();
+    });
+    expect(trigger(reopened).getAttribute('aria-label')).toContain('quality_short_unlimited');
+    expect(setQualityPreference).toHaveBeenLastCalledWith(
+      { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' },
+      { latencyGuard: false },
+    );
+    await act(async () => { fireEvent.click(trigger(reopened)); await Promise.resolve(); });
+    // Direct connection: no non-direct cap notice is shown.
+    expect(document.body.textContent).not.toContain('remote_desktop.quality_direct_only_capped_hint');
+    // Switching to relay route surfaces the direct-only cap notice immediately.
+    act(() => {
+      clientHooks[clientHooks.length - 1]!.onSnapshot({
+        state: 'relayed',
+        route: 'relay',
+        mode: 'control',
+        inputEpoch: 1,
+        inputEnabled: true,
+        displays: [],
+        layoutRevision: 1,
+        stream: null,
+      });
+    });
+    expect(document.body.textContent).toContain('remote_desktop.quality_direct_only_capped_hint');
+    // Custom mode exposes `0` (Unlimited) alongside `15/30/60/120/240` fps options.
+    await act(async () => {
+      fireEvent.click(reopened.getByRole('radio', { name: /quality_short_custom/ }));
+      await Promise.resolve();
+    });
+    const fpsOptionValues = Array.from(document.querySelectorAll('.remote-desktop-quality-custom select'))
+      .flatMap((sel) => Array.from(sel.querySelectorAll('option')).map((opt) => (opt as HTMLOptionElement).value));
+    expect(fpsOptionValues).toContain('0');
+    expect(fpsOptionValues).toContain('15');
+    expect(fpsOptionValues).toContain('30');
+    expect(fpsOptionValues).toContain('60');
+    expect(fpsOptionValues).toContain('120');
+    expect(fpsOptionValues).toContain('240');
   });
 
   it('rebinds the directory picker adapter when a canonical host changes execution endpoint', async () => {

@@ -83,6 +83,7 @@ class X11CaptureAdapter final : public common::CaptureAdapter {
   bool Start(const common::DisplayTopology& display,
              common::CapturedFrameSink sink) override;
   void Stop() noexcept override;
+  bool SetFrameRate(std::uint32_t fps) override;
 
   /** Capture exactly one frame synchronously; used by qualification. */
   [[nodiscard]] bool CaptureOnce(const common::DisplayTopology& display,
@@ -93,6 +94,7 @@ class X11CaptureAdapter final : public common::CaptureAdapter {
 
   std::shared_ptr<X11Connection> connection_;
   std::atomic<bool> running_{false};
+  std::atomic<std::uint32_t> target_fps_{30};
   std::thread poll_thread_;
 };
 

@@ -173,6 +173,7 @@ const QUALITY_MODES: readonly RemoteDesktopQualityMode[] = [
   REMOTE_DESKTOP_QUALITY_MODE.BALANCED,
   REMOTE_DESKTOP_QUALITY_MODE.SHARP,
   REMOTE_DESKTOP_QUALITY_MODE.ULTRA,
+  REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED,
   REMOTE_DESKTOP_QUALITY_MODE.SAVER,
   REMOTE_DESKTOP_QUALITY_MODE.CUSTOM,
 ];
@@ -1128,6 +1129,12 @@ export function RemoteDesktopPanel({
   }, [qualityChoice.custom, updateQualityChoice]);
   const relayCapBps = snapshot.route === REMOTE_DESKTOP_ROUTE.RELAY ? snapshot.relayBitrateCapBps : undefined;
   const relayCapped = !!relayCapBps;
+  const wantsDirectUncapped = qualityChoice.mode === REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED
+    || (qualityChoice.mode === REMOTE_DESKTOP_QUALITY_MODE.CUSTOM
+      && (qualityChoice.custom.maxFps === 0 || qualityChoice.custom.maxBitrateBps === 0));
+  const nonDirectUncappedNotice = wantsDirectUncapped
+    && snapshot.route !== REMOTE_DESKTOP_ROUTE.DIRECT
+    && !relayCapped;
   const relayCapText = relayCapBps
     ? t('remote_desktop.quality_relay_cap', {
       mbps: (relayCapBps / 1_000_000).toFixed(relayCapBps < 1_000_000 ? 1 : 0),
@@ -1193,7 +1200,8 @@ export function RemoteDesktopPanel({
     clientRef.current?.setQualityPreference?.(
       resolveRemoteDesktopQualityPreference(qualityChoice),
       // Presets get the latency guard; a hand-tuned custom cap is respected as is.
-      { latencyGuard: qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.CUSTOM },
+      { latencyGuard: qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.CUSTOM
+        && qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED },
     );
   }, [qualityChoice, hostKey, inputActive, machine.serverId, manager]);
 
@@ -4347,7 +4355,9 @@ export function RemoteDesktopPanel({
                         })}
                       >
                         {REMOTE_DESKTOP_QUALITY_MAX_FPS.map((fps) => (
-                          <option key={fps} value={String(fps)}>{`${fps} fps`}</option>
+                          <option key={fps} value={String(fps)}>
+                            {fps === 0 ? t('remote_desktop.quality_fps_unlimited') : `${fps} fps`}
+                          </option>
                         ))}
                       </select>
                     </label>
@@ -4384,6 +4394,11 @@ export function RemoteDesktopPanel({
                 {relayCapped && (
                   <p class="remote-desktop-quality-relay-cap">
                     {relayCapText} · {t('remote_desktop.quality_relay_cap_hint')}
+                  </p>
+                )}
+                {nonDirectUncappedNotice && (
+                  <p class="remote-desktop-quality-relay-cap">
+                    {t('remote_desktop.quality_direct_only_capped_hint')}
                   </p>
                 )}
                 <p class="remote-desktop-quality-popover-note">{t('remote_desktop.quality_latency_guard_note')}</p>

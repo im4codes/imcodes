@@ -128,6 +128,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                               int64_t sample_duration_100ns,
                               IMFSample** output);
   bool ConfigureTransform();
+  bool ConfigureEncoderForQualityLocked(bool hardware);
   bool TryAcceptCompatibleOutputType();
   bool Reconfigure();
   bool FallbackToSoftware(const char* reason);

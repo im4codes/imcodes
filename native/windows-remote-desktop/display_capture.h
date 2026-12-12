@@ -109,6 +109,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
 
   void Start();
   void Stop();
+  void SetTargetFps(int fps);
   /**
    * Ask the capture thread to move to a named desktop. Windows switches
    * desktops when a session locks or a user signs in, and a locked session
@@ -200,6 +201,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   webrtc::VideoBroadcaster broadcaster_;
   std::mutex state_mutex_;
   std::atomic<bool> running_{false};
+  std::atomic<int> target_fps_{30};
   std::thread capture_thread_;
   std::mutex first_frame_mutex_;
   std::condition_variable first_frame_condition_;

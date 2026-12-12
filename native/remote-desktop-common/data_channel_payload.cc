@@ -656,7 +656,8 @@ void SkipWhitespace(std::string_view text, std::size_t* index) {
     const std::string& prio = *out->control.priority;
     return (height == 0 || height == 720 || height == 1080 ||
             height == 1440 || height == 2160) &&
-           (fps == 15 || fps == 30 || fps == 60) &&
+           (fps == 0 || fps == 15 || fps == 30 || fps == 60 || fps == 120 ||
+            fps == 240) &&
            (bitrate == 0 ||
             (bitrate >= imcodes::rd::kMinVideoBitrateBps &&
              bitrate <= imcodes::rd::kMaxViewerVideoBitrateBps)) &&

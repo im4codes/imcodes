@@ -557,6 +557,13 @@ ReadinessState VncCaptureAdapter::ProbeReadiness() {
       ? ReadinessState::kReady : ReadinessState::kUnavailable;
 }
 
+bool VncCaptureAdapter::SetFrameRate(std::uint32_t fps) {
+  const std::uint32_t clamped =
+      fps == 0 ? 240u : std::clamp<std::uint32_t>(fps, 5u, 240u);
+  target_fps_.store(clamped, std::memory_order_release);
+  return true;
+}
+
 bool VncCaptureAdapter::Start(const DisplayTopology& display, CapturedFrameSink sink) {
   if (running_.exchange(true)) return false;
   const PixelSize requested = display.encoded_pixels;
@@ -589,17 +596,10 @@ void VncCaptureAdapter::PollLoop(PixelSize requested, CapturedFrameSink sink) {
   const std::uint16_t height = connection.framebuffer_height;
   std::vector<std::uint8_t> framebuffer(static_cast<std::size_t>(width) * height * 4, 0);
 
-  // ~30fps, matching X11CaptureAdapter's own poll cadence: a fixed interval
-  // full-frame pull is simple and correct, not yet bandwidth-optimal (see
-  // this file's own header comment on why Raw + non-incremental was chosen
-  // for a first, correct slice). Always non-incremental, on purpose, not
-  // just for the first request: an incremental (1) request only gets a
-  // reply once the server's own damage tracking sees the screen actually
-  // change, so on an idle desktop with nothing animating it can block
-  // indefinitely -- exactly the failure this adapter must not have, since
-  // every other capture backend in this codebase keeps delivering frames on
-  // a fixed cadence regardless of on-screen activity.
-  constexpr auto kFrameInterval = std::chrono::milliseconds(33);
+  // Dynamic pull interval controlled by the quality ladder (`SetFrameRate`),
+  // non-incremental so idle desktops still satisfy the session's frame cadence
+  // without blocking indefinitely, and yielding at least 1ms on slower links so
+  // high target FPS never busy-spins CPU.
   while (running_.load(std::memory_order_relaxed)) {
     const auto frame_start = std::chrono::steady_clock::now();
     if (!RequestFramebufferUpdate(connection.fd, width, height, /*incremental=*/false)) break;
@@ -616,8 +616,15 @@ void VncCaptureAdapter::PollLoop(PixelSize requested, CapturedFrameSink sink) {
     frame.storage = std::make_shared<VectorFrameStorage>(std::move(owned));
     sink(std::move(frame));
 
+    const std::uint32_t fps = std::clamp<std::uint32_t>(
+        target_fps_.load(std::memory_order_relaxed), 5u, 240u);
+    const auto interval = std::chrono::microseconds(1'000'000 / fps);
     const auto elapsed = std::chrono::steady_clock::now() - frame_start;
-    if (elapsed < kFrameInterval) std::this_thread::sleep_for(kFrameInterval - elapsed);
+    if (elapsed < interval) {
+      std::this_thread::sleep_for(interval - elapsed);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
   running_ = false;
 }

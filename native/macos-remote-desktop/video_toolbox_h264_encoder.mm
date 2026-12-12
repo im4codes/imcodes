@@ -28,9 +28,9 @@ namespace {
 
 constexpr std::uint32_t kMaximumPendingFrames = 8;
 constexpr std::uint32_t kMaximumDimension = 16'384;
-constexpr std::uint32_t kMaximumFrameRate = 120;
+constexpr std::uint32_t kMaximumFrameRate = 240;
 constexpr std::uint32_t kMinimumBitrateBps = 100'000;
-constexpr std::uint32_t kMaximumBitrateBps = 100'000'000;
+constexpr std::uint32_t kMaximumBitrateBps = 200'000'000;
 // ApplyEncodeBacklogPressure's own internal cap (quality_ladder.cc) makes
 // anything above it equivalent, so this just needs to be at least that high
 // to avoid clamping the counter's climb before the pressure function would
@@ -1483,8 +1483,7 @@ class VideoToolboxH264Encoder::Impl {
         // or bitrate under pressure, but the encoder backlog governor must not
         // silently turn it into a 1440p/1080p stream.
         const bool preserve_ultra_resolution =
-            std::strcmp(effective.id, "2160p30") == 0 ||
-            std::strcmp(effective.id, "2160p15") == 0;
+            std::strncmp(effective.id, "2160p", 5) == 0;
         speed_->governor.SetMaxLevel(
             preserve_ultra_resolution
                 ? 0

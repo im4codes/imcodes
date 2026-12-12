@@ -223,6 +223,7 @@ class ScreenCaptureKitAdapter final : public common::CaptureAdapter,
   bool SetOutputSize(common::PixelSize size) override;
   [[nodiscard]] std::optional<common::PixelSize> OutputSize()
       const noexcept override;
+  bool SetFrameRate(std::uint32_t frame_rate) override;
 
   // The delivered pixel format (see common::CaptureAdapter::SetPixelFormat).
   // Only before Start(): a running stream's format does not change. A backend

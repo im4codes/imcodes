@@ -435,9 +435,13 @@ bool TransportSessionCore::OnTransportPath(
   }
   const bool changed = path_ != path;
   path_ = path;
-  // The relay ceiling binds only while relayed: a route that turns out direct
-  // (or falls back to TURN) re-selects under the right cap at once.
-  if (changed && last_quality_target_ && authority_.relay_bitrate_cap_bps > 0) {
+  // The relay and non-direct ceilings bind only while not direct: a route that
+  // turns out direct (or falls back to TURN) re-selects under the right caps.
+  if (changed && last_quality_target_ &&
+      (authority_.relay_bitrate_cap_bps > 0 ||
+       viewer_preference_.max_fps == 0 ||
+       viewer_preference_.max_bitrate_bps == 0 ||
+       viewer_preference_.max_fps > imcodes::rd::kRelayedMaxVideoFps)) {
     return ApplyQualityTarget(*last_quality_target_);
   }
   PublishDiagnostics();
@@ -484,18 +488,21 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
       effective.preference.minimum_bitrate_bps > effective.bitrate_bps) {
     effective.bitrate_bps = effective.preference.minimum_bitrate_bps;
   }
-  // Until ICE proves the route direct, treat it as relayed: the operator's
-  // relay ceiling is exactly what an unproven route must not exceed.
+  // Until ICE proves the route direct, treat it as relayed: both the
+  // operator's relay ceiling and non-direct uncapped bounds apply.
+  const bool direct = path_ == TransportPath::kDirect;
+  effective.preference.max_fps =
+      imcodes::rd::EffectiveMaxFps(viewer_preference_.max_fps, direct);
   effective.preference.max_bitrate_bps = imcodes::rd::EffectiveBitrateCap(
       viewer_preference_.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
-      path_ == TransportPath::kDirect);
+      direct);
   QualitySelection selection = quality_ladder_.Select(effective);
-  // The transport's bound: the viewer's ceiling, held to the relay ceiling
-  // until ICE proves the route direct.
+  // The transport's bound: the viewer's ceiling, held to the relay / non-direct
+  // ceiling until ICE proves the route direct.
   selection.maximum_bitrate_bps =
       imcodes::rd::SelectTransportBitratePolicy(
-          path_ == TransportPath::kDirect, authority_.relay_bitrate_cap_bps,
-          imcodes::rd::ViewerVideoBitrateCeiling(viewer_preference_))
+          direct, authority_.relay_bitrate_cap_bps,
+          imcodes::rd::ViewerVideoBitrateCeiling(viewer_preference_, direct))
           .max_bps;
   if (!QualitySelectionIsValid(selection)) {
     // A viewer preference can be impossible under the current relay or

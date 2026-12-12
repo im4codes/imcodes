@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace imcodes::rd {
 namespace {
@@ -15,17 +16,23 @@ struct Preset {
   uint32_t threshold_bps;
 };
 
-// Ordered by descending threshold. The 60 fps rungs are only eligible when a
-// viewer's preference allows 60 fps; the 30 fps low-bitrate rungs let
-// "Smooth" keep its frame rate by giving up resolution; the 10 fps rungs keep
-// text legible on a ~500 kbps relay-capped path. Mirrored in
-// shared/remote-desktop.ts (REMOTE_DESKTOP_QUALITY_LADDER).
-constexpr std::array<Preset, 17> kLadder = {{
+// Ordered by descending threshold. Higher-FPS rungs (60/120/240) are only
+// eligible when the viewer's preference allows them (or max_fps == 0 on a
+// direct connection). Mirrored in shared/remote-desktop.ts
+// (REMOTE_DESKTOP_QUALITY_LADDER).
+constexpr std::array<Preset, 24> kLadder = {{
+    {"2160p240", 3840, 2160, 240, 80'000'000},
+    {"2160p120", 3840, 2160, 120, 45'000'000},
+    {"2160p60", 3840, 2160, 60, 24'000'000},
+    {"1440p120", 2560, 1440, 120, 22'000'000},
+    {"1080p240", 1920, 1080, 240, 18'000'000},
     {"2160p30", 3840, 2160, 30, 15'000'000},
     {"1440p60", 2560, 1440, 60, 14'000'000},
+    {"1080p120", 1920, 1080, 120, 13'000'000},
     {"2160p15", 3840, 2160, 15, 12'000'000},
     {"1440p30", 2560, 1440, 30, 10'000'000},
     {"1080p60", 1920, 1080, 60, 9'000'000},
+    {"720p120", 1280, 720, 120, 7'500'000},
     {"1080p30", 1920, 1080, 30, 6'000'000},
     {"1080p15", 1920, 1080, 15, 1'800'000},
     {"720p60", 1280, 720, 60, 4'800'000},
@@ -60,11 +67,12 @@ QualityPreference NormalizeQualityPreference(QualityPreference preference) {
 TransportBitratePolicy SelectTransportBitratePolicy(bool direct,
                                                     uint32_t relay_cap_bps,
                                                     uint32_t viewer_ceiling_bps) {
+  const uint32_t route_max_cap =
+      direct ? kMaxViewerVideoBitrateBps : kLegacyMaxViewerVideoBitrateBps;
   TransportBitratePolicy policy{
       kMinVideoBitrateBps,
       direct ? kInitialVideoBitrateBps : kInitialTransportBitrateBps,
-      std::clamp(viewer_ceiling_bps, kMinVideoBitrateBps,
-                 kMaxViewerVideoBitrateBps),
+      std::clamp(viewer_ceiling_bps, kMinVideoBitrateBps, route_max_cap),
   };
   policy.start_bps = std::min(policy.start_bps, policy.max_bps);
   if (!direct && relay_cap_bps > 0) {
@@ -75,17 +83,35 @@ TransportBitratePolicy SelectTransportBitratePolicy(bool direct,
   return policy;
 }
 
-uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference) {
-  return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps,
-                    kMaxViewerVideoBitrateBps);
+uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
+                                     bool direct) {
+  if (preference.max_bitrate_bps == 0) {
+    return direct ? kMaxViewerVideoBitrateBps : kPerPeerVideoBitrateBps;
+  }
+  const uint32_t cap =
+      direct ? kMaxViewerVideoBitrateBps : kLegacyMaxViewerVideoBitrateBps;
+  return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps, cap);
+}
+
+int EffectiveMaxFps(int viewer_max_fps, bool direct) {
+  if (direct) return viewer_max_fps;
+  if (viewer_max_fps <= 0) return kNonDirectUnlimitedMaxFps;
+  return std::min(viewer_max_fps, kRelayedMaxVideoFps);
 }
 
 uint32_t EffectiveBitrateCap(uint32_t viewer_cap_bps,
                              uint32_t relay_cap_bps,
                              bool direct) {
-  const uint32_t relay = direct ? 0 : relay_cap_bps;
-  if (viewer_cap_bps == 0) return relay;
-  if (relay == 0) return viewer_cap_bps;
+  if (direct) return viewer_cap_bps;
+  const uint32_t relay =
+      relay_cap_bps > 0 ? std::max(relay_cap_bps, kMinVideoBitrateBps) : 0;
+  if (viewer_cap_bps == 0) {
+    return relay > 0 ? std::min(kPerPeerVideoBitrateBps, relay)
+                     : kPerPeerVideoBitrateBps;
+  }
+  if (relay == 0) {
+    return std::min(viewer_cap_bps, kLegacyMaxViewerVideoBitrateBps);
+  }
   return std::min(viewer_cap_bps, relay);
 }
 
@@ -117,7 +143,7 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
                                int source_height,
                                const QualityPreference& preference) {
   const QualityPreference normalized = NormalizeQualityPreference(preference);
-  uint32_t ceiling = kPerPeerVideoBitrateBps;
+  uint32_t ceiling = kMaxViewerVideoBitrateBps;
   if (normalized.max_bitrate_bps > 0) {
     ceiling = std::clamp(normalized.max_bitrate_bps, kMinVideoBitrateBps,
                          kMaxViewerVideoBitrateBps);
@@ -128,7 +154,9 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
   source_height = std::max(2, source_height);
   const uint64_t source_pixels =
       static_cast<uint64_t>(source_width) * source_height;
-  const int max_fps = normalized.max_fps > 0 ? normalized.max_fps : 30;
+  // max_fps == 0 means unlimited FPS (within source/ladder capabilities).
+  const int max_fps = normalized.max_fps > 0 ? normalized.max_fps
+                                             : std::numeric_limits<int>::max();
   const bool source_can_hold_floor = source_width >= kMinimumVideoWidth &&
                                      source_height >= kMinimumVideoHeight;
   const auto affordable = [&](const Preset& candidate) {
@@ -143,14 +171,12 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
   const Preset* preset = nullptr;
   switch (normalized.priority) {
     case QualityPriority::kFramerate: {
-      // Keep the frame rate the viewer allows (capped at 30 for this pass;
-      // 60 is a ceiling, not a floor), shedding resolution first. Only when
-      // no rung at that rate is affordable does the frame rate drop.
-      const int wanted_fps = std::min(max_fps, 30);
+      // Pick the affordable rung with the highest frame rate allowed (shedding
+      // resolution before frame rate; ties keep the highest resolution/bitrate).
       for (const Preset& candidate : kLadder) {
-        if (affordable(candidate) && candidate.fps >= wanted_fps) {
+        if (!affordable(candidate)) continue;
+        if (preset == nullptr || candidate.fps > preset->fps) {
           preset = &candidate;
-          break;
         }
       }
       break;
@@ -188,12 +214,23 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
   // rate instead of dropping to a blurry 720p rung. The fallback is still
   // bounded by the viewer's FPS ceiling and source dimensions.
   if (preset == nullptr && source_can_hold_floor) {
+    const int congestion_fps_cap = std::min(max_fps, 30);
     for (const Preset& candidate : kLadder) {
       if (candidate.height >= kMinimumVideoHeight &&
           candidate.height <= source_height && candidate.width <= source_width &&
-          candidate.fps <= max_fps) {
+          candidate.fps <= congestion_fps_cap) {
         preset = &candidate;
         break;
+      }
+    }
+    if (preset == nullptr) {
+      for (const Preset& candidate : kLadder) {
+        if (candidate.height >= kMinimumVideoHeight &&
+            candidate.height <= source_height &&
+            candidate.width <= source_width && candidate.fps <= max_fps) {
+          preset = &candidate;
+          break;
+        }
       }
     }
   }

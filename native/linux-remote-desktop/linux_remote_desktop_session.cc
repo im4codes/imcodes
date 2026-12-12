@@ -490,6 +490,15 @@ bool LinuxRemoteDesktopSession::ApplyViewerBitrateCeiling(
   return peer_->SetBitrate(settings).ok();
 }
 
+void LinuxRemoteDesktopSession::ApplyCaptureFrameRateForPreference(
+    const imcodes::rd::QualityPreference& preference, bool direct) {
+  const int effective_fps =
+      imcodes::rd::EffectiveMaxFps(preference.max_fps, direct);
+  const std::uint32_t target_fps =
+      effective_fps <= 0 ? 240u : static_cast<std::uint32_t>(effective_fps);
+  (void)native_capture_.SetFrameRate(target_fps);
+}
+
 void LinuxRemoteDesktopSession::OnIceSelectedCandidatePairChanged(
     const webrtc::CandidatePairChangeEvent& event) {
   const bool relayed =
@@ -500,16 +509,15 @@ void LinuxRemoteDesktopSession::OnIceSelectedCandidatePairChanged(
                                    : TransportPath::kDirect)) {
     return;
   }
-  (void)ApplyViewerBitrateCeiling(viewer_bitrate_ceiling_bps_);
+  const auto& preference = transport_core_.viewer_preference();
+  ApplyCaptureFrameRateForPreference(preference, !relayed);
+  (void)ApplyViewerBitrateCeiling(
+      imcodes::rd::ViewerVideoBitrateCeiling(preference, !relayed));
 }
 
 bool LinuxRemoteDesktopSession::ApplyQuality(
-    const common::QualitySelection&) {
-  // The video source already adapts to whatever resolution a sink's
-  // VideoSinkWants asks for (AdaptedVideoTrackSource); a dedicated
-  // resolution/bitrate push analogous to macOS/Windows' encoder
-  // Reconfigure() is deferred until Linux has its own bespoke encoder (see
-  // libwebrtc-sdk.gni) rather than libwebrtc's builtin one.
+    const common::QualitySelection& selection) {
+  (void)native_capture_.SetFrameRate(selection.frame_rate);
   return true;
 }
 
@@ -1109,10 +1117,12 @@ void LinuxRemoteDesktopSession::HandleDataChannelMessage(
                                 imcodes::rd::kRejectQualityUnavailable);
       return;
     }
+    const bool direct = transport_core_.path() == TransportPath::kDirect;
+    ApplyCaptureFrameRateForPreference(*preference, direct);
     // The builtin encoder takes its bitrate from libwebrtc's estimate, so the
-    // viewer's ceiling (Ultra raises it) bounds that estimate.
+    // viewer's ceiling (Ultra/Unlimited on direct) bounds that estimate.
     if (!ApplyViewerBitrateCeiling(
-            imcodes::rd::ViewerVideoBitrateCeiling(*preference))) {
+            imcodes::rd::ViewerVideoBitrateCeiling(*preference, direct))) {
       return;
     }
     accepted = true;

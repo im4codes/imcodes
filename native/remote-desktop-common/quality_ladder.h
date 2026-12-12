@@ -31,12 +31,11 @@ enum class QualityPriority {
 struct QualityPreference {
   // Largest rung height to use; 0 = no cap (native).
   int max_height = 0;
-  // Frame-rate ceiling: 15, 30 or 60. 60 fps rungs are only ever considered
-  // when this allows them.
+  // Frame-rate ceiling: 0 = unlimited (direct P2P only), or 15/30/60/120/240.
   int max_fps = 30;
-  // Encoder bitrate ceiling; 0 = the default per-peer ceiling. Above
-  // kPerPeerVideoBitrateBps it RAISES the ceiling, up to
-  // kMaxViewerVideoBitrateBps (Ultra: 4K text needs more than the default).
+  // Encoder bitrate ceiling; 0 = uncapped on direct P2P (capped at
+  // kPerPeerVideoBitrateBps or relay cap while not direct). Explicit caps
+  // honor their stated bitrate up to kMaxViewerVideoBitrateBps.
   uint32_t max_bitrate_bps = 0;
   QualityPriority priority = QualityPriority::kBalanced;
   // Internal floor retained when a relay or aggregate cap tightens the
@@ -80,9 +79,12 @@ inline constexpr uint32_t kInitialVideoBitrateBps = 12'000'000;
  */
 inline constexpr uint32_t kInitialTransportBitrateBps = 1'500'000;
 inline constexpr uint32_t kPerPeerVideoBitrateBps = 15'000'000;
-// The most one viewer may ask its own stream to carry.
-inline constexpr uint32_t kMaxViewerVideoBitrateBps = 30'000'000;
-inline constexpr uint32_t kAggregateVideoBitrateBps = 60'000'000;
+// Explicit non-direct ceiling (Ultra = 30 Mbps) vs uncapped direct P2P headroom.
+inline constexpr uint32_t kLegacyMaxViewerVideoBitrateBps = 30'000'000;
+inline constexpr uint32_t kMaxViewerVideoBitrateBps = 200'000'000;
+inline constexpr uint32_t kAggregateVideoBitrateBps = 800'000'000;
+inline constexpr int kNonDirectUnlimitedMaxFps = 30;
+inline constexpr int kRelayedMaxVideoFps = 60;
 
 // Keep relay startup conservative so video cannot starve the input-channel
 // handshake on a shared ordered TURN/TCP path. Once ICE proves the session is
@@ -100,14 +102,19 @@ TransportBitratePolicy SelectTransportBitratePolicy(
     uint32_t relay_cap_bps = 0,
     uint32_t viewer_ceiling_bps = kPerPeerVideoBitrateBps);
 
-// The bitrate this viewer's stream may reach: the default per-peer ceiling,
-// or more when the viewer explicitly asked for more (never beyond
-// kMaxViewerVideoBitrateBps). The encoder, the RTP encoding and the
-// bandwidth estimator are all bounded by it.
-uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference);
+// The bitrate this viewer's stream may reach: explicit ceiling if set, or on
+// uncapped (0) routes: kMaxViewerVideoBitrateBps when `direct` is true and
+// kPerPeerVideoBitrateBps otherwise.
+uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
+                                     bool direct = false);
 
-// The encoder bitrate ceiling to apply: the viewer's own cap, tightened by the
-// relay cap while the session is relayed. 0 = no cap.
+// Effective capture/encoder FPS ceiling for the active route: `0` stays `0`
+// (unlimited) only when `direct` is true; non-direct routes keep FPS bounded.
+int EffectiveMaxFps(int viewer_max_fps, bool direct);
+
+// The encoder bitrate ceiling to apply: when `direct` is true, returns the
+// viewer's own cap (0 = uncapped); when `!direct`, caps both uncapped
+// (0 -> relay_cap_bps or kPerPeerVideoBitrateBps) and relayed paths.
 uint32_t EffectiveBitrateCap(uint32_t viewer_cap_bps,
                              uint32_t relay_cap_bps,
                              bool direct);

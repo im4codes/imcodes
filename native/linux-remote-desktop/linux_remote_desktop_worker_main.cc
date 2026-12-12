@@ -474,6 +474,8 @@ class Worker {
       status["qualityPreference"] = true;
       // ...including Ultra: maxHeight 2160 and a raised bitrate ceiling.
       status["qualityUltra"] = true;
+      // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
+      status["qualityFpsUncapped"] = true;
       status["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
       // The fourth fact the Server requires before it disarms
       // NEGOTIATION_TIMEOUT_MS and calls the session connected -- see

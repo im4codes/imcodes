@@ -64,6 +64,7 @@ class VncCaptureAdapter final : public common::CaptureAdapter {
   bool Start(const common::DisplayTopology& display,
              common::CapturedFrameSink sink) override;
   void Stop() noexcept override;
+  bool SetFrameRate(std::uint32_t fps) override;
 
  private:
   void PollLoop(common::PixelSize requested, common::CapturedFrameSink sink);
@@ -72,6 +73,7 @@ class VncCaptureAdapter final : public common::CaptureAdapter {
   std::uint16_t port_;
   std::string password_;
   std::atomic<bool> running_{false};
+  std::atomic<std::uint32_t> target_fps_{30};
   std::thread poll_thread_;
 };
 

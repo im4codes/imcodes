@@ -26,14 +26,15 @@ import {
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_POINTER_KIND,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_ROUTE,
   REMOTE_DESKTOP_SERVER_ID_QUERY,
   REMOTE_DESKTOP_SIGNALING_PATH,
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_TERMINAL_REASON,
+  adaptRemoteDesktopQualityPreference,
   isRemoteDesktopPresentedFrameCompatible,
   isRemoteDesktopQualityPreference,
   normalizeRemoteDesktopQualityPreference,
-  legacyRemoteDesktopQualityPreference,
   validateRemoteDesktopAuthorized,
   validateRemoteDesktopDataMessage,
   validateRemoteDesktopServerMessage,
@@ -148,6 +149,8 @@ export interface RemoteDesktopSnapshot {
   qualityPreferenceSupported?: boolean;
   /** ...including Ultra (2160 and a raised bitrate ceiling). */
   qualityUltraSupported?: boolean;
+  /** ...including maxFps 0/120/240 and uncapped direct P2P bandwidth. */
+  qualityFpsUncappedSupported?: boolean;
   /** Ceiling of the relay this session was handed (its TURN tier), if any. */
   relayBitrateCapBps?: number;
   route?: RemoteDesktopRoute;
@@ -1005,10 +1008,22 @@ export class RemoteDesktopClient {
     if (preference.maxBitrateBps > 0) {
       return preference;
     }
+    if (preference.maxFps === 0 && this.snapshot.route === REMOTE_DESKTOP_ROUTE.DIRECT) {
+      return preference;
+    }
     const guard = this.latencyGuardCapBps;
     if (guard === null) return preference;
     const own = preference.maxBitrateBps;
     return { ...preference, maxBitrateBps: own > 0 ? Math.min(own, guard) : guard };
+  }
+
+  private wireQualityPreference(
+    preference: RemoteDesktopQualityPreference,
+  ): RemoteDesktopQualityPreference {
+    return adaptRemoteDesktopQualityPreference(preference, {
+      qualityUltra: this.snapshot.qualityUltraSupported,
+      qualityFpsUncapped: this.snapshot.qualityFpsUncappedSupported,
+    });
   }
 
   /**
@@ -1022,6 +1037,11 @@ export class RemoteDesktopClient {
     fps: number,
   ): void {
     if (!this.latencyGuardEnabled || !this.desiredQualityPreference) return;
+    if (this.desiredQualityPreference.maxBitrateBps > 0) return;
+    if (this.desiredQualityPreference.maxFps === 0
+      && this.snapshot.route === REMOTE_DESKTOP_ROUTE.DIRECT) {
+      return;
+    }
     if (rttMs !== undefined) {
       this.latencyBaselineRttMs = this.latencyBaselineRttMs === null
         ? rttMs
@@ -1057,9 +1077,7 @@ export class RemoteDesktopClient {
   private flushQualityPreference(): void {
     const effective = this.effectiveQualityPreference();
     if (!effective || !this.snapshot.qualityPreferenceSupported || !isOpen(this.controlChannel)) return;
-    const preference = this.snapshot.qualityUltraSupported
-      ? effective
-      : legacyRemoteDesktopQualityPreference(effective);
+    const preference = this.wireQualityPreference(effective);
     const key = JSON.stringify(preference);
     if (key === this.sentQualityPreferenceKey || key === this.rejectedQualityPreferenceKey) return;
     if (this.sendControl({
@@ -1767,12 +1785,19 @@ export class RemoteDesktopClient {
         atomicButtonClick: message.atomicButtonClick === true,
         qualityPreferenceSupported: message.qualityPreference === true,
         qualityUltraSupported: message.qualityUltra === true,
+        qualityFpsUncappedSupported: message.qualityFpsUncapped === true,
         viewerCount: message.viewerCount,
         controllerCount: message.controllerCount,
         signInScreen: message.signInScreen === true,
         unlockAvailable: message.unlockAvailable === true,
         inputBlocked: message.inputBlocked,
       });
+      if (message.route === REMOTE_DESKTOP_ROUTE.DIRECT
+        && this.desiredQualityPreference?.maxFps === 0
+        && this.desiredQualityPreference?.maxBitrateBps === 0
+        && this.latencyGuardCapBps !== null) {
+        this.resetLatencyGuard();
+      }
       this.flushQualityPreference();
       this.flushClipboardSync();
       this.flushAudioEnabled();
@@ -2114,11 +2139,7 @@ export class RemoteDesktopClient {
         // therefore the only safe correlation available to this wire version;
         // remember it so repeated STATUS frames cannot replay the refusal.
         const effective = this.effectiveQualityPreference();
-        const key = effective ? JSON.stringify(
-          this.snapshot.qualityUltraSupported
-            ? effective
-            : legacyRemoteDesktopQualityPreference(effective),
-        ) : null;
+        const key = effective ? JSON.stringify(this.wireQualityPreference(effective)) : null;
         if (key !== null) {
           if (key === this.rejectedQualityPreferenceKey) return;
           this.rejectedQualityPreferenceKey = key;

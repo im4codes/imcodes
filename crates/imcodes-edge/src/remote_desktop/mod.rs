@@ -846,6 +846,7 @@ pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
                     "atomicButtonClick",
                     "qualityPreference",
                     "qualityUltra",
+                    "qualityFpsUncapped",
                     "peerConnected",
                     "dataChannelsReady",
                     "mediaStarted",
@@ -952,6 +953,7 @@ pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
                 "atomicButtonClick",
                 "qualityPreference",
                 "qualityUltra",
+                "qualityFpsUncapped",
                 "peerConnected",
                 "dataChannelsReady",
                 "mediaStarted",
@@ -1568,6 +1570,7 @@ mod tests {
                 "atomicButtonClick": true,
                 "qualityPreference": true,
                 "qualityUltra": true,
+                "qualityFpsUncapped": true,
                 "signInScreen": true,
                 "unlockAvailable": true,
                 "autoUnlockSucceeded": true,
@@ -1597,6 +1600,7 @@ mod tests {
                 "atomicButtonClick": true,
                 "qualityPreference": true,
                 "qualityUltra": true,
+                "qualityFpsUncapped": true,
                 "viewerCount": 1,
                 "controllerCount": 1,
                 "selectedDisplayId": "69733248",
@@ -1623,6 +1627,7 @@ mod tests {
             "dataChannelsReady": true,
             "qualityPreference": true,
             "qualityUltra": true,
+            "qualityFpsUncapped": true,
             "mediaStarted": true,
             "firstFramePresented": true,
             "inputEnabled": true,
@@ -1699,6 +1704,13 @@ mod tests {
         assert_eq!(
             validate_daemon_message(&half_display),
             Err("status_display_pair")
+        );
+
+        let mut bad_uncapped = sample_status_base();
+        bad_uncapped["qualityFpsUncapped"] = json!("yes");
+        assert_eq!(
+            validate_daemon_message(&bad_uncapped),
+            Err("status_bool_field")
         );
     }
 

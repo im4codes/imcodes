@@ -457,6 +457,11 @@ bool DxgiDesktopSource::BindCaptureThreadToRequestedDesktop() {
   return true;
 }
 
+void DxgiDesktopSource::SetTargetFps(int fps) {
+  const int clamped = fps <= 0 ? 240 : std::clamp(fps, 5, 240);
+  target_fps_.store(clamped, std::memory_order_release);
+}
+
 void DxgiDesktopSource::CaptureLoop() {
   SetThreadDescription(GetCurrentThread(), L"IM.codes DXGI capture");
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -526,11 +531,15 @@ void DxgiDesktopSource::CaptureLoop() {
         consecutive_failures_ = 0;
       }
     }
-    next_frame += std::chrono::milliseconds(33);
+    const int target_fps =
+        std::clamp(target_fps_.load(std::memory_order_relaxed), 5, 240);
+    const auto frame_interval =
+        std::chrono::microseconds(1'000'000 / target_fps);
+    next_frame += frame_interval;
     std::this_thread::sleep_until(next_frame);
-    if (std::chrono::steady_clock::now() - next_frame >
-        std::chrono::milliseconds(250)) {
-      next_frame = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - next_frame > std::chrono::milliseconds(250)) {
+      next_frame = now;
     }
   }
   CoUninitialize();

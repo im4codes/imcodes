@@ -1409,6 +1409,8 @@ class MacosRemoteDesktopSession::Impl final
       (void)dependencies_.adapters.capture.SetPixelFormat(
           common::PixelFormat::kBgra8888);
     }
+    (void)dependencies_.adapters.capture.SetFrameRate(
+        encoder_configuration.frame_rate);
     if (!dependencies_.adapters.capture.Start(
             *display, [weak, epoch](common::CapturedFrame frame) {
               if (const auto self = weak.lock())
@@ -2081,9 +2083,11 @@ class OwnedProductionAdapters final {
   // frame it sends. A no-op for ScreenCaptureKit, whose adapter reports no
   // output-size support. Never blocks: the adapter switches in the background.
   void RetargetCaptureToEncoder() {
-    if (!capture_.SupportsOutputSize()) return;
     if (const auto configuration = encoder_view().Configuration()) {
-      (void)capture_.SetOutputSize(configuration->encoded_pixels);
+      (void)capture_.SetFrameRate(configuration->frame_rate);
+      if (capture_.SupportsOutputSize()) {
+        (void)capture_.SetOutputSize(configuration->encoded_pixels);
+      }
     }
   }
 

@@ -1802,6 +1802,8 @@ bool WorkerTransportSink::EmitStatus() {
   root["qualityPreference"] = true;
   // ...including Ultra: maxHeight 2160 and a raised bitrate ceiling.
   root["qualityUltra"] = true;
+  // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
+  root["qualityFpsUncapped"] = true;
   root["viewerCount"] = 1;
   root["controllerCount"] =
       session_->state() == rd::common::SessionState::kControlling ? 1 : 0;

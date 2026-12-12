@@ -4,6 +4,7 @@ import {
   REMOTE_DESKTOP_QUALITY_MODE,
   REMOTE_DESKTOP_QUALITY_MODE_FLOORS,
   REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES,
+  adaptRemoteDesktopQualityPreference,
   isRemoteDesktopQualityPreference,
   legacyRemoteDesktopQualityPreference,
   normalizeRemoteDesktopQualityPreference,
@@ -89,9 +90,40 @@ describe('remote desktop quality choice', () => {
   it('asks a worker without Ultra for the same rungs within its own ceiling', () => {
     expect(legacyRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.ultra))
       .toEqual({ maxHeight: 0, maxFps: 30, maxBitrateBps: 0, priority: 'resolution' });
+    expect(legacyRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited))
+      .toEqual({ maxHeight: 0, maxFps: 60, maxBitrateBps: 0, priority: 'balanced' });
+    expect(adaptRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited, {
+      qualityUltra: true,
+      qualityFpsUncapped: false,
+    })).toEqual({ maxHeight: 0, maxFps: 60, maxBitrateBps: 0, priority: 'balanced' });
+    expect(adaptRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited, {
+      qualityUltra: true,
+      qualityFpsUncapped: true,
+    })).toEqual(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited);
     // Nothing else changes.
     expect(legacyRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.saver))
       .toEqual(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.saver);
+  });
+
+  it('offers standalone unlimited mode without altering original presets or custom storage', () => {
+    const storage = memoryStorage();
+    saveRemoteDesktopQualityChoice('lan-box', {
+      mode: REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED,
+      custom: loadRemoteDesktopQualityChoice('lan-box', storage).custom,
+    }, storage);
+    expect(loadRemoteDesktopQualityChoice('lan-box', storage).mode).toBe(REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED);
+    expect(resolveRemoteDesktopQualityPreference(loadRemoteDesktopQualityChoice('lan-box', storage))).toEqual({
+      maxHeight: 0,
+      maxFps: 0,
+      maxBitrateBps: 0,
+      priority: 'balanced',
+    });
+    const custom120 = { maxHeight: 0, maxFps: 120, maxBitrateBps: 0, priority: 'framerate' } as const;
+    saveRemoteDesktopQualityChoice('lan-box-120', { mode: REMOTE_DESKTOP_QUALITY_MODE.CUSTOM, custom: custom120 }, storage);
+    expect(loadRemoteDesktopQualityChoice('lan-box-120', storage)).toEqual({
+      mode: REMOTE_DESKTOP_QUALITY_MODE.CUSTOM,
+      custom: custom120,
+    });
   });
 
   it('normalizes legacy 720p preferences to the 1080p floor', () => {

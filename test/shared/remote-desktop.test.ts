@@ -21,12 +21,14 @@ import {
   REMOTE_DESKTOP_MODE_REASON,
   REMOTE_DESKTOP_POINTER_KIND,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_QUALITY_MAX_FPS,
   REMOTE_DESKTOP_QUALITY_MODE,
   REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES,
   REMOTE_DESKTOP_QUALITY_PRESET,
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_STOP_ORIGIN,
   REMOTE_DESKTOP_TERMINAL_REASON,
+  adaptRemoteDesktopQualityPreference,
   isRemoteDesktopSequenceAccepted,
   hasRemoteDesktopIndependentRouteGeneration,
   isRemoteDesktopQualityPreference,
@@ -177,10 +179,13 @@ describe('remote desktop production contract', () => {
       KEYBOARD: 'imcodes-rd-keyboard',
       POINTER: 'imcodes-rd-pointer',
     });
-    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toHaveLength(17);
+    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toHaveLength(24);
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder[0]).toMatchObject({
-      id: '2160p30', width: 3840, height: 2160, fps: 30,
+      id: '2160p240', width: 3840, height: 2160, fps: 240,
     });
+    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toContainEqual(
+      expect.objectContaining({ id: '2160p30', width: 3840, height: 2160, fps: 30 }),
+    );
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.scenarios).toContain('native_2160p15');
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.scenarios).toContain('five_minute_stability');
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.sessionLimits.reconnectStabilityResetMs)
@@ -527,11 +532,31 @@ describe('remote desktop production contract', () => {
     // Ultra: 4K and a ceiling raised above the default 15 Mbps.
     expect(validateRemoteDesktopDataMessage({ ...request, maxHeight: 2160, maxBitrateBps: 30_000_000 }))
       .toMatchObject({ ok: true });
+    // Unlimited / high-FPS options (0 = unlimited, 120/240 fps, up to 200 Mbps).
+    expect(REMOTE_DESKTOP_QUALITY_MAX_FPS).toEqual([0, 15, 30, 60, 120, 240]);
+    for (const valid of [
+      { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' as const },
+      { maxHeight: 2160, maxFps: 120, maxBitrateBps: 200_000_000, priority: 'framerate' as const },
+      { maxHeight: 1080, maxFps: 240, maxBitrateBps: 0, priority: 'resolution' as const },
+    ]) {
+      expect(validateRemoteDesktopDataMessage({ ...request, ...valid }))
+        .toMatchObject({ ok: true });
+    }
+    // Existing preset limits remain intact alongside the standalone unlimited mode.
+    expect(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.balanced).toEqual({
+      maxHeight: 1440, maxFps: 30, maxBitrateBps: 10_000_000, priority: 'balanced',
+    });
+    expect(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited).toEqual({
+      maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced',
+    });
+    expect(adaptRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited, {
+      qualityUltra: true, qualityFpsUncapped: false,
+    })).toEqual({ maxHeight: 0, maxFps: 60, maxBitrateBps: 0, priority: 'balanced' });
     for (const bad of [
       { maxHeight: 900 },
       { maxFps: 45 },
       { maxBitrateBps: 100_000 },
-      { maxBitrateBps: 31_000_000 },
+      { maxBitrateBps: 201_000_000 },
       { maxHeight: 2880 },
       { priority: 'fastest' },
       { displayId: 'display-primary' },
@@ -631,8 +656,13 @@ describe('remote desktop production contract', () => {
       signInScreen: true,
       unlockAvailable: true,
       atomicButtonClick: true,
+      qualityPreference: true,
+      qualityUltra: true,
+      qualityFpsUncapped: true,
     };
     expect(validateRemoteDesktopServerMessage(status)).toMatchObject({ ok: true });
+    expect(validateRemoteDesktopServerMessage({ ...status, qualityFpsUncapped: 'yes' }))
+      .toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
     // Both are optional: an older node reports neither and stays valid.
     const {
       signInScreen: _signIn,

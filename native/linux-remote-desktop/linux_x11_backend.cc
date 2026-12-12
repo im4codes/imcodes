@@ -376,14 +376,12 @@ bool X11CaptureAdapter::CaptureOnce(const DisplayTopology& display_topology,
   return true;
 }
 
-namespace {
-// 30fps: comfortably inside what a plain (non-shared-memory) XGetImage poll
-// sustains for a qualification/demo capture, and a sane default frame rate
-// for a screen-share session generally. Real bitrate/frame-rate selection
-// belongs to the quality ladder, once this adapter is driven by a real
-// session rather than a one-shot Start() caller.
-constexpr auto kPollInterval = std::chrono::milliseconds(33);
-}  // namespace
+bool X11CaptureAdapter::SetFrameRate(std::uint32_t fps) {
+  const std::uint32_t clamped =
+      fps == 0 ? 240u : std::clamp<std::uint32_t>(fps, 5u, 240u);
+  target_fps_.store(clamped, std::memory_order_release);
+  return true;
+}
 
 bool X11CaptureAdapter::Start(const DisplayTopology& display_topology,
                               common::CapturedFrameSink sink) {
@@ -410,9 +408,14 @@ void X11CaptureAdapter::PollLoop(DisplayTopology display,
     const auto tick_started = std::chrono::steady_clock::now();
     CapturedFrame frame;
     if (CaptureOnce(display, &frame)) sink(frame);
+    const std::uint32_t fps = std::clamp<std::uint32_t>(
+        target_fps_.load(std::memory_order_relaxed), 5u, 240u);
+    const auto interval = std::chrono::microseconds(1'000'000 / fps);
     const auto elapsed = std::chrono::steady_clock::now() - tick_started;
-    if (elapsed < kPollInterval) {
-      std::this_thread::sleep_for(kPollInterval - elapsed);
+    if (elapsed < interval) {
+      std::this_thread::sleep_for(interval - elapsed);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
 }

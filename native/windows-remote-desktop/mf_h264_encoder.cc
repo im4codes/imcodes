@@ -325,8 +325,7 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   fps_ = quality_.fps;
   const bool attempted_hardware =
       ShouldAttemptHardwareEncoder(prefer_hardware_, hardware_disqualified_);
-  initialized_ = attempted_hardware && ConfigureVideoProcessor() &&
-                 ActivateTransform(true) && ConfigureTransform();
+  initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
   if (!initialized_) {
     if (attempted_hardware) {
       hardware_disqualified_ = true;
@@ -337,8 +336,7 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
     codec_api_.Reset();
     event_generator_.Reset();
     pending_.clear();
-    initialized_ = ConfigureVideoProcessor() && ActivateTransform(false) &&
-                   ConfigureTransform();
+    initialized_ = ConfigureEncoderForQualityLocked(false);
   }
   if (!initialized_) {
     ReleaseAggregateBitrate(reserved_bitrate_bps_);
@@ -889,6 +887,43 @@ bool MfH264Encoder::ConfigureTransform() {
   return !async_ || WaitForAsyncInput(500);
 }
 
+bool MfH264Encoder::ConfigureEncoderForQualityLocked(bool hardware) {
+  if (ConfigureVideoProcessor() && ActivateTransform(hardware) &&
+      ConfigureTransform()) {
+    return true;
+  }
+  if (fps_ <= 60) return false;
+  // Hardware or inbox software MFTs may not accept >60 fps (e.g. 120/240 fps)
+  // on every GPU/driver. Step down cleanly through supported frame-rate caps
+  // before falling back to software or failing initialization.
+  const QualityPreference base_preference =
+      session_id_.empty() ? g_quality_preference.load() : preference_;
+  for (const int cap_fps : {120, 60, 30}) {
+    if (cap_fps >= fps_) continue;
+    video_processor_.Reset();
+    transform_.Reset();
+    codec_api_.Reset();
+    event_generator_.Reset();
+    pending_.clear();
+    async_input_requests_ = 0;
+    async_output_events_ = 0;
+    QualityPreference stepped = base_preference;
+    stepped.max_fps = cap_fps;
+    const uint32_t target_bps =
+        reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_;
+    quality_ = SelectQuality(target_bps, source_width_, source_height_, stepped);
+    width_ = quality_.width;
+    height_ = quality_.height;
+    fps_ = quality_.fps;
+    bitrate_bps_ = quality_.bitrate_bps;
+    if (ConfigureVideoProcessor() && ActivateTransform(hardware) &&
+        ConfigureTransform()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool MfH264Encoder::TryAcceptCompatibleOutputType() {
   // A few legacy hardware encoders advertise a concrete H.264 type only after
   // their first input even though encoders are not supposed to renegotiate
@@ -979,8 +1014,7 @@ bool MfH264Encoder::Reconfigure() {
   fps_ = quality_.fps;
   const bool attempted_hardware =
       ShouldAttemptHardwareEncoder(prefer_hardware_, hardware_disqualified_);
-  initialized_ = attempted_hardware && ConfigureVideoProcessor() &&
-                 ActivateTransform(true) && ConfigureTransform();
+  initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
   if (!initialized_) {
     if (attempted_hardware) {
       hardware_disqualified_ = true;
@@ -989,8 +1023,7 @@ bool MfH264Encoder::Reconfigure() {
     codec_api_.Reset();
     transform_.Reset();
     video_processor_.Reset();
-    initialized_ = ConfigureVideoProcessor() && ActivateTransform(false) &&
-                   ConfigureTransform();
+    initialized_ = ConfigureEncoderForQualityLocked(false);
   }
   reconfigure_pending_ = false;
   force_keyframe_ = true;

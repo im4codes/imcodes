@@ -236,6 +236,10 @@ class TransportSessionCore final {
     return peer_state_;
   }
   [[nodiscard]] TransportPath path() const noexcept { return path_; }
+  [[nodiscard]] const imcodes::rd::QualityPreference& viewer_preference()
+      const noexcept {
+    return viewer_preference_;
+  }
   [[nodiscard]] TransportTerminalReason terminal_reason() const noexcept {
     return terminal_reason_;
   }

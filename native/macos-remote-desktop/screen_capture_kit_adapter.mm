@@ -1191,6 +1191,7 @@ class ScreenCaptureKitAdapter::Impl {
 
     CaptureError create_error;
     std::uint64_t generation = 0;
+    std::uint32_t target_frame_rate = limits.frame_rate;
     common::PixelFormat format = common::PixelFormat::kBgra8888;
     std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buf;
     auto stream_gate = std::make_shared<std::atomic<bool>>(false);
@@ -1199,13 +1200,17 @@ class ScreenCaptureKitAdapter::Impl {
       generation = run_generation;
       format = pixel_format;
       audio_buf = audio_buffer;
+      if (pending_frame_rate.has_value()) {
+        target_frame_rate = *pending_frame_rate;
+        pending_frame_rate.reset();
+      }
     }
     stream = backend->CreateStream(
         ScreenCaptureKitStreamConfiguration{
             .native_display_id = found->second.native_display_id,
             .encoded_pixels = display.encoded_pixels,
             .display_lookup_timeout_ms = limits.enumeration_timeout_ms,
-            .frame_rate = limits.frame_rate,
+            .frame_rate = target_frame_rate,
             .max_pending_frames = limits.max_pending_frames,
             .show_cursor = found->second.cursor_supported,
             .capture_audio = false,
@@ -1256,6 +1261,8 @@ class ScreenCaptureKitAdapter::Impl {
       cursor_supported = found->second.cursor_supported;
       requested_size = display.encoded_pixels;
       current_size = display.encoded_pixels;
+      requested_frame_rate = target_frame_rate;
+      current_frame_rate = target_frame_rate;
     }
     output_size.store(0, std::memory_order_release);
     // Apply a size requested while the capture was not yet running (the encoder
@@ -1418,6 +1425,26 @@ class ScreenCaptureKitAdapter::Impl {
                              static_cast<std::uint32_t>(packed & 0xffffffffU)};
   }
 
+  bool SetFrameRate(std::uint32_t frame_rate) {
+    const std::uint32_t clamped =
+        frame_rate == 0 ? 240u : std::min<std::uint32_t>(frame_rate, 240u);
+    std::uint64_t generation = 0;
+    {
+      std::lock_guard lock(request_mutex);
+      if (!running) {
+        pending_frame_rate = clamped;
+        return true;
+      }
+      if (clamped == requested_frame_rate) return true;
+      requested_frame_rate = clamped;
+      generation = run_generation;
+    }
+    dispatch_async(retarget_queue, ^{
+      Retarget(generation);
+    });
+    return true;
+  }
+
   // The new stream is created, started and given its first frame WITHOUT
   // holding `stream_mutex`, so a Stop() or Start() arriving meanwhile never
   // waits for it. Only the final swap takes the lock, and it re-checks that the
@@ -1426,6 +1453,8 @@ class ScreenCaptureKitAdapter::Impl {
     common::PixelSize target;
     common::PixelSize current;
     common::PixelSize native;
+    std::uint32_t target_fps = limits.frame_rate;
+    std::uint32_t current_fps = limits.frame_rate;
     std::uint32_t display_id = 0;
     bool show_cursor = false;
     common::PixelFormat format = common::PixelFormat::kBgra8888;
@@ -1436,6 +1465,8 @@ class ScreenCaptureKitAdapter::Impl {
       if (!running || generation != run_generation) return;
       target = requested_size;
       current = current_size;
+      target_fps = requested_frame_rate > 0 ? requested_frame_rate : limits.frame_rate;
+      current_fps = current_frame_rate > 0 ? current_frame_rate : limits.frame_rate;
       native = native_size;
       display_id = native_display_id;
       show_cursor = cursor_supported;
@@ -1443,7 +1474,10 @@ class ScreenCaptureKitAdapter::Impl {
       capture_audio = desired_audio_enabled;
       audio_buf = audio_buffer;
     }
-    if (target.width == current.width && target.height == current.height) return;
+    if (target.width == current.width && target.height == current.height &&
+        target_fps == current_fps) {
+      return;
+    }
 
     CaptureError create_error;
     // Fresh stream keeps audio gate closed while starting & awaiting first frame.
@@ -1453,7 +1487,7 @@ class ScreenCaptureKitAdapter::Impl {
             .native_display_id = display_id,
             .encoded_pixels = target,
             .display_lookup_timeout_ms = limits.enumeration_timeout_ms,
-            .frame_rate = limits.frame_rate,
+            .frame_rate = target_fps,
             .max_pending_frames = limits.max_pending_frames,
             .show_cursor = show_cursor,
             .capture_audio = capture_audio,
@@ -1472,7 +1506,10 @@ class ScreenCaptureKitAdapter::Impl {
       if (fresh) fresh->Stop(limits.stream_stop_timeout_ms);
       // Keep the running stream, and let a later request try again.
       std::lock_guard lock(request_mutex);
-      if (generation == run_generation) requested_size = current_size;
+      if (generation == run_generation) {
+        requested_size = current_size;
+        requested_frame_rate = current_frame_rate;
+      }
       return;
     }
 
@@ -1490,6 +1527,7 @@ class ScreenCaptureKitAdapter::Impl {
         still_running = running && generation == run_generation;
         if (still_running && stream) {
           current_size = target;
+          current_frame_rate = target_fps;
           if (active_audio_gate) {
             active_audio_gate->store(false, std::memory_order_release);
           }
@@ -1788,7 +1826,10 @@ class ScreenCaptureKitAdapter::Impl {
       }
       audio_waiters.clear();
       generation_cell->store(run_generation, std::memory_order_release);
-      if (forget_pending_request) pending_request.reset();
+      if (forget_pending_request) {
+        pending_request.reset();
+        pending_frame_rate.reset();
+      }
     }
     if (stop_audio_buf != nullptr) {
       stop_audio_buf->Clear();
@@ -1818,8 +1859,11 @@ class ScreenCaptureKitAdapter::Impl {
   // run_generation, readable by the stream callbacks without a lock.
   std::shared_ptr<std::atomic<std::uint64_t>> generation_cell =
       std::make_shared<std::atomic<std::uint64_t>>(0);
-  // An output size requested while not running; applied when Start() finishes.
+  // An output size / frame rate requested while not running; applied at Start().
   std::optional<common::PixelSize> pending_request;
+  std::optional<std::uint32_t> pending_frame_rate;
+  std::uint32_t requested_frame_rate = 0;
+  std::uint32_t current_frame_rate = 0;
   // What the streams deliver; changed only while not running.
   common::PixelFormat pixel_format = common::PixelFormat::kBgra8888;
   bool desired_audio_enabled = false;
@@ -1910,6 +1954,10 @@ bool ScreenCaptureKitAdapter::SetOutputSize(common::PixelSize size) {
 std::optional<common::PixelSize> ScreenCaptureKitAdapter::OutputSize()
     const noexcept {
   return impl_->OutputSize();
+}
+
+bool ScreenCaptureKitAdapter::SetFrameRate(std::uint32_t frame_rate) {
+  return impl_->SetFrameRate(frame_rate);
 }
 
 bool ScreenCaptureKitAdapter::SetPixelFormat(common::PixelFormat format) {

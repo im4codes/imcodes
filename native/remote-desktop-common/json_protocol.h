@@ -34,7 +34,7 @@ inline constexpr size_t kMaxGpuCaptureSurfaces = 4;
 inline constexpr size_t kMaxEncoderQueueFrames = 3;
 inline constexpr size_t kMaxWorkerMemoryBytes = 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxVideoBitrateBps = 15'000'000;
-inline constexpr uint32_t kMaxAggregateVideoBitrateBps = 60'000'000;
+inline constexpr uint32_t kMaxAggregateVideoBitrateBps = 800'000'000;
 
 inline constexpr char kWorkerHelloType[] = "remote_desktop.worker_hello";
 inline constexpr char kWorkerCrashType[] = "remote_desktop.worker_crash";

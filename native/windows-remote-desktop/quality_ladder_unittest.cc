@@ -70,8 +70,17 @@ TEST(QualityLadderTest, ClampsBitrateAndFps) {
   // the floor fallback keeps the stream at the normal 30 fps rung.
   EXPECT_EQ(low.fps, 30);
   const QualitySelection high = SelectQuality(UINT32_MAX, 3840, 2160);
-  EXPECT_EQ(high.bitrate_bps, 15'000'000u);
+  EXPECT_EQ(high.bitrate_bps, kMaxViewerVideoBitrateBps);
   EXPECT_EQ(high.fps, 30);
+
+  QualityPreference unlimited;
+  unlimited.max_fps = 0;
+  unlimited.max_bitrate_bps = 0;
+  const QualitySelection high_unlimited =
+      SelectQuality(UINT32_MAX, 3840, 2160, unlimited);
+  EXPECT_STREQ(high_unlimited.id, "2160p240");
+  EXPECT_EQ(high_unlimited.fps, 240);
+  EXPECT_EQ(high_unlimited.bitrate_bps, kMaxViewerVideoBitrateBps);
 }
 
 TEST(QualityLadderTest, OffersSixtyFpsOnlyWhenTheViewerAllowsIt) {
@@ -131,19 +140,24 @@ TEST(QualityLadderTest, RelayCapBindsOnlyRelayedSessions) {
 }
 
 TEST(QualityLadderTest, EnforcesPerPeerAndAggregateBitrateBudgets) {
-  // The per-viewer ceiling is the estimator's bound (15 Mbps unless the
-  // viewer raised it); the budget itself never exceeds the Ultra maximum.
-  EXPECT_EQ(ClampAggregateVideoBitrate(40'000'000, 0, 0), 30'000'000u);
-  EXPECT_EQ(ClampAggregateVideoBitrate(15'000'000, 0, 50'000'000),
+  // The aggregate budget scales for concurrent uncapped direct streams while
+  // still bounding each viewer to kMaxViewerVideoBitrateBps.
+  EXPECT_EQ(ClampAggregateVideoBitrate(250'000'000, 0, 0),
+            kMaxViewerVideoBitrateBps);
+  EXPECT_EQ(ClampAggregateVideoBitrate(15'000'000, 0,
+                                       kAggregateVideoBitrateBps - 10'000'000),
             10'000'000u);
-  EXPECT_EQ(ClampAggregateVideoBitrate(15'000'000, 12'000'000, 57'000'000),
+  EXPECT_EQ(ClampAggregateVideoBitrate(15'000'000, 12'000'000,
+                                       kAggregateVideoBitrateBps - 3'000'000),
             15'000'000u);
-  EXPECT_EQ(ClampAggregateVideoBitrate(1'000'000, 0, 60'000'000), 0u);
+  EXPECT_EQ(ClampAggregateVideoBitrate(1'000'000, 0, kAggregateVideoBitrateBps),
+            0u);
 }
 
 TEST(QualityLadderTest, UltraRaisesTheViewerCeilingAndNothingElseDoes) {
   QualityPreference standard;
-  EXPECT_EQ(ViewerVideoBitrateCeiling(standard), 15'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(standard, false), 15'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(standard, true), kMaxViewerVideoBitrateBps);
   standard.max_bitrate_bps = 8'000'000;
   EXPECT_EQ(ViewerVideoBitrateCeiling(standard), 15'000'000u);
   EXPECT_EQ(SelectTransportBitratePolicy(true).max_bps, 15'000'000u);
@@ -154,7 +168,8 @@ TEST(QualityLadderTest, UltraRaisesTheViewerCeilingAndNothingElseDoes) {
   ultra.priority = QualityPriority::kResolution;
   EXPECT_EQ(ViewerVideoBitrateCeiling(ultra), 30'000'000u);
   ultra.max_bitrate_bps = 90'000'000;
-  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra), 30'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, false), 30'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, true), 90'000'000u);
   ultra.max_bitrate_bps = 30'000'000;
 
   const TransportBitratePolicy direct =
@@ -167,14 +182,57 @@ TEST(QualityLadderTest, UltraRaisesTheViewerCeilingAndNothingElseDoes) {
                 .max_bps,
             2'000'000u);
 
-  // A 5K display is encoded at 4K with the raised target; the default viewer
-  // stays at its 15 Mbps ceiling on the same estimate.
+  // A 5K display is encoded at 4K with the raised target; an explicit 15 Mbps
+  // viewer keeps its 15 Mbps cap on the same estimate.
   const QualitySelection sharp4k = SelectQuality(30'000'000, 5120, 2880, ultra);
   EXPECT_STREQ(sharp4k.id, "2160p30");
   EXPECT_EQ(sharp4k.width, 3840);
   EXPECT_EQ(sharp4k.height, 2160);
   EXPECT_EQ(sharp4k.bitrate_bps, 30'000'000u);
-  EXPECT_EQ(SelectQuality(30'000'000, 5120, 2880).bitrate_bps, 15'000'000u);
+  QualityPreference capped15m;
+  capped15m.max_bitrate_bps = 15'000'000;
+  EXPECT_EQ(SelectQuality(30'000'000, 5120, 2880, capped15m).bitrate_bps,
+            15'000'000u);
+}
+
+TEST(QualityLadderTest, UnlimitedUnlocksFpsAndBitrateOnlyWhenDirect) {
+  QualityPreference unlimited;
+  unlimited.max_height = 0;
+  unlimited.max_fps = 0;
+  unlimited.max_bitrate_bps = 0;
+  unlimited.priority = QualityPriority::kBalanced;
+
+  // Non-direct / relayed connections stay bounded even with `unlimited`.
+  EXPECT_EQ(EffectiveMaxFps(unlimited.max_fps, false), 30);
+  EXPECT_EQ(EffectiveMaxFps(120, false), 60);
+  EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 0, false),
+            15'000'000u);
+  EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 500'000, false),
+            500'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 0, ViewerVideoBitrateCeiling(unlimited, false))
+                .max_bps,
+            15'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(false, 0, kMaxViewerVideoBitrateBps)
+                .max_bps,
+            30'000'000u);
+
+  // Direct P2P unlocks both FPS and bitrate.
+  EXPECT_EQ(EffectiveMaxFps(unlimited.max_fps, true), 0);
+  EXPECT_EQ(EffectiveMaxFps(120, true), 120);
+  EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 500'000, true), 0u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                true, 0, ViewerVideoBitrateCeiling(unlimited, true))
+                .max_bps,
+            kMaxViewerVideoBitrateBps);
+  EXPECT_STREQ(SelectQuality(24'000'000, 3840, 2160, unlimited).id, "2160p60");
+  EXPECT_STREQ(SelectQuality(45'000'000, 3840, 2160, unlimited).id, "2160p120");
+  EXPECT_STREQ(SelectQuality(18'000'000, 1920, 1080, unlimited).id, "1080p240");
+  // Extreme congestion with unlimited FPS never picks 240fps; stays <= 30fps.
+  const QualitySelection congested =
+      SelectQuality(1, 3840, 2160, unlimited);
+  EXPECT_LE(congested.fps, 30);
+  EXPECT_GE(congested.height, kMinimumVideoHeight);
 }
 
 TEST(QualityLadderTest, ExplicitPresetFloorReportsWhenAHardCapCannotSatisfyIt) {

@@ -71,6 +71,13 @@ class CaptureAdapter {
     return std::nullopt;
   }
 
+  // Asks the capture to target `fps` frames per second (0 = unlimited / native).
+  // Returns false when dynamic frame-rate retargeting is unsupported.
+  virtual bool SetFrameRate(std::uint32_t fps) {
+    (void)fps;
+    return false;
+  }
+
   // The pixel format of the frames this capture delivers. Asked for before
   // Start(); returns whether the capture will deliver `format` (and from then
   // on does). Only BGRA is promised by default, so every capture that does not

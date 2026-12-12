@@ -37,7 +37,8 @@ class FakeQualityLadder final : public common::QualityLadder {
     return common::QualitySelection{
         target.preference.max_height == 2160 ? "ultra" : "bounded",
         target.source_pixels,
-        30,
+        static_cast<std::uint32_t>(
+            target.preference.max_fps == 0 ? 240 : target.preference.max_fps),
         target.bitrate_bps,
         0,
         !reject_quality &&
@@ -831,6 +832,38 @@ int main() {
     Require(!core.terminal() && adapter.qualities.size() == 2 &&
                 adapter.qualities.back().bitrate_bps >= preference.max_bitrate_bps,
             "direct quality preference keeps the live peer and applies the requested floor");
+  }
+
+  {
+    FakeTransportAdapter adapter;
+    common::TransportSessionCore core(adapter, ladder, Limits());
+    Require(core.Start(Authority(), At(0, 0)),
+            "direct-only unlimited route-transition fixture starts");
+    imcodes::rd::QualityPreference unlimited;
+    unlimited.max_height = 0;
+    unlimited.max_fps = 0;
+    unlimited.max_bitrate_bps = 0;
+    Require(core.SetQualityPreference(unlimited),
+            "accepts unlimited preference before target/path");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                core.UpdateQualityTarget(
+                    Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                !adapter.qualities.empty() &&
+                adapter.qualities.back().maximum_bitrate_bps ==
+                    imcodes::rd::kPerPeerVideoBitrateBps &&
+                adapter.qualities.back().frame_rate == 30,
+            "relayed path keeps unlimited preference capped");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                adapter.qualities.size() >= 2 &&
+                adapter.qualities.back().maximum_bitrate_bps ==
+                    imcodes::rd::kMaxViewerVideoBitrateBps &&
+                adapter.qualities.back().frame_rate == 240,
+            "upgrading ICE path to direct unlocks unlimited FPS and bitrate");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                adapter.qualities.back().maximum_bitrate_bps ==
+                    imcodes::rd::kPerPeerVideoBitrateBps &&
+                adapter.qualities.back().frame_rate == 30,
+            "falling back to relay re-applies FPS and bitrate caps immediately");
   }
 
   {
