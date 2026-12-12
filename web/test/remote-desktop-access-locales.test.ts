@@ -14,7 +14,8 @@ const required = [
 ] as const;
 
 const requiredGuest = [
-  'title', 'subtitle', 'public_id', 'password', 'connect', 'boundary', 'invited_target',
+  'title', 'subtitle', 'public_id', 'password', 'password_optional_placeholder',
+  'connect', 'connect_with_consent', 'boundary', 'invited_target',
   'state_resolving', 'state_waiting_for_consent', 'state_approved', 'state_denied',
   'state_timeout', 'state_cancelled', 'state_cooldown', 'state_unavailable', 'target',
   'state_auth_required', 'auth_required_help', 'sign_in', 'register', 'back_to_invitation',

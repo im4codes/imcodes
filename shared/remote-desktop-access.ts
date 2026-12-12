@@ -343,10 +343,14 @@ export interface RemoteDesktopAccountActor extends RemoteDesktopActorBase {
 export interface RemoteDesktopLinkActor extends RemoteDesktopActorBase {
   source: typeof REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
     | typeof REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK;
-  linkId: string;
+  linkId: string | null;
   browserKeyThumbprint: string;
   /** DB SHA-256 hex digest when reconstructed on server restart without the raw thumbprint. */
   browserKeyHash?: string;
+  /** Optional authenticated requester user ID for direct attended connections. */
+  actorUserId?: string | null;
+  /** Optional public node ID for direct attended connections. */
+  publicNodeId?: number;
 }
 
 export interface RemoteDesktopPasswordActor extends RemoteDesktopActorBase {
@@ -1768,4 +1772,203 @@ export function isRemoteDesktopPrivacyEpochCurrent(
     && epoch.admission === REMOTE_DESKTOP_PRIVACY_ADMISSION.CLOSED
     && presented.epochId === epoch.epochId
     && presented.revision === epoch.revision;
+}
+
+/* ------------------------------------------------------------------------ */
+/* 2.11 Local single-machine password sync & direct attended request         */
+/* ------------------------------------------------------------------------ */
+
+export const REMOTE_DESKTOP_PASSWORD_POLICY = {
+  ONCE: 'once',
+  ONE_HOUR: '1h',
+  ONE_DAY: '1d',
+  PERMANENT: 'permanent',
+} as const;
+
+export type RemoteDesktopPasswordPolicy =
+  typeof REMOTE_DESKTOP_PASSWORD_POLICY[keyof typeof REMOTE_DESKTOP_PASSWORD_POLICY];
+
+export const REMOTE_DESKTOP_PASSWORD_POLICIES = Object.freeze(
+  Object.values(REMOTE_DESKTOP_PASSWORD_POLICY),
+) as readonly RemoteDesktopPasswordPolicy[];
+
+const LOCAL_PASSWORD_POLICIES = new Set<string>(REMOTE_DESKTOP_PASSWORD_POLICIES);
+
+export const REMOTE_DESKTOP_PASSWORD_POLICY_TTL_MS = {
+  ONE_HOUR: 3_600_000,
+  ONE_DAY: 86_400_000,
+} as const;
+
+/** Recovery window after a single-use password claim or route drop (2 minutes). */
+export const REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS = 120_000;
+export const FLASH_RECOVER_WINDOW_MS = REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS;
+
+export function resolveRemoteDesktopPasswordExpiresAt(
+  policy: RemoteDesktopPasswordPolicy,
+  nowMs: number,
+): number | null {
+  if (policy === REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR) {
+    return nowMs + REMOTE_DESKTOP_PASSWORD_POLICY_TTL_MS.ONE_HOUR;
+  }
+  if (policy === REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY) {
+    return nowMs + REMOTE_DESKTOP_PASSWORD_POLICY_TTL_MS.ONE_DAY;
+  }
+  return null;
+}
+
+export const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG = {
+  SET: 'remote_desktop.local_password.set',
+  CLEAR: 'remote_desktop.local_password.clear',
+  QUERY: 'remote_desktop.local_password.query',
+  STATE: 'remote_desktop.local_password.state',
+} as const;
+
+export const REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR = {
+  HOST_MISMATCH: 'host_mismatch',
+  STALE_GENERATION: 'stale_generation',
+  INVALID_REQUEST: 'invalid_request',
+  ENTERPRISE_FORBIDDEN: 'enterprise_external_share_forbidden',
+  UNAVAILABLE: 'unavailable',
+} as const;
+
+export interface RemoteDesktopLocalPasswordSetMessage {
+  type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET;
+  requestId: string;
+  hostId: string;
+  daemonGeneration: number;
+  password: string;
+  policy: RemoteDesktopPasswordPolicy;
+}
+
+export interface RemoteDesktopLocalPasswordClearMessage {
+  type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.CLEAR;
+  requestId: string;
+  hostId: string;
+  daemonGeneration: number;
+}
+
+export interface RemoteDesktopLocalPasswordQueryMessage {
+  type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY;
+  daemonGeneration: number;
+}
+
+export type RemoteDesktopLocalPasswordClientMessage =
+  | RemoteDesktopLocalPasswordSetMessage
+  | RemoteDesktopLocalPasswordClearMessage
+  | RemoteDesktopLocalPasswordQueryMessage;
+
+export interface RemoteDesktopLocalPasswordStateMessage {
+  type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE;
+  requestId?: string;
+  ok: boolean;
+  error?: string;
+  hostId?: string;
+  daemonGeneration: number;
+  enabled: boolean;
+  policy?: RemoteDesktopPasswordPolicy;
+  expiresAt?: number | null;
+  generation?: number;
+  claimed?: boolean;
+}
+
+function isLocalPasswordRequestId(value: unknown): value is string {
+  return isBoundedRemoteDesktopString(value, 128) && !/\s/.test(value);
+}
+
+export function validateRemoteDesktopLocalPasswordClientMessage(
+  value: unknown,
+): RemoteDesktopValidationResult<RemoteDesktopLocalPasswordClientMessage> {
+  if (!isRemoteDesktopRecord(value) || typeof value.type !== 'string') return invalid();
+  if (value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET) {
+    if (!hasExactRemoteDesktopKeys(
+      value,
+      ['type', 'requestId', 'hostId', 'daemonGeneration', 'password', 'policy'],
+    )
+      || !isLocalPasswordRequestId(value.requestId)
+      || !isRemoteDesktopId(value.hostId)
+      || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
+      || typeof value.password !== 'string'
+      || typeof value.policy !== 'string'
+      || !LOCAL_PASSWORD_POLICIES.has(value.policy)) {
+      return invalid();
+    }
+    const bytes = remoteDesktopUtf8Bytes(value.password);
+    if (bytes < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
+      || bytes > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES) {
+      return invalid();
+    }
+    return ok<RemoteDesktopLocalPasswordSetMessage>(value);
+  }
+  if (value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.CLEAR) {
+    if (!hasExactRemoteDesktopKeys(value, ['type', 'requestId', 'hostId', 'daemonGeneration'])
+      || !isLocalPasswordRequestId(value.requestId)
+      || !isRemoteDesktopId(value.hostId)
+      || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
+      || containsRemoteDesktopSecretField(value)) {
+      return invalid();
+    }
+    return ok<RemoteDesktopLocalPasswordClearMessage>(value);
+  }
+  if (value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY) {
+    if (!hasExactRemoteDesktopKeys(value, ['type', 'daemonGeneration'])
+      || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
+      || containsRemoteDesktopSecretField(value)) {
+      return invalid();
+    }
+    return ok<RemoteDesktopLocalPasswordQueryMessage>(value);
+  }
+  return invalid();
+}
+
+export function validateRemoteDesktopLocalPasswordStateMessage(
+  value: unknown,
+): RemoteDesktopValidationResult<RemoteDesktopLocalPasswordStateMessage> {
+  if (!isRemoteDesktopRecord(value)
+    || !hasExactRemoteDesktopKeys(
+      value,
+      ['type', 'ok', 'daemonGeneration', 'enabled'],
+      ['requestId', 'error', 'hostId', 'policy', 'expiresAt', 'generation', 'claimed'],
+    )
+    || value.type !== REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE
+    || typeof value.ok !== 'boolean'
+    || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
+    || typeof value.enabled !== 'boolean'
+    || (value.requestId !== undefined && !isLocalPasswordRequestId(value.requestId))
+    || (value.error !== undefined && !isBoundedRemoteDesktopString(value.error, 128))
+    || (value.hostId !== undefined && !isRemoteDesktopId(value.hostId))
+    || (value.policy !== undefined
+      && (typeof value.policy !== 'string' || !LOCAL_PASSWORD_POLICIES.has(value.policy)))
+    || (value.expiresAt !== undefined
+      && value.expiresAt !== null
+      && !isSafeNonNegativeRemoteDesktopInteger(value.expiresAt))
+    || (value.generation !== undefined
+      && (!Number.isSafeInteger(value.generation) || (value.generation as number) < 0))
+    || (value.claimed !== undefined && typeof value.claimed !== 'boolean')
+    || containsRemoteDesktopSecretField(value)) {
+    return invalid();
+  }
+  return ok<RemoteDesktopLocalPasswordStateMessage>(value);
+}
+
+export interface RemoteDesktopAttendedDirectRequest {
+  publicNodeId: number;
+  browserPublicKeySpki: string;
+  browserKeyThumbprint: string;
+}
+
+export function validateRemoteDesktopAttendedDirectRequest(
+  value: unknown,
+): RemoteDesktopValidationResult<RemoteDesktopAttendedDirectRequest> {
+  if (!isRemoteDesktopRecord(value)
+    || !hasExactRemoteDesktopKeys(
+      value,
+      ['publicNodeId', 'browserPublicKeySpki', 'browserKeyThumbprint'],
+    )
+    || !isRemoteDesktopPublicNodeId(value.publicNodeId)
+    || !isCanonicalRemoteDesktopBrowserPublicKeySpki(value.browserPublicKeySpki)
+    || !isCanonicalRemoteDesktopBrowserKeyThumbprint(value.browserKeyThumbprint)
+    || containsRemoteDesktopSecretField(value)) {
+    return invalid();
+  }
+  return ok<RemoteDesktopAttendedDirectRequest>(value);
 }

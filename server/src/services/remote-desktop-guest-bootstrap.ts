@@ -32,11 +32,14 @@ import {
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
   REMOTE_DESKTOP_LINK_TOKEN,
+  REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
   REMOTE_DESKTOP_BROWSER_CLAIM,
   REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE,
   isCanonicalRemoteDesktopLinkToken,
   isRemoteDesktopPublicNodeId,
 } from '../../../shared/remote-desktop-access.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   REMOTE_DESKTOP_ACCESS_MODE,
   type RemoteDesktopAccessMode,
@@ -74,6 +77,14 @@ export const BOOTSTRAP_TICKET = {
 
 /** The single pre-proof failure shape. Never varies, never carries a target. */
 export const PUBLIC_UNAVAILABLE = REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE;
+
+export function directAttendedAuditId(hostId: string, browserKeyHash: string): string {
+  const digest = createHash('sha256')
+    .update('imcodes.remote-desktop.direct-attended.v1\0', 'utf8')
+    .update(`${hostId}\0${browserKeyHash}`, 'utf8')
+    .digest('hex');
+  return `direct_${digest}`;
+}
 
 export function hashBootstrapTicket(raw: string): string {
   return createHash('sha256')
@@ -146,7 +157,7 @@ function resolveRemoteDesktopShareMode(source: RemoteDesktopActorSource): string
   return REMOTE_DESKTOP_LINK_KIND.UNATTENDED;
 }
 
-async function isRemoteDesktopShareAllowedInTx(
+export async function isRemoteDesktopShareAllowedInTx(
   tx: Database,
   params: {
     kind: 'remote_desktop_guest' | 'remote_desktop_unattended';
@@ -498,6 +509,92 @@ async function issueBootstrapTx(tx: Database, input: {
  * Owner rotation: rotation-first makes this recheck fail, while issuer-first
  * makes rotation wait and then delete the still-unredeemed ticket.
  */
+export async function issueAttendedDirectBootstrap(db: Database, input: {
+  publicNodeId: string;
+  browserPublicKeySpki: string;
+  browserKeyThumbprint: string;
+  actorUserId: string;
+  now: number;
+  ttlMs?: number;
+  fullEndpointEligible?: FullEndpointEligibility;
+  endpointEligible?: FullEndpointEligibility;
+  localConsentEligible?: (serverId: string) => Promise<boolean> | boolean;
+}): Promise<ProofSuccess | null> {
+  if (!isRemoteDesktopBrowserKeyBindingValid(input)
+    || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))
+    || typeof input.actorUserId !== 'string'
+    || input.actorUserId.trim().length === 0) return null;
+  return db.transaction(async (tx) => {
+    const activePublicId = await tx.queryOne<{ public_id: string; host_id: string }>(
+      `SELECT public_id, host_id
+         FROM remote_desktop_public_ids
+        WHERE public_id = $1 AND status = 'active'
+        FOR UPDATE`,
+      [input.publicNodeId],
+    );
+    if (!activePublicId || activePublicId.public_id !== input.publicNodeId) return null;
+    const endpoint = await resolveQualifiedEndpointTx(
+      tx,
+      activePublicId.host_id,
+      input.fullEndpointEligible,
+      input.endpointEligible,
+    );
+    if (!endpoint) return null;
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: 'remote_desktop_guest',
+      stage: 'redeem',
+      actorUserId: input.actorUserId,
+      hostId: activePublicId.host_id,
+      serverId: endpoint,
+      shareMode: REMOTE_DESKTOP_LINK_KIND.ATTENDED,
+    })) {
+      return null;
+    }
+    const serverRow = await tx.queryOne<{ node_role: string; controlled_capabilities: unknown }>(
+      `SELECT node_role, controlled_capabilities
+         FROM servers
+        WHERE id = $1`,
+      [endpoint],
+    );
+    if (!serverRow) return null;
+    const caps = Array.isArray(serverRow.controlled_capabilities)
+      ? serverRow.controlled_capabilities
+      : [];
+    if (serverRow.node_role === NODE_ROLE.CONTROLLED) {
+      if (!caps.includes(REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY)) return null;
+      if (input.localConsentEligible && !(await input.localConsentEligible(endpoint))) return null;
+    } else if (input.localConsentEligible) {
+      if (!(await input.localConsentEligible(endpoint))) return null;
+    } else if (!caps.includes(REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY)) {
+      return null;
+    }
+    const issued = await issueBootstrapTx(tx, {
+      hostId: activePublicId.host_id,
+      linkId: null,
+      targetServerId: endpoint,
+      actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      authorityGeneration: 1,
+      expiryRevision: null,
+      credentialGeneration: 0,
+      browserKeyHash: hashBrowserKey(input.browserKeyThumbprint),
+      browserPublicKeySpki: input.browserPublicKeySpki,
+      actorUserId: input.actorUserId,
+      now: input.now,
+      ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
+    });
+    return {
+      ok: true,
+      serverId: endpoint,
+      hostId: activePublicId.host_id,
+      bootstrapTicket: issued.raw,
+      expiresAt: issued.expiresAt,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+    };
+  });
+}
+
 export async function issueNodePasswordBootstrap(db: Database, input: {
   hostId: string;
   publicNodeId: string;
@@ -509,6 +606,7 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
   ttlMs?: number;
   fullEndpointEligible?: FullEndpointEligibility;
   endpointEligible?: FullEndpointEligibility;
+  onRefusal?: (reason: 'invalid_credentials' | 'target_unavailable') => void;
 }): Promise<ProofSuccess | null> {
   if (!isRemoteDesktopBrowserKeyBindingValid(input)
     || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))) return null;
@@ -520,23 +618,42 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
         FOR UPDATE`,
       [input.publicNodeId, input.hostId],
     );
-    if (!activePublicId || activePublicId.public_id !== input.publicNodeId) return null;
-    const credential = await tx.queryOne<{ generation: number; disabled_at: number | null }>(
-      `SELECT generation, disabled_at
+    if (!activePublicId || activePublicId.public_id !== input.publicNodeId) {
+      input.onRefusal?.('invalid_credentials');
+      return null;
+    }
+    const credential = await tx.queryOne<{
+      generation: number;
+      disabled_at: number | null;
+      expires_at: number | null;
+      use_policy: string;
+      claimed_browser_key_hash: string | null;
+      claimed_actor_user_id: string | null;
+      flash_recover_until: number | null;
+    }>(
+      `SELECT generation, disabled_at, expires_at, use_policy,
+              claimed_browser_key_hash, claimed_actor_user_id, flash_recover_until
          FROM remote_desktop_unattended_passwords
         WHERE host_id = $1
         FOR UPDATE`,
       [input.hostId],
     );
     if (!credential || credential.disabled_at !== null
-      || credential.generation !== input.credentialGeneration) return null;
+      || credential.generation !== input.credentialGeneration
+      || (credential.expires_at !== null && credential.expires_at <= input.now)) {
+      input.onRefusal?.('invalid_credentials');
+      return null;
+    }
     const endpoint = await resolveQualifiedEndpointTx(
       tx,
       input.hostId,
       input.fullEndpointEligible,
       input.endpointEligible,
     );
-    if (!endpoint) return null;
+    if (!endpoint) {
+      input.onRefusal?.('target_unavailable');
+      return null;
+    }
     if (!await isRemoteDesktopShareAllowedInTx(tx, {
       kind: 'remote_desktop_unattended',
       stage: 'redeem',
@@ -545,7 +662,66 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       serverId: endpoint,
       shareMode: 'unattended',
     })) {
+      input.onRefusal?.('target_unavailable');
       return null;
+    }
+    const browserHash = hashBrowserKey(input.browserKeyThumbprint);
+    const normalizedActorUserId = input.actorUserId?.trim() || null;
+    if (credential.use_policy === REMOTE_DESKTOP_LINK_USE_POLICY.SINGLE_USE) {
+      if (credential.claimed_browser_key_hash === null) {
+        const claim = await tx.execute(
+          `UPDATE remote_desktop_unattended_passwords
+              SET claimed_browser_key_hash = $2,
+                  claimed_actor_user_id = $3,
+                  claimed_at = $4,
+                  flash_recover_until = $5
+            WHERE host_id = $1
+              AND generation = $6
+              AND disabled_at IS NULL
+              AND claimed_browser_key_hash IS NULL`,
+          [
+            input.hostId,
+            browserHash,
+            normalizedActorUserId,
+            input.now,
+            input.now + REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
+            credential.generation,
+          ],
+        );
+        if (claim.changes !== 1) {
+          input.onRefusal?.('invalid_credentials');
+          return null;
+        }
+      } else {
+        const sameBrowser = constantTimeEqualHex(credential.claimed_browser_key_hash, browserHash);
+        const sameUser = (credential.claimed_actor_user_id ?? null) === normalizedActorUserId;
+        if (!sameBrowser || !sameUser) {
+          input.onRefusal?.('invalid_credentials');
+          return null;
+        }
+        const withinGrace = credential.flash_recover_until !== null
+          && credential.flash_recover_until > input.now;
+        if (!withinGrace) {
+          const activeRoute = await tx.queryOne<{ route_id: string }>(
+            `SELECT route_id
+               FROM remote_desktop_host_routes
+              WHERE host_id = $1
+                AND actor_source = $2
+                AND actor_audit_id = $3
+                AND state <> 'closed'
+              LIMIT 1`,
+            [
+              input.hostId,
+              REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+              `password:${input.hostId}:${credential.generation}`,
+            ],
+          );
+          if (!activeRoute) {
+            input.onRefusal?.('invalid_credentials');
+            return null;
+          }
+        }
+      }
     }
     const issued = await issueBootstrapTx(tx, {
       hostId: input.hostId,
@@ -556,9 +732,9 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       authorityGeneration: credential.generation,
       expiryRevision: null,
       credentialGeneration: credential.generation,
-      browserKeyHash: hashBrowserKey(input.browserKeyThumbprint),
+      browserKeyHash: browserHash,
       browserPublicKeySpki: input.browserPublicKeySpki,
-      actorUserId: input.actorUserId ?? null,
+      actorUserId: normalizedActorUserId,
       now: input.now,
       ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
     });
@@ -672,18 +848,46 @@ async function redeemBootstrapTx(
       if (row.actor_source !== expectedSource || row.mode !== link.access_mode) return null;
       if (link.authority_generation !== row.authority_generation) return null;
       if (link.expires_at !== null && link.expires_at <= input.now) return null;
+    } else if (row.actor_source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) {
+      if (row.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+        && row.mode !== REMOTE_DESKTOP_ACCESS_MODE.VIEW) return null;
+      if (!actorUserId) return null;
+      const publicId = await tx.queryOne<{ public_id: string }>(
+        `SELECT public_id
+           FROM remote_desktop_public_ids
+          WHERE host_id = $1 AND status = 'active'
+          FOR UPDATE`,
+        [row.host_id],
+      );
+      if (!publicId) return null;
     } else {
       if (row.actor_source !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD) return null;
       if (row.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL) return null;
-      const password = await tx.queryOne<{ generation: number; disabled_at: number | null }>(
-        `SELECT generation, disabled_at
+      const password = await tx.queryOne<{
+        generation: number;
+        disabled_at: number | null;
+        expires_at: number | null;
+        use_policy: string;
+        claimed_browser_key_hash: string | null;
+        claimed_actor_user_id: string | null;
+      }>(
+        `SELECT generation, disabled_at, expires_at, use_policy,
+                claimed_browser_key_hash, claimed_actor_user_id
            FROM remote_desktop_unattended_passwords
           WHERE host_id = $1
           FOR UPDATE`,
         [row.host_id],
       );
       if (!password || password.disabled_at !== null
-        || password.generation !== row.credential_generation) return null;
+        || password.generation !== row.credential_generation
+        || (password.expires_at !== null && password.expires_at <= input.now)) return null;
+      if (password.use_policy === REMOTE_DESKTOP_LINK_USE_POLICY.SINGLE_USE) {
+        if (password.claimed_browser_key_hash === null
+          || !constantTimeEqualHex(password.claimed_browser_key_hash, row.browser_key_hash)
+          || (password.claimed_actor_user_id ?? null) !== (row.actor_user_id ?? null)) {
+          return null;
+        }
+      }
     }
 
     const consumed = await tx.execute(
@@ -763,12 +967,14 @@ export async function redeemBootstrapForRoute(input: {
       throw new GuestAdmissionRefused();
     }
     if (!await isRemoteDesktopShareAllowedInTx(tx, {
-      kind: redeemed.linkId !== null ? 'remote_desktop_guest' : 'remote_desktop_unattended',
+      kind: redeemed.actorSource !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD
+        ? 'remote_desktop_guest'
+        : 'remote_desktop_unattended',
       stage: 'redeem',
       actorUserId: redeemed.actorUserId,
       hostId: redeemed.hostId,
       serverId: input.redeemingServerId,
-      shareMode: redeemed.linkId !== null
+      shareMode: redeemed.actorSource !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD
         ? resolveRemoteDesktopShareMode(redeemed.actorSource)
         : REMOTE_DESKTOP_LINK_KIND.UNATTENDED,
     })) {
@@ -817,10 +1023,49 @@ export async function redeemBootstrapForRoute(input: {
           `INSERT INTO remote_desktop_guest_sessions
              (id, link_id, host_id, browser_key_hash, actor_kind,
               authority_generation, expiry_revision, absolute_expires_at,
-              state, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'admitting',$9,$9)`,
+              actor_user_id, state, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'admitting',$10,$10)`,
           [sessionId, redeemed.linkId, redeemed.hostId, keyHash, redeemed.actorSource,
-            redeemed.authorityGeneration, redeemed.expiryRevision, expiresAt || null, input.now],
+            redeemed.authorityGeneration, redeemed.expiryRevision, expiresAt || null,
+            redeemed.actorUserId, input.now],
+        );
+      }
+    } else if (redeemed.actorSource === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) {
+      const publicId = await tx.queryOne<{ public_id: string }>(
+        "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+        [redeemed.hostId],
+      );
+      if (!publicId || !redeemed.actorUserId) throw new GuestAdmissionRefused();
+      publicNodeId = Number(publicId.public_id);
+      const live = await tx.queryOne<{
+        id: string;
+        browser_key_hash: string | null;
+        route_id: string | null;
+      }>(
+        `SELECT id, browser_key_hash, route_id
+           FROM remote_desktop_guest_sessions
+          WHERE link_id IS NULL
+            AND host_id = $1
+            AND actor_kind = $2
+            AND browser_key_hash = $3
+            AND state IN ('admitting', 'active')
+          FOR UPDATE`,
+        [redeemed.hostId, REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, keyHash],
+      );
+      if (live) {
+        if (live.route_id !== null || live.browser_key_hash === null
+          || !constantTimeEqualHex(live.browser_key_hash, keyHash)) throw new GuestAdmissionRefused();
+        sessionId = live.id;
+      } else {
+        sessionId = randomUUID();
+        await tx.execute(
+          `INSERT INTO remote_desktop_guest_sessions
+             (id, link_id, host_id, browser_key_hash, actor_kind,
+              authority_generation, expiry_revision, absolute_expires_at,
+              actor_user_id, state, created_at, updated_at)
+           VALUES ($1,NULL,$2,$3,$4,$5,NULL,NULL,$6,'admitting',$7,$7)`,
+          [sessionId, redeemed.hostId, keyHash, redeemed.actorSource,
+            redeemed.authorityGeneration, redeemed.actorUserId, input.now],
         );
       }
     } else {
@@ -829,21 +1074,38 @@ export async function redeemBootstrapForRoute(input: {
         [redeemed.hostId],
       );
       if (!publicId) throw new GuestAdmissionRefused();
+      const pw = await tx.queryOne<{
+        expires_at: number | null;
+        disabled_at: number | null;
+        generation: number;
+      }>(
+        `SELECT expires_at, disabled_at, generation
+           FROM remote_desktop_unattended_passwords
+          WHERE host_id = $1`,
+        [redeemed.hostId],
+      );
+      if (!pw || pw.disabled_at !== null || pw.generation !== redeemed.credentialGeneration
+        || (pw.expires_at !== null && pw.expires_at <= input.now)) {
+        throw new GuestAdmissionRefused();
+      }
+      expiresAt = pw.expires_at ?? 0;
       publicNodeId = Number(publicId.public_id);
       sessionId = randomUUID();
       await tx.execute(
         `INSERT INTO remote_desktop_guest_sessions
            (id, link_id, host_id, browser_key_hash, actor_kind,
             authority_generation, expiry_revision, password_generation,
-            absolute_expires_at, state, created_at, updated_at)
-         VALUES ($1,NULL,$2,$3,$4,$5,NULL,$5,NULL,'admitting',$6,$6)`,
+            absolute_expires_at, actor_user_id, state, created_at, updated_at)
+         VALUES ($1,NULL,$2,$3,$4,$5,NULL,$5,$6,$7,'admitting',$8,$8)`,
         [sessionId, redeemed.hostId, keyHash, redeemed.actorSource,
-          redeemed.credentialGeneration, input.now],
+          redeemed.credentialGeneration, expiresAt || null, redeemed.actorUserId, input.now],
       );
     }
 
     const actorAuditId = redeemed.linkId
-      ?? `password:${redeemed.hostId}:${redeemed.credentialGeneration}`;
+      ?? (redeemed.actorSource === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
+        ? directAttendedAuditId(redeemed.hostId, keyHash)
+        : `password:${redeemed.hostId}:${redeemed.credentialGeneration}`);
     const bound = await tx.execute(
       `UPDATE remote_desktop_guest_sessions
           SET route_id = $2, route_generation = $3, source_ip = $4::inet, updated_at = $5
@@ -868,7 +1130,7 @@ export async function redeemBootstrapForRoute(input: {
       now: input.now,
     });
 
-    const actor: RemoteDesktopActor = redeemed.linkId !== null
+    const actor: RemoteDesktopActor = redeemed.actorSource !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD
       ? {
         source: redeemed.actorSource as typeof REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
           | typeof REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
@@ -877,10 +1139,12 @@ export async function redeemBootstrapForRoute(input: {
         endpointGeneration: input.routeGeneration,
         modeCeiling: redeemed.mode,
         authorityGeneration: redeemed.authorityGeneration,
-        expiryRevision: redeemed.expiryRevision ?? 1,
+        expiryRevision: redeemed.expiryRevision ?? (redeemed.linkId !== null ? 1 : 0),
         expiresAt,
         linkId: redeemed.linkId,
         browserKeyThumbprint: redeemed.browserKeyThumbprint,
+        ...(redeemed.actorUserId ? { actorUserId: redeemed.actorUserId } : {}),
+        ...(publicNodeId > 0 ? { publicNodeId } : {}),
       }
       : {
         source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
@@ -890,10 +1154,10 @@ export async function redeemBootstrapForRoute(input: {
         modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
         authorityGeneration: redeemed.credentialGeneration,
         expiryRevision: 0,
-        expiresAt: 0,
+        expiresAt,
         publicNodeId,
       };
-    const registryAuthority = redeemed.linkId !== null
+    const registryAuthority = redeemed.actorSource !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD
       ? {
         actorSource: actor.source as typeof REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
           | typeof REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
@@ -935,6 +1199,23 @@ export async function resolveRedeemedGuestActor(input: {
     : '';
   if (input.previous.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
     || input.previous.source === REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK) {
+    if (input.previous.linkId === null) {
+      if (input.previous.source !== REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) return null;
+      const publicId = await input.db.queryOne<{ public_id: string }>(
+        "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+        [input.previous.hostId],
+      );
+      if (!publicId) return null;
+      if (input.previous.publicNodeId !== undefined
+        && Number(publicId.public_id) !== input.previous.publicNodeId) return null;
+      if (input.previous.actorUserId && !(await isUserActive(input.db, input.previous.actorUserId))) {
+        return null;
+      }
+      return {
+        ...input.previous,
+        endpointGeneration: input.endpointGeneration,
+      };
+    }
     const row = await input.db.queryOne<{
       state: string;
       attendance: string;
@@ -972,9 +1253,10 @@ export async function resolveRedeemedGuestActor(input: {
   const row = await input.db.queryOne<{
     generation: number;
     disabled_at: number | null;
+    expires_at: number | null;
     public_id: string | null;
   }>(
-    `SELECT p.generation, p.disabled_at, i.public_id
+    `SELECT p.generation, p.disabled_at, p.expires_at, i.public_id
        FROM remote_desktop_unattended_passwords p
        LEFT JOIN remote_desktop_public_ids i
          ON i.host_id = p.host_id AND i.status = 'active'
@@ -984,11 +1266,13 @@ export async function resolveRedeemedGuestActor(input: {
   const previousPassword = input.previous as Extract<RemoteDesktopActor, {
     source: typeof REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD;
   }>;
-  if (!row || row.disabled_at !== null || Number(row.public_id) !== previousPassword.publicNodeId) return null;
+  if (!row || row.disabled_at !== null || Number(row.public_id) !== previousPassword.publicNodeId
+    || (row.expires_at !== null && row.expires_at <= input.now)) return null;
   return {
     ...input.previous,
     endpointGeneration: input.endpointGeneration,
     authorityGeneration: row.generation,
+    expiresAt: row.expires_at ?? 0,
   };
 }
 
@@ -1039,12 +1323,13 @@ export async function resolveActiveGuestRouteForResume(input: {
     expiry_revision: number | null;
     password_generation: number | null;
     absolute_expires_at: number | null;
+    actor_user_id?: string | null;
     route_generation: number;
     actor_audit_id: string | null;
   }>(
     `SELECT s.id, s.link_id, s.host_id, s.browser_key_hash, s.actor_kind,
             s.authority_generation, s.expiry_revision, s.password_generation,
-            s.absolute_expires_at, r.route_generation, r.actor_audit_id
+            s.absolute_expires_at, s.actor_user_id, r.route_generation, r.actor_audit_id
        FROM remote_desktop_guest_sessions s
        JOIN remote_desktop_host_routes r
          ON r.route_id = s.route_id
@@ -1062,7 +1347,49 @@ export async function resolveActiveGuestRouteForResume(input: {
 
   if (session.actor_kind === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
     || session.actor_kind === REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK) {
-    if (!session.link_id || !session.browser_key_hash) return null;
+    if (!session.browser_key_hash) return null;
+    if (!session.link_id) {
+      if (session.actor_kind !== REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) return null;
+      const publicId = await input.db.queryOne<{ public_id: string }>(
+        "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+        [endpoint.host_id],
+      );
+      if (!publicId || !session.actor_user_id) return null;
+      if (!(await isUserActive(input.db, session.actor_user_id))) return null;
+      const auditId = session.actor_audit_id
+        ?? directAttendedAuditId(endpoint.host_id, session.browser_key_hash);
+      const actor: RemoteDesktopActor = {
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+        auditId,
+        hostId: endpoint.host_id,
+        endpointGeneration: input.endpointGeneration,
+        modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        authorityGeneration: session.authority_generation,
+        expiryRevision: 0,
+        expiresAt: 0,
+        linkId: null,
+        browserKeyThumbprint: session.browser_key_hash,
+        browserKeyHash: session.browser_key_hash,
+        actorUserId: session.actor_user_id,
+        publicNodeId: Number(publicId.public_id),
+      };
+      return {
+        actor,
+        principalId: `guest:${actor.auditId}`,
+        registryIdentity: {
+          hostId: endpoint.host_id,
+          routeGeneration: session.route_generation,
+          guestSessionId: session.id,
+          authority: {
+            actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+            actorAuditId: auditId,
+            authorityGeneration: session.authority_generation,
+            expiryRevision: 1,
+            commitRevision: 1,
+          },
+        },
+      };
+    }
     const row = await input.db.queryOne<{
       state: string;
       attendance: string;
@@ -1126,9 +1453,10 @@ export async function resolveActiveGuestRouteForResume(input: {
   const row = await input.db.queryOne<{
     generation: number;
     disabled_at: number | null;
+    expires_at: number | null;
     public_id: string | null;
   }>(
-    `SELECT p.generation, p.disabled_at, i.public_id
+    `SELECT p.generation, p.disabled_at, p.expires_at, i.public_id
        FROM remote_desktop_unattended_passwords p
        LEFT JOIN remote_desktop_public_ids i
          ON i.host_id = p.host_id AND i.status = 'active'
@@ -1137,6 +1465,7 @@ export async function resolveActiveGuestRouteForResume(input: {
   );
   const publicNodeId = Number(row?.public_id);
   if (!row || row.disabled_at !== null || row.generation !== session.password_generation
+    || (row.expires_at !== null && row.expires_at <= input.now)
     || !isRemoteDesktopPublicNodeId(publicNodeId)) return null;
   const auditId = session.actor_audit_id ?? `password:${endpoint.host_id}:${row.generation}`;
   const actor: RemoteDesktopActor = {
@@ -1147,7 +1476,7 @@ export async function resolveActiveGuestRouteForResume(input: {
     modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
     authorityGeneration: row.generation,
     expiryRevision: 0,
-    expiresAt: 0,
+    expiresAt: row.expires_at ?? 0,
     publicNodeId,
   };
   return {

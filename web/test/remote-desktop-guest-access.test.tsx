@@ -472,4 +472,113 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(stop2).toHaveBeenCalledTimes(1);
     expect(stop2).toHaveBeenCalledWith(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_UNMOUNT);
   });
+
+  it('requests attended consent without password when password input is left blank', async () => {
+    window.history.replaceState({}, '', '/remote-desktop/access');
+    const attendedReady: RemoteDesktopGuestReady = {
+      status: 'ready',
+      hostId: 'host-direct-1',
+      serverId: 'server-direct-1',
+      bootstrapTicket: 'D'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      browserKey: await generateRemoteDesktopBrowserKeyPair(),
+    };
+    const requestAttendedAccess = vi.fn(async () => attendedReady);
+    const provePassword = vi.fn();
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+    render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, provePassword } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+      />,
+    );
+
+    const submit = screen.getByRole('button', { name: /connect_with_consent/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    expect(submit.disabled).toBe(false);
+
+    // Non-empty short password (< 12 bytes) disables submit; clearing re-enables passwordless consent connect
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'short' } });
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /connect_with_consent/ }));
+    await waitFor(() => expect(requestAttendedAccess).toHaveBeenCalledWith(expect.objectContaining({
+      publicNodeId: 5123456789,
+      browserKey: expect.objectContaining({ thumbprint: expect.any(String) }),
+    })));
+    expect(provePassword).not.toHaveBeenCalled();
+    expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
+    expect(starter.start).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'server-direct-1',
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+    }), expect.any(Function));
+  });
+
+  it('retains ephemeral per-publicNodeId browserKey across flash reload and clears it on explicit exit', async () => {
+    const thumbprints: string[] = [];
+    const provePassword = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['provePassword']>[0]) => {
+      thumbprints.push(input.browserKey.thumbprint);
+      return {
+        status: 'ready' as const,
+        hostId: 'host-once-1',
+        serverId: 'server-once-1',
+        bootstrapTicket: 'E'.repeat(43),
+        expiresAt: Date.now() + 60_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+        browserKey: input.browserKey,
+      };
+    });
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+
+    const firstMount = render(
+      <RemoteDesktopGuestAccess
+        api={{ provePassword } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        onExit={vi.fn()}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'once-password-12bytes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(1));
+
+    // Simulate flash reload / re-mount in same browser tab (sessionStorage kept)
+    firstMount.unmount();
+    const secondMount = render(
+      <RemoteDesktopGuestAccess
+        api={{ provePassword } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        onExit={vi.fn()}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'once-password-12bytes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(2));
+    expect(thumbprints[1]).toBe(thumbprints[0]);
+
+    // Explicit exit clears the session binding so a later join mints a fresh key
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.back_to_imcodes' }));
+    secondMount.unmount();
+
+    render(
+      <RemoteDesktopGuestAccess
+        api={{ provePassword } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        onExit={vi.fn()}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'once-password-12bytes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(3));
+    expect(thumbprints[2]).not.toBe(thumbprints[0]);
+  });
 });

@@ -25,8 +25,11 @@ import {
   REMOTE_DESKTOP_LINK_TOKEN,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_MSG,
   REMOTE_DESKTOP_LOCK_SCREEN_CAPABILITY,
   REMOTE_DESKTOP_NODE_CONTEXT_MSG,
+  REMOTE_DESKTOP_PASSWORD_POLICY,
   REMOTE_DESKTOP_PRESENTATION_SOURCE,
   REMOTE_DESKTOP_PRIVACY_ADMISSION,
   REMOTE_DESKTOP_PRIVACY_MSG,
@@ -60,9 +63,13 @@ import {
   remoteDesktopBootstrapSignaturePreimage,
   remoteDesktopLinkTokenHashPreimage,
   resolveRemoteDesktopDeadline,
+  resolveRemoteDesktopPasswordExpiresAt,
   selectRemoteDesktopExecutionEndpoint,
+  validateRemoteDesktopAttendedDirectRequest,
   validateRemoteDesktopBootstrapRedemption,
   validateRemoteDesktopBootstrapProof,
+  validateRemoteDesktopLocalPasswordClientMessage,
+  validateRemoteDesktopLocalPasswordStateMessage,
   validateRemoteDesktopClaimChallenge,
   validateRemoteDesktopClaimProof,
   validateRemoteDesktopConsentMessage,
@@ -935,5 +942,116 @@ describe('decision 11 adapter capability matrix', () => {
     if (!parsed.ok) throw new Error('expected bounded advertisement');
     expect(remoteDesktopAdapterReadiness(parsed.value).controlledComputerManagement).toBe(false);
     expect(remoteDesktopAdapterReadiness(parsed.value).localConsent).toBe(false);
+  });
+});
+
+describe('local single-machine password & direct attended contracts', () => {
+  it('computes policy expirations and flash recovery constants accurately', () => {
+    const now = 1_800_000_000_000;
+    expect(REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS).toBe(120_000);
+    expect(resolveRemoteDesktopPasswordExpiresAt(REMOTE_DESKTOP_PASSWORD_POLICY.ONCE, now)).toBeNull();
+    expect(resolveRemoteDesktopPasswordExpiresAt(REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT, now)).toBeNull();
+    expect(resolveRemoteDesktopPasswordExpiresAt(REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR, now)).toBe(now + 3_600_000);
+    expect(resolveRemoteDesktopPasswordExpiresAt(REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY, now)).toBe(now + 86_400_000);
+  });
+
+  it('validates set/clear/query client messages and enforces 12..256 UTF-8 password bytes', () => {
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-local-1',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      password: 'valid-local-pw',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONCE,
+    }).ok).toBe(true);
+
+    // 11 bytes rejected
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-local-2',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      password: 'elevenbytes',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR,
+    }).ok).toBe(false);
+
+    // Invalid policy rejected
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-local-3',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      password: 'valid-local-pw',
+      policy: 'forever',
+    }).ok).toBe(false);
+
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.CLEAR,
+      requestId: 'req-local-4',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+    }).ok).toBe(true);
+
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 3,
+    }).ok).toBe(true);
+  });
+
+  it('validates server->node state messages and forbids secret fields', () => {
+    expect(validateRemoteDesktopLocalPasswordStateMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      requestId: 'req-local-1',
+      ok: true,
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      enabled: true,
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY,
+      expiresAt: 1_800_086_400_000,
+      generation: 2,
+      claimed: false,
+    }).ok).toBe(true);
+
+    expect(validateRemoteDesktopLocalPasswordStateMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      ok: true,
+      daemonGeneration: 3,
+      enabled: true,
+      password: 'leaked-password',
+    } as unknown).ok).toBe(false);
+  });
+
+  it('validates direct attended request payloads and linkless attended actor renewal', () => {
+    const spki = Buffer.alloc(91, 5).toString('base64url');
+    const thumbprint = Buffer.alloc(32, 6).toString('base64url');
+    expect(validateRemoteDesktopAttendedDirectRequest({
+      publicNodeId: 5837462190,
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumbprint,
+    }).ok).toBe(true);
+
+    expect(validateRemoteDesktopAttendedDirectRequest({
+      publicNodeId: 5837462190,
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumbprint,
+      password: 'unexpected',
+    }).ok).toBe(false);
+
+    const directActor = {
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      auditId: 'direct:host-1:thumb',
+      hostId: 'host-1',
+      endpointGeneration: 1,
+      modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      authorityGeneration: 1,
+      expiryRevision: 0,
+      expiresAt: 0,
+      linkId: null,
+      browserKeyThumbprint: thumbprint,
+      actorUserId: 'user-1',
+      publicNodeId: 5837462190,
+    } as const;
+    expect(isRemoteDesktopActorRenewable(directActor, { ...directActor, endpointGeneration: 2 }, Date.now())).toBe(true);
+    expect(isRemoteDesktopActorRenewable(directActor, { ...directActor, linkId: 'link-1' }, Date.now())).toBe(false);
   });
 });

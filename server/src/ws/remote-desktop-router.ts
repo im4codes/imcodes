@@ -55,6 +55,7 @@ import {
 import type { RemoteDesktopGuestOutboxAuthorityMatch } from '../services/remote-desktop-guest-outbox-worker.js';
 import type { TurnIceServerAuthority } from './turn-credentials.js';
 import { resolveHostIdForServer } from '../services/remote-desktop-host-identity.js';
+import { armNodePasswordFlashRecoveryTx } from '../services/remote-desktop-unattended-password.js';
 import {
   PrivacyBarrierError,
   PRIVACY_REFUSAL,
@@ -190,6 +191,7 @@ export interface RemoteDesktopRouteRegistry {
   close(db: Database, input: RemoteDesktopRouteRegistryIdentity & {
     routeId: string;
     now: number;
+    revokeFlashRecovery?: boolean;
   }): Promise<void>;
 }
 
@@ -233,6 +235,14 @@ const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
         [input.guestSessionId, input.now],
       );
     }
+    if (input.authority.actorSource === REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD) {
+      await armNodePasswordFlashRecoveryTx(tx, {
+        hostId: input.hostId,
+        passwordGeneration: input.authority.passwordGeneration,
+        now: input.now,
+        revoke: input.revokeFlashRecovery,
+      });
+    }
   }),
 };
 
@@ -273,6 +283,7 @@ interface RemoteDesktopRoute {
   revalidationPromise: Promise<void> | null;
   registryIdentity: RemoteDesktopRouteRegistryIdentity;
   registryCloseStarted: boolean;
+  revokeFlashRecovery?: boolean;
   negotiationTimer: ReturnType<typeof setTimeout>;
   absoluteTimer: ReturnType<typeof setTimeout>;
   leaseTimer: ReturnType<typeof setTimeout>;
@@ -829,6 +840,11 @@ export class RemoteDesktopRouter {
     if (parsed.value.type === REMOTE_DESKTOP_MSG.TERMINAL) {
       if (parsed.value.reason === REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER) {
         void this.hooks.cancelHostAttendedConsents?.(route.actor.hostId).catch(() => {});
+      }
+      if (parsed.value.reason === REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER
+        || parsed.value.reason === REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
+        || parsed.value.reason === REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED) {
+        route.revokeFlashRecovery = true;
       }
       this.audit(
         parsed.value.reason === REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
@@ -2747,6 +2763,10 @@ export class RemoteDesktopRouter {
 
   private failRoute(route: RemoteDesktopRoute, reason: RemoteDesktopTerminalReason, stopDaemon: boolean): void {
     if (this.routesBySession.get(route.sessionId) !== route) return;
+    if (reason === REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
+      || reason === REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED) {
+      route.revokeFlashRecovery = true;
+    }
     const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(route, stopDaemon, reason);
     if (stopDaemon) this.stopDaemon(route);
     this.hooks.sendBrowser(route.socket, {
@@ -2884,6 +2904,7 @@ export class RemoteDesktopRouter {
       ...route.registryIdentity,
       routeId: route.sessionId,
       now: this.now(),
+      ...(route.revokeFlashRecovery ? { revokeFlashRecovery: true } : {}),
     }).catch(() => {
       // A missed close stays fail-closed in durable state. Record only bounded
       // identifiers; recovery/reconciliation must never reopen admission based

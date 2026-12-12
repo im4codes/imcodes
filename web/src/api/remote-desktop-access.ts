@@ -110,6 +110,7 @@ export interface RemoteDesktopAccessApi {
   endPrivacy(hostId: string, privacy: RemoteDesktopPrivacyEpochRef): Promise<void>;
   resolveInvite(input: { token: string; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
   provePassword(input: { publicNodeId: number; password: string; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
+  requestAttendedAccess(input: { publicNodeId: number; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
   listSavedDevices(): Promise<SavedRemoteDesktopDevice[]>;
   saveDevice(input: { publicNodeId: string; bootstrapTicket: string; browserKeyThumbprint: string }): Promise<SavedRemoteDesktopDevice>;
   removeSavedDevice(id: string): Promise<void>;
@@ -640,6 +641,12 @@ export function createRemoteDesktopAccessApi(): RemoteDesktopAccessApi {
         browserKey: input.browserKey,
       });
     },
+    async requestAttendedAccess(input) {
+      return requestRemoteDesktopAttendedDirectAccess({
+        publicNodeId: input.publicNodeId,
+        browserKey: input.browserKey,
+      });
+    },
     async listSavedDevices() {
       const response = await apiFetch('/api/remote-desktop/guest/saved-devices');
       if (!isRecord(response) || !Array.isArray(response.devices)) throw new Error('invalid_saved_remote_desktop_devices');
@@ -733,6 +740,41 @@ export async function createRemoteDesktopBootstrapProof(ready: RemoteDesktopGues
   };
 }
 
+async function postPublicNodeProofRequest(input: {
+  path: string;
+  body: Record<string, unknown>;
+  browserKey: RemoteDesktopBrowserKeyPair;
+  fetchImpl?: typeof fetch;
+}): Promise<RemoteDesktopGuestProofResult> {
+  const requestInit: RequestInit = {
+    method: 'POST',
+    credentials: 'include',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input.body),
+  };
+  if (!input.fetchImpl) {
+    try {
+      return decodeGuestReady(
+        await apiFetch(input.path, requestInit),
+        input.browserKey,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return { status: 'auth_required' };
+      if (error instanceof ApiError && error.status === 429) return { status: 'rate_limited' };
+      if (error instanceof ApiError) return decodeGuestErrorBody(error.body, input.browserKey);
+      return { status: 'unavailable' };
+    }
+  }
+  const response = await input.fetchImpl(input.path, requestInit).catch(() => null);
+  if (!response) return { status: 'unavailable' };
+  if (response.status === 401) return { status: 'auth_required' };
+  if (response.status === 429) return { status: 'rate_limited' };
+  const body = await response.json().catch(() => null);
+  return decodeGuestReady(body, input.browserKey);
+}
+
 export async function proveRemoteDesktopPublicPassword(input: {
   publicNodeId: number;
   password: string;
@@ -740,39 +782,35 @@ export async function proveRemoteDesktopPublicPassword(input: {
   fetchImpl?: typeof fetch;
 }): Promise<RemoteDesktopGuestProofResult> {
   const browserKey = input.browserKey ?? await generateRemoteDesktopBrowserKeyPair();
-  const requestInit: RequestInit = {
-    method: 'POST',
-    credentials: 'include',
-    cache: 'no-store',
-    referrerPolicy: 'no-referrer',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
+  return postPublicNodeProofRequest({
+    path: '/api/remote-desktop/unattended-password/proof',
+    body: {
       publicNodeId: input.publicNodeId,
       password: input.password,
       browserPublicKeySpki: browserKey.publicKeySpki,
       browserKeyThumbprint: browserKey.thumbprint,
-    }),
-  };
-  if (!input.fetchImpl) {
-    try {
-      return decodeGuestReady(
-        await apiFetch('/api/remote-desktop/unattended-password/proof', requestInit),
-        browserKey,
-      );
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) return { status: 'auth_required' };
-      if (error instanceof ApiError && error.status === 429) return { status: 'rate_limited' };
-      if (error instanceof ApiError) return decodeGuestErrorBody(error.body, browserKey);
-      return { status: 'unavailable' };
-    }
-  }
-  const response = await input.fetchImpl('/api/remote-desktop/unattended-password/proof', requestInit).catch(() => null);
-  if (!response) return { status: 'unavailable' };
-  if (response.status === 401) return { status: 'auth_required' };
-  if (response.status === 429) return { status: 'rate_limited' };
-  const body = await response.json().catch(() => null);
-  if (!response.ok) return decodeGuestReady(body, browserKey);
-  return decodeGuestReady(body, browserKey);
+    },
+    browserKey,
+    fetchImpl: input.fetchImpl,
+  });
+}
+
+export async function requestRemoteDesktopAttendedDirectAccess(input: {
+  publicNodeId: number;
+  browserKey?: RemoteDesktopBrowserKeyPair;
+  fetchImpl?: typeof fetch;
+}): Promise<RemoteDesktopGuestProofResult> {
+  const browserKey = input.browserKey ?? await generateRemoteDesktopBrowserKeyPair();
+  return postPublicNodeProofRequest({
+    path: '/api/remote-desktop/guest/attended-request',
+    body: {
+      publicNodeId: input.publicNodeId,
+      browserPublicKeySpki: browserKey.publicKeySpki,
+      browserKeyThumbprint: browserKey.thumbprint,
+    },
+    browserKey,
+    fetchImpl: input.fetchImpl,
+  });
 }
 
 export function remoteDesktopClaimProofBody(input: {

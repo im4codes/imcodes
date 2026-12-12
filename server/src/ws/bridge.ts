@@ -249,10 +249,13 @@ import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_CAPTURE_PRIVACY_CAPABILITY,
   REMOTE_DESKTOP_CONSENT_CANCEL_REASON,
+  REMOTE_DESKTOP_CONSENT_LIMITS,
   REMOTE_DESKTOP_CONSENT_MSG,
   REMOTE_DESKTOP_DEFAULT_SHIELDED_ROUTE_CAPABILITY,
   REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_MSG,
   REMOTE_DESKTOP_NODE_CONTEXT_MSG,
   REMOTE_DESKTOP_PRIVACY_MSG,
   REMOTE_DESKTOP_PRIVACY_PHASE,
@@ -260,15 +263,25 @@ import {
   REMOTE_DESKTOP_SIGNED_SHELL_CAPABILITY,
   validateRemoteDesktopBootstrapProof,
   validateRemoteDesktopConsentMessage,
+  validateRemoteDesktopLocalPasswordClientMessage,
   validateRemoteDesktopNodeAuthorityContext,
   validateRemoteDesktopPrivacyMessage,
   validateRemoteDesktopShellMessage,
   type RemoteDesktopShellLaunchContext,
   type RemoteDesktopOutboxEvent,
   type RemoteDesktopActor,
+  type RemoteDesktopLocalPasswordStateMessage,
   type RemoteDesktopPrivacyBegin,
   type RemoteDesktopPrivacyEnd,
 } from '../../../shared/remote-desktop-access.js';
+import {
+  UnattendedPasswordMutationError,
+  UnattendedPasswordPolicyDeniedError,
+  createServerUnattendedPasswordPepperRing,
+  mutateLocalMachinePassword,
+  queryLocalMachinePasswordState,
+  selectUnattendedPasswordServerSecret,
+} from '../services/remote-desktop-unattended-password.js';
 import {
   redeemBootstrapForRoute,
   resolveActiveGuestRouteForResume,
@@ -2706,6 +2719,12 @@ export class WsBridge {
         this.remoteDesktopNodeContextLastUnavailableGeneration = null;
         if (previousHostId !== context.value.hostId) {
           ws.send(JSON.stringify(context.value));
+          void this.pushRemoteDesktopLocalPasswordState(
+            db,
+            ws,
+            connectionGeneration,
+            context.value.hostId,
+          );
         }
       } catch (error) {
         // Host backfill/migration failure removes consent authority; it must not
@@ -7808,6 +7827,14 @@ export class WsBridge {
             message: parsed.value,
           }).catch(() => false);
         }
+        return;
+      }
+
+      // Local single-machine connection passwords (`set`/`clear`/`query`) belong
+      // exclusively to an authenticated owning CONTROLLED endpoint; malformed or
+      // unauthenticated frames are consumed and never fall through to browser relay.
+      if (typeof msg.type === 'string' && msg.type.startsWith('remote_desktop.local_password.')) {
+        await this.handleRemoteDesktopLocalPasswordMessage(msg, ws, connectionGeneration);
         return;
       }
 
@@ -16753,6 +16780,200 @@ export class WsBridge {
     }
   }
 
+  private truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let result = '';
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return result;
+}
+
+  private trySendRemoteDesktopLocalPasswordState(
+    ws: WebSocket,
+    connectionGeneration: number,
+    payload: RemoteDesktopLocalPasswordStateMessage,
+  ): void {
+    if (this.daemonWs !== ws
+      || this.daemonGeneration !== connectionGeneration
+      || !this.authenticated
+      || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Best effort on closing socket.
+    }
+  }
+
+  private async pushRemoteDesktopLocalPasswordState(
+    db: Database,
+    ws: WebSocket,
+    connectionGeneration: number,
+    hostId: string,
+    requestId?: string,
+  ): Promise<void> {
+    try {
+      const state = await queryLocalMachinePasswordState(db, { hostId });
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ...(requestId ? { requestId } : {}),
+        ok: true,
+        hostId: state.hostId,
+        daemonGeneration: connectionGeneration,
+        enabled: state.enabled,
+        ...(state.policy ? { policy: state.policy } : {}),
+        ...(state.expiresAt !== undefined ? { expiresAt: state.expiresAt } : {}),
+        ...(state.generation !== undefined ? { generation: state.generation } : {}),
+        ...(state.claimed !== undefined ? { claimed: state.claimed } : {}),
+      });
+    } catch {
+      // Do not fail bridge liveness on transient query failure.
+    }
+  }
+
+  private async handleRemoteDesktopLocalPasswordMessage(
+    msg: Record<string, unknown>,
+    ws: WebSocket,
+    connectionGeneration: number,
+  ): Promise<void> {
+    const db = this.db;
+    if (!db
+      || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      || !this.authenticated
+      || this.daemonWs !== ws
+      || this.daemonGeneration !== connectionGeneration) {
+      return;
+    }
+    const rawRequestId = typeof msg.requestId === 'string' && msg.requestId.length > 0 && msg.requestId.length <= 128 && !/\s/.test(msg.requestId)
+      ? msg.requestId
+      : undefined;
+    const parsed = validateRemoteDesktopLocalPasswordClientMessage(msg);
+    if (!parsed.ok) {
+      if (rawRequestId) {
+        this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+          type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+          requestId: rawRequestId,
+          ok: false,
+          error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.INVALID_REQUEST,
+          daemonGeneration: connectionGeneration,
+          enabled: false,
+        });
+      }
+      return;
+    }
+    const requestId = parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY
+      ? undefined
+      : parsed.value.requestId;
+    if (parsed.value.daemonGeneration !== connectionGeneration) {
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.STALE_GENERATION,
+        daemonGeneration: connectionGeneration,
+        enabled: false,
+      });
+      return;
+    }
+
+    const endpoint = await db.queryOne<{ host_id: string }>(
+      'SELECT host_id FROM remote_desktop_host_endpoints WHERE server_id = $1',
+      [this.serverId],
+    ).catch(() => null);
+    if (!endpoint) {
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.UNAVAILABLE,
+        daemonGeneration: connectionGeneration,
+        enabled: false,
+      });
+      return;
+    }
+    const hostId = endpoint.host_id;
+
+    if (parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY) {
+      await this.pushRemoteDesktopLocalPasswordState(db, ws, connectionGeneration, hostId);
+      return;
+    }
+
+    if (parsed.value.hostId !== hostId) {
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        requestId,
+        ok: false,
+        error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.HOST_MISMATCH,
+        daemonGeneration: connectionGeneration,
+        enabled: false,
+      });
+      return;
+    }
+
+    let peppers: ReturnType<typeof createServerUnattendedPasswordPepperRing> | undefined;
+    if (parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET) {
+      const serverSecret = selectUnattendedPasswordServerSecret({
+        botEncryptionKey: this.pushEnv?.BOT_ENCRYPTION_KEY ?? '',
+        jwtSigningKey: this.pushEnv?.JWT_SIGNING_KEY ?? '',
+      });
+      if (Buffer.byteLength(serverSecret, 'utf8') < 32) {
+        this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+          type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+          requestId,
+          ok: false,
+          error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.UNAVAILABLE,
+          hostId,
+          daemonGeneration: connectionGeneration,
+          enabled: false,
+        });
+        return;
+      }
+      peppers = createServerUnattendedPasswordPepperRing(serverSecret);
+    }
+
+    try {
+      const result = await mutateLocalMachinePassword(db, {
+        hostId,
+        serverId: this.serverId,
+        action: parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.CLEAR ? 'clear' : 'set',
+        ...(parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET
+          ? { password: parsed.value.password, policy: parsed.value.policy, peppers }
+          : {}),
+      });
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        requestId,
+        ok: true,
+        hostId: result.hostId,
+        daemonGeneration: connectionGeneration,
+        enabled: result.enabled,
+        ...(result.policy ? { policy: result.policy } : {}),
+        ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
+        ...(result.generation !== undefined ? { generation: result.generation } : {}),
+        ...(result.claimed !== undefined ? { claimed: result.claimed } : {}),
+      });
+    } catch (error) {
+      const code = error instanceof UnattendedPasswordPolicyDeniedError
+        ? error.code
+        : error instanceof UnattendedPasswordMutationError
+          ? error.code
+          : REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.UNAVAILABLE;
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        requestId,
+        ok: false,
+        error: code,
+        hostId,
+        daemonGeneration: connectionGeneration,
+        enabled: false,
+      });
+    }
+  }
+
   private trySendRemoteDesktopConsent(command: RemoteDesktopConsentDispatchCommand): boolean {
     const parsed = validateRemoteDesktopConsentMessage(command.message);
     if (!parsed.ok || parsed.value.type === REMOTE_DESKTOP_CONSENT_MSG.RESULT) return false;
@@ -16783,6 +17004,17 @@ export class WsBridge {
     const now = await readDatabaseClock(db);
     const deadlineAt = now + REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS;
     const localWaitUntil = Date.now() + REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS;
+    let requesterLabel = 'Remote guest';
+    if (input.actor.actorUserId) {
+      const userRow = await db.queryOne<{ display_name: string | null; username: string }>(
+        'SELECT display_name, username FROM users WHERE id = $1',
+        [input.actor.actorUserId],
+      ).catch(() => null);
+      const rawLabel = (userRow?.display_name || userRow?.username || '').trim();
+      if (rawLabel.length > 0) {
+        requesterLabel = this.truncateUtf8Bytes(rawLabel, REMOTE_DESKTOP_CONSENT_LIMITS.REQUESTER_LABEL_BYTES) || 'Remote guest';
+      }
+    }
     const consent = await requestAttendedConsent(db, {
       hostId: input.actor.hostId,
       actorAuditId: input.actor.auditId,
@@ -16791,7 +17023,7 @@ export class WsBridge {
       endpointGeneration: input.actor.endpointGeneration,
       daemonGeneration: input.daemonGeneration,
       mode: input.mode,
-      requesterLabel: 'Remote guest',
+      requesterLabel,
       deadlineAt,
     }, { dispatch: (command) => this.trySendRemoteDesktopConsent(command) }).catch(() => null);
     if (!consent) return 'unavailable';

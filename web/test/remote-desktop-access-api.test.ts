@@ -4,6 +4,7 @@ import {
   createRemoteDesktopAccessApi,
   remoteDesktopGuestSessionStateFromSnapshot,
   remoteDesktopManagementWebPrivacyCoordinator,
+  requestRemoteDesktopAttendedDirectAccess,
 } from '../src/api/remote-desktop-access.js';
 import { REMOTE_DESKTOP_ACTOR_SOURCE } from '../../shared/remote-desktop-access.js';
 import { REMOTE_DESKTOP_ERROR, REMOTE_DESKTOP_STATE } from '../../shared/remote-desktop.js';
@@ -73,5 +74,59 @@ describe('remote desktop management Web privacy API', () => {
     })));
     await expect(createRemoteDesktopAccessApi().beginPrivacy('host_00000000001'))
       .rejects.toThrow('invalid_remote_desktop_privacy_epoch');
+  });
+
+  it('requests direct attended access via /api/remote-desktop/guest/attended-request with browser key proof', async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      requests.push({ url, init });
+      return new Response(JSON.stringify({
+        status: 'ready',
+        serverId: 'server-attended-1',
+        hostId: 'host-attended-1',
+        bootstrapTicket: 'A'.repeat(43),
+        expiresAt: Date.now() + 30_000,
+        mode: 'control',
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const result = await requestRemoteDesktopAttendedDirectAccess({
+      publicNodeId: 5123456789,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(result.status).toBe('ready');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe('/api/remote-desktop/guest/attended-request');
+    const body = JSON.parse(String(requests[0]?.init?.body)) as Record<string, unknown>;
+    expect(body.publicNodeId).toBe(5123456789);
+    expect(typeof body.browserPublicKeySpki).toBe('string');
+    expect(typeof body.browserKeyThumbprint).toBe('string');
+    expect(body.password).toBeUndefined();
+  });
+
+  it('maps 401/429/404 responses cleanly for requestRemoteDesktopAttendedDirectAccess', async () => {
+    const mockStatus = (status: number, body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    }));
+
+    expect(await requestRemoteDesktopAttendedDirectAccess({
+      publicNodeId: 5123456789,
+      fetchImpl: mockStatus(401, { error: 'auth_required' }) as unknown as typeof fetch,
+    })).toEqual({ status: 'auth_required' });
+
+    expect(await requestRemoteDesktopAttendedDirectAccess({
+      publicNodeId: 5123456789,
+      fetchImpl: mockStatus(429, { status: 'rate_limited' }) as unknown as typeof fetch,
+    })).toEqual({ status: 'rate_limited' });
+
+    expect(await requestRemoteDesktopAttendedDirectAccess({
+      publicNodeId: 5123456789,
+      fetchImpl: mockStatus(404, { status: 'device_offline' }) as unknown as typeof fetch,
+    })).toEqual({ status: 'device_offline' });
   });
 });

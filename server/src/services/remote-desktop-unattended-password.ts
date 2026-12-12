@@ -24,12 +24,18 @@ import { hashPassword, verifyPassword } from '../security/crypto.js';
 import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
   REMOTE_DESKTOP_ACTOR_SOURCE,
+  REMOTE_DESKTOP_GUEST_REFUSAL_STATUS,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
   REMOTE_DESKTOP_OUTBOX_AUTHORITY_KIND,
   REMOTE_DESKTOP_OUTBOX_EFFECT,
   REMOTE_DESKTOP_OUTBOX_SCOPE,
+  REMOTE_DESKTOP_PASSWORD_POLICY,
   REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE,
+  isRemoteDesktopPublicNodeId,
+  resolveRemoteDesktopPasswordExpiresAt,
   validateRemoteDesktopPasswordMutation,
   type RemoteDesktopPasswordMutation,
+  type RemoteDesktopPasswordPolicy,
 } from '../../../shared/remote-desktop-access.js';
 import { REMOTE_DESKTOP_ACCESS_MODE } from '../../../shared/remote-desktop.js';
 import {
@@ -43,6 +49,7 @@ import {
 } from './remote-desktop-account-auth.js';
 import { appendGuestEffectTx } from './remote-desktop-guest-authority.js';
 import {
+  issueAttendedDirectBootstrap,
   issueNodePasswordBootstrap,
   type ProofFailure,
   type ProofSuccess,
@@ -206,8 +213,8 @@ export interface UnattendedPasswordKdf {
 }
 
 export const approvedUnattendedPasswordKdf: UnattendedPasswordKdf = {
-  hash: hashPassword,
-  verify: verifyPassword,
+  hash: (secret) => hashPassword(secret),
+  verify: (secret, stored) => verifyPassword(secret, stored),
 };
 
 export interface UnattendedPasswordTiming {
@@ -257,6 +264,7 @@ interface PasswordTargetRow {
   generation: number | null;
   changed_at: number | null;
   disabled_at: number | null;
+  expires_at: number | null;
 }
 
 /** One normalized database query for active, retired, disabled and unknown IDs. */
@@ -264,6 +272,7 @@ export class PostgresUnattendedPasswordTargetRepository implements UnattendedPas
   constructor(
     private readonly db: Database,
     private readonly availability: UnattendedPasswordHostAvailability,
+    private readonly now: () => number = Date.now,
   ) {}
 
   async resolve(publicNodeId: string): Promise<ResolvedUnattendedPasswordTarget> {
@@ -277,7 +286,8 @@ export class PostgresUnattendedPasswordTargetRepository implements UnattendedPas
               c.pepper_version,
               c.generation,
               c.changed_at,
-              c.disabled_at
+              c.disabled_at,
+              c.expires_at
          FROM remote_desktop_public_ids p
          LEFT JOIN remote_desktop_hosts h ON h.id = p.host_id
          LEFT JOIN remote_desktop_unattended_passwords c ON c.host_id = p.host_id
@@ -293,7 +303,8 @@ export class PostgresUnattendedPasswordTargetRepository implements UnattendedPas
       return unavailableTarget(UNATTENDED_PASSWORD_TARGET_STATE.DISABLED, row.host_id);
     }
     const credential = credentialFromRow(row);
-    if (!credential || credential.disabledAt !== null) {
+    if (!credential || credential.disabledAt !== null
+      || (row.expires_at !== null && row.expires_at <= this.now())) {
       return unavailableTarget(UNATTENDED_PASSWORD_TARGET_STATE.DISABLED, row.host_id);
     }
     let availability: Awaited<ReturnType<UnattendedPasswordHostAvailability>>;
@@ -1069,8 +1080,10 @@ export async function applyUnattendedPasswordMutationTx(
     const inserted = await tx.execute(
       `INSERT INTO remote_desktop_unattended_passwords (
          host_id, verifier_version, verifier, salt, pepper_version,
-         generation, changed_at, disabled_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)`,
+         generation, changed_at, disabled_at,
+         expires_at, use_policy, claimed_browser_key_hash,
+         claimed_actor_user_id, claimed_at, flash_recover_until, password_source
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 'reusable', NULL, NULL, NULL, NULL, 'owner_web')`,
       [
         host.id,
         material.verifierVersion,
@@ -1085,7 +1098,15 @@ export async function applyUnattendedPasswordMutationTx(
   } else if (input.mutation.action === 'disable') {
     const updated = await tx.execute(
       `UPDATE remote_desktop_unattended_passwords
-          SET generation = $2, disabled_at = $3
+          SET generation = $2,
+              disabled_at = $3,
+              expires_at = NULL,
+              use_policy = 'reusable',
+              claimed_browser_key_hash = NULL,
+              claimed_actor_user_id = NULL,
+              claimed_at = NULL,
+              flash_recover_until = NULL,
+              password_source = 'owner_web'
         WHERE host_id = $1 AND generation = $4 AND disabled_at IS NULL`,
       [host.id, nextGeneration, input.now, current.generation],
     );
@@ -1100,7 +1121,14 @@ export async function applyUnattendedPasswordMutationTx(
               pepper_version = $5,
               generation = $6,
               changed_at = $7,
-              disabled_at = NULL
+              disabled_at = NULL,
+              expires_at = NULL,
+              use_policy = 'reusable',
+              claimed_browser_key_hash = NULL,
+              claimed_actor_user_id = NULL,
+              claimed_at = NULL,
+              flash_recover_until = NULL,
+              password_source = 'owner_web'
         WHERE host_id = $1 AND generation = $8`,
       [
         host.id,
@@ -1116,12 +1144,40 @@ export async function applyUnattendedPasswordMutationTx(
     if (updated.changes !== 1) throw new Error('password_generation_raced');
   }
 
+  const effectsEmitted = await revokePasswordRoutesAndAuditTx(tx, {
+    hostId: host.id,
+    nextGeneration,
+    ownerUserId: input.accountSession.userId,
+    eventType: `remote_desktop.password.${input.mutation.action}`,
+    source: input.accountSession.kind === 'web' ? 'web_owner' : 'controlled_host',
+    now: input.now,
+  });
+
+  return {
+    hostId: host.id,
+    generation: nextGeneration,
+    state: input.mutation.action === 'disable' ? 'disabled' : 'enabled',
+    effectsEmitted,
+  };
+}
+
+async function revokePasswordRoutesAndAuditTx(
+  tx: Database,
+  input: {
+    hostId: string;
+    nextGeneration: number;
+    ownerUserId: string;
+    eventType: string;
+    source: string;
+    now: number;
+  },
+): Promise<number> {
   // Saved locators are tied to the accepted password generation. Rotation and
   // disable revoke them atomically with the credential mutation; they never
   // become an alternate authenticated share.
   await tx.execute(
     'DELETE FROM remote_desktop_saved_devices WHERE host_id = $1',
-    [host.id],
+    [input.hostId],
   );
 
   const routes = await tx.query<PasswordMutationRouteRow>(
@@ -1139,7 +1195,7 @@ export async function applyUnattendedPasswordMutationTx(
         AND (session.id IS NULL OR session.state IN ('admitting', 'active'))
       ORDER BY route.route_id, route.route_generation
       FOR UPDATE OF route`,
-    [host.id, REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD],
+    [input.hostId, REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD],
   );
   for (const route of routes) assertValidPasswordRoute(route);
 
@@ -1149,7 +1205,7 @@ export async function applyUnattendedPasswordMutationTx(
       WHERE host_id = $1
         AND actor_kind = $3
         AND state IN ('admitting', 'active')`,
-    [host.id, input.now, REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD],
+    [input.hostId, input.now, REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD],
   );
 
   for (const route of routes) {
@@ -1159,18 +1215,18 @@ export async function applyUnattendedPasswordMutationTx(
       event: {
         idempotencyKey: [
           'password-terminal',
-          host.id,
-          nextGeneration,
+          input.hostId,
+          input.nextGeneration,
           route.route_id,
           route.route_generation,
         ].join(':'),
         authorityKind: REMOTE_DESKTOP_OUTBOX_AUTHORITY_KIND.PASSWORD,
         effect: REMOTE_DESKTOP_OUTBOX_EFFECT.TERMINAL,
         scope: REMOTE_DESKTOP_OUTBOX_SCOPE.ROUTE,
-        hostId: host.id,
+        hostId: input.hostId,
         actorAuditId: route.actor_audit_id!,
         sessionAuditId: route.guest_session_id!,
-        passwordGeneration: nextGeneration,
+        passwordGeneration: input.nextGeneration,
         targetServerId: route.execution_server_id!,
         routeGeneration: route.route_generation,
       },
@@ -1187,22 +1243,353 @@ export async function applyUnattendedPasswordMutationTx(
      ) VALUES ($1, $2, 'owner', $3, $4, $5, $6, $7::jsonb, $8)`,
     [
       randomUUID(),
-      host.id,
-      ownerAuditHash(input.accountSession.userId),
-      `remote_desktop.password.${input.mutation.action}`,
+      input.hostId,
+      ownerAuditHash(input.ownerUserId),
+      input.eventType,
       REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
-      input.accountSession.kind === 'web' ? 'web_owner' : 'controlled_host',
-      JSON.stringify({ generation: nextGeneration, effectsEmitted: routes.length }),
+      input.source,
+      JSON.stringify({ generation: input.nextGeneration, effectsEmitted: routes.length }),
       input.now,
     ],
   );
 
+  return routes.length;
+}
+
+export interface LocalPasswordStateResult {
+  hostId: string;
+  enabled: boolean;
+  generation: number;
+  policy?: RemoteDesktopPasswordPolicy;
+  expiresAt?: number | null;
+  claimed?: boolean;
+}
+
+function resolveLocalPasswordPolicyFromRow(row: {
+  use_policy: string;
+  expires_at: number | null;
+  changed_at: number;
+}): RemoteDesktopPasswordPolicy {
+  if (row.use_policy === 'single_use') return REMOTE_DESKTOP_PASSWORD_POLICY.ONCE;
+  if (row.expires_at === null) return REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT;
+  const ttl = row.expires_at - row.changed_at;
+  if (ttl <= 3_600_000 + 60_000) return REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR;
+  return REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY;
+}
+
+export async function queryLocalMachinePasswordState(
+  db: Database,
+  input: { hostId: string; now?: number },
+): Promise<LocalPasswordStateResult> {
+  const now = input.now ?? Date.now();
+  const row = await db.queryOne<{
+    generation: number;
+    disabled_at: number | null;
+    expires_at: number | null;
+    use_policy: string;
+    claimed_browser_key_hash: string | null;
+    changed_at: number;
+  }>(
+    `SELECT generation, disabled_at, expires_at, use_policy,
+            claimed_browser_key_hash, changed_at
+       FROM remote_desktop_unattended_passwords
+      WHERE host_id = $1`,
+    [input.hostId],
+  );
+  if (!row || row.disabled_at !== null || (row.expires_at !== null && row.expires_at <= now)) {
+    return {
+      hostId: input.hostId,
+      enabled: false,
+      generation: row?.generation ?? 0,
+    };
+  }
   return {
-    hostId: host.id,
-    generation: nextGeneration,
-    state: input.mutation.action === 'disable' ? 'disabled' : 'enabled',
-    effectsEmitted: routes.length,
+    hostId: input.hostId,
+    enabled: true,
+    generation: row.generation,
+    policy: resolveLocalPasswordPolicyFromRow(row),
+    expiresAt: row.expires_at,
+    claimed: row.claimed_browser_key_hash !== null,
   };
+}
+
+export async function mutateLocalMachinePassword(
+  db: Database,
+  input: {
+    hostId: string;
+    serverId: string;
+    action: 'set' | 'clear';
+    password?: string;
+    policy?: RemoteDesktopPasswordPolicy;
+    peppers?: UnattendedPasswordPepperRing;
+    kdf?: UnattendedPasswordKdf;
+    now?: number;
+  },
+): Promise<LocalPasswordStateResult> {
+  const now = input.now ?? Date.now();
+  const policy = input.policy ?? REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT;
+  if (input.action === 'set' && !input.peppers) {
+    throw new UnattendedPasswordMutationError(UNATTENDED_PASSWORD_MUTATION_ERROR.INVALID);
+  }
+  const material = input.action === 'set'
+    ? await deriveUnattendedPasswordVerifier({
+      password: input.password ?? '',
+      peppers: input.peppers!,
+      kdf: input.kdf,
+    })
+    : null;
+
+  return db.transaction(async (tx) => {
+    const host = await tx.queryOne<PasswordMutationHostRow>(
+      `SELECT id, owner_user_id, merge_state
+         FROM remote_desktop_hosts
+        WHERE id = $1
+        FOR UPDATE`,
+      [input.hostId],
+    );
+    if (!host || host.merge_state !== 'resolved') {
+      throw new UnattendedPasswordMutationError(UNATTENDED_PASSWORD_MUTATION_ERROR.HOST_UNAVAILABLE);
+    }
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (plugin?.authorizeServerShareInTx) {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const decision = await plugin.authorizeServerShareInTx(tx, {
+        kind: 'remote_desktop_unattended',
+        stage: 'grant',
+        actorUserId: host.owner_user_id,
+        hostId: host.id,
+        serverId: input.serverId,
+        serverOwnerUserId: host.owner_user_id,
+        shareMode: input.action === 'clear' ? 'disable' : 'unattended',
+      });
+      if (!decision.allowed) {
+        throw new UnattendedPasswordPolicyDeniedError(decision.status, decision.error, decision.reason);
+      }
+    }
+
+    const current = await tx.queryOne<PasswordMutationCredentialRow>(
+      `SELECT generation, disabled_at
+         FROM remote_desktop_unattended_passwords
+        WHERE host_id = $1
+        FOR UPDATE`,
+      [host.id],
+    );
+
+    if (input.action === 'clear') {
+      if (!current || current.disabled_at !== null) {
+        return {
+          hostId: host.id,
+          enabled: false,
+          generation: current?.generation ?? 0,
+        };
+      }
+      const nextGeneration = current.generation + 1;
+      const updated = await tx.execute(
+        `UPDATE remote_desktop_unattended_passwords
+            SET generation = $2,
+                disabled_at = $3,
+                expires_at = NULL,
+                use_policy = 'reusable',
+                claimed_browser_key_hash = NULL,
+                claimed_actor_user_id = NULL,
+                claimed_at = NULL,
+                flash_recover_until = NULL,
+                password_source = 'local_machine'
+          WHERE host_id = $1 AND generation = $4 AND disabled_at IS NULL`,
+        [host.id, nextGeneration, now, current.generation],
+      );
+      if (updated.changes !== 1) throw new Error('password_generation_raced');
+      await revokePasswordRoutesAndAuditTx(tx, {
+        hostId: host.id,
+        nextGeneration,
+        ownerUserId: host.owner_user_id,
+        eventType: 'remote_desktop.password.local_clear',
+        source: 'controlled_host',
+        now,
+      });
+      return {
+        hostId: host.id,
+        enabled: false,
+        generation: nextGeneration,
+      };
+    }
+
+    const nextGeneration = (current?.generation ?? 0) + 1;
+    const usePolicy = policy === REMOTE_DESKTOP_PASSWORD_POLICY.ONCE ? 'single_use' : 'reusable';
+    const expiresAt = resolveRemoteDesktopPasswordExpiresAt(policy, now);
+    const derived = material!;
+    await tx.execute(
+      `INSERT INTO remote_desktop_management_privacy (host_id, created_at, updated_at)
+       VALUES ($1, $2, $2)
+       ON CONFLICT (host_id) DO NOTHING`,
+      [host.id, now],
+    );
+    await tx.execute(
+      `INSERT INTO remote_desktop_unattended_passwords (
+         host_id, verifier_version, verifier, salt, pepper_version,
+         generation, changed_at, disabled_at,
+         expires_at, use_policy, claimed_browser_key_hash,
+         claimed_actor_user_id, claimed_at, flash_recover_until, password_source
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, NULL, NULL, NULL, NULL, 'local_machine')
+       ON CONFLICT (host_id) DO UPDATE SET
+         verifier_version = EXCLUDED.verifier_version,
+         verifier = EXCLUDED.verifier,
+         salt = EXCLUDED.salt,
+         pepper_version = EXCLUDED.pepper_version,
+         generation = EXCLUDED.generation,
+         changed_at = EXCLUDED.changed_at,
+         disabled_at = NULL,
+         expires_at = EXCLUDED.expires_at,
+         use_policy = EXCLUDED.use_policy,
+         claimed_browser_key_hash = NULL,
+         claimed_actor_user_id = NULL,
+         claimed_at = NULL,
+         flash_recover_until = NULL,
+         password_source = 'local_machine'`,
+      [
+        host.id,
+        derived.verifierVersion,
+        derived.verifier,
+        derived.salt,
+        derived.pepperVersion,
+        nextGeneration,
+        now,
+        expiresAt,
+        usePolicy,
+      ],
+    );
+    await revokePasswordRoutesAndAuditTx(tx, {
+      hostId: host.id,
+      nextGeneration,
+      ownerUserId: host.owner_user_id,
+      eventType: 'remote_desktop.password.local_set',
+      source: 'controlled_host',
+      now,
+    });
+    return {
+      hostId: host.id,
+      enabled: true,
+      generation: nextGeneration,
+      policy,
+      expiresAt,
+      claimed: false,
+    };
+  });
+}
+
+export type AttendedDirectProofResult =
+  | ProofSuccess
+  | { ok: false; refusal: 'unavailable' | 'rate_limited' | typeof REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.DEVICE_OFFLINE };
+
+export async function requestAttendedDirectProof(
+  db: Database,
+  input: {
+    publicNodeId: string;
+    browserPublicKeySpki: string;
+    browserKeyThumbprint: string;
+    actorUserId: string;
+    source: string;
+    serverSecret: string;
+    now?: number;
+    fullEndpointEligible?: FullEndpointEligibility;
+    endpointEligible?: FullEndpointEligibility;
+    localConsentEligible?: (serverId: string) => Promise<boolean> | boolean;
+    rateLimitPolicy?: UnattendedPasswordRateLimitPolicy;
+  },
+): Promise<AttendedDirectProofResult> {
+  if (!validateRemoteDesktopBrowserPublicKeyBinding({
+    browserPublicKeySpki: input.browserPublicKeySpki,
+    browserKeyThumbprint: input.browserKeyThumbprint,
+  }) || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))
+    || typeof input.actorUserId !== 'string'
+    || input.actorUserId.trim().length === 0) {
+    return { ok: false, refusal: 'unavailable' };
+  }
+  const secretBytes = Buffer.byteLength(input.serverSecret ?? '', 'utf8');
+  if (secretBytes === 0) {
+    return { ok: false, refusal: 'unavailable' };
+  }
+  const rateSecret = secretBytes >= 32
+    ? input.serverSecret
+    : createHash('sha256')
+      .update('imcodes.remote-desktop.attended-rate-limit.v1\0', 'utf8')
+      .update(input.serverSecret, 'utf8')
+      .digest('hex');
+
+  try {
+    const rateLimiter = new LayeredUnattendedPasswordRateLimiter(
+      new PostgresUnattendedPasswordRateLimitStore(db),
+      rateSecret,
+      input.rateLimitPolicy,
+    );
+    const rate = await rateLimiter.admit({
+      source: `attended:${input.source}:${input.actorUserId}`,
+      publicNodeId: `attended:${input.publicNodeId}`,
+      hostId: null,
+    });
+    if (!rate.allowed) {
+      return { ok: false, refusal: 'rate_limited' };
+    }
+  } catch {
+    return { ok: false, refusal: 'unavailable' };
+  }
+
+  try {
+    const issued = await issueAttendedDirectBootstrap(db, {
+      publicNodeId: input.publicNodeId,
+      browserPublicKeySpki: input.browserPublicKeySpki,
+      browserKeyThumbprint: input.browserKeyThumbprint,
+      actorUserId: input.actorUserId,
+      now: input.now ?? Date.now(),
+      fullEndpointEligible: input.fullEndpointEligible,
+      endpointEligible: input.endpointEligible,
+      localConsentEligible: input.localConsentEligible,
+    });
+    if (!issued) {
+      return { ok: false, refusal: REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.DEVICE_OFFLINE };
+    }
+    return issued;
+  } catch {
+    return { ok: false, refusal: 'unavailable' };
+  }
+}
+
+export async function armNodePasswordFlashRecoveryTx(
+  tx: Database,
+  input: {
+    hostId: string;
+    passwordGeneration: number;
+    now: number;
+    revoke?: boolean;
+  },
+): Promise<void> {
+  if (input.revoke) {
+    await tx.execute(
+      `UPDATE remote_desktop_unattended_passwords
+          SET flash_recover_until = NULL
+        WHERE host_id = $1
+          AND generation = $2
+          AND use_policy = 'single_use'`,
+      [input.hostId, input.passwordGeneration],
+    );
+    return;
+  }
+  await tx.execute(
+    `UPDATE remote_desktop_unattended_passwords
+        SET flash_recover_until = GREATEST(COALESCE(flash_recover_until, 0), $3)
+      WHERE host_id = $1
+        AND generation = $2
+        AND disabled_at IS NULL
+        AND use_policy = 'single_use'
+        AND claimed_browser_key_hash IS NOT NULL
+        AND (expires_at IS NULL OR expires_at > $4)`,
+    [
+      input.hostId,
+      input.passwordGeneration,
+      input.now + REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
+      input.now,
+    ],
+  );
 }
 
 function assertValidPasswordRoute(route: PasswordMutationRouteRow): void {
@@ -1269,6 +1656,18 @@ export interface UnattendedPasswordControlBootstrapIssuer {
     actorUserId?: string | null;
     now: number;
   }): Promise<ProofSuccess | null>;
+  issueWithRefusal?(
+    input: {
+      hostId: string;
+      publicNodeId: string;
+      credentialGeneration: number;
+      browserPublicKeySpki: string;
+      browserKeyThumbprint: string;
+      actorUserId?: string | null;
+      now: number;
+    },
+    onRefusal: (reason: UnattendedPasswordProofRefusal) => void,
+  ): Promise<ProofSuccess | null>;
 }
 
 export class PostgresUnattendedPasswordControlBootstrapIssuer
@@ -1284,15 +1683,28 @@ implements UnattendedPasswordControlBootstrapIssuer {
   async issue(
     input: Parameters<UnattendedPasswordControlBootstrapIssuer['issue']>[0],
   ): Promise<ProofSuccess | null> {
+    return this.issueWithRefusal(input);
+  }
+
+  async issueWithRefusal(
+    input: Parameters<UnattendedPasswordControlBootstrapIssuer['issue']>[0],
+    onRefusal?: (reason: UnattendedPasswordProofRefusal) => void,
+  ): Promise<ProofSuccess | null> {
     try {
       if (this.options.hostAvailability
         && await this.options.hostAvailability(input.hostId) !== UNATTENDED_PASSWORD_HOST_AVAILABILITY.ONLINE) {
+        onRefusal?.(UNATTENDED_PASSWORD_PROOF_REFUSAL.TARGET_UNAVAILABLE);
         return null;
       }
       const issued = await issueNodePasswordBootstrap(this.db, {
         ...input,
         fullEndpointEligible: this.options.fullEndpointEligible,
         endpointEligible: this.options.fullEndpointEligible,
+        onRefusal: (reason) => {
+          onRefusal?.(reason === 'invalid_credentials'
+            ? UNATTENDED_PASSWORD_PROOF_REFUSAL.INVALID_CREDENTIALS
+            : UNATTENDED_PASSWORD_PROOF_REFUSAL.TARGET_UNAVAILABLE);
+        },
       });
       if (!issued) return null;
       // Presence can change while the bootstrap transaction is committing.
@@ -1300,6 +1712,7 @@ implements UnattendedPasswordControlBootstrapIssuer {
       // to be unavailable. The unreturned hash-only ticket expires shortly.
       if (this.options.hostAvailability
         && await this.options.hostAvailability(input.hostId) !== UNATTENDED_PASSWORD_HOST_AVAILABILITY.ONLINE) {
+        onRefusal?.(UNATTENDED_PASSWORD_PROOF_REFUSAL.TARGET_UNAVAILABLE);
         return null;
       }
       return issued;
@@ -1364,7 +1777,8 @@ export class RemoteDesktopUnattendedPasswordProofService {
       input.onRefusal?.(UNATTENDED_PASSWORD_PROOF_REFUSAL.INVALID_CREDENTIALS);
       return { ok: false, body: REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE };
     }
-    const issued = await this.dependencies.bootstrapIssuer.issue({
+    let issueRefusal: UnattendedPasswordProofRefusal | null = null;
+    const issueInput = {
       hostId: verified.hostId,
       publicNodeId: input.publicNodeId,
       credentialGeneration: verified.generation,
@@ -1372,13 +1786,16 @@ export class RemoteDesktopUnattendedPasswordProofService {
       browserKeyThumbprint: input.browserKeyThumbprint,
       ...(input.actorUserId !== undefined ? { actorUserId: input.actorUserId } : {}),
       now: input.now,
-    });
+    };
+    const issued = this.dependencies.bootstrapIssuer.issueWithRefusal
+      ? await this.dependencies.bootstrapIssuer.issueWithRefusal(issueInput, (reason) => { issueRefusal = reason; })
+      : await this.dependencies.bootstrapIssuer.issue(issueInput);
     if (!issued
       || issued.hostId !== verified.hostId
       || issued.source !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD
       || issued.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
       || issued.expiresAt <= input.now) {
-      input.onRefusal?.(UNATTENDED_PASSWORD_PROOF_REFUSAL.TARGET_UNAVAILABLE);
+      input.onRefusal?.(issueRefusal ?? UNATTENDED_PASSWORD_PROOF_REFUSAL.TARGET_UNAVAILABLE);
       return { ok: false, body: REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE };
     }
     return issued;
@@ -1460,7 +1877,7 @@ export async function createPostgresUnattendedPasswordProofService(
     runtimeAuthorityAvailable: input.runtimeAuthorityAvailable,
   });
   const verifier = new RemoteDesktopUnattendedPasswordService({
-    targets: new PostgresUnattendedPasswordTargetRepository(input.db, hostAvailability),
+    targets: new PostgresUnattendedPasswordTargetRepository(input.db, hostAvailability, input.now),
     rateLimiter: new LayeredUnattendedPasswordRateLimiter(
       new PostgresUnattendedPasswordRateLimitStore(input.db),
       input.serverSecret,

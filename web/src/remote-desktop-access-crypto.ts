@@ -21,6 +21,8 @@ export interface PersistedRemoteDesktopInviteBinding {
 
 export const REMOTE_DESKTOP_INVITE_HISTORY_STATE_KEY = 'remoteDesktopInviteTokenHash';
 export const REMOTE_DESKTOP_PUBLIC_ID_HISTORY_STATE_KEY = 'remoteDesktopPublicNodeId';
+const REMOTE_DESKTOP_SESSION_NONCE_STORAGE_KEY = 'imcodes_rd_guest_tab_nonce_v1';
+const REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX = 'imcodes_rd_guest_key_v1:';
 const REMOTE_DESKTOP_INVITE_KEY_DB = 'imcodes-remote-desktop-invite-keys-v1';
 const REMOTE_DESKTOP_INVITE_KEY_STORE = 'invite-keys';
 
@@ -333,3 +335,124 @@ export const REMOTE_DESKTOP_BROWSER_KEY_EXPORT_LENGTHS = {
   thumbprint: REMOTE_DESKTOP_BROWSER_CLAIM.THUMBPRINT_ENCODED_LENGTH,
   bootstrapSignature: REMOTE_DESKTOP_BOOTSTRAP_PROOF.SIGNATURE_ENCODED_LENGTH,
 } as const;
+
+interface StoredRemoteDesktopSessionKey {
+  tokenHash: string;
+  publicKeySpki: string;
+  thumbprint: string;
+  privateKey: CryptoKey;
+  updatedAt: number;
+}
+
+const sessionBrowserKeyFallbackCache = new Map<string, RemoteDesktopBrowserKeyPair>();
+
+function getOrCreateTabSessionNonce(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const existing = window.sessionStorage.getItem(REMOTE_DESKTOP_SESSION_NONCE_STORAGE_KEY);
+    if (existing && /^[A-Za-z0-9_-]{16,64}$/.test(existing)) return existing;
+    const random = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(18)));
+    window.sessionStorage.setItem(REMOTE_DESKTOP_SESSION_NONCE_STORAGE_KEY, random);
+    return random;
+  } catch {
+    return null;
+  }
+}
+
+function sessionBrowserStorageKey(publicNodeId: string): string | null {
+  if (!/^[5-9]\d{9}$/.test(publicNodeId)) return null;
+  const nonce = getOrCreateTabSessionNonce();
+  return nonce ? `session:${nonce}:${publicNodeId}` : null;
+}
+
+function isStoredSessionBrowserKey(value: unknown, storageKey: string): value is StoredRemoteDesktopSessionKey {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Partial<StoredRemoteDesktopSessionKey>;
+  const algorithm = record.privateKey?.algorithm as EcKeyAlgorithm | undefined;
+  return record.tokenHash === storageKey
+    && typeof record.publicKeySpki === 'string'
+    && typeof record.thumbprint === 'string'
+    && record.privateKey instanceof CryptoKey
+    && record.privateKey.type === 'private'
+    && record.privateKey.extractable === false
+    && algorithm?.name === 'ECDSA'
+    && algorithm?.namedCurve === 'P-256';
+}
+
+/**
+ * Retain one ephemeral non-exportable browser key per `publicNodeId` inside the
+ * active browser tab (`sessionStorage` nonce + IndexedDB structured-cloned key)
+ * so single-use password flash-disconnects and page reloads recover cleanly
+ * without exporting private key bytes or persisting across closed tabs.
+ */
+export async function getOrCreateRemoteDesktopSessionBrowserKey(
+  publicNodeId: string,
+): Promise<RemoteDesktopBrowserKeyPair> {
+  const storageKey = sessionBrowserStorageKey(publicNodeId);
+  if (!storageKey) return generateRemoteDesktopBrowserKeyPair();
+
+  const cached = sessionBrowserKeyFallbackCache.get(storageKey);
+  if (cached) return cached;
+
+  try {
+    const database = await openInviteKeyDatabase();
+    try {
+      const readTx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readonly');
+      const existing = await requestResult(readTx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).get(storageKey));
+      await transactionDone(readTx);
+      if (isStoredSessionBrowserKey(existing, storageKey)) {
+        const pair: RemoteDesktopBrowserKeyPair = {
+          publicKeySpki: existing.publicKeySpki,
+          thumbprint: existing.thumbprint,
+          privateKey: existing.privateKey,
+        };
+        sessionBrowserKeyFallbackCache.set(storageKey, pair);
+        return pair;
+      }
+      const created = await generateRemoteDesktopBrowserKeyPair();
+      const writeTx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readwrite');
+      writeTx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).put({
+        tokenHash: storageKey,
+        publicKeySpki: created.publicKeySpki,
+        thumbprint: created.thumbprint,
+        privateKey: created.privateKey,
+        updatedAt: Date.now(),
+      } satisfies StoredRemoteDesktopSessionKey);
+      await transactionDone(writeTx);
+      sessionBrowserKeyFallbackCache.set(storageKey, created);
+      try {
+        window.sessionStorage.setItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${publicNodeId}`, created.thumbprint);
+      } catch { /* ignore storage quota errors */ }
+      return created;
+    } finally {
+      database.close();
+    }
+  } catch {
+    const created = await generateRemoteDesktopBrowserKeyPair();
+    sessionBrowserKeyFallbackCache.set(storageKey, created);
+    return created;
+  }
+}
+
+export async function clearRemoteDesktopSessionBrowserKey(publicNodeId?: string): Promise<void> {
+  if (!publicNodeId || !/^[5-9]\d{9}$/.test(publicNodeId)) return;
+  try {
+    window.sessionStorage.removeItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${publicNodeId}`);
+  } catch { /* ignore */ }
+  const nonce = (() => {
+    try { return window.sessionStorage.getItem(REMOTE_DESKTOP_SESSION_NONCE_STORAGE_KEY); } catch { return null; }
+  })();
+  if (!nonce) return;
+  const storageKey = `session:${nonce}:${publicNodeId}`;
+  sessionBrowserKeyFallbackCache.delete(storageKey);
+  try {
+    const database = await openInviteKeyDatabase();
+    try {
+      const tx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readwrite');
+      tx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).delete(storageKey);
+      await transactionDone(tx);
+    } finally {
+      database.close();
+    }
+  } catch { /* ignore */ }
+}

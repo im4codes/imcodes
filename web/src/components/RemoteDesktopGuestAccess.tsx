@@ -10,7 +10,6 @@ import {
   createRemoteDesktopAccessApi,
   createRemoteDesktopBootstrapProof,
   mapRemoteDesktopApiError,
-  newRemoteDesktopGuestBrowserKey,
   remoteDesktopGuestSessionStarter,
   type RemoteDesktopAccessApi,
   type RemoteDesktopGuestReady,
@@ -23,7 +22,9 @@ import { getServerUrl, isNative } from '../native.js';
 import {
   REMOTE_DESKTOP_INVITE_HISTORY_STATE_KEY,
   REMOTE_DESKTOP_PUBLIC_ID_HISTORY_STATE_KEY,
+  clearRemoteDesktopSessionBrowserKey,
   getOrCreateRemoteDesktopInviteBinding,
+  getOrCreateRemoteDesktopSessionBrowserKey,
   loadRemoteDesktopInviteBinding,
   type PersistedRemoteDesktopInviteBinding,
 } from '../remote-desktop-access-crypto.js';
@@ -281,12 +282,17 @@ export function RemoteDesktopGuestAccess({
     setState('resolving');
     setError(null);
     const targetLabel = publicNodeId;
+    const isPasswordBlank = password.length === 0;
     try {
-      const browserKey = await newRemoteDesktopGuestBrowserKey();
+      const browserKey = await getOrCreateRemoteDesktopSessionBrowserKey(targetLabel);
       if (!isCurrentAttempt(seq)) return;
-      const result = await api.provePassword({
-        publicNodeId: Number(publicNodeId), password, browserKey,
-      });
+      const result = isPasswordBlank
+        ? await api.requestAttendedAccess({
+          publicNodeId: Number(publicNodeId), browserKey,
+        })
+        : await api.provePassword({
+          publicNodeId: Number(publicNodeId), password, browserKey,
+        });
       if (!isCurrentAttempt(seq)) return;
       setPassword('');
       if (result.status !== 'ready') {
@@ -295,7 +301,8 @@ export function RemoteDesktopGuestAccess({
           ? 'auth_required'
           : result.status === 'rate_limited' ? 'cooldown'
             : result.status === 'device_offline' ? 'device_offline'
-              : result.status === 'password_invalid' ? 'password_invalid' : 'password_unavailable');
+              : result.status === 'password_invalid' ? 'password_invalid'
+                : isPasswordBlank ? 'unavailable' : 'password_unavailable');
         return;
       }
       replacePublicNodeIdHistoryState(null, standalone);
@@ -306,7 +313,7 @@ export function RemoteDesktopGuestAccess({
       if (!isCurrentAttempt(seq)) return;
       setPassword('');
       setError(mapRemoteDesktopApiError(reason));
-      setState('password_unavailable');
+      setState(isPasswordBlank ? 'unavailable' : 'password_unavailable');
     }
   };
 
@@ -376,10 +383,15 @@ export function RemoteDesktopGuestAccess({
     );
   }
 
+  const handleExit = () => {
+    void clearRemoteDesktopSessionBrowserKey(publicNodeId);
+    onExit();
+  };
+
   return wrapOverlay(
     <main class="remote-desktop-guest" aria-labelledby="remote-desktop-guest-title">
       <section class="remote-desktop-guest-card">
-        <button type="button" class="remote-desktop-guest-exit" onClick={onExit}>
+        <button type="button" class="remote-desktop-guest-exit" onClick={handleExit}>
           <span aria-hidden="true">←</span>
           <span>{t('remote_desktop.guest.back_to_imcodes')}</span>
         </button>
@@ -387,15 +399,32 @@ export function RemoteDesktopGuestAccess({
         <h1 id="remote-desktop-guest-title">{t('remote_desktop.guest.title')}</h1>
         <p>{t('remote_desktop.guest.subtitle')}</p>
 
-        {state === 'idle' && <form onSubmit={(event) => void provePassword(event)}>
-          <label>{t('remote_desktop.guest.public_id')}
-            <input inputMode="numeric" pattern="[5-9][0-9]{9}" maxLength={10} autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value.replace(/\D/g, '').slice(0, 10))} />
-          </label>
-          <label>{t('remote_desktop.guest.password')}
-            <input type="password" minLength={12} maxLength={256} autoComplete="current-password" required value={password} onInput={(event) => setPassword(event.currentTarget.value)} />
-          </label>
-          <button type="submit" disabled={!/^[5-9]\d{9}$/.test(publicNodeId) || new TextEncoder().encode(password).length < 12}>{t('remote_desktop.guest.connect')}</button>
-        </form>}
+        {state === 'idle' && (() => {
+          const validPublicId = /^[5-9]\d{9}$/.test(publicNodeId);
+          const passwordBytes = new TextEncoder().encode(password).length;
+          const isPasswordBlank = password.length === 0;
+          const canSubmit = validPublicId && (isPasswordBlank || (passwordBytes >= 12 && passwordBytes <= 256));
+          return (
+            <form onSubmit={(event) => void provePassword(event)}>
+              <label>{t('remote_desktop.guest.public_id')}
+                <input inputMode="numeric" pattern="[5-9][0-9]{9}" maxLength={10} autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value.replace(/\D/g, '').slice(0, 10))} />
+              </label>
+              <label>{t('remote_desktop.guest.password')}
+                <input
+                  type="password"
+                  maxLength={256}
+                  autoComplete="current-password"
+                  placeholder={t('remote_desktop.guest.password_optional_placeholder')}
+                  value={password}
+                  onInput={(event) => setPassword(event.currentTarget.value)}
+                />
+              </label>
+              <button type="submit" disabled={!canSubmit}>
+                {isPasswordBlank ? t('remote_desktop.guest.connect_with_consent') : t('remote_desktop.guest.connect')}
+              </button>
+            </form>
+          );
+        })()}
 
         {state !== 'idle' && <div class="remote-desktop-guest-state" role="status" aria-live="polite">
           <strong>{t(`remote_desktop.guest.state_${state}`)}</strong>

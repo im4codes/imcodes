@@ -242,6 +242,12 @@ export async function ensureCanonicalHostForServer(input: {
        VALUES ($1, $2, $3, $4, $4)`,
       [hostId, server.user_id, HOST_MERGE_STATE.RESOLVED, now],
     );
+    await tx.execute(
+      `INSERT INTO remote_desktop_management_privacy (host_id, created_at, updated_at)
+       VALUES ($1, $2, $2)
+       ON CONFLICT (host_id) DO NOTHING`,
+      [hostId, now],
+    );
     await attachEndpointTx(tx, { serverId, hostId, ownerUserId: server.user_id, role, now });
 
     // A daemon that already enrolled a controlled endpoint adopts it, so the

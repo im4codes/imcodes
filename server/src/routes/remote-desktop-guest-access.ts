@@ -15,6 +15,7 @@ import {
   isCanonicalRemoteDesktopCreationRequestId,
   isCanonicalRemoteDesktopBrowserKeyThumbprint,
   isRemoteDesktopPublicNodeId,
+  validateRemoteDesktopAttendedDirectRequest,
   validateRemoteDesktopClaimProof,
   validateRemoteDesktopLinkCreateRequest,
   validateRemoteDesktopShellMessage,
@@ -75,6 +76,11 @@ import {
   getRemoteDesktopShellLaunchContextDispatcher,
   redeemRemoteDesktopShellLaunchContext,
 } from '../services/remote-desktop-shell-launch-context.js';
+import {
+  UNATTENDED_PASSWORD_PUBLIC_RATE_LIMITED,
+  requestAttendedDirectProof,
+  selectUnattendedPasswordServerSecret,
+} from '../services/remote-desktop-unattended-password.js';
 import logger from '../util/logger.js';
 import {
   listSavedRemoteDesktopDevices,
@@ -359,6 +365,52 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/resolve', async (c) =
       return c.json({ status: REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.DEVICE_OFFLINE });
     }
     return c.json({ status: REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.INVITATION_INVALID });
+  }
+  return c.json({
+    status: 'ready',
+    serverId: result.serverId,
+    hostId: result.hostId,
+    bootstrapTicket: result.bootstrapTicket,
+    expiresAt: result.expiresAt,
+    mode: result.mode,
+    source: result.source,
+  });
+});
+
+remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/attended-request', async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = await requireRemoteDesktopAccountSession(c, {
+    unauthenticatedError: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED,
+  });
+  if (!auth.ok) return auth.response;
+
+  const parsed = validateRemoteDesktopAttendedDirectRequest(await readJson(c));
+  if (!parsed.ok) return c.json(PUBLIC_UNAVAILABLE, 404);
+
+  const serverSecret = selectUnattendedPasswordServerSecret({
+    botEncryptionKey: c.env.BOT_ENCRYPTION_KEY ?? '',
+    jwtSigningKey: c.env.JWT_SIGNING_KEY ?? '',
+  });
+  const endpointEligible = createPostgresRemoteDesktopEndpointEligibility({ db: c.env.DB });
+  const result = await requestAttendedDirectProof(c.env.DB, {
+    publicNodeId: String(parsed.value.publicNodeId),
+    browserPublicKeySpki: parsed.value.browserPublicKeySpki,
+    browserKeyThumbprint: parsed.value.browserKeyThumbprint,
+    actorUserId: auth.session.userId,
+    source: (c.get('clientIp' as never) as string | undefined) ?? 'unknown',
+    serverSecret,
+    now: Date.now(),
+    fullEndpointEligible: endpointEligible,
+    endpointEligible,
+  });
+  if (!result.ok) {
+    if (result.refusal === 'rate_limited') {
+      return c.json(UNATTENDED_PASSWORD_PUBLIC_RATE_LIMITED, 429);
+    }
+    if (result.refusal === REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.DEVICE_OFFLINE) {
+      return c.json({ status: REMOTE_DESKTOP_GUEST_REFUSAL_STATUS.DEVICE_OFFLINE }, 404);
+    }
+    return c.json(PUBLIC_UNAVAILABLE, 404);
   }
   return c.json({
     status: 'ready',
