@@ -437,6 +437,40 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn install_post_credential_artifacts_with<FRd, FutRd, FOcu, FutOcu, FOut, FErr>(
+    cred: Option<ControlledNodeCredential>,
+    json_output: bool,
+    interactive_console: bool,
+    mut install_rd: FRd,
+    mut install_ocu: FOcu,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) -> Result<bool, String>
+where
+    FRd: FnMut(Option<ControlledNodeCredential>) -> FutRd,
+    FutRd: std::future::Future<Output = Result<bool, String>>,
+    FOcu: FnMut(ControlledNodeCredential) -> FutOcu,
+    FutOcu: std::future::Future<Output = Result<PathBuf, String>>,
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
+    let cu_cred = cred.clone();
+    let rd_res = install_rd(cred).await;
+    if let Some(c) = cu_cred {
+        if let Err(err) = install_ocu(c).await {
+            emit_install_warning_to(
+                json_output,
+                interactive_console,
+                &format!("imcodes-edge: warning: computer-use helper provisioning failed ({err})"),
+                on_stdout,
+                on_stderr,
+            );
+        }
+    }
+    rd_res
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn install_remote_desktop_on_install(
     cfg: &EdgeConfig,
     cred: Option<ControlledNodeCredential>,
@@ -452,67 +486,76 @@ async fn install_remote_desktop_on_install(
     let install_state_dir = cfg.state_dir.clone();
     let discover_state_dir = cfg.state_dir.clone();
     let cu_state_dir = cfg.state_dir.clone();
-    let cu_cred = cred.clone();
-    let rd_res = install_remote_desktop_on_install_with_desktop(
+    let os = crate::config::runtime_os();
+    let arch = crate::config::runtime_arch();
+    install_post_credential_artifacts_with(
         cred,
-        locale,
-        interactive_console,
         json_output,
-        crate::config::runtime_os(),
-        crate::config::runtime_arch(),
-        feature_enabled,
-        with_rd_flag,
-        no_rd_flag,
-        env_opt_in,
-        payload_with_rd,
-        std::time::Duration::from_secs(120),
-        move |c, cancel_flag, deadline| {
-            let state_dir = install_state_dir.clone();
+        interactive_console,
+        |c| {
+            let install_state_dir = install_state_dir.clone();
+            let discover_state_dir = discover_state_dir.clone();
             async move {
-                remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
-                    &state_dir,
-                    &c,
-                    None,
-                    cancel_flag,
-                    deadline,
+                install_remote_desktop_on_install_with_desktop(
+                    c,
+                    locale,
+                    interactive_console,
+                    json_output,
+                    os,
+                    arch,
+                    feature_enabled,
+                    with_rd_flag,
+                    no_rd_flag,
+                    env_opt_in,
+                    payload_with_rd,
+                    std::time::Duration::from_secs(120),
+                    move |c, cancel_flag, deadline| {
+                        let state_dir = install_state_dir.clone();
+                        async move {
+                            remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
+                                &state_dir,
+                                &c,
+                                None,
+                                cancel_flag,
+                                deadline,
+                            )
+                            .await
+                        }
+                    },
+                    move |worker_path| async move {
+                        #[cfg(target_os = "linux")]
+                        {
+                            remote_desktop::linux_desktop::ensure_linux_desktop_if_needed(
+                                worker_path.as_deref(),
+                            )
+                            .await
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = worker_path;
+                            None
+                        }
+                    },
+                    move || {
+                        remote_desktop::artifact::discover_installed_worker_state(
+                            &discover_state_dir,
+                            feature_enabled,
+                            None,
+                        )
+                        .executable_path
+                    },
                 )
                 .await
             }
         },
-        move |worker_path| async move {
-            #[cfg(target_os = "linux")]
-            {
-                remote_desktop::linux_desktop::ensure_linux_desktop_if_needed(
-                    worker_path.as_deref(),
-                )
-                .await
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = worker_path;
-                None
-            }
+        move |c| {
+            let sd = cu_state_dir.clone();
+            async move { crate::computer_use::ensure_computer_use_helper_installed(&sd, &c).await }
         },
-        move || {
-            remote_desktop::artifact::discover_installed_worker_state(
-                &discover_state_dir,
-                feature_enabled,
-                None,
-            )
-            .executable_path
-        },
+        &mut |msg| println!("{msg}"),
+        &mut |msg| eprintln!("{msg}"),
     )
-    .await;
-    if matches!(rd_res, Ok(true)) {
-        if let Some(ref c) = cu_cred {
-            if let Err(err) =
-                crate::computer_use::ensure_computer_use_helper_installed(&cu_state_dir, c).await
-            {
-                eprintln!("imcodes-edge: warning: computer-use helper provisioning failed ({err})");
-            }
-        }
-    }
-    rd_res
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1633,6 +1676,25 @@ async fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    if args.first().map(|s| s.as_str()) == Some(remote_desktop::windows_session::CU_SESSION_PROXY_FLAG)
+    {
+        let mut pipe: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--pipe" && i + 1 < args.len() {
+                pipe = Some(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let code = match pipe {
+            Some(p) => remote_desktop::windows_session::run_cu_session_proxy_cli(&p),
+            None => 2,
+        };
+        std::process::exit(code);
+    }
 
     let is_install_cmd = args.first().map(|s| s.as_str()) == Some("install");
     let open_local_panel = args.iter().any(|a| a == "--open-local-panel");
@@ -2659,6 +2721,56 @@ mod tests {
             assert!(!parse_truthy_env_flag(Some(falsy)));
         }
         assert!(!parse_truthy_env_flag(None));
+    }
+
+    #[tokio::test]
+    async fn fresh_default_linux_install_provisions_ocu_helper_even_when_rd_is_skipped() {
+        let cred = sample_cred();
+        let ocu_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ocu_called_inner = std::sync::Arc::clone(&ocu_called);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let res = install_post_credential_artifacts_with(
+            Some(cred),
+            true,
+            false,
+            |c| async move {
+                install_remote_desktop_on_install_with_desktop_io(
+                    c,
+                    "en-US",
+                    false,
+                    true,
+                    "linux",
+                    "x64",
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                    std::time::Duration::from_secs(5),
+                    |_, _, _| async { unreachable!("RD should be skipped on default linux x64") },
+                    |_| async { unreachable!("RD desktop should be skipped") },
+                    || None,
+                    &mut |_| {},
+                    &mut |_| {},
+                )
+                .await
+            },
+            move |_c| {
+                let flag = std::sync::Arc::clone(&ocu_called_inner);
+                async move {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    Err("simulated_network_err".to_string())
+                }
+            },
+            &mut |s| stdout.push(s.to_string()),
+            &mut |s| stderr.push(s.to_string()),
+        )
+        .await;
+        assert_eq!(res, Ok(false));
+        assert!(ocu_called.load(std::sync::atomic::Ordering::Acquire));
+        assert!(stdout.is_empty(), "json mode warnings must stay off stdout");
+        assert!(stderr.iter().any(|l| l.contains("simulated_network_err")));
     }
 
     #[tokio::test]

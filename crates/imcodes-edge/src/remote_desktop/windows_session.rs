@@ -643,6 +643,28 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
+pub const CU_SESSION_PROXY_FLAG: &str = "--cu-session-proxy";
+pub const CU_SESSION_NONCE_ENV: &str = "IMCODES_CU_SESSION_NONCE";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CuSessionProxySpec {
+    pub nonce: String,
+    pub executable: String,
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_args_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub extra_env: Vec<(String, String)>,
+    pub hidden: bool,
+    pub stdout_pipe: String,
+    pub stderr_pipe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_pipe: Option<String>,
+}
+
 pub fn build_windows_command_line(executable: &Path, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(quote_windows_arg(&executable.to_string_lossy()));
@@ -679,19 +701,23 @@ pub fn build_worker_command_line(
 #[cfg(windows)]
 mod win32 {
     use super::{
-        build_worker_command_line, quote_windows_arg, select_console_session_plan,
-        validate_user_sid_for_sddl, ConsoleSessionPlan, WtsSessionCandidate, WtsSessionState,
-        LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
+        build_pipe_security_sddl, build_windows_command_line, build_worker_command_line,
+        quote_windows_arg, select_console_session_plan, validate_user_sid_for_sddl,
+        ConsoleSessionPlan, CuSessionProxySpec, WtsSessionCandidate, WtsSessionState,
+        CU_SESSION_NONCE_ENV, CU_SESSION_PROXY_FLAG, LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
     };
     use std::ffi::c_void;
-    use std::io;
+    use std::io::{self, BufRead, Write};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use uuid::Uuid;
 
     type BOOL = i32;
     type DWORD = u32;
@@ -711,14 +737,18 @@ mod win32 {
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
-    const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
-    const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
     const SW_HIDE: WORD = 0;
     const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
+    const GENERIC_READ: DWORD = 0x8000_0000;
+    const GENERIC_WRITE: DWORD = 0x4000_0000;
+    const OPEN_EXISTING: DWORD = 3;
+    const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -768,6 +798,42 @@ mod win32 {
         dwThreadId: DWORD,
     }
 
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        PerProcessUserTimeLimit: i64,
+        PerJobUserTimeLimit: i64,
+        LimitFlags: DWORD,
+        MinimumWorkingSetSize: usize,
+        MaximumWorkingSetSize: usize,
+        ActiveProcessLimit: DWORD,
+        Affinity: usize,
+        PriorityClass: DWORD,
+        SchedulingClass: DWORD,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct IO_COUNTERS {
+        ReadOperationCount: u64,
+        WriteOperationCount: u64,
+        OtherOperationCount: u64,
+        ReadTransferCount: u64,
+        WriteTransferCount: u64,
+        OtherTransferCount: u64,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        IoInfo: IO_COUNTERS,
+        ProcessMemoryLimit: usize,
+        JobMemoryLimit: usize,
+        PeakProcessMemoryUsed: usize,
+        PeakJobMemoryUsed: usize,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> HANDLE;
@@ -779,13 +845,33 @@ mod win32 {
         fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
         fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
-        fn CreatePipe(
-            hReadPipe: *mut HANDLE,
-            hWritePipe: *mut HANDLE,
-            lpPipeAttributes: *const SECURITY_ATTRIBUTES,
-            nSize: DWORD,
+        fn CreateFileW(
+            lpFileName: LPCWSTR,
+            dwDesiredAccess: DWORD,
+            dwShareMode: DWORD,
+            lpSecurityAttributes: *const SECURITY_ATTRIBUTES,
+            dwCreationDisposition: DWORD,
+            dwFlagsAndAttributes: DWORD,
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
+        fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: *mut DWORD) -> BOOL;
+        fn PeekNamedPipe(
+            hNamedPipe: HANDLE,
+            lpBuffer: LPVOID,
+            nBufferSize: DWORD,
+            lpBytesRead: *mut DWORD,
+            lpTotalBytesAvail: *mut DWORD,
+            lpBytesLeftThisMessage: *mut DWORD,
         ) -> BOOL;
-        fn SetHandleInformation(hObject: HANDLE, dwMask: DWORD, dwFlags: DWORD) -> BOOL;
+        fn CreateJobObjectW(lpJobAttributes: *const SECURITY_ATTRIBUTES, lpName: LPCWSTR) -> HANDLE;
+        fn SetInformationJobObject(
+            hJob: HANDLE,
+            JobObjectInformationClass: i32,
+            lpJobObjectInfo: *const c_void,
+            cbJobObjectInfoLength: DWORD,
+        ) -> BOOL;
+        fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+        fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -1543,18 +1629,82 @@ mod win32 {
         Ok((primary_token, user_sid))
     }
 
+    pub struct ActiveUserProcessGuard {
+        process: OwnedHandle,
+        job: Option<OwnedHandle>,
+    }
+
+    impl ActiveUserProcessGuard {
+        pub fn wrap(process: OwnedHandle) -> Self {
+            let job = create_kill_on_close_job_for_process(&process);
+            Self { process, job }
+        }
+
+        pub fn terminate(&self) {
+            if let Some(ref job) = self.job {
+                unsafe {
+                    let _ = TerminateJobObject(job.as_raw(), 1);
+                }
+            }
+            self.process.terminate();
+        }
+
+        pub fn try_wait_exit(&self) -> Option<i32> {
+            self.process.try_wait_exit()
+        }
+
+        #[allow(dead_code)]
+        pub fn wait_exit(&self) -> Option<i32> {
+            self.process.wait_exit()
+        }
+    }
+
+    impl Drop for ActiveUserProcessGuard {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    fn create_kill_on_close_job_for_raw_handle(proc_raw: HANDLE) -> Option<OwnedHandle> {
+        if proc_raw.is_null() {
+            return None;
+        }
+        let job_raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        let job = OwnedHandle::from_raw(job_raw)?;
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        if unsafe { AssignProcessToJobObject(job.as_raw(), proc_raw) } == 0 {
+            return None;
+        }
+        Some(job)
+    }
+
+    fn create_kill_on_close_job_for_process(proc_handle: &OwnedHandle) -> Option<OwnedHandle> {
+        create_kill_on_close_job_for_raw_handle(proc_handle.as_raw())
+    }
+
     pub fn active_desktop_user_sid() -> Result<String, String> {
         let (_token, user_sid) = prepare_active_user_primary_token()?;
         Ok(user_sid)
     }
 
     pub struct ActiveUserPipedProcess {
-        pub process: OwnedHandle,
-        pub pid: u32,
-        pub user_sid: String,
-        pub stdin: Option<std::fs::File>,
-        pub stdout: std::fs::File,
-        pub stderr: std::fs::File,
+        pub process: ActiveUserProcessGuard,
+        pub ctl: NamedPipeServer,
+        pub stdin: Option<NamedPipeServer>,
+        pub stdout: NamedPipeServer,
+        pub stderr: NamedPipeServer,
     }
 
     fn build_unicode_env_block(
@@ -1612,157 +1762,416 @@ mod win32 {
         Some(wide)
     }
 
-    fn create_inheritable_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: 1,
+    fn create_user_acl_named_pipe(pipe_path: &str, user_sid: &str) -> Result<NamedPipeServer, String> {
+        let sddl = build_pipe_security_sddl(user_sid)?;
+        let sddl_wide = to_wide_null(&sddl);
+        let mut sd_ptr: LPVOID = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                ptr::null_mut(),
+            )
         };
-        let mut read_h: HANDLE = ptr::null_mut();
-        let mut write_h: HANDLE = ptr::null_mut();
-        let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) };
-        if ok == 0 {
-            return Err(format!("create_pipe_failed:{}", io::Error::last_os_error()));
-        }
-        let read_owned = OwnedHandle::from_raw(read_h).ok_or_else(|| "create_pipe_null_read".to_string())?;
-        let write_owned = OwnedHandle::from_raw(write_h).ok_or_else(|| "create_pipe_null_write".to_string())?;
-        Ok((read_owned, write_owned))
-    }
-
-    fn clear_inherit_flag(handle: &OwnedHandle) -> Result<(), String> {
-        let ok = unsafe { SetHandleInformation(handle.as_raw(), HANDLE_FLAG_INHERIT, 0) };
-        if ok == 0 {
+        if ok == 0 || sd_ptr.is_null() {
             return Err(format!(
-                "set_handle_information_failed:{}",
+                "pipe_security_descriptor_failed:{}",
                 io::Error::last_os_error()
             ));
+        }
+        let _sd_guard = LocalAllocGuard(sd_ptr);
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(
+                    pipe_path,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                )
+        }
+        .map_err(|e| format!("named_pipe_create:{e}"))
+    }
+
+    async fn connect_pipe_for_pid(
+        srv: &NamedPipeServer,
+        expected_pid: u32,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), srv.connect())
+            .await
+            .map_err(|_| "active_user_session_pipe_connect_timeout".to_string())?
+            .map_err(|e| format!("active_user_session_pipe_connect_failed:{e}"))?;
+        let mut client_pid: DWORD = 0;
+        let ok = unsafe {
+            GetNamedPipeClientProcessId(srv.as_raw_handle() as HANDLE, &mut client_pid)
+        };
+        if ok == 0 || client_pid != expected_pid {
+            return Err("active_user_session_pipe_pid_mismatch".to_string());
         }
         Ok(())
     }
 
-    fn owned_handle_into_file(handle: OwnedHandle) -> std::fs::File {
-        use std::os::windows::io::FromRawHandle;
-        let raw = handle.0 as std::os::windows::io::RawHandle;
-        std::mem::forget(handle);
-        unsafe { std::fs::File::from_raw_handle(raw) }
-    }
-
-    pub fn spawn_piped_in_active_user_session(
+    /// Spawns `executable` inside the resolved active interactive desktop user session
+    /// using an ACL-protected Named Pipe + same-session proxy (`bInheritHandles = FALSE`
+    /// across Session 0 -> Session N, matching Win32 cross-session rules).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_piped_in_active_user_session(
         executable: &Path,
-        command_line: &str,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
         working_dir: Option<&Path>,
         hidden: bool,
         pipe_stdin: bool,
         extra_env: &[(&str, &str)],
+        connect_timeout: Duration,
     ) -> Result<ActiveUserPipedProcess, String> {
         let (primary_token, user_sid) = prepare_active_user_primary_token()?;
-        let mut raw_env: LPVOID = ptr::null_mut();
-        let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
-        let env_guard = if env_ok != 0 && !raw_env.is_null() {
-            EnvBlockGuard(raw_env)
-        } else {
-            EnvBlockGuard(ptr::null_mut())
-        };
-        let custom_env_wide = build_unicode_env_block(env_guard.0, extra_env);
-        let env_ptr = if let Some(ref wide) = custom_env_wide {
-            wide.as_ptr() as LPVOID
-        } else {
-            env_guard.0
+        let self_exe = std::env::current_exe()
+            .map_err(|e| format!("cu_session_proxy_current_exe:{e}"))?;
+        let uid_str = Uuid::new_v4().simple().to_string();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let ctl_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-ctl");
+        let out_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-out");
+        let err_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-err");
+        let in_pipe = pipe_stdin.then(|| format!(r"\\.\pipe\imcodes-cu-{uid_str}-in"));
+
+        let mut ctl_srv = create_user_acl_named_pipe(&ctl_pipe, &user_sid)?;
+        let out_srv = create_user_acl_named_pipe(&out_pipe, &user_sid)?;
+        let err_srv = create_user_acl_named_pipe(&err_pipe, &user_sid)?;
+        let in_srv = match in_pipe.as_deref() {
+            Some(p) => Some(create_user_acl_named_pipe(p, &user_sid)?),
+            None => None,
         };
 
-        let (stdout_read, stdout_write) = create_inheritable_pipe()?;
-        clear_inherit_flag(&stdout_read)?;
-        let (stderr_read, stderr_write) = create_inheritable_pipe()?;
-        clear_inherit_flag(&stderr_read)?;
-        let stdin_pair = if pipe_stdin {
-            let (stdin_read, stdin_write) = create_inheritable_pipe()?;
-            clear_inherit_flag(&stdin_write)?;
-            Some((stdin_read, stdin_write))
-        } else {
-            None
-        };
+        let (guard, child_pid) = {
+            let mut raw_env: LPVOID = ptr::null_mut();
+            let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
+            let env_guard = if env_ok != 0 && !raw_env.is_null() {
+                EnvBlockGuard(raw_env)
+            } else {
+                EnvBlockGuard(ptr::null_mut())
+            };
+            let proxy_env = [(CU_SESSION_NONCE_ENV, nonce.as_str())];
+            let custom_env_wide = build_unicode_env_block(env_guard.0, &proxy_env);
+            let env_ptr = if let Some(ref wide) = custom_env_wide {
+                wide.as_ptr() as LPVOID
+            } else {
+                env_guard.0
+            };
 
-        let mut desktop_wide = to_wide_null(r"winsta0\default");
-        let app_wide = to_wide_null(&executable.to_string_lossy());
-        let mut cmd_wide = to_wide_null(command_line);
-        let resolved_cwd = working_dir
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| executable.parent().filter(|p| !p.as_os_str().is_empty()));
-        let work_dir_wide = resolved_cwd.map(|p| to_wide_null(&p.to_string_lossy()));
+            let proxy_args = vec![
+                CU_SESSION_PROXY_FLAG.to_string(),
+                "--pipe".to_string(),
+                ctl_pipe.clone(),
+            ];
+            let command_line = build_windows_command_line(&self_exe, &proxy_args);
 
-        let mut si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
-            lpReserved: ptr::null_mut(),
-            lpDesktop: desktop_wide.as_mut_ptr(),
-            lpTitle: ptr::null_mut(),
-            dwX: 0,
-            dwY: 0,
-            dwXSize: 0,
-            dwYSize: 0,
-            dwXCountChars: 0,
-            dwYCountChars: 0,
-            dwFillAttribute: 0,
-            dwFlags: STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES,
-            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
-            cbReserved2: 0,
-            lpReserved2: ptr::null_mut(),
-            hStdInput: stdin_pair
-                .as_ref()
-                .map_or(ptr::null_mut(), |(r, _)| r.as_raw()),
-            hStdOutput: stdout_write.as_raw(),
-            hStdError: stderr_write.as_raw(),
+            let mut desktop_wide = to_wide_null(r"winsta0\default");
+            let app_wide = to_wide_null(&self_exe.to_string_lossy());
+            let mut cmd_wide = to_wide_null(&command_line);
+            let work_dir_wide = self_exe
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| to_wide_null(&p.to_string_lossy()));
+
+            let mut si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+                lpReserved: ptr::null_mut(),
+                lpDesktop: desktop_wide.as_mut_ptr(),
+                lpTitle: ptr::null_mut(),
+                dwX: 0,
+                dwY: 0,
+                dwXSize: 0,
+                dwYSize: 0,
+                dwXCountChars: 0,
+                dwYCountChars: 0,
+                dwFillAttribute: 0,
+                dwFlags: STARTF_USESHOWWINDOW,
+                wShowWindow: SW_HIDE,
+                cbReserved2: 0,
+                lpReserved2: ptr::null_mut(),
+                hStdInput: ptr::null_mut(),
+                hStdOutput: ptr::null_mut(),
+                hStdError: ptr::null_mut(),
+            };
+            let mut flags = CREATE_NO_WINDOW;
+            if !env_ptr.is_null() {
+                flags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+            let mut pi = PROCESS_INFORMATION {
+                hProcess: ptr::null_mut(),
+                hThread: ptr::null_mut(),
+                dwProcessId: 0,
+                dwThreadId: 0,
+            };
+            // Cross-session CreateProcessAsUserW strictly uses bInheritHandles = 0 (FALSE).
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    primary_token.as_raw(),
+                    app_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    flags,
+                    env_ptr,
+                    work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "create_user_process_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+            let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+                .ok_or_else(|| "create_user_process_null_handle".to_string())?;
+            (ActiveUserProcessGuard::wrap(proc_guard), pi.dwProcessId)
         };
-        let mut flags = if hidden { CREATE_NO_WINDOW } else { 0 };
-        if !env_ptr.is_null() {
-            flags |= CREATE_UNICODE_ENVIRONMENT;
-        }
-        let mut pi = PROCESS_INFORMATION {
-            hProcess: ptr::null_mut(),
-            hThread: ptr::null_mut(),
-            dwProcessId: 0,
-            dwThreadId: 0,
-        };
-        let ok = unsafe {
-            CreateProcessAsUserW(
-                primary_token.as_raw(),
-                app_wide.as_ptr(),
-                cmd_wide.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                flags,
-                env_ptr,
-                work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                &mut si,
-                &mut pi,
+        drop(primary_token);
+        let deadline = Instant::now() + connect_timeout;
+
+        let setup_res = async {
+            connect_pipe_for_pid(&ctl_srv, child_pid, deadline).await?;
+            let spec = CuSessionProxySpec {
+                nonce,
+                executable: executable.to_string_lossy().into_owned(),
+                args: args.to_vec(),
+                raw_args_suffix: raw_args_suffix.map(ToString::to_string),
+                working_dir: working_dir.map(|p| p.to_string_lossy().into_owned()),
+                extra_env: extra_env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                hidden,
+                stdout_pipe: out_pipe,
+                stderr_pipe: err_pipe,
+                stdin_pipe: in_pipe,
+            };
+            let mut spec_line = serde_json::to_string(&spec)
+                .map_err(|e| format!("cu_proxy_spec_serialize:{e}"))?;
+            spec_line.push('\n');
+            let write_fut = async {
+                ctl_srv.write_all(spec_line.as_bytes()).await?;
+                ctl_srv.flush().await
+            };
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write_fut)
+                .await
+                .map_err(|_| "active_user_session_pipe_write_timeout".to_string())?
+                .map_err(|e| format!("active_user_session_pipe_write_failed:{e}"))?;
+
+            connect_pipe_for_pid(&out_srv, child_pid, deadline).await?;
+            connect_pipe_for_pid(&err_srv, child_pid, deadline).await?;
+            if let Some(ref in_s) = in_srv {
+                connect_pipe_for_pid(in_s, child_pid, deadline).await?;
+            }
+
+            let mut reader = AsyncBufReader::new(&mut ctl_srv);
+            let mut ack_line = String::new();
+            let read_res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                reader.read_line(&mut ack_line),
             )
-        };
-        drop(stdout_write);
-        drop(stderr_write);
-        let stdin_file = stdin_pair.map(|(r, w)| {
-            drop(r);
-            owned_handle_into_file(w)
-        });
-        if ok == 0 {
-            return Err(format!(
-                "create_user_process_failed:{}",
-                io::Error::last_os_error()
-            ));
+            .await
+            .map_err(|_| "active_user_session_ready_timeout".to_string())?
+            .map_err(|e| format!("active_user_session_ready_failed:{e}"))?;
+            if read_res == 0 {
+                return Err("active_user_session_proxy_exited_early".to_string());
+            }
+            let ack: serde_json::Value = serde_json::from_str(ack_line.trim())
+                .map_err(|_| "active_user_session_bad_ready_ack".to_string())?;
+            if ack.get("ready").and_then(|v| v.as_bool()) != Some(true) {
+                let err = ack
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active_user_session_spawn_failed");
+                return Err(err.to_string());
+            }
+            Ok::<(), String>(())
         }
-        let _thread_guard = OwnedHandle::from_raw(pi.hThread);
-        let proc_guard = OwnedHandle::from_raw(pi.hProcess)
-            .ok_or_else(|| "create_user_process_null_handle".to_string())?;
+        .await;
+
+        if let Err(err) = setup_res {
+            guard.terminate();
+            return Err(err);
+        }
+
         Ok(ActiveUserPipedProcess {
-            process: proc_guard,
-            pid: pi.dwProcessId,
-            user_sid,
-            stdin: stdin_file,
-            stdout: owned_handle_into_file(stdout_read),
-            stderr: owned_handle_into_file(stderr_read),
+            process: guard,
+            ctl: ctl_srv,
+            stdin: in_srv,
+            stdout: out_srv,
+            stderr: err_srv,
         })
     }
 
-    pub fn spawn_in_active_user_session(
+    fn open_pipe_client_sync(
+        pipe_path: &str,
+        desired_access: DWORD,
+        inheritable: bool,
+    ) -> Result<std::fs::File, String> {
+        let wide = to_wide_null(pipe_path);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: if inheritable { 1 } else { 0 },
+        };
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                0,
+                &sa,
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!("open_pipe_client_failed:{}", io::Error::last_os_error()));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
+    /// Runs inside the active interactive user session (same session as the target process)
+    /// so `CreateProcessW(..., bInheritHandles = TRUE)` inherits the opened Named Pipe handles cleanly.
+    pub fn run_cu_session_proxy_cli(pipe_path: &str) -> i32 {
+        let expected_nonce = std::env::var(CU_SESSION_NONCE_ENV).unwrap_or_default();
+        if expected_nonce.is_empty() {
+            return 2;
+        }
+        let Ok(ctl_file) = open_pipe_client_sync(pipe_path, GENERIC_READ | GENERIC_WRITE, false)
+        else {
+            return 3;
+        };
+        let ctl_raw_handle = ctl_file.as_raw_handle() as HANDLE;
+        let mut ctl_writer = match ctl_file.try_clone() {
+            Ok(f) => f,
+            Err(_) => return 3,
+        };
+        let mut ctl_reader = io::BufReader::new(ctl_file);
+        let mut spec_line = String::new();
+        if ctl_reader.read_line(&mut spec_line).unwrap_or(0) == 0 {
+            return 4;
+        }
+        let Ok(spec) = serde_json::from_str::<CuSessionProxySpec>(spec_line.trim()) else {
+            return 4;
+        };
+        if spec.nonce != expected_nonce {
+            return 5;
+        }
+
+        let send_error = |writer: &mut std::fs::File, msg: &str| {
+            let line = serde_json::json!({ "ready": false, "error": msg }).to_string();
+            let _ = writeln!(writer, "{line}");
+            let _ = writer.flush();
+        };
+
+        let stdout_file = match open_pipe_client_sync(&spec.stdout_pipe, GENERIC_WRITE, true) {
+            Ok(f) => f,
+            Err(e) => {
+                send_error(&mut ctl_writer, &e);
+                return 6;
+            }
+        };
+        let stderr_file = match open_pipe_client_sync(&spec.stderr_pipe, GENERIC_WRITE, true) {
+            Ok(f) => f,
+            Err(e) => {
+                send_error(&mut ctl_writer, &e);
+                return 6;
+            }
+        };
+        let stdin_stdio = match spec.stdin_pipe.as_deref() {
+            Some(p) => match open_pipe_client_sync(p, GENERIC_READ, true) {
+                Ok(f) => std::process::Stdio::from(f),
+                Err(e) => {
+                    send_error(&mut ctl_writer, &e);
+                    return 6;
+                }
+            },
+            None => std::process::Stdio::null(),
+        };
+
+        let mut cmd = std::process::Command::new(&spec.executable);
+        if let Some(ref raw_suffix) = spec.raw_args_suffix {
+            cmd.args(&spec.args);
+            cmd.raw_arg(raw_suffix);
+        } else {
+            cmd.args(&spec.args);
+        }
+        if let Some(ref wd) = spec.working_dir {
+            if !wd.trim().is_empty() {
+                cmd.current_dir(wd);
+            }
+        }
+        for (k, v) in &spec.extra_env {
+            cmd.env(k, v);
+        }
+        if spec.hidden {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.stdin(stdin_stdio)
+            .stdout(std::process::Stdio::from(stdout_file))
+            .stderr(std::process::Stdio::from(stderr_file));
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                send_error(&mut ctl_writer, &format!("spawn_failed:{e}"));
+                return 7;
+            }
+        };
+        let child_job = create_kill_on_close_job_for_raw_handle(child.as_raw_handle() as HANDLE);
+
+        let _ = writeln!(ctl_writer, r#"{{"ready":true}}"#);
+        let _ = ctl_writer.flush();
+
+        let exit_code = loop {
+            let ctl_alive = unsafe {
+                PeekNamedPipe(
+                    ctl_raw_handle,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ) != 0
+            };
+            if !ctl_alive {
+                if let Some(ref j) = child_job {
+                    unsafe {
+                        let _ = TerminateJobObject(j.as_raw(), 1);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break None,
+            }
+        };
+        let _ = writeln!(
+            ctl_writer,
+            "{}",
+            serde_json::json!({ "exitCode": exit_code })
+        );
+        let _ = ctl_writer.flush();
+        0
+    }
+
+    fn spawn_in_active_user_session_raw(
         executable: &Path,
         command_line: &str,
         hidden: bool,
@@ -1840,6 +2249,16 @@ mod win32 {
         Ok((proc_guard, user_sid))
     }
 
+    pub fn spawn_in_active_user_session(
+        executable: &Path,
+        command_line: &str,
+        hidden: bool,
+    ) -> Result<(ActiveUserProcessGuard, String), String> {
+        let (proc_guard, user_sid) =
+            spawn_in_active_user_session_raw(executable, command_line, hidden)?;
+        Ok((ActiveUserProcessGuard::wrap(proc_guard), user_sid))
+    }
+
     pub fn launch_windows_user_host(
         exe_path: &Path,
         watch_ms: u64,
@@ -1847,7 +2266,7 @@ mod win32 {
     ) -> Result<WindowsHostLaunchOutcome, String> {
         if is_service_process() {
             let cmd_line = quote_windows_arg(&exe_path.to_string_lossy());
-            let (proc_guard, _) = spawn_in_active_user_session(exe_path, &cmd_line, false)?;
+            let (proc_guard, _) = spawn_in_active_user_session_raw(exe_path, &cmd_line, false)?;
             let wait_rc = unsafe { WaitForSingleObject(proc_guard.as_raw(), watch_ms as DWORD) };
             if wait_rc == WAIT_TIMEOUT {
                 return Ok(WindowsHostLaunchOutcome::Started);
@@ -1929,8 +2348,8 @@ pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, grant_path_access_to_user_sid,
     has_active_desktop_user_session, is_service_process, launch_windows_user_host,
     prepare_system_session_launch, resolve_active_desktop_user_session_id,
-    spawn_in_active_user_session, spawn_piped_in_active_user_session, ActiveUserPipedProcess,
-    OwnedHandle, WindowsHostLaunchOutcome,
+    run_cu_session_proxy_cli, spawn_in_active_user_session, spawn_piped_in_active_user_session,
+    ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle, WindowsHostLaunchOutcome,
 };
 
 #[cfg(test)]
@@ -2257,5 +2676,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "after_rotate\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cu_session_proxy_spec_roundtrips_json_with_pipe_acl_constants() {
+        let spec = CuSessionProxySpec {
+            nonce: "nonce-123".to_string(),
+            executable: r"C:\Windows\System32\cmd.exe".to_string(),
+            args: vec!["/c".to_string(), "echo hi".to_string()],
+            raw_args_suffix: Some(r#"/s /c "echo hi""#.to_string()),
+            working_dir: Some(r"C:\Users\alice".to_string()),
+            extra_env: vec![("FOO".to_string(), "bar".to_string())],
+            hidden: true,
+            stdout_pipe: r"\\.\pipe\imcodes-cu-out".to_string(),
+            stderr_pipe: r"\\.\pipe\imcodes-cu-err".to_string(),
+            stdin_pipe: Some(r"\\.\pipe\imcodes-cu-in".to_string()),
+        };
+        let wire = serde_json::to_string(&spec).unwrap();
+        let parsed: CuSessionProxySpec = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, spec);
+        assert_eq!(CU_SESSION_PROXY_FLAG, "--cu-session-proxy");
+        assert_eq!(CU_SESSION_NONCE_ENV, "IMCODES_CU_SESSION_NONCE");
+        let sddl = build_pipe_security_sddl("S-1-5-21-1000-2000-3000-1001").unwrap();
+        assert!(sddl.contains("S-1-5-21-1000-2000-3000-1001"));
     }
 }

@@ -4,8 +4,6 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-#[cfg(windows)]
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -145,17 +143,34 @@ fn optional_nonempty_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<
         .filter(|s| !s.is_empty())
 }
 
-fn owner_key_from_frame(resource_owner: Option<&Value>) -> String {
-    let Some(obj) = resource_owner.and_then(|v| v.as_object()) else {
-        return "global".to_string();
+fn owner_key_from_frame(resource_owner: Option<&Value>) -> Result<String, &'static str> {
+    let Some(raw) = resource_owner else {
+        return Ok("unowned".to_string());
     };
-    let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    if kind.is_empty() || id.is_empty() {
-        "global".to_string()
-    } else {
-        format!("{kind}:{id}")
+    let Some(obj) = raw.as_object() else {
+        return Err("invalid_resourceOwner");
+    };
+    if obj.len() != 3 {
+        return Err("invalid_resourceOwner");
     }
+    let Some(session_name) = obj.get("sessionName").and_then(|v| v.as_str()) else {
+        return Err("invalid_resourceOwner");
+    };
+    let Some(session_instance_id) = obj.get("sessionInstanceId").and_then(|v| v.as_str()) else {
+        return Err("invalid_resourceOwner");
+    };
+    let Some(runtime_epoch) = obj.get("runtimeEpoch").and_then(|v| v.as_str()) else {
+        return Err("invalid_resourceOwner");
+    };
+    for part in [session_name, session_instance_id, runtime_epoch] {
+        if part.is_empty() || part.len() > 512 {
+            return Err("invalid_resourceOwner");
+        }
+    }
+    Ok(
+        serde_json::to_string(&[session_name, session_instance_id, runtime_epoch])
+            .unwrap_or_else(|_| format!("{session_name}\0{session_instance_id}\0{runtime_epoch}")),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -243,7 +258,10 @@ pub fn validate_computer_use_frame(
     let cid = obj
         .get("correlationId")
         .and_then(|v| v.as_str())
-        .filter(|s| (8..=128).contains(&s.len()))
+        .filter(|s| {
+            let count = s.chars().count();
+            (8..=128).contains(&count)
+        })
         .map(ToString::to_string);
     let raw_tool = obj
         .get("tool")
@@ -295,7 +313,10 @@ pub fn validate_computer_use_frame(
         }
     };
 
-    let owner_key = owner_key_from_frame(obj.get("resourceOwner"));
+    let owner_key = match owner_key_from_frame(obj.get("resourceOwner")) {
+        Ok(k) => k,
+        Err(err_code) => return Err((Some(correlation_id), raw_tool, err_code)),
+    };
 
     Ok(ValidatedComputerUseRequest {
         correlation_id,
@@ -357,12 +378,13 @@ impl ComputerUseManager {
         let req = match validate_computer_use_frame(&frame) {
             Ok(req) => req,
             Err((Some(cid), raw_tool, err_code)) => {
+                // `shared/computer-use.ts` requires `tool` in `computer.use_result` to be a
+                // valid member of `COMPUTER_USE_TOOLS`; otherwise WsBridge drops the result.
+                // Use a benign read-only placeholder when the requested tool name was invalid.
                 let tool = if is_computer_use_tool(&raw_tool) {
                     raw_tool
-                } else if raw_tool.is_empty() {
-                    "shell_session1".to_string()
                 } else {
-                    raw_tool
+                    "list_apps".to_string()
                 };
                 if *auth_rx.borrow() {
                     let reply = ComputerUseResultPayload::failure(err_code, false)
@@ -371,16 +393,20 @@ impl ComputerUseManager {
                 }
                 return;
             }
-            Err((None, _, _)) => return,
+            Err((None, _, err_code)) => {
+                eprintln!("imcodes-edge: ignored invalid computer.use frame ({err_code})");
+                return;
+            }
         };
 
         let mgr = Arc::clone(self);
         let cancel_rx = self.cancel_tx.subscribe();
+        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
         tokio::spawn(async move {
             let started = Instant::now();
             let cid = req.correlation_id.clone();
             let tool = req.tool.clone();
-            let payload = mgr.execute(req, cancel_rx).await;
+            let payload = mgr.execute(req, deadline, cancel_rx).await;
             let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if *auth_rx.borrow() {
                 let _ = out_tx.send(payload.into_frame(&cid, &tool, duration_ms));
@@ -408,16 +434,41 @@ impl ComputerUseManager {
         }
     }
 
+    async fn configured_bound_user(&self) -> Option<String> {
+        let cs = self.cred_shared.as_ref()?;
+        cs.lock().await.bound_user.clone()
+    }
+
+    async fn acquire_mutex_with_deadline<'a, T>(
+        mutex: &'a Mutex<T>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+        timeout_err: &str,
+    ) -> Result<tokio::sync::MutexGuard<'a, T>, (&'static str, String)> {
+        tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => Err(("authority_revoked", "authority_revoked".to_string())),
+            res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), mutex.lock()) => {
+                match res {
+                    Ok(g) => Ok(g),
+                    Err(_) => Err(("timeout", timeout_err.to_string())),
+                }
+            }
+        }
+    }
+
     async fn execute(
         self: &Arc<Self>,
         req: ValidatedComputerUseRequest,
-        cancel_rx: watch::Receiver<u64>,
+        deadline: Instant,
+        mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
         if req.tool == "shell_session1" {
+            let bound_user = self.configured_bound_user().await;
             return run_shell_session1(
                 &req.arguments,
-                req.timeout_ms,
+                deadline,
                 Arc::clone(&self.shell_sem),
+                bound_user.as_deref(),
                 cancel_rx,
             )
             .await;
@@ -425,36 +476,141 @@ impl ComputerUseManager {
         if is_browser_tool(&req.tool) {
             if req.tool == "browser_close" {
                 let maybe = {
-                    let mut map = self.browsers.lock().await;
-                    let mut order = self.browser_order.lock().await;
+                    let Ok(mut map) = Self::acquire_mutex_with_deadline(
+                        &self.browsers,
+                        deadline,
+                        &mut cancel_rx,
+                        "browser_timeout",
+                    )
+                    .await
+                    .map_err(|(kind, msg)| (kind, msg)) else {
+                        return ComputerUseResultPayload::failure("browser_timeout", true);
+                    };
+                    let Ok(mut order) = Self::acquire_mutex_with_deadline(
+                        &self.browser_order,
+                        deadline,
+                        &mut cancel_rx,
+                        "browser_timeout",
+                    )
+                    .await else {
+                        return ComputerUseResultPayload::failure("browser_timeout", true);
+                    };
                     order.retain(|k| k != &req.owner_key);
                     map.remove(&req.owner_key)
                 };
                 if let Some(ctrl) = maybe {
-                    let mut guard = ctrl.lock().await;
-                    guard.close().await;
+                    match Self::acquire_mutex_with_deadline(
+                        &ctrl,
+                        deadline,
+                        &mut cancel_rx,
+                        "browser_timeout",
+                    )
+                    .await
+                    {
+                        Ok(mut guard) => {
+                            let _ = tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                guard.close(),
+                            )
+                            .await;
+                        }
+                        Err(("authority_revoked", msg)) => {
+                            return ComputerUseResultPayload::failure(msg, false);
+                        }
+                        Err((_, msg)) => {
+                            return ComputerUseResultPayload::failure(msg, true);
+                        }
+                    }
                 }
                 return ComputerUseResultPayload::success(
                     vec![json!({ "type": "text", "text": "browser closed" })],
                     false,
                 );
             }
-            let ctrl = self.get_or_create_browser(&req.owner_key).await;
-            let mut guard = ctrl.lock().await;
+            if req.tool == "browser_snapshot" {
+                let existing = match Self::acquire_mutex_with_deadline(
+                    &self.browsers,
+                    deadline,
+                    &mut cancel_rx,
+                    "browser_timeout",
+                )
+                .await
+                {
+                    Ok(map) => map.get(&req.owner_key).cloned(),
+                    Err(("authority_revoked", msg)) => {
+                        return ComputerUseResultPayload::failure(msg, false);
+                    }
+                    Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+                };
+                let Some(ctrl) = existing else {
+                    return ComputerUseResultPayload::failure("browser_session_not_open", false);
+                };
+                let mut guard = match Self::acquire_mutex_with_deadline(
+                    &ctrl,
+                    deadline,
+                    &mut cancel_rx,
+                    "browser_timeout",
+                )
+                .await
+                {
+                    Ok(g) => g,
+                    Err(("authority_revoked", msg)) => {
+                        return ComputerUseResultPayload::failure(msg, false);
+                    }
+                    Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+                };
+                return guard
+                    .run(&req.tool, &req.arguments, deadline, None, cancel_rx)
+                    .await;
+            }
+            let ctrl = match self
+                .get_or_create_browser(&req.owner_key, deadline, &mut cancel_rx)
+                .await
+            {
+                Ok(c) => c,
+                Err((err, timed_out)) => return ComputerUseResultPayload::failure(err, timed_out),
+            };
+            let mut guard = match Self::acquire_mutex_with_deadline(
+                &ctrl,
+                deadline,
+                &mut cancel_rx,
+                "browser_timeout",
+            )
+            .await
+            {
+                Ok(g) => g,
+                Err(("authority_revoked", msg)) => {
+                    return ComputerUseResultPayload::failure(msg, false);
+                }
+                Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+            };
+            let bound_user = self.configured_bound_user().await;
             return guard
-                .run(&req.tool, &req.arguments, req.timeout_ms, cancel_rx)
+                .run(
+                    &req.tool,
+                    &req.arguments,
+                    deadline,
+                    bound_user.as_deref(),
+                    cancel_rx,
+                )
                 .await;
         }
-        return self
-            .run_ocu_tool(&req.tool, &req.arguments, req.timeout_ms, cancel_rx)
-            .await;
+        self.run_ocu_tool(
+            &req.tool,
+            &req.arguments,
+            &req.owner_key,
+            deadline,
+            cancel_rx,
+        )
+        .await
     }
 
     async fn run_ocu_tool(
         &self,
         tool: &str,
         args: &Map<String, Value>,
-        timeout_ms: u64,
+        owner_key: &str,
+        deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
         if tool == "drag" {
@@ -473,7 +629,8 @@ impl ComputerUseManager {
                 {
                     return ComputerUseResultPayload::failure("invalid_drag_duration_ms", false);
                 }
-                if d + 2_000 > timeout_ms as i64 {
+                let total_ms = remaining_until(deadline).as_millis() as i64;
+                if d + 2_000 > total_ms {
                     return ComputerUseResultPayload::failure(
                         "drag_duration_exceeds_timeout",
                         false,
@@ -491,16 +648,54 @@ impl ComputerUseManager {
                     .is_some_and(|s| !s.trim().is_empty());
                 if !explicit_set {
                     if let (Some(sd), Some(cs)) = (state_dir, self.cred_shared.as_ref()) {
-                        let _prov_guard = self.ocu_provision_lock.lock().await;
+                        let _prov_guard = match Self::acquire_mutex_with_deadline(
+                            &self.ocu_provision_lock,
+                            deadline,
+                            &mut cancel_rx,
+                            "open_computer_use_provision_timeout",
+                        )
+                        .await
+                        {
+                            Ok(g) => g,
+                            Err(("authority_revoked", msg)) => {
+                                return ComputerUseResultPayload::failure(msg, false);
+                            }
+                            Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+                        };
                         if let Ok(b) = resolve_open_computer_use_binary(Some(sd)) {
                             b
                         } else {
-                            let cred = cs.lock().await.clone();
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(timeout_ms.min(60_000)),
-                                ensure_computer_use_helper_installed(sd, &cred),
+                            let cred = match Self::acquire_mutex_with_deadline(
+                                cs,
+                                deadline,
+                                &mut cancel_rx,
+                                "open_computer_use_provision_timeout",
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(g) => g.clone(),
+                                Err(("authority_revoked", msg)) => {
+                                    return ComputerUseResultPayload::failure(msg, false);
+                                }
+                                Err((_, msg)) => {
+                                    return ComputerUseResultPayload::failure(msg, true);
+                                }
+                            };
+                            let inst_res = tokio::select! {
+                                _ = wait_cancel_changed(&mut cancel_rx) => {
+                                    return ComputerUseResultPayload::failure("authority_revoked", false);
+                                }
+                                res = tokio::time::timeout_at(
+                                    tokio::time::Instant::from_std(deadline),
+                                    ensure_computer_use_helper_installed(sd, &cred),
+                                ) => res,
+                            };
+                            if inst_res.is_err() {
+                                return ComputerUseResultPayload::failure(
+                                    "open_computer_use_provision_timeout",
+                                    true,
+                                );
+                            }
                             match resolve_open_computer_use_binary(Some(sd)) {
                                 Ok(b) => b,
                                 Err(c) => return ComputerUseResultPayload::failure(c, false),
@@ -515,69 +710,91 @@ impl ComputerUseManager {
             }
         };
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut guard = self.ocu_client.lock().await;
+        if let Err(err) = verify_open_computer_use_binary_for_launch(&binary) {
+            return ComputerUseResultPayload::failure(err, false);
+        }
+
+        let mut guard = match Self::acquire_mutex_with_deadline(
+            &self.ocu_client,
+            deadline,
+            &mut cancel_rx,
+            "open_computer_use_mcp_timeout",
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(("authority_revoked", msg)) => {
+                return ComputerUseResultPayload::failure(msg, false);
+            }
+            Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+        };
         if guard
             .as_mut()
-            .is_some_and(|c| c.binary != binary || !c.process.is_alive())
+            .is_some_and(|c| c.binary != binary || c.owner_key != owner_key || !c.process.is_alive())
         {
             if let Some(mut old) = guard.take() {
                 old.close().await;
             }
         }
         if guard.is_none() {
-            let start_res = tokio::select! {
-                res = OcuMcpClient::start(binary.clone()) => res,
-                _ = wait_cancel_changed(&mut cancel_rx) => Err("authority_revoked".to_string()),
-            };
+            let bound_user = self.configured_bound_user().await;
+            let start_res = OcuMcpClient::start(
+                binary.clone(),
+                owner_key.to_string(),
+                bound_user.as_deref(),
+                deadline,
+                &mut cancel_rx,
+            )
+            .await;
             match start_res {
                 Ok(client) => *guard = Some(client),
-                Err(e) => return ComputerUseResultPayload::failure(e, false),
+                Err(e) => {
+                    let timed_out = e.contains("timeout");
+                    return ComputerUseResultPayload::failure(e, timed_out);
+                }
             }
         }
 
         let client = guard.as_mut().unwrap();
         let helper_tool = helper_tool_name(tool);
         let forwarded = forwarded_ocu_args(tool, args);
-        let call_fut = async {
-            let mut res = client
-                .request(
-                    "tools/call",
-                    json!({ "name": helper_tool, "arguments": forwarded }),
-                    remaining_until(deadline),
-                )
-                .await?;
-            if is_action_tool(tool) && is_no_app_state_error(&res) {
-                if let Some(app_name) = optional_nonempty_str(args, "app") {
-                    let _ = client
-                        .request(
-                            "tools/call",
-                            json!({
-                                "name": "get_app_state",
-                                "arguments": {
-                                    "app": app_name,
-                                    "text_limit": 1_000,
-                                    "max_tree_nodes": 1_500,
-                                    "max_tree_depth": 80,
-                                }
-                            }),
-                            remaining_until(deadline),
-                        )
-                        .await;
-                    res = client
-                        .request(
-                            "tools/call",
-                            json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, args) }),
-                            remaining_until(deadline),
-                        )
-                        .await?;
-                }
-            }
-            Ok::<Value, String>(res)
-        };
-
         let outcome = tokio::select! {
-            res = call_fut => res,
+            res = async {
+                let mut res = client
+                    .request(
+                        "tools/call",
+                        json!({ "name": helper_tool, "arguments": forwarded }),
+                        deadline,
+                    )
+                    .await?;
+                if is_action_tool(tool) && is_no_app_state_error(&res) {
+                    if let Some(app_name) = optional_nonempty_str(args, "app") {
+                        let _ = client
+                            .request(
+                                "tools/call",
+                                json!({
+                                    "name": "get_app_state",
+                                    "arguments": {
+                                        "app": app_name,
+                                        "text_limit": 1_000,
+                                        "max_tree_nodes": 1_500,
+                                        "max_tree_depth": 80,
+                                    }
+                                }),
+                                deadline,
+                            )
+                            .await;
+                        res = client
+                            .request(
+                                "tools/call",
+                                json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, args) }),
+                                deadline,
+                            )
+                            .await?;
+                    }
+                }
+                Ok::<Value, String>(res)
+            } => res,
             _ = wait_cancel_changed(&mut cancel_rx) => Err("authority_revoked".to_string()),
         };
 
@@ -593,11 +810,30 @@ impl ComputerUseManager {
         }
     }
 
-    async fn get_or_create_browser(&self, owner_key: &str) -> Arc<Mutex<BrowserController>> {
+    async fn get_or_create_browser(
+        &self,
+        owner_key: &str,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Arc<Mutex<BrowserController>>, (String, bool)> {
         let evicted: Option<Arc<Mutex<BrowserController>>>;
         let ctrl = {
-            let mut map = self.browsers.lock().await;
-            let mut order = self.browser_order.lock().await;
+            let mut map = Self::acquire_mutex_with_deadline(
+                &self.browsers,
+                deadline,
+                cancel_rx,
+                "browser_timeout",
+            )
+            .await
+            .map_err(|(kind, msg)| (msg, kind == "timeout"))?;
+            let mut order = Self::acquire_mutex_with_deadline(
+                &self.browser_order,
+                deadline,
+                cancel_rx,
+                "browser_timeout",
+            )
+            .await
+            .map_err(|(kind, msg)| (msg, kind == "timeout"))?;
             if let Some(existing) = map.get(owner_key) {
                 evicted = None;
                 Arc::clone(existing)
@@ -618,10 +854,22 @@ impl ComputerUseManager {
             }
         };
         if let Some(old) = evicted {
-            let mut guard = old.lock().await;
-            guard.close().await;
+            if let Ok(mut guard) = Self::acquire_mutex_with_deadline(
+                &old,
+                deadline,
+                cancel_rx,
+                "browser_timeout",
+            )
+            .await
+            {
+                let _ = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    guard.close(),
+                )
+                .await;
+            }
         }
-        ctrl
+        Ok(ctrl)
     }
 }
 
@@ -641,17 +889,128 @@ struct LinuxDesktopContext {
     has_graphical_display: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn resolve_linux_execution_user_with<FLookupUid, FLookupName, FHostUser, FEnvDisplay>(
+    is_root: bool,
+    current_uid: u32,
+    require_graphical_user: bool,
+    allow_headless_unprivileged: bool,
+    has_graphical_display: bool,
+    x11_owner_uids: &[u32],
+    run_user_session_uids: &[u32],
+    bound_user: Option<&str>,
+    lookup_uid: FLookupUid,
+    lookup_name: FLookupName,
+    host_unambiguous_user: FHostUser,
+    has_env_display: FEnvDisplay,
+) -> Result<Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>, &'static str>
+where
+    FLookupUid: Fn(u32) -> Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+    FLookupName: Fn(&str) -> Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+    FHostUser: Fn() -> Option<String>,
+    FEnvDisplay: Fn() -> bool,
+{
+    let _ = has_env_display();
+    if !is_root {
+        return Ok(lookup_uid(current_uid));
+    }
+
+    // Never return `Ok(None)` when running as root (`is_root == true`): every spawned
+    // shell, browser, and OCU helper must execute under an explicit non-root identity.
+    for &uid in x11_owner_uids {
+        if uid > 0 && uid < 65534 {
+            if let Some(prof) = lookup_uid(uid) {
+                return Ok(Some(prof));
+            }
+        }
+    }
+
+    if run_user_session_uids.len() == 1 {
+        let uid = run_user_session_uids[0];
+        if (1000..65534).contains(&uid) {
+            if let Some(prof) = lookup_uid(uid) {
+                return Ok(Some(prof));
+            }
+        }
+    }
+
+    if let Some(name) = bound_user.map(str::trim).filter(|s| !s.is_empty() && *s != "root") {
+        if let Some(prof) = lookup_name(name) {
+            if prof.uid > 0 {
+                return Ok(Some(prof));
+            }
+        }
+    }
+
+    if let Some(name) = host_unambiguous_user() {
+        if let Some(prof) = lookup_name(&name) {
+            if prof.uid > 0 {
+                return Ok(Some(prof));
+            }
+        }
+    }
+
+    if !require_graphical_user && !has_graphical_display && allow_headless_unprivileged {
+        for fallback in [
+            crate::remote_desktop::linux_desktop::LINUX_FALLBACK_DESKTOP_USER,
+            "nobody",
+        ] {
+            if let Some(prof) = lookup_name(fallback) {
+                if prof.uid > 0 {
+                    return Ok(Some(prof));
+                }
+            }
+        }
+    }
+
+    Err("linux_no_active_desktop_user")
+}
+
 #[cfg(target_os = "linux")]
-fn resolve_active_linux_desktop_user() -> Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile> {
-    use crate::remote_desktop::ipc::{list_x11_display_numbers, X11_SOCKET_DIR};
-    use crate::remote_desktop::linux_desktop::{
-        pick_linux_desktop_user_profile, LinuxDesktopUserProfile,
+async fn resolve_linux_desktop_context(
+    require_graphical_user: bool,
+    allow_headless_unprivileged: bool,
+    bound_user: Option<&str>,
+) -> Result<LinuxDesktopContext, &'static str> {
+    use crate::local_panel_window::detect_wayland_socket_in_dir;
+    use crate::remote_desktop::ipc::{
+        accessible_x11_display_numbers, list_x11_display_numbers,
+        resolve_linux_worker_display_env_with, X11_SOCKET_DIR,
     };
+    use crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile;
     use std::os::unix::fs::MetadataExt;
 
+    let is_root = crate::config::is_effective_root();
     let current_uid = unsafe { libc::geteuid() };
-    if current_uid > 0 {
-        if let Some(info) = crate::user_context::lookup_unix_user_by_uid(current_uid) {
+    let x11_dir = Path::new(X11_SOCKET_DIR);
+    let existing_x11 = list_x11_display_numbers(x11_dir);
+    let x11_owner_uids: Vec<u32> = existing_x11
+        .iter()
+        .filter_map(|num| std::fs::metadata(x11_dir.join(format!("X{num}"))).ok())
+        .map(|m| m.uid())
+        .collect();
+
+    let mut run_user_session_uids: Vec<u32> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/run/user") {
+        for entry in entries.flatten() {
+            let Some(uid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if !(1000..65534).contains(&uid) {
+                continue;
+            }
+            let rt = entry.path();
+            if rt.join("bus").exists() || detect_wayland_socket_in_dir(&rt).is_some() {
+                run_user_session_uids.push(uid);
+            }
+        }
+        run_user_session_uids.sort_unstable();
+        run_user_session_uids.dedup();
+    }
+
+    let lookup_uid = |uid: u32| -> Option<LinuxDesktopUserProfile> {
+        if let Some(info) = crate::user_context::lookup_unix_user_by_uid(uid) {
             return Some(LinuxDesktopUserProfile {
                 name: info.username,
                 uid: info.uid,
@@ -659,72 +1018,52 @@ fn resolve_active_linux_desktop_user() -> Option<crate::remote_desktop::linux_de
                 home: info.home_dir,
             });
         }
-        let username = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "user".to_string());
-        let home = std::env::var("HOME").unwrap_or_else(|_| format!("/home/{username}"));
-        return Some(LinuxDesktopUserProfile {
-            name: username,
-            uid: current_uid,
-            gid: unsafe { libc::getegid() },
-            home,
-        });
-    }
-
-    let socket_dir = Path::new(X11_SOCKET_DIR);
-    for num in list_x11_display_numbers(socket_dir) {
-        if let Ok(meta) = std::fs::metadata(socket_dir.join(format!("X{num}"))) {
-            let uid = meta.uid();
-            if uid > 0 {
-                if let Some(info) = crate::user_context::lookup_unix_user_by_uid(uid) {
-                    return Some(LinuxDesktopUserProfile {
-                        name: info.username,
-                        uid: info.uid,
-                        gid: info.gid,
-                        home: info.home_dir,
-                    });
-                }
-            }
+        if !is_root && uid == current_uid {
+            let username = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "user".to_string());
+            let home = std::env::var("HOME").unwrap_or_else(|_| format!("/home/{username}"));
+            return Some(LinuxDesktopUserProfile {
+                name: username,
+                uid,
+                gid: unsafe { libc::getegid() },
+                home,
+            });
         }
-    }
-
-    if let Ok(entries) = std::fs::read_dir("/run/user") {
-        let mut uids: Vec<u32> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|&uid| uid >= 1000)
-            .collect();
-        uids.sort_unstable();
-        for uid in uids {
-            if Path::new(&format!("/run/user/{uid}/bus")).exists() {
-                if let Some(info) = crate::user_context::lookup_unix_user_by_uid(uid) {
-                    return Some(LinuxDesktopUserProfile {
-                        name: info.username,
-                        uid: info.uid,
-                        gid: info.gid,
-                        home: info.home_dir,
-                    });
-                }
-            }
-        }
-    }
-
-    std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|passwd| pick_linux_desktop_user_profile(&passwd))
-}
-
-#[cfg(target_os = "linux")]
-async fn resolve_linux_desktop_context() -> LinuxDesktopContext {
-    use crate::local_panel_window::detect_wayland_socket_in_dir;
-    use crate::remote_desktop::ipc::{
-        accessible_x11_display_numbers, list_x11_display_numbers,
-        resolve_linux_worker_display_env_with, X11_SOCKET_DIR,
+        None
     };
 
-    let is_root = crate::config::is_effective_root();
-    let user = resolve_active_linux_desktop_user();
+    let lookup_name = |name: &str| -> Option<LinuxDesktopUserProfile> {
+        crate::user_context::lookup_unix_user(name).ok().map(|u| LinuxDesktopUserProfile {
+            name: u.username,
+            uid: u.uid,
+            gid: u.gid,
+            home: u.home_dir,
+        })
+    };
+
     let mut env: HashMap<String, String> = std::env::vars().collect();
+    let has_env_display = env.get("DISPLAY").is_some_and(|s| !s.trim().is_empty())
+        || env
+            .get("WAYLAND_DISPLAY")
+            .is_some_and(|s| !s.trim().is_empty());
+    let preliminary_graphical = has_env_display || !existing_x11.is_empty();
+
+    let user = resolve_linux_execution_user_with(
+        is_root,
+        current_uid,
+        require_graphical_user,
+        allow_headless_unprivileged,
+        preliminary_graphical,
+        &x11_owner_uids,
+        &run_user_session_uids,
+        bound_user,
+        lookup_uid,
+        lookup_name,
+        crate::user_context::detect_unambiguous_host_binding_user,
+        || has_env_display,
+    )?;
+
     if is_root {
         if let Some(ref u) = user {
             env.insert("USER".to_string(), u.name.clone());
@@ -736,10 +1075,7 @@ async fn resolve_linux_desktop_context() -> LinuxDesktopContext {
         }
     }
 
-    let x11_dir = Path::new(X11_SOCKET_DIR);
-    let existing_x11 = list_x11_display_numbers(x11_dir);
-    let has_env_display = env.get("DISPLAY").is_some_and(|s| !s.trim().is_empty());
-    if !has_env_display && !existing_x11.is_empty() {
+    if env.get("DISPLAY").is_none_or(|s| s.trim().is_empty()) && !existing_x11.is_empty() {
         let accessible = accessible_x11_display_numbers(x11_dir).await;
         let effective_acc = if accessible.is_empty() && is_root && user.is_some() {
             existing_x11.clone()
@@ -805,27 +1141,54 @@ async fn resolve_linux_desktop_context() -> LinuxDesktopContext {
             .get("WAYLAND_DISPLAY")
             .is_some_and(|s| !s.trim().is_empty());
 
-    LinuxDesktopContext {
+    if require_graphical_user && !has_graphical_display {
+        return Err("linux_no_active_desktop_user");
+    }
+
+    Ok(LinuxDesktopContext {
         user,
         env,
         has_graphical_display,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+enum MacosExecutionIdentity<T> {
+    NonRootCurrentUser,
+    RootAqua(T),
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn resolve_macos_execution_identity_with<T>(
+    is_root: bool,
+    aqua_res: Result<T, ()>,
+) -> Result<MacosExecutionIdentity<T>, &'static str> {
+    if !is_root {
+        return Ok(MacosExecutionIdentity::NonRootCurrentUser);
     }
+    aqua_res
+        .map(MacosExecutionIdentity::RootAqua)
+        .map_err(|()| "macos_no_active_aqua_user")
 }
 
 #[cfg(target_os = "macos")]
-async fn resolve_macos_root_aqua_user() -> Option<crate::remote_desktop::ipc::MacosAquaUserSession> {
+async fn resolve_macos_execution_identity(
+) -> Result<MacosExecutionIdentity<crate::remote_desktop::ipc::MacosAquaUserSession>, &'static str>
+{
     use crate::remote_desktop::ipc::{
         resolve_macos_aqua_user_session_with, RealMacosSystemCommandRunner,
     };
     use std::os::unix::fs::MetadataExt;
     if !crate::config::is_effective_root() {
-        return None;
+        return Ok(MacosExecutionIdentity::NonRootCurrentUser);
     }
     let console_uid = std::fs::metadata("/dev/console").ok().map(|m| m.uid());
     let runner = RealMacosSystemCommandRunner;
-    resolve_macos_aqua_user_session_with(console_uid, &runner)
-        .await
-        .ok()
+    let res = resolve_macos_aqua_user_session_with(console_uid, &runner).await.map_err(|_| ());
+    resolve_macos_execution_identity_with(true, res)
 }
 
 #[cfg(unix)]
@@ -901,34 +1264,73 @@ async fn read_bounded_async_pipe<R: AsyncRead + Unpin>(mut reader: R, limit: usi
     (out, truncated)
 }
 
-#[cfg(windows)]
-fn read_bounded_std_file(mut file: std::fs::File, limit: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 8192];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < limit {
-                    let take = (limit - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
+struct AbortJoinOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortJoinOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+impl<T: Default> AbortJoinOnDrop<T> {
+    async fn finish_bounded(mut self, timeout_dur: Duration) -> T {
+        let Some(handle) = self.0.take() else {
+            return T::default();
+        };
+        if timeout_dur.is_zero() {
+            handle.abort();
+            return T::default();
+        }
+        tokio::select! {
+            res = tokio::time::timeout(timeout_dur, handle) => {
+                match res {
+                    Ok(Ok(v)) => v,
+                    _ => T::default(),
                 }
             }
         }
     }
-    (out, truncated)
+}
+
+struct ChildProcessCleanupGuard {
+    child: Option<tokio::process::Child>,
+    #[cfg(unix)]
+    pid: u32,
+}
+
+impl ChildProcessCleanupGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        let pid = child.id().unwrap_or(0);
+        Self {
+            child: Some(child),
+            #[cfg(unix)]
+            pid,
+        }
+    }
+
+    fn kill_tree_now(&mut self) {
+        #[cfg(unix)]
+        kill_unix_process_group(self.pid);
+        if let Some(ref mut c) = self.child {
+            let _ = c.start_kill();
+        }
+    }
+}
+
+impl Drop for ChildProcessCleanupGuard {
+    fn drop(&mut self) {
+        self.kill_tree_now();
+    }
 }
 
 async fn run_shell_session1(
     args: &Map<String, Value>,
-    timeout_ms: u64,
+    deadline: Instant,
     shell_sem: Arc<Semaphore>,
+    bound_user: Option<&str>,
     mut cancel_rx: watch::Receiver<u64>,
 ) -> ComputerUseResultPayload {
     let Some(command) = optional_nonempty_str(args, "command") else {
@@ -953,7 +1355,7 @@ async fn run_shell_session1(
     let shell = optional_nonempty_str(args, "shell");
 
     let permit = tokio::select! {
-        res = tokio::time::timeout(Duration::from_millis(timeout_ms), shell_sem.acquire_owned()) => {
+        res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), shell_sem.acquire_owned()) => {
             match res {
                 Ok(Ok(p)) => p,
                 Ok(Err(_)) => return ComputerUseResultPayload::failure("shell_semaphore_closed", false),
@@ -965,7 +1367,15 @@ async fn run_shell_session1(
         }
     };
 
-    let res = execute_shell_in_active_desktop(command, shell, cwd.as_deref(), timeout_ms, cancel_rx).await;
+    let res = execute_shell_in_active_desktop(
+        command,
+        shell,
+        cwd.as_deref(),
+        bound_user,
+        deadline,
+        cancel_rx,
+    )
+    .await;
     drop(permit);
     res
 }
@@ -974,7 +1384,8 @@ async fn execute_shell_in_active_desktop(
     command: &str,
     shell: Option<&str>,
     cwd: Option<&Path>,
-    timeout_ms: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
+    deadline: Instant,
     #[cfg_attr(not(windows), allow(unused_mut))] mut cancel_rx: watch::Receiver<u64>,
 ) -> ComputerUseResultPayload {
     #[cfg(windows)]
@@ -982,88 +1393,115 @@ async fn execute_shell_in_active_desktop(
         use crate::remote_desktop::windows_session;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let (exe_path, cmd_line, extra_env_owned): (PathBuf, String, Vec<(String, String)>) =
-            if shell == Some("cmd") {
-                let exe = PathBuf::from(crate::user_context::trusted_windows_cmd_path());
-                let raw = crate::exec::build_windows_cmd_bootstrap_raw_arg();
-                let line = format!(
-                    "{} /d /v:on /s /c {}",
-                    windows_session::quote_windows_arg(&exe.to_string_lossy()),
-                    raw
-                );
+        if windows_session::is_service_process() {
+            let (exe_path, cmd_args, raw_suffix, extra_env_owned): (
+                PathBuf,
+                Vec<String>,
+                Option<String>,
+                Vec<(String, String)>,
+            ) = if shell == Some("cmd") {
                 (
-                    exe,
-                    line,
+                    PathBuf::from(crate::user_context::trusted_windows_cmd_path()),
+                    vec![
+                        "/d".to_string(),
+                        "/v:on".to_string(),
+                        "/s".to_string(),
+                        "/c".to_string(),
+                    ],
+                    Some(crate::exec::build_windows_cmd_bootstrap_raw_arg()),
                     vec![(
                         crate::exec::WINDOWS_CMD_BOOTSTRAP_ENV.to_string(),
                         command.to_string(),
                     )],
                 )
             } else {
-                let exe = PathBuf::from(crate::user_context::trusted_windows_powershell_path());
-                let cmd_args = vec![
-                    "-NoLogo".to_string(),
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-ExecutionPolicy".to_string(),
-                    "Bypass".to_string(),
-                    "-Command".to_string(),
-                    command.to_string(),
-                ];
-                let line = windows_session::build_windows_command_line(&exe, &cmd_args);
-                (exe, line, Vec::new())
+                (
+                    PathBuf::from(crate::user_context::trusted_windows_powershell_path()),
+                    vec![
+                        "-NoLogo".to_string(),
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
+                        "-Command".to_string(),
+                        command.to_string(),
+                    ],
+                    None,
+                    Vec::new(),
+                )
             };
 
-        if windows_session::is_service_process()
-            && windows_session::resolve_active_desktop_user_session_id().is_some()
-        {
             let cwd_buf = cwd.map(Path::to_path_buf);
             let extra_refs: Vec<(&str, &str)> = extra_env_owned
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let spawned = windows_session::spawn_piped_in_active_user_session(
-                &exe_path,
-                &cmd_line,
-                cwd_buf.as_deref(),
-                true,
-                false,
-                &extra_refs,
-            );
+            let connect_rem = remaining_until(deadline);
+            let spawned = tokio::select! {
+                _ = wait_cancel_changed(&mut cancel_rx) => {
+                    return ComputerUseResultPayload::failure("authority_revoked", false);
+                }
+                res = windows_session::spawn_piped_in_active_user_session(
+                    &exe_path,
+                    &cmd_args,
+                    raw_suffix.as_deref(),
+                    cwd_buf.as_deref(),
+                    true,
+                    false,
+                    &extra_refs,
+                    connect_rem,
+                ) => res,
+            };
             match spawned {
                 Ok(proc_info) => {
-                    let proc_handle = Arc::new(proc_info.process);
-                    let stdout_file = proc_info.stdout;
-                    let stderr_file = proc_info.stderr;
-                    let out_task = tokio::task::spawn_blocking(move || {
-                        read_bounded_std_file(stdout_file, SHELL_SESSION1_OUTPUT_MAX_BYTES)
-                    });
-                    let err_task = tokio::task::spawn_blocking(move || {
-                        read_bounded_std_file(stderr_file, SHELL_SESSION1_OUTPUT_MAX_BYTES)
-                    });
-                    let wait_handle = Arc::clone(&proc_handle);
-                    let mut wait_task =
-                        tokio::task::spawn_blocking(move || wait_handle.wait_exit());
+                    let out_task = AbortJoinOnDrop(Some(tokio::spawn(read_bounded_async_pipe(
+                        proc_info.stdout,
+                        SHELL_SESSION1_OUTPUT_MAX_BYTES,
+                    ))));
+                    let err_task = AbortJoinOnDrop(Some(tokio::spawn(read_bounded_async_pipe(
+                        proc_info.stderr,
+                        SHELL_SESSION1_OUTPUT_MAX_BYTES,
+                    ))));
+                    let mut ctl_reader = AsyncBufReader::new(proc_info.ctl);
+                    let mut ctl_line = String::new();
 
                     let mut timed_out = false;
                     let mut cancelled = false;
                     let exit_code = tokio::select! {
-                        res = &mut wait_task => res.ok().flatten(),
-                        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
-                            timed_out = true;
-                            proc_handle.terminate();
-                            let _ = wait_task.await;
-                            None
+                        res = tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            ctl_reader.read_line(&mut ctl_line),
+                        ) => {
+                            match res {
+                                Ok(Ok(n)) if n > 0 => {
+                                    serde_json::from_str::<Value>(ctl_line.trim())
+                                        .ok()
+                                        .and_then(|v| v.get("exitCode").and_then(|c| c.as_i64()))
+                                        .map(|c| c as i32)
+                                }
+                                Ok(_) => None,
+                                Err(_) => {
+                                    timed_out = true;
+                                    None
+                                }
+                            }
                         }
                         _ = wait_cancel_changed(&mut cancel_rx) => {
                             cancelled = true;
-                            proc_handle.terminate();
-                            let _ = wait_task.await;
                             None
                         }
                     };
-                    let (out_bytes, out_trunc) = out_task.await.unwrap_or_default();
-                    let (err_bytes, err_trunc) = err_task.await.unwrap_or_default();
+                    if timed_out || cancelled {
+                        drop(ctl_reader);
+                        proc_info.process.terminate();
+                    }
+                    let drain_budget = if timed_out || cancelled {
+                        Duration::from_millis(250)
+                    } else {
+                        remaining_until(deadline).min(Duration::from_millis(500))
+                    };
+                    let (out_bytes, out_trunc) = out_task.finish_bounded(drain_budget).await;
+                    let (err_bytes, err_trunc) = err_task.finish_bounded(drain_budget).await;
                     let truncated = out_trunc || err_trunc;
                     let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
                     let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
@@ -1077,7 +1515,8 @@ async fn execute_shell_in_active_desktop(
                     return format_shell_result(exit_code, stdout, stderr, timed_out, truncated, err_str);
                 }
                 Err(err) => {
-                    return format_shell_result(None, String::new(), String::new(), false, false, Some(&err));
+                    let is_to = err.contains("timeout");
+                    return format_shell_result(None, String::new(), String::new(), is_to, false, Some(&err));
                 }
             }
         }
@@ -1105,7 +1544,7 @@ async fn execute_shell_in_active_desktop(
             cmd.current_dir(dir);
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
-        return spawn_and_collect_tokio_shell(cmd, timeout_ms, cancel_rx).await;
+        return spawn_and_collect_tokio_shell(cmd, deadline, cancel_rx).await;
     }
 
     #[cfg(not(windows))]
@@ -1113,43 +1552,54 @@ async fn execute_shell_in_active_desktop(
         let shell_bin = if shell == Some("bash") { "bash" } else { "sh" };
         #[cfg(target_os = "macos")]
         let cmd = {
-            if let Some(aqua) = resolve_macos_root_aqua_user().await {
-                use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-                let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-                c.args([
-                    "asuser",
-                    &aqua.uid.to_string(),
-                    MACOS_SUDO_PATH,
-                    "-n",
-                    "-u",
-                    &aqua.name,
-                    MACOS_ENV_PATH,
-                    &format!("HOME={}", aqua.home),
-                    &format!("TMPDIR={}", aqua.temp_dir),
-                    "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                    shell_bin,
-                    "-lc",
-                    command,
-                ]);
-                if let Some(dir) = cwd {
-                    c.current_dir(dir);
+            use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
+            match resolve_macos_execution_identity().await {
+                Ok(MacosExecutionIdentity::RootAqua(aqua)) => {
+                    let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
+                    c.args([
+                        "asuser",
+                        &aqua.uid.to_string(),
+                        MACOS_SUDO_PATH,
+                        "-n",
+                        "-u",
+                        &aqua.name,
+                        MACOS_ENV_PATH,
+                        &format!("HOME={}", aqua.home),
+                        &format!("TMPDIR={}", aqua.temp_dir),
+                        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                        shell_bin,
+                        "-lc",
+                        command,
+                    ]);
+                    if let Some(dir) = cwd {
+                        c.current_dir(dir);
+                    }
+                    apply_unix_pgid_and_drop(&mut c, None);
+                    c
                 }
-                apply_unix_pgid_and_drop(&mut c, None);
-                c
-            } else {
-                let mut c = tokio::process::Command::new(shell_bin);
-                c.args(["-lc", command]);
-                if let Some(dir) = cwd {
-                    c.current_dir(dir);
+                Ok(MacosExecutionIdentity::NonRootCurrentUser) => {
+                    let mut c = tokio::process::Command::new(shell_bin);
+                    c.args(["-lc", command]);
+                    if let Some(dir) = cwd {
+                        c.current_dir(dir);
+                    }
+                    apply_unix_pgid_and_drop(&mut c, None);
+                    c
                 }
-                apply_unix_pgid_and_drop(&mut c, None);
-                c
+                Err(code) => {
+                    return format_shell_result(None, String::new(), String::new(), false, false, Some(code));
+                }
             }
         };
 
         #[cfg(target_os = "linux")]
         let cmd = {
-            let ctx = resolve_linux_desktop_context().await;
+            let ctx = match resolve_linux_desktop_context(false, false, bound_user).await {
+                Ok(c) => c,
+                Err(code) => {
+                    return format_shell_result(None, String::new(), String::new(), false, false, Some(code));
+                }
+            };
             let mut c = tokio::process::Command::new(shell_bin);
             c.args(["-lc", command]);
             c.env_clear();
@@ -1179,13 +1629,13 @@ async fn execute_shell_in_active_desktop(
             c
         };
 
-        spawn_and_collect_tokio_shell(cmd, timeout_ms, cancel_rx).await
+        spawn_and_collect_tokio_shell(cmd, deadline, cancel_rx).await
     }
 }
 
 async fn spawn_and_collect_tokio_shell(
     mut cmd: tokio::process::Command,
-    timeout_ms: u64,
+    deadline: Instant,
     mut cancel_rx: watch::Receiver<u64>,
 ) -> ComputerUseResultPayload {
     cmd.stdin(Stdio::null())
@@ -1204,50 +1654,60 @@ async fn spawn_and_collect_tokio_shell(
             );
         }
     };
-    #[cfg(unix)]
-    let pid = child.id().unwrap_or(0);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
+    let mut guard = ChildProcessCleanupGuard::new(child);
+
+    let out_task = AbortJoinOnDrop(Some(tokio::spawn(async move {
         match stdout_pipe {
             Some(p) => read_bounded_async_pipe(p, SHELL_SESSION1_OUTPUT_MAX_BYTES).await,
             None => (Vec::new(), false),
         }
-    });
-    let err_task = tokio::spawn(async move {
+    })));
+    let err_task = AbortJoinOnDrop(Some(tokio::spawn(async move {
         match stderr_pipe {
             Some(p) => read_bounded_async_pipe(p, SHELL_SESSION1_OUTPUT_MAX_BYTES).await,
             None => (Vec::new(), false),
         }
-    });
+    })));
 
     let mut timed_out = false;
     let mut cancelled = false;
-    let status = tokio::select! {
-        res = child.wait() => res.ok(),
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
-            timed_out = true;
-            #[cfg(unix)]
-            kill_unix_process_group(pid);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            None
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            guard.child.as_mut().unwrap().wait(),
+        ) => {
+            match res {
+                Ok(r) => r.ok(),
+                Err(_) => {
+                    timed_out = true;
+                    None
+                }
+            }
         }
         _ = wait_cancel_changed(&mut cancel_rx) => {
             cancelled = true;
-            #[cfg(unix)]
-            kill_unix_process_group(pid);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
             None
         }
     };
-    let (out_bytes, out_trunc) = out_task.await.unwrap_or_default();
-    let (err_bytes, err_trunc) = err_task.await.unwrap_or_default();
+    if timed_out || cancelled {
+        guard.kill_tree_now();
+        if let Some(ref mut c) = guard.child {
+            let _ = tokio::time::timeout(Duration::from_millis(200), c.wait()).await;
+        }
+    }
+    let drain_budget = if timed_out || cancelled {
+        Duration::from_millis(200)
+    } else {
+        remaining_until(deadline).min(Duration::from_millis(500))
+    };
+    let (out_bytes, out_trunc) = out_task.finish_bounded(drain_budget).await;
+    let (err_bytes, err_trunc) = err_task.finish_bounded(drain_budget).await;
     let truncated = out_trunc || err_trunc;
     let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
-    let exit_code = status.and_then(|s| s.code());
+    let exit_code = wait_res.and_then(|s| s.code());
     let err_str = if cancelled {
         Some("authority_revoked")
     } else if timed_out {
@@ -1258,6 +1718,39 @@ async fn spawn_and_collect_tokio_shell(
     format_shell_result(exit_code, stdout, stderr, timed_out, truncated, err_str)
 }
 
+fn truncate_str_to_json_budget(s: &str, max_json_bytes: usize) -> (String, bool) {
+    let full_len = serde_json::to_string(s)
+        .map(|j| j.len())
+        .unwrap_or(usize::MAX);
+    if full_len <= max_json_bytes {
+        return (s.to_string(), false);
+    }
+    if max_json_bytes < 2 {
+        return (String::new(), !s.is_empty());
+    }
+    let mut lo = 0usize;
+    let mut hi = s.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut boundary = mid;
+        while boundary > lo && !s.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        if boundary == lo {
+            break;
+        }
+        let encoded_len = serde_json::to_string(&s[..boundary])
+            .map(|j| j.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len <= max_json_bytes {
+            lo = boundary;
+        } else {
+            hi = boundary - 1;
+        }
+    }
+    (s[..lo].to_string(), true)
+}
+
 fn format_shell_result(
     exit_code: Option<i32>,
     stdout: String,
@@ -1266,19 +1759,56 @@ fn format_shell_result(
     truncated: bool,
     error: Option<&str>,
 ) -> ComputerUseResultPayload {
+    // Measure metadata skeleton size assuming `truncated: true` (+1 byte vs `false`) so
+    // the re-serialized payload is guaranteed to fit within `COMPUTER_USE_MAX_TEXT_BYTES`.
+    let mut skeleton = json!({
+        "exitCode": exit_code,
+        "stdout": "",
+        "stderr": "",
+        "timedOut": timed_out,
+        "truncated": true,
+    });
+    if let Some(err) = error {
+        skeleton["error"] = json!(err);
+    }
+    let skeleton_bytes = skeleton.to_string().len();
+    let stream_budget = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(skeleton_bytes);
+    let out_raw_len = serde_json::to_string(&stdout)
+        .map(|j| j.len().saturating_sub(2))
+        .unwrap_or(usize::MAX);
+    let err_raw_len = serde_json::to_string(&stderr)
+        .map(|j| j.len().saturating_sub(2))
+        .unwrap_or(usize::MAX);
+
+    let (out_cap, err_cap) = if out_raw_len.saturating_add(err_raw_len) <= stream_budget {
+        (out_raw_len + 2, err_raw_len + 2)
+    } else {
+        let half = stream_budget / 2;
+        if out_raw_len <= half {
+            (out_raw_len + 2, stream_budget.saturating_sub(out_raw_len) + 2)
+        } else if err_raw_len <= half {
+            (stream_budget.saturating_sub(err_raw_len) + 2, err_raw_len + 2)
+        } else {
+            (half + 2, stream_budget.saturating_sub(half) + 2)
+        }
+    };
+
+    let (stdout_fit, out_json_trunc) = truncate_str_to_json_budget(&stdout, out_cap);
+    let (stderr_fit, err_json_trunc) = truncate_str_to_json_budget(&stderr, err_cap);
+    let any_trunc = truncated || out_json_trunc || err_json_trunc;
+
     let mut payload = json!({
         "exitCode": exit_code,
-        "stdout": stdout,
-        "stderr": stderr,
+        "stdout": stdout_fit,
+        "stderr": stderr_fit,
         "timedOut": timed_out,
-        "truncated": truncated,
+        "truncated": any_trunc,
     });
     if let Some(err) = error {
         payload["error"] = json!(err);
     }
+    let text = payload.to_string();
     let ok = error.is_none() && !timed_out;
-    let (text, text_trunc) = truncate_utf8_bytes(&payload.to_string(), COMPUTER_USE_MAX_TEXT_BYTES);
-    let any_trunc = truncated || text_trunc;
     if ok {
         ComputerUseResultPayload::success(vec![json!({ "type": "text", "text": text })], any_trunc)
     } else {
@@ -1493,7 +2023,7 @@ enum SpawnedBrowserHandle {
     #[cfg(windows)]
     TokioChild(tokio::process::Child),
     #[cfg(windows)]
-    ActiveUser(crate::remote_desktop::windows_session::OwnedHandle),
+    ActiveUser(crate::remote_desktop::windows_session::ActiveUserProcessGuard),
 }
 
 impl SpawnedBrowserHandle {
@@ -1518,9 +2048,21 @@ impl SpawnedBrowserHandle {
     }
 }
 
+impl Drop for SpawnedBrowserHandle {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 struct CdpClient {
     cmd_tx: mpsc::UnboundedSender<CdpCommand>,
     reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl CdpClient {
+    fn is_alive(&self) -> bool {
+        !self.reader_task.is_finished() && !self.cmd_tx.is_closed()
+    }
 }
 
 enum CdpCommand {
@@ -1663,19 +2205,46 @@ struct BrowserController {
     user_data_dir: Option<PathBuf>,
     client: Option<CdpClient>,
     cdp_http_endpoint: Option<String>,
+    created_target_id: Option<String>,
 }
 
 impl BrowserController {
     async fn close(&mut self) {
+        let owned_browser = self.child.is_some();
+        let created_target = self.created_target_id.take();
+        let http_base = self.cdp_http_endpoint.take();
         if let Some(client) = self.client.take() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(800),
-                client.call("Browser.close", json!({}), Duration::from_millis(800)),
-            )
-            .await;
+            if owned_browser {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    client.call("Browser.close", json!({}), Duration::from_millis(800)),
+                )
+                .await;
+            } else if let Some(ref target_id) = created_target {
+                let closed_via_cdp = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    client.call(
+                        "Target.closeTarget",
+                        json!({ "targetId": target_id }),
+                        Duration::from_millis(500),
+                    ),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !closed_via_cdp {
+                    if let Some(ref base) = http_base {
+                        if let Ok(http) = reqwest::Client::builder().no_proxy().build() {
+                            let _ = http
+                                .get(format!("{base}/json/close/{target_id}"))
+                                .timeout(Duration::from_millis(500))
+                                .send()
+                                .await;
+                        }
+                    }
+                }
+            }
             client.close();
         }
-        self.cdp_http_endpoint = None;
         if let Some(mut handle) = self.child.take() {
             handle.kill();
         }
@@ -1688,11 +2257,35 @@ impl BrowserController {
         &mut self,
         tool: &str,
         args: &Map<String, Value>,
-        timeout_ms: u64,
+        deadline: Instant,
+        bound_user: Option<&str>,
         mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let fut = self.run_inner(tool, args, deadline);
+        if tool == "browser_snapshot" {
+            let live = self.client.as_ref().is_some_and(CdpClient::is_alive);
+            if !live {
+                self.client = None;
+                return ComputerUseResultPayload::failure("browser_session_not_open", false);
+            }
+            let snap_fut = self.snapshot(args, deadline);
+            return tokio::select! {
+                res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), snap_fut) => {
+                    match res {
+                        Ok(Ok(payload)) => payload,
+                        Ok(Err(err)) => {
+                            let timed_out = err.contains("timeout");
+                            ComputerUseResultPayload::failure(err, timed_out)
+                        }
+                        Err(_) => ComputerUseResultPayload::failure("browser_timeout", true),
+                    }
+                }
+                _ = wait_cancel_changed(&mut cancel_rx) => {
+                    ComputerUseResultPayload::failure("authority_revoked", false)
+                }
+            };
+        }
+
+        let fut = self.run_inner(tool, args, deadline, bound_user);
         tokio::select! {
             res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut) => {
                 match res {
@@ -1718,9 +2311,13 @@ impl BrowserController {
         tool: &str,
         args: &Map<String, Value>,
         deadline: Instant,
+        bound_user: Option<&str>,
     ) -> Result<ComputerUseResultPayload, (String, bool)> {
+        if self.client.as_ref().is_some_and(|c| !c.is_alive()) {
+            self.close().await;
+        }
         if self.client.is_none() {
-            self.start_or_attach(args, deadline)
+            self.start_or_attach(args, deadline, bound_user)
                 .await
                 .map_err(|e| {
                     let timed_out = e.contains("timeout");
@@ -1824,6 +2421,7 @@ impl BrowserController {
         &mut self,
         args: &Map<String, Value>,
         deadline: Instant,
+        bound_user: Option<&str>,
     ) -> Result<(), String> {
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -1852,14 +2450,15 @@ impl BrowserController {
                 .unwrap_or_default();
             let needs_page_target =
                 matches!(scheme, "http" | "https") || parsed.path().contains("/devtools/browser/");
-            let ws_url = if needs_page_target {
+            let (ws_url, created_target_id) = if needs_page_target {
                 let target_url = optional_nonempty_str(args, "url").unwrap_or("about:blank");
-                new_page_target(&http, &base, target_url).await?
+                new_page_target(&http, &base, target_url, deadline).await?
             } else {
-                cdp_endpoint.to_string()
+                (cdp_endpoint.to_string(), None)
             };
             let client = connect_and_configure_page(&ws_url, args, &version_ua, deadline).await?;
             self.cdp_http_endpoint = Some(base);
+            self.created_target_id = created_target_id;
             self.client = Some(client);
             return Ok(());
         }
@@ -1869,7 +2468,7 @@ impl BrowserController {
         std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
         let port = reserve_free_port().map_err(ToString::to_string)?;
 
-        let spawned = match spawn_browser_process(&browser_exe, &temp_dir, args, port).await {
+        let spawned = match spawn_browser_process(&browser_exe, &temp_dir, args, bound_user, port).await {
             Ok(h) => h,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1883,15 +2482,17 @@ impl BrowserController {
         let setup_res = async {
             let version_ua = wait_for_cdp(&http, &base, deadline).await?;
             let target_url = optional_nonempty_str(args, "url").unwrap_or("about:blank");
-            let ws_url = new_page_target(&http, &base, target_url).await?;
+            let (ws_url, created_target_id) =
+                new_page_target(&http, &base, target_url, deadline).await?;
             let client = connect_and_configure_page(&ws_url, args, &version_ua, deadline).await?;
-            Ok::<CdpClient, String>(client)
+            Ok::<(CdpClient, Option<String>), String>((client, created_target_id))
         }
         .await;
 
         match setup_res {
-            Ok(client) => {
+            Ok((client, created_target_id)) => {
                 self.cdp_http_endpoint = Some(base);
+                self.created_target_id = created_target_id;
                 self.client = Some(client);
                 Ok(())
             }
@@ -2041,34 +2642,65 @@ async fn wait_for_cdp(
     Err("browser_debug_port_unavailable".to_string())
 }
 
-async fn new_page_target(http: &reqwest::Client, base: &str, page_url: &str) -> Result<String, String> {
+async fn new_page_target(
+    http: &reqwest::Client,
+    base: &str,
+    page_url: &str,
+    deadline: Instant,
+) -> Result<(String, Option<String>), String> {
     let encoded: String = url::form_urlencoded::byte_serialize(page_url.as_bytes()).collect();
     let endpoint = format!("{base}/json/new?{encoded}");
+    let req_timeout = remaining_until(deadline).min(Duration::from_secs(10));
+    if req_timeout.is_zero() {
+        return Err("browser_timeout".to_string());
+    }
     let mut resp = http
         .put(&endpoint)
-        .timeout(Duration::from_secs(10))
+        .timeout(req_timeout)
         .send()
         .await
-        .map_err(|e| format!("browser_target_failed:{e}"))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                "browser_timeout".to_string()
+            } else {
+                format!("browser_target_failed:{e}")
+            }
+        })?;
     if resp.status().as_u16() == 405 {
+        let req_timeout2 = remaining_until(deadline).min(Duration::from_secs(10));
+        if req_timeout2.is_zero() {
+            return Err("browser_timeout".to_string());
+        }
         resp = http
             .get(&endpoint)
-            .timeout(Duration::from_secs(10))
+            .timeout(req_timeout2)
             .send()
             .await
-            .map_err(|e| format!("browser_target_failed:{e}"))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "browser_timeout".to_string()
+                } else {
+                    format!("browser_target_failed:{e}")
+                }
+            })?;
     }
     if !resp.status().is_success() {
         return Err(format!("browser_target_failed:{}", resp.status().as_u16()));
     }
-    let val = resp
-        .json::<Value>()
+    let val = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), resp.json::<Value>())
         .await
+        .map_err(|_| "browser_timeout".to_string())?
         .map_err(|_| "browser_target_missing_ws".to_string())?;
-    val.get("webSocketDebuggerUrl")
+    let ws = val
+        .get("webSocketDebuggerUrl")
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
-        .ok_or_else(|| "browser_target_missing_ws".to_string())
+        .ok_or_else(|| "browser_target_missing_ws".to_string())?;
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    Ok((ws, id))
 }
 
 async fn connect_and_configure_page(
@@ -2303,11 +2935,17 @@ async fn spawn_browser_process(
     browser_exe: &Path,
     user_data_dir: &Path,
     args: &Map<String, Value>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
     port: u16,
 ) -> Result<SpawnedBrowserHandle, String> {
     #[cfg(target_os = "linux")]
     {
-        let ctx = resolve_linux_desktop_context().await;
+        let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
+        let require_gui = explicit_headless == Some(false);
+        let allow_unprivileged = explicit_headless != Some(false);
+        let ctx = resolve_linux_desktop_context(require_gui, allow_unprivileged, bound_user)
+            .await
+            .map_err(ToString::to_string)?;
         if let Some(ref u) = ctx.user {
             chown_unix_path(user_data_dir, u.uid, u.gid);
         }
@@ -2338,32 +2976,35 @@ async fn spawn_browser_process(
     #[cfg(target_os = "macos")]
     {
         let launch_args = build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
-        if let Some(aqua) = resolve_macos_root_aqua_user().await {
-            use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-            chown_unix_path(user_data_dir, aqua.uid, aqua.gid);
-            let mut cmd = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-            cmd.args([
-                "asuser",
-                &aqua.uid.to_string(),
-                MACOS_SUDO_PATH,
-                "-n",
-                "-u",
-                &aqua.name,
-                MACOS_ENV_PATH,
-                &format!("HOME={}", aqua.home),
-                &format!("TMPDIR={}", aqua.temp_dir),
-                &browser_exe.to_string_lossy(),
-            ]);
-            cmd.args(&launch_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_unix_pgid_and_drop(&mut cmd, None);
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("browser_spawn_failed:{e}"))?;
-            let pid = child.id().unwrap_or(0);
-            return Ok(SpawnedBrowserHandle::TokioChild { child, pid });
+        match resolve_macos_execution_identity().await.map_err(ToString::to_string)? {
+            MacosExecutionIdentity::RootAqua(aqua) => {
+                use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
+                chown_unix_path(user_data_dir, aqua.uid, aqua.gid);
+                let mut cmd = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
+                cmd.args([
+                    "asuser",
+                    &aqua.uid.to_string(),
+                    MACOS_SUDO_PATH,
+                    "-n",
+                    "-u",
+                    &aqua.name,
+                    MACOS_ENV_PATH,
+                    &format!("HOME={}", aqua.home),
+                    &format!("TMPDIR={}", aqua.temp_dir),
+                    &browser_exe.to_string_lossy(),
+                ]);
+                cmd.args(&launch_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                apply_unix_pgid_and_drop(&mut cmd, None);
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("browser_spawn_failed:{e}"))?;
+                let pid = child.id().unwrap_or(0);
+                return Ok(SpawnedBrowserHandle::TokioChild { child, pid });
+            }
+            MacosExecutionIdentity::NonRootCurrentUser => {}
         }
         let mut cmd = tokio::process::Command::new(browser_exe);
         cmd.args(&launch_args)
@@ -2385,33 +3026,17 @@ async fn spawn_browser_process(
 
         let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
         if windows_session::is_service_process() {
-            if let Ok(sid) = windows_session::active_desktop_user_sid() {
-                let _ = windows_session::grant_path_access_to_user_sid(user_data_dir, &sid);
-                let launch_args =
-                    build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
-                let hidden = explicit_headless == Some(true);
-                let cmd_line = windows_session::build_windows_command_line(browser_exe, &launch_args);
-                let (proc_handle, _) =
-                    windows_session::spawn_in_active_user_session(browser_exe, &cmd_line, hidden)?;
-                return Ok(SpawnedBrowserHandle::ActiveUser(proc_handle));
-            }
-            if explicit_headless == Some(false) {
-                return Err("no_active_windows_user_session".to_string());
-            }
-            let mut forced_args = args.clone();
-            forced_args.insert("headless".to_string(), json!(true));
+            // Never launch Chrome as LocalSystem / Session 0 service identity when no active
+            // interactive user session exists: fail closed cleanly instead.
+            let sid = windows_session::active_desktop_user_sid()?;
+            let _ = windows_session::grant_path_access_to_user_sid(user_data_dir, &sid);
             let launch_args =
-                build_browser_launch_args_for_display(user_data_dir, &forced_args, false, false, port);
-            let mut cmd = tokio::process::Command::new(browser_exe);
-            cmd.args(&launch_args)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("browser_spawn_failed:{e}"))?;
-            return Ok(SpawnedBrowserHandle::TokioChild(child));
+                build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
+            let hidden = explicit_headless == Some(true);
+            let cmd_line = windows_session::build_windows_command_line(browser_exe, &launch_args);
+            let (proc_handle, _) =
+                windows_session::spawn_in_active_user_session(browser_exe, &cmd_line, hidden)?;
+            return Ok(SpawnedBrowserHandle::ActiveUser(proc_handle));
         }
 
         let launch_args =
@@ -2426,12 +3051,12 @@ async fn spawn_browser_process(
         let child = cmd
             .spawn()
             .map_err(|e| format!("browser_spawn_failed:{e}"))?;
-        return Ok(SpawnedBrowserHandle::TokioChild(child));
+        Ok(SpawnedBrowserHandle::TokioChild(child))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (browser_exe, user_data_dir, args, port);
+        let _ = (browser_exe, user_data_dir, args, bound_user, port);
         Err("unsupported_platform".to_string())
     }
 }
@@ -2995,6 +3620,78 @@ pub async fn ensure_computer_use_helper_installed(
     }
 }
 
+pub fn select_open_computer_use_binary_with<FExists, FVerify>(
+    candidates: &[PathBuf],
+    require_release_signature: bool,
+    explicit_override: Option<&str>,
+    path_binary: Option<PathBuf>,
+    is_file: FExists,
+    verify_signature: FVerify,
+) -> Result<PathBuf, &'static str>
+where
+    FExists: Fn(&Path) -> bool,
+    FVerify: Fn(&Path) -> Result<PathBuf, &'static str>,
+{
+    if require_release_signature {
+        // Production macOS and signed Windows builds never fall back to PATH or
+        // unsigned helpers. Every concrete candidate (including explicit overrides)
+        // must be an absolute path passing signature verification.
+        for candidate in candidates {
+            if !candidate.is_absolute() || !is_file(candidate) {
+                continue;
+            }
+            if let Ok(verified) = verify_signature(candidate) {
+                return Ok(verified);
+            }
+        }
+        return Err("open_computer_use_helper_unavailable");
+    }
+
+    if let Some(exp) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(exp);
+        if is_file(&p) {
+            return Ok(p);
+        }
+        return Err("open_computer_use_helper_unavailable");
+    }
+
+    for candidate in candidates {
+        if is_file(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    if let Some(found) = path_binary {
+        return Ok(found);
+    }
+    Err("open_computer_use_helper_unavailable")
+}
+
+fn verify_open_computer_use_binary_for_launch(binary: &Path) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let rel = current_darwin_release();
+        return verify_macos_candidate(binary, rel.as_deref())
+            .map(|_| ())
+            .ok_or("signed_macos_open_computer_use_helper_authenticity_failed");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pin) = crate::remote_desktop::artifact::compiled_windows_signer_pin() {
+            if !binary.is_absolute()
+                || crate::upgrade::verify_windows_authenticode_trust(binary, pin).is_err()
+            {
+                return Err("signed_open_computer_use_helper_authenticity_failed");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = binary;
+        Ok(())
+    }
+}
+
 fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf, &'static str> {
     let explicit = std::env::var("IMCODES_COMPUTER_USE_EXE")
         .ok()
@@ -3011,38 +3708,26 @@ fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf,
     #[cfg(target_os = "macos")]
     {
         let rel = current_darwin_release();
-        if let Some(exp) = explicit {
-            let p = PathBuf::from(exp);
-            if is_executable_file(&p) {
-                return Ok(p);
-            }
-            return Err("open_computer_use_helper_unavailable");
-        }
         let candidates = macos_open_computer_use_candidates(
             exe_dir.as_deref(),
             helper_dir.as_deref(),
-            None,
+            explicit.as_deref(),
         );
-        for candidate in candidates {
-            if let Some(verified) = verify_macos_candidate(&candidate, rel.as_deref()) {
-                return Ok(verified);
-            }
-        }
-        if let Some(found) = find_in_path("open-computer-use") {
-            return Ok(found);
-        }
-        return Err("open_computer_use_helper_unavailable");
+        return select_open_computer_use_binary_with(
+            &candidates,
+            true,
+            explicit.as_deref(),
+            None,
+            is_executable_file,
+            |cand| {
+                verify_macos_candidate(cand, rel.as_deref())
+                    .ok_or("open_computer_use_helper_unavailable")
+            },
+        );
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        if let Some(exp) = explicit {
-            let p = PathBuf::from(exp);
-            if is_executable_file(&p) {
-                return Ok(p);
-            }
-            return Err("open_computer_use_helper_unavailable");
-        }
         let binary = if cfg!(windows) {
             "open-computer-use.exe"
         } else {
@@ -3056,6 +3741,9 @@ fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf,
             _ => "unknown",
         };
         let mut candidates = Vec::new();
+        if let Some(ref exp) = explicit {
+            candidates.push(PathBuf::from(exp));
+        }
         if let Some(ref hdir) = helper_dir {
             candidates.push(Path::new(hdir).join(binary));
             candidates.push(Path::new(hdir).join(arch_key).join(binary));
@@ -3085,22 +3773,37 @@ fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf,
         {
             candidates.push(PathBuf::from(format!(r"{WINDOWS_DEFAULT_OCU_DIR}\open-computer-use.exe")));
         }
-        for c in candidates {
-            if is_executable_file(&c) {
-                return Ok(c);
-            }
-        }
-        if let Some(found) = find_in_path(binary) {
-            return Ok(found);
-        }
-        Err("open_computer_use_helper_unavailable")
+
+        #[cfg(windows)]
+        let pin = crate::remote_desktop::artifact::compiled_windows_signer_pin();
+        #[cfg(not(windows))]
+        let pin: Option<&'static str> = None;
+
+        select_open_computer_use_binary_with(
+            &candidates,
+            pin.is_some(),
+            explicit.as_deref(),
+            if pin.is_some() { None } else { find_in_path(binary) },
+            is_executable_file,
+            |cand| {
+                #[cfg(windows)]
+                {
+                    if let Some(p) = pin {
+                        crate::upgrade::verify_windows_authenticode_trust(cand, p)
+                            .map_err(|_| "open_computer_use_helper_unavailable")?;
+                        return Ok(cand.to_path_buf());
+                    }
+                }
+                Ok(cand.to_path_buf())
+            },
+        )
     }
 }
 
 enum OcuStdin {
     Tokio(tokio::process::ChildStdin),
     #[cfg(windows)]
-    Blocking(std::sync::Arc<std::sync::Mutex<std::fs::File>>),
+    ActiveUserPipe(tokio::net::windows::named_pipe::NamedPipeServer),
 }
 
 enum OcuProcessHandle {
@@ -3112,7 +3815,10 @@ enum OcuProcessHandle {
     #[cfg(windows)]
     TokioChild(tokio::process::Child),
     #[cfg(windows)]
-    ActiveUser(crate::remote_desktop::windows_session::OwnedHandle),
+    ActiveUser {
+        process: crate::remote_desktop::windows_session::ActiveUserProcessGuard,
+        ctl: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    },
 }
 
 impl OcuProcessHandle {
@@ -3123,7 +3829,7 @@ impl OcuProcessHandle {
             #[cfg(windows)]
             Self::TokioChild(child) => matches!(child.try_wait(), Ok(None)),
             #[cfg(windows)]
-            Self::ActiveUser(h) => h.try_wait_exit().is_none(),
+            Self::ActiveUser { process, .. } => process.try_wait_exit().is_none(),
         }
     }
 
@@ -3141,15 +3847,23 @@ impl OcuProcessHandle {
                 let _ = child.try_wait();
             }
             #[cfg(windows)]
-            Self::ActiveUser(h) => {
-                h.terminate();
+            Self::ActiveUser { process, ctl } => {
+                drop(ctl.take());
+                process.terminate();
             }
         }
     }
 }
 
+impl Drop for OcuProcessHandle {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 struct OcuMcpClient {
     binary: PathBuf,
+    owner_key: String,
     process: OcuProcessHandle,
     stdin: OcuStdin,
     line_rx: mpsc::UnboundedReceiver<String>,
@@ -3157,11 +3871,25 @@ struct OcuMcpClient {
     _reader_task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for OcuMcpClient {
+    fn drop(&mut self) {
+        self._reader_task.abort();
+        self.process.kill();
+    }
+}
+
 impl OcuMcpClient {
-    async fn start(binary: PathBuf) -> Result<Self, String> {
-        let mut client = Self::spawn(binary).await?;
-        let init_res = client
-            .request(
+    async fn start(
+        binary: PathBuf,
+        owner_key: String,
+        bound_user: Option<&str>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Self, String> {
+        let mut client = Self::spawn(binary, owner_key, bound_user, deadline, cancel_rx).await?;
+        let init_res = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+            res = client.request(
                 "initialize",
                 json!({
                     "protocolVersion": "2025-03-26",
@@ -3171,63 +3899,74 @@ impl OcuMcpClient {
                         "version": crate::config::DAEMON_VERSION
                     }
                 }),
-                Duration::from_secs(10),
-            )
-            .await;
+                deadline,
+            ) => res,
+        };
         if let Err(e) = init_res {
             client.close().await;
             return Err(e);
         }
         client
-            .notify(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .notify(
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                deadline,
+            )
             .await;
         Ok(client)
     }
 
-    async fn spawn(binary: PathBuf) -> Result<Self, String> {
+    async fn spawn(
+        binary: PathBuf,
+        owner_key: String,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Self, String> {
         #[cfg(windows)]
         {
             use crate::remote_desktop::windows_session;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
             if windows_session::is_service_process() {
-                let cmd_line = windows_session::build_windows_command_line(
-                    &binary,
-                    &["mcp".to_string()],
-                );
-                let spawned = windows_session::spawn_piped_in_active_user_session(
-                    &binary,
-                    &cmd_line,
-                    None,
-                    true,
-                    true,
-                    &[("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")],
-                )?;
+                let args = vec!["mcp".to_string()];
+                let connect_rem = remaining_until(deadline);
+                let spawned = tokio::select! {
+                    _ = wait_cancel_changed(cancel_rx) => {
+                        return Err("authority_revoked".to_string());
+                    }
+                    res = windows_session::spawn_piped_in_active_user_session(
+                        &binary,
+                        &args,
+                        None,
+                        None,
+                        true,
+                        true,
+                        &[("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")],
+                        connect_rem,
+                    ) => res?,
+                };
                 let (line_tx, line_rx) = mpsc::unbounded_channel();
-                let stdout_file = spawned.stdout;
-                let reader_task = tokio::task::spawn_blocking(move || {
-                    let mut br = BufReader::new(stdout_file);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match br.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let trimmed = line.trim().to_string();
-                                if !trimmed.is_empty() && line_tx.send(trimmed).is_err() {
-                                    break;
-                                }
-                            }
+                let stdout_pipe = spawned.stdout;
+                let reader_task = tokio::spawn(async move {
+                    let mut lines = AsyncBufReader::new(stdout_pipe).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() && line_tx.send(trimmed).is_err() {
+                            break;
                         }
                     }
                 });
-                let stdin_file = spawned
+                let stdin_pipe = spawned
                     .stdin
                     .ok_or_else(|| "open_computer_use_mcp_stdin_missing".to_string())?;
                 return Ok(Self {
                     binary,
-                    process: OcuProcessHandle::ActiveUser(spawned.process),
-                    stdin: OcuStdin::Blocking(Arc::new(std::sync::Mutex::new(stdin_file))),
+                    owner_key,
+                    process: OcuProcessHandle::ActiveUser {
+                        process: spawned.process,
+                        ctl: Some(spawned.ctl),
+                    },
+                    stdin: OcuStdin::ActiveUserPipe(stdin_pipe),
                     line_rx,
                     next_id: 1,
                     _reader_task: reader_task,
@@ -3264,6 +4003,7 @@ impl OcuMcpClient {
             });
             return Ok(Self {
                 binary,
+                owner_key,
                 process: OcuProcessHandle::TokioChild(child),
                 stdin: OcuStdin::Tokio(stdin),
                 line_rx,
@@ -3274,9 +4014,12 @@ impl OcuMcpClient {
 
         #[cfg(not(windows))]
         {
+            let _ = cancel_rx;
             #[cfg(target_os = "linux")]
             let mut cmd = {
-                let ctx = resolve_linux_desktop_context().await;
+                let ctx = resolve_linux_desktop_context(true, false, bound_user)
+                    .await
+                    .map_err(ToString::to_string)?;
                 let mut c = tokio::process::Command::new(&binary);
                 c.arg("mcp").env_clear();
                 for (k, v) in &ctx.env {
@@ -3293,41 +4036,46 @@ impl OcuMcpClient {
 
             #[cfg(target_os = "macos")]
             let mut cmd = {
-                if let Some(aqua) = resolve_macos_root_aqua_user().await {
-                    use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-                    let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-                    c.args([
-                        "asuser",
-                        &aqua.uid.to_string(),
-                        MACOS_SUDO_PATH,
-                        "-n",
-                        "-u",
-                        &aqua.name,
-                        MACOS_ENV_PATH,
-                        &format!("HOME={}", aqua.home),
-                        &format!("TMPDIR={}", aqua.temp_dir),
-                        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                        &binary.to_string_lossy(),
-                        "mcp",
-                    ]);
-                    apply_unix_pgid_and_drop(&mut c, None);
-                    c
-                } else {
-                    let mut c = tokio::process::Command::new(&binary);
-                    c.arg("mcp");
-                    apply_unix_pgid_and_drop(&mut c, None);
-                    c
+                use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
+                match resolve_macos_execution_identity().await.map_err(ToString::to_string)? {
+                    MacosExecutionIdentity::RootAqua(aqua) => {
+                        let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
+                        c.args([
+                            "asuser",
+                            &aqua.uid.to_string(),
+                            MACOS_SUDO_PATH,
+                            "-n",
+                            "-u",
+                            &aqua.name,
+                            MACOS_ENV_PATH,
+                            &format!("HOME={}", aqua.home),
+                            &format!("TMPDIR={}", aqua.temp_dir),
+                            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                            &binary.to_string_lossy(),
+                            "mcp",
+                        ]);
+                        apply_unix_pgid_and_drop(&mut c, None);
+                        c
+                    }
+                    MacosExecutionIdentity::NonRootCurrentUser => {
+                        let mut c = tokio::process::Command::new(&binary);
+                        c.arg("mcp");
+                        apply_unix_pgid_and_drop(&mut c, None);
+                        c
+                    }
                 }
             };
 
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let mut cmd = {
+                let _ = deadline;
                 let mut c = tokio::process::Command::new(&binary);
                 c.arg("mcp");
                 apply_unix_pgid_and_drop(&mut c, None);
                 c
             };
 
+            let _ = deadline;
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
@@ -3355,6 +4103,7 @@ impl OcuMcpClient {
             });
             Ok(Self {
                 binary,
+                owner_key,
                 process: OcuProcessHandle::TokioChild { child, pid },
                 stdin: OcuStdin::Tokio(stdin),
                 line_rx,
@@ -3364,41 +4113,44 @@ impl OcuMcpClient {
         }
     }
 
-    async fn write_line(&mut self, value: &Value) -> Result<(), String> {
+    async fn write_line(&mut self, value: &Value, deadline: Instant) -> Result<(), String> {
         let mut line = value.to_string();
         line.push('\n');
+        let write_deadline = tokio::time::Instant::from_std(deadline);
         match &mut self.stdin {
             OcuStdin::Tokio(s) => {
-                s.write_all(line.as_bytes())
-                    .await
-                    .map_err(|_| "open_computer_use_mcp_not_running".to_string())?;
-                let _ = s.flush().await;
+                tokio::time::timeout_at(write_deadline, async {
+                    s.write_all(line.as_bytes()).await?;
+                    s.flush().await
+                })
+                .await
+                .map_err(|_| "open_computer_use_mcp_timeout:write".to_string())?
+                .map_err(|_| "open_computer_use_mcp_not_running".to_string())?;
                 Ok(())
             }
             #[cfg(windows)]
-            OcuStdin::Blocking(file_arc) => {
-                let f = Arc::clone(file_arc);
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = f.lock().unwrap();
-                    guard.write_all(line.as_bytes())?;
-                    guard.flush()
+            OcuStdin::ActiveUserPipe(s) => {
+                tokio::time::timeout_at(write_deadline, async {
+                    s.write_all(line.as_bytes()).await?;
+                    s.flush().await
                 })
                 .await
-                .map_err(|_| "open_computer_use_mcp_not_running".to_string())?
-                .map_err(|_| "open_computer_use_mcp_not_running".to_string())
+                .map_err(|_| "open_computer_use_mcp_timeout:write".to_string())?
+                .map_err(|_| "open_computer_use_mcp_not_running".to_string())?;
+                Ok(())
             }
         }
     }
 
-    async fn notify(&mut self, value: Value) {
-        let _ = self.write_line(&value).await;
+    async fn notify(&mut self, value: Value, deadline: Instant) {
+        let _ = self.write_line(&value, deadline).await;
     }
 
     async fn request(
         &mut self,
         method: &str,
         params: Value,
-        timeout_dur: Duration,
+        deadline: Instant,
     ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -3408,11 +4160,11 @@ impl OcuMcpClient {
             "method": method,
             "params": params,
         });
-        self.write_line(&payload).await?;
+        self.write_line(&payload, deadline).await?;
 
-        let deadline = tokio::time::Instant::now() + timeout_dur;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
         loop {
-            let line = tokio::time::timeout_at(deadline, self.line_rx.recv())
+            let line = tokio::time::timeout_at(tokio_deadline, self.line_rx.recv())
                 .await
                 .map_err(|_| format!("open_computer_use_mcp_timeout:{method}"))?;
             let Some(line) = line else {
@@ -3609,6 +4361,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    static TEST_OCU_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn validates_computer_use_frames_and_rejects_bad_tool_args_and_timeouts() {
         // 1. Unknown tool with valid correlationId returns structured error metadata
@@ -3803,6 +4557,7 @@ mod tests {
         assert_eq!(to_reply["timedOut"], true);
 
         // 4. Missing open-computer-use helper fails fast with open_computer_use_helper_unavailable
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
         let prev_override = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
         std::env::set_var("IMCODES_COMPUTER_USE_EXE", "/nonexistent/open-computer-use-missing");
         mgr.dispatch(
@@ -4097,6 +4852,578 @@ mod tests {
         let digest = "a".repeat(64);
         write_sha256_marker(&marker, &digest.to_ascii_uppercase()).unwrap();
         assert_eq!(read_sha256_marker(&marker).as_deref(), Some(digest.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_error_frame_uses_valid_tool_placeholder_and_rejects_bad_resource_owner() {
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Unknown tool with valid correlationId must emit a valid COMPUTER_USE_TOOLS placeholder
+        // in `tool` while preserving `error == "invalid_tool"` so WsBridge does not drop it.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bad_tool_placeholder",
+                "tool": "drop_table",
+                "arguments": {},
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let bad_reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_reply["type"], COMPUTER_USE_RESULT_MSG);
+        assert_eq!(bad_reply["correlationId"], "corr_bad_tool_placeholder");
+        assert_eq!(bad_reply["ok"], false);
+        assert_eq!(bad_reply["error"], "invalid_tool");
+        assert!(
+            is_computer_use_tool(bad_reply["tool"].as_str().unwrap_or("")),
+            "result tool must belong to COMPUTER_USE_TOOLS: {bad_reply}"
+        );
+
+        // Invalid resourceOwner must be rejected per shared SessionResourceOwnerIdentity contract.
+        let bad_owner = json!({
+            "type": "computer.use",
+            "correlationId": "corr_bad_owner_01",
+            "tool": "list_apps",
+            "resourceOwner": { "kind": "browser", "id": "legacy" },
+        });
+        assert_eq!(
+            validate_computer_use_frame(&bad_owner).unwrap_err().2,
+            "invalid_resourceOwner"
+        );
+
+        // Valid 3-field resourceOwners produce distinct owner keys.
+        let o1 = validate_computer_use_frame(&json!({
+            "type": "computer.use",
+            "correlationId": "corr_owner_a_01",
+            "tool": "browser_open",
+            "resourceOwner": {
+                "sessionName": "deck_a",
+                "sessionInstanceId": "inst_1",
+                "runtimeEpoch": "epoch_1",
+            }
+        }))
+        .unwrap();
+        let o2 = validate_computer_use_frame(&json!({
+            "type": "computer.use",
+            "correlationId": "corr_owner_b_01",
+            "tool": "browser_open",
+            "resourceOwner": {
+                "sessionName": "deck_b",
+                "sessionInstanceId": "inst_1",
+                "runtimeEpoch": "epoch_1",
+            }
+        }))
+        .unwrap();
+        assert_ne!(o1.owner_key, o2.owner_key);
+    }
+
+    #[tokio::test]
+    async fn browser_snapshot_is_strictly_read_only_and_external_attach_close_never_closes_browser() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://127.0.0.1:{}/devtools/page/p_ext", addr.port());
+        let http_base = format!("http://127.0.0.1:{}", addr.port());
+        let browser_close_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_close_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let any_http_hit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bc_c = Arc::clone(&browser_close_called);
+        let tc_c = Arc::clone(&target_close_called);
+        let hits_c = Arc::clone(&any_http_hit);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ws_ep = ws_endpoint.clone();
+                let bc = Arc::clone(&bc_c);
+                let tc = Arc::clone(&tc_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = val["id"].as_u64().unwrap_or(0);
+                            let method = val["method"].as_str().unwrap_or("");
+                            if method == "Browser.close" {
+                                bc.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if method == "Target.closeTarget" {
+                                tc.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let result = match method {
+                                "Runtime.evaluate" => {
+                                    let expr = val["params"]["expression"].as_str().unwrap_or("");
+                                    if expr.contains("document.querySelectorAll") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": "https://owner-isolated.test/",
+                                                    "title": "Owner",
+                                                    "visibleText": "Hello",
+                                                    "elements": []
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({ "result": { "value": "Chrome/130.0.0.0" } })
+                                    }
+                                }
+                                "Page.navigate" => {
+                                    let resp = json!({ "id": id, "result": { "frameId": "f1" } });
+                                    let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                                    let ev = json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } });
+                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                                    continue;
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({ "id": id, "result": result });
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    let (status, body) = if req.contains("GET /json/version") {
+                        ("200 OK", json!({ "User-Agent": "Chrome/130.0.0.0" }))
+                    } else if req.contains("/json/new") {
+                        ("200 OK", json!({ "id": "p_ext", "webSocketDebuggerUrl": ws_ep }))
+                    } else {
+                        ("404 Not Found", json!({}))
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. browser_snapshot with no open session must NOT connect, attach, spawn, or navigate.
+        let owner_a = json!({
+            "sessionName": "s_a",
+            "sessionInstanceId": "i_a",
+            "runtimeEpoch": "e_a",
+        });
+        let owner_b = json!({
+            "sessionName": "s_b",
+            "sessionInstanceId": "i_b",
+            "runtimeEpoch": "e_b",
+        });
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_snap_no_open",
+                "tool": "browser_snapshot",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://evil.test/" },
+                "resourceOwner": owner_a,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let snap_miss = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_miss["ok"], false);
+        assert_eq!(snap_miss["error"], "browser_session_not_open");
+        assert_eq!(any_http_hit.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Open browser for owner A, confirm owner B is still isolated (snapshot fails!).
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_open_a",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://owner-isolated.test/" },
+                "resourceOwner": owner_a,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let open_a = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_a["ok"], true, "{open_a}");
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_snap_b_iso",
+                "tool": "browser_snapshot",
+                "arguments": {},
+                "resourceOwner": owner_b,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let snap_b = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_b["ok"], false);
+        assert_eq!(snap_b["error"], "browser_session_not_open");
+
+        // 3. Closing external attached browser must close ONLY created target and NEVER Browser.close.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_close_a_ext",
+                "tool": "browser_close",
+                "arguments": {},
+                "resourceOwner": owner_a,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let close_a = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close_a["ok"], true);
+        assert!(!browser_close_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(target_close_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn shell_json_budget_remains_valid_json_under_high_escape_density() {
+        let noisy_out = "\"\\\n\x01".repeat(25_000);
+        let noisy_err = "\"\\\t\x02".repeat(25_000);
+        let res = format_shell_result(Some(0), noisy_out, noisy_err, false, false, None);
+        assert!(res.ok);
+        assert!(res.truncated);
+        let text = res.content[0]["text"].as_str().unwrap();
+        assert!(text.len() <= COMPUTER_USE_MAX_TEXT_BYTES);
+        let parsed: Value = serde_json::from_str(text).expect("shell result must stay valid JSON");
+        assert_eq!(parsed["exitCode"], 0);
+        assert_eq!(parsed["timedOut"], false);
+        assert_eq!(parsed["truncated"], true);
+    }
+
+    #[test]
+    fn desktop_identity_resolution_never_falls_back_to_root_or_arbitrary_user() {
+        let nobody_prof = crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+            name: "nobody".to_string(),
+            uid: 65534,
+            gid: 65534,
+            home: "/nonexistent".to_string(),
+        };
+        let alice_prof = crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+            name: "alice".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home: "/home/alice".to_string(),
+        };
+
+        // 1. macOS root without Aqua session MUST fail closed, never return NonRootCurrentUser.
+        assert_eq!(
+            resolve_macos_execution_identity_with::<()>(true, Err(())),
+            Err("macos_no_active_aqua_user")
+        );
+        assert_eq!(
+            resolve_macos_execution_identity_with::<()>(false, Err(())),
+            Ok(MacosExecutionIdentity::NonRootCurrentUser)
+        );
+
+        // 2. Linux root requiring interactive desktop with ambiguous/no user fails closed.
+        let err = resolve_linux_execution_user_with(
+            true,
+            0,
+            true,
+            false,
+            false,
+            &[],
+            &[],
+            None,
+            |_| None,
+            |n| if n == "nobody" { Some(nobody_prof.clone()) } else { None },
+            || None,
+            || false,
+        );
+        assert_eq!(err, Err("linux_no_active_desktop_user"));
+
+        // 3. Linux root headless browser without display or human user selects explicit unprivileged `nobody`, never root.
+        let headless_u = resolve_linux_execution_user_with(
+            true,
+            0,
+            false,
+            true,
+            false,
+            &[],
+            &[],
+            None,
+            |_| None,
+            |n| if n == "nobody" { Some(nobody_prof.clone()) } else { None },
+            || None,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(headless_u.name, "nobody");
+        assert!(headless_u.uid > 0);
+
+        // 4. Non-root current user resolves itself cleanly.
+        let cur = resolve_linux_execution_user_with(
+            false,
+            1000,
+            true,
+            false,
+            true,
+            &[],
+            &[],
+            None,
+            |uid| if uid == 1000 { Some(alice_prof.clone()) } else { None },
+            |_| None,
+            || None,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cur.name, "alice");
+    }
+
+    #[test]
+    fn release_signature_gate_rejects_unsigned_candidates_and_path_fallback() {
+        let abs_unsigned = PathBuf::from("/tmp/unsigned/open-computer-use");
+        let abs_signed = PathBuf::from("/Applications/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent");
+        let cands = vec![abs_unsigned.clone(), abs_signed.clone()];
+
+        // Signed platform gate rejects unsigned explicit override and selects signed candidate.
+        let picked = select_open_computer_use_binary_with(
+            &cands,
+            true,
+            Some("/tmp/unsigned/open-computer-use"),
+            Some(PathBuf::from("/usr/local/bin/open-computer-use")),
+            |_| true,
+            |p| {
+                if p == abs_signed {
+                    Ok(p.to_path_buf())
+                } else {
+                    Err("open_computer_use_helper_unavailable")
+                }
+            },
+        );
+        assert_eq!(picked, Ok(abs_signed));
+
+        // Signed gate fails closed if only unsigned or PATH binary exists.
+        let failed = select_open_computer_use_binary_with(
+            &[abs_unsigned.clone()],
+            true,
+            Some("/tmp/unsigned/open-computer-use"),
+            Some(PathBuf::from("/usr/local/bin/open-computer-use")),
+            |_| true,
+            |_| Err("open_computer_use_helper_unavailable"),
+        );
+        assert_eq!(failed, Err("open_computer_use_helper_unavailable"));
+
+        // Unsigned / dev platform preserves explicit override.
+        let dev_picked = select_open_computer_use_binary_with(
+            &[],
+            false,
+            Some("/tmp/unsigned/open-computer-use"),
+            None,
+            |p| p == abs_unsigned,
+            |_| unreachable!("dev mode skips release signature check"),
+        );
+        assert_eq!(dev_picked, Ok(abs_unsigned));
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_enforces_deadline_even_with_inherited_pipe_descendant_or_saturated_semaphore() {
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Subprocess spawns background `sleep 20` holding stdout open: must return near 1s, not 20s.
+        let t0 = Instant::now();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_shell_pipe_desc",
+                "tool": "shell_session1",
+                "arguments": { "command": "sleep 20 & echo started; sleep 20" },
+                "timeoutMs": 1000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["timedOut"], true);
+        assert!(t0.elapsed() < Duration::from_millis(2500));
+
+        // 2. Saturated semaphore + 1000ms timeout must fail at deadline rather than stalling forever.
+        let held = mgr.shell_sem.clone().acquire_many_owned(COMPUTER_USE_SHELL_CONCURRENCY_LIMIT as u32).await.unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_shell_sem_to",
+                "tool": "shell_session1",
+                "arguments": { "command": "echo hi" },
+                "timeoutMs": 1000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let sem_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sem_res["ok"], false);
+        assert_eq!(sem_res["timedOut"], true);
+        assert_eq!(sem_res["error"], "shell_concurrency_timeout");
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ocu_slow_initialize_respects_timeout_and_kills_spawned_child_on_cancel() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ocu_hang_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("ocu.pid");
+        let stub = dir.join("open-computer-use");
+        let script = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nwhile IFS= read -r _line; do sleep 30; done\n",
+            pid_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Direct OcuMcpClient::start checks timeout + child cleanup cleanly on both Linux & macOS
+        // without requiring a signed .app bundle for a mock shell script.
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let t_client = Instant::now();
+        let err = match OcuMcpClient::start(
+            stub.clone(),
+            "owner-direct".to_string(),
+            None,
+            Instant::now() + Duration::from_millis(600),
+            &mut cancel_rx,
+        )
+        .await
+        {
+            Ok(_) => panic!("slow OCU initialize must time out"),
+            Err(e) => e,
+        };
+        assert!(err.contains("timeout") || err.contains("closed"), "unexpected err: {err}");
+        assert!(t_client.elapsed() < Duration::from_millis(2000));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                let alive = unsafe { libc::kill(pid, 0) == 0 };
+                assert!(!alive, "timed-out OCU helper pid {pid} must be terminated");
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+
+        // 2. End-to-end ComputerUseManager::dispatch with IMCODES_COMPUTER_USE_EXE on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+            let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+            std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+            let mgr = Arc::new(ComputerUseManager::new());
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (_auth_tx, auth_rx) = watch::channel(true);
+
+            let t0 = Instant::now();
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_ocu_hang_init",
+                    "tool": "list_apps",
+                    "arguments": {},
+                    "timeoutMs": 1000,
+                }),
+                out_tx,
+                auth_rx,
+            )
+            .await;
+            let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(p) = prev {
+                std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+            } else {
+                std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+            }
+            assert_eq!(res["ok"], false, "{res}");
+            assert_eq!(res["timedOut"], true, "{res}");
+            assert!(t0.elapsed() < Duration::from_millis(2500));
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                    let alive = unsafe { libc::kill(pid, 0) == 0 };
+                    assert!(!alive, "timed-out OCU helper pid {pid} must be terminated");
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

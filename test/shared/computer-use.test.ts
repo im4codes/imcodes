@@ -42,4 +42,32 @@ describe('computer use protocol', () => {
     expect(workflow).toMatch(/call list_machines only when no exact target is available/i);
     expect(workflow).not.toContain('list_machines to choose');
   });
+
+  it('accepts invalid_tool placeholder error frames from Rust edge while rejecting unknown tool names', () => {
+    expect(validateComputerUseResultFrame({
+      type: DAEMON_MSG.COMPUTER_USE_RESULT,
+      correlationId: 'corr_bad_tool_placeholder',
+      ok: false,
+      tool: 'list_apps',
+      error: 'invalid_tool',
+      content: [{ type: 'text', text: 'unsupported tool: drop_table' }],
+      durationMs: 0,
+    })).toMatchObject({
+      ok: true,
+      value: {
+        ok: false,
+        tool: 'list_apps',
+        error: 'invalid_tool',
+      },
+    });
+
+    expect(validateComputerUseResultFrame({
+      type: DAEMON_MSG.COMPUTER_USE_RESULT,
+      correlationId: 'corr_bad_tool_placeholder',
+      ok: false,
+      tool: 'drop_table',
+      error: 'invalid_tool',
+      durationMs: 0,
+    })).toMatchObject({ ok: false });
+  });
 });
