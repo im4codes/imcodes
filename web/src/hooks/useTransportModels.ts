@@ -397,27 +397,37 @@ export function useTransportModels(
           const replyId = typeof raw.requestId === 'string' ? raw.requestId : undefined;
           if (replyId && latestRequestId.current && replyId !== latestRequestId.current) return;
           acceptedReplySequence.current += 1;
+          const responseError = typeof raw.error === 'string' && raw.error.length > 0
+            ? raw.error
+            : undefined;
+          const hasError = Boolean(responseError);
           const catalog = normalizeCatalog({
             models: validTransportModels(raw.models),
             ...(typeof raw.defaultModel === 'string' ? { defaultModel: raw.defaultModel } : {}),
             ...(typeof raw.isAuthenticated === 'boolean' ? { isAuthenticated: raw.isAuthenticated } : {}),
           }, agentType);
-          if (catalog) writeCachedTransportModels(catalogIdentity, agentType, catalog, scope);
+          if (!hasError && catalog) {
+            writeCachedTransportModels(catalogIdentity, agentType, catalog, scope);
+          }
           setStateEntry((prev) => {
             const base = prev.identity === catalogIdentity
               ? prev.state
               : buildInitialModelState(catalogIdentity, agentType, scope);
+            const nextCatalog = !hasError
+              ? (catalog ?? base)
+              : (base.models.length > 0 ? base : (catalog ?? base));
             return {
               identity: catalogIdentity,
               state: {
-                ...(catalog ?? base),
-                hasLiveCatalog: true,
-                error: undefined,
-                ...(!catalog && typeof raw.defaultModel === 'string' ? { defaultModel: raw.defaultModel } : {}),
+                ...nextCatalog,
+                hasLiveCatalog: !hasError
+                  ? Boolean(catalog || base.hasLiveCatalog)
+                  : Boolean(base.hasLiveCatalog),
+                error: responseError,
+                ...(!hasError && !catalog && typeof raw.defaultModel === 'string' ? { defaultModel: raw.defaultModel } : {}),
                 ...(typeof raw.isAuthenticated === 'boolean'
                   ? { isAuthenticated: raw.isAuthenticated }
                   : {}),
-                ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
                 loading: false,
               },
             };

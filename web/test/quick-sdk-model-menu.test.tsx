@@ -2103,4 +2103,127 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     expect(document.body.querySelector('[data-testid="quick-sdk-model-error"]')).toBeNull();
     expect(refreshBtn.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
   });
+
+  it.each([
+    {
+      name: 'preserves prior live Copilot models when failed refresh returns fallback list, then updates on retry',
+      session: { agentType: 'copilot-sdk', activeModel: 'copilot-live-ultra' },
+      initialModels: [{ id: 'copilot-live-ultra' }],
+      failureModels: [{ id: 'gpt-4.1' }],
+      failureError: 'copilot-sdk runtime unavailable',
+      expectedDuringError: ['copilot-live-ultra'],
+      forbiddenDuringError: ['gpt-4.1'],
+      retryModels: [{ id: 'copilot-live-v2' }],
+      expectedAfterRetry: ['copilot-live-v2'],
+    },
+    {
+      name: 'keeps custom unpreset Claude model isolated on empty error reply, then merges on successful retry',
+      session: {
+        agentType: 'claude-code-sdk',
+        activeModel: 'MiniMax-M3',
+        requestedModel: 'MiniMax-M3',
+        modelDisplay: 'MiniMax-M3',
+      },
+      initialModels: null,
+      failureModels: [],
+      failureError: 'claude-code-sdk runtime failed',
+      expectedDuringError: ['MiniMax-M3'],
+      forbiddenDuringError: ['opus', 'fable'],
+      retryModels: [{ id: 'claude-opus-4-6' }],
+      expectedAfterRetry: ['MiniMax-M3', 'Claude-opus-4-6'],
+    },
+  ])('$name', async ({
+    session,
+    initialModels,
+    failureModels,
+    failureError,
+    expectedDuringError,
+    forbiddenDuringError,
+    retryModels,
+    expectedAfterRetry,
+  }) => {
+    const { container, ws } = renderSessionControls(session);
+    if (initialModels) {
+      const initReq = await waitFor(() => {
+        const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === session.agentType)?.[0];
+        expect(req).toBeDefined();
+        return req;
+      });
+      ws.emitMessage({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: initReq.requestId,
+        agentType: session.agentType,
+        models: initialModels,
+      });
+    }
+
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    await waitFor(() => {
+      const openReq = ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === session.agentType)
+        .at(-1)?.[0];
+      expect(openReq).toBeDefined();
+      ws.emitMessage({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: openReq.requestId,
+        agentType: session.agentType,
+        models: initialModels ?? failureModels,
+        ...(initialModels ? {} : { error: failureError }),
+      });
+    });
+
+    const refreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+
+    if (initialModels) {
+      ws.send.mockClear();
+      fireEvent.click(refreshBtn);
+      const forcedFailReq = await waitFor(() => {
+        const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+        expect(req).toBeDefined();
+        return req;
+      });
+      ws.emitMessage({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: forcedFailReq.requestId,
+        agentType: session.agentType,
+        models: failureModels,
+        error: failureError,
+      });
+    }
+
+    await waitFor(() => {
+      const errBanner = document.body.querySelector('[data-testid="quick-sdk-model-error"]');
+      expect(errBanner?.textContent).toBe(failureError);
+      expect(refreshBtn.disabled).toBe(false);
+    });
+    for (const label of expectedDuringError) {
+      expect(document.body.textContent).toContain(label);
+    }
+    for (const forbidden of forbiddenDuringError) {
+      expect(document.body.textContent?.toLowerCase()).not.toContain(forbidden.toLowerCase());
+    }
+
+    // Successful retry clears error banner and updates model list
+    ws.send.mockClear();
+    fireEvent.click(refreshBtn);
+    const retryReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: retryReq.requestId,
+      agentType: session.agentType,
+      models: retryModels,
+    });
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-model-error"]')).toBeNull();
+      for (const label of expectedAfterRetry) {
+        expect(document.body.textContent).toContain(label);
+      }
+    });
+  });
 });
