@@ -47,6 +47,7 @@ import {
 } from '../src/services/remote-desktop-host-identity.js';
 import { remoteDesktopGuestAccessRoutes } from '../src/routes/remote-desktop-guest-access.js';
 import {
+  LocalPasswordMutationError,
   PostgresUnattendedPasswordTargetRepository,
   RemoteDesktopUnattendedPasswordProofService,
   RemoteDesktopUnattendedPasswordService,
@@ -598,5 +599,54 @@ describe('PG integration: passwordless attended direct & local password expiry /
       rateLimitPolicy: policy,
     });
     expect(secondAttended).toEqual({ ok: false, refusal: 'rate_limited' });
+
+    // 5. Connection replacement right before PG commit rolls back password & audit rows
+    const beforeAuditCount = await db.queryOne<{ count: string }>(
+      'SELECT COUNT(*) AS count FROM remote_desktop_guest_audit WHERE host_id = $1',
+      [host.hostId],
+    );
+    const beforePw = await db.queryOne<{ generation: number }>(
+      'SELECT generation FROM remote_desktop_unattended_passwords WHERE host_id = $1',
+      [host.hostId],
+    );
+    let checks = 0;
+    await expect(mutateLocalMachinePassword(db, {
+      hostId: host.hostId,
+      serverId: host.serverId,
+      action: 'set',
+      password: 'RolledBackPassword-2026!',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY,
+      peppers,
+      kdf: fastKdf,
+      now: nowRef.current,
+      // Passes pre-KDF, post-KDF, and tx-start checks; fails right before tx commit!
+      assertConnectionCurrent: () => {
+        checks += 1;
+        return checks < 4;
+      },
+    })).rejects.toThrow(LocalPasswordMutationError);
+
+    const afterAuditCount = await db.queryOne<{ count: string }>(
+      'SELECT COUNT(*) AS count FROM remote_desktop_guest_audit WHERE host_id = $1',
+      [host.hostId],
+    );
+    const afterPw = await db.queryOne<{ generation: number }>(
+      'SELECT generation FROM remote_desktop_unattended_passwords WHERE host_id = $1',
+      [host.hostId],
+    );
+    expect(afterPw?.generation).toBe(beforePw?.generation);
+    expect(afterAuditCount?.count).toBe(beforeAuditCount?.count);
+
+    // 6. Endpoint switched away from controlled fails closed inside PG FOR UPDATE tx
+    await db.execute(
+      `UPDATE remote_desktop_host_endpoints SET endpoint_role = 'full' WHERE server_id = $1`,
+      [host.serverId],
+    );
+    await expect(mutateLocalMachinePassword(db, {
+      hostId: host.hostId,
+      serverId: host.serverId,
+      action: 'clear',
+      now: nowRef.current,
+    })).rejects.toThrow(LocalPasswordMutationError);
   });
 });

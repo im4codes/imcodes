@@ -581,4 +581,80 @@ describe('RemoteDesktopGuestAccess', () => {
     await waitFor(() => expect(thumbprints).toHaveLength(3));
     expect(thumbprints[2]).not.toBe(thumbprints[0]);
   });
+
+  it('scopes tab-session browserKey by active account and server URL across same-tab account switches', async () => {
+    const thumbprints: string[] = [];
+    let currentUserId = 'user-alpha';
+    const resolveAccountScope = vi.fn(async () => ({ userId: currentUserId, serverUrl: 'https://app.imcodes.cn' }));
+    const requestAttendedAccess = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['requestAttendedAccess']>[0]) => {
+      thumbprints.push(input.browserKey.thumbprint);
+      return {
+        status: 'ready' as const,
+        hostId: 'host-direct-acct',
+        serverId: 'server-direct-acct',
+        bootstrapTicket: 'F'.repeat(43),
+        expiresAt: Date.now() + 60_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+        browserKey: input.browserKey,
+      };
+    });
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+
+    // Account A connects once, then reloads the same tab under the same account -> key reused
+    const mountA1 = render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.imcodes.cn"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(1));
+    mountA1.unmount();
+
+    const mountA2 = render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.imcodes.cn"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(2));
+    expect(thumbprints[1]).toBe(thumbprints[0]);
+    mountA2.unmount();
+
+    // Switching to User B on the same tab (same sessionStorage nonce!) & same node -> distinct key!
+    currentUserId = 'user-beta';
+    const mountB = render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.imcodes.cn"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(3));
+    expect(thumbprints[2]).not.toBe(thumbprints[0]);
+    mountB.unmount();
+
+    // Same User A on a different server URL -> distinct key!
+    currentUserId = 'user-alpha';
+    render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.im.codes"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(4));
+    expect(thumbprints[3]).not.toBe(thumbprints[0]);
+    expect(thumbprints[3]).not.toBe(thumbprints[2]);
+  });
 });

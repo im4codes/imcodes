@@ -359,10 +359,40 @@ function getOrCreateTabSessionNonce(): string | null {
   }
 }
 
-function sessionBrowserStorageKey(publicNodeId: string): string | null {
+export interface RemoteDesktopSessionBrowserKeyScope {
+  serverUrl?: string | null;
+  userId?: string | null;
+}
+
+function normalizeSessionServerOrigin(serverUrl?: string | null): string {
+  const raw = typeof serverUrl === 'string' && serverUrl.trim()
+    ? serverUrl.trim()
+    : (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+  if (!raw || raw === 'null') return 'origin:unknown';
+  try {
+    const base = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://localhost';
+    return new URL(raw, base).origin.toLowerCase();
+  } catch {
+    return raw.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function encodeSessionKeyScope(scope?: RemoteDesktopSessionBrowserKeyScope): string {
+  const serverOrigin = normalizeSessionServerOrigin(scope?.serverUrl);
+  const userId = typeof scope?.userId === 'string' && scope.userId.trim() ? scope.userId.trim() : null;
+  const payload = userId
+    ? JSON.stringify(['user', serverOrigin, userId])
+    : JSON.stringify(['anon', serverOrigin]);
+  return bytesToBase64Url(new TextEncoder().encode(payload));
+}
+
+function sessionBrowserStorageKey(
+  publicNodeId: string,
+  scope?: RemoteDesktopSessionBrowserKeyScope,
+): string | null {
   if (!/^[5-9]\d{9}$/.test(publicNodeId)) return null;
   const nonce = getOrCreateTabSessionNonce();
-  return nonce ? `session:${nonce}:${publicNodeId}` : null;
+  return nonce ? `session:${nonce}:${encodeSessionKeyScope(scope)}:${publicNodeId}` : null;
 }
 
 function isStoredSessionBrowserKey(value: unknown, storageKey: string): value is StoredRemoteDesktopSessionKey {
@@ -380,16 +410,19 @@ function isStoredSessionBrowserKey(value: unknown, storageKey: string): value is
 }
 
 /**
- * Retain one ephemeral non-exportable browser key per `publicNodeId` inside the
- * active browser tab (`sessionStorage` nonce + IndexedDB structured-cloned key)
- * so single-use password flash-disconnects and page reloads recover cleanly
- * without exporting private key bytes or persisting across closed tabs.
+ * Retain one ephemeral non-exportable browser key per `(serverOrigin, userId, publicNodeId)`
+ * inside the active browser tab (`sessionStorage` nonce + IndexedDB structured-cloned key)
+ * so single-use password flash-disconnects and page reloads recover cleanly for the same
+ * account without exporting private key bytes, leaking across accounts/servers, or persisting
+ * across closed tabs.
  */
 export async function getOrCreateRemoteDesktopSessionBrowserKey(
   publicNodeId: string,
+  scope?: RemoteDesktopSessionBrowserKeyScope,
 ): Promise<RemoteDesktopBrowserKeyPair> {
-  const storageKey = sessionBrowserStorageKey(publicNodeId);
+  const storageKey = sessionBrowserStorageKey(publicNodeId, scope);
   if (!storageKey) return generateRemoteDesktopBrowserKeyPair();
+  const scopeTag = encodeSessionKeyScope(scope);
 
   const cached = sessionBrowserKeyFallbackCache.get(storageKey);
   if (cached) return cached;
@@ -421,7 +454,7 @@ export async function getOrCreateRemoteDesktopSessionBrowserKey(
       await transactionDone(writeTx);
       sessionBrowserKeyFallbackCache.set(storageKey, created);
       try {
-        window.sessionStorage.setItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${publicNodeId}`, created.thumbprint);
+        window.sessionStorage.setItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${scopeTag}:${publicNodeId}`, created.thumbprint);
       } catch { /* ignore storage quota errors */ }
       return created;
     } finally {
@@ -434,23 +467,75 @@ export async function getOrCreateRemoteDesktopSessionBrowserKey(
   }
 }
 
-export async function clearRemoteDesktopSessionBrowserKey(publicNodeId?: string): Promise<void> {
-  if (!publicNodeId || !/^[5-9]\d{9}$/.test(publicNodeId)) return;
-  try {
-    window.sessionStorage.removeItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${publicNodeId}`);
-  } catch { /* ignore */ }
+export async function clearRemoteDesktopSessionBrowserKey(
+  publicNodeId?: string,
+  scope?: RemoteDesktopSessionBrowserKeyScope,
+): Promise<void> {
+  const normalizedId = publicNodeId && /^[5-9]\d{9}$/.test(publicNodeId) ? publicNodeId : null;
+  if (publicNodeId && !normalizedId) return;
+
   const nonce = (() => {
     try { return window.sessionStorage.getItem(REMOTE_DESKTOP_SESSION_NONCE_STORAGE_KEY); } catch { return null; }
   })();
+
+  if (scope !== undefined && normalizedId) {
+    const scopeTag = encodeSessionKeyScope(scope);
+    try {
+      window.sessionStorage.removeItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${scopeTag}:${normalizedId}`);
+    } catch { /* ignore */ }
+    if (!nonce) return;
+    const storageKey = `session:${nonce}:${scopeTag}:${normalizedId}`;
+    sessionBrowserKeyFallbackCache.delete(storageKey);
+    try {
+      const database = await openInviteKeyDatabase();
+      try {
+        const tx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readwrite');
+        tx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).delete(storageKey);
+        await transactionDone(tx);
+      } finally {
+        database.close();
+      }
+    } catch { /* ignore */ }
+    return;
+  }
+
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (!key || !key.startsWith(REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX)) continue;
+      if (!normalizedId || key.endsWith(`:${normalizedId}`)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) window.sessionStorage.removeItem(key);
+  } catch { /* ignore */ }
+
   if (!nonce) return;
-  const storageKey = `session:${nonce}:${publicNodeId}`;
-  sessionBrowserKeyFallbackCache.delete(storageKey);
+  const sessionPrefix = `session:${nonce}:`;
+  for (const key of [...sessionBrowserKeyFallbackCache.keys()]) {
+    if (!key.startsWith(sessionPrefix)) continue;
+    if (!normalizedId || key.endsWith(`:${normalizedId}`)) {
+      sessionBrowserKeyFallbackCache.delete(key);
+    }
+  }
   try {
     const database = await openInviteKeyDatabase();
     try {
-      const tx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readwrite');
-      tx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).delete(storageKey);
-      await transactionDone(tx);
+      const readTx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readonly');
+      const keys = await requestResult(readTx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE).getAllKeys());
+      await transactionDone(readTx);
+      const matching = (Array.isArray(keys) ? keys : []).filter((key): key is string => (
+        typeof key === 'string'
+        && key.startsWith(sessionPrefix)
+        && (!normalizedId || key.endsWith(`:${normalizedId}`))
+      ));
+      if (matching.length > 0) {
+        const writeTx = database.transaction(REMOTE_DESKTOP_INVITE_KEY_STORE, 'readwrite');
+        const store = writeTx.objectStore(REMOTE_DESKTOP_INVITE_KEY_STORE);
+        for (const key of matching) store.delete(key);
+        await transactionDone(writeTx);
+      }
     } finally {
       database.close();
     }

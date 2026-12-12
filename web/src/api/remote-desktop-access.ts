@@ -22,7 +22,7 @@ import {
   isRemoteDesktopId,
   isSafeNonNegativeRemoteDesktopInteger,
 } from '@shared/remote-desktop-contract-primitives.js';
-import { ApiError, apiFetch } from '../api.js';
+import { ApiError, apiFetch, fetchMe, getApiBaseUrl, getExpectedUserId } from '../api.js';
 import {
   generateRemoteDesktopBrowserKeyPair,
   generateRemoteDesktopRawInvite,
@@ -111,6 +111,7 @@ export interface RemoteDesktopAccessApi {
   resolveInvite(input: { token: string; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
   provePassword(input: { publicNodeId: number; password: string; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
   requestAttendedAccess(input: { publicNodeId: number; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
+  resolveAccountScope?: () => Promise<{ userId: string | null; serverUrl?: string | null }>;
   listSavedDevices(): Promise<SavedRemoteDesktopDevice[]>;
   saveDevice(input: { publicNodeId: string; bootstrapTicket: string; browserKeyThumbprint: string }): Promise<SavedRemoteDesktopDevice>;
   removeSavedDevice(id: string): Promise<void>;
@@ -646,6 +647,19 @@ export function createRemoteDesktopAccessApi(): RemoteDesktopAccessApi {
         publicNodeId: input.publicNodeId,
         browserKey: input.browserKey,
       });
+    },
+    async resolveAccountScope() {
+      const serverUrl = getApiBaseUrl();
+      const expectedUserId = getExpectedUserId();
+      if (expectedUserId) {
+        return { userId: expectedUserId, serverUrl };
+      }
+      try {
+        const me = await fetchMe();
+        return { userId: me?.id?.trim() ? me.id.trim() : null, serverUrl };
+      } catch {
+        return { userId: null, serverUrl };
+      }
     },
     async listSavedDevices() {
       const response = await apiFetch('/api/remote-desktop/guest/saved-devices');

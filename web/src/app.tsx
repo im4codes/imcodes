@@ -19468,6 +19468,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           standalone={false}
           initialPublicNodeId={remoteDesktopGuestAccess.publicNodeId}
           serverUrl={auth?.baseUrl ?? nativeServerUrl}
+          accountUserId={auth?.userId ?? null}
           beginAuthAttempt={beginAuthAttempt}
           onLoginSuccess={handleAppLoginSuccess}
           onWebLogin={() => {

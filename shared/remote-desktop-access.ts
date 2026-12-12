@@ -1830,6 +1830,9 @@ export const REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR = {
   ENTERPRISE_FORBIDDEN: 'enterprise_external_share_forbidden',
   UNAVAILABLE: 'unavailable',
 } as const;
+export type RemoteDesktopLocalPasswordError = typeof REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR[
+  keyof typeof REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR
+];
 
 export interface RemoteDesktopLocalPasswordSetMessage {
   type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET;

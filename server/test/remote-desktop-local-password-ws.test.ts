@@ -13,6 +13,10 @@ import {
   REMOTE_DESKTOP_NODE_CONTEXT_MSG,
   REMOTE_DESKTOP_PASSWORD_POLICY,
 } from '../../shared/remote-desktop-access.js';
+import {
+  LocalPasswordMutationError,
+  type UnattendedPasswordKdf,
+} from '../src/services/remote-desktop-unattended-password.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 
 class MockWs extends EventEmitter {
@@ -35,6 +39,8 @@ function makeBridgeWithControlledDaemon(input: {
   const bridge = WsBridge.get(input.serverId);
   const ws = new MockWs();
   const state = {
+    endpointHostId: input.hostId as string | null,
+    endpointRole: 'controlled' as string,
     passwordRow: null as {
       verifier_version: string;
       verifier: string;
@@ -60,7 +66,12 @@ function makeBridgeWithControlledDaemon(input: {
     async queryOne<T>(sql: string, params?: unknown[]): Promise<T | null> {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ').trim();
       if (normalized.includes('from remote_desktop_host_endpoints')) {
-        return (params?.[0] === input.serverId ? { host_id: input.hostId } : null) as T | null;
+        if (params?.[0] !== input.serverId || !state.endpointHostId) return null;
+        return {
+          server_id: input.serverId,
+          host_id: state.endpointHostId,
+          endpoint_role: state.endpointRole,
+        } as T;
       }
       if (normalized.includes('from remote_desktop_hosts')) {
         return {
@@ -178,6 +189,7 @@ function makeBridgeWithControlledDaemon(input: {
     daemonGeneration: number;
     daemonNodeRole: string;
     remoteDesktopAuthorityReadyGeneration: number | null;
+    localPasswordKdf?: UnattendedPasswordKdf;
     controlledNodeCapabilities: Set<string>;
     remoteDesktopNodeContextCache: { generation: number; hostId: string; checkedAt: number } | null;
     sendRemoteDesktopNodeContext(db: Database, socket: MockWs, gen: number): Promise<void>;
@@ -397,5 +409,126 @@ describe('WsBridge local password sync and attended consent requester label', ()
     expect(ws.sent).toHaveLength(1);
     const consentReq = JSON.parse(ws.sent[0]!) as Record<string, unknown>;
     expect(consentReq.requesterLabel).toBe('Alice Chen (Laptop)');
+  });
+
+  it('prevents a delayed-KDF request on a superseded generation from overwriting newer state', async () => {
+    const serverId = `srv-lp-${Date.now()}-race`;
+    const hostId = 'host-00000000-0000-4000-8000-000000000104';
+    const { internals, ws: ws5, state } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 5 });
+
+    let kdfStarted!: () => void;
+    const kdfStartedPromise = new Promise<void>((resolve) => {
+      kdfStarted = resolve;
+    });
+    let releaseSlowKdf!: () => void;
+    const slowKdfGate = new Promise<void>((resolve) => {
+      releaseSlowKdf = resolve;
+    });
+
+    internals.localPasswordKdf = {
+      async hash(): Promise<string> {
+        kdfStarted();
+        await slowKdfGate;
+        return `${'a'.repeat(64)}:${'b'.repeat(128)}`;
+      },
+      async verify(): Promise<boolean> {
+        return true;
+      },
+    };
+
+    const oldRequest = internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-old-gen5',
+      hostId,
+      daemonGeneration: 5,
+      password: 'OldGenerationPassword-2026!',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONCE,
+    }, ws5, 5);
+
+    await kdfStartedPromise;
+
+    // Supersede generation 5 with generation 6 while generation 5's KDF is in flight
+    const ws6 = new MockWs();
+    internals.daemonWs = ws6;
+    internals.daemonGeneration = 6;
+    internals.authenticated = true;
+    internals.localPasswordKdf = {
+      async hash(): Promise<string> {
+        return `${'c'.repeat(64)}:${'d'.repeat(128)}`;
+      },
+      async verify(): Promise<boolean> {
+        return true;
+      },
+    };
+
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-new-gen6',
+      hostId,
+      daemonGeneration: 6,
+      password: 'NewGenerationPassword-2026!',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+    }, ws6, 6);
+
+    expect(ws6.sent).toHaveLength(1);
+    expect(JSON.parse(ws6.sent[0]!)).toMatchObject({
+      ok: true,
+      daemonGeneration: 6,
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      generation: 1,
+    });
+    const newerVerifier = state.passwordRow?.verifier;
+
+    // Unblock generation 5's stale KDF: it MUST abort without mutating state or emitting on ws5/ws6
+    releaseSlowKdf();
+    await oldRequest;
+
+    expect(ws5.sent).toHaveLength(0);
+    expect(ws6.sent).toHaveLength(1);
+    expect(state.passwordRow?.generation).toBe(1);
+    expect(state.passwordRow?.use_policy).toBe('reusable');
+    expect(state.passwordRow?.verifier).toBe(newerVerifier);
+  });
+
+  it('rejects endpoints whose role switched away from controlled and aborts stale QUERY before sending', async () => {
+    const serverId = `srv-lp-${Date.now()}-rebind`;
+    const hostId = 'host-00000000-0000-4000-8000-000000000105';
+    const { internals, ws, mockDb, state } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 11 });
+
+    // Endpoint changed to full before/during mutation -> HOST_MISMATCH
+    state.endpointRole = 'full';
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-role-full',
+      hostId,
+      daemonGeneration: 11,
+      password: 'ValidLocalPassword-123',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY,
+    }, ws, 11);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.HOST_MISMATCH,
+    });
+    expect(state.passwordRow).toBeNull();
+
+    // Restore controlled role, then supersede generation mid-QUERY so no stale state leaks
+    state.endpointRole = 'controlled';
+    ws.sent.length = 0;
+    const origQueryOne = mockDb.queryOne.bind(mockDb);
+    let queryCount = 0;
+    mockDb.queryOne = async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+      if (sql.toLowerCase().includes('from remote_desktop_unattended_passwords')) {
+        queryCount += 1;
+        internals.daemonGeneration = 12;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 11,
+    }, ws, 11);
+    expect(queryCount).toBe(1);
+    expect(ws.sent).toHaveLength(0);
+    expect(LocalPasswordMutationError).toBeDefined();
   });
 });

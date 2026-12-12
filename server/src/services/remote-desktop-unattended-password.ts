@@ -25,6 +25,7 @@ import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_GUEST_REFUSAL_STATUS,
+  REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR,
   REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
   REMOTE_DESKTOP_OUTBOX_AUTHORITY_KIND,
   REMOTE_DESKTOP_OUTBOX_EFFECT,
@@ -34,6 +35,7 @@ import {
   isRemoteDesktopPublicNodeId,
   resolveRemoteDesktopPasswordExpiresAt,
   validateRemoteDesktopPasswordMutation,
+  type RemoteDesktopLocalPasswordError,
   type RemoteDesktopPasswordMutation,
   type RemoteDesktopPasswordPolicy,
 } from '../../../shared/remote-desktop-access.js';
@@ -57,6 +59,7 @@ import {
 import { isRemoteDesktopBrowserKeyBindingValid } from './remote-desktop-guest-crypto.js';
 import { REMOTE_DESKTOP_GUEST_EFFECT_RETENTION_MS } from './remote-desktop-guest-due-worker.js';
 import {
+  HOST_ENDPOINT_ROLE,
   resolveExecutionEndpoint,
   type FullEndpointEligibility,
 } from './remote-desktop-host-identity.js';
@@ -147,6 +150,13 @@ export class UnattendedPasswordMutationError extends Error {
   ]) {
     super(code);
     this.name = 'UnattendedPasswordMutationError';
+  }
+}
+
+export class LocalPasswordMutationError extends Error {
+  constructor(readonly code: RemoteDesktopLocalPasswordError) {
+    super(code);
+    this.name = 'LocalPasswordMutationError';
   }
 }
 
@@ -1324,10 +1334,17 @@ export async function mutateLocalMachinePassword(
     peppers?: UnattendedPasswordPepperRing;
     kdf?: UnattendedPasswordKdf;
     now?: number;
+    assertConnectionCurrent?: () => boolean;
   },
 ): Promise<LocalPasswordStateResult> {
   const now = input.now ?? Date.now();
   const policy = input.policy ?? REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT;
+  const assertCurrent = () => {
+    if (input.assertConnectionCurrent && !input.assertConnectionCurrent()) {
+      throw new LocalPasswordMutationError(REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.STALE_GENERATION);
+    }
+  };
+  assertCurrent();
   if (input.action === 'set' && !input.peppers) {
     throw new UnattendedPasswordMutationError(UNATTENDED_PASSWORD_MUTATION_ERROR.INVALID);
   }
@@ -1338,8 +1355,20 @@ export async function mutateLocalMachinePassword(
       kdf: input.kdf,
     })
     : null;
+  assertCurrent();
 
   return db.transaction(async (tx) => {
+    assertCurrent();
+    const endpoint = await tx.queryOne<{ server_id: string; host_id: string; endpoint_role: string }>(
+      `SELECT server_id, host_id, endpoint_role
+         FROM remote_desktop_host_endpoints
+        WHERE server_id = $1
+        FOR UPDATE`,
+      [input.serverId],
+    );
+    if (!endpoint || endpoint.host_id !== input.hostId || endpoint.endpoint_role !== HOST_ENDPOINT_ROLE.CONTROLLED) {
+      throw new LocalPasswordMutationError(REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.HOST_MISMATCH);
+    }
     const host = await tx.queryOne<PasswordMutationHostRow>(
       `SELECT id, owner_user_id, merge_state
          FROM remote_desktop_hosts
@@ -1377,6 +1406,7 @@ export async function mutateLocalMachinePassword(
 
     if (input.action === 'clear') {
       if (!current || current.disabled_at !== null) {
+        assertCurrent();
         return {
           hostId: host.id,
           enabled: false,
@@ -1407,6 +1437,7 @@ export async function mutateLocalMachinePassword(
         source: 'controlled_host',
         now,
       });
+      assertCurrent();
       return {
         hostId: host.id,
         enabled: false,
@@ -1466,6 +1497,7 @@ export async function mutateLocalMachinePassword(
       source: 'controlled_host',
       now,
     });
+    assertCurrent();
     return {
       hostId: host.id,
       enabled: true,

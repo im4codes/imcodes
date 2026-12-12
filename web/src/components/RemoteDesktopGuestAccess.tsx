@@ -17,6 +17,7 @@ import {
   type RemoteDesktopGuestSessionState,
 } from '../api/remote-desktop-access.js';
 import type { RemoteDesktopInviteBootstrapResult } from '../remote-desktop-invite-bootstrap.js';
+import { getApiBaseUrl, getExpectedUserId, subscribeAuthIdentityChange } from '../api.js';
 import { LoginPage, type LoginAuthAttempt } from '../pages/LoginPage.js';
 import { getServerUrl, isNative } from '../native.js';
 import {
@@ -27,6 +28,7 @@ import {
   getOrCreateRemoteDesktopSessionBrowserKey,
   loadRemoteDesktopInviteBinding,
   type PersistedRemoteDesktopInviteBinding,
+  type RemoteDesktopSessionBrowserKeyScope,
 } from '../remote-desktop-access-crypto.js';
 import './remote-desktop-access.css';
 
@@ -38,6 +40,7 @@ export interface RemoteDesktopGuestAccessProps {
   standalone?: boolean;
   zIndex?: number;
   serverUrl?: string | null;
+  accountUserId?: string | null;
   beginAuthAttempt?: () => LoginAuthAttempt;
   onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
   onWebLogin?: () => void;
@@ -99,6 +102,7 @@ export function RemoteDesktopGuestAccess({
   standalone = true,
   zIndex,
   serverUrl,
+  accountUserId,
   beginAuthAttempt,
   onLoginSuccess,
   onWebLogin,
@@ -113,6 +117,9 @@ export function RemoteDesktopGuestAccess({
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [authMode, setAuthMode] = useState<'login' | 'register' | null>(null);
   const [fallbackServerUrl, setFallbackServerUrl] = useState<string | null>(null);
+  const [expectedAuthUserId, setExpectedAuthUserId] = useState<string | null>(() => getExpectedUserId());
+  const loginUserIdRef = useRef<string | null>(null);
+  const sessionKeyScopeRef = useRef<RemoteDesktopSessionBrowserKeyScope | null>(null);
   // Bearer/proof material is operational state only. Keep it out of the
   // render tree and clear it whenever this guest session stops.
   const saveReady = useRef<GuestSaveContext | null>(null);
@@ -261,6 +268,18 @@ export function RemoteDesktopGuestAccess({
   }, [initialPublicNodeId]);
 
   useEffect(() => {
+    setExpectedAuthUserId(getExpectedUserId());
+    return subscribeAuthIdentityChange(() => {
+      loginUserIdRef.current = null;
+      setExpectedAuthUserId(getExpectedUserId());
+    });
+  }, []);
+
+  useEffect(() => {
+    loginUserIdRef.current = null;
+  }, [accountUserId]);
+
+  useEffect(() => {
     if (serverUrl !== undefined || !isNative()) return;
     let active = true;
     void getServerUrl().then((url) => {
@@ -284,7 +303,26 @@ export function RemoteDesktopGuestAccess({
     const targetLabel = publicNodeId;
     const isPasswordBlank = password.length === 0;
     try {
-      const browserKey = await getOrCreateRemoteDesktopSessionBrowserKey(targetLabel);
+      const serverScopeUrl = effectiveServerUrl ?? getApiBaseUrl();
+      let scopedUserId: string | null = accountUserId !== undefined
+        ? (accountUserId?.trim() || null)
+        : (expectedAuthUserId ?? getExpectedUserId() ?? null);
+      let resolvedScopeServerUrl: string | null | undefined = serverScopeUrl;
+      if (scopedUserId === null && api.resolveAccountScope) {
+        const liveScope = await api.resolveAccountScope().catch(() => null);
+        if (!isCurrentAttempt(seq)) return;
+        scopedUserId = liveScope?.userId?.trim() ? liveScope.userId.trim() : null;
+        if (!effectiveServerUrl && liveScope?.serverUrl) resolvedScopeServerUrl = liveScope.serverUrl;
+      }
+      if (scopedUserId === null && loginUserIdRef.current) {
+        scopedUserId = loginUserIdRef.current;
+      }
+      const keyScope: RemoteDesktopSessionBrowserKeyScope = {
+        serverUrl: resolvedScopeServerUrl,
+        userId: scopedUserId,
+      };
+      sessionKeyScopeRef.current = keyScope;
+      const browserKey = await getOrCreateRemoteDesktopSessionBrowserKey(targetLabel, keyScope);
       if (!isCurrentAttempt(seq)) return;
       const result = isPasswordBlank
         ? await api.requestAttendedAccess({
@@ -371,10 +409,12 @@ export function RemoteDesktopGuestAccess({
           beginAuthAttempt={beginAuthAttempt}
           completionMode={standalone ? 'reload' : 'callback'}
           onLogin={!standalone ? () => {
+            loginUserIdRef.current = null;
             onWebLogin?.();
             handleEmbeddedAuthComplete();
           } : undefined}
           onLoginSuccess={!standalone ? (userId, resolvedUrl, r2RelayEnabled) => {
+            loginUserIdRef.current = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
             onLoginSuccess?.(userId, resolvedUrl, r2RelayEnabled);
             handleEmbeddedAuthComplete();
           } : undefined}
@@ -384,7 +424,7 @@ export function RemoteDesktopGuestAccess({
   }
 
   const handleExit = () => {
-    void clearRemoteDesktopSessionBrowserKey(publicNodeId);
+    void clearRemoteDesktopSessionBrowserKey(publicNodeId, sessionKeyScopeRef.current ?? undefined);
     onExit();
   };
 

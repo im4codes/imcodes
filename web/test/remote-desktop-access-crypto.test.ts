@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearRemoteDesktopSessionBrowserKey,
   generateRemoteDesktopBrowserKeyPair,
   generateRemoteDesktopRawInvite,
   getOrCreateRemoteDesktopInviteBinding,
+  getOrCreateRemoteDesktopSessionBrowserKey,
   isRemoteDesktopBrowserKeyNonExportable,
   loadRemoteDesktopInviteBinding,
   signRemoteDesktopClaim,
@@ -17,6 +19,9 @@ import {
 const B64_32 = 'A'.repeat(REMOTE_DESKTOP_BROWSER_CLAIM.CHALLENGE_ID_ENCODED_LENGTH);
 
 describe('remote desktop browser access crypto', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   beforeEach(() => { globalThis.indexedDB = new IDBFactory(); });
   it('generates a one-time raw invite and only exposes a bounded hash for storage', async () => {
     const invite = await generateRemoteDesktopRawInvite();
@@ -71,5 +76,71 @@ describe('remote desktop browser access crypto', () => {
     expect(Object.prototype.toString.call(stored.tokenCiphertext)).toBe('[object ArrayBuffer]');
     expect(new TextDecoder().decode(stored.tokenCiphertext as ArrayBuffer)).not.toBe(invite.token);
     db.close();
+  });
+
+  it('scopes tab-session browser keys by server origin and userId so account/server switches mint distinct keys', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      location: { origin: 'https://app.imcodes.cn', href: 'https://app.imcodes.cn/remote-desktop/access' },
+      sessionStorage: {
+        get length() { return store.size; },
+        key(index: number) { return Array.from(store.keys())[index] ?? null; },
+        getItem(k: string) { return store.get(k) ?? null; },
+        setItem(k: string, v: string) { store.set(k, v); },
+        removeItem(k: string) { store.delete(k); },
+      },
+    });
+
+    const target = '5987654321';
+    const userA1 = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-a',
+    });
+    const userA2 = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-a',
+    });
+    expect(userA2.thumbprint).toBe(userA1.thumbprint);
+
+    // Switching user on the same server + tab nonce must mint a distinct key
+    const userB = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-b',
+    });
+    expect(userB.thumbprint).not.toBe(userA1.thumbprint);
+
+    // Switching server for the same userId must mint a distinct key
+    const otherServer = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.im.codes',
+      userId: 'user-a',
+    });
+    expect(otherServer.thumbprint).not.toBe(userA1.thumbprint);
+
+    // Unauthenticated vs literal 'anonymous' userId must not collide
+    const anonKey = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: null,
+    });
+    const literalAnonKey = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'anonymous',
+    });
+    expect(anonKey.thumbprint).not.toBe(literalAnonKey.thumbprint);
+
+    // Scoped clear removes only userA without disturbing userB
+    await clearRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-a',
+    });
+    const userBAfterClearA = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-b',
+    });
+    const userAAfterClearA = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: 'user-a',
+    });
+    expect(userBAfterClearA.thumbprint).toBe(userB.thumbprint);
+    expect(userAAfterClearA.thumbprint).not.toBe(userA1.thumbprint);
   });
 });
