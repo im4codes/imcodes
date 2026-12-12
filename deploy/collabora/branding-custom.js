@@ -340,8 +340,23 @@ var brandProductFAQURL = '';
 			if (!trimmed || trimmed === '*') return;
 			try {
 				var parsed = new URL(trimmed, window.location.href);
-				if (parsed && parsed.origin && parsed.origin !== 'null' && origins.indexOf(parsed.origin) === -1) {
-					origins.push(parsed.origin);
+				if (!parsed || parsed.username || parsed.password) return;
+				var normalizedOrigin = null;
+				if (parsed.origin && parsed.origin !== 'null') {
+					normalizedOrigin = parsed.origin;
+				} else if (
+					(parsed.protocol === 'capacitor:' ||
+						parsed.protocol === 'ionic:' ||
+						parsed.protocol === 'app:' ||
+						parsed.protocol === 'tauri:') &&
+					parsed.hostname &&
+					parsed.hostname.toLowerCase() === 'localhost' &&
+					!parsed.port
+				) {
+					normalizedOrigin = parsed.protocol + '//localhost';
+				}
+				if (normalizedOrigin && origins.indexOf(normalizedOrigin) === -1) {
+					origins.push(normalizedOrigin);
 				}
 			} catch (e) {
 				// ignore malformed origin
@@ -349,6 +364,7 @@ var brandProductFAQURL = '';
 		}
 		try { addOrigin(window.postMessageOriginExt); } catch (e) {}
 		try { addOrigin(window.postMessageOrigin); } catch (e) {}
+		try { addOrigin(window.app && window.app.map && window.app.map.wopi && window.app.map.wopi.PostMessageOrigin); } catch (e) {}
 		try { addOrigin(document.referrer); } catch (e) {}
 		if (origins.length === 0) {
 			try {

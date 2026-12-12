@@ -9,6 +9,7 @@ import {
   type DbWopiLockRow,
 } from '../db/cloud-docs.js';
 import { sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
+import { allowedServerOrigins } from '../security/server-url.js';
 import { PayloadTooLargeError, readResponseBytesBounded } from '../util/bounded-stream.js';
 import { getMimeTypeForFilename, OnlyOfficeServiceError } from './onlyoffice-docbuilder.js';
 import {
@@ -27,6 +28,102 @@ const DISCOVERY_MAX_BYTES = 2 * 1024 * 1024;
 const DISCOVERY_TIMEOUT_MS = 5_000;
 const MAX_WOPI_LOCK_LENGTH = 1024;
 const DEFAULT_WOPI_TOKEN_TTL_SECONDS = 4 * 3600;
+const NATIVE_CONTAINER_PROTOCOLS = new Set(['capacitor:', 'ionic:', 'app:', 'tauri:']);
+
+export const CSP_TRUSTED_NATIVE_FRAME_ANCESTORS = [
+  'https://localhost',
+  'https://localhost:*',
+  'http://localhost',
+  'http://localhost:*',
+  'capacitor://localhost',
+  'ionic://localhost',
+  'app://localhost',
+  'tauri://localhost',
+] as const;
+
+function normalizeHttpOrHttpsOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) return null;
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePostMessageOrigin(env: Pick<Env, 'SERVER_URL'>): string {
+  const raw = env.SERVER_URL?.trim() || 'http://localhost:19138';
+  return normalizeHttpOrHttpsOrigin(raw) ?? 'http://localhost:19138';
+}
+
+export function resolveCollaboraTrustedOrigins(
+  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'ALLOWED_ORIGINS'>,
+): string[] {
+  const out = new Set<string>([resolvePostMessageOrigin(env)]);
+  if (env.COLLABORA_PUBLIC_URL?.trim()) {
+    const pubOrigin = normalizeHttpOrHttpsOrigin(env.COLLABORA_PUBLIC_URL.trim());
+    if (pubOrigin) out.add(pubOrigin);
+  }
+  for (const item of allowedServerOrigins(env)) {
+    const origin = normalizeHttpOrHttpsOrigin(item);
+    if (origin) out.add(origin);
+  }
+  return Array.from(out);
+}
+
+/**
+ * Validate a caller-supplied WebView / browser origin for Collabora WOPI PostMessageOrigin.
+ * Only configured server/CORS origins or exact native container origins on localhost are accepted.
+ */
+export function resolveAllowedClientOrigin(
+  candidate: string | null | undefined,
+  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'ALLOWED_ORIGINS'>,
+): string | null {
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'null' || /[\s;,]/.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (parsed.pathname && parsed.pathname !== '/') return null;
+
+  const hostLower = parsed.hostname.toLowerCase();
+  if (NATIVE_CONTAINER_PROTOCOLS.has(parsed.protocol)) {
+    if (hostLower !== 'localhost' || parsed.port) return null;
+    return `${parsed.protocol}//localhost`;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.origin === 'null') return null;
+  if (hostLower === 'localhost') {
+    return parsed.port === '0' ? null : parsed.origin;
+  }
+
+  return resolveCollaboraTrustedOrigins(env).includes(parsed.origin) ? parsed.origin : null;
+}
+
+/**
+ * Resolve WOPI PostMessageOrigin from an HTTP config request.
+ * When a browser-supplied Origin header is present, it is authoritative and cannot be overridden by ?clientOrigin=.
+ */
+export function resolveRequestWopiPostMessageOrigin(
+  reqOriginHeader: string | undefined,
+  clientOriginQuery: string | undefined,
+  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'ALLOWED_ORIGINS'>,
+): string | undefined {
+  if (typeof reqOriginHeader === 'string' && reqOriginHeader.trim().length > 0) {
+    return resolveAllowedClientOrigin(reqOriginHeader, env) ?? undefined;
+  }
+  return resolveAllowedClientOrigin(clientOriginQuery, env) ?? undefined;
+}
 
 export interface CollaboraResolvedUrls {
   serverBaseUrl: string;
@@ -96,6 +193,7 @@ export interface WopiTokenClaims {
   deviceToken?: string | null;
   sessionName?: string | null;
   allowedRoot?: string | null;
+  postMessageOrigin?: string | null;
   iat?: number;
   exp?: number;
 }
@@ -189,6 +287,10 @@ export function verifyWopiToken(token: string, wopiSecret: string): WopiTokenCla
     allowedRoot:
       typeof payload.allowedRoot === 'string' || payload.allowedRoot === null
         ? payload.allowedRoot
+        : undefined,
+    postMessageOrigin:
+      typeof payload.postMessageOrigin === 'string' || payload.postMessageOrigin === null
+        ? payload.postMessageOrigin
         : undefined,
     iat: typeof payload.iat === 'number' ? payload.iat : undefined,
     exp: typeof payload.exp === 'number' ? payload.exp : undefined,

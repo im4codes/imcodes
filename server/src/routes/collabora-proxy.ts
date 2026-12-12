@@ -7,7 +7,9 @@ import { bodyLimit } from 'hono/body-limit';
 import type { Env } from '../env.js';
 import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
 import {
+  CSP_TRUSTED_NATIVE_FRAME_ANCESTORS,
   resolveCandidateDiscoveryPrefixes,
+  resolveCollaboraTrustedOrigins,
   resolveCollaboraUrls,
 } from '../services/collabora-wopi.js';
 import { resolveOfficeEngine } from '../../../shared/office-engine.js';
@@ -31,6 +33,58 @@ let cachedPreScript: { path: string; mtimeMs: number; bytes: Buffer; hash: strin
 export function clearCollaboraBrandingProxyCacheForTests(): void {
   brandingHashCache.clear();
   cachedPreScript = null;
+}
+
+/**
+ * Rewrite upstream Collabora cool.html Content-Security-Policy frame-ancestors
+ * to allow trusted web deployments and native mobile container origins while
+ * preserving all other CSP directives verbatim.
+ */
+export function rewriteCollaboraCspHeader(
+  cspHeader: string | null | undefined,
+  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'ALLOWED_ORIGINS'>,
+): string {
+  const directives = (cspHeader ?? '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const ancestors = new Set<string>(["'self'"]);
+  const nextDirectives: string[] = [];
+  let frameAncestorsIndex = -1;
+
+  for (const directive of directives) {
+    const tokens = directive.split(/\s+/).filter(Boolean);
+    const name = tokens[0]?.toLowerCase();
+    if (name === 'frame-ancestors') {
+      if (frameAncestorsIndex === -1) {
+        frameAncestorsIndex = nextDirectives.length;
+        nextDirectives.push('');
+      }
+      for (const token of tokens.slice(1)) {
+        const lower = token.toLowerCase();
+        if (lower === "'none'" || token === '*' || lower === "'self'") continue;
+        ancestors.add(token);
+      }
+      continue;
+    }
+    nextDirectives.push(directive);
+  }
+
+  for (const origin of resolveCollaboraTrustedOrigins(env)) {
+    ancestors.add(origin);
+  }
+  for (const nativeOrigin of CSP_TRUSTED_NATIVE_FRAME_ANCESTORS) {
+    ancestors.add(nativeOrigin);
+  }
+
+  const rebuiltFrameAncestors = `frame-ancestors ${Array.from(ancestors).join(' ')}`;
+  if (frameAncestorsIndex >= 0) {
+    nextDirectives[frameAncestorsIndex] = rebuiltFrameAncestors;
+  } else {
+    nextDirectives.push(rebuiltFrameAncestors);
+  }
+  return nextDirectives.join('; ');
 }
 
 function resolveBrandingPreScriptPath(): string | null {
@@ -241,6 +295,7 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
 
         const rawBytes = await readResponseBytesBounded(upstreamRes, COOL_HTML_MAX_BYTES, controller);
         const contentType = upstreamRes.headers.get('content-type') ?? 'text/html; charset=utf-8';
+        const isHtmlResponse = upstreamRes.ok && contentType.toLowerCase().includes('text/html');
         const outHeaders = new Headers();
         upstreamRes.headers.forEach((value, key) => {
           const lower = key.toLowerCase();
@@ -249,6 +304,7 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
             || lower === 'content-encoding'
             || lower === 'transfer-encoding'
             || lower === 'connection'
+            || (isHtmlResponse && lower === 'x-frame-options')
           ) {
             return;
           }
@@ -258,7 +314,11 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
           outHeaders.set('cache-control', 'no-store');
         }
 
-        if (upstreamRes.ok && contentType.toLowerCase().includes('text/html')) {
+        if (isHtmlResponse) {
+          outHeaders.set(
+            'content-security-policy',
+            rewriteCollaboraCspHeader(upstreamRes.headers.get('content-security-policy'), c.env),
+          );
           const [{ cssHash, jsHash }, pre] = await Promise.all([
             resolveBrandingAssetHashes(internalUrl, prefix, version, fallbackVersion),
             Promise.resolve(loadCollaboraBrandingPreScript()),

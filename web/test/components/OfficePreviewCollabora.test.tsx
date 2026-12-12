@@ -1144,4 +1144,143 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     });
     expect(writerPinched.appliedZooms).toEqual([]);
   });
+
+  it('appends valid native clientOrigin to config requests, accepts native postMessage origins in branding-custom.js, and removes 420px/480px minHeight in compact landscape', async () => {
+    // 1. fetchCloudDocOnlyOfficeConfig & fetchOnlyOfficeConfig pass native clientOrigin when available
+    const api = await import('../../src/api.js');
+    const seenUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return new Response(JSON.stringify({ enabled: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...origLocation, origin: 'capacitor://localhost', pathname: '/' },
+    });
+    try {
+      await api.fetchCloudDocOnlyOfficeConfig('cdoc_native', { mode: 'edit', mobile: true });
+      await api.fetchOnlyOfficeConfig('srv-1', { path: '/work/doc.docx', mode: 'edit', mobile: true });
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
+
+    expect(seenUrls[0]).toContain('/api/cloud-docs/cdoc_native/onlyoffice/config');
+    expect(new URL(seenUrls[0]!, 'https://im.example.com').searchParams.get('clientOrigin')).toBe('capacitor://localhost');
+    expect(seenUrls[1]).toContain('/api/server/srv-1/onlyoffice/config');
+    expect(new URL(seenUrls[1]!, 'https://im.example.com').searchParams.get('clientOrigin')).toBe('capacitor://localhost');
+
+    // 2. deploy/collabora/branding-custom.js resolves capacitor://localhost & app.map.wopi.PostMessageOrigin without document.referrer
+    const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const postedReplies: Array<{ data: unknown; targetOrigin: string }> = [];
+    const parentWin = {
+      postMessage: (data: unknown, targetOrigin: string) => {
+        postedReplies.push({ data, targetOrigin });
+      },
+    };
+    const customWin: Record<string, unknown> = {
+      parent: parentWin,
+      location: { search: '?WOPISrc=test&imcodes_mobile=1', origin: 'https://im.example.com', href: 'https://im.example.com/collabora/browser/abc/cool.html' },
+      innerWidth: 390,
+      screen: { width: 390 },
+      postMessageOrigin: 'capacitor://localhost',
+      L: { Browser: { mobile: true } },
+      mode: { isSmallScreenDevice: () => true, isTablet: () => false, getDeviceFormFactor: () => 'mobile' },
+      prefs: { _localStorageCache: {} as Record<string, string> },
+      addEventListener: (name: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(name) ?? [];
+        list.push(fn);
+        winListeners.set(name, list);
+      },
+      app: {
+        file: { permission: 'edit' },
+        isReadOnly: () => false,
+        events: { on: () => {} },
+        map: {
+          _docLoaded: true,
+          getMinZoom: () => 1,
+          getMaxZoom: () => 18,
+          getZoom: () => 6,
+          getCenter: () => ({ lat: 0, lng: 0 }),
+          setZoom: () => {},
+          setView: () => {},
+          getDocType: () => 'spreadsheet',
+          on: () => {},
+          _docLayer: { _docType: 'spreadsheet' },
+          wopi: { PostMessageOrigin: 'https://localhost', _appLoaded: true },
+        },
+      },
+    };
+    const ctx = {
+      window: customWin,
+      URLSearchParams,
+      URL,
+      Event,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      document: {
+        referrer: '',
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        documentElement: { classList: { add: () => {}, remove: () => {}, contains: () => false } },
+      },
+    };
+    vm.runInNewContext(brandingJs, ctx);
+    const msgListeners = winListeners.get('message') ?? [];
+    expect(msgListeners.length).toBeGreaterThan(0);
+
+    for (const fn of msgListeners) {
+      fn({ origin: 'capacitor://localhost', source: parentWin, data: { type: 'imcodes_capture_viewport', requestId: 'r1' } });
+      fn({ origin: 'https://localhost', source: parentWin, data: { type: 'imcodes_capture_viewport', requestId: 'r2' } });
+      fn({ origin: 'https://evil.com', source: parentWin, data: { type: 'imcodes_capture_viewport', requestId: 'r3' } });
+    }
+    expect(postedReplies.map((r) => r.targetOrigin)).toEqual(['capacitor://localhost', 'https://localhost']);
+
+    // 3. Phone landscape (844x390) drops 480/420 minHeight on OfficePreview embedded container & wrap
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 844 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 390 });
+    vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        engine: 'collabora',
+        role: 'editor',
+        allowDownload: true,
+        canManageShare: true,
+        isOwner: true,
+        mode: 'edit',
+        fileType: 'xlsx',
+        documentType: 'cell',
+        wopiSrc: 'https://im.example.com/api/wopi/files/cd_cdoc_land',
+        wopiAccessToken: 'tok-land',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test',
+      }),
+    })));
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { container } = render(
+      <OfficePreview
+        cloudDocId="cdoc_land"
+        path="budget.xlsx"
+        mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="onlyoffice-embedded-wrapper"]')).toBeTruthy();
+    });
+    const wrapperEl = container.querySelector('[data-testid="onlyoffice-embedded-wrapper"]') as HTMLElement;
+    const wrapEl = container.querySelector('.office-preview-editor-wrap') as HTMLElement;
+    expect(wrapperEl.style.minHeight).toBe('0px');
+    expect(wrapEl.style.minHeight).toBe('0px');
+  });
 });

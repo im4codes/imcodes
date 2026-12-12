@@ -5574,6 +5574,14 @@ export async function fetchOnlyOfficeStatus(): Promise<OnlyOfficeStatusResponse>
   return apiFetch<OnlyOfficeStatusResponse>('/api/onlyoffice/status');
 }
 
+function appendClientOriginParam(qs: URLSearchParams): void {
+  if (typeof window === 'undefined' || !window.location?.origin) return;
+  const origin = window.location.origin;
+  if (origin && origin !== 'null') {
+    qs.set('clientOrigin', origin);
+  }
+}
+
 export async function fetchOnlyOfficeConfig(
   serverId: string,
   params: {
@@ -5593,6 +5601,7 @@ export async function fetchOnlyOfficeConfig(
   if (params.sessionName) qs.set('sessionName', params.sessionName);
   if (params.lang) qs.set('lang', params.lang);
   if (params.mobile) qs.set('mobile', '1');
+  appendClientOriginParam(qs);
   return apiFetch<OnlyOfficeConfigResponse>(
     `/api/server/${encodeURIComponent(serverId)}/onlyoffice/config?${qs.toString()}`,
     { method: 'GET' },
@@ -6487,6 +6496,7 @@ export async function fetchCloudDocOnlyOfficeConfig(
   if (params?.mode) qs.set('mode', params.mode);
   if (params?.lang) qs.set('lang', params.lang);
   if (params?.mobile) qs.set('mobile', '1');
+  appendClientOriginParam(qs);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return apiFetch<OnlyOfficeConfigResponse>(
     `/api/cloud-docs/${encodeURIComponent(docId)}/onlyoffice/config${suffix}`,

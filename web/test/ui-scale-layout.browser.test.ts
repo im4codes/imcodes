@@ -1036,6 +1036,44 @@ describe('UI scale layout geometry in real Chromium', () => {
 
         await page.close();
       }
+
+      // CSS-only zoom compensation check (without JS syncOnlyOfficeEditorHostGeometry): 95% mobile zoom must fill wrap without clipping
+      const cssOnlyPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await cssOnlyPage.setContent(`<!doctype html>
+        <html>
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+          <body style="margin:0;width:100vw;height:100vh;">
+            <div class="office-preview-embedded" style="width:100%;height:100%;display:flex;flex-direction:column;">
+              <div class="office-preview-editor-wrap" data-testid="css-wrap" style="flex:1 1 0;width:100%;min-height:0;position:relative;overflow:hidden;">
+                <div class="office-preview-editor-host" data-testid="css-host">
+                  <iframe data-testid="css-iframe" srcdoc="<!doctype html><html><body style='margin:0;width:100%;height:100%;'></body></html>"></iframe>
+                </div>
+              </div>
+            </div>
+          </body>
+        </html>`);
+      await cssOnlyPage.addStyleTag({ content: css });
+      for (const zoomScale of ['0.95', '0.85', '1']) {
+        await cssOnlyPage.evaluate((z) => {
+          document.documentElement.style.setProperty('--imcodes-ui-zoom', z);
+        }, zoomScale);
+        await cssOnlyPage.waitForTimeout(30);
+        const box = await cssOnlyPage.evaluate(() => {
+          const wrap = document.querySelector('[data-testid="css-wrap"]')!.getBoundingClientRect();
+          const host = document.querySelector('[data-testid="css-host"]')!.getBoundingClientRect();
+          const iframe = document.querySelector('[data-testid="css-iframe"]')!.getBoundingClientRect();
+          return {
+            wrap: { width: wrap.width, height: wrap.height },
+            host: { width: host.width, height: host.height },
+            iframe: { width: iframe.width, height: iframe.height },
+          };
+        });
+        expect(Math.abs(box.host.width - box.wrap.width), `CSS zoom=${zoomScale} host width`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.host.height - box.wrap.height), `CSS zoom=${zoomScale} host height`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.iframe.width - box.wrap.width), `CSS zoom=${zoomScale} iframe width`).toBeLessThanOrEqual(2);
+        expect(Math.abs(box.iframe.height - box.wrap.height), `CSS zoom=${zoomScale} iframe height`).toBeLessThanOrEqual(2);
+      }
+      await cssOnlyPage.close();
     } finally {
       await browser.close();
     }

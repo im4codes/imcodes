@@ -77,6 +77,7 @@ import {
   getCollaboraDiscoveryActionUrl,
   issueWopiAccessCredential,
   resolveCollaboraUrls,
+  resolveRequestWopiPostMessageOrigin,
 } from '../services/collabora-wopi.js';
 import {
   CloudDocContentError,
@@ -4143,6 +4144,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
       const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
       const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}`;
+      const postMessageOrigin = resolveRequestWopiPostMessageOrigin(
+        c.req.header('origin'),
+        c.req.query('clientOrigin'),
+        c.env,
+      );
       const { accessToken: wopiAccessToken, accessTokenTtl: wopiAccessTokenTtl } = issueWopiAccessCredential(
         {
           sourceKind: 'cloud_doc',
@@ -4157,6 +4163,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           allowDownload: access.allowDownload,
           ...(typeof auth.sva === 'number' ? { sva: auth.sva } : {}),
           ...(typeof auth.issuedAt === 'number' ? { authIssuedAt: auth.issuedAt } : {}),
+          ...(postMessageOrigin ? { postMessageOrigin } : {}),
         },
         c.env,
         4 * 3600,

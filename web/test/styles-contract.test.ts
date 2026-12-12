@@ -2035,6 +2035,8 @@ describe('styles.css regression contracts', () => {
     expect(cloudDocsPanelRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
     expect(officeEmbeddedBaseRule).toMatch(/overscroll-behavior:\s*contain/);
     expect(officeEmbeddedBaseRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
+    expect(editorHostRule).toMatch(/width:\s*calc\(100%\s*\*\s*var\(--imcodes-ui-zoom,\s*1\)\)/);
+    expect(editorHostRule).toMatch(/height:\s*calc\(100%\s*\*\s*var\(--imcodes-ui-zoom,\s*1\)\)/);
     expect(editorHostRule).toMatch(/zoom:\s*calc\(1\s*\/\s*var\(--imcodes-ui-zoom,\s*1\)\)/);
     expect(iframeRule).toMatch(/height:\s*100%\s*!important/);
     expect(iframeRule).toMatch(/max-height:\s*100%\s*!important/);

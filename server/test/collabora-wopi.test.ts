@@ -19,11 +19,16 @@ import type { CloudDocRow, RecentDocumentRow } from '../src/db/cloud-docs.js';
 import {
   clearCollaboraDiscoveryCache,
   COLLABORA_MOBILE_UI_DEFAULTS,
+  CSP_TRUSTED_NATIVE_FRAME_ANCESTORS,
   buildCollaboraEditorUrl,
   getCollaboraDiscoveryActionUrl,
   parseCollaboraDiscoveryXml,
+  resolveAllowedClientOrigin,
+  resolveCollaboraTrustedOrigins,
   resolveCollaboraUrls,
   resolveCollaboraWopiSecret,
+  resolvePostMessageOrigin,
+  resolveRequestWopiPostMessageOrigin,
   rewriteCollaboraActionUrl,
   WopiLockManager,
   wopiLockManager,
@@ -31,6 +36,7 @@ import {
 import { commitServerFileFromWopi, resetOnlyOfficeDocumentKeyCacheForTests, writeFileToDaemon } from '../src/routes/onlyoffice.js';
 import {
   clearCollaboraBrandingProxyCacheForTests,
+  rewriteCollaboraCspHeader,
   rewriteCollaboraCoolHtml,
 } from '../src/routes/collabora-proxy.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../shared/cloud-docs.js';
@@ -2618,7 +2624,8 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
-            'Content-Security-Policy': "style-src 'self'; script-src 'self' 'unsafe-eval'; default-src 'none'",
+            'X-Frame-Options': 'SAMEORIGIN',
+            'Content-Security-Policy': "style-src 'self'; script-src 'self' 'unsafe-eval'; frame-ancestors 'none' https://upstream.example.com *; default-src 'none'",
           });
           res.end(sampleHtml);
         });
@@ -2650,7 +2657,30 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       expect(receivedQuery).toBe('?WOPISrc=test&permission=readonly&imcodes_mobile=1');
       expect(receivedPostBody).toBe('access_token=tok_123&access_token_ttl=999999');
       expect(res1.headers.get('cache-control')).toBe('no-store');
-      expect(res1.headers.get('content-security-policy')).toContain("script-src 'self' 'unsafe-eval'");
+      expect(res1.headers.get('x-frame-options')).toBeNull();
+      const csp1 = res1.headers.get('content-security-policy') ?? '';
+      expect(csp1).toContain("script-src 'self' 'unsafe-eval'");
+      const frameAncestorsDirective = csp1.split(';').map((s) => s.trim()).find((s) => s.toLowerCase().startsWith('frame-ancestors ')) ?? '';
+      expect(frameAncestorsDirective).toBeTruthy();
+      expect(frameAncestorsDirective).not.toContain("'none'");
+      expect(frameAncestorsDirective.split(/\s+/)).not.toContain('*');
+      expect(frameAncestorsDirective).toContain("'self'");
+      expect(frameAncestorsDirective).toContain('https://im.example.com');
+      expect(frameAncestorsDirective).toContain('https://upstream.example.com');
+      for (const expectedNativeAncestor of CSP_TRUSTED_NATIVE_FRAME_ANCESTORS) {
+        expect(frameAncestorsDirective).toContain(expectedNativeAncestor);
+      }
+      const noUpstreamCsp = rewriteCollaboraCspHeader(null, {
+        SERVER_URL: 'https://app.example.com',
+        COLLABORA_PUBLIC_URL: 'https://office.example.com/collabora',
+        ALLOWED_ORIGINS: 'https://extra.example.com',
+      });
+      expect(noUpstreamCsp).toContain('frame-ancestors');
+      expect(noUpstreamCsp).toContain('https://app.example.com');
+      expect(noUpstreamCsp).toContain('https://office.example.com');
+      expect(noUpstreamCsp).toContain('https://extra.example.com');
+      expect(noUpstreamCsp).toContain('capacitor://localhost');
+      expect(noUpstreamCsp.split(/\s+/)).not.toContain('*');
       const html1 = await res1.text();
       const expectedCssHash1 = sha256Hex(Buffer.from('/* v1 */')).slice(0, 12);
       const expectedJsHash1 = sha256Hex(Buffer.from('window.__v = 1;')).slice(0, 12);
@@ -2720,6 +2750,181 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     } finally {
       clearCollaboraBrandingProxyCacheForTests();
       await new Promise<void>((resolve) => mockCoolwsd.close(() => resolve()));
+      fs.rmSync(tmpStorageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates clientOrigin fail-closed whitelist and preserves native PostMessageOrigin in cloud_doc and server_file CheckFileInfo', async () => {
+    const unitEnv = {
+      SERVER_URL: 'https://app.example.com',
+      COLLABORA_PUBLIC_URL: 'https://office.example.com/collabora',
+      ALLOWED_ORIGINS: 'https://allowed.example.com, *',
+    };
+    expect(resolveCollaboraTrustedOrigins(unitEnv)).toEqual([
+      'https://app.example.com',
+      'https://office.example.com',
+      'https://allowed.example.com',
+    ]);
+    expect(resolvePostMessageOrigin(unitEnv)).toBe('https://app.example.com');
+
+    // Accepted native & configured origins
+    expect(resolveAllowedClientOrigin('https://localhost', unitEnv)).toBe('https://localhost');
+    expect(resolveAllowedClientOrigin('https://localhost:8443', unitEnv)).toBe('https://localhost:8443');
+    expect(resolveAllowedClientOrigin('http://localhost:5173', unitEnv)).toBe('http://localhost:5173');
+    expect(resolveAllowedClientOrigin('capacitor://localhost', unitEnv)).toBe('capacitor://localhost');
+    expect(resolveAllowedClientOrigin('ionic://localhost', unitEnv)).toBe('ionic://localhost');
+    expect(resolveAllowedClientOrigin('app://localhost', unitEnv)).toBe('app://localhost');
+    expect(resolveAllowedClientOrigin('tauri://localhost', unitEnv)).toBe('tauri://localhost');
+    expect(resolveAllowedClientOrigin('https://allowed.example.com', unitEnv)).toBe('https://allowed.example.com');
+
+    // Rejected spoofed / untrusted / malformed origins
+    for (const badOrigin of [
+      null,
+      undefined,
+      '',
+      '*',
+      'null',
+      'https://evil.com',
+      'https://localhost.evil.com',
+      'https://sub.localhost',
+      'capacitor://evil.com',
+      'capacitor://localhost:8080',
+      'capacitor://localhost/path',
+      'https://user:pass@localhost',
+      'https://localhost/extra',
+      'https://localhost?q=1',
+      'javascript:alert(1)',
+      'https://localhost:0',
+    ]) {
+      expect(resolveAllowedClientOrigin(badOrigin, unitEnv)).toBeNull();
+    }
+
+    // Request Origin header overrides untrusted or spoofed ?clientOrigin=
+    expect(resolveRequestWopiPostMessageOrigin('https://evil.com', 'https://localhost', unitEnv)).toBeUndefined();
+    expect(resolveRequestWopiPostMessageOrigin('null', 'https://localhost', unitEnv)).toBeUndefined();
+    expect(resolveRequestWopiPostMessageOrigin('capacitor://localhost', 'https://evil.com', unitEnv)).toBe('capacitor://localhost');
+    expect(resolveRequestWopiPostMessageOrigin(undefined, 'https://localhost:5173', unitEnv)).toBe('https://localhost:5173');
+
+    // End-to-end cloud_doc & server_file WOPI PostMessageOrigin flow
+    const { db, docs } = createWopiTestDb();
+    const tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wopi-origin-test-'));
+    try {
+      const storage = new LocalCloudDocStorage(tmpStorageDir);
+      const docxBytes = await buildCloudDocBytesFromContent('.docx', 'native origin test');
+      const written = await storage.write('owner-1/cd_origin_v1', docxBytes);
+      docs.set('cd_origin', {
+        id: 'cd_origin',
+        user_id: 'owner-1',
+        folder_id: null,
+        name: 'origin.docx',
+        ext: '.docx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        storage_key: 'owner-1/cd_origin_v1',
+        size_bytes: written.sizeBytes,
+        content_sha256: written.sha256,
+        doc_version: 1,
+        ai_index_mode: 'auto',
+        ai_summary: null,
+        ai_summary_source: null,
+        created_at: 1000,
+        updated_at: 1000,
+        last_opened_at: null,
+      });
+
+      const daemonWs = new EventEmitter();
+      const fakeBridge = {
+        daemonWs,
+        sendToDaemon: vi.fn((raw: string) => {
+          const msg = JSON.parse(raw) as { type: string; requestId: string };
+          queueMicrotask(() => {
+            daemonWs.emit('message', JSON.stringify({
+              type: 'fs.read_response',
+              requestId: msg.requestId,
+              status: 'ok',
+              size: docxBytes.length,
+              mtime: 1700000000000,
+            }));
+          });
+        }),
+        sendFileTransferRequest: vi.fn(),
+        isDaemonConnected: () => true,
+        hasDaemonCapability: (cap: string) => cap === FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+      };
+      vi.spyOn(WsBridge, 'get').mockReturnValue(fakeBridge as unknown as WsBridge);
+      vi.spyOn(WsBridge, 'find').mockReturnValue(fakeBridge as unknown as WsBridge);
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(UPSTREAM_DISCOVERY_XML, { status: 200 })));
+
+      const app = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage });
+
+      // 1. iOS Capacitor / HTTPS localhost WebView preserves native origin
+      for (const nativeOrigin of ['https://localhost', 'capacitor://localhost']) {
+        const cfgRes = await app.request(
+          `/api/cloud-docs/cd_origin/onlyoffice/config?mode=edit&clientOrigin=${encodeURIComponent(nativeOrigin)}`,
+          {
+            headers: {
+              Authorization: bearer('owner-1'),
+              Origin: nativeOrigin,
+            },
+          },
+        );
+        expect(cfgRes.status).toBe(200);
+        const cfg = await cfgRes.json() as { wopiAccessToken: string };
+        const infoRes = await app.request(
+          `/api/wopi/files/cd_cd_origin?access_token=${encodeURIComponent(cfg.wopiAccessToken)}`,
+        );
+        expect(infoRes.status).toBe(200);
+        expect(await infoRes.json()).toMatchObject({ PostMessageOrigin: nativeOrigin });
+      }
+
+      // 2. server_file route preserves capacitor://localhost origin into CheckFileInfo
+      const srvCfgRes = await app.request(
+        `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/tmp/report.docx')}&mode=edit&clientOrigin=${encodeURIComponent('capacitor://localhost')}`,
+        {
+          headers: {
+            Authorization: bearer('owner-1'),
+            Origin: 'capacitor://localhost',
+          },
+        },
+      );
+      expect(srvCfgRes.status).toBe(200);
+      const srvCfg = await srvCfgRes.json() as { wopiSrc: string; wopiAccessToken: string };
+      const srvFileId = decodeURIComponent(/\/api\/wopi\/files\/([^?]+)/.exec(srvCfg.wopiSrc)![1]!);
+      const srvInfoRes = await app.request(
+        `/api/wopi/files/${encodeURIComponent(srvFileId)}?serverId=srv-1&access_token=${encodeURIComponent(srvCfg.wopiAccessToken)}`,
+      );
+      expect(srvInfoRes.status).toBe(200);
+      expect(await srvInfoRes.json()).toMatchObject({ PostMessageOrigin: 'capacitor://localhost' });
+
+      // 3. Untrusted Origin / clientOrigin falls back to configured SERVER_URL origin (fail-closed)
+      const evilHeaderRes = await app.request(
+        `/api/cloud-docs/cd_origin/onlyoffice/config?mode=edit&clientOrigin=${encodeURIComponent('https://localhost')}`,
+        {
+          headers: {
+            Authorization: bearer('owner-1'),
+            Origin: 'https://evil.com',
+          },
+        },
+      );
+      expect(evilHeaderRes.status).toBe(200);
+      const evilHeaderCfg = await evilHeaderRes.json() as { wopiAccessToken: string };
+      const evilHeaderInfo = await app.request(
+        `/api/wopi/files/cd_cd_origin?access_token=${encodeURIComponent(evilHeaderCfg.wopiAccessToken)}`,
+      );
+      expect(await evilHeaderInfo.json()).toMatchObject({ PostMessageOrigin: 'https://im.example.com' });
+
+      const evilQueryRes = await app.request(
+        `/api/cloud-docs/cd_origin/onlyoffice/config?mode=edit&clientOrigin=${encodeURIComponent('https://localhost.evil.com')}`,
+        {
+          headers: { Authorization: bearer('owner-1') },
+        },
+      );
+      expect(evilQueryRes.status).toBe(200);
+      const evilQueryCfg = await evilQueryRes.json() as { wopiAccessToken: string };
+      const evilQueryInfo = await app.request(
+        `/api/wopi/files/cd_cd_origin?access_token=${encodeURIComponent(evilQueryCfg.wopiAccessToken)}`,
+      );
+      expect(await evilQueryInfo.json()).toMatchObject({ PostMessageOrigin: 'https://im.example.com' });
+    } finally {
       fs.rmSync(tmpStorageDir, { recursive: true, force: true });
     }
   });

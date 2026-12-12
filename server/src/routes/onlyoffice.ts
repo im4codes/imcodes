@@ -80,6 +80,7 @@ import {
   getCollaboraDiscoveryActionUrl,
   issueWopiAccessCredential,
   resolveCollaboraUrls,
+  resolveRequestWopiPostMessageOrigin,
 } from '../services/collabora-wopi.js';
 import {
   OnlyOfficeServiceError,
@@ -1905,6 +1906,11 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     const fileId = buildWopiServerFileId(serverId, normPath);
     const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
     const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}?serverId=${encodeURIComponent(serverId)}`;
+    const postMessageOrigin = resolveRequestWopiPostMessageOrigin(
+      c.req.header('origin'),
+      c.req.query('clientOrigin'),
+      c.env,
+    );
     const { accessToken: wopiAccessToken, accessTokenTtl: wopiAccessTokenTtl } = issueWopiAccessCredential(
       {
         sourceKind: 'server_file',
@@ -1923,6 +1929,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
         deviceToken,
         sessionName,
         allowedRoot: access.targetPath ?? null,
+        ...(postMessageOrigin ? { postMessageOrigin } : {}),
       },
       c.env,
       4 * 3600,

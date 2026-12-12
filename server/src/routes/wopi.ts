@@ -46,7 +46,9 @@ import {
   scheduleCloudDocAutoSummary,
 } from './cloud-docs.js';
 import {
+  resolveAllowedClientOrigin,
   resolveCollaboraWopiSecret,
+  resolvePostMessageOrigin,
   verifyWopiToken,
   wopiLockManager,
   type WopiLockManager,
@@ -279,15 +281,6 @@ function createBoundedNodeWebStream(nodeStream: Readable, maxBytes: number): Rea
   });
 }
 
-function resolvePostMessageOrigin(env: Pick<Env, 'SERVER_URL'>): string {
-  const raw = env.SERVER_URL?.trim() || 'http://localhost:19138';
-  try {
-    return new URL(raw).origin;
-  } catch {
-    return 'http://localhost:19138';
-  }
-}
-
 async function runWithCloudDocTx<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
   if (typeof db.transaction === 'function') {
     return db.transaction(fn);
@@ -312,7 +305,7 @@ export function createWopiRoutes(
     if (authCtx instanceof Response) return authCtx;
 
     const { canWrite, allowDownload, allowedRoot, cloudDoc } = authCtx;
-    const postMessageOrigin = resolvePostMessageOrigin(c.env);
+    const postMessageOrigin = resolveAllowedClientOrigin(claims.postMessageOrigin, c.env) ?? resolvePostMessageOrigin(c.env);
 
     if (claims.sourceKind === 'cloud_doc') {
       const doc = cloudDoc!;

@@ -26895,8 +26895,8 @@ button.quick-agent-delegation-preset.active {
   position: absolute;
   top: 0;
   left: 0;
-  width: 100%;
-  height: 100%;
+  width: calc(100% * var(--imcodes-ui-zoom, 1));
+  height: calc(100% * var(--imcodes-ui-zoom, 1));
   max-height: none !important;
   zoom: calc(1 / var(--imcodes-ui-zoom, 1));
 }

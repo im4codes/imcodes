@@ -1963,6 +1963,7 @@ function OnlyOfficeEmbeddedEditor({
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
   const isCompactMobile = isMobileOnlyOfficeViewport();
+  const isCompactHeight = typeof window !== 'undefined' && window.innerHeight > 0 && window.innerHeight <= 520;
   const hasFallbackLocal = Boolean(onFallbackLocal);
   const onEmbeddedControlsStateChangeRef = useRef(onEmbeddedControlsStateChange);
   onEmbeddedControlsStateChangeRef.current = onEmbeddedControlsStateChange;
@@ -2051,7 +2052,7 @@ function OnlyOfficeEmbeddedEditor({
         width: '100%',
         height: isFullscreen ? 'var(--vvh, 100%)' : '100%',
         maxHeight: isFullscreen ? 'var(--vvh, 100%)' : '100%',
-        minHeight: isFullscreen ? 'var(--vvh, 100%)' : (isCompactMobile ? 0 : 480),
+        minHeight: isFullscreen ? 'var(--vvh, 100%)' : (isCompactMobile || isCompactHeight ? 0 : 480),
         overflow: 'hidden',
         boxSizing: isFullscreen ? 'border-box' : undefined,
         paddingTop: isFullscreen ? 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))' : undefined,
@@ -2254,7 +2255,7 @@ function OnlyOfficeEmbeddedEditor({
       <div
         ref={editorWrapRef}
         className="office-preview-editor-wrap"
-        style={{ flex: '1 1 0', width: '100%', minWidth: 0, minHeight: isFullscreen || isCompactMobile ? 0 : 420, position: 'relative', overflow: 'hidden' }}
+        style={{ flex: '1 1 0', width: '100%', minWidth: 0, minHeight: isFullscreen || isCompactMobile || isCompactHeight ? 0 : 420, position: 'relative', overflow: 'hidden' }}
       >
         {externalUpdateBanner && (
           <div
