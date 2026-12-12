@@ -3,6 +3,7 @@ use crate::enrollment::{is_valid_node_id, ControlledNodeCredential};
 use crate::extension::RemoteDesktopBridge;
 use crate::remote_desktop::{
     constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
+    sanitize_known_consent_error, sanitize_known_local_password_error,
     validate_local_password_secret, LocalPanelConnection, LocalPanelConsentRequest,
     LocalPanelPasswordState, LocalTrafficHistory,
 };
@@ -1358,6 +1359,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             };
             let mut snapshot = state.callbacks.status().await;
             snapshot.public_node_id = public_node_id;
+            if let Some(ref mut lpw) = snapshot.local_password {
+                lpw.last_error = lpw
+                    .last_error
+                    .as_deref()
+                    .map(|e| sanitize_known_local_password_error(e).to_string());
+            }
             let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
             reply_json(&mut stream, 200, &val).await;
             return;
@@ -1535,8 +1542,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 Ok(true) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
                 Ok(false) => reply_text(&mut stream, 404, "not_found").await,
                 Err(err) => {
-                    let safe = sanitize_local_action_error(&err);
-                    let status = match safe.as_str() {
+                    let safe = sanitize_known_consent_error(&err);
+                    let status = match safe {
                         "consent_expired" | "daemon_generation_changed" | "access_paused"
                         | "offline" => 409,
                         "unsupported_in_edge_build" => 501,
@@ -1587,8 +1594,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                     .await;
                 }
                 Err(err) => {
-                    let safe = sanitize_local_action_error(&err);
-                    let status = local_password_error_http_status(&safe);
+                    let safe = sanitize_known_local_password_error(&err);
+                    let status = local_password_error_http_status(safe);
                     reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
                 }
             }
@@ -1603,24 +1610,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 .await;
             }
             Err(err) => {
-                let safe = sanitize_local_action_error(&err);
-                let status = local_password_error_http_status(&safe);
+                let safe = sanitize_known_local_password_error(&err);
+                let status = local_password_error_http_status(safe);
                 reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
             }
         },
         _ => reply_text(&mut stream, 400, "invalid_action").await,
-    }
-}
-
-fn sanitize_local_action_error(err: &str) -> String {
-    let safe = redact_remote_desktop_local_secrets(err, false)
-        .chars()
-        .take(120)
-        .collect::<String>();
-    if safe.is_empty() {
-        "action_failed".to_string()
-    } else {
-        safe
     }
 }
 
@@ -2682,7 +2677,7 @@ mod tests {
                             expires_at: None,
                             generation: Some(1),
                             claimed: Some(false),
-                            last_error: None,
+                            last_error: Some("raw unkeyed secret PlaintextSecret99 rejected".into()),
                             busy: false,
                         }),
                     }
@@ -2758,7 +2753,7 @@ mod tests {
         .await;
         let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
 
-        // /api/state exposes consent metadata and password policy without secret
+        // /api/state exposes consent metadata and maps unknown password errors to fixed code without secrets
         let (code, _, state_body) = send_raw_http(
             addr,
             &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
@@ -2768,6 +2763,8 @@ mod tests {
         assert!(state_body.contains("\"approvalId\":\"appr_ui_1\""));
         assert!(state_body.contains("\"localPassword\""));
         assert!(!state_body.contains("\"password\""));
+        assert!(!state_body.contains("PlaintextSecret99"));
+        assert!(state_body.contains("\"lastError\":\"local_password_failed\""));
 
         // Missing CSRF on local_password_set -> 403
         let set_ok = r#"{"action":"local_password_set","password":"valid_secret_123","policy":"1h"}"#;
@@ -2807,7 +2804,7 @@ mod tests {
         assert!(!body.contains("valid_secret_123"));
         assert!(body.contains("\"policy\":\"1h\""));
 
-        // Error password redaction
+        // Error maps unkeyed/secret server strings strictly to fixed allowlist error code
         let leak_pw = r#"{"action":"local_password_set","password":"leak_err_secret_99","policy":"once"}"#;
         let (code, _, body) = send_raw_http(
             addr,
@@ -2819,7 +2816,7 @@ mod tests {
         .await;
         assert_eq!(code, 500);
         assert!(!body.contains("leak_err_secret_99"));
-        assert!(body.contains("password=[REDACTED]"));
+        assert!(body.contains("\"error\":\"local_password_failed\""));
 
         // Valid clear -> 200
         let clr = r#"{"action":"local_password_clear"}"#;

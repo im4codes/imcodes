@@ -34,6 +34,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var localPwErrorKey = '';
   var localPwServerError = '';
   var lastSetLocalPassword = '';
+  var lastSetLocalPasswordGen = null;
   var consentBusy = false;
   var activeConsentId = '';
   var SESSION_RELOAD_KEY = 'aidesk-local-session-reload';
@@ -460,23 +461,35 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     $('setupBindSubmitBtn').disabled = Boolean(inProgress);
   }
 
+  function clearLocalPasswordCopy() {
+    lastSetLocalPassword = '';
+    lastSetLocalPasswordGen = null;
+  }
+  function canCopyLocalPassword() {
+    if (!state || state.setup || offline) return false;
+    var lp = state.localPassword || null;
+    if (!lp || !lp.enabled) return false;
+    if (typeof lp.generation !== 'number' || lp.generation !== lastSetLocalPasswordGen) return false;
+    return Boolean(lastSetLocalPassword);
+  }
   function renderLocalPassword() {
     var card = $('localPwCard');
     if (!card) return;
     if (!state || state.setup) {
+      clearLocalPasswordCopy();
       card.hidden = true;
       return;
     }
     card.hidden = false;
     var lp = state.localPassword || null;
     var enabled = Boolean(lp && lp.enabled);
+    if (!canCopyLocalPassword()) clearLocalPasswordCopy();
     var busy = localPwBusy || Boolean(lp && lp.busy);
     var pill = $('localPwPill');
     var statusEl = $('localPwStatusText');
     if (!enabled) {
       pill.className = 'pill';
       statusEl.textContent = T('localPwInactive');
-      lastSetLocalPassword = '';
     } else if (lp.policy === 'once') {
       pill.className = lp.claimed ? 'pill busy' : 'pill online';
       statusEl.textContent = T(lp.claimed ? 'localPwOnceClaimed' : 'localPwOncePending');
@@ -495,7 +508,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     var errText = '';
     if (localPwErrorKey) errText = T(localPwErrorKey);
     else if (localPwServerError) errText = localPwServerError;
-    else if (lp && lp.lastError) errText = lp.lastError;
+    else if (lp && lp.lastError) errText = mapLocalPwError(lp.lastError);
     $('localPwErr').hidden = !errText;
     $('localPwErr').textContent = errText;
     $('localPwToggleBtn').textContent = T(localPwVisible ? 'localPwHide' : 'localPwShow');
@@ -505,8 +518,9 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     $('localPwGenBtn').disabled = busy;
     $('localPwClearBtn').hidden = !enabled;
     $('localPwClearBtn').disabled = busy || offline;
-    $('localPwCopyBtn').hidden = !(enabled && lastSetLocalPassword);
-    $('localPwCopyBtn').disabled = busy;
+    var copyAllowed = canCopyLocalPassword();
+    $('localPwCopyBtn').hidden = !copyAllowed;
+    $('localPwCopyBtn').disabled = busy || !copyAllowed;
   }
 
   function renderConsentModal() {
@@ -651,7 +665,9 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
       if (isSessionReloadError(err)) return;
       appliedLoadSeq = seq;
       offline = true;
+      clearLocalPasswordCopy();
       renderStatus();
+      renderLocalPassword();
     });
   }
   function post(path, body) {
@@ -912,7 +928,11 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     }
     if ($('localPwCopyBtn')) {
       $('localPwCopyBtn').onclick = function () {
-        if (!lastSetLocalPassword) return;
+        if (!canCopyLocalPassword()) {
+          clearLocalPasswordCopy();
+          renderLocalPassword();
+          return;
+        }
         var msg = T('localPwCopyTemplate', { id: fmtId(B.publicNodeId), password: lastSetLocalPassword });
         copyTextToClipboard(msg, $('localPwCopyBtn'), 'copied');
       };
@@ -943,15 +963,24 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           return;
         }
         var policy = $('localPwPolicy').value || 'once';
+        clearLocalPasswordCopy();
         localPwBusy = true;
         renderLocalPassword();
         var reloading = false;
         post(B.actionPath, { action: 'local_password_set', password: pw, policy: policy }).then(function (response) {
           if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
           if (response.ok) {
-            lastSetLocalPassword = pw;
-            $('localPwInput').value = '';
-            return null;
+            return response.json().catch(function () { return null; }).then(function (data) {
+              var lp = data && data.localPassword ? data.localPassword : null;
+              if (lp && lp.enabled && typeof lp.generation === 'number') {
+                lastSetLocalPassword = pw;
+                lastSetLocalPasswordGen = lp.generation;
+                if (state && typeof state === 'object') state.localPassword = lp;
+              } else {
+                clearLocalPasswordCopy();
+              }
+              $('localPwInput').value = '';
+            });
           }
           return response.json().catch(function () { return null; }).then(function (data) {
             var code = data && data.error ? data.error : '';
@@ -969,6 +998,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if ($('localPwClearBtn')) {
       $('localPwClearBtn').onclick = function () {
         if (localPwBusy) return;
+        clearLocalPasswordCopy();
         localPwBusy = true;
         localPwErrorKey = '';
         localPwServerError = '';
@@ -977,7 +1007,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         post(B.actionPath, { action: 'local_password_clear' }).then(function (response) {
           if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
           if (response.ok) {
-            lastSetLocalPassword = '';
+            clearLocalPasswordCopy();
             $('localPwInput').value = '';
             return null;
           }

@@ -1110,6 +1110,41 @@ pub fn is_valid_local_password_policy(policy: &str) -> bool {
     matches!(policy, "once" | "1h" | "1d" | "permanent")
 }
 
+pub fn sanitize_known_local_password_error(err: &str) -> &'static str {
+    match err {
+        "password_too_short" => "password_too_short",
+        "password_too_long" => "password_too_long",
+        "password_invalid_chars" => "password_invalid_chars",
+        "invalid_policy" => "invalid_policy",
+        "not_ready" => "not_ready",
+        "offline" => "offline",
+        "disconnected" => "disconnected",
+        "auth_revoked" => "auth_revoked",
+        "reauthenticated" => "reauthenticated",
+        "timeout" => "timeout",
+        "host_mismatch" => "host_mismatch",
+        "daemon_generation_changed" => "daemon_generation_changed",
+        "rate_limited" => "rate_limited",
+        "unsupported" => "unsupported",
+        "unsupported_in_edge_build" => "unsupported_in_edge_build",
+        "local_password_failed" => "local_password_failed",
+        _ => "local_password_failed",
+    }
+}
+
+pub fn sanitize_known_consent_error(err: &str) -> &'static str {
+    match err {
+        "invalid_approval_id" => "invalid_approval_id",
+        "invalid_decision" => "invalid_decision",
+        "access_paused" => "access_paused",
+        "consent_expired" => "consent_expired",
+        "daemon_generation_changed" => "daemon_generation_changed",
+        "offline" => "offline",
+        "unsupported_in_edge_build" => "unsupported_in_edge_build",
+        _ => "action_failed",
+    }
+}
+
 pub fn validate_local_password_secret(password: &str) -> Result<(), &'static str> {
     let len = password.len();
     if len < REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES {
@@ -1272,9 +1307,8 @@ pub fn validate_local_password_state(
         None => None,
         Some(v) => Some(
             v.as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
-                .ok_or("local_password_state_error")?
-                .to_string(),
+                .map(|s| sanitize_known_local_password_error(s).to_string())
+                .ok_or("local_password_state_error")?,
         ),
     };
     let host_id = match opt_non_null_field(obj, "hostId") {
