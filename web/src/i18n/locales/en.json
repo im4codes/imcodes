@@ -1711,11 +1711,26 @@
     "loading_bind_command": "Loading...",
     "install_bind_panel_title": "Install & bind commands",
     "clipboard_fallback_hint": "Clipboard write was blocked by the browser — please copy manually below.",
-    "copy_bind_error": "Failed to load bind command ({{detail}})."
+    "copy_bind_error": "Failed to load bind command ({{detail}}).",
+    "cli_install_section_title": "Option 1: One-line CLI install & bind (built-in R2 / regional mirrors, auto-installs Node)",
+    "desktop_install_title": "Option 2: Install Desktop App directly (zero environment setup — built-in Daemon & node runtime)",
+    "desktop_install_hint": "After installing the desktop app, sign in directly or run imcodes bind in its terminal.",
+    "desktop_recommended_badge": "Current OS",
+    "bind_existing_title": "Option 3: Already have the CLI Daemon installed? Bind directly",
+    "npm_fallback_title": "Fallback: Manual install & bind via npm (use when the install script cannot run)",
+    "copy_npm_install_bind": "Copy npm fallback",
+    "npm_fallback_mirror_hint": "In China / slow registry networks, add this mirror flag before &&:"
   },
   "getting_started": {
     "step1_pending": "Step 1: Generate an API Key",
-    "step1_done": "✓ Step 1: API Key ready"
+    "step1_done": "✓ Step 1: API Key ready",
+    "title": "Connect a Device",
+    "subtitle": "Install IM.codes on your computer via CLI or Desktop App and bind it to your account.",
+    "step2_title": "Step 2: Choose an installation & bind method on your machine",
+    "step2_generate_hint": "Generate an API Key in Step 1 to fill in your personal bind URL and enable one-click copy. Desktop installers below work right away.",
+    "existing_key_note": "Replace <your-api-key> with your key, or copy a full command anytime from the API Keys tab.",
+    "rebind_hint": "Auto-starts on login (macOS / Linux). Re-binding on the same machine replaces the previous server connection.",
+    "waiting_device": "Waiting for your device to appear..."
   },
   "language": {
     "label": "Language",

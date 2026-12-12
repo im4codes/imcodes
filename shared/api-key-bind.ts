@@ -18,7 +18,11 @@ export interface DaemonBindCommands {
   windowsInstallBind: string;
   bindOnly: string;
   npmFallback: string;
+  npmInstallBind: string;
+  npmMirrorInstallBind: string;
 }
+
+export const NPM_TENCENT_MIRROR_REGISTRY = 'https://mirrors.cloud.tencent.com/npm/';
 
 /** Build copyable daemon install+bind commands from a bind URL. */
 export function buildDaemonBindCommands(bindUrl: string): DaemonBindCommands {
@@ -28,5 +32,7 @@ export function buildDaemonBindCommands(bindUrl: string): DaemonBindCommands {
     windowsInstallBind: `irm https://im.codes/install.ps1 | iex; imcodes bind ${bindUrl}`,
     bindOnly: `imcodes bind ${bindUrl}`,
     npmFallback: 'npm install -g imcodes',
+    npmInstallBind: `npm install -g imcodes && imcodes bind ${bindUrl}`,
+    npmMirrorInstallBind: `npm install -g imcodes --registry=${NPM_TENCENT_MIRROR_REGISTRY} && imcodes bind ${bindUrl}`,
   };
 }

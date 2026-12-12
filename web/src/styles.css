@@ -25496,6 +25496,84 @@ button.quick-agent-delegation-preset.active {
   border-radius: 6px;
   padding: 6px 8px;
 }
+.daemon-install-guide {
+  gap: 12px;
+  min-width: 0;
+}
+.daemon-guide-pending-hint {
+  margin-bottom: 0;
+  color: #fbbf24;
+}
+.daemon-guide-section {
+  min-width: 0;
+}
+.daemon-guide-section-title {
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.daemon-guide-stack {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.daemon-guide-desktop-card {
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.daemon-guide-desktop-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.daemon-guide-download-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  text-decoration: none;
+  max-width: 100%;
+  white-space: normal;
+}
+.daemon-guide-download-link.is-current-os {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.14);
+  color: #f8fafc;
+}
+.daemon-guide-os-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.24);
+  color: #7dd3fc;
+}
+.daemon-guide-fallback {
+  border-top: 1px dashed rgba(148, 163, 184, 0.22);
+  padding-top: 10px;
+}
+.daemon-guide-inline-code {
+  color: #cbd5e1;
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 4px;
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.getting-started-card {
+  min-width: 0;
+}
+.getting-started-guide-box {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  padding: 14px;
+  min-width: 0;
+}
 .api-key-toolbar {
   display: flex;
   justify-content: space-between;

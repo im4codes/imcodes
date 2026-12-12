@@ -172,15 +172,32 @@ describe('ApiKeyManager', () => {
 
     const expectedUnix = 'curl -fsSL https://im.codes/install.sh | bash && imcodes bind https://app.im.codes/bind/imc_bind_abc';
     const expectedWin = 'irm https://im.codes/install.ps1 | iex; imcodes bind https://app.im.codes/bind/imc_bind_abc';
+    const expectedBindOnly = 'imcodes bind https://app.im.codes/bind/imc_bind_abc';
+    const expectedNpm = 'npm install -g imcodes && imcodes bind https://app.im.codes/bind/imc_bind_abc';
     expect(screen.getByText(expectedUnix)).toBeTruthy();
     expect(screen.getByText(expectedWin)).toBeTruthy();
-    expect(screen.getByText('npm install -g imcodes')).toBeTruthy();
+    expect(screen.getByText(expectedBindOnly)).toBeTruthy();
+    expect(screen.getByText(expectedNpm)).toBeTruthy();
+    expect(document.body.textContent).toContain('--registry=https://mirrors.cloud.tencent.com/npm/');
+
+    for (const path of [
+      '/api/downloads/latest/desktop-mac',
+      '/api/downloads/latest/desktop-mac-intel',
+      '/api/downloads/latest/desktop-win',
+      '/api/downloads/latest/desktop-linux-deb',
+      '/api/downloads/latest/desktop-linux-sh',
+    ]) {
+      expect(document.querySelector(`a[href="https://app.im.codes${path}"]`)).toBeTruthy();
+    }
 
     fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_bind_unix' }));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedUnix);
 
     fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_bind_win' }));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedWin);
+
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_npm_install_bind' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedNpm);
   });
 
   it('shows scope badges, supports one-click install+bind copy on active bind_only rows, and handles clipboard rejection fallback', async () => {
@@ -214,6 +231,8 @@ describe('ApiKeyManager', () => {
       );
     });
     expect(screen.getByText('irm https://im.codes/install.ps1 | iex; imcodes bind https://app.im.codes/bind/deck_secret_123')).toBeTruthy();
+    expect(screen.getByText('npm install -g imcodes && imcodes bind https://app.im.codes/bind/deck_secret_123')).toBeTruthy();
+    expect(document.querySelector('a[href="https://app.im.codes/api/downloads/latest/desktop-mac"]')).toBeTruthy();
 
     // 2. Rejected clipboard write triggers visible manual-copy fallback without throwing
     (navigator.clipboard.writeText as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('NotAllowedError'));

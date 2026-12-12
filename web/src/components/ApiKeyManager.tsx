@@ -8,6 +8,7 @@ import {
   type DaemonBindCommands,
 } from '@shared/api-key-bind.js';
 import { apiFetch, getApiBaseUrl } from '../api.js';
+import { DaemonInstallGuide } from './DaemonInstallGuide.js';
 
 export const API_KEYS_PAGE_SIZE = 6;
 
@@ -41,9 +42,11 @@ type CopyTarget =
   | 'bind_command'
   | 'install_bind_unix'
   | 'install_bind_win'
+  | 'install_npm'
   | 'revealed_unix'
   | 'revealed_win'
-  | 'revealed_bind';
+  | 'revealed_bind'
+  | 'revealed_npm';
 
 async function writeClipboardText(text: string): Promise<boolean> {
   try {
@@ -226,11 +229,18 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
 
   const handleCopy = (target: CopyTarget, text: string) => {
     if (!text) return;
+    const isRevealed = target.startsWith('revealed_');
     void writeClipboardText(text).then((ok) => {
       if (ok) {
-        setBannerCopyFallback(false);
+        if (isRevealed) {
+          setRevealedBind((prev) => (prev ? { ...prev, clipboardFallback: false } : prev));
+        } else {
+          setBannerCopyFallback(false);
+        }
         setCopiedTarget(target);
         setTimeout(() => setCopiedTarget((prev) => (prev === target ? null : prev)), 2000);
+      } else if (isRevealed) {
+        setRevealedBind((prev) => (prev ? { ...prev, clipboardFallback: true } : prev));
       } else {
         setBannerCopyFallback(true);
       }
@@ -303,56 +313,40 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
             {bannerCopyFallback && (
               <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
             )}
-            <div class="api-key-banner-grid">
-              <div>
-                <div class="api-key-banner-label">{t('api_key.unix_install_bind_command')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{commands.unixInstallBind}</code>
-                  <button type="button" class="btn btn-primary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('install_bind_unix', commands.unixInstallBind)}>
-                    {copiedTarget === 'install_bind_unix' ? t('api_key.copied') : t('api_key.copy_install_bind_unix')}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.win_install_bind_command')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{commands.windowsInstallBind}</code>
-                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('install_bind_win', commands.windowsInstallBind)}>
-                    {copiedTarget === 'install_bind_win' ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.bind_command')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{commands.bindOnly}</code>
-                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_command', commands.bindOnly)}>
-                    {copiedTarget === 'bind_command' ? t('api_key.copied') : t('api_key.copy_bind_command')}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.bind_url')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{commands.bindUrl}</code>
-                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_url', commands.bindUrl)}>
-                    {copiedTarget === 'bind_url' ? t('api_key.copied') : t('api_key.copy')}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.raw_key')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{newKey}</code>
-                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('key', newKey)}>
-                    {copiedTarget === 'key' ? t('api_key.copied') : t('api_key.copy')}
-                  </button>
-                </div>
-              </div>
-              <div class="api-key-banner-hint">
-                {t('api_key.install_npm_fallback')}: <code>{commands.npmFallback}</code>
-              </div>
-            </div>
+            <DaemonInstallGuide
+              commands={commands}
+              downloadBaseUrl={getApiBaseUrl()}
+              copiedTarget={copiedTarget}
+              onCopy={(target, text) => handleCopy(target as CopyTarget, text)}
+              copyTargets={{
+                unix: 'install_bind_unix',
+                win: 'install_bind_win',
+                bind: 'bind_command',
+                npm: 'install_npm',
+              }}
+              extraRows={(
+                <>
+                  <div>
+                    <div class="api-key-banner-label">{t('api_key.bind_url')}</div>
+                    <div class="api-key-banner-row">
+                      <code class="api-key-banner-code">{commands.bindUrl}</code>
+                      <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_url', commands.bindUrl)}>
+                        {copiedTarget === 'bind_url' ? t('api_key.copied') : t('api_key.copy')}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="api-key-banner-label">{t('api_key.raw_key')}</div>
+                    <div class="api-key-banner-row">
+                      <code class="api-key-banner-code">{newKey}</code>
+                      <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('key', newKey)}>
+                        {copiedTarget === 'key' ? t('api_key.copied') : t('api_key.copy')}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            />
             <button type="button" class="btn btn-secondary" style={{ marginTop: 10, fontSize: 12 }} onClick={() => setNewKey(null)}>
               {t('api_key.dismiss')}
             </button>
@@ -423,38 +417,19 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                 {revealedBind.clipboardFallback && (
                   <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
                 )}
-                <div class="api-key-banner-grid">
-                  <div>
-                    <div class="api-key-banner-label">{t('api_key.unix_install_bind_command')}</div>
-                    <div class="api-key-banner-row">
-                      <code class="api-key-banner-code">{revealedBind.commands.unixInstallBind}</code>
-                      <button type="button" class="btn btn-primary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_unix', revealedBind.commands.unixInstallBind)}>
-                        {copiedTarget === 'revealed_unix' ? t('api_key.copied') : t('api_key.copy_install_bind_unix')}
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <div class="api-key-banner-label">{t('api_key.win_install_bind_command')}</div>
-                    <div class="api-key-banner-row">
-                      <code class="api-key-banner-code">{revealedBind.commands.windowsInstallBind}</code>
-                      <button type="button" class="btn btn-secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_win', revealedBind.commands.windowsInstallBind)}>
-                        {copiedTarget === 'revealed_win' ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <div class="api-key-banner-label">{t('api_key.bind_command')}</div>
-                    <div class="api-key-banner-row">
-                      <code class="api-key-banner-code">{revealedBind.commands.bindOnly}</code>
-                      <button type="button" class="btn btn-secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_bind', revealedBind.commands.bindOnly)}>
-                        {copiedTarget === 'revealed_bind' ? t('api_key.copied') : t('api_key.copy_bind_command')}
-                      </button>
-                    </div>
-                  </div>
-                  <div class="api-key-banner-hint">
-                    {t('api_key.install_npm_fallback')}: <code>{revealedBind.commands.npmFallback}</code>
-                  </div>
-                </div>
+                <DaemonInstallGuide
+                  commands={revealedBind.commands}
+                  downloadBaseUrl={getApiBaseUrl()}
+                  copiedTarget={copiedTarget}
+                  onCopy={(target, text) => handleCopy(target as CopyTarget, text)}
+                  copyTargets={{
+                    unix: 'revealed_unix',
+                    win: 'revealed_win',
+                    bind: 'revealed_bind',
+                    npm: 'revealed_npm',
+                  }}
+                  compactButtons
+                />
               </div>
             )}
 

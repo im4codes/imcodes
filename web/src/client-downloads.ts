@@ -58,9 +58,15 @@ export function normalizeHttpOrigin(raw?: string | null): string | null {
 }
 
 export function resolveDownloadOrigin(explicitBaseUrl?: string | null): string {
+  let apiBaseUrl: string | null = null;
+  try {
+    apiBaseUrl = typeof getApiBaseUrl === 'function' ? getApiBaseUrl() : null;
+  } catch {
+    apiBaseUrl = null;
+  }
   const candidates: Array<string | null | undefined> = [
     explicitBaseUrl,
-    getApiBaseUrl(),
+    apiBaseUrl,
     typeof window !== 'undefined' ? window.location?.origin : null,
   ];
   for (const candidate of candidates) {
@@ -436,5 +442,33 @@ export async function openExternalDownloadUrl(url: string): Promise<void> {
     if (typeof window !== 'undefined') {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
+  }
+}
+
+export type DesktopDownloadPlatform = 'macos' | 'windows' | 'linux';
+
+/** Detect the user's current desktop OS from navigator metadata without blocking unknown environments. */
+export function detectCurrentDesktopPlatform(): DesktopDownloadPlatform | null {
+  if (typeof navigator === 'undefined') return null;
+  const uaDataPlatform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? '';
+  const platform = `${uaDataPlatform} ${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+  if (!platform.trim()) return null;
+  if (/\b(android|iphone|ipad|ipod)\b/.test(platform)) return null;
+  if (/\bwin(dows|32|64|nt)?\b/.test(platform)) return 'windows';
+  if (/\b(macintosh|mac os x|macos|darwin|macintel|macppc|mac68k)\b/.test(platform)) return 'macos';
+  if (/\b(linux|x11|ubuntu|debian|fedora|arch)\b/.test(platform)) return 'linux';
+  return null;
+}
+
+/** Shared click handler for client installer links in Capacitor native shells and Electron PC App. */
+export function handleClientDownloadClick(e: MouseEvent, url: string): void {
+  if (isNative()) {
+    e.preventDefault();
+    void openExternalDownloadUrl(url);
+    return;
+  }
+  if (isPcAppClient() && isDownloadApiUrl(url)) {
+    e.preventDefault();
+    void openPcAppDownloadUrl(url);
   }
 }

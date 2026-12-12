@@ -1711,11 +1711,26 @@
     "loading_bind_command": "読み込み中...",
     "install_bind_panel_title": "インストール＆バインドコマンド",
     "clipboard_fallback_hint": "ブラウザによりクリップボードへの書き込みがブロックされました。下のコマンドを手動でコピーしてください。",
-    "copy_bind_error": "バインドコマンドの取得に失敗しました（{{detail}}）。"
+    "copy_bind_error": "バインドコマンドの取得に失敗しました（{{detail}}）。",
+    "cli_install_section_title": "方法 1：CLI ワンライナーでインストール＆紐付け（R2/国内ミラー・Node 自動導入対応）",
+    "desktop_install_title": "方法 2：デスクトップ版を直接インストール（環境構築不要・Daemon と管理ノード機能を内蔵）",
+    "desktop_install_hint": "デスクトップ版をインストール後、そのままサインインするか端末で imcodes bind を実行できます。",
+    "desktop_recommended_badge": "現在の OS",
+    "bind_existing_title": "方法 3：Daemon 導入済みの場合は直接紐付け",
+    "npm_fallback_title": "フォールバック：npm 手動インストール＆紐付け（スクリプトが使えない場合）",
+    "copy_npm_install_bind": "npm コマンドをコピー",
+    "npm_fallback_mirror_hint": "通信が遅い環境では && の前に以下のミラー指定を追加できます："
   },
   "getting_started": {
     "step1_pending": "ステップ1: APIキーを生成する",
-    "step1_done": "✓ ステップ1: APIキーの準備完了"
+    "step1_done": "✓ ステップ1: APIキーの準備完了",
+    "title": "デバイスを接続",
+    "subtitle": "CLI またはデスクトップアプリから IM.codes を導入し、アカウントに紐付けます。",
+    "step2_title": "ステップ 2：対象マシンでインストール・紐付け方法を選択",
+    "step2_generate_hint": "ステップ 1 で API キーを生成すると専用の紐付け URL が自動入力され、ワンクリックでコピーできます。デスクトップ版はそのまま導入可能です。",
+    "existing_key_note": "<your-api-key> をキーに置き換えるか、API キー画面から完全なコマンドをコピーしてください。",
+    "rebind_hint": "ログイン時に自動起動します（macOS / Linux）。同じマシンで再紐付けすると以前の接続を置き換えます。",
+    "waiting_device": "デバイスの接続を待っています..."
   },
   "language": {
     "label": "言語",

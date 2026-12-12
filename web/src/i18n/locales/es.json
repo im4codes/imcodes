@@ -1711,11 +1711,26 @@
     "loading_bind_command": "Cargando...",
     "install_bind_panel_title": "Comandos de instalación y vinculación",
     "clipboard_fallback_hint": "El navegador bloqueó el portapapeles; copia el comando manualmente abajo.",
-    "copy_bind_error": "No se pudo cargar el comando de vinculación ({{detail}})."
+    "copy_bind_error": "No se pudo cargar el comando de vinculación ({{detail}}).",
+    "cli_install_section_title": "Opción 1: Instalación y vinculación CLI en una línea (espejos R2/regionales y Node automático)",
+    "desktop_install_title": "Opción 2: Instalar la app de escritorio directamente (sin configuración — Daemon y runtime integrados)",
+    "desktop_install_hint": "Tras instalar la app de escritorio, inicia sesión directamente o ejecuta imcodes bind en su terminal.",
+    "desktop_recommended_badge": "Sistema actual",
+    "bind_existing_title": "Opción 3: ¿Ya tienes el Daemon CLI instalado? Vincula directamente",
+    "npm_fallback_title": "Alternativa de respaldo: Instalar y vincular manualmente vía npm (si falla el script)",
+    "copy_npm_install_bind": "Copiar comando npm",
+    "npm_fallback_mirror_hint": "Si la descarga desde npm es lenta, añade este parámetro de espejo antes de &&:"
   },
   "getting_started": {
     "step1_pending": "Paso 1: Genera una clave API",
-    "step1_done": "✓ Paso 1: Clave API lista"
+    "step1_done": "✓ Paso 1: Clave API lista",
+    "title": "Conectar un dispositivo",
+    "subtitle": "Instala IM.codes en tu equipo mediante CLI o la app de escritorio y vincúlalo a tu cuenta.",
+    "step2_title": "Paso 2: Elige un método de instalación y vinculación en tu equipo",
+    "step2_generate_hint": "Genera una API Key en el Paso 1 para rellenar tu enlace de vinculación y copiarlo con un clic. La app de escritorio funciona directamente.",
+    "existing_key_note": "Reemplaza <your-api-key> con tu clave o copia el comando completo desde la pestaña API Keys.",
+    "rebind_hint": "Se inicia automáticamente al iniciar sesión (macOS / Linux). Volver a vincular en el mismo equipo reemplaza la conexión anterior.",
+    "waiting_device": "Esperando a que aparezca tu dispositivo..."
   },
   "language": {
     "label": "Idioma",

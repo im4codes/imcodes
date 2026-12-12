@@ -1711,11 +1711,26 @@
     "loading_bind_command": "取得中...",
     "install_bind_panel_title": "安裝與綁定命令",
     "clipboard_fallback_hint": "瀏覽器封鎖了自動寫入剪貼簿，請直接複製下方命令。",
-    "copy_bind_error": "取得綁定命令失敗（{{detail}}）。"
+    "copy_bind_error": "取得綁定命令失敗（{{detail}}）。",
+    "cli_install_section_title": "方式 1：命令列一鍵安裝並綁定（內建 R2 / 區域鏡像加速，自動補裝 Node）",
+    "desktop_install_title": "方式 2：或者直接安裝桌面版（免配置環境，內建 Daemon 與受控節點完整執行時）",
+    "desktop_install_hint": "裝好桌面端後可直接登入帳號使用，或在終端機執行下方 imcodes bind 命令綁定。",
+    "desktop_recommended_badge": "目前系統",
+    "bind_existing_title": "方式 3：已安裝 Daemon 直接綁定",
+    "npm_fallback_title": "兜底方式：npm 手動安裝並綁定（當一鍵腳本無法執行時使用）",
+    "copy_npm_install_bind": "複製 npm 兜底命令",
+    "npm_fallback_mirror_hint": "網路較慢或國內環境可在 && 前加上鏡像參數："
   },
   "getting_started": {
     "step1_pending": "步驟 1：生成 API 金鑰",
-    "step1_done": "✓ 步驟 1：API 金鑰已就緒"
+    "step1_done": "✓ 步驟 1：API 金鑰已就緒",
+    "title": "連接新裝置",
+    "subtitle": "透過命令列或桌面用戶端安裝 IM.codes 並綁定目前帳號。",
+    "step2_title": "步驟 2：在目標機器上選擇任一方式安裝並綁定",
+    "step2_generate_hint": "先點擊上方產生 API Key，即可自動填入專屬綁定網址並啟用一鍵複製；下方桌面版可直接安裝使用。",
+    "existing_key_note": "將 <your-api-key> 替換為你的金鑰，或前往 API Key 頁面複製完整綁定命令。",
+    "rebind_hint": "支援開機/登入自動啟動（macOS / Linux）。在同一台機器上重複綁定會自動替換舊連線。",
+    "waiting_device": "正在等待裝置上線..."
   },
   "language": {
     "label": "語言",

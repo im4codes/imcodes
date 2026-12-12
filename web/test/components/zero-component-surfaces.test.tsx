@@ -38,6 +38,7 @@ vi.mock('@simplewebauthn/browser', () => ({
 
 vi.mock('../../src/api.js', () => ({
   apiFetch: (...args: unknown[]) => apiFetchMock(...args),
+  getApiBaseUrl: () => '',
   deletePasskey: (...args: unknown[]) => deletePasskeyMock(...args),
   listPasskeys: (...args: unknown[]) => listPasskeysMock(...args),
   passkeyRegisterBegin: (...args: unknown[]) => passkeyRegisterBeginMock(...args),
@@ -270,7 +271,11 @@ describe('previously uncovered component surfaces', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('key-1'));
     fireEvent.click(screen.getByText('api_key.copy_install_bind_win'));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('irm https://im.codes/install.ps1 | iex; imcodes bind'));
-    expect(document.body.textContent).toContain('npm install -g imcodes');
+    fireEvent.click(screen.getByText('api_key.copy_npm_install_bind'));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('npm install -g imcodes && imcodes bind'));
+    expect(document.body.textContent).toContain('--registry=https://mirrors.cloud.tencent.com/npm/');
+    expect(document.querySelector('a[href="http://localhost:3000/api/downloads/latest/desktop-mac"]')).toBeTruthy();
+    expect(document.querySelector('a[href="http://localhost:3000/api/downloads/latest/desktop-win"]')).toBeTruthy();
     cleanup();
 
     const fetchMock = vi.fn(async () => ({

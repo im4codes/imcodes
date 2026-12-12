@@ -278,9 +278,9 @@ describe('DashboardPage', () => {
       expect(keysTab.querySelector('.dashboard-tab-badge')?.textContent).toBe('1');
     });
 
-    // Return to Devices tab: full secret command is shown, NOT <your-api-key> placeholder
+    // Return to Devices tab: full secret commands are shown, NOT <your-api-key> placeholder
     fireEvent.click(devicesTab);
-    expect(screen.getByText(/ONLY_COPY_OF_FIRST_SECRET/)).toBeTruthy();
+    expect(screen.getAllByText(/ONLY_COPY_OF_FIRST_SECRET/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/<your-api-key>/)).toBeNull();
   });
 

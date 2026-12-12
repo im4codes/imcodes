@@ -1711,11 +1711,26 @@
     "loading_bind_command": "获取中...",
     "install_bind_panel_title": "安装与绑定命令",
     "clipboard_fallback_hint": "浏览器阻止了自动写入剪贴板，请直接复制下方命令。",
-    "copy_bind_error": "获取绑定命令失败（{{detail}}）。"
+    "copy_bind_error": "获取绑定命令失败（{{detail}}）。",
+    "cli_install_section_title": "方式 1：命令行一键安装并绑定（内置 R2 / 国内镜像加速，自动补装 Node）",
+    "desktop_install_title": "方式 2：或者直接安装桌面版（免配环境，内置 Daemon 与受控节点完整运行时）",
+    "desktop_install_hint": "装好桌面端后可直接登录账号使用，或在终端中执行下方 imcodes bind 命令绑定。",
+    "desktop_recommended_badge": "当前系统",
+    "bind_existing_title": "方式 3：已安装 Daemon 直接绑定",
+    "npm_fallback_title": "兜底方式：npm 手动安装并绑定（当一键脚本无法运行时使用）",
+    "copy_npm_install_bind": "复制 npm 兜底命令",
+    "npm_fallback_mirror_hint": "国内网络或拉取较慢时，可在 && 前追加镜像参数："
   },
   "getting_started": {
     "step1_pending": "步骤 1：生成 API Key",
-    "step1_done": "✓ 步骤 1：API Key 已就绪"
+    "step1_done": "✓ 步骤 1：API Key 已就绪",
+    "title": "连接新设备",
+    "subtitle": "通过命令行或桌面客户端安装 IM.codes 并绑定当前账号。",
+    "step2_title": "步骤 2：在目标机器上选择任意方式安装并绑定",
+    "step2_generate_hint": "先点击上方生成 API Key，即可自动填入专属绑定地址并启用一键复制；下方桌面版可直接安装使用。",
+    "existing_key_note": "将 <your-api-key> 替换为你的密钥，或前往 API Key 页面复制完整绑定命令。",
+    "rebind_hint": "支持开机/登录自启（macOS / Linux）。在同一台机器上重复绑定会自动替换旧连接。",
+    "waiting_device": "正在等待设备上线..."
   },
   "language": {
     "label": "语言",

@@ -1556,4 +1556,52 @@ describe('generic i18n coverage guard', () => {
       expect((shortVal as string).trim().length, `${locale}:share.manage.revokeConfirmShort`).toBeGreaterThan(0);
     }
   });
+
+  it('keeps full api_key and getting_started key parity and non-empty strings across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const enApiKeyKeys = Object.keys(enMessages.api_key ?? {}).sort();
+    const enGettingStartedKeys = Object.keys(enMessages.getting_started ?? {}).sort();
+
+    expect(enApiKeyKeys).toEqual(
+      expect.arrayContaining([
+        'cli_install_section_title',
+        'desktop_install_title',
+        'desktop_install_hint',
+        'desktop_recommended_badge',
+        'bind_existing_title',
+        'npm_fallback_title',
+        'copy_npm_install_bind',
+        'npm_fallback_mirror_hint',
+      ]),
+    );
+    expect(enGettingStartedKeys).toEqual(
+      expect.arrayContaining([
+        'title',
+        'subtitle',
+        'step1_pending',
+        'step1_done',
+        'step2_title',
+        'step2_generate_hint',
+        'existing_key_note',
+        'rebind_hint',
+        'waiting_device',
+      ]),
+    );
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      expect(Object.keys(messages.api_key ?? {}).sort(), `${locale}:api_key parity`).toEqual(enApiKeyKeys);
+      expect(Object.keys(messages.getting_started ?? {}).sort(), `${locale}:getting_started parity`).toEqual(enGettingStartedKeys);
+      for (const k of enApiKeyKeys) {
+        const val = messages.api_key?.[k];
+        expect(typeof val, `${locale}:api_key.${k}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:api_key.${k}`).toBeGreaterThan(0);
+      }
+      for (const k of enGettingStartedKeys) {
+        const val = messages.getting_started?.[k];
+        expect(typeof val, `${locale}:getting_started.${k}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:getting_started.${k}`).toBeGreaterThan(0);
+      }
+    }
+  });
 });
