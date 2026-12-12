@@ -7999,5 +7999,31 @@ mod tests {
                 assert_ne!(output.trim(), parent_cgroup.trim());
             }
         }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hang_dir =
+                std::env::temp_dir().join(format!("imcodes_pty_hang_ctl_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&hang_dir).unwrap();
+            let hang_ctl = hang_dir.join("mock-hanging-systemctl");
+            std::fs::write(&hang_ctl, "#!/bin/sh\nsleep 30\n").unwrap();
+            let mut perms = std::fs::metadata(&hang_ctl).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hang_ctl, perms).unwrap();
+
+            let started = std::time::Instant::now();
+            let scope = crate::service::probe_systemd_transient_scope_with_systemctl_for_test(
+                &hang_ctl,
+                std::time::Duration::from_millis(120),
+            );
+            assert_eq!(scope, None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!(
+                platform_pty::build_pty_command_spec(&plain_shell, None, scope.as_ref()),
+                ("/bin/sh".to_string(), vec!["-l".to_string()], false)
+            );
+            let _ = std::fs::remove_dir_all(&hang_dir);
+        }
     }
 }

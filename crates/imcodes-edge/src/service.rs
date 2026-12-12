@@ -115,16 +115,111 @@ pub fn parse_systemd_unit_from_cgroup(cgroup_content: &str) -> Option<(String, b
 }
 
 #[cfg(target_os = "linux")]
-pub fn current_systemd_main_pid_unit() -> Option<(String, bool)> {
+const SYSTEMD_SCOPE_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum SystemdCommandOutput {
+    Ok(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_stdout_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> SystemdCommandOutput {
+    use std::io::Read;
+    use std::time::Instant;
+
+    if timeout.is_zero() {
+        return SystemdCommandOutput::TimedOut;
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return SystemdCommandOutput::Failed,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return SystemdCommandOutput::Failed;
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_end(&mut buf);
+                }
+                return SystemdCommandOutput::Ok(buf);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return SystemdCommandOutput::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return SystemdCommandOutput::Failed;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_systemd_main_pid_unit_with(
+    systemctl_bin: &Path,
+    cgroup_unit: Option<(String, bool)>,
+    has_invocation: bool,
+    has_notify_or_watchdog: bool,
+    is_root: bool,
+    expected_pid: u32,
+    timeout: Duration,
+) -> Option<(String, bool)> {
+    if !has_invocation {
+        return None;
+    }
+    let (unit_name, is_user) = match cgroup_unit {
+        Some((u, user)) => (u, user),
+        None if has_notify_or_watchdog => (SERVICE_LINUX_UNIT.to_string(), !is_root),
+        None => return None,
+    };
+
+    let mut cmd = std::process::Command::new(systemctl_bin);
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(["show", "-p", "MainPID", "--value", &unit_name]);
+    let stdout = match run_command_stdout_with_timeout(&mut cmd, timeout) {
+        SystemdCommandOutput::Ok(buf) => buf,
+        SystemdCommandOutput::Failed | SystemdCommandOutput::TimedOut => return None,
+    };
+    let main_pid = String::from_utf8_lossy(&stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if main_pid != 0 && main_pid == expected_pid {
+        Some((unit_name, is_user))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_systemd_main_pid_unit_with_timeout(timeout: Duration) -> Option<(String, bool)> {
     if is_upgrade_probe_process() {
         return None;
     }
     let has_invocation = std::env::var_os("INVOCATION_ID")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    if !has_invocation {
-        return None;
-    }
     let has_notify = std::env::var_os("NOTIFY_SOCKET")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
@@ -134,34 +229,20 @@ pub fn current_systemd_main_pid_unit() -> Option<(String, bool)> {
     let cgroup_unit = fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|s| parse_systemd_unit_from_cgroup(&s));
-    let (unit_name, is_user) = match cgroup_unit {
-        Some((u, user)) => (u, user),
-        None if has_notify || has_watchdog => {
-            (SERVICE_LINUX_UNIT.to_string(), !crate::config::is_effective_root())
-        }
-        None => return None,
-    };
+    current_systemd_main_pid_unit_with(
+        Path::new("systemctl"),
+        cgroup_unit,
+        has_invocation,
+        has_notify || has_watchdog,
+        crate::config::is_effective_root(),
+        current_pid(),
+        timeout,
+    )
+}
 
-    let mut cmd = std::process::Command::new("systemctl");
-    if is_user {
-        cmd.arg("--user");
-    }
-    cmd.args(["show", "-p", "MainPID", "--value", &unit_name])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let main_pid = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()?;
-    if main_pid != 0 && main_pid == current_pid() {
-        Some((unit_name, is_user))
-    } else {
-        None
-    }
+#[cfg(target_os = "linux")]
+pub fn current_systemd_main_pid_unit() -> Option<(String, bool)> {
+    current_systemd_main_pid_unit_with_timeout(SYSTEMD_SCOPE_PROBE_TIMEOUT)
 }
 
 pub fn notify_systemd_state(payload: &str) {
@@ -580,8 +661,6 @@ enum SystemdProbeOutcome {
 }
 
 #[cfg(target_os = "linux")]
-const SYSTEMD_SCOPE_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
-#[cfg(target_os = "linux")]
 const SYSTEMD_SCOPE_PROBE_ENV_KEY: &str = "IMCODES_SCOPE_PROBE_SENTINEL";
 #[cfg(target_os = "linux")]
 const SYSTEMD_SCOPE_PROBE_LITERAL: &str = "${IMCODES_SCOPE_PROBE_SENTINEL}";
@@ -592,77 +671,81 @@ fn run_probe_command_with_timeout(
     timeout: Duration,
     expected_stdout: &[u8],
 ) -> SystemdProbeOutcome {
-    use std::io::Read;
-    use std::time::Instant;
-
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return SystemdProbeOutcome::MismatchOrFailed,
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return SystemdProbeOutcome::MismatchOrFailed;
-                }
-                let mut buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_end(&mut buf);
-                }
-                return if buf == expected_stdout {
-                    SystemdProbeOutcome::Matched
-                } else {
-                    SystemdProbeOutcome::MismatchOrFailed
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return SystemdProbeOutcome::TimedOut;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return SystemdProbeOutcome::MismatchOrFailed;
-            }
+    match run_command_stdout_with_timeout(cmd, timeout) {
+        SystemdCommandOutput::Ok(buf) if buf == expected_stdout => SystemdProbeOutcome::Matched,
+        SystemdCommandOutput::Ok(_) | SystemdCommandOutput::Failed => {
+            SystemdProbeOutcome::MismatchOrFailed
         }
+        SystemdCommandOutput::TimedOut => SystemdProbeOutcome::TimedOut,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn select_systemd_transient_scope_config<F>(
-    unit_info: Option<(String, bool)>,
+fn init_systemd_transient_scope_with<U, F>(
     disable_env: bool,
+    total_budget: Duration,
+    unit_lookup: U,
     mut probe_variant: F,
 ) -> Option<SystemdTransientScopeConfig>
 where
-    F: FnMut(bool, bool) -> SystemdProbeOutcome,
+    U: FnOnce(Duration) -> Option<(String, bool)>,
+    F: FnMut(bool, bool, Duration) -> SystemdProbeOutcome,
 {
+    use std::time::Instant;
+
     if disable_env {
         return None;
     }
+    let deadline = Instant::now() + total_budget;
+    let unit_info = unit_lookup(total_budget);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
     let (_unit_name, is_user) = unit_info?;
-    match probe_variant(is_user, true) {
+    match probe_variant(is_user, true, remaining) {
         SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
             is_user,
             expand_environment_no: true,
         }),
         SystemdProbeOutcome::TimedOut => None,
-        SystemdProbeOutcome::MismatchOrFailed => match probe_variant(is_user, false) {
-            SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
-                is_user,
-                expand_environment_no: false,
-            }),
-            SystemdProbeOutcome::MismatchOrFailed | SystemdProbeOutcome::TimedOut => None,
-        },
+        SystemdProbeOutcome::MismatchOrFailed => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match probe_variant(is_user, false, remaining) {
+                SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
+                    is_user,
+                    expand_environment_no: false,
+                }),
+                SystemdProbeOutcome::MismatchOrFailed | SystemdProbeOutcome::TimedOut => None,
+            }
+        }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn probe_systemd_transient_scope_with_systemctl_for_test(
+    systemctl_bin: &Path,
+    total_budget: Duration,
+) -> Option<SystemdTransientScopeConfig> {
+    init_systemd_transient_scope_with(
+        false,
+        total_budget,
+        |budget| {
+            current_systemd_main_pid_unit_with(
+                systemctl_bin,
+                Some(("edge-ctl.service".to_string(), true)),
+                true,
+                true,
+                false,
+                current_pid(),
+                budget,
+            )
+        },
+        |_, _, _| unreachable!("systemd-run must not run after systemctl discovery fails/times out"),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -675,10 +758,11 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
         .get_or_init(|| {
             let disable = std::env::var_os(ENV_DISABLE_SYSTEMD_SCOPE)
                 .is_some_and(|v| v == "1");
-            select_systemd_transient_scope_config(
-                current_systemd_main_pid_unit(),
+            init_systemd_transient_scope_with(
                 disable,
-                |is_user, expand_environment_no| {
+                SYSTEMD_SCOPE_PROBE_TIMEOUT,
+                current_systemd_main_pid_unit_with_timeout,
+                |is_user, expand_environment_no, remaining| {
                     let cfg = SystemdTransientScopeConfig {
                         is_user,
                         expand_environment_no,
@@ -696,7 +780,7 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
                         .env(SYSTEMD_SCOPE_PROBE_ENV_KEY, "EXPANDED");
                     run_probe_command_with_timeout(
                         &mut cmd,
-                        SYSTEMD_SCOPE_PROBE_TIMEOUT,
+                        remaining,
                         SYSTEMD_SCOPE_PROBE_LITERAL.as_bytes(),
                     )
                 },
@@ -2579,23 +2663,30 @@ exit 0
         #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                select_systemd_transient_scope_config(None, false, |_, _| unreachable!()),
+                init_systemd_transient_scope_with(
+                    false,
+                    Duration::from_millis(500),
+                    |_| None,
+                    |_, _, _| unreachable!(),
+                ),
                 None
             );
             assert_eq!(
-                select_systemd_transient_scope_config(
-                    Some(("edge-ctl.service".to_string(), false)),
+                init_systemd_transient_scope_with(
                     true,
-                    |_, _| unreachable!(),
+                    Duration::from_millis(500),
+                    |_| unreachable!(),
+                    |_, _, _| unreachable!(),
                 ),
                 None
             );
             // Modern systemd >= 254 accepts --expand-environment=no and preserves literals.
             assert_eq!(
-                select_systemd_transient_scope_config(
-                    Some(("edge-ctl.service".to_string(), true)),
+                init_systemd_transient_scope_with(
                     false,
-                    |is_user, expand_no| {
+                    Duration::from_millis(500),
+                    |_| Some(("edge-ctl.service".to_string(), true)),
+                    |is_user, expand_no, _| {
                         assert!(is_user);
                         assert!(expand_no);
                         SystemdProbeOutcome::Matched
@@ -2608,10 +2699,11 @@ exit 0
             );
             // Older systemd (<254) rejects --expand-environment=no; falls back only if unflagged invocation preserves literals.
             assert_eq!(
-                select_systemd_transient_scope_config(
-                    Some(("edge-ctl.service".to_string(), false)),
+                init_systemd_transient_scope_with(
                     false,
-                    |is_user, expand_no| {
+                    Duration::from_millis(500),
+                    |_| Some(("edge-ctl.service".to_string(), false)),
+                    |is_user, expand_no, _| {
                         assert!(!is_user);
                         if expand_no {
                             SystemdProbeOutcome::MismatchOrFailed
@@ -2627,20 +2719,22 @@ exit 0
             );
             // If neither --expand-environment=no nor fallback preserves literals safely, fall back to None.
             assert_eq!(
-                select_systemd_transient_scope_config(
-                    Some(("edge-ctl.service".to_string(), false)),
+                init_systemd_transient_scope_with(
                     false,
-                    |_, _| SystemdProbeOutcome::MismatchOrFailed,
+                    Duration::from_millis(500),
+                    |_| Some(("edge-ctl.service".to_string(), false)),
+                    |_, _, _| SystemdProbeOutcome::MismatchOrFailed,
                 ),
                 None
             );
             // A hung probe MUST immediately fail closed with None without waiting on a second attempt.
             let mut calls = 0u8;
             assert_eq!(
-                select_systemd_transient_scope_config(
-                    Some(("edge-ctl.service".to_string(), false)),
+                init_systemd_transient_scope_with(
                     false,
-                    |_, expand_no| {
+                    Duration::from_millis(500),
+                    |_| Some(("edge-ctl.service".to_string(), false)),
+                    |_, expand_no, _| {
                         calls += 1;
                         assert!(expand_no);
                         SystemdProbeOutcome::TimedOut
@@ -2659,6 +2753,42 @@ exit 0
                 SystemdProbeOutcome::TimedOut
             );
             assert!(started.elapsed() < Duration::from_secs(2));
+
+            // Causal counterexample: hanging `systemctl show` discovery times out within the shared budget,
+            // skips `systemd-run`, returns `None`, and causes exec/PTY wrapper to fall back directly.
+            use std::os::unix::fs::PermissionsExt;
+            let hang_dir = std::env::temp_dir().join(format!("imcodes_hang_ctl_{}", Uuid::new_v4()));
+            fs::create_dir_all(&hang_dir).unwrap();
+            let hang_ctl = hang_dir.join("mock-hanging-systemctl");
+            fs::write(&hang_ctl, "#!/bin/sh\nsleep 30\n").unwrap();
+            let mut perms = fs::metadata(&hang_ctl).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hang_ctl, perms).unwrap();
+
+            let hang_started = std::time::Instant::now();
+            let scope_res = init_systemd_transient_scope_with(
+                false,
+                Duration::from_millis(150),
+                |budget| {
+                    current_systemd_main_pid_unit_with(
+                        &hang_ctl,
+                        Some(("edge-ctl.service".to_string(), true)),
+                        true,
+                        true,
+                        false,
+                        current_pid(),
+                        budget,
+                    )
+                },
+                |_, _, _| unreachable!("systemd-run must not run after systemctl timeout"),
+            );
+            assert_eq!(scope_res, None);
+            assert!(hang_started.elapsed() < Duration::from_secs(2));
+            assert_eq!(
+                wrap_command_with_systemd_scope(scope_res.as_ref(), "/bin/sh", &orig_args, &[]),
+                ("/bin/sh".to_string(), orig_args.clone())
+            );
+            let _ = fs::remove_dir_all(&hang_dir);
         }
     }
 
