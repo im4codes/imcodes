@@ -308,20 +308,21 @@ export function RemoteDesktopGuestAccess({
         ? (accountUserId?.trim() || null)
         : (expectedAuthUserId ?? getExpectedUserId() ?? null);
       let resolvedScopeServerUrl: string | null | undefined = serverScopeUrl;
-      if (scopedUserId === null && api.resolveAccountScope) {
-        const liveScope = await api.resolveAccountScope().catch(() => null);
-        if (!isCurrentAttempt(seq)) return;
-        scopedUserId = liveScope?.userId?.trim() ? liveScope.userId.trim() : null;
-        if (!effectiveServerUrl && liveScope?.serverUrl) resolvedScopeServerUrl = liveScope.serverUrl;
-      }
-      if (scopedUserId === null && loginUserIdRef.current) {
-        scopedUserId = loginUserIdRef.current;
+      if (scopedUserId === null) {
+        if (api.resolveAccountScope) {
+          const liveScope = await api.resolveAccountScope().catch(() => null);
+          if (!isCurrentAttempt(seq)) return;
+          scopedUserId = liveScope?.userId?.trim() ? liveScope.userId.trim() : null;
+          if (!effectiveServerUrl && liveScope?.serverUrl) resolvedScopeServerUrl = liveScope.serverUrl;
+        } else if (loginUserIdRef.current) {
+          scopedUserId = loginUserIdRef.current;
+        }
       }
       const keyScope: RemoteDesktopSessionBrowserKeyScope = {
         serverUrl: resolvedScopeServerUrl,
         userId: scopedUserId,
       };
-      sessionKeyScopeRef.current = keyScope;
+      sessionKeyScopeRef.current = scopedUserId ? keyScope : null;
       const browserKey = await getOrCreateRemoteDesktopSessionBrowserKey(targetLabel, keyScope);
       if (!isCurrentAttempt(seq)) return;
       const result = isPasswordBlank

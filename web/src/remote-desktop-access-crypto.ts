@@ -391,6 +391,8 @@ function sessionBrowserStorageKey(
   scope?: RemoteDesktopSessionBrowserKeyScope,
 ): string | null {
   if (!/^[5-9]\d{9}$/.test(publicNodeId)) return null;
+  const userId = typeof scope?.userId === 'string' && scope.userId.trim() ? scope.userId.trim() : null;
+  if (!userId) return null;
   const nonce = getOrCreateTabSessionNonce();
   return nonce ? `session:${nonce}:${encodeSessionKeyScope(scope)}:${publicNodeId}` : null;
 }
@@ -410,11 +412,13 @@ function isStoredSessionBrowserKey(value: unknown, storageKey: string): value is
 }
 
 /**
- * Retain one ephemeral non-exportable browser key per `(serverOrigin, userId, publicNodeId)`
- * inside the active browser tab (`sessionStorage` nonce + IndexedDB structured-cloned key)
- * so single-use password flash-disconnects and page reloads recover cleanly for the same
- * account without exporting private key bytes, leaking across accounts/servers, or persisting
- * across closed tabs.
+ * Retain one ephemeral non-exportable browser key per verified
+ * `(serverOrigin, userId, publicNodeId)` inside the active browser tab
+ * (`sessionStorage` nonce + IndexedDB structured-cloned key) so single-use
+ * password flash-disconnects and page reloads recover cleanly for the same
+ * authenticated account without exporting private key bytes, leaking across
+ * accounts/servers, or persisting across closed tabs. When `userId` is missing
+ * or unconfirmed, fail closed to an attempt-only in-memory key pair.
  */
 export async function getOrCreateRemoteDesktopSessionBrowserKey(
   publicNodeId: string,
@@ -479,6 +483,8 @@ export async function clearRemoteDesktopSessionBrowserKey(
   })();
 
   if (scope !== undefined && normalizedId) {
+    const scopedUserId = typeof scope.userId === 'string' && scope.userId.trim() ? scope.userId.trim() : null;
+    if (!scopedUserId) return;
     const scopeTag = encodeSessionKeyScope(scope);
     try {
       window.sessionStorage.removeItem(`${REMOTE_DESKTOP_SESSION_KEY_MARKER_PREFIX}${scopeTag}:${normalizedId}`);

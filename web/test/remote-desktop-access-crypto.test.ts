@@ -116,16 +116,24 @@ describe('remote desktop browser access crypto', () => {
     });
     expect(otherServer.thumbprint).not.toBe(userA1.thumbprint);
 
-    // Unauthenticated vs literal 'anonymous' userId must not collide
-    const anonKey = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+    // Unknown / unauthenticated userId must fail closed to an attempt-only key (never persisted/reused)
+    const anonKey1 = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
       serverUrl: 'https://app.imcodes.cn',
       userId: null,
     });
+    const anonKey2 = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
+      serverUrl: 'https://app.imcodes.cn',
+      userId: null,
+    });
+    expect(anonKey2.thumbprint).not.toBe(anonKey1.thumbprint);
+
+    // Literal 'anonymous' userId must also remain distinct from unauthenticated keys
     const literalAnonKey = await getOrCreateRemoteDesktopSessionBrowserKey(target, {
       serverUrl: 'https://app.imcodes.cn',
       userId: 'anonymous',
     });
-    expect(anonKey.thumbprint).not.toBe(literalAnonKey.thumbprint);
+    expect(anonKey1.thumbprint).not.toBe(literalAnonKey.thumbprint);
+    expect(anonKey2.thumbprint).not.toBe(literalAnonKey.thumbprint);
 
     // Scoped clear removes only userA without disturbing userB
     await clearRemoteDesktopSessionBrowserKey(target, {

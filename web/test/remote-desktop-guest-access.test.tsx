@@ -541,6 +541,7 @@ describe('RemoteDesktopGuestAccess', () => {
       <RemoteDesktopGuestAccess
         api={{ provePassword } as unknown as RemoteDesktopAccessApi}
         sessionStarter={starter}
+        accountUserId="user-flash-1"
         onExit={vi.fn()}
       />,
     );
@@ -555,6 +556,7 @@ describe('RemoteDesktopGuestAccess', () => {
       <RemoteDesktopGuestAccess
         api={{ provePassword } as unknown as RemoteDesktopAccessApi}
         sessionStarter={starter}
+        accountUserId="user-flash-1"
         onExit={vi.fn()}
       />,
     );
@@ -572,6 +574,7 @@ describe('RemoteDesktopGuestAccess', () => {
       <RemoteDesktopGuestAccess
         api={{ provePassword } as unknown as RemoteDesktopAccessApi}
         sessionStarter={starter}
+        accountUserId="user-flash-1"
         onExit={vi.fn()}
       />,
     );
@@ -656,5 +659,58 @@ describe('RemoteDesktopGuestAccess', () => {
     await waitFor(() => expect(thumbprints).toHaveLength(4));
     expect(thumbprints[3]).not.toBe(thumbprints[0]);
     expect(thumbprints[3]).not.toBe(thumbprints[2]);
+  });
+
+  it('never persists or reuses keys across same-tab accounts when identity lookup transiently fails', async () => {
+    const thumbprints: string[] = [];
+    let attempt = 0;
+    // Simulate transient fetchMe failure (null / rejection) for two consecutive authenticated
+    // connection requests from different accounts sharing the same tab & sessionStorage nonce.
+    const resolveAccountScope = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('503 temporary me failure');
+      return { userId: null, serverUrl: 'https://app.imcodes.cn' };
+    });
+    const requestAttendedAccess = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['requestAttendedAccess']>[0]) => {
+      thumbprints.push(input.browserKey.thumbprint);
+      return {
+        status: 'ready' as const,
+        hostId: 'host-direct-fallback',
+        serverId: 'server-direct-fallback',
+        bootstrapTicket: 'G'.repeat(43),
+        expiresAt: Date.now() + 60_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+        browserKey: input.browserKey,
+      };
+    });
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+
+    // Account A hits transient identity lookup failure while attended-request succeeds on cookie
+    const mountA = render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.imcodes.cn"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(1));
+    mountA.unmount();
+
+    // Account B in same tab also encounters transient identity lookup failure -> MUST NOT share Account A's key
+    render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess, resolveAccountScope } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        serverUrl="https://app.imcodes.cn"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(thumbprints).toHaveLength(2));
+    expect(thumbprints[1]).not.toBe(thumbprints[0]);
+    expect(Object.keys(sessionStorage).some((k) => k.startsWith('imcodes-rd-session-key:'))).toBe(false);
   });
 });
