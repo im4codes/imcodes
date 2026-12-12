@@ -1161,6 +1161,9 @@ impl MachineTerminalManager {
         };
 
         #[cfg(unix)]
+        let current_unix_user = current_unix_user_info();
+
+        #[cfg(unix)]
         let cwd = match resolved_target_user.as_ref() {
             Some(user) => match resolve_target_user_cwd(cwd, user) {
                 Ok(dir) => Some(dir),
@@ -1176,14 +1179,34 @@ impl MachineTerminalManager {
                     return;
                 }
             },
-            None => cwd,
+            None => cwd.or_else(|| {
+                let home = current_unix_user.home_dir.trim();
+                if !home.is_empty() && Path::new(home).is_dir() {
+                    Some(home.to_string())
+                } else {
+                    None
+                }
+            }),
+        };
+
+        #[cfg(windows)]
+        let (cwd, win_default_env) = {
+            let win_ctx = crate::user_context::resolve_windows_user_context(
+                self.bound_user.as_deref(),
+                cwd.as_deref(),
+            );
+            (cwd.or(win_ctx.default_cwd), win_ctx.env)
         };
 
         let mut resolved_shell = match cmd.get("shell") {
             None | Some(Value::Null) => {
                 #[cfg(unix)]
                 {
-                    resolve_shell_spec_for_user("default", resolved_target_user.as_ref())
+                    resolve_shell_spec_for_user_with(
+                        "default",
+                        resolved_target_user.as_ref(),
+                        Some(&current_unix_user),
+                    )
                 }
                 #[cfg(not(unix))]
                 {
@@ -1193,7 +1216,11 @@ impl MachineTerminalManager {
             Some(Value::String(s)) if is_valid_shell_hint(s) => {
                 #[cfg(unix)]
                 {
-                    resolve_shell_spec_for_user(s, resolved_target_user.as_ref())
+                    resolve_shell_spec_for_user_with(
+                        s,
+                        resolved_target_user.as_ref(),
+                        Some(&current_unix_user),
+                    )
                 }
                 #[cfg(not(unix))]
                 {
@@ -1227,7 +1254,16 @@ impl MachineTerminalManager {
             if let Some(args) = custom_args {
                 spec.args = args;
             }
-            spec.env = custom_env;
+            #[cfg(windows)]
+            {
+                let mut merged = win_default_env;
+                merged.extend(custom_env);
+                spec.env = merged;
+            }
+            #[cfg(not(windows))]
+            {
+                spec.env = custom_env;
+            }
         }
         let resolved_shell = match resolved_shell {
             Ok(spec) => spec,
@@ -3227,15 +3263,11 @@ fn is_valid_shell_hint(shell: &str) -> bool {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UnixTargetUser {
-    username: String,
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    supplementary_gids: Vec<libc::gid_t>,
-    home_dir: String,
-    login_shell: String,
-}
+use crate::user_context::{
+    current_unix_user_info, is_nologin_shell, lookup_unix_user, resolve_bound_user_for_spawn_with,
+    resolve_target_user_cwd, resolve_unix_runtime_env_and_cwd_with, resolve_user_home_dir,
+    validate_non_root_target_uid, UnixCurrentUser, UnixTargetUser,
+};
 
 #[derive(Debug, Clone)]
 struct ShellSpec {
@@ -3245,261 +3277,6 @@ struct ShellSpec {
     env: Vec<(String, String)>,
     #[cfg(unix)]
     target_user: Option<UnixTargetUser>,
-}
-
-#[cfg(unix)]
-fn validate_explicit_bound_user(raw: &str) -> Result<Option<&str>, (&'static str, String)> {
-    if raw == "root" {
-        return Ok(None);
-    }
-    if raw.is_empty()
-        || raw.contains('\0')
-        || raw.contains('/')
-        || raw.contains(':')
-        || raw.chars().any(char::is_whitespace)
-    {
-        return Err((
-            "spawn_failed",
-            format!("invalid bound user name '{raw}'"),
-        ));
-    }
-    Ok(Some(raw))
-}
-
-#[cfg(unix)]
-fn validate_non_root_target_uid(
-    username: &str,
-    uid: libc::uid_t,
-) -> Result<(), (&'static str, String)> {
-    if uid == 0 {
-        return Err((
-            "spawn_failed",
-            format!("bound user '{username}' resolved to privileged uid 0"),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn resolve_supplementary_gids(
-    c_name: &std::ffi::CStr,
-    primary_gid: libc::gid_t,
-) -> Result<Vec<libc::gid_t>, (&'static str, String)> {
-    #[cfg(target_vendor = "apple")]
-    type GroupElem = libc::c_int;
-    #[cfg(not(target_vendor = "apple"))]
-    type GroupElem = libc::gid_t;
-
-    let mut ngroups: libc::c_int = 64;
-    let mut groups: Vec<GroupElem> = vec![0; ngroups as usize];
-    let rc = unsafe {
-        libc::getgrouplist(
-            c_name.as_ptr(),
-            primary_gid as GroupElem,
-            groups.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-    if rc == -1 {
-        let needed = ngroups.max(0) as usize;
-        if needed == 0 || needed > 65_536 {
-            return Err((
-                "spawn_failed",
-                format!("failed to resolve supplementary groups (ngroups={ngroups})"),
-            ));
-        }
-        groups.resize(needed, 0);
-        let rc2 = unsafe {
-            libc::getgrouplist(
-                c_name.as_ptr(),
-                primary_gid as GroupElem,
-                groups.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
-        if rc2 == -1 {
-            return Err((
-                "spawn_failed",
-                "getgrouplist failed resolving supplementary groups".to_string(),
-            ));
-        }
-    }
-    let count = ngroups.max(0).min(groups.len() as libc::c_int) as usize;
-    let mut resolved: Vec<libc::gid_t> = Vec::with_capacity(count.max(1));
-    resolved.push(primary_gid);
-    for &g in &groups[..count] {
-        let gid_val = g as libc::gid_t;
-        if !resolved.contains(&gid_val) {
-            resolved.push(gid_val);
-        }
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        let max_groups = unsafe { libc::sysconf(libc::_SC_NGROUPS_MAX) };
-        let cap = if max_groups > 0 {
-            max_groups as usize
-        } else {
-            16
-        };
-        resolved.truncate(cap);
-    }
-    Ok(resolved)
-}
-
-#[cfg(unix)]
-fn unix_dir_mode_allows_enter(
-    meta: &std::fs::Metadata,
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    supplementary_gids: &[libc::gid_t],
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if !meta.is_dir() {
-        return false;
-    }
-    if uid == 0 {
-        return true;
-    }
-    let mode = meta.mode();
-    if meta.uid() == uid {
-        return (mode & 0o100) != 0;
-    }
-    if meta.gid() == gid || supplementary_gids.contains(&meta.gid()) {
-        return (mode & 0o010) != 0;
-    }
-    (mode & 0o001) != 0
-}
-
-#[cfg(unix)]
-fn unix_path_allows_enter(
-    path: &Path,
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    supplementary_gids: &[libc::gid_t],
-) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    for ancestor in path.ancestors() {
-        let Ok(meta) = std::fs::metadata(ancestor) else {
-            return false;
-        };
-        if !unix_dir_mode_allows_enter(&meta, uid, gid, supplementary_gids) {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(unix)]
-fn resolve_user_home_dir(
-    home_dir: &str,
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    supplementary_gids: &[libc::gid_t],
-) -> Result<String, (&'static str, String)> {
-    let trimmed = home_dir.trim();
-    if trimmed.is_empty()
-        || !unix_path_allows_enter(Path::new(trimmed), uid, gid, supplementary_gids)
-    {
-        return Err((
-            "spawn_failed",
-            format!("bound user home directory '{home_dir}' is missing or inaccessible"),
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-#[cfg(unix)]
-fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, String)> {
-    let c_name = std::ffi::CString::new(username).map_err(|_| {
-        (
-            "spawn_failed",
-            format!("invalid bound user name '{username}'"),
-        )
-    })?;
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwnam_r(
-                c_name.as_ptr(),
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            if buf.len() >= 1024 * 1024 {
-                return Err((
-                    "spawn_failed",
-                    format!("passwd buffer overflow looking up bound user '{username}'"),
-                ));
-            }
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 {
-            return Err((
-                "spawn_failed",
-                format!(
-                    "failed to look up bound user '{username}': {}",
-                    std::io::Error::from_raw_os_error(rc)
-                ),
-            ));
-        }
-        if result.is_null() {
-            return Err((
-                "spawn_failed",
-                format!("bound user '{username}' does not exist"),
-            ));
-        }
-        let pw = unsafe { &*result };
-        validate_non_root_target_uid(username, pw.pw_uid)?;
-        let supplementary_gids = resolve_supplementary_gids(&c_name, pw.pw_gid)?;
-        let raw_home = if pw.pw_dir.is_null() {
-            String::new()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        let home_dir =
-            resolve_user_home_dir(&raw_home, pw.pw_uid, pw.pw_gid, &supplementary_gids)?;
-        let login_shell = if pw.pw_shell.is_null() {
-            String::new()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(pw.pw_shell) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        return Ok(UnixTargetUser {
-            username: username.to_string(),
-            uid: pw.pw_uid,
-            gid: pw.pw_gid,
-            supplementary_gids,
-            home_dir,
-            login_shell,
-        });
-    }
-}
-
-#[cfg(unix)]
-fn resolve_target_user_cwd(
-    explicit_cwd: Option<String>,
-    target_user: &UnixTargetUser,
-) -> Result<String, (&'static str, String)> {
-    match explicit_cwd {
-        Some(dir) => Ok(dir),
-        None => resolve_user_home_dir(
-            &target_user.home_dir,
-            target_user.uid,
-            target_user.gid,
-            &target_user.supplementary_gids,
-        ),
-    }
 }
 
 #[cfg(unix)]
@@ -3516,67 +3293,115 @@ fn build_target_user_env<'a>(
 }
 
 #[cfg(unix)]
-fn resolve_bound_user_for_spawn_with(
-    is_root: bool,
-    bound_user: Option<&str>,
-) -> Result<Option<UnixTargetUser>, (&'static str, String)> {
-    if !is_root {
-        return Ok(None);
+fn interactive_login_args_for_shell(shell_label: &str) -> Vec<String> {
+    match shell_label {
+        "powershell" | "pwsh" => vec!["-NoLogo".to_string()],
+        "csh" | "tcsh" => vec!["-l".to_string()],
+        _ => vec!["-l".to_string(), "-i".to_string()],
     }
-    let Some(raw) = bound_user else {
-        return Ok(None);
-    };
-    let Some(username) = validate_explicit_bound_user(raw)? else {
-        return Ok(None);
-    };
-    lookup_unix_user(username).map(Some)
 }
 
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_shell_spec_for_user(
     hint: &str,
     target_user: Option<&UnixTargetUser>,
 ) -> Result<ShellSpec, (&'static str, String)> {
+    let current = if target_user.is_none() {
+        Some(current_unix_user_info())
+    } else {
+        None
+    };
+    resolve_shell_spec_for_user_with(hint, target_user, current.as_ref())
+}
+
+#[cfg(unix)]
+fn resolve_shell_spec_for_user_with(
+    hint: &str,
+    target_user: Option<&UnixTargetUser>,
+    effective_user: Option<&UnixCurrentUser>,
+) -> Result<ShellSpec, (&'static str, String)> {
+    let usable_shell = |raw: &str| -> Option<(String, String)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_nologin_shell(trimmed) || !Path::new(trimmed).is_file() {
+            return None;
+        }
+        let label = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh")
+            .to_string();
+        Some((trimmed.to_string(), label))
+    };
+
     match hint {
         "default" => {
             if let Some(user) = target_user {
-                let login_shell = user.login_shell.trim();
-                if !login_shell.is_empty() && Path::new(login_shell).is_file() {
-                    let label = Path::new(login_shell)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("sh")
-                        .to_string();
+                if let Some((exec_path, label)) = usable_shell(&user.login_shell) {
                     return Ok(ShellSpec {
-                        executable: login_shell.to_string(),
-                        args: vec!["-i".to_string()],
+                        args: interactive_login_args_for_shell(&label),
+                        executable: exec_path,
                         label,
                         env: Vec::new(),
                         target_user: Some(user.clone()),
                     });
                 }
-            } else if let Ok(env_shell) = std::env::var("SHELL") {
-                let trimmed = env_shell.trim();
-                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                    let label = Path::new(trimmed)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("sh")
-                        .to_string();
-                    return Ok(ShellSpec {
-                        executable: trimmed.to_string(),
-                        args: vec!["-i".to_string()],
-                        label,
-                        env: Vec::new(),
-                        target_user: None,
-                    });
+            } else {
+                let is_root = effective_user.is_some_and(|u| u.uid == 0);
+                if !is_root {
+                    if let Ok(env_shell) = std::env::var("SHELL") {
+                        if let Some((exec_path, label)) = usable_shell(&env_shell) {
+                            return Ok(ShellSpec {
+                                args: interactive_login_args_for_shell(&label),
+                                executable: exec_path,
+                                label,
+                                env: Vec::new(),
+                                target_user: None,
+                            });
+                        }
+                    }
+                }
+                if let Some(eff) = effective_user {
+                    if let Some((exec_path, label)) = usable_shell(&eff.login_shell) {
+                        #[cfg(target_os = "macos")]
+                        let skip_root_sh =
+                            is_root && exec_path == "/bin/sh" && Path::new("/bin/zsh").is_file();
+                        #[cfg(not(target_os = "macos"))]
+                        let skip_root_sh = false;
+                        if !skip_root_sh {
+                            return Ok(ShellSpec {
+                                args: interactive_login_args_for_shell(&label),
+                                executable: exec_path,
+                                label,
+                                env: Vec::new(),
+                                target_user: None,
+                            });
+                        }
+                    }
+                }
+                if is_root {
+                    if let Ok(env_shell) = std::env::var("SHELL") {
+                        if let Some((exec_path, label)) = usable_shell(&env_shell) {
+                            return Ok(ShellSpec {
+                                args: interactive_login_args_for_shell(&label),
+                                executable: exec_path,
+                                label,
+                                env: Vec::new(),
+                                target_user: None,
+                            });
+                        }
+                    }
                 }
             }
-            for (path, label) in [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")] {
+            #[cfg(target_os = "macos")]
+            let fallbacks = [("/bin/zsh", "zsh"), ("/bin/bash", "bash"), ("/bin/sh", "sh")];
+            #[cfg(not(target_os = "macos"))]
+            let fallbacks = [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")];
+            for (path, label) in fallbacks {
                 if Path::new(path).is_file() {
                     return Ok(ShellSpec {
                         executable: path.to_string(),
-                        args: vec!["-i".to_string()],
+                        args: interactive_login_args_for_shell(label),
                         label: label.to_string(),
                         env: Vec::new(),
                         target_user: target_user.cloned(),
@@ -3585,7 +3410,7 @@ fn resolve_shell_spec_for_user(
             }
             Ok(ShellSpec {
                 executable: "sh".to_string(),
-                args: vec!["-i".to_string()],
+                args: interactive_login_args_for_shell("sh"),
                 label: "sh".to_string(),
                 env: Vec::new(),
                 target_user: target_user.cloned(),
@@ -3593,28 +3418,28 @@ fn resolve_shell_spec_for_user(
         }
         "bash" => Ok(ShellSpec {
             executable: "bash".to_string(),
-            args: vec!["-i".to_string()],
+            args: interactive_login_args_for_shell("bash"),
             label: "bash".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "sh" => Ok(ShellSpec {
             executable: "sh".to_string(),
-            args: vec!["-i".to_string()],
+            args: interactive_login_args_for_shell("sh"),
             label: "sh".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "zsh" => Ok(ShellSpec {
             executable: "zsh".to_string(),
-            args: vec!["-i".to_string()],
+            args: interactive_login_args_for_shell("zsh"),
             label: "zsh".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "powershell" => Ok(ShellSpec {
             executable: "pwsh".to_string(),
-            args: vec!["-NoLogo".to_string()],
+            args: interactive_login_args_for_shell("powershell"),
             label: "powershell".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
@@ -4026,8 +3851,37 @@ mod platform_pty {
             .try_clone()
             .map_err(|e| ("spawn_failed", format!("dup master writer failed: {e}")))?;
 
-        let resolved_target_cwd = if let Some(ref user) = shell.target_user {
-            Some(super::resolve_target_user_cwd(cwd.map(str::to_string), user)?)
+        let effective_user = super::current_unix_user_info();
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let env_path = std::env::var("PATH").ok();
+        let env_home = std::env::var("HOME").ok();
+        let env_user = std::env::var("USER").ok();
+        let env_logname = std::env::var("LOGNAME").ok();
+        let env_shell = std::env::var("SHELL").ok();
+        let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let runtime_plan = super::resolve_unix_runtime_env_and_cwd_with(
+            is_root,
+            shell.target_user.as_ref(),
+            &effective_user,
+            cwd,
+            &shell.executable,
+            env_path.as_deref(),
+            env_home.as_deref(),
+            env_user.as_deref(),
+            env_logname.as_deref(),
+            env_shell.as_deref(),
+            env_xdg.as_deref(),
+            cfg!(target_os = "macos"),
+            |d| std::path::Path::new(d).is_dir(),
+        )?;
+
+        let resolved_target_cwd = if shell.target_user.is_some() {
+            runtime_plan.cwd.clone()
+        } else {
+            None
+        };
+        let effective_non_target_cwd = if shell.target_user.is_none() {
+            runtime_plan.cwd.as_deref()
         } else {
             None
         };
@@ -4046,7 +3900,7 @@ mod platform_pty {
                 Some(c_dir)
             }
         } else if force_pre_exec_chdir {
-            match cwd {
+            match effective_non_target_cwd {
                 Some(dir) => Some(
                     std::ffi::CString::new(dir)
                         .map_err(|_| ("spawn_failed", "invalid working directory".to_string()))?,
@@ -4054,7 +3908,7 @@ mod platform_pty {
                 None => None,
             }
         } else {
-            if let Some(dir) = cwd {
+            if let Some(dir) = effective_non_target_cwd {
                 cmd.current_dir(dir);
             }
             None
@@ -4071,6 +3925,12 @@ mod platform_pty {
             .target_user
             .as_ref()
             .map(|user| (user.uid, user.gid));
+        for key in &runtime_plan.env_remove {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &runtime_plan.env {
+            cmd.env(k, v);
+        }
         let drop_privs = if let Some(ref user) = shell.target_user {
             for (k, v) in super::build_target_user_env(user, &shell.executable) {
                 cmd.env(k, v);
@@ -6671,6 +6531,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn shell_spec_uses_login_and_interactive_flags_and_prefers_effective_user_shell() {
+        let target = UnixTargetUser {
+            username: "k".to_string(),
+            uid: 501,
+            gid: 20,
+            supplementary_gids: vec![20],
+            home_dir: "/Users/k".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let default_spec = resolve_shell_spec_for_user("default", Some(&target)).unwrap();
+        assert_eq!(default_spec.args, vec!["-l", "-i"]);
+        for hint in ["bash", "sh", "zsh"] {
+            let spec = resolve_shell_spec_for_user(hint, Some(&target)).unwrap();
+            assert_eq!(spec.args, vec!["-l", "-i"], "expected -l -i for {hint}");
+        }
+        let pwsh = resolve_shell_spec_for_user("powershell", Some(&target)).unwrap();
+        assert_eq!(pwsh.args, vec!["-NoLogo"]);
+        assert_eq!(interactive_login_args_for_shell("tcsh"), vec!["-l"]);
+
+        // Root effective user with pw_shell=/bin/sh (or custom valid shell) never leaves args non-login.
+        let eff_root = UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let root_spec = resolve_shell_spec_for_user_with("default", None, Some(&eff_root)).unwrap();
+        assert!(root_spec.args.contains(&"-l".to_string()));
+        assert!(root_spec.args.contains(&"-i".to_string()));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn simulated_root_open_fails_closed_for_invalid_or_missing_user_and_resolves_valid_bound_user() {
         // 1. Explicit invalid/empty/nonexistent boundUser as root must fail closed with spawn_failed.
@@ -8104,5 +7998,87 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&hang_dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_pty_open_without_cwd_populates_home_path_and_home_cwd() {
+        let current = crate::user_context::current_unix_user_info();
+        if current.home_dir.is_empty() || !std::path::Path::new(&current.home_dir).is_dir() {
+            return;
+        }
+        let mgr = MachineTerminalManager::with_bound_user(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let tid = "e2e-default-env-cwd";
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": tid,
+                "cols": 120,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let opened = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["terminalId"] == tid
+        })
+        .await;
+        assert_eq!(opened["type"], "machine.terminal.opened");
+
+        let probe_cmd = "printf 'RES=%s|%s|%s|%s\\n' \"$HOME\" \"$USER\" \"$PWD\" \"$PATH\"; exit 0\n";
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": tid,
+                "data": BASE64.encode(probe_cmd.as_bytes()),
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+
+        let mut collected = String::new();
+        let mut exited = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !exited {
+            let msg = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for PTY exit")
+                .expect("channel closed");
+            if msg["terminalId"] == tid && msg["type"] == "machine.terminal.output" {
+                if let Some(data) = msg["data"].as_str() {
+                    if let Ok(bytes) = BASE64.decode(data) {
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+            } else if msg["terminalId"] == tid && msg["type"] == "machine.terminal.exit" {
+                exited = true;
+            }
+        }
+        let res_line = collected
+            .lines()
+            .filter(|line| !line.contains("printf"))
+            .find_map(|line| line.split_once("RES=").map(|(_, rest)| rest.trim()))
+            .unwrap_or_else(|| panic!("missing RES= line in PTY output: {collected:?}"));
+        let parts: Vec<&str> = res_line.splitn(4, '|').collect();
+        assert_eq!(parts.len(), 4, "unexpected RES payload: {res_line:?}");
+        assert_eq!(parts[0], current.home_dir);
+        assert_eq!(parts[1], current.username);
+        let canonical_home = std::fs::canonicalize(&current.home_dir)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&current.home_dir));
+        let canonical_pwd = std::fs::canonicalize(parts[2].trim())
+            .unwrap_or_else(|_| std::path::PathBuf::from(parts[2].trim()));
+        assert_eq!(canonical_pwd, canonical_home);
+        assert!(
+            parts[3].contains(&format!("{}/.local/bin", current.home_dir)),
+            "expected ~/.local/bin in PATH, got {:?}",
+            parts[3]
+        );
     }
 }

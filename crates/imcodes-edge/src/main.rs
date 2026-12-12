@@ -12,6 +12,7 @@ mod service;
 mod terminal;
 mod terminal_screen;
 mod upgrade;
+mod user_context;
 mod ws_client;
 
 use crate::config::{
@@ -1237,7 +1238,7 @@ async fn main() {
                 }
             };
             if cred.bound_user.is_none() {
-                cred.bound_user = enrollment::detect_binding_user();
+                cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
             }
             if let Err(e) = persist_credential_and_identity(&cfg, &cred) {
                 eprintln!("imcodes-edge: failed to persist credential: {e}");
@@ -1303,7 +1304,7 @@ async fn main() {
             |payload| async move {
                 let mut cred = redeem_enrollment_v2(&payload).await?;
                 if cred.bound_user.is_none() {
-                    cred.bound_user = enrollment::detect_binding_user();
+                    cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
                 }
                 Ok(cred)
             },
@@ -1400,7 +1401,7 @@ async fn main() {
         return;
     }
 
-    let cred = match load_credential(&cfg.credential_path) {
+    let mut cred = match load_credential(&cfg.credential_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -1410,6 +1411,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let _ = enrollment::resolve_or_backfill_bound_user(&cfg, &mut cred);
     let _ = upgrade::cleanup_stale_deleted_upgrade_artifacts(
         cfg.binary_path.as_deref().unwrap_or(&current_exe),
     );

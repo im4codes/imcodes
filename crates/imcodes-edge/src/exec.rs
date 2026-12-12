@@ -143,6 +143,7 @@ pub struct MachineExecWorker {
     admission_probe_mutex: Arc<Mutex<()>>,
     pipe_drain_timeout: Duration,
     stop_wait_timeout: Duration,
+    bound_user: Option<String>,
     #[cfg(test)]
     pipe_drain_entered_tx: watch::Sender<usize>,
     #[cfg(test)]
@@ -407,6 +408,10 @@ fn format_exec_limit_rejection(
 
 impl MachineExecWorker {
     pub fn new() -> Self {
+        Self::with_bound_user(None)
+    }
+
+    pub fn with_bound_user(bound_user: Option<String>) -> Self {
         #[cfg(test)]
         let (pipe_drain_entered_tx, _) = watch::channel(0usize);
         Self {
@@ -415,6 +420,7 @@ impl MachineExecWorker {
             admission_probe_mutex: Arc::new(Mutex::new(())),
             pipe_drain_timeout: POST_KILL_PIPE_DRAIN_TIMEOUT,
             stop_wait_timeout: EXEC_STOP_WAIT_TIMEOUT,
+            bound_user,
             #[cfg(test)]
             pipe_drain_entered_tx,
             #[cfg(test)]
@@ -646,6 +652,7 @@ impl MachineExecWorker {
 
         let worker = self.clone();
         let pipe_drain_timeout = self.pipe_drain_timeout;
+        let bound_user = self.bound_user.clone();
         #[cfg(test)]
         let pipe_drain_entered_tx = self.pipe_drain_entered_tx.clone();
         #[cfg(test)]
@@ -791,6 +798,7 @@ impl MachineExecWorker {
                 pipe_drain_timeout,
                 scope_cfg,
                 scope_unit,
+                bound_user.as_deref(),
                 #[cfg(test)]
                 Some(&pipe_drain_entered_tx),
                 #[cfg(test)]
@@ -1159,6 +1167,32 @@ const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
 const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
     r#"chcp.com 65001 >nul 2>&1 & cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#;
 
+#[cfg(unix)]
+fn build_unix_exec_scope_args(
+    target_user: Option<&crate::user_context::UnixTargetUser>,
+    resolved_cwd: Option<&str>,
+    scope: Option<&crate::service::SystemdTransientScopeConfig>,
+) -> (Vec<String>, bool) {
+    let mut extra_scope_args = Vec::new();
+    let delegate_priv_drop = match (target_user, scope) {
+        (Some(user), Some(cfg)) if !cfg.is_user => {
+            let uid_target = if user.username.is_empty() {
+                user.uid.to_string()
+            } else {
+                user.username.clone()
+            };
+            extra_scope_args.push(format!("--uid={uid_target}"));
+            extra_scope_args.push(format!("--gid={}", user.gid));
+            if let Some(dir) = resolved_cwd {
+                extra_scope_args.push(format!("--working-directory={dir}"));
+            }
+            true
+        }
+        _ => false,
+    };
+    (extra_scope_args, delegate_priv_drop)
+}
+
 #[cfg(test)]
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     let scope = crate::service::systemd_transient_scope_config();
@@ -1173,23 +1207,90 @@ fn build_shell_command_with_scope(
     scope: Option<&crate::service::SystemdTransientScopeConfig>,
     scope_unit: Option<&str>,
 ) -> Result<Command, String> {
+    build_shell_command_with_user(shell, command, cwd, scope, scope_unit, None)
+}
+
+fn build_shell_command_with_user(
+    shell: &str,
+    command: &str,
+    cwd: Option<&str>,
+    scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    scope_unit: Option<&str>,
+    bound_user: Option<&str>,
+) -> Result<Command, String> {
     if command.contains('\0') {
         return Err("invalid_command".to_string());
     }
-    let extra_scope_args: Vec<String> = match (scope, scope_unit) {
-        (Some(_), Some(unit)) => crate::service::exec_scope_extra_args(unit),
-        _ => Vec::new(),
+    if let Some(dir) = cwd {
+        if !Path::new(dir).is_dir() {
+            return Err("invalid_cwd".to_string());
+        }
+    }
+
+    #[cfg(unix)]
+    let (target_user, runtime_plan, extra_scope_args, delegate_priv_drop) = {
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let target_user = crate::user_context::resolve_bound_user_for_spawn_with(is_root, bound_user)
+            .map_err(|(code, msg)| format!("{code}:{msg}"))?;
+        let effective_user = crate::user_context::current_unix_user_info();
+        let shell_for_env = target_user
+            .as_ref()
+            .map(|u| u.login_shell.as_str())
+            .filter(|s| !s.trim().is_empty() && !crate::user_context::is_nologin_shell(s))
+            .or_else(|| {
+                let s = effective_user.login_shell.as_str();
+                (!s.trim().is_empty() && !crate::user_context::is_nologin_shell(s)).then_some(s)
+            })
+            .unwrap_or(match shell {
+                "bash" => "/bin/bash",
+                "powershell" => "pwsh",
+                _ => "/bin/sh",
+            });
+        let env_path = std::env::var("PATH").ok();
+        let env_home = std::env::var("HOME").ok();
+        let env_user = std::env::var("USER").ok();
+        let env_logname = std::env::var("LOGNAME").ok();
+        let env_shell = std::env::var("SHELL").ok();
+        let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let runtime_plan = crate::user_context::resolve_unix_runtime_env_and_cwd_with(
+            is_root,
+            target_user.as_ref(),
+            &effective_user,
+            cwd,
+            shell_for_env,
+            env_path.as_deref(),
+            env_home.as_deref(),
+            env_user.as_deref(),
+            env_logname.as_deref(),
+            env_shell.as_deref(),
+            env_xdg.as_deref(),
+            cfg!(target_os = "macos"),
+            |d| Path::new(d).is_dir(),
+        )
+        .map_err(|(code, msg)| format!("{code}:{msg}"))?;
+        let mut extra_scope_args: Vec<String> = match (scope, scope_unit) {
+            (Some(_), Some(unit)) => crate::service::exec_scope_extra_args(unit),
+            _ => Vec::new(),
+        };
+        let (priv_scope_args, delegate_priv_drop) =
+            build_unix_exec_scope_args(target_user.as_ref(), runtime_plan.cwd.as_deref(), scope);
+        extra_scope_args.extend(priv_scope_args);
+        (target_user, runtime_plan, extra_scope_args, delegate_priv_drop)
     };
+
+    #[cfg(windows)]
+    let win_ctx = crate::user_context::resolve_windows_user_context(bound_user, cwd);
+
     let mut cmd = match shell {
         "bash" => {
             #[cfg(windows)]
             {
-                let _ = (scope, &extra_scope_args);
+                let _ = (scope, scope_unit, &win_ctx);
                 return Err("unsupported_shell:bash".to_string());
             }
             #[cfg(not(windows))]
             {
-                let args = vec!["-c".to_string(), command.to_string()];
+                let args = vec!["-l".to_string(), "-c".to_string(), command.to_string()];
                 let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
                     scope,
                     "bash",
@@ -1204,12 +1305,12 @@ fn build_shell_command_with_scope(
         "sh" => {
             #[cfg(windows)]
             {
-                let _ = (scope, &extra_scope_args);
+                let _ = (scope, scope_unit, &win_ctx);
                 return Err("unsupported_shell:sh".to_string());
             }
             #[cfg(not(windows))]
             {
-                let args = vec!["-c".to_string(), command.to_string()];
+                let args = vec!["-l".to_string(), "-c".to_string(), command.to_string()];
                 let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
                     scope,
                     "sh",
@@ -1225,7 +1326,7 @@ fn build_shell_command_with_scope(
             let script = build_powershell_script(command);
             #[cfg(windows)]
             {
-                let _ = (scope, &extra_scope_args);
+                let _ = (scope, scope_unit);
                 let mut c = Command::new("powershell.exe");
                 c.args([
                     "-NoLogo",
@@ -1262,12 +1363,12 @@ fn build_shell_command_with_scope(
         "cmd" => {
             #[cfg(not(windows))]
             {
-                let _ = (scope, &extra_scope_args);
+                let _ = (scope, scope_unit, &extra_scope_args);
                 return Err("unsupported_shell:cmd".to_string());
             }
             #[cfg(windows)]
             {
-                let _ = (scope, &extra_scope_args);
+                let _ = (scope, scope_unit);
                 if command.trim().is_empty() {
                     return Err("invalid_command".to_string());
                 }
@@ -1282,12 +1383,56 @@ fn build_shell_command_with_scope(
         other => return Err(format!("invalid_shell:{other}")),
     };
 
-    if let Some(dir) = cwd {
-        let path = Path::new(dir);
-        if !path.is_dir() {
-            return Err("invalid_cwd".to_string());
+    #[cfg(unix)]
+    let (drop_privs, pre_exec_cwd) = {
+        for key in &runtime_plan.env_remove {
+            cmd.env_remove(key);
         }
-        cmd.current_dir(path);
+        for (k, v) in &runtime_plan.env {
+            cmd.env(k, v);
+        }
+        let drop_privs = if delegate_priv_drop {
+            None
+        } else {
+            target_user
+                .as_ref()
+                .map(|u| (u.uid, u.gid, u.supplementary_gids.clone()))
+        };
+        let pre_exec_cwd = if delegate_priv_drop {
+            None
+        } else if drop_privs.is_some() {
+            match runtime_plan.cwd.as_deref() {
+                Some(dir) => Some(
+                    std::ffi::CString::new(dir)
+                        .map_err(|_| "invalid_cwd".to_string())?,
+                ),
+                None => None,
+            }
+        } else {
+            if let Some(ref dir) = runtime_plan.cwd {
+                cmd.current_dir(dir);
+            }
+            None
+        };
+        (drop_privs, pre_exec_cwd)
+    };
+
+    #[cfg(windows)]
+    {
+        for (k, v) in win_ctx.env {
+            cmd.env(k, v);
+        }
+        let effective_cwd = cwd.or(win_ctx.default_cwd.as_deref());
+        if let Some(dir) = effective_cwd {
+            if Path::new(dir).is_dir() {
+                cmd.current_dir(dir);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
 
     cmd.stdin(Stdio::null());
@@ -1301,7 +1446,7 @@ fn build_shell_command_with_scope(
 
     #[cfg(unix)]
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setpgid(0, 0);
             #[cfg(target_os = "linux")]
             {
@@ -1316,6 +1461,26 @@ fn build_shell_command_with_scope(
                 if fd >= 0 {
                     let _ = libc::write(fd, VAL.as_ptr().cast::<libc::c_void>(), VAL.len());
                     let _ = libc::close(fd);
+                }
+            }
+            if let Some((uid, gid, ref supplementary_gids)) = drop_privs {
+                if libc::setgroups(
+                    supplementary_gids.len() as _,
+                    supplementary_gids.as_ptr(),
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(gid) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if let Some(ref c_dir) = pre_exec_cwd {
+                if libc::chdir(c_dir.as_ptr()) == -1 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             Ok(())
@@ -1725,6 +1890,7 @@ async fn execute_single(
         POST_KILL_PIPE_DRAIN_TIMEOUT,
         None,
         None,
+        None,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -1745,6 +1911,7 @@ async fn execute_single_with_pipe_drain(
     pipe_drain_timeout: Duration,
     scope_cfg: Option<crate::service::SystemdTransientScopeConfig>,
     scope_unit: Option<String>,
+    bound_user: Option<&str>,
     #[cfg(test)] pipe_drain_entered_tx: Option<&watch::Sender<usize>>,
     #[cfg(test)] test_cleanup: Option<TestCleanupConfig>,
 ) -> (Value, TrackedTeardownOutcome) {
@@ -1794,12 +1961,13 @@ async fn execute_single_with_pipe_drain(
         scope_unit.as_deref()
     };
 
-    let mut process_cmd = match build_shell_command_with_scope(
+    let mut process_cmd = match build_shell_command_with_user(
         shell,
         command,
         cwd,
         spawn_scope_cfg,
         spawn_scope_unit,
+        bound_user,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -2890,6 +3058,7 @@ mod tests {
                 "MemoryMax=80%",
                 "--",
                 "bash",
+                "-l",
                 "-c",
                 "echo hi",
             ]
@@ -2930,6 +3099,7 @@ mod tests {
                 "MemoryMax=80%",
                 "--",
                 "sh",
+                "-l",
                 "-c",
                 "echo hi",
             ]
@@ -2937,6 +3107,32 @@ mod tests {
 
         let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None, None).unwrap();
         assert_eq!(direct_cmd.as_std().get_program(), "sh");
+
+        let direct_args: Vec<String> = direct_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(direct_args, vec!["-l", "-c", "echo hi"]);
+        assert!(!direct_args.iter().any(|a| a == "-i"));
+
+        let target_user = crate::user_context::UnixTargetUser {
+            username: "k".to_string(),
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![1000],
+            home_dir: "/home/k".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        let (scope_args, delegated) =
+            build_unix_exec_scope_args(Some(&target_user), Some("/home/k"), Some(&sys));
+        assert!(delegated);
+        assert_eq!(
+            scope_args,
+            vec!["--uid=k", "--gid=1000", "--working-directory=/home/k"]
+        );
+        let worker_with_user = MachineExecWorker::with_bound_user(Some("k".to_string()));
+        assert_eq!(worker_with_user.bound_user.as_deref(), Some("k"));
 
         #[cfg(target_os = "linux")]
         {
@@ -3922,6 +4118,62 @@ mod tests {
             .last()
             .unwrap()
             .contains("$global:LASTEXITCODE = 0;"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_exec_dispatch_populates_home_user_path_and_home_cwd_without_interactive_flag() {
+        let current = crate::user_context::current_unix_user_info();
+        if current.home_dir.is_empty() || !std::path::Path::new(&current.home_dir).is_dir() {
+            return;
+        }
+        let worker = MachineExecWorker::with_bound_user(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-unix-env-cwd",
+                    "shell": "sh",
+                    "command": "printf '%s|%s|%s|%s|%s' \"$HOME\" \"$USER\" \"$PWD\" \"$-\" \"$PATH\"",
+                    "timeoutMs": 5_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let mut final_msg = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if msg["type"] == "machine.exec_result" {
+                final_msg = Some(msg);
+                break;
+            }
+        }
+        let msg = final_msg.expect("exec_result timeout");
+        assert_eq!(msg["ok"], true, "msg={msg:?}");
+        let stdout = msg["stdout"].as_str().unwrap_or("");
+        let parts: Vec<&str> = stdout.splitn(5, '|').collect();
+        assert_eq!(parts.len(), 5, "unexpected stdout: {stdout:?}");
+        assert_eq!(parts[0], current.home_dir);
+        assert_eq!(parts[1], current.username);
+        let canonical_home = std::fs::canonicalize(&current.home_dir)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&current.home_dir));
+        let canonical_pwd = std::fs::canonicalize(parts[2])
+            .unwrap_or_else(|_| std::path::PathBuf::from(parts[2]));
+        assert_eq!(canonical_pwd, canonical_home);
+        assert!(
+            !parts[3].contains('i'),
+            "non-interactive exec must not pass -i (flags={:?})",
+            parts[3]
+        );
+        assert!(
+            parts[4].contains(&format!("{}/.local/bin", current.home_dir)),
+            "expected ~/.local/bin in PATH, got {:?}",
+            parts[4]
+        );
     }
 
     #[tokio::test]

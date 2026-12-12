@@ -397,17 +397,7 @@ pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<Control
 }
 
 fn normalize_non_root_binding_user(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed == "root"
-        || trimmed.contains('\0')
-        || trimmed.contains('/')
-        || trimmed.contains(':')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+    crate::user_context::normalize_non_root_binding_user(raw)
 }
 
 /// Pure helper determining which non-root user bound/installed the controlled node.
@@ -486,9 +476,67 @@ pub fn detect_binding_user() -> Option<String> {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn detect_binding_user() -> Option<String> {
+    crate::user_context::detect_windows_binding_user(true)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn detect_binding_user() -> Option<String> {
     None
+}
+
+/// Resolves a binding user during initial enrollment, falling back to an unambiguous
+/// primary non-root account on the host when `SUDO_USER`/`DOAS_USER` is absent.
+pub fn resolve_binding_user_for_enrollment() -> Option<String> {
+    #[cfg(unix)]
+    {
+        detect_binding_user().or_else(crate::user_context::detect_unambiguous_host_binding_user)
+    }
+    #[cfg(not(unix))]
+    {
+        detect_binding_user()
+    }
+}
+
+fn normalize_persisted_bound_user(raw: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::user_context::normalize_windows_binding_user(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        normalize_non_root_binding_user(raw)
+    }
+}
+
+fn backfill_bound_user_with(
+    cred: &mut ControlledNodeCredential,
+    detector: impl FnOnce() -> Option<String>,
+) -> bool {
+    if let Some(existing) = cred.bound_user.as_deref() {
+        if !existing.trim().is_empty() {
+            return false;
+        }
+    }
+    let Some(detected) = detector().and_then(|u| normalize_persisted_bound_user(Some(&u))) else {
+        return false;
+    };
+    cred.bound_user = Some(detected);
+    true
+}
+
+/// Ensures legacy/upgraded `credential.json` entries with missing `boundUser` backfill
+/// an unambiguous non-root primary user at startup (and best-effort persists to disk).
+pub fn resolve_or_backfill_bound_user(
+    cfg: &EdgeConfig,
+    cred: &mut ControlledNodeCredential,
+) -> bool {
+    let changed = backfill_bound_user_with(cred, resolve_binding_user_for_enrollment);
+    if changed {
+        let _ = persist_credential_and_identity(cfg, cred);
+    }
+    changed
 }
 
 pub fn persist_credential_and_identity(
@@ -988,5 +1036,61 @@ mod tests {
         assert_eq!(serialized["boundUser"], serde_json::json!("ai"));
         let roundtrip: ControlledNodeCredential = serde_json::from_value(serialized).unwrap();
         assert_eq!(roundtrip.bound_user.as_deref(), Some("ai"));
+    }
+
+    #[test]
+    fn resolve_or_backfill_bound_user_persists_unambiguous_user_and_preserves_explicit() {
+        let dir = std::env::temp_dir().join(format!("imcodes_backfill_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: state_dir.join("credential.json"),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".to_string(),
+            headless: false,
+        };
+
+        let mut cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".to_string(),
+            server_url: "https://im.example.com".to_string(),
+            node_id: Some("node_1".to_string()),
+            token: "tok_1".to_string(),
+            install_id: "inst_1".to_string(),
+            abi_profile: ABI_PROFILE_EDGE.to_string(),
+            node_role: default_credential_node_role(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        assert!(backfill_bound_user_with(&mut cred, || Some("k".to_string())));
+        assert_eq!(cred.bound_user.as_deref(), Some("k"));
+        persist_credential_and_identity(&cfg, &cred).unwrap();
+
+        let loaded = load_credential(&cfg.credential_path).unwrap();
+        assert_eq!(loaded.bound_user.as_deref(), Some("k"));
+
+        // Existing valid explicit bound_user is preserved without running fallback.
+        let mut explicit = loaded;
+        assert!(!backfill_bound_user_with(&mut explicit, || {
+            panic!("detector must not run when valid bound_user already exists")
+        }));
+        assert!(!resolve_or_backfill_bound_user(&cfg, &mut explicit));
+        assert_eq!(explicit.bound_user.as_deref(), Some("k"));
+
+        // Invalid legacy "root" or empty bound_user triggers backfill, while None detector leaves None.
+        let mut legacy_root = explicit.clone();
+        legacy_root.bound_user = Some("root".to_string());
+        assert!(!backfill_bound_user_with(&mut legacy_root, || None));
+
+        // Ambiguous/root-only returns None and makes no change.
+        let mut root_only = explicit;
+        root_only.bound_user = None;
+        assert!(!backfill_bound_user_with(&mut root_only, || None));
+        assert_eq!(root_only.bound_user, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

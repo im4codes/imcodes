@@ -846,7 +846,7 @@ async fn run_ws_loop_with_heartbeat(
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let initial_cred = cred_shared.lock().await.clone();
-    let exec_worker = MachineExecWorker::new();
+    let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
