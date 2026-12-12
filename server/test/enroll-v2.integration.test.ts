@@ -7541,3 +7541,416 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     }
   });
 });
+
+describe('remote_link stale/undecryptable key recovery (real PostgreSQL)', () => {
+  const OLD_ROTATED_KEY = 'old-rotated-bot-encryption-key-do-not-use';
+
+  beforeAll(async () => {
+    // Earlier migration-135 replay tests overwrite controlled_node_enrollments_v2_stable_ticket_shape on shared db;
+    // ensure migration 142's constraint is active for with_remote_desktop tests.
+    const migration142 = await readFile(
+      new URL('../src/db/migrations/142_controlled_node_linux_desktop_links.sql', import.meta.url),
+      'utf8',
+    );
+    for (const stmt of splitSqlStatements(migration142)) {
+      await db.exec(stmt.raw);
+    }
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await setControlledNodeTargetGroupRedeemReady(db, false);
+  });
+
+  async function seedTeam(teamId: string, ownerId: string) {
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at)
+       VALUES ($1, $2, $3, 'free', $4) ON CONFLICT DO NOTHING`,
+      [teamId, `Team ${teamId}`, ownerId, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at)
+       VALUES ($1, $2, 'owner', $3) ON CONFLICT DO NOTHING`,
+      [teamId, ownerId, now],
+    );
+  }
+
+  it('revokes rotated-key ungrouped win/x64 remote_link concurrently, re-mints cleanly, and stays idempotent without logging secrets', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const { default: logger } = await import('../src/util/logger.js');
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    const oldTicket = hex(32);
+    const oldEnrollCode = hex(32);
+    const oldEncCode = encryptBotConfig({
+      enrollCode: oldEnrollCode,
+      codeHash: sha256(oldEnrollCode),
+      os: 'win',
+      arch: 'x64',
+      serverUrl: 'http://localhost',
+    }, OLD_ROTATED_KEY);
+    const oldEncTicket = encryptBotConfig({ ticket: oldTicket }, OLD_ROTATED_KEY);
+
+    const poisoned = await db.queryOne<{ id: string }>(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+          encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+          ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants, with_remote_desktop)
+       VALUES ($1, $2, $3, 'win', 'x64', $4, $5, $6, 'remote_link', 0, NULL,
+               NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, FALSE)
+       RETURNING id`,
+      [sha256(oldTicket), sha256(oldEnrollCode), userId, sha256(FAKE_WINDOWS_SIGNED_PE), oldEncCode, oldEncTicket, Date.now()],
+    );
+    expect(poisoned?.id).toBeTruthy();
+
+    const mintWin = () => app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'win',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+
+    const [resA, resB] = await Promise.all([mintWin(), mintWin()]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    const bodyA = await resA.json() as { ticketId: string; ticket: string };
+    const bodyB = await resB.json() as { ticketId: string; ticket: string };
+    expect(bodyA.ticketId).not.toBe(poisoned!.id);
+    expect(bodyB.ticketId).toBe(bodyA.ticketId);
+    expect(bodyB.ticket).toBe(bodyA.ticket);
+    expect(bodyA.ticket).not.toBe(oldTicket);
+
+    const oldRow = await db.queryOne<{ revoked_at: number | null }>(
+      'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [poisoned!.id],
+    );
+    expect(oldRow?.revoked_at).toEqual(expect.any(Number));
+
+    const activeRows = await db.query<{ id: string }>(
+      `SELECT id FROM controlled_node_enrollments_v2
+        WHERE owner_user_id = $1 AND os = 'win' AND arch = 'x64'
+          AND delivery = 'remote_link' AND revoked_at IS NULL`,
+      [userId],
+    );
+    expect(activeRows).toHaveLength(1);
+    expect(activeRows[0]!.id).toBe(bodyA.ticketId);
+
+    const repeatRes = await mintWin();
+    expect(repeatRes.status).toBe(200);
+    const repeatBody = await repeatRes.json() as { ticketId: string; ticket: string };
+    expect(repeatBody).toMatchObject({ ticketId: bodyA.ticketId, ticket: bodyA.ticket });
+
+    const dlRes = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${bodyA.ticket}` },
+    });
+    expect(dlRes.status).toBe(200);
+
+    expect(warnSpy).toHaveBeenCalled();
+    const serializedWarns = JSON.stringify(warnSpy.mock.calls);
+    expect(serializedWarns).not.toContain(TEST_ENCRYPTION_KEY);
+    expect(serializedWarns).not.toContain(OLD_ROTATED_KEY);
+    expect(serializedWarns).not.toContain(oldTicket);
+    expect(serializedWarns).not.toContain(oldEnrollCode);
+    expect(serializedWarns).not.toContain(oldEncTicket);
+    expect(serializedWarns).not.toContain(oldEncCode);
+    expect(serializedWarns).not.toContain(bodyA.ticket);
+  });
+
+  it('revokes rotated-key grouped (targetTeamId) remote_link atomically inside the transaction and preserves idempotency', async () => {
+    await setControlledNodeTargetGroupRedeemReady(db, true);
+    const app = buildApp({ controlledNodeTargetGroupEnabled: 'true' });
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamId = `grp_recover_${hex(4)}`;
+    await seedTeam(teamId, userId);
+
+    const oldTicket = hex(32);
+    const oldEnrollCode = hex(32);
+    const oldEncCode = encryptBotConfig({
+      enrollCode: oldEnrollCode,
+      codeHash: sha256(oldEnrollCode),
+      os: 'linux',
+      arch: 'x64',
+      serverUrl: 'http://localhost',
+    }, OLD_ROTATED_KEY);
+    const oldEncGroupTicket = encryptBotConfig({ ticket: oldTicket }, OLD_ROTATED_KEY);
+
+    const poisoned = await db.queryOne<{ id: string }>(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+          encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+          delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+          created_at, abi_profile, abi_variants, target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+       VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, NULL, $6, NULL, 'remote_link', 0, NULL,
+               NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, $8, $9, FALSE)
+       RETURNING id`,
+      [sha256(oldTicket), sha256(oldEnrollCode), userId, sha256(FAKE_BINARY), oldEncCode, oldEncGroupTicket, Date.now(), teamId, teamId],
+    );
+    expect(poisoned?.id).toBeTruthy();
+
+    const mintGrouped = () => app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        teamId,
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+
+    const res = await mintGrouped();
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ticketId: string; ticket: string; targetTeamId: string | null };
+    expect(body.ticketId).not.toBe(poisoned!.id);
+    expect(body.ticket).not.toBe(oldTicket);
+    expect(body.targetTeamId).toBe(teamId);
+
+    const oldRow = await db.queryOne<{ revoked_at: number | null }>(
+      'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [poisoned!.id],
+    );
+    expect(oldRow?.revoked_at).toEqual(expect.any(Number));
+
+    const repeat = await mintGrouped();
+    expect(repeat.status).toBe(200);
+    expect(await repeat.json()).toMatchObject({ ticketId: body.ticketId, ticket: body.ticket, targetTeamId: teamId });
+
+    const dlRes = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${body.ticket}` },
+    });
+    expect(dlRes.status).toBe(200);
+  });
+
+  it('revokes rotated-key linux/x64 withRemoteDesktop remote_link without disturbing sibling headless link', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    // Healthy headless linux/x64 link under the current key must remain untouched.
+    const headlessRes = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(headlessRes.status).toBe(200);
+    const headlessBody = await headlessRes.json() as { ticketId: string; ticket: string };
+
+    const oldRdTicket = hex(32);
+    const oldRdEnrollCode = hex(32);
+    const oldRdEncCode = encryptBotConfig({
+      enrollCode: oldRdEnrollCode,
+      codeHash: sha256(oldRdEnrollCode),
+      os: 'linux',
+      arch: 'x64',
+      serverUrl: 'http://localhost',
+      withRemoteDesktop: 'true',
+    }, OLD_ROTATED_KEY);
+    const oldRdEncDesktopTicket = encryptBotConfig({ ticket: oldRdTicket }, OLD_ROTATED_KEY);
+
+    const poisonedRd = await db.queryOne<{ id: string }>(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+          encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+          delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+          created_at, abi_profile, abi_variants, with_remote_desktop)
+       VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, NULL, NULL, $6, 'remote_link', 0, NULL,
+               NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, TRUE)
+       RETURNING id`,
+      [sha256(oldRdTicket), sha256(oldRdEnrollCode), userId, sha256(FAKE_BINARY), oldRdEncCode, oldRdEncDesktopTicket, Date.now()],
+    );
+    expect(poisonedRd?.id).toBeTruthy();
+
+    const mintRd = () => app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        withRemoteDesktop: true,
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+
+    const rdRes = await mintRd();
+    expect(rdRes.status).toBe(200);
+    const rdBody = await rdRes.json() as { ticketId: string; ticket: string; withRemoteDesktop?: boolean };
+    expect(rdBody.ticketId).not.toBe(poisonedRd!.id);
+    expect(rdBody.ticketId).not.toBe(headlessBody.ticketId);
+    expect(rdBody.withRemoteDesktop).toBe(true);
+
+    const oldRdRow = await db.queryOne<{ revoked_at: number | null }>(
+      'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [poisonedRd!.id],
+    );
+    expect(oldRdRow?.revoked_at).toEqual(expect.any(Number));
+
+    const headlessRow = await db.queryOne<{ revoked_at: number | null }>(
+      'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [headlessBody.ticketId],
+    );
+    expect(headlessRow?.revoked_at).toBeNull();
+
+    const repeatRd = await mintRd();
+    expect(repeatRd.status).toBe(200);
+    expect(await repeatRd.json()).toMatchObject({ ticketId: rdBody.ticketId, ticket: rdBody.ticket });
+
+    const dlRes = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${rdBody.ticket}` },
+    });
+    expect(dlRes.status).toBe(200);
+  });
+
+  it('revokes remote_link when encrypted_code is corrupt/unreadable even if encrypted_ticket decrypts', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    const validTicket = hex(32);
+    const validEncTicket = encryptBotConfig({ ticket: validTicket }, TEST_ENCRYPTION_KEY);
+    const poisonedEncCode = encryptBotConfig({
+      enrollCode: hex(32),
+      codeHash: sha256(hex(32)),
+      os: 'linux',
+      arch: 'x64',
+      serverUrl: 'http://localhost',
+    }, OLD_ROTATED_KEY);
+
+    const poisoned = await db.queryOne<{ id: string }>(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+          encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+          ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants, with_remote_desktop)
+       VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL,
+               NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, FALSE)
+       RETURNING id`,
+      [sha256(validTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), poisonedEncCode, validEncTicket, Date.now()],
+    );
+
+    const res = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ticketId: string; ticket: string };
+    expect(body.ticketId).not.toBe(poisoned!.id);
+    expect(body.ticket).not.toBe(validTicket);
+
+    // Recovered row's encrypted_code now downloads cleanly instead of failing 500 ticket_decrypt_failed.
+    const dlRes = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${body.ticket}` },
+    });
+    expect(dlRes.status).toBe(200);
+  });
+
+  it('fails closed (500 ticket_mint_failed) after a single bounded retry if the re-minted row still fails verification', async () => {
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const { default: logger } = await import('../src/util/logger.js');
+    const errorSpy = vi.spyOn(logger, 'error');
+
+    const oldTicket = hex(32);
+    const poisoned = await db.queryOne<{ id: string }>(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+          encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+          ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants, with_remote_desktop)
+       VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL,
+               NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, FALSE)
+       RETURNING id`,
+      [
+        sha256(oldTicket),
+        sha256(hex(32)),
+        userId,
+        sha256(FAKE_BINARY),
+        encryptBotConfig({ enrollCode: hex(32), codeHash: sha256(hex(32)), os: 'linux', arch: 'x64', serverUrl: 'http://localhost' }, OLD_ROTATED_KEY),
+        encryptBotConfig({ ticket: oldTicket }, OLD_ROTATED_KEY),
+        Date.now(),
+      ],
+    );
+
+    let insertAttempts = 0;
+    const wrapConn = (conn: Database): Database => new Proxy(conn, {
+      get(target, prop, receiver) {
+        if (prop === 'queryOne') {
+          return async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+            const row = await target.queryOne<Record<string, unknown>>(sql, params);
+            if (row && sql.includes('INSERT INTO controlled_node_enrollments_v2')) {
+              insertAttempts += 1;
+              return { ...row, issued_encrypted_ticket: 'corrupt-ciphertext-after-mint' } as T;
+            }
+            return row as T | null;
+          };
+        }
+        if (prop === 'transaction') {
+          return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => (
+            target.transaction((realTx) => fn(wrapConn(realTx)))
+          );
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+
+    const app = buildApp({ dbOverride: wrapConn(db) });
+    const res = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'ticket_mint_failed' });
+    expect(insertAttempts).toBe(2);
+
+    // Failed recovery transaction rolled back cleanly: original row was not left orphaned without a replacement.
+    const activeRows = await db.query<{ id: string }>(
+      `SELECT id FROM controlled_node_enrollments_v2
+        WHERE owner_user_id = $1 AND os = 'linux' AND arch = 'x64'
+          AND delivery = 'remote_link' AND revoked_at IS NULL`,
+      [userId],
+    );
+    expect(activeRows.map((r) => r.id)).toEqual([poisoned!.id]);
+
+    expect(errorSpy).toHaveBeenCalled();
+    const serializedErrors = JSON.stringify(errorSpy.mock.calls);
+    expect(serializedErrors).not.toContain(TEST_ENCRYPTION_KEY);
+    expect(serializedErrors).not.toContain('corrupt-ciphertext-after-mint');
+  });
+});

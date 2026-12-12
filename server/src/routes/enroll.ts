@@ -369,6 +369,58 @@ async function verifyTargetTeamAuthorizationInTx(
   return { allowed: true };
 }
 
+class TicketMintFailedError extends Error {
+  constructor(message = 'ticket_mint_failed') {
+    super(message);
+    this.name = 'TicketMintFailedError';
+  }
+}
+
+type InsertedTicketRow = {
+  id: string;
+  ticket_hash: string;
+  issued_encrypted_ticket: string | null;
+  encrypted_code: string;
+};
+
+/**
+ * Verify and unwrap an active `remote_link` row returned by `INSERT ... ON CONFLICT`.
+ * Ensures both the encrypted bearer ticket (decryptable + matching `ticket_hash`)
+ * and `encrypted_code` (decryptable with a non-empty `enrollCode`) are usable under
+ * the current `BOT_ENCRYPTION_KEY`. Synthetic test `code_hash` values are left unchecked.
+ */
+function verifyAndUnwrapRemoteLinkTicket(
+  row: InsertedTicketRow,
+  encryptionKey: string,
+): { ok: true; ticket: string } | { ok: false; reason: string } {
+  if (!row.issued_encrypted_ticket) {
+    return { ok: false, reason: 'stable_remote_ticket_missing' };
+  }
+  let decryptedTicket: Record<string, string>;
+  try {
+    decryptedTicket = decryptBotConfig(row.issued_encrypted_ticket, encryptionKey);
+  } catch {
+    return { ok: false, reason: 'stable_remote_ticket_decrypt_failed' };
+  }
+  const ticket = decryptedTicket.ticket ?? '';
+  if (!/^[a-f0-9]{64}$/.test(ticket) || sha256Hex(ticket) !== row.ticket_hash) {
+    return { ok: false, reason: 'stable_remote_ticket_corrupt' };
+  }
+  if (!row.encrypted_code) {
+    return { ok: false, reason: 'stable_remote_code_missing' };
+  }
+  let decryptedCode: Record<string, string>;
+  try {
+    decryptedCode = decryptBotConfig(row.encrypted_code, encryptionKey);
+  } catch {
+    return { ok: false, reason: 'stable_remote_code_decrypt_failed' };
+  }
+  if (typeof decryptedCode.enrollCode !== 'string' || decryptedCode.enrollCode.length === 0) {
+    return { ok: false, reason: 'stable_remote_code_corrupt' };
+  }
+  return { ok: true, ticket };
+}
+
 export function createEnrollRoutes(
   artifactCatalog: ArtifactCatalog = createArtifactCatalog(),
   dependencies: { controlledNodeIdRandomBytes?: SecureRandomBytes } = {},
@@ -516,16 +568,11 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
   const ticketExpiresAt = ttlMs === null ? null : now + ttlMs;
   const maxConsumes = controlledNodeTicketMaxConsumes(delivery);
 
-  const encryptedTicket = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
+  const encryptedTicket = isRemoteLink
     ? encryptBotConfig({ ticket: rawTicket }, encryptionKey)
     : null;
-  type InsertedTicketRow = {
-    id: string;
-    ticket_hash: string;
-    issued_encrypted_ticket: string | null;
-  };
   const insertTicketRow = async (dbConn: Database): Promise<InsertedTicketRow | null> => {
-    if (delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK) {
+    if (isRemoteLink) {
       if (withRemoteDesktop) {
         return dbConn.queryOne<InsertedTicketRow>(
           `INSERT INTO controlled_node_enrollments_v2
@@ -543,7 +590,7 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
            DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
                target_team_id = COALESCE(EXCLUDED.target_team_id, controlled_node_enrollments_v2.target_team_id),
                abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
-           RETURNING id, ticket_hash, encrypted_desktop_ticket AS issued_encrypted_ticket`,
+           RETURNING id, ticket_hash, encrypted_desktop_ticket AS issued_encrypted_ticket, encrypted_code`,
           [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
            encryptedCode, encryptedTicket, delivery, maxConsumes, now,
            hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
@@ -567,7 +614,7 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
            DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
                target_team_id = EXCLUDED.target_team_id,
                abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
-           RETURNING id, ticket_hash, encrypted_group_ticket AS issued_encrypted_ticket`,
+           RETURNING id, ticket_hash, encrypted_group_ticket AS issued_encrypted_ticket, encrypted_code`,
           [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
            encryptedCode, encryptedTicket, delivery, maxConsumes, now,
            hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
@@ -588,7 +635,7 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
                AND encrypted_ticket IS NOT NULL
            DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
                abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
-           RETURNING id, ticket_hash, encrypted_ticket AS issued_encrypted_ticket`,
+           RETURNING id, ticket_hash, encrypted_ticket AS issued_encrypted_ticket, encrypted_code`,
           [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
            encryptedCode, encryptedTicket, delivery, maxConsumes, now,
            hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants)],
@@ -602,7 +649,7 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
           host_server_id, install_code_hash, abi_profile, abi_variants,
           target_team_id, stable_remote_binding_team_key, with_remote_desktop)
        VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb, $16, NULL, $17)
-       RETURNING id, ticket_hash, NULL::text AS issued_encrypted_ticket`,
+       RETURNING id, ticket_hash, NULL::text AS issued_encrypted_ticket, encrypted_code`,
       [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
        encryptedCode, delivery, maxConsumes, ticketExpiresAt, now,
        hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants),
@@ -610,11 +657,75 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
     );
   };
 
-  let inserted: InsertedTicketRow | null = null;
+  /**
+   * Mint or reuse the ticket row on `dbConn`. For `remote_link`, if an existing
+   * active row cannot be decrypted or verified under the active encryption key,
+   * atomically revoke that stale row and re-mint a fresh row once.
+   */
+  const mintTicketRow = async (
+    dbConn: Database,
+  ): Promise<{ row: InsertedTicketRow; issuedTicket: string } | null> => {
+    const firstRow = await insertTicketRow(dbConn);
+    if (!firstRow) return null;
+    if (!isRemoteLink) {
+      return { row: firstRow, issuedTicket: rawTicket };
+    }
+    const firstCheck = verifyAndUnwrapRemoteLinkTicket(firstRow, encryptionKey);
+    if (firstCheck.ok) {
+      return { row: firstRow, issuedTicket: firstCheck.ticket };
+    }
+    logger.warn(
+      {
+        ticketId: firstRow.id,
+        userId,
+        os,
+        arch,
+        withRemoteDesktop,
+        hasTargetTeam: targetTeamId !== undefined,
+        hasHostServer: hostServerId !== undefined,
+        reason: firstCheck.reason,
+      },
+      'revoking undecryptable or corrupt remote_link enrollment row and re-minting',
+    );
+    return dbConn.transaction(async (recoveryTx) => {
+      await recoveryTx.execute(
+        `UPDATE controlled_node_enrollments_v2
+            SET revoked_at = $1
+          WHERE id = $2
+            AND revoked_at IS NULL`,
+        [Date.now(), firstRow.id],
+      );
+      const retryRow = await insertTicketRow(recoveryTx);
+      if (!retryRow) {
+        throw new TicketMintFailedError('retry_insert_null');
+      }
+      const retryCheck = verifyAndUnwrapRemoteLinkTicket(retryRow, encryptionKey);
+      if (!retryCheck.ok) {
+        logger.error(
+          {
+            ticketId: retryRow.id,
+            priorTicketId: firstRow.id,
+            userId,
+            os,
+            arch,
+            withRemoteDesktop,
+            hasTargetTeam: targetTeamId !== undefined,
+            hasHostServer: hostServerId !== undefined,
+            reason: retryCheck.reason,
+          },
+          're-minted remote_link enrollment row failed verification',
+        );
+        throw new TicketMintFailedError(retryCheck.reason);
+      }
+      return { row: retryRow, issuedTicket: retryCheck.ticket };
+    });
+  };
+
+  let minted: { row: InsertedTicketRow; issuedTicket: string } | null = null;
   if (targetTeamId !== undefined) {
     let mintTxResult:
       | { kind: 'denied'; status: 403 | 409 | 503; error: string }
-      | { kind: 'ok'; row: InsertedTicketRow | null };
+      | { kind: 'ok'; minted: { row: InsertedTicketRow; issuedTicket: string } | null };
     try {
       mintTxResult = await (c.env.DB as Database).transaction(async (tx) => {
         const authz = await verifyTargetTeamAuthorizationInTx(tx, {
@@ -632,10 +743,13 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
         if (!(await isControlledNodeTargetGroupRedeemReady(tx, c.env, { lockForShare: true }))) {
           return { kind: 'denied' as const, status: 503 as const, error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING };
         }
-        const row = await insertTicketRow(tx);
-        return { kind: 'ok' as const, row };
+        const mintedInTx = await mintTicketRow(tx);
+        return { kind: 'ok' as const, minted: mintedInTx };
       });
     } catch (err) {
+      if (err instanceof TicketMintFailedError) {
+        return c.json({ error: 'ticket_mint_failed' }, 500);
+      }
       const guardErr = isEnterpriseSchemaGuardHttpError(err);
       if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
       throw err;
@@ -643,28 +757,22 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
     if (mintTxResult.kind === 'denied') {
       return c.json({ error: mintTxResult.error }, mintTxResult.status);
     }
-    inserted = mintTxResult.row;
+    minted = mintTxResult.minted;
   } else {
-    inserted = await insertTicketRow(c.env.DB as Database);
-  }
-  if (!inserted) {
-    return c.json({ error: 'ticket_mint_failed' }, 500);
-  }
-
-  let issuedTicket = rawTicket;
-  if (delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK) {
     try {
-      if (!inserted.issued_encrypted_ticket) throw new Error('stable_remote_ticket_missing');
-      const decrypted = decryptBotConfig(inserted.issued_encrypted_ticket, encryptionKey);
-      if (!/^[a-f0-9]{64}$/.test(decrypted.ticket ?? '')
-        || sha256Hex(decrypted.ticket) !== inserted.ticket_hash) {
-        throw new Error('stable_remote_ticket_corrupt');
+      minted = await mintTicketRow(c.env.DB as Database);
+    } catch (err) {
+      if (err instanceof TicketMintFailedError) {
+        return c.json({ error: 'ticket_mint_failed' }, 500);
       }
-      issuedTicket = decrypted.ticket;
-    } catch {
-      return c.json({ error: 'ticket_mint_failed' }, 500);
+      throw err;
     }
   }
+  if (!minted) {
+    return c.json({ error: 'ticket_mint_failed' }, 500);
+  }
+  const inserted = minted.row;
+  const issuedTicket = minted.issuedTicket;
 
   // Fire-and-forget mint audit (event is non-state-bearing, post-commit).
   logAudit({
