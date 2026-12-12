@@ -293,6 +293,7 @@ export interface ControlledNodesPanelProps {
   onOpenTerminal?(machine: MachineListItem): void;
   onOpenRemoteDesktopWall?(): void;
   onConnectById?(initialPublicNodeId?: string): void;
+  onScanQr?(): void;
   projectKey?: string;
   initialNodeId?: string;
   initialAction?: typeof REMOTE_DESKTOP_LOCAL_WEB_ACTION[
@@ -492,6 +493,7 @@ export function ControlledNodesPanel({
   onOpenTerminal,
   onOpenRemoteDesktopWall,
   onConnectById,
+  onScanQr,
   projectKey,
   initialNodeId,
   initialAction = REMOTE_DESKTOP_LOCAL_WEB_ACTION.MANAGE,
@@ -2117,6 +2119,16 @@ export function ControlledNodesPanel({
             <h3>{t('controlled_nodes.machines_title')}</h3>
           </div>
           <div class="controlled-nodes-machines-actions">
+            {onScanQr && (
+              <button
+                type="button"
+                class="controlled-nodes-wall"
+                data-testid="controlled-nodes-scan-qr-btn"
+                onClick={onScanQr}
+              >
+                <span aria-hidden="true">⊞</span>{t('qr_auth.scanner.trigger_label')}
+              </button>
+            )}
             {onConnectById && <button type="button" class="controlled-nodes-wall" onClick={() => onConnectById()}>
               <span aria-hidden="true">#</span>{t('remote_desktop.connect_by_id')}
             </button>}
@@ -2732,8 +2744,18 @@ export function ControlledNodesPanel({
       {tab === 'install' && (
       <>
       <section class="controlled-nodes-section controlled-nodes-download-section">
-        <div class="controlled-nodes-section-heading">
+        <div class="controlled-nodes-section-heading" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <h3>{t('controlled_nodes.add_title')}</h3>
+          {onScanQr && (
+            <button
+              type="button"
+              class="controlled-nodes-wall"
+              data-testid="controlled-nodes-install-scan-qr-btn"
+              onClick={onScanQr}
+            >
+              <span aria-hidden="true">⊞</span>{t('qr_auth.scanner.scan_to_claim')}
+            </button>
+          )}
         </div>
         {companionMachines && companionMachines.length > 0 && primaryAccountBadge && (
           <p class="controlled-nodes-muted controlled-nodes-install-account-hint" data-testid="controlled-nodes-install-account-hint">

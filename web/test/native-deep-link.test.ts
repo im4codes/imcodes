@@ -889,4 +889,38 @@ describe('installExternalDeepLinkListener', () => {
     expect(unackedUrl).toBeNull();
     cleanup2();
   });
+
+  it('parses and persists /qr-auth and imcodes://qr-auth deep links strictly while rejecting untrusted origins', () => {
+    const sid = '0123456789abcdef0123456789abcdef';
+    const sec = 'AbCdEfGhIjKlMnOpQrStUvWx';
+
+    expect(parseExternalDeepLink(`imcodes://qr-auth?s=${sid}&t=${sec}`)).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+    expect(parseExternalDeepLink(`https://app.im.codes/qr-auth?s=${sid}&t=${sec}`)).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+    expect(parseExternalDeepLink(`https://evil.example/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['selfhost.example'],
+      currentOrigin: 'https://selfhost.example',
+    })).toBeNull();
+    expect(parseExternalDeepLink(`https://selfhost.example/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['selfhost.example'],
+      currentOrigin: 'https://selfhost.example',
+    })).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+
+    const expectedQrUrl = `${window.location.origin}/qr-auth?s=${sid}&t=${sec}`;
+    persistPendingWebDeepLink(expectedQrUrl);
+    expect(peekPendingWebDeepLink()?.rawUrl).toBe(expectedQrUrl);
+    clearPendingWebDeepLink();
+    expect(peekPendingWebDeepLink()).toBeNull();
+  });
 });

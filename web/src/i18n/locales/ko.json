@@ -1836,7 +1836,15 @@
     "passkey_cancelled": "패스키 인증이 취소되었거나 시간 초과되었습니다. 창이 뜨지 않으면 기기의 패스키 / iCloud 키체인 설정을 확인하거나 비밀번호로 로그인하세요.",
     "passkey_invalid_state": "이 계정의 패스키가 이미 이 기기에 존재하거나 유효하지 않습니다. 패스키 또는 비밀번호로 로그인해 보세요.",
     "passkey_server_url_invalid": "패스키 로그인을 위한 서버 주소가 없거나 잘못되었습니다. 서버 URL을 확인하고 다시 시도하세요.",
-    "passkey_slow_prompt": "시스템 패스키 창을 기다리는 중입니다… 창이 나타나지 않으면 기기의 패스키 / iCloud 키체인 설정을 확인하거나 시스템 브라우저 또는 비밀번호로 로그인하세요."
+    "passkey_slow_prompt": "시스템 패스키 창을 기다리는 중입니다… 창이 나타나지 않으면 기기의 패스키 / iCloud 키체인 설정을 확인하거나 시스템 브라우저 또는 비밀번호로 로그인하세요.",
+    "qr_signin": "QR 코드로 로그인",
+    "qr_title": "QR 코드를 스캔하여 로그인",
+    "qr_hint": "로그인된 IM.codes 모바일 앱에서 이 QR 코드를 스캔하세요.",
+    "qr_expired": "QR 코드가 만료되었습니다",
+    "qr_refresh": "QR 코드 새로고침",
+    "qr_confirming": "확인됨! 로그인 중…",
+    "qr_expires_in": "남은 시간 {{time}}",
+    "qr_back": "다른 로그인 방법"
   },
   "serverSetup": {
     "title": "서버 선택",
@@ -6580,5 +6588,49 @@
     "error_daemon_disconnected": "제어 노드가 오프라인 상태입니다.",
     "error_not_found": "터미널 세션을 찾을 수 없거나 이미 닫혔습니다.",
     "error_generic": "대화형 터미널 오류 ({{code}})"
+  },
+  "qr_auth": {
+    "scanner": {
+      "trigger_label": "QR 스캔",
+      "scan_to_claim": "스캔하여 기기 등록",
+      "title": "QR 코드 스캔",
+      "starting": "카메라 시작 중…",
+      "camera_denied": "카메라 권한이 거부되었습니다. 사진을 선택하거나 아래에 QR 링크를 붙여넣으세요.",
+      "camera_unavailable": "카메라를 사용할 수 없습니다. 사진을 선택하거나 아래에 QR 링크를 붙여넣으세요.",
+      "camera_fallback_hint": "카메라 미리보기를 사용할 수 없습니다",
+      "upload_photo": "사진 선택 또는 촬영",
+      "no_qr_found": "선택한 이미지에서 QR 코드를 찾지 못했습니다.",
+      "invalid_qr": "유효한 IM.codes 로그인 또는 기기 등록 QR 코드가 아닙니다.",
+      "wrong_origin": "다른 서버를 가리키는 QR 코드이므로 차단되었습니다.",
+      "manual_placeholder": "https://…/qr-auth?… 또는 imcodes://qr-auth?… 붙여넣기",
+      "manual_submit": "열기"
+    },
+    "confirm": {
+      "title": "QR 요청 확인",
+      "desc_claim_only": "이 기기를 내 IM.codes 계정에 등록합니다.",
+      "desc_login_and_claim": "이 데스크톱 세션에 로그인하고 기기를 계정에 등록합니다.",
+      "desc_login_owned_device": "내 기기의 이 데스크톱 세션에 로그인합니다.",
+      "desc_login_only": "이 웹 또는 데스크톱 세션의 로그인을 승인합니다.",
+      "action_claim": "확인 및 기기 등록",
+      "action_login_and_claim": "로그인 및 기기 등록",
+      "action_login": "로그인 승인",
+      "success_claimed": "기기가 등록되고 확인되었습니다.",
+      "success_login": "로그인이 승인되었습니다.",
+      "node_id_label": "노드 ID",
+      "device_name_field": "기기",
+      "platform_label": "플랫폼",
+      "desk_label": "Desk 지정",
+      "desk_personal": "개인(본인만)",
+      "alias_label": "기기 이름",
+      "error_expired": "QR 코드가 만료되었습니다. 새로고침 후 다시 스캔하세요.",
+      "error_used": "이미 사용된 QR 코드입니다.",
+      "error_already_claimed": "이미 다른 계정에 등록된 기기입니다.",
+      "error_device_not_found": "대상 기기를 찾을 수 없거나 해지되었습니다.",
+      "error_controlled_claim_only": "제어 노드는 기기 등록만 지원합니다.",
+      "error_team_forbidden": "선택한 Desk에 대한 권한이 없습니다.",
+      "error_invalid": "유효하지 않은 QR 세션입니다.",
+      "error_account_inactive": "계정이 활성화되지 않았습니다.",
+      "error_generic": "QR 요청 처리에 실패했습니다. 다시 시도하세요."
+    }
   }
 }

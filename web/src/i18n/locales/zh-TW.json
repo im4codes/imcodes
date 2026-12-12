@@ -1836,7 +1836,15 @@
     "passkey_cancelled": "Passkey 驗證已取消或逾時。若未彈出系統提示，請檢查裝置通行密鑰 / iCloud 鑰匙圈設定，或改用密碼登入。",
     "passkey_invalid_state": "此裝置上已存在該帳號的 Passkey，或金鑰狀態無效。請直接登入或改用密碼登入。",
     "passkey_server_url_invalid": "伺服器位址遺失或格式無效，無法啟動 Passkey 登入。請檢查伺服器位址後重試。",
-    "passkey_slow_prompt": "正在等待系統 Passkey 彈窗…若長時間無回應，請檢查裝置通行密鑰 / iCloud 鑰匙圈與自動填入設定，或改用系統瀏覽器 / 密碼登入。"
+    "passkey_slow_prompt": "正在等待系統 Passkey 彈窗…若長時間無回應，請檢查裝置通行密鑰 / iCloud 鑰匙圈與自動填入設定，或改用系統瀏覽器 / 密碼登入。",
+    "qr_signin": "掃碼登入",
+    "qr_title": "手機掃碼登入",
+    "qr_hint": "開啟已登入的 IM.codes 手機用戶端「掃一掃」掃描下方 QR 碼。",
+    "qr_expired": "QR 碼已過期",
+    "qr_refresh": "重新整理 QR 碼",
+    "qr_confirming": "已確認，正在登入…",
+    "qr_expires_in": "有效期限 {{time}}",
+    "qr_back": "返回其他登入方式"
   },
   "serverSetup": {
     "title": "選擇伺服器",
@@ -6580,5 +6588,49 @@
     "error_daemon_disconnected": "受控節點已離線。",
     "error_not_found": "終端機工作階段不存在或已關閉。",
     "error_generic": "互動式終端機錯誤 ({{code}})"
+  },
+  "qr_auth": {
+    "scanner": {
+      "trigger_label": "掃一掃",
+      "scan_to_claim": "掃一掃認領",
+      "title": "掃一掃",
+      "starting": "正在啟動攝影機…",
+      "camera_denied": "未取得攝影機權限，可選擇圖片或貼上 QR 碼連結。",
+      "camera_unavailable": "目前環境無法開啟攝影機，可選擇圖片或貼上 QR 碼連結。",
+      "camera_fallback_hint": "無法開啟即時攝影機預覽",
+      "upload_photo": "從相簿選擇或拍照辨識",
+      "no_qr_found": "未在所選圖片中辨識到 QR 碼。",
+      "invalid_qr": "這不是有效的 IM.codes 登入或裝置認領 QR 碼。",
+      "wrong_origin": "此 QR 碼指向其他伺服器，已安全攔截。",
+      "manual_placeholder": "貼上 https://…/qr-auth?… 或 imcodes://qr-auth?…",
+      "manual_submit": "辨識"
+    },
+    "confirm": {
+      "title": "掃碼確認",
+      "desc_claim_only": "將此裝置認領到你的 IM.codes 帳號下。",
+      "desc_login_and_claim": "登入此桌面端並認領該裝置到你的帳號。",
+      "desc_login_owned_device": "確認在你的此裝置上登入桌面端。",
+      "desc_login_only": "確認登入此網頁端或桌面端工作階段。",
+      "action_claim": "確認認領裝置",
+      "action_login_and_claim": "確認登入並認領",
+      "action_login": "確認登入",
+      "success_claimed": "裝置認領並確認成功。",
+      "success_login": "已核准登入。",
+      "node_id_label": "裝置 ID",
+      "device_name_field": "裝置名稱",
+      "platform_label": "系統平台",
+      "desk_label": "歸屬桌面 (Desk)",
+      "desk_personal": "個人（僅自己可見）",
+      "alias_label": "裝置別名",
+      "error_expired": "QR 碼已過期，請重新整理後再掃描。",
+      "error_used": "此 QR 碼已被使用。",
+      "error_already_claimed": "此裝置已被其他帳號認領。",
+      "error_device_not_found": "找不到目標裝置或已被撤銷。",
+      "error_controlled_claim_only": "受控節點僅支援裝置認領。",
+      "error_team_forbidden": "你無權將裝置指派到所選桌面 (Desk)。",
+      "error_invalid": "無效的 QR 碼工作階段。",
+      "error_account_inactive": "目前帳號未啟用。",
+      "error_generic": "掃碼確認失敗，請稍後再試。"
+    }
   }
 }

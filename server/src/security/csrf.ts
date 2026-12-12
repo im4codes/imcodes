@@ -69,6 +69,14 @@ export function csrfMiddleware() {
       || path === '/api/auth/google/exchange'
     ) { await next(); return; }
 
+    // QR auth create/poll/exchange are unauthenticated challenge-secret endpoints
+    // (`/api/qr-auth/confirm` remains strictly CSRF-protected).
+    if (
+      path === '/api/qr-auth/create'
+      || path === '/api/qr-auth/poll'
+      || path === '/api/qr-auth/exchange'
+    ) { await next(); return; }
+
     // Token refresh must bypass CSRF — it's the recovery mechanism when CSRF
     // cookie has expired. Refresh uses HttpOnly refresh_token cookie which
     // is not accessible to JS, providing equivalent CSRF protection.

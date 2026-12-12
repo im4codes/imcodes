@@ -8,6 +8,7 @@ export interface MobileServerMenuToolbarProps {
   onHome: () => void;
   onChangeServer: () => void;
   onOpenControlledNodes: () => void;
+  onScanQr?: () => void;
   activeTab?: MobileServerMenuTab;
   onTabChange?: (tab: MobileServerMenuTab) => void;
   /** Optional override for testing native vs web gating; defaults to production isNative() */
@@ -18,6 +19,7 @@ export function MobileServerMenuToolbar({
   onHome,
   onChangeServer,
   onOpenControlledNodes,
+  onScanQr,
   activeTab = 'servers',
   onTabChange,
   isNativeApp,
@@ -57,6 +59,24 @@ export function MobileServerMenuToolbar({
           <RemoteDesktopGlyphIcon size={15} />
           <span>{t('controlled_nodes.title', { defaultValue: 'AI Desk' })}</span>
         </button>
+        {onScanQr && (
+          <button
+            type="button"
+            class="mobile-server-menu-scan"
+            data-testid="mobile-menu-scan-qr-btn"
+            aria-label={t('qr_auth.scanner.trigger_label', { defaultValue: 'Scan QR' })}
+            title={t('qr_auth.scanner.trigger_label', { defaultValue: 'Scan QR' })}
+            onClick={onScanQr}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 8V5a1 1 0 0 1 1-1h3" />
+              <path d="M16 4h3a1 1 0 0 1 1 1v3" />
+              <path d="M20 16v3a1 1 0 0 1-1 1h-3" />
+              <path d="M8 20H5a1 1 0 0 1-1-1v-3" />
+              <path d="M4 12h16" />
+            </svg>
+          </button>
+        )}
         <div
           class="mobile-server-menu-tabs"
           role="tablist"

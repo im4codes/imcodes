@@ -21,6 +21,14 @@ import {
   passwordResetWithEmail,
   sendEmailVerificationCode,
 } from '../api/email-auth.js';
+import {
+  createQrAuthLogin,
+  exchangeQrAuth,
+  pollQrAuth,
+  type CreateQrAuthSessionResponse,
+} from '../api/qr-auth.js';
+import { QR_AUTH_STATUS } from '@shared/anonymous-qr-auth.js';
+import { buildQrMatrixPath } from '../util/qr-svg.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, type PcAppAuthBridge } from '../native-platform.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
@@ -91,7 +99,7 @@ interface Props {
   onBeforeWebComplete?: () => void;
 }
 
-type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password';
+type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password' | 'qr';
 
 // localStorage keys for the optional "remember password" feature on the
 // password login form. Cleartext storage is opt-in via the checkbox; the
@@ -203,6 +211,13 @@ export function LoginPage({
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [qrSession, setQrSession] = useState<CreateQrAuthSessionResponse | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrExpired, setQrExpired] = useState(false);
+  const [qrConfirming, setQrConfirming] = useState(false);
+  const [qrRemainingSec, setQrRemainingSec] = useState(0);
+  const [qrRefreshSeq, setQrRefreshSeq] = useState(0);
+  const qrCycleRef = useRef(0);
 
   useEffect(() => {
     if (!multiAccountIsolationActive) return;
@@ -281,7 +296,7 @@ export function LoginPage({
       }
     }, PASSKEY_SLOW_PROMPT_MS);
   };
-  const cancelPendingPasskeyCeremony = (options?: { nextMode?: 'buttons' | 'password'; unmount?: boolean }) => {
+  const cancelPendingPasskeyCeremony = (options?: { nextMode?: 'buttons' | 'password' | 'qr'; unmount?: boolean }) => {
     const pending = pendingPasskeyRef.current;
     pendingPasskeyRef.current = null;
     if (!options?.unmount) {
@@ -300,12 +315,147 @@ export function LoginPage({
   };
   const desktopPasskeyInFlightRef = useRef(false);
   useEffect(() => () => {
+    qrCycleRef.current += 1;
     cancelPendingPasskeyCeremony({ unmount: true });
     if (desktopPasskeyInFlightRef.current) {
       desktopPasskeyInFlightRef.current = false;
       void getPcAppAuthBridge()?.cancelPasskeyAuth?.().catch(() => {});
     }
   }, []);
+
+  useEffect(() => {
+    if (mode !== 'qr') {
+      qrCycleRef.current += 1;
+      setQrConfirming(false);
+      return;
+    }
+    const cycleId = ++qrCycleRef.current;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let countdownTimer: ReturnType<typeof setInterval> | null = null;
+    const cleanupTimers = () => {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (countdownTimer !== null) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    };
+
+    setQrSession(null);
+    setQrExpired(false);
+    setQrConfirming(false);
+    setQrLoading(true);
+    setError(null);
+
+    void createQrAuthLogin()
+      .then((created) => {
+        if (qrCycleRef.current !== cycleId) return;
+        setQrSession(created);
+        setQrLoading(false);
+        const updateCountdown = () => {
+          const left = Math.max(0, Math.ceil((created.expiresAt - Date.now()) / 1000));
+          setQrRemainingSec(left);
+          if (left <= 0) {
+            setQrExpired(true);
+            cleanupTimers();
+            return false;
+          }
+          return true;
+        };
+        if (!updateCountdown()) return;
+        countdownTimer = setInterval(() => {
+          if (qrCycleRef.current !== cycleId) {
+            cleanupTimers();
+            return;
+          }
+          updateCountdown();
+        }, 1000);
+
+        const schedulePoll = () => {
+          if (qrCycleRef.current !== cycleId) return;
+          pollTimer = setTimeout(async () => {
+            if (qrCycleRef.current !== cycleId) return;
+            try {
+              const pollRes = await pollQrAuth(created.sessionId, created.pollSecret);
+              if (qrCycleRef.current !== cycleId) return;
+              if (
+                pollRes.status === QR_AUTH_STATUS.EXPIRED
+                || pollRes.status === QR_AUTH_STATUS.CONSUMED
+                || pollRes.status === QR_AUTH_STATUS.CANCELLED
+              ) {
+                setQrExpired(true);
+                cleanupTimers();
+                return;
+              }
+              if (pollRes.status === QR_AUTH_STATUS.CONFIRMED) {
+                cleanupTimers();
+                if (!pollRes.loginExchangeCode) {
+                  setQrExpired(true);
+                  return;
+                }
+                const attempt = startAuthAttempt();
+                if (!attempt) return;
+                setQrConfirming(true);
+                setError(null);
+                try {
+                  const useNativeApiKey = isNative() && Boolean(serverUrl);
+                  const exchanged = await exchangeQrAuth({
+                    sessionId: created.sessionId,
+                    pollSecret: created.pollSecret,
+                    loginExchangeCode: pollRes.loginExchangeCode,
+                    browserSession: !useNativeApiKey,
+                  });
+                  if (!attempt.isCurrent() || qrCycleRef.current !== cycleId) return;
+                  if (useNativeApiKey && serverUrl && exchanged.apiKey && exchanged.keyId) {
+                    await submitNativeCredentials({
+                      serverUrl,
+                      userId: exchanged.userId,
+                      apiKey: exchanged.apiKey,
+                      keyId: exchanged.keyId,
+                    });
+                  } else {
+                    completeWebLogin({ markSessionNotStuck: true });
+                  }
+                } catch (exchangeErr: unknown) {
+                  if (!attempt.isCurrent() || qrCycleRef.current !== cycleId) return;
+                  setQrConfirming(false);
+                  setQrExpired(true);
+                  setError(authErrorMessage(exchangeErr));
+                } finally {
+                  attempt.finish();
+                }
+                return;
+              }
+            } catch (pollErr: unknown) {
+              if (qrCycleRef.current !== cycleId) return;
+              const { code } = extractAuthErrorDetails(pollErr);
+              if (code === 'invalid_qr_session' || code === 'invalid_qr_payload') {
+                setQrExpired(true);
+                cleanupTimers();
+                return;
+              }
+            }
+            schedulePoll();
+          }, 2000);
+        };
+        schedulePoll();
+      })
+      .catch((createErr: unknown) => {
+        if (qrCycleRef.current !== cycleId) return;
+        setQrLoading(false);
+        setQrExpired(true);
+        setError(authErrorMessage(createErr));
+      });
+
+    return () => {
+      if (qrCycleRef.current === cycleId) {
+        qrCycleRef.current += 1;
+      }
+      cleanupTimers();
+    };
+  }, [mode, qrRefreshSeq]);
   const [rememberPassword, setRememberPassword] = useState(readRememberPreference);
   const authErrorMessage = (err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
     const { code, retryAfterMs, apiError } = extractAuthErrorDetails(err);
@@ -1213,6 +1363,29 @@ export function LoginPage({
             )}
 
             <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
+            <button
               class="btn btn-ghost"
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
               onClick={() => {
@@ -1228,6 +1401,123 @@ export function LoginPage({
             </button>
           </>
         )}
+
+        {mode === 'qr' && (() => {
+          const qrMatrix = qrSession ? buildQrMatrixPath(qrSession.qrUrl, 3) : null;
+          const mins = Math.floor(qrRemainingSec / 60);
+          const secs = qrRemainingSec % 60;
+          const countdownText = `${mins}:${secs.toString().padStart(2, '0')}`;
+          return (
+            <div data-testid="login-qr-panel" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+              <div style={{ fontSize: 15, fontWeight: 600, color: '#f8fafc', textAlign: 'center' }}>
+                {t('login.qr_title')}
+              </div>
+              <p style={{ color: '#94a3b8', fontSize: 13, textAlign: 'center', margin: 0, lineHeight: 1.5 }}>
+                {t('login.qr_hint')}
+              </p>
+
+              <div
+                style={{
+                  position: 'relative',
+                  width: 204,
+                  height: 204,
+                  borderRadius: 12,
+                  background: '#ffffff',
+                  padding: 10,
+                  boxSizing: 'border-box',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+                }}
+              >
+                {qrLoading && (
+                  <div style={{ color: '#475569', fontSize: 13 }}>{t('common.loading')}</div>
+                )}
+                {!qrLoading && qrMatrix && (
+                  <svg
+                    data-testid="login-qr-svg"
+                    data-qr-value={qrSession?.qrUrl ?? ''}
+                    viewBox={`0 0 ${qrMatrix.size} ${qrMatrix.size}`}
+                    width="184"
+                    height="184"
+                    role="img"
+                    aria-label={t('login.qr_title')}
+                    style={{ display: 'block', opacity: qrExpired ? 0.2 : 1 }}
+                  >
+                    <rect width={qrMatrix.size} height={qrMatrix.size} fill="#ffffff" />
+                    <path d={qrMatrix.path} fill="#0f172a" />
+                  </svg>
+                )}
+                {!qrLoading && qrExpired && !qrConfirming && (
+                  <div
+                    data-testid="login-qr-expired"
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      borderRadius: 12,
+                      background: 'rgba(15, 23, 42, 0.82)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      padding: 12,
+                      textAlign: 'center',
+                    }}
+                  >
+                    <span style={{ color: '#f8fafc', fontSize: 13, fontWeight: 500 }}>
+                      {t('login.qr_expired')}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      data-testid="login-qr-refresh-btn"
+                      style={{ width: 'auto', padding: '6px 14px', fontSize: 13 }}
+                      onClick={() => setQrRefreshSeq((n) => n + 1)}
+                    >
+                      {t('login.qr_refresh')}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {qrConfirming ? (
+                <div data-testid="login-qr-confirming" style={{ color: '#4ade80', fontSize: 13, fontWeight: 500 }}>
+                  {t('login.qr_confirming')}
+                </div>
+              ) : qrSession && !qrExpired && !qrLoading ? (
+                <div data-testid="login-qr-countdown" style={{ color: '#94a3b8', fontSize: 12 }}>
+                  {t('login.qr_expires_in', { time: countdownText })}
+                </div>
+              ) : null}
+
+              {!qrExpired && !qrLoading && !qrConfirming && qrSession && (
+                <button
+                  type="button"
+                  class="btn btn-ghost"
+                  data-testid="login-qr-refresh-btn"
+                  style={{ fontSize: 13 }}
+                  onClick={() => setQrRefreshSeq((n) => n + 1)}
+                >
+                  {t('login.qr_refresh')}
+                </button>
+              )}
+
+              <button
+                type="button"
+                class="btn btn-ghost"
+                data-testid="login-qr-back-btn"
+                onClick={() => {
+                  setMode('buttons');
+                  setError(null);
+                }}
+              >
+                {t('login.qr_back')}
+              </button>
+            </div>
+          );
+        })()}
 
         {mode === 'password' && (
           <>
@@ -1310,6 +1600,29 @@ export function LoginPage({
               {loading ? t('common.loading') : t('login.signin')}
             </button>
             <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
+            <button
               class="btn btn-ghost"
               style={{ width: '100%', marginBottom: 10 }}
               onClick={() => {
@@ -1324,6 +1637,29 @@ export function LoginPage({
             >
               {t('login.password_register')}
             </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
@@ -1424,6 +1760,29 @@ export function LoginPage({
               {loading ? t('common.loading') : t('login.password_register_btn')}
             </button>
             <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
+            <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
               onClick={() => { setMode('password'); setError(null); }}
@@ -1494,6 +1853,29 @@ export function LoginPage({
             >
               {loading ? t('common.loading') : t('login.reset_password_btn')}
             </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
@@ -1571,6 +1953,29 @@ export function LoginPage({
             >
               {loading ? t('common.loading') : t('login.passkey_register_btn')}
             </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="login-qr-btn"
+              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
+                } else {
+                  setMode('qr');
+                  setError(null);
+                }
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+              </svg>
+              {t('login.qr_signin')}
+            </button>
+
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}

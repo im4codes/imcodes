@@ -90,7 +90,12 @@ async function resolveAuthedUser(
   return { ok: true, userId };
 }
 
-function setSessionCookies(c: Context<HonoEnv>, userId: string, accessToken: string, refreshToken: string): void {
+function setSessionCookies<E extends { Bindings: Env }>(
+  c: Context<E>,
+  userId: string,
+  accessToken: string,
+  refreshToken: string,
+): void {
   const isSecure = isSecureCookieRequest(c);
   setCookie(c, COOKIE_SESSION, accessToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600 });
   setCookie(c, 'rcc_refresh', refreshToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400 });
@@ -144,8 +149,8 @@ function computePkceS256Challenge(verifier: string): string {
   return createHash('sha256').update(verifier, 'utf8').digest('base64url');
 }
 
-async function issueBrowserSessionForUser(
-  c: Context<HonoEnv>,
+export async function issueBrowserSessionForUser<E extends { Bindings: Env }>(
+  c: Context<E>,
   userId: string,
 ): Promise<{ ok: true } | { ok: false; status: 403; error: string }> {
   const refreshToken = randomHex(32);

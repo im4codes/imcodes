@@ -1836,7 +1836,15 @@
     "passkey_cancelled": "パスキーの確認がキャンセルまたはタイムアウトしました。プロンプトが表示されない場合はデバイスのパスキー/iCloud キーチェーン設定を確認してください。",
     "passkey_invalid_state": "このアカウントのパスキーはすでにこのデバイスに存在するか無効です。パスキーまたはパスワードでログインしてください。",
     "passkey_server_url_invalid": "パスキーログイン用のサーバー URL が見つからないか無効です。サーバー URL を確認して再試行してください。",
-    "passkey_slow_prompt": "システムのパスキー確認を待機しています…表示されない場合はデバイスのパスキー / iCloud キーチェーン設定を確認するか、システムブラウザやパスワードでログインしてください。"
+    "passkey_slow_prompt": "システムのパスキー確認を待機しています…表示されない場合はデバイスのパスキー / iCloud キーチェーン設定を確認するか、システムブラウザやパスワードでログインしてください。",
+    "qr_signin": "QRコードでログイン",
+    "qr_title": "QRコードをスキャンしてログイン",
+    "qr_hint": "ログイン済みの IM.codes モバイルアプリを開き、このQRコードをスキャンしてください。",
+    "qr_expired": "QRコードの有効期限が切れました",
+    "qr_refresh": "QRコードを更新",
+    "qr_confirming": "確認しました。ログイン中…",
+    "qr_expires_in": "有効期限: {{time}}",
+    "qr_back": "その他のログイン方法"
   },
   "serverSetup": {
     "title": "サーバーを選択",
@@ -6580,5 +6588,49 @@
     "error_daemon_disconnected": "管理対象ノードがオフラインになりました。",
     "error_not_found": "ターミナルセッションが見つからないか、すでに閉じられています。",
     "error_generic": "インタラクティブターミナルエラー ({{code}})"
+  },
+  "qr_auth": {
+    "scanner": {
+      "trigger_label": "QRスキャン",
+      "scan_to_claim": "スキャンして紐付け",
+      "title": "QRコードをスキャン",
+      "starting": "カメラを起動中…",
+      "camera_denied": "カメラが拒否されました。写真を選ぶか下にQRリンクを貼り付けてください。",
+      "camera_unavailable": "カメラを利用できません。写真を選ぶか下にQRリンクを貼り付けてください。",
+      "camera_fallback_hint": "カメラプレビューを利用できません",
+      "upload_photo": "写真を選択または撮影",
+      "no_qr_found": "画像からQRコードを検出できませんでした。",
+      "invalid_qr": "有効な IM.codes ログインまたはデバイス紐付けQRコードではありません。",
+      "wrong_origin": "別のサーバー向けのQRコードのためブロックしました。",
+      "manual_placeholder": "https://…/qr-auth?… または imcodes://qr-auth?… を貼り付け",
+      "manual_submit": "開く"
+    },
+    "confirm": {
+      "title": "QRリクエストの確認",
+      "desc_claim_only": "このデバイスをあなたの IM.codes アカウントに紐付けます。",
+      "desc_login_and_claim": "このデスクトップにログインし、デバイスをアカウントに紐付けます。",
+      "desc_login_owned_device": "所有デバイスのこのデスクトップセッションにログインします。",
+      "desc_login_only": "このWebまたはデスクトップセッションのログインを承認します。",
+      "action_claim": "デバイスを紐付ける",
+      "action_login_and_claim": "ログインして紐付ける",
+      "action_login": "ログインを承認",
+      "success_claimed": "デバイスの紐付けが完了しました。",
+      "success_login": "ログインを承認しました。",
+      "node_id_label": "ノードID",
+      "device_name_field": "デバイス",
+      "platform_label": "プラットフォーム",
+      "desk_label": "割り当て先 Desk",
+      "desk_personal": "個人（自分のみ）",
+      "alias_label": "デバイス名",
+      "error_expired": "QRコードの有効期限が切れました。更新して再スキャンしてください。",
+      "error_used": "このQRコードはすでに使用されています。",
+      "error_already_claimed": "このデバイスは既に他のアカウントに紐付けられています。",
+      "error_device_not_found": "対象デバイスが見つからないか失効しています。",
+      "error_controlled_claim_only": "制御対象ノードは紐付けのみ対応しています。",
+      "error_team_forbidden": "選択した Desk への権限がありません。",
+      "error_invalid": "無効なQRセッションです。",
+      "error_account_inactive": "アカウントが有効ではありません。",
+      "error_generic": "QRリクエストの確認に失敗しました。再試行してください。"
+    }
   }
 }

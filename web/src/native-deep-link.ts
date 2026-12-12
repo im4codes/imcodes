@@ -1,6 +1,7 @@
 import { buildMachineComposerReference, isValidMachineName, nfc } from '@shared/machine-reference.js';
 import { buildAliasMarker, isValidMarkerName } from '@shared/alias-types.js';
 import { formatCloudDocCitation, sanitizeCloudDocCitationId } from '@shared/cloud-docs.js';
+import { QR_AUTH_ROUTE_PATH, parseQrAuthPayload } from '@shared/anonymous-qr-auth.js';
 import { getPcAppBridge, type PcAppDeepLinkBridge } from './native-platform.js';
 
 export const DEFAULT_UNIVERSAL_LINK_HOST = 'app.im.codes';
@@ -25,7 +26,8 @@ export type ExternalDeepLinkIntent =
     }
   | { kind: 'task_mode' }
   | { kind: 'voice'; serverId: string | null; sessionName: string | null }
-  | { kind: 'cloud_doc'; docId: string };
+  | { kind: 'cloud_doc'; docId: string }
+  | { kind: 'qr_auth'; sessionId: string; qrSecret: string };
 
 export interface ParseExternalDeepLinkOptions {
   allowedHosts?: readonly string[];
@@ -279,8 +281,12 @@ function extractPathSegments(pathname: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+function isSupportedPendingWebPathname(pathnameLower: string): boolean {
+  return hasPathPrefix(pathnameLower, '/open') || pathnameLower === QR_AUTH_ROUTE_PATH;
+}
+
 /**
- * Persist a same-origin, same-tab pending `/open?...` deep link across login reloads / OAuth redirects.
+ * Persist a same-origin, same-tab pending `/open?...` or `/qr-auth?...` deep link across login reloads / OAuth redirects.
  * Rejects oversized, invalid, or cross-origin URLs so untrusted data is never stored.
  */
 export function persistPendingWebDeepLink(
@@ -295,7 +301,7 @@ export function persistPendingWebDeepLink(
   }
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.origin !== window.location.origin || !hasPathPrefix(parsed.pathname.toLowerCase(), '/open')) {
+    if (parsed.origin !== window.location.origin || !isSupportedPendingWebPathname(parsed.pathname.toLowerCase())) {
       return;
     }
     const payload: PersistedPendingWebDeepLink = {
@@ -332,7 +338,7 @@ export function peekPendingWebDeepLink(now: number = Date.now()): PersistedPendi
     }
     if (typeof window !== 'undefined') {
       const url = new URL(parsed.rawUrl);
-      if (url.origin !== window.location.origin || !hasPathPrefix(url.pathname.toLowerCase(), '/open')) {
+      if (url.origin !== window.location.origin || !isSupportedPendingWebPathname(url.pathname.toLowerCase())) {
         clearPendingWebDeepLink();
         return null;
       }
@@ -360,14 +366,14 @@ export function clearPendingWebDeepLink(): void {
 }
 
 /**
- * True when an initial browser href points at the `/open` deep-link web fallback path.
+ * True when an initial browser href points at `/open` or `/qr-auth` deep-link web fallback paths.
  */
 export function isWebExternalDeepLinkHref(rawUrl: string | null | undefined): boolean {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
   try {
     const parsed = new URL(rawUrl.trim());
     const protocol = parsed.protocol.toLowerCase();
-    return protocol === 'imcodes:' || hasPathPrefix(parsed.pathname.toLowerCase(), '/open');
+    return protocol === 'imcodes:' || isSupportedPendingWebPathname(parsed.pathname.toLowerCase());
   } catch {
     return false;
   }
@@ -401,6 +407,18 @@ export function parseExternalDeepLink(
   }
 
   if (url.username || url.password) return null;
+
+  const qrPayload = parseQrAuthPayload(trimmed);
+  if (qrPayload) {
+    if (qrPayload.origin && !isTrustedHttpUrl(url, options)) {
+      return null;
+    }
+    return {
+      kind: 'qr_auth',
+      sessionId: qrPayload.sessionId,
+      qrSecret: qrPayload.qrSecret,
+    };
+  }
 
   const protocol = url.protocol.toLowerCase();
   const segments = extractPathSegments(url.pathname);

@@ -1608,4 +1608,36 @@ describe('generic i18n coverage guard', () => {
       }
     }
   });
+
+  it('keeps login.qr_* and qr_auth.* keys aligned with non-empty strings across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const loginQrKeys = Object.keys(enMessages.login ?? {}).filter((k) => k.startsWith('qr_')).sort();
+    const scannerKeys = Object.keys(enMessages.qr_auth?.scanner ?? {}).sort();
+    const confirmKeys = Object.keys(enMessages.qr_auth?.confirm ?? {}).sort();
+
+    expect(loginQrKeys.length).toBeGreaterThanOrEqual(8);
+    expect(scannerKeys.length).toBeGreaterThanOrEqual(12);
+    expect(confirmKeys.length).toBeGreaterThanOrEqual(20);
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      const localeLoginQrKeys = Object.keys(messages.login ?? {}).filter((k) => k.startsWith('qr_')).sort();
+      expect(localeLoginQrKeys, `${locale}:login.qr_* parity`).toEqual(loginQrKeys);
+      expect(Object.keys(messages.qr_auth?.scanner ?? {}).sort(), `${locale}:qr_auth.scanner parity`).toEqual(scannerKeys);
+      expect(Object.keys(messages.qr_auth?.confirm ?? {}).sort(), `${locale}:qr_auth.confirm parity`).toEqual(confirmKeys);
+
+      for (const k of loginQrKeys) {
+        expect(typeof messages.login?.[k]).toBe('string');
+        expect(String(messages.login?.[k]).trim().length).toBeGreaterThan(0);
+      }
+      for (const k of scannerKeys) {
+        expect(typeof messages.qr_auth?.scanner?.[k]).toBe('string');
+        expect(String(messages.qr_auth?.scanner?.[k]).trim().length).toBeGreaterThan(0);
+      }
+      for (const k of confirmKeys) {
+        expect(typeof messages.qr_auth?.confirm?.[k]).toBe('string');
+        expect(String(messages.qr_auth?.confirm?.[k]).trim().length).toBeGreaterThan(0);
+      }
+    }
+  });
 });

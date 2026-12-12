@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <queries>
         <intent>
@@ -75,6 +76,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="app.im.codes" android:pathPrefix="/open" />
                 <data android:scheme="https" android:host="app.im.codes" android:pathPrefix="/remote-desktop/app" />
+                <data android:scheme="https" android:host="app.im.codes" android:pathPrefix="/qr-auth" />
             </intent-filter>
 
             <!-- Receive shared single file / text from external apps -->

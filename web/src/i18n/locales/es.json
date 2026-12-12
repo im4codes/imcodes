@@ -1836,7 +1836,15 @@
     "passkey_cancelled": "La solicitud de passkey fue cancelada o expiró. Si no apareció el aviso, revisa la configuración de passkeys / Llavero de iCloud o usa contraseña.",
     "passkey_invalid_state": "Ya existe una passkey para esta cuenta en este dispositivo o su estado no es válido. Intenta iniciar sesión directamente o con contraseña.",
     "passkey_server_url_invalid": "Falta la dirección del servidor o no es válida para iniciar sesión con passkey. Verifica la URL e inténtalo de nuevo.",
-    "passkey_slow_prompt": "Esperando el aviso de passkey del sistema… Si no aparece, revisa los ajustes de passkeys / Llavero de iCloud, usa el navegador del sistema o inicia sesión con contraseña."
+    "passkey_slow_prompt": "Esperando el aviso de passkey del sistema… Si no aparece, revisa los ajustes de passkeys / Llavero de iCloud, usa el navegador del sistema o inicia sesión con contraseña.",
+    "qr_signin": "Iniciar sesión con código QR",
+    "qr_title": "Escanea el código QR para iniciar sesión",
+    "qr_hint": "Abre IM.codes en tu app móvil con sesión iniciada y escanea este código QR.",
+    "qr_expired": "El código QR caducó",
+    "qr_refresh": "Actualizar código QR",
+    "qr_confirming": "Confirmado. Iniciando sesión…",
+    "qr_expires_in": "Caduca en {{time}}",
+    "qr_back": "Otras opciones de acceso"
   },
   "serverSetup": {
     "title": "Elegir servidor",
@@ -6580,5 +6588,49 @@
     "error_daemon_disconnected": "El nodo controlado se desconectó.",
     "error_not_found": "Sesión de terminal no encontrada o ya cerrada.",
     "error_generic": "Error de terminal interactivo ({{code}})"
+  },
+  "qr_auth": {
+    "scanner": {
+      "trigger_label": "Escanear QR",
+      "scan_to_claim": "Escanear para reclamar",
+      "title": "Escanear código QR",
+      "starting": "Iniciando cámara…",
+      "camera_denied": "Permiso de cámara denegado. Usa una foto o pega el enlace QR abajo.",
+      "camera_unavailable": "Cámara no disponible aquí. Usa una foto o pega el enlace QR abajo.",
+      "camera_fallback_hint": "Vista previa de cámara no disponible",
+      "upload_photo": "Elegir o tomar foto",
+      "no_qr_found": "No se detectó ningún código QR en la imagen.",
+      "invalid_qr": "Este código QR no es válido para iniciar sesión o reclamar dispositivos en IM.codes.",
+      "wrong_origin": "Este código QR apunta a otro servidor y fue bloqueado.",
+      "manual_placeholder": "Pega https://…/qr-auth?… o imcodes://qr-auth?…",
+      "manual_submit": "Abrir"
+    },
+    "confirm": {
+      "title": "Confirmar solicitud QR",
+      "desc_claim_only": "Reclama este dispositivo en tu cuenta de IM.codes.",
+      "desc_login_and_claim": "Inicia sesión en este escritorio y reclama este dispositivo en tu cuenta.",
+      "desc_login_owned_device": "Inicia sesión en este escritorio en tu dispositivo.",
+      "desc_login_only": "Aprueba el inicio de sesión para esta sesión web o de escritorio.",
+      "action_claim": "Confirmar y reclamar",
+      "action_login_and_claim": "Iniciar sesión y reclamar",
+      "action_login": "Confirmar acceso",
+      "success_claimed": "Dispositivo reclamado y confirmado.",
+      "success_login": "Inicio de sesión aprobado.",
+      "node_id_label": "ID de nodo",
+      "device_name_field": "Dispositivo",
+      "platform_label": "Plataforma",
+      "desk_label": "Asignar a Desk",
+      "desk_personal": "Personal (solo tú)",
+      "alias_label": "Nombre del dispositivo",
+      "error_expired": "Este código QR ha caducado. Actualízalo y vuelve a escanear.",
+      "error_used": "Este código QR ya fue utilizado.",
+      "error_already_claimed": "Este dispositivo ya pertenece a otra cuenta.",
+      "error_device_not_found": "No se encontró el dispositivo o fue revocado.",
+      "error_controlled_claim_only": "Los nodos controlados solo admiten reclamación.",
+      "error_team_forbidden": "No tienes permiso para el Desk seleccionado.",
+      "error_invalid": "Sesión QR no válida.",
+      "error_account_inactive": "Tu cuenta no está activa.",
+      "error_generic": "Error al confirmar la solicitud QR. Inténtalo de nuevo."
+    }
   }
 }

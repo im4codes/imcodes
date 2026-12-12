@@ -1836,7 +1836,15 @@
     "passkey_cancelled": "Passkey prompt was cancelled or timed out. If no prompt appeared, check device Passkeys / iCloud Keychain settings or sign in with password.",
     "passkey_invalid_state": "A Passkey for this account already exists on this device or is invalid. Try signing in with your Passkey or password.",
     "passkey_server_url_invalid": "Server address is missing or invalid for Passkey login. Please check the server URL and try again.",
-    "passkey_slow_prompt": "Still waiting for the system Passkey prompt… If nothing appears, check device Passkeys / iCloud Keychain settings, try your system browser, or sign in with password."
+    "passkey_slow_prompt": "Still waiting for the system Passkey prompt… If nothing appears, check device Passkeys / iCloud Keychain settings, try your system browser, or sign in with password.",
+    "qr_signin": "Sign in with QR Code",
+    "qr_title": "Scan QR code to sign in",
+    "qr_hint": "Open IM.codes on your signed-in mobile app and scan this QR code.",
+    "qr_expired": "QR code expired",
+    "qr_refresh": "Refresh QR code",
+    "qr_confirming": "Confirmed! Signing you in…",
+    "qr_expires_in": "Expires in {{time}}",
+    "qr_back": "Other sign-in options"
   },
   "serverSetup": {
     "title": "Choose a Server",
@@ -6580,5 +6588,49 @@
     "error_daemon_disconnected": "Controlled node went offline.",
     "error_not_found": "Terminal session not found or already closed.",
     "error_generic": "Interactive terminal error ({{code}})"
+  },
+  "qr_auth": {
+    "scanner": {
+      "trigger_label": "Scan QR",
+      "scan_to_claim": "Scan QR to claim",
+      "title": "Scan QR Code",
+      "starting": "Starting camera…",
+      "camera_denied": "Camera access denied. Use a photo or paste the QR link below.",
+      "camera_unavailable": "Camera is unavailable here. Use a photo or paste the QR link below.",
+      "camera_fallback_hint": "Camera preview unavailable",
+      "upload_photo": "Choose or take photo",
+      "no_qr_found": "No QR code found in the selected image.",
+      "invalid_qr": "This QR code is not a valid IM.codes login or claim code.",
+      "wrong_origin": "This QR code targets a different server and was blocked.",
+      "manual_placeholder": "Paste https://…/qr-auth?… or imcodes://qr-auth?…",
+      "manual_submit": "Open"
+    },
+    "confirm": {
+      "title": "Confirm QR Request",
+      "desc_claim_only": "Claim this device to your IM.codes account.",
+      "desc_login_and_claim": "Sign in to this desktop session and claim this device to your account.",
+      "desc_login_owned_device": "Sign in to this desktop session on your device.",
+      "desc_login_only": "Approve sign-in for this web or desktop session.",
+      "action_claim": "Confirm & Claim Device",
+      "action_login_and_claim": "Sign In & Claim Device",
+      "action_login": "Confirm Sign In",
+      "success_claimed": "Device claimed and confirmed.",
+      "success_login": "Sign-in approved.",
+      "node_id_label": "Node ID",
+      "device_name_field": "Device",
+      "platform_label": "Platform",
+      "desk_label": "Assign to Desk",
+      "desk_personal": "Personal (only you)",
+      "alias_label": "Device name",
+      "error_expired": "This QR code has expired. Please refresh and scan again.",
+      "error_used": "This QR code has already been used.",
+      "error_already_claimed": "This device has already been claimed by an account.",
+      "error_device_not_found": "Target device was not found or has been revoked.",
+      "error_controlled_claim_only": "Controlled nodes only support claiming.",
+      "error_team_forbidden": "You do not have permission for the selected Desk.",
+      "error_invalid": "Invalid QR code session.",
+      "error_account_inactive": "Your account is not active.",
+      "error_generic": "Failed to process QR request. Please try again."
+    }
   }
 }

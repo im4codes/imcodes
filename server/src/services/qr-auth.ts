@@ -635,9 +635,9 @@ export async function pollQrAuthSession(
 export type ExchangeQrAuthResult =
   | {
     ok: true;
-    apiKey: string;
+    apiKey: string | null;
     userId: string;
-    keyId: string;
+    keyId: string | null;
     serverId: string | null;
     nodeId: string | null;
   }
@@ -645,7 +645,14 @@ export type ExchangeQrAuthResult =
 
 export async function exchangeQrAuthSession(
   db: Database,
-  input: { sessionId: string; pollSecret: string; loginExchangeCode: string; ip: string; now?: number },
+  input: {
+    sessionId: string;
+    pollSecret: string;
+    loginExchangeCode: string;
+    browserSession?: boolean;
+    ip: string;
+    now?: number;
+  },
 ): Promise<ExchangeQrAuthResult> {
   if (
     !isValidQrAuthId(input.sessionId)
@@ -703,15 +710,19 @@ export async function exchangeQrAuthSession(
       return { ok: false as const, status: 409 as const, error: 'exchange_already_used' };
     }
 
-    const rawApiKey = `deck_${randomHex(32)}`;
-    const keyHash = sha256Hex(rawApiKey);
-    const keyId = randomHex(16);
-    const label = row.device_label?.trim() || 'Desktop QR login';
+    let rawApiKey: string | null = null;
+    let keyId: string | null = null;
+    if (!input.browserSession) {
+      rawApiKey = `deck_${randomHex(32)}`;
+      const keyHash = sha256Hex(rawApiKey);
+      keyId = randomHex(16);
+      const label = row.device_label?.trim() || 'Desktop QR login';
 
-    await tx.execute(
-      'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
-      [keyId, row.claimed_by_user_id, keyHash, label, now],
-    );
+      await tx.execute(
+        'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [keyId, row.claimed_by_user_id, keyHash, label, now],
+      );
+    }
 
     let nodeId: string | null = null;
     if (row.target_server_id) {
@@ -738,7 +749,10 @@ export async function exchangeQrAuthSession(
         userId: txOutcome.userId,
         serverId: txOutcome.serverId ?? undefined,
         action: 'qr_auth.exchange',
-        details: { sessionId: input.sessionId, keyId: txOutcome.keyId },
+        details: {
+          sessionId: input.sessionId,
+          ...(txOutcome.keyId ? { keyId: txOutcome.keyId } : { browserSession: true }),
+        },
         ip: input.ip,
       },
       db,

@@ -23,6 +23,7 @@ import {
   pollQrAuthSession,
 } from '../services/qr-auth.js';
 import { resolveCanonicalServerUrl } from './enroll.js';
+import { issueBrowserSessionForUser } from './passkey-auth.js';
 
 export const qrAuthRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -46,6 +47,7 @@ const EXCHANGE_SCHEMA = z.object({
   sessionId: z.string().min(16).max(64),
   pollSecret: z.string().min(24).max(128),
   loginExchangeCode: z.string().min(24).max(128),
+  browserSession: z.boolean().optional(),
 }).strict();
 
 function resolveQrOrigin(c: { req: { url: string }; env: Env }): string | null {
@@ -176,8 +178,10 @@ qrAuthRoutes.post('/poll', async (c) => {
   return c.json(res);
 });
 
-// POST /api/qr-auth/exchange — desktop local UI exchanges one-time loginExchangeCode for an API key
+// POST /api/qr-auth/exchange — desktop local UI exchanges one-time loginExchangeCode for an API key or browser cookies
 qrAuthRoutes.post('/exchange', async (c) => {
+  c.header('Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
   const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   if (!rateLimiter.check(`qr-exchange:ip:${ip}`, QR_AUTH_CREATE_PER_IP_MINUTELY, 60_000)) {
     return c.json({ error: 'rate_limited', retryAfter: 60 }, 429);
@@ -186,10 +190,24 @@ qrAuthRoutes.post('/exchange', async (c) => {
   const parsed = EXCHANGE_SCHEMA.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
 
+  const browserSession = parsed.data.browserSession === true;
   const res = await exchangeQrAuthSession(c.env.DB, {
-    ...parsed.data,
+    sessionId: parsed.data.sessionId,
+    pollSecret: parsed.data.pollSecret,
+    loginExchangeCode: parsed.data.loginExchangeCode,
+    browserSession,
     ip,
   });
   if (!res.ok) return c.json({ error: res.error }, res.status);
+  if (browserSession) {
+    const sessionRes = await issueBrowserSessionForUser(c, res.userId);
+    if (!sessionRes.ok) return c.json({ error: sessionRes.error }, sessionRes.status);
+    return c.json({
+      ok: true,
+      userId: res.userId,
+      serverId: res.serverId,
+      nodeId: res.nodeId,
+    });
+  }
   return c.json(res);
 });

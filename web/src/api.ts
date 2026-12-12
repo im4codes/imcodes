@@ -1467,6 +1467,9 @@ const NON_SESSION_AUTH_PATHS = new Set([
   '/api/auth/switch-account',
   '/api/auth/passkey/native',
   '/api/auth/passkey/desktop/exchange',
+  '/api/qr-auth/create',
+  '/api/qr-auth/poll',
+  '/api/qr-auth/exchange',
 ]);
 
 const NON_SESSION_AUTH_PREFIXES = [
@@ -1603,6 +1606,7 @@ const COOKIE_MUTATING_AUTH_PATHS = new Set([
   '/api/auth/passkey/register/complete',
   '/api/auth/passkey/desktop/exchange',
   '/api/auth/passkey/password/setup',
+  '/api/qr-auth/exchange',
 ]);
 
 function isNativeAuthRequestBody(body: BodyInit | null | undefined): boolean {
@@ -1610,6 +1614,16 @@ function isNativeAuthRequestBody(body: BodyInit | null | undefined): boolean {
   try {
     const parsed = JSON.parse(body) as { native?: unknown } | null;
     return parsed?.native === true;
+  } catch {
+    return false;
+  }
+}
+
+function isBrowserSessionQrExchangeBody(body: BodyInit | null | undefined): boolean {
+  if (typeof body !== 'string') return false;
+  try {
+    const parsed = JSON.parse(body) as { browserSession?: unknown } | null;
+    return parsed?.browserSession === true;
   } catch {
     return false;
   }
@@ -1635,8 +1649,10 @@ export async function apiFetch<T = unknown>(
 ): Promise<T> {
   const normalizedPath = normalizeApiPath(path);
   const isNativeQuery = path.includes('native=1') || isNativeAuthRequestBody(opts.body);
+  const isQrExchangeWithoutBrowserCookie = normalizedPath === '/api/qr-auth/exchange' && !isBrowserSessionQrExchangeBody(opts.body);
   const isCookieAccountMutation =
     COOKIE_MUTATING_AUTH_PATHS.has(normalizedPath)
+    && !isQrExchangeWithoutBrowserCookie
     && !(opts.bearerToken?.trim() || _apiKey || isNativeQuery);
   if (isCookieAccountMutation) {
     if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {

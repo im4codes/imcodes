@@ -64,6 +64,7 @@
     "dompurify": "^3.3.3",
     "highlight.js": "^11.11.1",
     "i18next": "^25.8.18",
+    "jsqr": "^1.4.0",
     "katex": "^0.19.1",
     "linkify-it": "^5.0.0",
     "marked": "^17.0.4",

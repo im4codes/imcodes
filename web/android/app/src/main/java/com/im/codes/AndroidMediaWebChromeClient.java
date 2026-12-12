@@ -1,12 +1,15 @@
 package com.im.codes;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
 
@@ -14,6 +17,7 @@ import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.RequiresApi;
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebChromeClient;
@@ -37,15 +41,32 @@ public class AndroidMediaWebChromeClient extends BridgeWebChromeClient {
         IMAGE_AND_VIDEO,
     }
 
+    private final Bridge bridge;
     private final ActivityResultLauncher<Intent> photoPickerLauncher;
     private ValueCallback<Uri[]> pendingPhotoPickerCallback;
 
     public AndroidMediaWebChromeClient(Bridge bridge) {
         super(bridge);
+        this.bridge = bridge;
         this.photoPickerLauncher = bridge.registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             this::handlePhotoPickerResult
         );
+    }
+
+    @Override
+    public void onPermissionRequest(final PermissionRequest request) {
+        if (request == null) return;
+        String[] resources = request.getResources();
+        if (resources != null && resources.length == 1
+                && PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resources[0])
+                && bridge != null && bridge.getActivity() != null
+                && ContextCompat.checkSelfPermission(bridge.getActivity(), Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED) {
+            request.grant(resources);
+            return;
+        }
+        super.onPermissionRequest(request);
     }
 
     @Override

@@ -26767,4 +26767,89 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       }
     }
   }, 15000);
+
+  it('preserves /qr-auth?s=...&t=... across web login, opens QrAuthConfirmModal, confirms claim, and refreshes servers + machines', async () => {
+    const sid = '0123456789abcdef0123456789abcdef';
+    const sec = 'AbCdEfGhIjKlMnOpQrStUvWx';
+    let serverFetches = 0;
+    let machineFetches = 0;
+
+    history.replaceState(null, '', `/qr-auth?s=${sid}&t=${sec}`);
+    vi.resetModules();
+    fetchMeMock.mockResolvedValue(null);
+    apiFetchMock.mockImplementation((path: string, opts?: { method?: string; body?: string }) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        serverFetches += 1;
+        return Promise.resolve({ servers: [] });
+      }
+      if (path === '/api/machines') {
+        machineFetches += 1;
+        return Promise.resolve({ machines: [] });
+      }
+      if (path === `/api/qr-auth/inspect?s=${sid}&t=${sec}`) {
+        return Promise.resolve({
+          ok: true,
+          sessionId: sid,
+          mode: 'login_and_claim',
+          status: 'pending',
+          expiresAt: Date.now() + 300_000,
+          device: {
+            serverId: 'srv-qr-1',
+            nodeId: '1234567890',
+            nodeRole: 'full',
+            os: 'linux',
+            arch: 'x64',
+            name: 'QR Box',
+            claimState: 'unclaimed',
+          },
+          teams: [{ id: 'team-qr', name: 'QR Desk', role: 'owner' }],
+        });
+      }
+      if (path === '/api/qr-auth/confirm' && opts?.method === 'POST') {
+        return Promise.resolve({
+          ok: true,
+          claimed: true,
+          serverId: 'srv-qr-1',
+          nodeId: '1234567890',
+          teamId: 'team-qr',
+          mode: 'login_and_claim',
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    // 1. Logged-out visit captures /qr-auth in sessionStorage and strips URL query
+    const { App: LoggedOutApp } = await importApp();
+    const loggedOutView = render(<LoggedOutApp />);
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+    expect(window.location.pathname).toBe('/');
+    expect(screen.queryByTestId('qr-auth-confirm-modal')).toBeNull();
+    loggedOutView.unmount();
+
+    // 2. Next load after browser cookie login resumes /qr-auth immediately and confirms claim
+    vi.resetModules();
+    fetchMeMock.mockResolvedValue({ id: 'user-1' });
+    const { App: LoggedInApp } = await importApp();
+    const loggedInView = render(<LoggedInApp />);
+    try {
+      await waitFor(() => expect(screen.getByTestId('qr-auth-confirm-modal')).toBeTruthy());
+      await waitFor(() => expect(screen.getByTestId('qr-auth-confirm-node-id').textContent).toBe('123 456 7890'));
+      const serversBeforeConfirm = serverFetches;
+      const machinesBeforeConfirm = machineFetches;
+
+      fireEvent.change(screen.getByTestId('qr-auth-team-select'), { target: { value: 'team-qr' } });
+      fireEvent.click(screen.getByTestId('qr-auth-confirm-btn'));
+
+      await waitFor(() => expect(screen.getByTestId('qr-auth-confirm-success')).toBeTruthy());
+      await waitFor(() => {
+        expect(serverFetches).toBeGreaterThan(serversBeforeConfirm);
+        expect(machineFetches).toBeGreaterThan(machinesBeforeConfirm);
+      });
+    } finally {
+      loggedInView.unmount();
+      history.replaceState(null, '', '/');
+      window.sessionStorage.clear();
+    }
+  }, 20000);
 });

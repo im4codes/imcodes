@@ -146,6 +146,8 @@ import { SharedEntriesPanel, type GroupParticipantServerSummary } from './compon
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar, type MobileServerMenuTab } from './components/MobileServerMenuToolbar.js';
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
+import { QrScannerDialog } from './components/QrScannerDialog.js';
+import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
 import { MobileRemoteDesktopMenuList } from './components/MobileRemoteDesktopMenuList.js';
 import { SharedStateIndicator } from './components/SharedStateIndicator.js';
 import { ServerLatencyIndicator } from './components/ServerLatencyIndicator.js';
@@ -1925,6 +1927,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showMobileServerMenu, setShowMobileServerMenu] = useState(false);
   const [mobileServerMenuTab, setMobileServerMenuTab] = useState<MobileServerMenuTab>('servers');
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
+  const [showQrScanner, setShowQrScanner] = useState(false);
+  const [qrAuthModalTarget, setQrAuthModalTarget] = useState<{ sessionId: string; qrSecret: string } | null>(null);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
   const [cloudDocsPreviewActive, setCloudDocsPreviewActive] = useState(false);
   const [showTaskMode, setShowTaskMode] = useState(() =>
@@ -14318,6 +14322,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
 
+    if (intent.kind === 'qr_auth') {
+      consumePendingExternalDeepLink();
+      dismissNotificationBlockingViews();
+      setShowQrScanner(false);
+      setQrAuthModalTarget({ sessionId: intent.sessionId, qrSecret: intent.qrSecret });
+      return;
+    }
+
     if (intent.kind === 'remote_desktop') {
       if (!serversLoaded) return;
       consumePendingExternalDeepLink();
@@ -17973,6 +17985,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         closeMobileServerMenu();
                         openControlledNodes();
                       }}
+                      onScanQr={() => {
+                        closeMobileServerMenu();
+                        setShowQrScanner(true);
+                      }}
                       activeTab={mobileServerMenuTab}
                       onTabChange={(tab) => {
                         setMobileServerMenuTab(tab);
@@ -19300,6 +19316,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onOpenTerminal={openMachineTerminal}
             onOpenRemoteDesktopWall={openRemoteDesktopWall}
             onConnectById={openRemoteDesktopById}
+            onScanQr={() => setShowQrScanner(true)}
             projectKey={activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project}
             initialNodeId={controlledNodesDeepLink?.nodeId}
             initialAction={controlledNodesDeepLink?.action}
@@ -20374,6 +20391,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       {/* First-install native UI scale onboarding card */}
       <UiScaleOnboardingCard />
+
+      <QrScannerDialog
+        open={showQrScanner}
+        expectedOrigin={auth?.baseUrl ?? nativeServerUrl}
+        onClose={() => setShowQrScanner(false)}
+        onScanned={(payload) => {
+          setShowQrScanner(false);
+          setQrAuthModalTarget({ sessionId: payload.sessionId, qrSecret: payload.qrSecret });
+        }}
+      />
+
+      {qrAuthModalTarget && (
+        <QrAuthConfirmModal
+          sessionId={qrAuthModalTarget.sessionId}
+          qrSecret={qrAuthModalTarget.qrSecret}
+          onClose={() => setQrAuthModalTarget(null)}
+          onConfirmed={() => {
+            void loadServers();
+            void reloadMachines();
+          }}
+        />
+      )}
 
       <OpenSpecAutoStopConfirmDialog
         open={openSpecAutoStopConfirmTarget !== null}
