@@ -609,6 +609,58 @@ TEST(InputArbiterTest, PasteShortcutRestoreFailureResyncsLedgerAndOsState) {
   EXPECT_NE(events[before_stale_ups + 3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
 }
 
+TEST(InputArbiterTest,
+     PasteShortcutFailsClosedWhileConflictingModifierReleaseIsPending) {
+  std::size_t dispatch_count = 0;
+  std::set<std::size_t> fail_dispatches;
+  std::vector<INPUT> events;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) -> UINT {
+    EXPECT_EQ(size, static_cast<int>(sizeof(INPUT)));
+    ++dispatch_count;
+    if (fail_dispatches.contains(dispatch_count)) {
+      return 0;
+    }
+    events.insert(events.end(), values, values + count);
+    return count;
+  });
+
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_v = static_cast<WORD>(
+      MapVirtualKeyW('V', MAPVK_VK_TO_VSC_EX));
+
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  // First ShiftLeft UP fails -> ShiftLeft stays physically held and enters
+  // pending_key_releases_.
+  fail_dispatches = {2, 3};
+  EXPECT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", false),
+            common::InputResult::kAdapterFailure);
+  events.clear();
+
+  // Entry retry on dispatch 3 ALSO fails: PasteShortcut must fail closed
+  // WITHOUT sending ControlLeft or KeyV (no corrupted Ctrl+Shift+V chord).
+  EXPECT_FALSE(input.PasteShortcut("clipboard-owner"));
+  EXPECT_TRUE(events.empty());
+
+  // Once the pending ShiftLeft UP retry succeeds on the next PasteShortcut,
+  // ShiftLeft UP runs first and is followed by a clean Ctrl+V down/up chord.
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(events.size(), 5u);
+  EXPECT_EQ(events[0].ki.wScan, scan_lshift);
+  EXPECT_NE(events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[1].ki.wScan, scan_ctrl);
+  EXPECT_EQ(events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[2].ki.wScan, scan_v);
+  EXPECT_EQ(events[2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[3].ki.wScan, scan_v);
+  EXPECT_NE(events[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(events[4].ki.wScan, scan_ctrl);
+  EXPECT_NE(events[4].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
 TEST(InputArbiterTest, EncodesTextAsBoundedUnicodeInputPairs) {
   RecordingInput recording;
   InputArbiter input([&](UINT count, LPINPUT values, int size) {

@@ -438,6 +438,34 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       syncMenuShortcutSuppression(target);
     }
   };
+  const resetWindowMenuShortcutSuppression = (wc: TrustedShortcutWebContentsLike) => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === wc) {
+      shortcutRecordingActive = false;
+    }
+    remoteDesktopCaptureWebContents.delete(wc);
+    syncMenuShortcutSuppression(wc);
+  };
+  const reconcileChildShortcutCapture = () => {
+    const currentTrusted = controller.currentTrustedOrigin();
+    const activeOrigin = controller.getActiveOrigin();
+    const trustedOrigins = store.trustedOrigins();
+    for (const wc of Array.from(trustedWindowWebContents)) {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === wc) {
+        continue;
+      }
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) {
+        trustedWindowWebContents.delete(wc);
+        remoteDesktopCaptureWebContents.delete(wc);
+        continue;
+      }
+      const wcUrl = typeof wc.getURL === 'function' ? wc.getURL() : '';
+      if (!currentTrusted || !activeOrigin || !wcUrl || !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) {
+        remoteDesktopCaptureWebContents.delete(wc);
+        syncMenuShortcutSuppression(wc);
+        trustedWindowWebContents.delete(wc);
+      }
+    }
+  };
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
     bypassLocalBundleOnce = false;
@@ -1233,9 +1261,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     let altGraphDown = false;
     win.webContents.on('did-navigate', () => {
       altGraphDown = false;
-      resetMenuShortcutSuppression();
-      trustedWindowWebContents.clear();
       controller.notifyDidNavigate();
+      resetWindowMenuShortcutSuppression(mainWebContents);
+      reconcileChildShortcutCapture();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       if (!controller.currentTrustedOrigin()) {
@@ -1250,8 +1278,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
       altGraphDown = false;
-      resetMenuShortcutSuppression();
-      trustedWindowWebContents.clear();
+      resetWindowMenuShortcutSuppression(mainWebContents);
+      reconcileChildShortcutCapture();
       deepLinkController.clearRendererReady();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
@@ -1359,6 +1387,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       shortcutRecordingActive = false;
       trustedWindowWebContents.delete(mainWebContents);
       remoteDesktopCaptureWebContents.delete(mainWebContents);
+      if (mainWindow === win) {
+        for (const wc of Array.from(remoteDesktopCaptureWebContents)) {
+          remoteDesktopCaptureWebContents.delete(wc);
+          syncMenuShortcutSuppression(wc);
+        }
+        trustedWindowWebContents.clear();
+      }
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();

@@ -1960,7 +1960,21 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     // Child window still cannot call setRecording (main-window-only)
     expect(await setRecordingHandler!(childTrustedEvent, true)).toBe(false);
 
-    // Child iframe and cross-origin child frames are rejected
+    // Main-window same-origin reload/did-navigate clears only mainWindow's own capture and
+    // preserves registered same-origin child standalone Remote Desktop windows and their capture state.
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    const childCallsBeforeMainReload = childWebContents.setIgnoreMenuShortcuts.mock.calls.length;
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenCalledTimes(childCallsBeforeMainReload);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, false)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Cross-origin child frame remains rejected, and child navigation/crash/destruction reset capture cleanly
     expect(await setRemoteDesktopCaptureHandler!(
       {
         sender: childWebContents,

@@ -749,9 +749,12 @@ bool InputArbiter::ClipboardShortcut(const std::string& owner,
   std::lock_guard<std::mutex> lock(mutex_);
   if (owner.empty() || !backend_.SupportsKey(key)) return false;
 
-  // Flush any prior unowned pending releases before inspecting held modifiers.
-  if (backend_.HasPendingReleases()) {
-    (void)backend_.RetryPendingReleases();
+  // Flush any prior unowned pending releases before starting a synthetic chord.
+  // If any pending release (e.g. a previously released Shift/Alt key that failed
+  // its KEYUP) still cannot be cleared, fail closed before sending Ctrl/C/V so
+  // Windows never receives a corrupted chord like Ctrl+Shift+V or claims success.
+  if (backend_.HasPendingReleases() && !backend_.RetryPendingReleases()) {
+    return false;
   }
 
   // Lift held Shift/Alt modifiers around the synthetic Ctrl+C / Ctrl+V chord
