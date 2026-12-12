@@ -35,7 +35,7 @@ import {
   buildWindowsTransitionDistributionEnv,
   evaluateWindowsControlledNodeTransition,
   normalizeControlledNodeOsAlias,
-  resolveAuthoritativeControlledNodeDaemonVersion,
+  resolveControlledNodeTransitionVersionAuthority,
   resolveWindowsTransitionArtifactDir,
   verifyWindowsTransitionalBundle,
   type VerifiedWindowsTransitionalBundle,
@@ -2196,7 +2196,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     ...(extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>) as Record<string, string | undefined>),
   };
   const liveBridge = WsBridge.find?.(server.id);
-  const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+  const versionAuthority = resolveControlledNodeTransitionVersionAuthority({
     liveBridge,
     dbRow: {
       node_role: server.node_role,
@@ -2208,10 +2208,14 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     },
     env: runtimeEnv,
   });
+  if (versionAuthority.kind === 'retry_unavailable') {
+    c.header('Retry-After', '5');
+    return c.json({ error: versionAuthority.reason }, 503);
+  }
   const transitionDecision = evaluateWindowsControlledNodeTransition({
     nodeRole: server.node_role,
     os: srvOs ?? normalizedManifestOs,
-    daemonVersion: effectiveDaemonVersion,
+    daemonVersion: versionAuthority.daemonVersion,
   }, runtimeEnv);
   const mainDir = process.env.IMCODES_NODE_EXE_DIR;
   let dir = mainDir;

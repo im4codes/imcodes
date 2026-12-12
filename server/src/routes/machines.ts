@@ -113,7 +113,7 @@ import {
 import {
   evaluateWindowsControlledNodeTransition,
   hasWindowsControlledNodeTransitionConfig,
-  resolveAuthoritativeControlledNodeDaemonVersion,
+  resolveControlledNodeTransitionVersionAuthority,
 } from '../services/windows-controlled-node-transition.js';
 
 /** A node only has to reach its own disk, so this stays short. */
@@ -638,16 +638,23 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth({ allowBindOnlyKey: true }
     return c.json({ error: 'not_found' }, 404);
   }
   const existingBridge = WsBridge.find(serverId);
-  const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+  const versionAuthority = resolveControlledNodeTransitionVersionAuthority({
     liveBridge: existingBridge,
     dbRow: row,
   });
+  if (versionAuthority.kind === 'retry_unavailable') {
+    if (!existingBridge?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
+    c.header('Retry-After', '5');
+    return c.json({ error: versionAuthority.reason }, 503);
+  }
   const availability = await resolveControlledNodeUpgradeArtifactAvailability({
     os: row.os,
     arch: row.arch,
     abiProfile: row.abi_profile,
     nodeRole: row.node_role,
-    daemonVersion: effectiveDaemonVersion,
+    daemonVersion: versionAuthority.daemonVersion,
   });
   existingBridge?.syncControlledNodeArtifactAvailability(availability);
   if (!availability.available) {

@@ -55,12 +55,12 @@ describe('healthCheckCron', () => {
     expect(execute).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenNthCalledWith(
       1,
-      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3) WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
+      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3), controlled_transition_auth_generation = NULL WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
       ['srv-1', expect.any(Number), expect.any(Number)],
     );
     expect(execute).toHaveBeenNthCalledWith(
       2,
-      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3) WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
+      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3), controlled_transition_auth_generation = NULL WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
       ['srv-2', expect.any(Number), expect.any(Number)],
     );
     expect(logAuditMock).toHaveBeenCalledWith(

@@ -27,7 +27,7 @@ import {
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
   validateRemoteDesktopWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
-import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE } from '../../../shared/remote-exec.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { loadReleaseArtifactsManifest } from './controlled-node-artifact-distribution.js';
 
 export const WINDOWS_TRANSITION_SUBDIR = 'windows-transition';
@@ -83,19 +83,27 @@ export function isWindowsControlledNodeOs(rawOs: string | null | undefined): boo
   return normalizeControlledNodeOsAlias(rawOs) === CONTROLLED_NODE_OS_WIN;
 }
 
+export type ControlledNodeTransitionVersionAuthority =
+  | { kind: 'version'; daemonVersion: string | null | undefined }
+  | { kind: 'retry_unavailable'; reason: string };
+
 /**
- * Resolve the authoritative daemon version used for Windows transition routing
- * across HTTP download and upgrade routes.
+ * Resolve the authoritative daemon version (or fail-closed retryable unavailability)
+ * for Windows transition routing across HTTP download and upgrade routes.
  *
  * When transition gating is active for a Windows controlled node:
- *  - Any in-process unproven or pending DB version sync fails safe to `null` (Step 1).
- *  - Connected local WS bridge uses its live socket's reported `daemonVersion`.
- *  - Without a connected local bridge (cross-pod or disconnected), a DB `daemon_version`
- *    >= minVersion is trusted ONLY when `status === 'online'`, `last_heartbeat_at` is
- *    fresh, and `controlled_transition_auth_generation` confirms that a real auth DB
- *    write actually committed that generation; otherwise fails safe to `null` (Step 1 / 503).
+ *  - Only a connected local `WsBridge` whose auth version sync has committed to DB
+ *    (`isDaemonConnected() && !isControlledNodeTransitionVersionUnproven() && !isControlledNodeTransitionDbWritePending()`)
+ *    may supply the connection's live `daemonVersion` to unlock `latest`.
+ *  - Without a connected proven local bridge:
+ *    - If DB version is missing/`< minVersion`/unparseable (and no active generation),
+ *      or confirmed offline (`status !== 'online'` and no active generation), fail closed
+ *      to `null` so the caller forces `V_transition`.
+ *    - Otherwise (DB still online / active generation / `>= minVersion`, e.g. cross-pod
+ *      replica, disconnect before offline write commits, or failed new-auth DB write over
+ *      a prior-gen online row), fail closed with retryable `503` (`retry_unavailable`).
  */
-export function resolveAuthoritativeControlledNodeDaemonVersion(input: {
+export function resolveControlledNodeTransitionVersionAuthority(input: {
   liveBridge?: {
     isDaemonConnected?: () => boolean;
     getDaemonVersion?: () => string | null;
@@ -110,9 +118,8 @@ export function resolveAuthoritativeControlledNodeDaemonVersion(input: {
     last_heartbeat_at?: number | null;
     controlled_transition_auth_generation?: string | null;
   };
-  nowMs?: number;
   env?: Record<string, string | undefined>;
-}): string | null | undefined {
+}): ControlledNodeTransitionVersionAuthority {
   const env = input.env ?? process.env;
   const bridge = input.liveBridge;
   const isTransitionTarget = hasWindowsControlledNodeTransitionConfig(env)
@@ -120,35 +127,54 @@ export function resolveAuthoritativeControlledNodeDaemonVersion(input: {
     && isWindowsControlledNodeOs(input.dbRow.os);
 
   if (!isTransitionTarget) {
-    return bridge?.isDaemonConnected?.()
-      ? (bridge.getDaemonVersion?.() ?? null)
-      : input.dbRow.daemon_version;
-  }
-
-  if (
-    bridge?.isControlledNodeTransitionVersionUnproven?.()
-    || bridge?.isControlledNodeTransitionDbWritePending?.()
-  ) {
-    return null;
+    return {
+      kind: 'version',
+      daemonVersion: bridge?.isDaemonConnected?.()
+        ? (bridge.getDaemonVersion?.() ?? null)
+        : input.dbRow.daemon_version,
+    };
   }
 
   if (bridge?.isDaemonConnected?.()) {
-    return bridge.getDaemonVersion?.() ?? null;
+    if (
+      bridge.isControlledNodeTransitionVersionUnproven?.()
+      || bridge.isControlledNodeTransitionDbWritePending?.()
+    ) {
+      return {
+        kind: 'retry_unavailable',
+        reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+      };
+    }
+    return {
+      kind: 'version',
+      daemonVersion: bridge.getDaemonVersion?.() ?? null,
+    };
   }
 
-  // No connected local bridge: DB version >= minVersion is only authoritative if proven
-  // by an active online confirmed auth generation within the presence freshness window.
-  const nowMs = input.nowMs ?? Date.now();
-  const hasConfirmedGeneration = input.dbRow.status === 'online'
-    && typeof input.dbRow.controlled_transition_auth_generation === 'string'
-    && input.dbRow.controlled_transition_auth_generation.trim().length > 0
-    && typeof input.dbRow.last_heartbeat_at === 'number'
-    && nowMs - input.dbRow.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
-
-  if (!hasConfirmedGeneration) {
-    return null;
+  const config = parseWindowsTransitionConfig(env);
+  if (config.configInvalid) {
+    return { kind: 'version', daemonVersion: null };
   }
-  return input.dbRow.daemon_version;
+
+  const hasActiveGeneration = typeof input.dbRow.controlled_transition_auth_generation === 'string'
+    && input.dbRow.controlled_transition_auth_generation.trim().length > 0;
+  const isOnlineInDb = input.dbRow.status === 'online';
+  const dbVersionComparison = typeof input.dbRow.daemon_version === 'string' && config.minVersion !== null
+    ? compareImcodesVersions(input.dbRow.daemon_version, config.minVersion)
+    : null;
+  const dbAtLeastMinVersion = dbVersionComparison !== null && dbVersionComparison >= 0;
+
+  if (!isOnlineInDb && !hasActiveGeneration) {
+    return { kind: 'version', daemonVersion: null };
+  }
+  if (!dbAtLeastMinVersion && !hasActiveGeneration) {
+    return { kind: 'version', daemonVersion: null };
+  }
+
+  return {
+    kind: 'retry_unavailable',
+    reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+  };
 }
 
 function isPinnedTransitionGitHubTag(tag: string, targetVersion: string): boolean {

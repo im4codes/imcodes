@@ -440,6 +440,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
     restorePublisherSignerResolver?.();
     restorePublisherSignerResolver = null;
+    vi.restoreAllMocks();
     vi.useRealTimers();
     resetDaemonUpgradePublicationGateForTest();
     setR2ManifestFetchForTests(null);
@@ -762,9 +763,11 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     const tokenFullWin = 'tok-full-win';
     const tokenUnprovenHop2 = 'tok-unproven-hop2-win';
     const tokenOfflineHop2 = 'tok-offline-hop2-win';
+    const tokenOfflineStaleGenHop2 = 'tok-offline-stale-gen-hop2-win';
     const servers = [
       {
         id: 'srv-win-legacy',
+        user_id: 'owner-1',
         token_hash: sha256Hex(tokenLegacy),
         node_role: NODE_ROLE.CONTROLLED,
         revoked_at: null,
@@ -779,6 +782,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       },
       {
         id: 'srv-win-hop2',
+        user_id: 'owner-1',
         token_hash: sha256Hex(tokenHop2),
         node_role: NODE_ROLE.CONTROLLED,
         revoked_at: null,
@@ -793,6 +797,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       },
       {
         id: 'srv-win-unproven-hop2',
+        user_id: 'owner-1',
         token_hash: sha256Hex(tokenUnprovenHop2),
         node_role: NODE_ROLE.CONTROLLED,
         revoked_at: null,
@@ -806,8 +811,9 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         owner_status: 'active',
       },
       {
-        id: 'srv-win-offline-hop2',
-        token_hash: sha256Hex(tokenOfflineHop2),
+        id: 'srv-win-offline-stale-gen',
+        user_id: 'owner-1',
+        token_hash: sha256Hex(tokenOfflineStaleGenHop2),
         node_role: NODE_ROLE.CONTROLLED,
         revoked_at: null,
         os: CONTROLLED_NODE_OS_WIN,
@@ -816,6 +822,21 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         status: 'offline',
         last_heartbeat_at: Date.now(),
         controlled_transition_auth_generation: 'verified-hop2-gen',
+        daemon_version: '0.2.0',
+        owner_status: 'active',
+      },
+      {
+        id: 'srv-win-offline-hop2',
+        user_id: 'owner-1',
+        token_hash: sha256Hex(tokenOfflineHop2),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        status: 'offline',
+        last_heartbeat_at: Date.now(),
+        controlled_transition_auth_generation: null,
         daemon_version: '0.2.0',
         owner_status: 'active',
       },
@@ -844,8 +865,9 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     ];
 
     const mockDb = {
+      query: async () => [],
       queryOne: async (_sql: string, params: unknown[] = []) => (
-        servers.find((s) => s.id === params[0]) ?? null
+        servers.find((s) => params.includes(s.id)) ?? null
       ),
       execute: async () => ({ changes: 1 }),
     } as unknown as Database;
@@ -952,7 +974,51 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       'https://dl.example.test/win-transition/v0.2.0/master/imcodes-node-win-x64.exe?v=',
     );
 
-    // 2. Hop 2 (>= 0.2.0) and Full daemon both receive 0.3.0 (latest)
+    // 2. Without a connected local WsBridge, online / active-gen / >= minVersion DB rows MUST fail closed with retryable 503 (never latest).
+    for (const [sid, tok] of [
+      ['srv-win-hop2', tokenHop2],
+      ['srv-win-unproven-hop2', tokenUnprovenHop2],
+      ['srv-win-offline-stale-gen', tokenOfflineStaleGenHop2],
+    ] as const) {
+      const noBridgeRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${sid}&os=win&arch=x64&asset=node`,
+        { headers: { authorization: `Bearer ${tok}` } },
+      );
+      expect(noBridgeRes.status).toBe(503);
+      expect(await noBridgeRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    }
+
+    // Confirmed offline DB row (status === 'offline' AND controlled_transition_auth_generation === null) fails safe to transitional 0.2.0 (never 0.3.0).
+    const confirmedOfflineRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-offline-hop2&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenOfflineHop2}` } },
+    );
+    expect(confirmedOfflineRes.status).toBe(200);
+    expect(confirmedOfflineRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await confirmedOfflineRes.arrayBuffer();
+
+    // Connect srv-win-hop2 to this pod's live WsBridge with 0.2.0 -> proven active connection receives 0.3.0 (latest), as does Full daemon.
+    const hop2Bridge = WsBridge.get('srv-win-hop2');
+    bridgesToCleanup.push(hop2Bridge);
+    const wsHop2 = new MockWs();
+    hop2Bridge.handleDaemonConnection(
+      wsHop2 as never,
+      mockDb,
+      { JWT_SIGNING_KEY: JWT_KEY, BOT_ENCRYPTION_KEY: '0'.repeat(32) } as Env,
+    );
+    wsHop2.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: 'srv-win-hop2',
+      token: tokenHop2,
+      daemonVersion: '0.2.0',
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(hop2Bridge);
+
     const hop2Res = await app.request(
       '/api/enroll/v2/node-artifact?serverId=srv-win-hop2&os=win&arch=x64&asset=node',
       { headers: { authorization: `Bearer ${tokenHop2}` } },
@@ -968,20 +1034,6 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(fullRes.status).toBe(200);
     expect(fullRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
     await fullRes.arrayBuffer();
-
-    // Unproven (missing auth generation) or offline DB 0.2.0 rows without a live local bridge fail safe to transitional 0.2.0 (never 0.3.0).
-    for (const [sid, tok] of [
-      ['srv-win-unproven-hop2', tokenUnprovenHop2],
-      ['srv-win-offline-hop2', tokenOfflineHop2],
-    ] as const) {
-      const failSafeRes = await app.request(
-        `/api/enroll/v2/node-artifact?serverId=${sid}&os=win&arch=x64&asset=node`,
-        { headers: { authorization: `Bearer ${tok}` } },
-      );
-      expect(failSafeRes.status).toBe(200);
-      expect(failSafeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
-      await failSafeRes.arrayBuffer();
-    }
 
     // 3. Remove transitional dir -> legacy node fails closed with 503 transitional_artifact_unavailable (NEVER 0.3.0),
     // while Hop 2 still downloads 0.3.0 normally.
@@ -1039,7 +1091,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         host_server_id: null,
         token_hash: sha256Hex(legacyToken),
         last_heartbeat_at: Date.now(),
-        controlled_transition_auth_generation: 'verified-hop2-gen',
+        controlled_transition_auth_generation: null,
         exec_enabled: true,
         os: CONTROLLED_NODE_OS_WIN,
         arch: 'x64',
@@ -1197,14 +1249,38 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(manualLegacyRes.status).toBe(200);
     expect((await manualLegacyRes.json() as Record<string, unknown>).targetVersion).toBe('0.2.0');
 
+    // Without a connected local WsBridge, POST /api/server/:hop2Id/upgrade refuses to trust DB 0.2.0 alone (503).
+    const noBridgeHop2Res = await app.request(`/api/server/${hop2Id}/upgrade`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(noBridgeHop2Res.status).toBe(503);
+    expect(await noBridgeHop2Res.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+
+    // Once hop2Id connects its live WS with 0.2.0 and DB sync commits, POST /api/server/:hop2Id/upgrade targets 0.3.0.
     const manualHop2Bridge = WsBridge.get(hop2Id);
     bridgesToCleanup.push(manualHop2Bridge);
+    const wsManualHop2 = new MockWs();
+    manualHop2Bridge.handleDaemonConnection(wsManualHop2 as never, mockDb, wsEnv);
+    wsManualHop2.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: hop2Id,
+      token: hop2Token,
+      daemonVersion: '0.2.0',
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(manualHop2Bridge);
     const manualHop2Res = await app.request(`/api/server/${hop2Id}/upgrade`, {
       method: 'POST',
       headers: authHeaders,
     });
     expect(manualHop2Res.status).toBe(200);
     expect((await manualHop2Res.json() as Record<string, unknown>).targetVersion).toBe('0.3.0');
+    manualHop2Bridge.dispose();
 
     // Hop 2 reconnect after upgrading to 0.2.0: must now auto-upgrade to 0.3.0!
     vi.useFakeTimers();
@@ -1231,6 +1307,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
 
     // GET /api/machines with transitional dir removed must keep cache entries separate between legacy (<0.2.0) and hop2 (>=0.2.0)
     persistedLegacyVersion = '0.1.5';
+    rows[0]!.controlled_transition_auth_generation = null;
     bridge.dispose();
     rmSync(transitionDir, { recursive: true, force: true });
 
@@ -1515,6 +1592,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     let linuxAuthGen: string | null = null;
     let failNextDbWrite = false;
     let zeroRowNextDbWrite = false;
+    let failNextOfflineStatusWrite = false;
 
     const rows = [
       {
@@ -1570,6 +1648,10 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       ),
       execute: async (sql: string, params: unknown[] = []) => {
         if (sql.includes('UPDATE servers SET status = $1')) {
+          if (failNextOfflineStatusWrite) {
+            failNextOfflineStatusWrite = false;
+            throw new Error('transient_offline_status_failure');
+          }
           const status = params[0];
           const serverId = params[1];
           const target = rows.find((r) => r.id === serverId);
@@ -1748,7 +1830,8 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     winUnconfiguredBridge.dispose();
 
     // (c) Enabled Windows controlled node: transient auth DB write failure keeps DB clear pending & holds upgrade until heartbeat retry clears DB!
-    // Even if WS disconnects OR HTTP hits another pod without a local bridge BEFORE retry, DB still holds stale '0.2.0' without auth generation and HTTP MUST NOT deliver 0.3.0!
+    // BEFORE close / offline write completes, DB still holds stale '0.2.0' + status='online' + prior-gen token:
+    // neither the local pod NOR an external cross-pod replica without a local WsBridge may deliver 0.3.0 (both return 503).
     process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
     winDbVer = '0.2.0';
     winStatus = 'online';
@@ -1768,13 +1851,37 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     })));
     await waitForPostAuthUpgradeArmed(winRetryBridge);
     expect(winDbVer).toBe('0.2.0'); // First write failed!
+    expect(winStatus).toBe('online');
+    expect(winAuthGen).toBe('stale-prior-gen');
     expect(winRetryBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
     await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
     vi.useRealTimers();
     // Must NOT dispatch upgrade while DB still holds stale '0.2.0'!
     expect(wsWinRetry.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
 
-    // Before retry: even after WS disconnect (while bridge exists locally), unproven state forces HTTP to transitional 0.2.0 (never 0.3.0).
+    // Pre-close local pod HTTP returns retryable 503 (never 0.3.0).
+    const preCloseLocalFailRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(preCloseLocalFailRes.status).toBe(503);
+    expect(await preCloseLocalFailRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+
+    // Pre-close cross-pod replica (no local WsBridge while prior-gen + online + 0.2.0 still sit in DB) MUST ALSO return 503 (never 0.3.0).
+    const findSpyBeforeClose = vi.spyOn(WsBridge, 'find').mockReturnValueOnce(undefined);
+    try {
+      const preCloseCrossPodRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(preCloseCrossPodRes.status).toBe(503);
+      expect(await preCloseCrossPodRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    } finally {
+      findSpyBeforeClose.mockRestore();
+    }
+
+    // Just-disconnected before offline DB write completes: cross-pod still sees online + prior-gen -> 503.
+    // Once close completes and marks offline + clears controlled_transition_auth_generation -> fail closed to transitional 0.2.0.
     wsWinRetry.emit('close');
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(winRetryBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
@@ -1788,17 +1895,18 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(afterFailedAuthDisconnectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
     await afterFailedAuthDisconnectRes.arrayBuffer();
 
-    // Also verify cross-pod (no local WsBridge) on the stale DB row before retry NEVER serves 0.3.0.
+    // Cross-pod (no local WsBridge) after confirmed offline cleanup also fails closed to transitional 0.2.0.
     winRetryBridge.dispose();
-    const crossPodBeforeRetryRes = await app.request(
+    const crossPodAfterOfflineRes = await app.request(
       `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
       { headers: { authorization: `Bearer ${winToken}` } },
     );
-    expect(crossPodBeforeRetryRes.status).toBe(200);
-    expect(crossPodBeforeRetryRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
-    await crossPodBeforeRetryRes.arrayBuffer();
+    expect(crossPodAfterOfflineRes.status).toBe(200);
+    expect(crossPodAfterOfflineRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await crossPodAfterOfflineRes.arrayBuffer();
 
-    // (d) Zero-row DB write ({ changes: 0 }) on WS auth without daemonVersion: must ALSO treat DB sync as failed/unproven across both WS close & no-local-bridge HTTP before retry!
+    // (d) Zero-row DB write ({ changes: 0 }) on WS auth without daemonVersion:
+    // BEFORE close / offline write, BOTH local pod and cross-pod replica seeing prior-gen + online + 0.2.0 return 503 (never 0.3.0)!
     winDbVer = '0.2.0';
     winStatus = 'online';
     winLastHeartbeatAt = Date.now();
@@ -1817,25 +1925,40 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     })));
     await waitForPostAuthUpgradeArmed(winZeroRowBridge);
     expect(winDbVer).toBe('0.2.0');
+    expect(winStatus).toBe('online');
     expect(winAuthGen).toBe('stale-prior-gen');
     expect(winZeroRowBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
     await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
     vi.useRealTimers();
     expect(wsWinZeroRow.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
 
-    // Local HTTP while still connected must not serve 0.3.0.
+    // Local HTTP while still connected must return 503 (not 0.3.0).
     const zeroRowLocalRes = await app.request(
       `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
       { headers: { authorization: `Bearer ${winToken}` } },
     );
-    expect(zeroRowLocalRes.status).toBe(200);
-    expect(zeroRowLocalRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
-    await zeroRowLocalRes.arrayBuffer();
+    expect(zeroRowLocalRes.status).toBe(503);
+    expect(await zeroRowLocalRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
 
-    // Even if WS disconnects before retry and a cross-pod HTTP replica reads stale DB row (simulating row still 'online' before updateServerStatus or after offline), unproven / offline never gets 0.3.0.
+    // Cross-pod replica BEFORE close / offline write (prior-gen + online + 0.2.0 intact in DB) MUST return 503 (not 0.3.0).
+    const findSpyZeroPreClose = vi.spyOn(WsBridge, 'find').mockReturnValueOnce(undefined);
+    try {
+      const zeroRowCrossPodPreCloseRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(zeroRowCrossPodPreCloseRes.status).toBe(503);
+      expect(await zeroRowCrossPodPreCloseRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    } finally {
+      findSpyZeroPreClose.mockRestore();
+    }
+
+    // After WS close commits offline + clears auth generation, falls back safely to transitional 0.2.0.
     wsWinZeroRow.emit('close');
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(winZeroRowBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
+    expect(winStatus).toBe('offline');
+    expect(winAuthGen).toBeNull();
     const zeroRowDisconnectedRes = await app.request(
       `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
       { headers: { authorization: `Bearer ${winToken}` } },
@@ -1883,7 +2006,8 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(postDisconnectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
     await postDisconnectRes.arrayBuffer();
 
-    // (e) Recovery Path 2: genuine >= minVersion node (0.2.0) reconnects and DB auth write succeeds -> sets auth generation -> both WS and cross-pod HTTP (no local bridge) serve latest 0.3.0!
+    // (e) Recovery Path 2: genuine >= minVersion node (0.2.0) reconnects and DB auth write succeeds -> sticky pod holding current verified WS serves latest 0.3.0!
+    // Non-sticky cross-pod replica without local WS still returns retryable 503 before offline write, then transitional 0.2.0 after offline cleanup.
     winDbVer = '0.1.0';
     winAuthGen = null;
     const winVerifiedBridge = WsBridge.get(winId);
@@ -1909,14 +2033,58 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(hop2WsUpgrades).toHaveLength(1);
     expect(hop2WsUpgrades[0]?.targetVersion).toBe('0.3.0');
 
-    // Cross-pod HTTP (no local bridge) verifies online + fresh heartbeat + auth generation -> delivers 0.3.0!
-    winVerifiedBridge.dispose();
-    const crossPodVerifiedRes = await app.request(
+    // Sticky pod holding current authenticated WS serves latest 0.3.0!
+    const stickyHop2Res = await app.request(
       `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
       { headers: { authorization: `Bearer ${winToken}` } },
     );
-    expect(crossPodVerifiedRes.status).toBe(200);
-    expect(crossPodVerifiedRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
-    await crossPodVerifiedRes.arrayBuffer();
+    expect(stickyHop2Res.status).toBe(200);
+    expect(stickyHop2Res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+    await stickyHop2Res.arrayBuffer();
+
+    // Non-sticky cross-pod replica (no local bridge) while online/before offline DB write returns retryable 503 (never blindly trusts DB).
+    const findSpyCrossPodOnline = vi.spyOn(WsBridge, 'find').mockReturnValueOnce(undefined);
+    try {
+      const nonStickyOnlineRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(nonStickyOnlineRes.status).toBe(503);
+      expect(await nonStickyOnlineRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    } finally {
+      findSpyCrossPodOnline.mockRestore();
+    }
+
+    // Just disconnected before updateServerStatus('offline') writes (transient offline status failure leaves status='online' & active gen) -> cross-pod & local disconnected BOTH return 503.
+    failNextOfflineStatusWrite = true;
+    wsWinVerified.emit('close');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winStatus).toBe('online');
+    expect(typeof winAuthGen).toBe('string');
+    const localDisconnectedBeforeOfflineWriteRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(localDisconnectedBeforeOfflineWriteRes.status).toBe(503);
+    expect(await localDisconnectedBeforeOfflineWriteRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+
+    winVerifiedBridge.dispose();
+    const justDisconnectedBeforeOfflineWriteRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(justDisconnectedBeforeOfflineWriteRes.status).toBe(503);
+    expect(await justDisconnectedBeforeOfflineWriteRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+
+    // After offline cleanup clears status + auth generation -> fail closed to transitional 0.2.0.
+    winStatus = 'offline';
+    winAuthGen = null;
+    const afterCleanupOfflineRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(afterCleanupOfflineRes.status).toBe(200);
+    expect(afterCleanupOfflineRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await afterCleanupOfflineRes.arrayBuffer();
   });
 });

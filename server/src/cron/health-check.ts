@@ -19,7 +19,7 @@ export async function healthCheckCron(env: Env): Promise<void> {
   let markedOffline = 0;
   for (const server of staleServers) {
     const result = await env.DB.execute(
-      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3) WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
+      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3), controlled_transition_auth_generation = NULL WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
       [server.id, cutoff, now],
     );
     const changes = (result as { changes?: number } | undefined)?.changes ?? 1;

@@ -65,7 +65,7 @@ import { normalizeServerRemarkInput, sanitizeServerRemarkForRead } from '../../.
 import { resolveControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
 import {
   hasWindowsControlledNodeTransitionConfig,
-  resolveAuthoritativeControlledNodeDaemonVersion,
+  resolveControlledNodeTransitionVersionAuthority,
 } from '../services/windows-controlled-node-transition.js';
 import { sha256Hex, randomHex } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
@@ -1251,16 +1251,23 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     }
     if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
       const existingBridge = WsBridge.find?.(serverId);
-      const effectiveDaemonVersion = resolveAuthoritativeControlledNodeDaemonVersion({
+      const versionAuthority = resolveControlledNodeTransitionVersionAuthority({
         liveBridge: existingBridge,
         dbRow: srv,
       });
+      if (versionAuthority.kind === 'retry_unavailable') {
+        if (!existingBridge?.isDaemonConnected()) {
+          daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+        }
+        c.header('Retry-After', '5');
+        return c.json({ error: versionAuthority.reason }, 503);
+      }
       const availability = await resolveControlledNodeUpgradeArtifactAvailability({
         os: srv.os,
         arch: srv.arch,
         abiProfile: srv.abi_profile,
         nodeRole: srv.node_role,
-        daemonVersion: effectiveDaemonVersion,
+        daemonVersion: versionAuthority.daemonVersion,
       });
       existingBridge?.syncControlledNodeArtifactAvailability?.(availability);
       if (!availability.available) {
