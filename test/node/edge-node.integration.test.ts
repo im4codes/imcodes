@@ -250,9 +250,9 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         const unitText = await readFile(installJson.servicePath, 'utf8');
         expect(unitText).toContain('Description=IM.codes Agent');
         expect(unitText).toContain('MemoryAccounting=yes');
-        expect(unitText).toContain('MemoryHigh=1G');
+        expect(unitText).not.toContain('MemoryHigh=');
         expect(unitText).toContain('MemoryMax=2G');
-        expect(unitText).toContain('TasksMax=512');
+        expect(unitText).toContain('TasksMax=2048');
         expect(unitText).toContain('OOMPolicy=continue');
         expect(unitText).toContain('KillMode=process');
       }
