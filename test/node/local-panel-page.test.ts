@@ -556,7 +556,9 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
         disabled: false,
         value: '',
         type: '',
-        textContent: '',
+        _textContent: '',
+        get textContent() { return this._textContent; },
+        set textContent(v: string) { this._textContent = String(v); children.length = 0; },
         title: '',
         style: {},
         children,
@@ -736,6 +738,36 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('claimCard')!.hidden).toBe(false);
     expect(byId.get('claimQrBody')!.hidden).toBe(false);
     expect(byId.get('claimQrSvg')!.children[0].children[0].getAttribute('d')).toBe('M1 1h2v2H1z');
+
+    // Active RD connection hides claimCard and clears claimQrSvg immediately
+    currentState = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [{ id: 'rd-1', label: 'Guest', connectedAt: 1, mode: 'control' }],
+      claimState: 'unclaimed',
+      qrClaim: {
+        status: 'pending',
+        qrUrl: 'https://app.im.codes/qr-auth?s=s2&t=t2',
+        qrSize: 37,
+        qrPath: 'M1 1h2v2H1z',
+      },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('claimCard')!.hidden).toBe(true);
+    expect(byId.get('claimQrSvg')!.hidden).toBe(true);
+    expect(byId.get('claimQrSvg')!.children.length).toBe(0);
+
+    // Disconnecting restores claimCard while still unclaimed
+    currentState = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      claimState: 'unclaimed',
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('claimCard')!.hidden).toBe(false);
 
     // Transition to claimed hides banner/card and shows toast
     currentState = {

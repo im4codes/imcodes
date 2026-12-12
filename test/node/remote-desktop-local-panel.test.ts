@@ -2089,7 +2089,7 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
           anonPanel.switchToRuntime({
             publicNodeId: cred.nodeId!,
             serverUrl: cred.serverUrl,
-            status: () => ({ paused: false, connections: [] }),
+            status: () => ({ paused: false, connections: switchedState.connections }),
             extras: () => ({
               claimState: switchedState.claimState,
               ...(switchedState.qrClaim ? { qrClaim: switchedState.qrClaim as never } : {}),
@@ -2161,6 +2161,26 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
     expect(aState2Text).toContain('"qrPath":"M0 0h1v1H0z"');
     expect(aState2Text).not.toContain('RUNTIME_POLL_SECRET_STRIPPED_BY_SANITIZER');
     expect(aState2Text).not.toContain('ANON_SECRET_TOKEN');
+
+    // Active RD connection omits qrClaim from /api/state and blocks start/refresh with 409
+    switchedState.connections = [{ id: 'rd-live', label: 'Guest', connectedAt: 1, mode: 'control' }];
+    const blockedState = await (await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.STATE_PATH, aOrigin), {
+      headers: { cookie: aCookie },
+    })).json() as Record<string, any>;
+    expect(blockedState.qrClaim).toBeUndefined();
+    for (const action of [
+      REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_START,
+      REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_REFRESH,
+    ]) {
+      const res = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
+        method: 'POST',
+        headers: aHeaders,
+        body: JSON.stringify({ action }),
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ ok: false, error: 'qr_claim_blocked_during_remote_session' });
+    }
+    switchedState.connections = [];
 
     const claimCancel = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
       method: 'POST',

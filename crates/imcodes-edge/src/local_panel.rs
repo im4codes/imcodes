@@ -346,7 +346,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                     } else {
                         None
                     }
-                } else if guard.status == "idle" {
+                } else if !snap.connections.is_empty() || guard.status == "idle" {
                     None
                 } else {
                     Some(guard.to_public())
@@ -450,6 +450,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
 
     fn start_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
         let cred = self.cred_rx.borrow().clone();
+        let bridge = Arc::clone(&self.bridge);
         let qr_claim = Arc::clone(&self.qr_claim);
         let mut cred_rx = self.cred_rx.clone();
         let cred_sync = self.cred_sync.clone();
@@ -462,6 +463,9 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                     ..EdgeQrClaimRuntime::default()
                 };
                 return Err("already_claimed".to_string());
+            }
+            if !bridge.local_status_snapshot().await.connections.is_empty() {
+                return Err("qr_claim_blocked_during_remote_session".to_string());
             }
 
             let created = create_qr_auth_session(&cred, QR_AUTH_MODE_CLAIM_ONLY)
@@ -1928,7 +1932,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             Err(err) => {
                 let safe = sanitize_known_qr_claim_error(&err);
                 let status = match safe {
-                    "already_claimed" => 409,
+                    "already_claimed" | "qr_claim_blocked_during_remote_session" => 409,
                     "qr_rate_limited" => 429,
                     "unsupported_in_edge_build" => 501,
                     _ => 502,
@@ -1956,7 +1960,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
 
 fn sanitize_known_qr_claim_error(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("already_claimed") || lower.contains("device_already_claimed") {
+    if lower.contains("qr_claim_blocked_during_remote_session") {
+        "qr_claim_blocked_during_remote_session"
+    } else if lower.contains("already_claimed") || lower.contains("device_already_claimed") {
         "already_claimed"
     } else if lower.contains("429") || lower.contains("rate_limited") {
         "qr_rate_limited"
@@ -3372,6 +3378,114 @@ mod tests {
         assert!(!crate::enrollment::load_credential(&cfg.credential_path).unwrap().is_unclaimed());
 
         mock_srv.await.unwrap();
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unclaimed_panel_hides_qr_and_blocks_start_during_active_remote_connection() {
+        struct ToggleConnBridge(StdMutex<Vec<LocalPanelConnection>>);
+        impl RemoteDesktopBridge for ToggleConnBridge {
+            fn handle_command(&self, _msg_type: &str, _payload: &Value) -> Option<Value> {
+                None
+            }
+            fn local_status_snapshot(
+                &self,
+            ) -> BoxFuture<'_, crate::extension::LocalRemoteDesktopStatusSnapshot> {
+                let conns = self.0.lock().unwrap().clone();
+                Box::pin(async move {
+                    crate::extension::LocalRemoteDesktopStatusSnapshot {
+                        connections: conns,
+                        ..Default::default()
+                    }
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_panel_qr_conn_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_conn_block".into(),
+            server_url: "https://app.im.codes".into(),
+            node_id: Some("4567890124".into()),
+            token: "TOKEN_123".into(),
+            install_id: "inst_cb".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: Some("unclaimed".into()),
+        };
+        let (_cred_tx, cred_rx) = watch::channel(cred);
+        let (_ws_tx, ws_rx) = watch::channel("connected".to_string());
+        let bridge = Arc::new(ToggleConnBridge(StdMutex::new(vec![LocalPanelConnection {
+            id: "rd_1".into(),
+            label: "Guest".into(),
+            connected_at: 1,
+            mode: "control".into(),
+            traffic: None,
+        }])));
+        let callbacks = Arc::new(EdgeLocalPanelCallbacks::new(
+            dir.clone(),
+            cred_rx,
+            bridge.clone(),
+            ws_rx,
+        ));
+        {
+            let mut guard = callbacks.qr_claim.lock().await;
+            *guard = EdgeQrClaimRuntime {
+                status: "pending".to_string(),
+                qr_url: Some("https://app.im.codes/qr-auth?s=s1&t=t1".to_string()),
+                qr_size: Some(33),
+                qr_path: Some("M0 0h1v1H0z".to_string()),
+                ..EdgeQrClaimRuntime::default()
+            };
+        }
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, stop_rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+        assert_eq!(code, 200);
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!state_body.contains("\"qrClaim\""), "{state_body}");
+
+        for action in ["qr_claim_start", "qr_claim_refresh"] {
+            let req = format!(r#"{{"action":"{action}"}}"#);
+            let (code, _, body) = send_raw_http(
+                addr,
+                &format!(
+                    "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{req}",
+                    req.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 409, "{body}");
+            assert!(body.contains("qr_claim_blocked_during_remote_session"), "{body}");
+        }
+
+        bridge.0.lock().unwrap().clear();
+        let (code, _, state_after) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state_after.contains("\"qrClaim\""), "{state_after}");
+
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

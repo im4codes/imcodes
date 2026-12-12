@@ -537,6 +537,11 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if (state.claimState === 'unclaimed') {
       wasUnclaimed = true;
       banner.hidden = false;
+      if (state.connections && state.connections.length > 0) {
+        card.hidden = true;
+        renderQrSvg($('claimQrSvg'), null);
+        return;
+      }
       card.hidden = false;
       var qc = state.qrClaim || null;
       var body = $('claimQrBody');

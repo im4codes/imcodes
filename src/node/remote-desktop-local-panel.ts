@@ -605,10 +605,15 @@ export async function startRemoteDesktopLocalPanel(
       const sanitizedSetup = setupStatus?.setupRequired
         ? sanitizeRemoteDesktopLocalSetupStatus(setupStatus)
         : undefined;
+      const runtimeStatus = currentRuntime.status();
+      const hasActiveConnection = Array.isArray(runtimeStatus?.connections) && runtimeStatus.connections.length > 0;
+      const filteredExtras = hasActiveConnection && 'qrClaim' in extras
+        ? { ...extras, qrClaim: undefined }
+        : extras;
       const payload = {
         publicNodeId: currentRuntime.publicNodeId,
-        ...currentRuntime.status(),
-        ...extras,
+        ...runtimeStatus,
+        ...filteredExtras,
         ...(daemon ? { daemon } : {}),
         ...(sanitizedSetup ? { setup: sanitizedSetup } : {}),
         ...(switchedFromSetup && currentRuntime.serverUrl && currentRuntime.publicNodeId
@@ -827,17 +832,27 @@ export async function startRemoteDesktopLocalPanel(
           || action === REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_REFRESH
         ) {
           if (!currentRuntime.startQrClaim) return reply(response, 501, 'not_implemented');
+          const activeConnections = currentRuntime.status()?.connections;
+          if (Array.isArray(activeConnections) && activeConnections.length > 0) {
+            return reply(response, 409, JSON.stringify({ ok: false, error: 'qr_claim_blocked_during_remote_session' }), 'application/json; charset=utf-8');
+          }
           try {
             const qrClaim = await currentRuntime.startQrClaim();
             return reply(response, 200, JSON.stringify({ ok: true, qrClaim }), 'application/json; charset=utf-8');
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            const safe = msg.includes('already_claimed')
-              ? 'already_claimed'
-              : msg.includes('429') || msg.includes('rate_limited')
-                ? 'qr_rate_limited'
-                : 'qr_claim_failed';
-            const status = safe === 'already_claimed' ? 409 : safe === 'qr_rate_limited' ? 429 : 502;
+            const safe = msg.includes('qr_claim_blocked_during_remote_session')
+              ? 'qr_claim_blocked_during_remote_session'
+              : msg.includes('already_claimed')
+                ? 'already_claimed'
+                : msg.includes('429') || msg.includes('rate_limited')
+                  ? 'qr_rate_limited'
+                  : 'qr_claim_failed';
+            const status = safe === 'already_claimed' || safe === 'qr_claim_blocked_during_remote_session'
+              ? 409
+              : safe === 'qr_rate_limited'
+                ? 429
+                : 502;
             return reply(response, status, JSON.stringify({ ok: false, error: safe }), 'application/json; charset=utf-8');
           }
         } else if (action === REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_CANCEL) {
