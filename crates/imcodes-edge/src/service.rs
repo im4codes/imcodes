@@ -843,7 +843,17 @@ pub fn systemd_transient_scope_args(cfg: &SystemdTransientScopeConfig) -> Vec<St
     args
 }
 
-/// Wraps `(program, args)` in `systemd-run [--user] --scope --quiet --collect [--expand-environment=no] [extra...] -- <program> <args...>`
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn trusted_systemd_run_path() -> &'static str {
+    for candidate in ["/usr/bin/systemd-run", "/bin/systemd-run"] {
+        if std::path::Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "/usr/bin/systemd-run"
+}
+
+/// Wraps `(program, args)` in `<trusted-systemd-run> [--user] --scope --quiet --collect [--expand-environment=no] [extra...] -- <program> <args...>`
 /// so Linux child workloads run in an independent transient `.scope` outside the daemon cgroup
 /// without `systemd-run` pre-expanding `${VAR}` placeholders in shell commands/args.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -861,7 +871,7 @@ pub fn wrap_command_with_systemd_scope(
     out_args.push("--".to_string());
     out_args.push(program.to_string());
     out_args.extend(args.iter().cloned());
-    ("systemd-run".to_string(), out_args)
+    (trusted_systemd_run_path().to_string(), out_args)
 }
 
 #[cfg(target_os = "linux")]
@@ -979,7 +989,7 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
                         is_user,
                         expand_environment_no,
                     };
-                    let mut cmd = std::process::Command::new("systemd-run");
+                    let mut cmd = std::process::Command::new(trusted_systemd_run_path());
                     cmd.args(systemd_transient_scope_args(&cfg))
                         .args([
                             "--",
@@ -3070,7 +3080,7 @@ exit 0
                 &[],
             ),
             (
-                "systemd-run".to_string(),
+                trusted_systemd_run_path().to_string(),
                 vec![
                     "--scope".to_string(),
                     "--quiet".to_string(),
@@ -3095,7 +3105,7 @@ exit 0
                 &["--uid=1000".to_string(), "--gid=1000".to_string()],
             ),
             (
-                "systemd-run".to_string(),
+                trusted_systemd_run_path().to_string(),
                 vec![
                     "--user".to_string(),
                     "--scope".to_string(),

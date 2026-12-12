@@ -1074,6 +1074,42 @@ mod win32 {
         }
     }
 
+    pub(crate) unsafe fn create_process_as_user_raw(
+        h_token: HANDLE,
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        b_inherit_handles: BOOL,
+        dw_creation_flags: DWORD,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *mut c_void,
+    ) -> Result<(HANDLE, HANDLE, DWORD), io::Error> {
+        let mut pi = PROCESS_INFORMATION {
+            hProcess: ptr::null_mut(),
+            hThread: ptr::null_mut(),
+            dwProcessId: 0,
+            dwThreadId: 0,
+        };
+        if CreateProcessAsUserW(
+            h_token,
+            lp_application_name,
+            lp_command_line,
+            ptr::null(),
+            ptr::null(),
+            b_inherit_handles,
+            dw_creation_flags,
+            lp_environment as LPVOID,
+            lp_current_directory,
+            lp_startup_info.cast::<STARTUPINFOW>(),
+            &mut pi,
+        ) == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok((pi.hProcess, pi.hThread, pi.dwProcessId))
+        }
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s)
             .encode_wide()
@@ -1610,9 +1646,9 @@ mod win32 {
 
 #[cfg(windows)]
 pub(crate) use win32::{
-    grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
-    launch_windows_user_host, prepare_system_session_launch, spawn_in_active_user_session,
-    OwnedHandle, WindowsHostLaunchOutcome,
+    create_process_as_user_raw, grant_path_access_to_user_sid, has_active_desktop_user_session,
+    is_service_process, launch_windows_user_host, prepare_system_session_launch,
+    spawn_in_active_user_session, OwnedHandle, WindowsHostLaunchOutcome,
 };
 
 #[cfg(test)]

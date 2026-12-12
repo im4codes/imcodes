@@ -1193,6 +1193,54 @@ fn build_unix_exec_scope_args(
     (extra_scope_args, delegate_priv_drop)
 }
 
+#[cfg(unix)]
+fn wrap_unix_exec_scoped_command(
+    raw_prog: &str,
+    raw_args: Vec<String>,
+    scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    extra_scope_args: &[String],
+    delegate_priv_drop: bool,
+    runtime_plan: &crate::user_context::UnixRuntimeEnvPlan,
+    effective_user: &crate::user_context::UnixCurrentUser,
+) -> Command {
+    let (inner_prog, inner_args) = if delegate_priv_drop {
+        let trusted_prog = if raw_prog == "pwsh" {
+            raw_prog
+        } else {
+            crate::user_context::trusted_unix_shell_path(raw_prog)
+        };
+        crate::user_context::wrap_command_with_child_env(
+            trusted_prog,
+            &raw_args,
+            &runtime_plan.env,
+            &[],
+            &runtime_plan.env_remove,
+        )
+    } else {
+        (raw_prog.to_string(), raw_args)
+    };
+    let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
+        scope,
+        &inner_prog,
+        &inner_args,
+        extra_scope_args,
+    );
+    let mut c = Command::new(prog);
+    c.args(prog_args);
+    for key in &runtime_plan.env_remove {
+        c.env_remove(key);
+    }
+    let parent_env = if delegate_priv_drop {
+        crate::user_context::trusted_unix_wrapper_env(effective_user)
+    } else {
+        runtime_plan.env.clone()
+    };
+    for (k, v) in parent_env {
+        c.env(k, v);
+    }
+    c
+}
+
 #[cfg(test)]
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     let scope = crate::service::systemd_transient_scope_config();
@@ -1228,7 +1276,7 @@ fn build_shell_command_with_user(
     }
 
     #[cfg(unix)]
-    let (target_user, runtime_plan, extra_scope_args, delegate_priv_drop) = {
+    let (target_user, effective_user, runtime_plan, extra_scope_args, delegate_priv_drop) = {
         let is_root = unsafe { libc::geteuid() == 0 };
         let target_user = crate::user_context::resolve_bound_user_for_spawn_with(is_root, bound_user)
             .map_err(|(code, msg)| format!("{code}:{msg}"))?;
@@ -1275,7 +1323,13 @@ fn build_shell_command_with_user(
         let (priv_scope_args, delegate_priv_drop) =
             build_unix_exec_scope_args(target_user.as_ref(), runtime_plan.cwd.as_deref(), scope);
         extra_scope_args.extend(priv_scope_args);
-        (target_user, runtime_plan, extra_scope_args, delegate_priv_drop)
+        (
+            target_user,
+            effective_user,
+            runtime_plan,
+            extra_scope_args,
+            delegate_priv_drop,
+        )
     };
 
     #[cfg(windows)]
@@ -1290,16 +1344,15 @@ fn build_shell_command_with_user(
             }
             #[cfg(not(windows))]
             {
-                let args = vec!["-l".to_string(), "-c".to_string(), command.to_string()];
-                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
-                    scope,
+                wrap_unix_exec_scoped_command(
                     "bash",
-                    &args,
+                    vec!["-l".to_string(), "-c".to_string(), command.to_string()],
+                    scope,
                     &extra_scope_args,
-                );
-                let mut c = Command::new(prog);
-                c.args(prog_args);
-                c
+                    delegate_priv_drop,
+                    &runtime_plan,
+                    &effective_user,
+                )
             }
         }
         "sh" => {
@@ -1310,16 +1363,15 @@ fn build_shell_command_with_user(
             }
             #[cfg(not(windows))]
             {
-                let args = vec!["-l".to_string(), "-c".to_string(), command.to_string()];
-                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
-                    scope,
+                wrap_unix_exec_scoped_command(
                     "sh",
-                    &args,
+                    vec!["-l".to_string(), "-c".to_string(), command.to_string()],
+                    scope,
                     &extra_scope_args,
-                );
-                let mut c = Command::new(prog);
-                c.args(prog_args);
-                c
+                    delegate_priv_drop,
+                    &runtime_plan,
+                    &effective_user,
+                )
             }
         }
         "powershell" => {
@@ -1342,22 +1394,21 @@ fn build_shell_command_with_user(
             }
             #[cfg(not(windows))]
             {
-                let args = vec![
-                    "-NoLogo".to_string(),
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-Command".to_string(),
-                    script,
-                ];
-                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
-                    scope,
+                wrap_unix_exec_scoped_command(
                     "pwsh",
-                    &args,
+                    vec![
+                        "-NoLogo".to_string(),
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        script,
+                    ],
+                    scope,
                     &extra_scope_args,
-                );
-                let mut c = Command::new(prog);
-                c.args(prog_args);
-                c
+                    delegate_priv_drop,
+                    &runtime_plan,
+                    &effective_user,
+                )
             }
         }
         "cmd" => {
@@ -1385,12 +1436,6 @@ fn build_shell_command_with_user(
 
     #[cfg(unix)]
     let (drop_privs, pre_exec_cwd) = {
-        for key in &runtime_plan.env_remove {
-            cmd.env_remove(key);
-        }
-        for (k, v) in &runtime_plan.env {
-            cmd.env(k, v);
-        }
         let drop_privs = if delegate_priv_drop {
             None
         } else {
@@ -3036,7 +3081,7 @@ mod tests {
             Some("imcodes-exec-sys1.scope"),
         )
         .unwrap();
-        assert_eq!(sys_cmd.as_std().get_program(), "systemd-run");
+        assert_eq!(sys_cmd.as_std().get_program(), crate::service::trusted_systemd_run_path());
         let sys_args: Vec<String> = sys_cmd
             .as_std()
             .get_args()
@@ -3076,7 +3121,7 @@ mod tests {
             Some("imcodes-exec-usr1.scope"),
         )
         .unwrap();
-        assert_eq!(usr_cmd.as_std().get_program(), "systemd-run");
+        assert_eq!(usr_cmd.as_std().get_program(), crate::service::trusted_systemd_run_path());
         let usr_args: Vec<String> = usr_cmd
             .as_std()
             .get_args()
@@ -3133,6 +3178,83 @@ mod tests {
         );
         let worker_with_user = MachineExecWorker::with_bound_user(Some("k".to_string()));
         assert_eq!(worker_with_user.bound_user.as_deref(), Some("k"));
+
+        // Delegated priv-drop (root systemd-run) isolates parent wrapper env from child user env.
+        let eff_root = crate::user_context::UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        let child_plan = crate::user_context::resolve_unix_runtime_env_and_cwd_with(
+            true,
+            Some(&target_user),
+            &eff_root,
+            None,
+            "/bin/bash",
+            Some("/usr/bin:/bin"),
+            None,
+            None,
+            None,
+            None,
+            Some("/run/user/0"),
+            false,
+            |d| d == "/home/k",
+        )
+        .unwrap();
+        let mut full_scope_args = crate::service::exec_scope_extra_args("imcodes-exec-k1.scope");
+        full_scope_args.extend(scope_args);
+        let delegated_cmd = wrap_unix_exec_scoped_command(
+            "bash",
+            vec!["-l".to_string(), "-c".to_string(), "id".to_string()],
+            Some(&sys),
+            &full_scope_args,
+            true,
+            &child_plan,
+            &eff_root,
+        );
+        assert_eq!(
+            delegated_cmd.as_std().get_program(),
+            crate::service::trusted_systemd_run_path()
+        );
+        let parent_envs: std::collections::HashMap<String, Option<String>> = delegated_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parent_envs.get("PATH").and_then(|v| v.as_deref()),
+            Some(crate::user_context::TRUSTED_UNIX_ROOT_PATH)
+        );
+        assert_eq!(
+            parent_envs.get("HOME").and_then(|v| v.as_deref()),
+            Some("/root")
+        );
+        assert_eq!(parent_envs.get("XDG_RUNTIME_DIR"), Some(&None));
+        let delegated_args: Vec<String> = delegated_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(delegated_args.contains(&crate::user_context::trusted_unix_env_bin().to_string()));
+        assert!(delegated_args.iter().any(|a| a == "HOME=/home/k"));
+        assert!(delegated_args.iter().any(|a| a == "USER=k"));
+        assert!(delegated_args
+            .iter()
+            .any(|a| a.starts_with("PATH=/home/k/.local/bin:")));
+        assert!(delegated_args.windows(3).any(|w| {
+            w == [
+                crate::user_context::trusted_unix_shell_path("bash"),
+                "-l",
+                "-c",
+            ]
+        }));
 
         #[cfg(target_os = "linux")]
         {
@@ -4173,6 +4295,39 @@ mod tests {
             parts[4].contains(&format!("{}/.local/bin", current.home_dir)),
             "expected ~/.local/bin in PATH, got {:?}",
             parts[4]
+        );
+
+        // Explicit different/nonexistent bound_user fails closed on non-root as well as root.
+        let bad_worker = MachineExecWorker::with_bound_user(Some(
+            "imcodes_nonexistent_exec_user_99999".to_string(),
+        ));
+        let (bad_tx, mut bad_rx) = mpsc::unbounded_channel();
+        let (_bad_auth_tx, bad_auth_rx) = watch::channel(true);
+        bad_worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-bad-bound",
+                    "shell": "sh",
+                    "command": "echo should_not_run",
+                    "timeoutMs": 5_000
+                }),
+                bad_tx,
+                bad_auth_rx,
+            )
+            .await;
+        let bad_msg = tokio::time::timeout(Duration::from_secs(5), bad_rx.recv())
+            .await
+            .expect("bad_worker result timeout")
+            .expect("bad_worker channel");
+        assert_eq!(bad_msg["type"], "machine.exec_result");
+        assert_eq!(bad_msg["ok"], false);
+        assert!(
+            bad_msg["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("spawn_failed:"),
+            "expected spawn_failed error, got {bad_msg:?}"
         );
     }
 

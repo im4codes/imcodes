@@ -455,20 +455,145 @@ pub fn resolve_target_user_cwd(
 }
 
 #[cfg(unix)]
-pub fn resolve_bound_user_for_spawn_with(
+pub const TRUSTED_UNIX_ROOT_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[cfg(unix)]
+pub fn trusted_unix_env_bin() -> &'static str {
+    for candidate in ["/usr/bin/env", "/bin/env"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "/usr/bin/env"
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn trusted_unix_shell_path(shell: &str) -> &'static str {
+    match shell {
+        "bash" => {
+            for candidate in ["/bin/bash", "/usr/bin/bash"] {
+                if Path::new(candidate).is_file() {
+                    return candidate;
+                }
+            }
+            "/bin/bash"
+        }
+        "sh" => {
+            for candidate in ["/bin/sh", "/usr/bin/sh"] {
+                if Path::new(candidate).is_file() {
+                    return candidate;
+                }
+            }
+            "/bin/sh"
+        }
+        _ => "/bin/sh",
+    }
+}
+
+#[cfg(unix)]
+pub fn trusted_unix_wrapper_env(effective_user: &UnixCurrentUser) -> Vec<(&'static str, String)> {
+    let home = if effective_user.home_dir.trim().is_empty() {
+        if effective_user.uid == 0 {
+            "/root".to_string()
+        } else {
+            "/".to_string()
+        }
+    } else {
+        effective_user.home_dir.trim().to_string()
+    };
+    let user = if effective_user.username.trim().is_empty() {
+        if effective_user.uid == 0 {
+            "root".to_string()
+        } else {
+            effective_user.uid.to_string()
+        }
+    } else {
+        effective_user.username.trim().to_string()
+    };
+    vec![
+        ("HOME", home),
+        ("USER", user.clone()),
+        ("LOGNAME", user),
+        ("PATH", TRUSTED_UNIX_ROOT_PATH.to_string()),
+    ]
+}
+
+#[cfg(unix)]
+pub fn wrap_command_with_child_env(
+    program: &str,
+    args: &[String],
+    child_env: &[(&str, String)],
+    extra_env: &[(String, String)],
+    env_remove: &[&str],
+) -> (String, Vec<String>) {
+    let mut out = Vec::with_capacity(
+        env_remove.len() * 2 + child_env.len() + extra_env.len() + 1 + args.len(),
+    );
+    for key in env_remove {
+        out.push("-u".to_string());
+        out.push((*key).to_string());
+    }
+    for (k, v) in child_env {
+        out.push(format!("{k}={v}"));
+    }
+    for (k, v) in extra_env {
+        out.push(format!("{k}={v}"));
+    }
+    out.push(program.to_string());
+    out.extend(args.iter().cloned());
+    (trusted_unix_env_bin().to_string(), out)
+}
+
+#[cfg(unix)]
+pub fn resolve_bound_user_with_lookup(
+    effective_uid: libc::uid_t,
     is_root: bool,
     bound_user: Option<&str>,
+    lookup: impl Fn(&str) -> Result<UnixTargetUser, (&'static str, String)>,
 ) -> Result<Option<UnixTargetUser>, (&'static str, String)> {
-    if !is_root {
-        return Ok(None);
-    }
     let Some(raw) = bound_user else {
         return Ok(None);
     };
     let Some(username) = validate_explicit_bound_user(raw)? else {
-        return Ok(None);
+        if is_root {
+            return Ok(None);
+        }
+        return Err((
+            "spawn_failed",
+            format!(
+                "configured boundUser 'root' requires root privileges (running uid {effective_uid})"
+            ),
+        ));
     };
-    lookup_unix_user(username).map(Some)
+    let target = lookup(username)?;
+    if is_root {
+        return Ok(Some(target));
+    }
+    if target.uid == effective_uid {
+        return Ok(None);
+    }
+    Err((
+        "spawn_failed",
+        format!(
+            "configured boundUser '{username}' (uid {}) does not match running uid {effective_uid} and process lacks root privileges",
+            target.uid
+        ),
+    ))
+}
+
+#[cfg(unix)]
+pub fn resolve_bound_user_for_spawn_with(
+    is_root: bool,
+    bound_user: Option<&str>,
+) -> Result<Option<UnixTargetUser>, (&'static str, String)> {
+    let effective_uid = if is_root {
+        0
+    } else {
+        unsafe { libc::geteuid() }
+    };
+    resolve_bound_user_with_lookup(effective_uid, is_root, bound_user, lookup_unix_user)
 }
 
 /// Builds a baseline Unix `PATH` that preserves any custom leading user entries, injects
@@ -587,28 +712,64 @@ pub fn resolve_unix_runtime_env_and_cwd_with(
         });
     }
 
-    let pick = |existing: Option<&str>, fallback: &str| -> String {
-        if !is_root {
-            if let Some(val) = existing.map(str::trim).filter(|s| !s.is_empty()) {
-                return val.to_string();
-            }
-        }
-        fallback.to_string()
-    };
-
-    let home_fallback = if effective_user.home_dir.trim().is_empty() {
-        if effective_user.uid == 0 {
-            "/root"
+    let home = {
+        let pw_home = effective_user.home_dir.trim();
+        if !pw_home.is_empty() {
+            pw_home.to_string()
+        } else if !is_root {
+            existing_home
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| "/".to_string())
+        } else if effective_user.uid == 0 {
+            "/root".to_string()
         } else {
-            "/"
+            "/".to_string()
         }
-    } else {
-        effective_user.home_dir.trim()
     };
-    let home = pick(existing_home, home_fallback);
-    let user = pick(existing_user, &effective_user.username);
-    let logname = pick(existing_logname, &effective_user.username);
-    let shell = pick(existing_shell, shell_executable);
+    let user = {
+        let pw_user = effective_user.username.trim();
+        if !pw_user.is_empty() {
+            pw_user.to_string()
+        } else {
+            existing_user
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if effective_user.uid == 0 {
+                        "root".to_string()
+                    } else {
+                        effective_user.uid.to_string()
+                    }
+                })
+        }
+    };
+    let logname = {
+        let pw_user = effective_user.username.trim();
+        if !pw_user.is_empty() {
+            pw_user.to_string()
+        } else {
+            existing_logname
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| user.clone())
+        }
+    };
+    let shell = {
+        let exec_trim = shell_executable.trim();
+        if !exec_trim.is_empty() {
+            exec_trim.to_string()
+        } else {
+            existing_shell
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| "/bin/sh".to_string())
+        }
+    };
     let path = build_unix_baseline_path(existing_path, Some(&home), is_macos);
 
     env.push(("HOME", home.clone()));
@@ -953,6 +1114,106 @@ fn split_windows_profile_drive(profile_dir: &str) -> Option<(String, String)> {
     }
 }
 
+/// Sanitizes a Windows `PATH` for elevated (`LocalSystem`) processes by stripping user-profile
+/// and user-writable subdirectories (`\Users\...`, `%USERPROFILE%`, `.local\bin`, `.cargo\bin`, etc.).
+pub fn sanitize_trusted_system_windows_path(
+    process_path: Option<&str>,
+    user_profile_dir: Option<&str>,
+) -> String {
+    let profile_lower = user_profile_dir
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase());
+
+    let is_user_writable_entry = |entry: &str| -> bool {
+        let cleaned = entry.trim().trim_matches('"');
+        if cleaned.is_empty() {
+            return true;
+        }
+        let norm = cleaned.trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
+        if norm.contains("\\users\\")
+            || norm.ends_with("\\users")
+            || norm.starts_with("%userprofile%")
+            || norm.starts_with("%appdata%")
+            || norm.starts_with("%localappdata%")
+            || norm.ends_with("\\.local\\bin")
+            || norm.ends_with("\\.cargo\\bin")
+            || norm.contains("\\appdata\\")
+        {
+            return true;
+        }
+        if let Some(ref prof) = profile_lower {
+            if norm == *prof || norm.starts_with(&format!("{prof}\\")) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in process_path.unwrap_or("").split(';') {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() || is_user_writable_entry(trimmed) {
+            continue;
+        }
+        let key = trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.join(";")
+}
+
+/// Selects the matching active WTS session for launching a Windows interactive terminal under a
+/// user token, preferring an active console session when eligible and refusing cross-user matches.
+pub fn select_windows_terminal_token_session(
+    bound_user: Option<&str>,
+    active_console_sid: Option<u32>,
+    sessions: &[(u32, &str, bool)],
+) -> Option<(u32, String)> {
+    let valid_sessions: Vec<(u32, String)> = sessions
+        .iter()
+        .filter(|(sid, _, has_token)| *sid > 0 && *has_token)
+        .filter_map(|(sid, raw_user, _)| {
+            normalize_windows_binding_user(Some(raw_user)).map(|u| (*sid, u))
+        })
+        .collect();
+
+    if let Some(raw_bound) = bound_user {
+        let target = normalize_windows_binding_user(Some(raw_bound))?;
+        if let Some(console_sid) = active_console_sid {
+            if let Some(hit) = valid_sessions
+                .iter()
+                .find(|(sid, u)| *sid == console_sid && u.eq_ignore_ascii_case(&target))
+            {
+                return Some(hit.clone());
+            }
+        }
+        return valid_sessions
+            .into_iter()
+            .find(|(_, u)| u.eq_ignore_ascii_case(&target));
+    }
+
+    if let Some(console_sid) = active_console_sid {
+        if let Some(hit) = valid_sessions.iter().find(|(sid, _)| *sid == console_sid) {
+            return Some(hit.clone());
+        }
+    }
+
+    let mut unique_users: Vec<(u32, String)> = Vec::new();
+    for (sid, u) in valid_sessions {
+        if !unique_users.iter().any(|(_, prev)| prev.eq_ignore_ascii_case(&u)) {
+            unique_users.push((sid, u));
+        }
+    }
+    if unique_users.len() == 1 {
+        unique_users.into_iter().next()
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsUserEnvPlan {
     pub env: Vec<(String, String)>,
@@ -960,9 +1221,12 @@ pub struct WindowsUserEnvPlan {
 }
 
 /// Pure Windows user environment & `cwd` planner.
+/// When `impersonating_user_token` is false while `is_system` is true (e.g., `exec_remote` staying
+/// `LocalSystem` or headless fallback), user-writable directories are excluded from `PATH`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_windows_user_env(
     is_system: bool,
+    impersonating_user_token: bool,
     resolved_username: Option<&str>,
     resolved_profile_dir: Option<&str>,
     token_env: &[(String, String)],
@@ -972,6 +1236,7 @@ pub fn plan_windows_user_env(
     explicit_cwd: Option<&str>,
     dir_exists: impl Fn(&str) -> bool,
 ) -> WindowsUserEnvPlan {
+    let allow_user_search_path = !is_system || impersonating_user_token;
     let is_system_profile_path = |p: &str| {
         p.to_ascii_lowercase().contains("systemprofile")
     };
@@ -1047,18 +1312,26 @@ pub fn plan_windows_user_env(
             env.push(("TMP".to_string(), temp_dir));
         }
 
-        let mut extra_bins = Vec::new();
-        for rel in [".local\\bin", ".cargo\\bin"] {
-            let candidate = format!("{profile}\\{rel}");
-            if dir_exists(&candidate) {
-                extra_bins.push(candidate);
+        if allow_user_search_path {
+            let mut extra_bins = Vec::new();
+            for rel in [".local\\bin", ".cargo\\bin"] {
+                let candidate = format!("{profile}\\{rel}");
+                if dir_exists(&candidate) {
+                    extra_bins.push(candidate);
+                }
             }
-        }
-        let user_path = find_token_var("PATH");
-        let merged_path =
-            merge_windows_path(user_path.as_deref(), process_path, Some(profile), &extra_bins);
-        if !merged_path.is_empty() {
-            env.push(("PATH".to_string(), merged_path));
+            let user_path = find_token_var("PATH");
+            let merged_path =
+                merge_windows_path(user_path.as_deref(), process_path, Some(profile), &extra_bins);
+            if !merged_path.is_empty() {
+                env.push(("PATH".to_string(), merged_path));
+            }
+        } else {
+            let trusted_path =
+                sanitize_trusted_system_windows_path(process_path, Some(profile));
+            if !trusted_path.is_empty() {
+                env.push(("PATH".to_string(), trusted_path));
+            }
         }
 
         let default_cwd = if explicit_cwd.is_none() {
@@ -1069,7 +1342,13 @@ pub fn plan_windows_user_env(
         return WindowsUserEnvPlan { env, default_cwd };
     }
 
-    // Headless SYSTEM with no local user profile resolved: still populate HOME if unset.
+    // Headless SYSTEM with no local user profile resolved: keep trusted PATH & populate HOME if unset.
+    if !allow_user_search_path {
+        let trusted_path = sanitize_trusted_system_windows_path(process_path, None);
+        if !trusted_path.is_empty() {
+            env.push(("PATH".to_string(), trusted_path));
+        }
+    }
     if process_home.map(str::trim).is_none_or(|s| s.is_empty()) {
         if let Some(up) = process_userprofile.map(str::trim).filter(|s| !s.is_empty()) {
             env.push(("HOME".to_string(), up.to_string()));
@@ -1103,12 +1382,46 @@ mod win_impl {
 
     const TOKEN_QUERY: DWORD = 0x0008;
     const TOKEN_USER_CLASS: i32 = 1;
+    const MAXIMUM_ALLOWED: DWORD = 0x0200_0000;
+    const SECURITY_IMPERSONATION: i32 = 2;
+    const TOKEN_PRIMARY: i32 = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
     const WTS_USER_NAME: i32 = 5;
     const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
     const HKEY_USERS: HKEY = 0x8000_0003usize as HKEY;
     const KEY_READ: DWORD = 0x20019;
     const ERROR_SUCCESS: i32 = 0;
+
+    #[derive(Debug)]
+    struct OwnedTokenHandle(usize);
+
+    unsafe impl Send for OwnedTokenHandle {}
+    unsafe impl Sync for OwnedTokenHandle {}
+
+    impl Drop for OwnedTokenHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0 as HANDLE);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct WindowsLaunchToken(std::sync::Arc<OwnedTokenHandle>);
+
+    impl WindowsLaunchToken {
+        pub fn as_raw(&self) -> HANDLE {
+            self.0 .0 as HANDLE
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct WindowsTerminalLaunchContext {
+        pub env_plan: WindowsUserEnvPlan,
+        pub launch_token: Option<WindowsLaunchToken>,
+    }
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -1132,6 +1445,14 @@ mod win_impl {
             ProcessHandle: HANDLE,
             DesiredAccess: DWORD,
             TokenHandle: *mut HANDLE,
+        ) -> BOOL;
+        fn DuplicateTokenEx(
+            hExistingToken: HANDLE,
+            dwDesiredAccess: DWORD,
+            lpTokenAttributes: *const c_void,
+            ImpersonationLevel: i32,
+            TokenType: i32,
+            phNewToken: *mut HANDLE,
         ) -> BOOL;
         fn GetTokenInformation(
             TokenHandle: HANDLE,
@@ -1499,11 +1820,55 @@ mod win_impl {
         out
     }
 
-    fn query_wts_user_profile_and_env(session_id: DWORD) -> (Option<String>, Vec<(String, String)>) {
+    fn enumerate_wts_sessions_with_tokens() -> (Option<DWORD>, Vec<(DWORD, String, bool)>) {
+        unsafe {
+            let active_raw = WTSGetActiveConsoleSessionId();
+            let active_console_sid = (active_raw != 0 && active_raw != 0xFFFF_FFFF).then_some(active_raw);
+            let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
+            let mut count: DWORD = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) == 0
+                || infos.is_null()
+            {
+                if let Some(sid) = active_console_sid {
+                    if let Some(user) = query_session_username(sid) {
+                        let mut tok: HANDLE = ptr::null_mut();
+                        let has_tok = WTSQueryUserToken(sid, &mut tok) != 0 && !tok.is_null();
+                        if !tok.is_null() {
+                            CloseHandle(tok);
+                        }
+                        return (Some(sid), vec![(sid, user, has_tok)]);
+                    }
+                }
+                return (active_console_sid, Vec::new());
+            }
+            let slice = std::slice::from_raw_parts(infos, count as usize);
+            let mut out = Vec::new();
+            for s in slice {
+                if s.SessionId == 0 || !matches!(s.State, 0 | 1 | 4) {
+                    continue;
+                }
+                if let Some(u) = query_session_username(s.SessionId) {
+                    let mut tok: HANDLE = ptr::null_mut();
+                    let has_tok = WTSQueryUserToken(s.SessionId, &mut tok) != 0 && !tok.is_null();
+                    if !tok.is_null() {
+                        CloseHandle(tok);
+                    }
+                    out.push((s.SessionId, u, has_tok));
+                }
+            }
+            WTSFreeMemory(infos as LPVOID);
+            (active_console_sid, out)
+        }
+    }
+
+    fn query_wts_user_token_profile_and_env(
+        session_id: DWORD,
+        acquire_primary_token: bool,
+    ) -> (Option<WindowsLaunchToken>, Option<String>, Vec<(String, String)>) {
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
             if WTSQueryUserToken(session_id, &mut token) == 0 || token.is_null() {
-                return (None, Vec::new());
+                return (None, None, Vec::new());
             }
             let mut dir_len: DWORD = 0;
             GetUserProfileDirectoryW(token, ptr::null_mut(), &mut dir_len);
@@ -1530,20 +1895,71 @@ mod win_impl {
             } else {
                 Vec::new()
             };
+            let primary_token = if acquire_primary_token {
+                let mut dup: HANDLE = ptr::null_mut();
+                if DuplicateTokenEx(
+                    token,
+                    MAXIMUM_ALLOWED,
+                    ptr::null(),
+                    SECURITY_IMPERSONATION,
+                    TOKEN_PRIMARY,
+                    &mut dup,
+                ) != 0
+                    && !dup.is_null()
+                {
+                    Some(WindowsLaunchToken(std::sync::Arc::new(OwnedTokenHandle(
+                        dup as usize,
+                    ))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             CloseHandle(token);
-            (profile_dir, env)
+            (primary_token, profile_dir, env)
         }
+    }
+
+    pub fn resolve_windows_terminal_launch_context(
+        bound_user: Option<&str>,
+        explicit_cwd: Option<&str>,
+    ) -> WindowsTerminalLaunchContext {
+        resolve_windows_user_context_inner(bound_user, explicit_cwd, true)
     }
 
     pub fn resolve_windows_user_context(
         bound_user: Option<&str>,
         explicit_cwd: Option<&str>,
     ) -> WindowsUserEnvPlan {
+        resolve_windows_user_context_inner(bound_user, explicit_cwd, false).env_plan
+    }
+
+    fn resolve_windows_user_context_inner(
+        bound_user: Option<&str>,
+        explicit_cwd: Option<&str>,
+        acquire_launch_token: bool,
+    ) -> WindowsTerminalLaunchContext {
         let is_system = is_current_process_system();
-        let active = find_active_console_session_and_user();
+        let (active_console_sid, wts_sessions) = enumerate_wts_sessions_with_tokens();
+        let session_refs: Vec<(u32, &str, bool)> = wts_sessions
+            .iter()
+            .map(|(sid, user, has_tok)| (*sid, user.as_str(), *has_tok))
+            .collect();
+        let matched_session = if is_system {
+            super::select_windows_terminal_token_session(
+                bound_user,
+                active_console_sid,
+                &session_refs,
+            )
+        } else {
+            None
+        };
+        let active_console = find_active_console_session_and_user();
         let resolved_user = bound_user
             .and_then(|u| normalize_windows_binding_user(Some(u)))
-            .or_else(|| active.as_ref().map(|(_, u)| u.clone()))
+            .or_else(|| matched_session.as_ref().map(|(_, u)| u.clone()))
+            .or_else(|| active_console.as_ref().map(|(_, u)| u.clone()))
             .or_else(|| {
                 if is_system {
                     detect_single_profile_user()
@@ -1554,17 +1970,15 @@ mod win_impl {
 
         let mut token_env: Vec<(String, String)> = Vec::new();
         let mut resolved_profile: Option<String> = None;
+        let mut launch_token: Option<WindowsLaunchToken> = None;
 
-        // If the resolved user matches an active WTS session, load exact profile + environment block.
-        if let Some((sid, ref active_user)) = active {
-            if resolved_user
-                .as_deref()
-                .is_none_or(|target| target.eq_ignore_ascii_case(active_user))
-            {
-                let (prof, tenv) = query_wts_user_profile_and_env(sid);
-                resolved_profile = prof;
-                token_env = tenv;
-            }
+        // Only attach WTS token/block when session matches resolved target user.
+        if let Some((sid, _)) = matched_session {
+            let (tok, prof, tenv) =
+                query_wts_user_token_profile_and_env(sid, acquire_launch_token);
+            launch_token = tok;
+            resolved_profile = prof;
+            token_env = tenv;
         }
 
         // Headless fallback: look up ProfileImagePath + HKU\<SID>\Environment by username.
@@ -1586,7 +2000,7 @@ mod win_impl {
                 }
                 if token_env.is_empty() {
                     let env_key = format!("{sid}\\Environment");
-                    for var in ["PATH", "Path", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+                    for var in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
                         if let Some(val) = read_registry_sz(HKEY_USERS, &env_key, var) {
                             token_env.push((var.to_ascii_uppercase(), val));
                         }
@@ -1604,9 +2018,11 @@ mod win_impl {
         let proc_up = std::env::var("USERPROFILE").ok();
         let proc_home = std::env::var("HOME").ok();
         let proc_path = std::env::var("PATH").ok();
+        let impersonating_user_token = !is_system || (acquire_launch_token && launch_token.is_some());
 
-        plan_windows_user_env(
+        let env_plan = plan_windows_user_env(
             is_system,
+            impersonating_user_token,
             resolved_user.as_deref(),
             resolved_profile.as_deref(),
             &token_env,
@@ -1615,12 +2031,19 @@ mod win_impl {
             proc_path.as_deref(),
             explicit_cwd,
             |p| Path::new(p).is_dir(),
-        )
+        );
+        WindowsTerminalLaunchContext {
+            env_plan,
+            launch_token,
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_impl::{detect_windows_binding_user, resolve_windows_user_context};
+pub use win_impl::{
+    detect_windows_binding_user, resolve_windows_terminal_launch_context,
+    resolve_windows_user_context, WindowsLaunchToken,
+};
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
@@ -1770,6 +2193,122 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             .unwrap();
         assert!(path_val.contains("/root/.local/bin"));
         assert!(path_val.contains("/usr/local/bin"));
+
+        // Non-root with mismatched inherited HOME still resolves default cwd and HOME to pw_dir.
+        let non_root = UnixCurrentUser {
+            username: "alice".to_string(),
+            uid: 1001,
+            gid: 1001,
+            home_dir: "/home/alice".to_string(),
+            login_shell: "/bin/zsh".to_string(),
+        };
+        let non_root_plan = resolve_unix_runtime_env_and_cwd_with(
+            false,
+            None,
+            &non_root,
+            None,
+            "/bin/zsh",
+            Some("/usr/bin:/bin"),
+            Some("/tmp/stale-home"),
+            Some("wronguser"),
+            Some("wronglogname"),
+            Some("/bin/sh"),
+            None,
+            false,
+            |d| d == "/home/alice" || d == "/tmp/stale-home",
+        )
+        .unwrap();
+        assert_eq!(non_root_plan.cwd.as_deref(), Some("/home/alice"));
+        assert!(non_root_plan.env.contains(&("HOME", "/home/alice".to_string())));
+        assert!(non_root_plan.env.contains(&("USER", "alice".to_string())));
+        assert!(non_root_plan.env.contains(&("LOGNAME", "alice".to_string())));
+        assert!(non_root_plan.env.contains(&("SHELL", "/bin/zsh".to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_root_resolve_bound_user_handles_none_same_uid_and_different_uid_errors() {
+        let lookup = |name: &str| -> Result<UnixTargetUser, (&'static str, String)> {
+            match name {
+                "alice" => Ok(UnixTargetUser {
+                    username: "alice".to_string(),
+                    uid: 1001,
+                    gid: 1001,
+                    supplementary_gids: vec![1001],
+                    home_dir: "/home/alice".to_string(),
+                    login_shell: "/bin/bash".to_string(),
+                }),
+                "bob" => Ok(UnixTargetUser {
+                    username: "bob".to_string(),
+                    uid: 1002,
+                    gid: 1002,
+                    supplementary_gids: vec![1002],
+                    home_dir: "/home/bob".to_string(),
+                    login_shell: "/bin/zsh".to_string(),
+                }),
+                other => Err(("spawn_failed", format!("unknown user '{other}'"))),
+            }
+        };
+
+        // 1. None stays None (default user fallback).
+        assert_eq!(
+            resolve_bound_user_with_lookup(1001, false, None, lookup).unwrap(),
+            None
+        );
+        // 2. Explicit same identity runs normally without dropping privileges.
+        assert_eq!(
+            resolve_bound_user_with_lookup(1001, false, Some("alice"), lookup).unwrap(),
+            None
+        );
+        // 3. Explicit different user or "root" or missing user fails closed instead of running as service user.
+        for mismatched in ["bob", "root", "nobody_missing", ""] {
+            let err = resolve_bound_user_with_lookup(1001, false, Some(mismatched), lookup).unwrap_err();
+            assert_eq!(err.0, "spawn_failed", "expected spawn_failed for {mismatched:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_command_with_child_env_separates_root_wrapper_and_child_envs() {
+        let root_user = UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        let wrapper_env = trusted_unix_wrapper_env(&root_user);
+        let wrapper_path = wrapper_env.iter().find(|(k, _)| *k == "PATH").unwrap().1.as_str();
+        assert_eq!(wrapper_path, TRUSTED_UNIX_ROOT_PATH);
+        assert!(!wrapper_path.contains("/home/k"));
+
+        let child_env = vec![
+            ("HOME", "/home/k".to_string()),
+            ("USER", "k".to_string()),
+            ("PATH", "/home/k/.local/bin:/usr/bin:/bin".to_string()),
+        ];
+        let (env_bin, env_args) = wrap_command_with_child_env(
+            "/bin/bash",
+            &["-l".to_string(), "-c".to_string(), "echo hi".to_string()],
+            &child_env,
+            &[],
+            &["XDG_RUNTIME_DIR"],
+        );
+        assert!(Path::new(&env_bin).is_absolute() && env_bin.ends_with("/env"));
+        assert_eq!(
+            env_args,
+            vec![
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "HOME=/home/k",
+                "USER=k",
+                "PATH=/home/k/.local/bin:/usr/bin:/bin",
+                "/bin/bash",
+                "-l",
+                "-c",
+                "echo hi",
+            ]
+        );
     }
 
     #[test]
@@ -1791,11 +2330,31 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             None
         );
 
+        // Token session selection: matches bound user, avoids cross-user token mismatch.
+        assert_eq!(
+            select_windows_terminal_token_session(
+                Some("alice"),
+                Some(2),
+                &[(1, "alice", true), (2, "bob", true)],
+            ),
+            Some((1, "alice".to_string()))
+        );
+        assert_eq!(
+            select_windows_terminal_token_session(
+                Some("alice"),
+                Some(2),
+                &[(2, "bob", true)],
+            ),
+            None
+        );
+
         let token_env = vec![(
             "PATH".to_string(),
             r"%USERPROFILE%\AppData\Local\Programs\Python\Python312;C:\Tools".to_string(),
         )];
+        // 1. Impersonated terminal launch with matching user token: enables user PATH & tools.
         let plan = plan_windows_user_env(
+            true,
             true,
             Some("k"),
             Some(r"C:\Users\k"),
@@ -1826,15 +2385,45 @@ bob:x:1001:1001::/home/bob:/bin/zsh
         assert!(path.contains(r"C:\Windows\system32"));
         assert!(!path.to_ascii_lowercase().contains("systemprofile"));
 
-        // Headless fallback when user profile dir is missing still avoids crashing and sets HOME.
+        // 2. Staying SYSTEM (headless terminal fallback or exec_remote): retains profile/home/cwd,
+        //    but isolates PATH to trusted system directories ONLY (no user-writable dirs).
+        let sys_exec_plan = plan_windows_user_env(
+            true,
+            false,
+            Some("k"),
+            Some(r"C:\Users\k"),
+            &token_env,
+            Some(r"C:\Windows\system32\config\systemprofile"),
+            None,
+            Some(r"C:\Users\k\.cargo\bin;C:\Windows\system32;C:\Windows"),
+            None,
+            |_| true,
+        );
+        assert_eq!(sys_exec_plan.default_cwd.as_deref(), Some(r"C:\Users\k"));
+        assert!(sys_exec_plan
+            .env
+            .contains(&("HOME".to_string(), r"C:\Users\k".to_string())));
+        let sys_path = sys_exec_plan
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!sys_path.to_ascii_lowercase().contains(r"c:\users\"));
+        assert!(!sys_path.to_ascii_lowercase().contains(".local\\bin"));
+        assert!(!sys_path.to_ascii_lowercase().contains(".cargo\\bin"));
+        assert!(sys_path.contains(r"C:\Windows\system32"));
+
+        // 3. Headless fallback when user profile dir is missing still avoids crashing and sets HOME.
         let headless = plan_windows_user_env(
             true,
+            false,
             None,
             None,
             &[],
             Some(r"C:\Windows\system32\config\systemprofile"),
             None,
-            Some(r"C:\Windows\system32"),
+            Some(r"C:\Users\evil\.local\bin;C:\Windows\system32"),
             None,
             |_| false,
         );
@@ -1843,5 +2432,13 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             "HOME".to_string(),
             r"C:\Windows\system32\config\systemprofile".to_string()
         )));
+        let headless_path = headless
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!headless_path.to_ascii_lowercase().contains(r"c:\users\"));
+        assert!(headless_path.contains(r"C:\Windows\system32"));
     }
 }

@@ -1190,12 +1190,16 @@ impl MachineTerminalManager {
         };
 
         #[cfg(windows)]
-        let (cwd, win_default_env) = {
-            let win_ctx = crate::user_context::resolve_windows_user_context(
+        let (cwd, win_default_env, win_launch_token) = {
+            let win_ctx = crate::user_context::resolve_windows_terminal_launch_context(
                 self.bound_user.as_deref(),
                 cwd.as_deref(),
             );
-            (cwd.or(win_ctx.default_cwd), win_ctx.env)
+            (
+                cwd.or(win_ctx.env_plan.default_cwd),
+                win_ctx.env_plan.env,
+                win_ctx.launch_token,
+            )
         };
 
         let mut resolved_shell = match cmd.get("shell") {
@@ -1246,6 +1250,8 @@ impl MachineTerminalManager {
                     env: Vec::new(),
                     #[cfg(unix)]
                     target_user: resolved_target_user.clone(),
+                    #[cfg(windows)]
+                    windows_user_token: None,
                 })
             }
             _ => Err(("invalid_request", "invalid shell".to_string())),
@@ -1259,6 +1265,7 @@ impl MachineTerminalManager {
                 let mut merged = win_default_env;
                 merged.extend(custom_env);
                 spec.env = merged;
+                spec.windows_user_token = win_launch_token;
             }
             #[cfg(not(windows))]
             {
@@ -3277,6 +3284,8 @@ struct ShellSpec {
     env: Vec<(String, String)>,
     #[cfg(unix)]
     target_user: Option<UnixTargetUser>,
+    #[cfg(windows)]
+    windows_user_token: Option<crate::user_context::WindowsLaunchToken>,
 }
 
 #[cfg(unix)]
@@ -3460,12 +3469,16 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
             args: vec!["-NoLogo".to_string()],
             label: "powershell".to_string(),
             env: Vec::new(),
+            #[cfg(windows)]
+            windows_user_token: None,
         }),
         "cmd" => Ok(ShellSpec {
             executable: "cmd.exe".to_string(),
             args: Vec::new(),
             label: "cmd".to_string(),
             env: Vec::new(),
+            #[cfg(windows)]
+            windows_user_token: None,
         }),
         "bash" | "sh" | "zsh" => Err((
             "unsupported_shell",
@@ -3776,6 +3789,15 @@ mod platform_pty {
         resolved_target_cwd: Option<&str>,
         scope: Option<&crate::service::SystemdTransientScopeConfig>,
     ) -> (String, Vec<String>, bool) {
+        build_pty_command_spec_with_env(shell, resolved_target_cwd, scope, None)
+    }
+
+    pub(super) fn build_pty_command_spec_with_env(
+        shell: &ShellSpec,
+        resolved_target_cwd: Option<&str>,
+        scope: Option<&crate::service::SystemdTransientScopeConfig>,
+        runtime_plan: Option<&crate::user_context::UnixRuntimeEnvPlan>,
+    ) -> (String, Vec<String>, bool) {
         let mut extra_scope_args = Vec::new();
         let delegate_priv_drop = match (shell.target_user.as_ref(), scope) {
             (Some(user), Some(cfg)) if !cfg.is_user => {
@@ -3793,13 +3815,52 @@ mod platform_pty {
             }
             _ => false,
         };
+        let (inner_prog, inner_args) = match (delegate_priv_drop, runtime_plan) {
+            (true, Some(plan)) => crate::user_context::wrap_command_with_child_env(
+                &shell.executable,
+                &shell.args,
+                &plan.env,
+                &shell.env,
+                &plan.env_remove,
+            ),
+            _ => (shell.executable.clone(), shell.args.clone()),
+        };
         let (program, args) = crate::service::wrap_command_with_systemd_scope(
             scope,
-            &shell.executable,
-            &shell.args,
+            &inner_prog,
+            &inner_args,
             &extra_scope_args,
         );
         (program, args, delegate_priv_drop)
+    }
+
+    pub(super) fn apply_unix_pty_command_env(
+        cmd: &mut Command,
+        shell: &ShellSpec,
+        delegate_priv_drop: bool,
+        effective_user: &super::UnixCurrentUser,
+        runtime_plan: &crate::user_context::UnixRuntimeEnvPlan,
+    ) {
+        for key in &runtime_plan.env_remove {
+            cmd.env_remove(key);
+        }
+        if delegate_priv_drop {
+            for (k, v) in crate::user_context::trusted_unix_wrapper_env(effective_user) {
+                cmd.env(k, v);
+            }
+        } else {
+            for (k, v) in &runtime_plan.env {
+                cmd.env(k, v);
+            }
+            if let Some(ref user) = shell.target_user {
+                for (k, v) in super::build_target_user_env(user, &shell.executable) {
+                    cmd.env(k, v);
+                }
+            }
+            for (k, v) in &shell.env {
+                cmd.env(k, v);
+            }
+        }
     }
 
     pub fn spawn(
@@ -3885,8 +3946,12 @@ mod platform_pty {
         } else {
             None
         };
-        let (effective_prog, effective_args, delegate_priv_drop) =
-            build_pty_command_spec(shell, resolved_target_cwd.as_deref(), scope);
+        let (effective_prog, effective_args, delegate_priv_drop) = build_pty_command_spec_with_env(
+            shell,
+            resolved_target_cwd.as_deref(),
+            scope,
+            Some(&runtime_plan),
+        );
 
         let mut cmd = Command::new(&effective_prog);
         cmd.args(&effective_args);
@@ -3925,16 +3990,14 @@ mod platform_pty {
             .target_user
             .as_ref()
             .map(|user| (user.uid, user.gid));
-        for key in &runtime_plan.env_remove {
-            cmd.env_remove(key);
-        }
-        for (k, v) in &runtime_plan.env {
-            cmd.env(k, v);
-        }
+        apply_unix_pty_command_env(
+            &mut cmd,
+            shell,
+            delegate_priv_drop,
+            &effective_user,
+            &runtime_plan,
+        );
         let drop_privs = if let Some(ref user) = shell.target_user {
-            for (k, v) in super::build_target_user_env(user, &shell.executable) {
-                cmd.env(k, v);
-            }
             if delegate_priv_drop {
                 None
             } else {
@@ -3943,9 +4006,6 @@ mod platform_pty {
         } else {
             None
         };
-        for (k, v) in &shell.env {
-            cmd.env(k, v);
-        }
 
         let slave_fd_num = slave_fd.as_raw_fd();
         unsafe {
@@ -4626,7 +4686,7 @@ mod platform_pty {
             });
             let env_block = build_unicode_env_block(&shell.env);
 
-            let si = build_conpty_startup_info(attr_ptr);
+            let mut si = build_conpty_startup_info(attr_ptr);
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut spawned_pid: DWORD = 0;
 
@@ -4669,7 +4729,27 @@ mod platform_pty {
                     let _ = clear_inherited_ignore_ctrl_c_with(|handler, add| {
                         SetConsoleCtrlHandler(handler, add)
                     });
-                    if CreateProcessW(
+                    if let Some(ref launch_token) = shell.windows_user_token {
+                        match crate::remote_desktop::windows_session::create_process_as_user_raw(
+                            launch_token.as_raw(),
+                            ptr::null(),
+                            cmdline_w.as_mut_ptr(),
+                            0,
+                            conpty_creation_flags(),
+                            env_block.as_ptr() as *const c_void,
+                            cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                            (&mut si.startup_info as *mut STARTUPINFOW).cast::<c_void>(),
+                        ) {
+                            Err(err) => Err((
+                                "spawn_failed",
+                                format!("CreateProcessAsUserW failed: {err}"),
+                            )),
+                            Ok((h_process, h_thread, pid)) => {
+                                spawned_pid = pid;
+                                Ok((h_process, h_thread))
+                            }
+                        }
+                    } else if CreateProcessW(
                         ptr::null(),
                         cmdline_w.as_mut_ptr(),
                         ptr::null(),
@@ -6297,15 +6377,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bound_user_privilege_drop_gate_and_shell_resolution_work() {
-        // Legacy None and explicit "root" keep root behavior; non-root processes never drop.
-        assert_eq!(
-            resolve_bound_user_for_spawn_with(false, Some("ai")).unwrap(),
-            None
-        );
-        assert_eq!(
-            resolve_bound_user_for_spawn_with(false, Some("")).unwrap(),
-            None
-        );
+        let current = current_unix_user_info();
+        assert_eq!(resolve_bound_user_for_spawn_with(false, None).unwrap(), None);
+        if !current.username.is_empty() && current.uid != 0 {
+            assert_eq!(
+                resolve_bound_user_for_spawn_with(false, Some(&current.username)).unwrap(),
+                None
+            );
+        }
+        if unsafe { libc::geteuid() } != 0 {
+            for mismatched in ["", "   ", "root", "imcodes_nonexistent_bound_user_999999"] {
+                let err = resolve_bound_user_for_spawn_with(false, Some(mismatched)).unwrap_err();
+                assert_eq!(err.0, "spawn_failed", "expected spawn_failed for {mismatched:?}");
+            }
+        }
         assert_eq!(resolve_bound_user_for_spawn_with(true, None).unwrap(), None);
         assert_eq!(
             resolve_bound_user_for_spawn_with(true, Some("root")).unwrap(),
@@ -6461,72 +6546,97 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn resolve_bound_user_for_spawn_with_non_root_keeps_default_target_and_pty_host_unaffected() {
-        let mgr = MachineTerminalManager::with_bound_user(Some(
-            "imcodes_nonexistent_bound_user_999999".to_string(),
-        ));
-        assert_eq!(
-            mgr.bound_user.as_deref(),
-            Some("imcodes_nonexistent_bound_user_999999")
-        );
         let host = MachineTerminalManager::for_pty_host(8);
         assert_eq!(host.bound_user, None);
 
-        // When running as non-root in tests, opening with bound_user does not attempt getpwnam/setuid.
+        // When running as non-root: matching bound_user succeeds as same uid; nonexistent fails closed.
         if unsafe { libc::geteuid() } != 0 {
+            let current = current_unix_user_info();
+            let same_mgr = MachineTerminalManager::with_bound_user(Some(current.username.clone()));
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (_auth_tx, auth_rx) = watch::channel(true);
-            mgr.open_with_spawner(
-                json!({
-                    "type": "machine.terminal.open",
-                    "terminalId": "non-root-bound",
-                    "cols": 80,
-                    "rows": 24,
-                    "shell": "sh",
-                }),
-                tx,
-                auth_rx,
-                Box::new(|spec, _, _, _| {
-                    assert_eq!(spec.target_user, None);
-                    let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
-                    drop(r_tx);
-                    struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
-                    impl std::io::Read for ImmediateReader {
-                        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                            match self.0.blocking_recv() {
-                                Some(_) => Ok(0),
-                                None => Ok(0),
+            same_mgr
+                .open_with_spawner(
+                    json!({
+                        "type": "machine.terminal.open",
+                        "terminalId": "non-root-same-bound",
+                        "cols": 80,
+                        "rows": 24,
+                        "shell": "sh",
+                    }),
+                    tx.clone(),
+                    auth_rx.clone(),
+                    Box::new(|spec, _, _, _| {
+                        assert_eq!(spec.target_user, None);
+                        let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
+                        drop(r_tx);
+                        struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
+                        impl std::io::Read for ImmediateReader {
+                            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                                match self.0.blocking_recv() {
+                                    Some(_) => Ok(0),
+                                    None => Ok(0),
+                                }
                             }
                         }
-                    }
-                    struct ImmediateWaiter;
-                    impl ChildWaiter for ImmediateWaiter {
-                        fn wait(&mut self) -> ExitStatusInfo {
-                            ExitStatusInfo {
-                                exit_code: Some(0),
-                                signal: None,
+                        struct ImmediateWaiter;
+                        impl ChildWaiter for ImmediateWaiter {
+                            fn wait(&mut self) -> ExitStatusInfo {
+                                ExitStatusInfo {
+                                    exit_code: Some(0),
+                                    signal: None,
+                                }
                             }
                         }
-                    }
-                    struct NoopKiller;
-                    impl ChildKiller for NoopKiller {
-                        fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
-                    }
-                    Ok(SpawnedPty {
-                        pid: None,
-                        reader: Some(Box::new(ImmediateReader(r_rx))),
-                        writer: Some(Box::new(std::io::sink())),
-                        waiter: Some(Box::new(ImmediateWaiter)),
-                        killer: Some(Box::new(NoopKiller)),
-                        resizer: Arc::new(PtyResizer::noop()),
-                    })
-                }),
-            )
-            .await;
+                        struct NoopKiller;
+                        impl ChildKiller for NoopKiller {
+                            fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
+                        }
+                        Ok(SpawnedPty {
+                            pid: None,
+                            reader: Some(Box::new(ImmediateReader(r_rx))),
+                            writer: Some(Box::new(std::io::sink())),
+                            waiter: Some(Box::new(ImmediateWaiter)),
+                            killer: Some(Box::new(NoopKiller)),
+                            resizer: Arc::new(PtyResizer::noop()),
+                        })
+                    }),
+                )
+                .await;
             let opened = recv_until(&mut rx, |m| {
-                m["type"] == "machine.terminal.opened" && m["terminalId"] == "non-root-bound"
+                m["type"] == "machine.terminal.opened" && m["terminalId"] == "non-root-same-bound"
             })
             .await;
             assert_eq!(opened["type"], "machine.terminal.opened");
+
+            let bad_mgr = MachineTerminalManager::with_bound_user(Some(
+                "imcodes_nonexistent_bound_user_999999".to_string(),
+            ));
+            let spawner_called = Arc::new(AtomicBool::new(false));
+            let spawner_called_ref = Arc::clone(&spawner_called);
+            bad_mgr
+                .open_with_spawner(
+                    json!({
+                        "type": "machine.terminal.open",
+                        "terminalId": "non-root-bad-bound",
+                        "cols": 80,
+                        "rows": 24,
+                        "shell": "sh",
+                    }),
+                    tx,
+                    auth_rx,
+                    Box::new(move |_, _, _, _| {
+                        spawner_called_ref.store(true, Ordering::SeqCst);
+                        Err(("spawn_failed", "must not spawn".to_string()))
+                    }),
+                )
+                .await;
+            let err = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.error" && m["terminalId"] == "non-root-bad-bound"
+            })
+            .await;
+            assert_eq!(err["code"], "spawn_failed");
+            assert!(!spawner_called.load(Ordering::SeqCst));
         }
     }
 
@@ -7858,7 +7968,7 @@ mod tests {
         assert_eq!(
             platform_pty::build_pty_command_spec(&plain_shell, None, Some(&user_scope)),
             (
-                "systemd-run".to_string(),
+                crate::service::trusted_systemd_run_path().to_string(),
                 vec![
                     "--user".to_string(),
                     "--scope".to_string(),
@@ -7882,13 +7992,13 @@ mod tests {
             login_shell: "/bin/sh".to_string(),
         };
         let target_shell = ShellSpec {
-            target_user: Some(target_user),
+            target_user: Some(target_user.clone()),
             ..plain_shell.clone()
         };
         assert_eq!(
             platform_pty::build_pty_command_spec(&target_shell, Some("/home/op"), Some(&sys_scope)),
             (
-                "systemd-run".to_string(),
+                crate::service::trusted_systemd_run_path().to_string(),
                 vec![
                     "--scope".to_string(),
                     "--quiet".to_string(),
@@ -7904,6 +8014,71 @@ mod tests {
                 true,
             )
         );
+
+        // Two-stage separation when runtime_plan is provided for delegated priv-drop:
+        // parent systemd-run receives trusted root PATH/HOME; child payload receives user env via env.
+        let eff_root = UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        let target_plan = crate::user_context::UnixRuntimeEnvPlan {
+            env: vec![
+                ("HOME", "/home/op".to_string()),
+                ("USER", "op".to_string()),
+                ("LOGNAME", "op".to_string()),
+                ("SHELL", "/bin/sh".to_string()),
+                (
+                    "PATH",
+                    "/home/op/.local/bin:/usr/local/bin:/usr/bin:/bin".to_string(),
+                ),
+            ],
+            env_remove: vec!["XDG_RUNTIME_DIR"],
+            cwd: Some("/home/op".to_string()),
+        };
+        let (delegated_prog, delegated_args, is_delegated) =
+            platform_pty::build_pty_command_spec_with_env(
+                &target_shell,
+                Some("/home/op"),
+                Some(&sys_scope),
+                Some(&target_plan),
+            );
+        assert!(is_delegated);
+        assert_eq!(
+            delegated_prog,
+            crate::service::trusted_systemd_run_path().to_string()
+        );
+        assert!(delegated_args.contains(&crate::user_context::trusted_unix_env_bin().to_string()));
+        assert!(delegated_args.iter().any(|a| a == "HOME=/home/op"));
+        assert!(delegated_args
+            .iter()
+            .any(|a| a == "PATH=/home/op/.local/bin:/usr/local/bin:/usr/bin:/bin"));
+        let mut pty_cmd = std::process::Command::new(&delegated_prog);
+        pty_cmd.args(&delegated_args);
+        platform_pty::apply_unix_pty_command_env(
+            &mut pty_cmd,
+            &target_shell,
+            true,
+            &eff_root,
+            &target_plan,
+        );
+        let pty_envs: std::collections::HashMap<String, Option<String>> = pty_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pty_envs.get("PATH").and_then(|v| v.as_deref()),
+            Some(crate::user_context::TRUSTED_UNIX_ROOT_PATH)
+        );
+        assert_eq!(pty_envs.get("HOME").and_then(|v| v.as_deref()), Some("/root"));
+        assert_eq!(pty_envs.get("XDG_RUNTIME_DIR"), Some(&None));
 
         #[cfg(target_os = "linux")]
         {
