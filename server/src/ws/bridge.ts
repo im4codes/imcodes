@@ -2481,6 +2481,16 @@ export class WsBridge {
   private daemonNodeRole: NodeRole = NODE_ROLE.FULL;
   /** DB-authoritative claim state ('unclaimed' nodes are strictly restricted until QR-claimed). */
   private daemonClaimState: ServerClaimState = SERVER_CLAIM_STATE.CLAIMED;
+  /** Generation-bound claim transition received while an auth handshake was still in flight. */
+  private pendingClaimTransition: {
+    generation: number;
+    userId: string;
+    teamId?: string | null;
+    nodeId?: string;
+    serverName?: string;
+  } | null = null;
+  /** Generation that has already sent `daemon.claim_updated` over the live WS. */
+  private claimUpdatedSentGeneration: number | null = null;
   private authenticated = false;
   private daemonAuthenticatedAt = 0;
   private rebalanceClosedWs = new WeakSet<WebSocket>();
@@ -2493,9 +2503,26 @@ export class WsBridge {
     this.cliControlRuntimeStatus = status;
   }
 
+  private dispatchPostClaimFeatures(db: Database, ws: WebSocket, generation: number): void {
+    if (this.daemonWs !== ws || this.daemonGeneration !== generation || !this.authenticated) return;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      this.remoteDesktopNodeContextCache = null;
+      void this.sendRemoteDesktopNodeContext(db, ws, generation);
+    } else {
+      void this.sendCapabilitySnapshot(db, ws, generation).catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Post-claim capability snapshot failed');
+      });
+      this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
+      this.broadcastToBrowsers(JSON.stringify({ type: MSG_DAEMON_ONLINE }));
+      void globalTaskHub.notifyServerState(db, this.serverId, true).catch(() => {});
+    }
+  }
+
   /**
    * Transition a live connected anonymous node from `unclaimed` -> `claimed`
    * without dropping its active WebSocket or remote-desktop routes.
+   * Coordinates by `daemonGeneration` so concurrent in-flight auth handshakes
+   * cannot overwrite the transition with stale DB snapshots.
    */
   applyClaimTransition(input: {
     userId: string;
@@ -2503,6 +2530,8 @@ export class WsBridge {
     nodeId?: string;
     serverName?: string;
   }): boolean {
+    const ws = this.daemonWs;
+    const generation = this.daemonGeneration;
     const prevClaimState = this.daemonClaimState;
     this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
     this.daemonOwnerUserId = input.userId;
@@ -2510,10 +2539,21 @@ export class WsBridge {
       this.serverName = input.serverName.trim();
     }
     this.remoteDesktopNodeContextCache = null;
-    const ws = this.daemonWs;
-    const generation = this.daemonGeneration;
-    if (!this.authenticated || !ws || ws.readyState !== WebSocket.OPEN) {
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.pendingClaimTransition = null;
       return false;
+    }
+    // Handshake still in progress (`!authenticated` or `authPromise` active):
+    // queue for this exact generation so auth completion merges it cleanly and
+    // sends `daemon.claim_updated` before releasing `authPromise`.
+    if (!this.authenticated || this.authPromise) {
+      this.pendingClaimTransition = { generation, ...input };
+      return false;
+    }
+    this.pendingClaimTransition = null;
+    if (this.claimUpdatedSentGeneration === generation) {
+      return true;
     }
     try {
       ws.send(JSON.stringify({
@@ -2525,20 +2565,12 @@ export class WsBridge {
         ...(input.nodeId ? { nodeId: input.nodeId } : {}),
         ...(this.serverName ? { serverName: this.serverName } : {}),
       }));
+      this.claimUpdatedSentGeneration = generation;
     } catch {
       return false;
     }
     if (prevClaimState === SERVER_CLAIM_STATE.UNCLAIMED && this.db) {
-      const db = this.db;
-      if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-        void this.sendRemoteDesktopNodeContext(db, ws, generation);
-      } else {
-        void this.sendCapabilitySnapshot(db, ws, generation).catch((err) => {
-          logger.warn({ err, serverId: this.serverId }, 'Post-claim capability snapshot failed');
-        });
-        this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
-        void globalTaskHub.notifyServerState(db, this.serverId, true).catch(() => {});
-      }
+      this.dispatchPostClaimFeatures(this.db, ws, generation);
     }
     return true;
   }
@@ -7105,6 +7137,8 @@ export class WsBridge {
     // pre-upgrade capability snapshot even though the new daemon is healthy.
     this.daemonP2pWorkflowCapabilities = null;
     this.pendingPreAuthDaemonHello = null;
+    this.pendingClaimTransition = null;
+    this.claimUpdatedSentGeneration = null;
     this.remoteDesktopAuthorityReadyGeneration = null;
     this.localPasswordGenerationQueue = null;
     this.directFileTransferRouter.setDaemonGeneration(connectionGeneration);
@@ -7529,8 +7563,13 @@ export class WsBridge {
         // node_role is authoritative from the DB; any client-declared `nodeRole`
         // in the auth frame is IGNORED (10.2). A controlled node's WS is only a
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
+        const pendingClaimForGen = this.pendingClaimTransition?.generation === connectionGeneration
+          ? this.pendingClaimTransition
+          : null;
         this.daemonNodeRole = resolvedRole;
-        this.daemonClaimState = isUnclaimedAnonymous ? SERVER_CLAIM_STATE.UNCLAIMED : SERVER_CLAIM_STATE.CLAIMED;
+        this.daemonClaimState = pendingClaimForGen
+          ? SERVER_CLAIM_STATE.CLAIMED
+          : (isUnclaimedAnonymous ? SERVER_CLAIM_STATE.UNCLAIMED : SERVER_CLAIM_STATE.CLAIMED);
         this.daemonControlledAbiProfile = resolvedControlledAbiProfile;
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           this.closeAllTcpTunnels(1008, 'controlled_node_denied');
@@ -7542,9 +7581,14 @@ export class WsBridge {
             this.browserSockets.delete(bs);
           }
         }
-        this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
+        this.daemonOwnerUserId = pendingClaimForGen
+          ? pendingClaimForGen.userId
+          : (typeof server.user_id === 'string' ? server.user_id : null);
         this.lastUserIdentityPublishAttemptPushed = 0;
-        this.serverName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
+        const baseServerName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
+        this.serverName = pendingClaimForGen?.serverName?.trim()
+          ? pendingClaimForGen.serverName.trim()
+          : baseServerName;
         const normalizedServerOs = normalizeControlledNodeOsAlias(server.os);
         this.daemonControlledOs = this.daemonNodeRole === NODE_ROLE.CONTROLLED
           && normalizedServerOs
@@ -8133,6 +8177,68 @@ export class WsBridge {
           }
         }
         this.startAckHousekeepingIfNeeded();
+
+        // Reconcile any claim transition that arrived or committed while this
+        // handshake was awaiting DB / reconcile / postAuth steps.
+        if (
+          this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED
+          && this.pendingClaimTransition?.generation !== connectionGeneration
+        ) {
+          const latestClaimRow = await db.queryOne<{
+            user_id?: string | null;
+            team_id?: string | null;
+            name?: string | null;
+            node_id?: string | null;
+            claim_state?: string | null;
+          }>(
+            'SELECT user_id, team_id, name, node_id, claim_state FROM servers WHERE id = $1 LIMIT 1',
+            [this.serverId],
+          ).catch(() => null);
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+          if (
+            latestClaimRow
+            && latestClaimRow.claim_state === SERVER_CLAIM_STATE.CLAIMED
+            && typeof latestClaimRow.user_id === 'string'
+            && latestClaimRow.user_id.trim().length > 0
+            && latestClaimRow.user_id !== ANONYMOUS_USER_ID
+          ) {
+            this.pendingClaimTransition = {
+              generation: connectionGeneration,
+              userId: latestClaimRow.user_id,
+              teamId: latestClaimRow.team_id ?? null,
+              ...(typeof latestClaimRow.node_id === 'string' ? { nodeId: latestClaimRow.node_id } : {}),
+              ...(typeof latestClaimRow.name === 'string' && latestClaimRow.name.trim() ? { serverName: latestClaimRow.name.trim() } : {}),
+            };
+          }
+        }
+        if (this.pendingClaimTransition?.generation === connectionGeneration) {
+          const pendingClaim = this.pendingClaimTransition;
+          this.pendingClaimTransition = null;
+          this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
+          this.daemonOwnerUserId = pendingClaim.userId;
+          if (typeof pendingClaim.serverName === 'string' && pendingClaim.serverName.trim()) {
+            this.serverName = pendingClaim.serverName.trim();
+          }
+          this.remoteDesktopNodeContextCache = null;
+          if (this.claimUpdatedSentGeneration !== connectionGeneration && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({
+                type: QR_AUTH_MSG.CLAIMED,
+                claimState: SERVER_CLAIM_STATE.CLAIMED,
+                serverId: this.serverId,
+                userId: pendingClaim.userId,
+                teamId: pendingClaim.teamId ?? null,
+                ...(pendingClaim.nodeId ? { nodeId: pendingClaim.nodeId } : {}),
+                ...(this.serverName ? { serverName: this.serverName } : {}),
+              }));
+              this.claimUpdatedSentGeneration = connectionGeneration;
+            } catch { /* ignore */ }
+          }
+          this.dispatchPostClaimFeatures(db, ws, connectionGeneration);
+        }
 
         // Audit fix (78-server reconnect-storm) — release waiters now
         // that auth + replay are complete. Concurrent message handlers
@@ -8811,6 +8917,8 @@ export class WsBridge {
         this.controlledNodeTransitionAuthGenToken = null;
         this.daemonOwnerUserId = null;
         this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
+        this.pendingClaimTransition = null;
+        this.claimUpdatedSentGeneration = null;
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
         this.activeCapabilityOperations.clear();
@@ -17003,6 +17111,8 @@ export class WsBridge {
       this.daemonControlledNodeId = null;
       this.daemonOwnerUserId = null;
       this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
+      this.pendingClaimTransition = null;
+      this.claimUpdatedSentGeneration = null;
       this.controlledNodeArtifactAvailable = true;
       this.controlledNodeArtifactUnavailableReason = null;
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);

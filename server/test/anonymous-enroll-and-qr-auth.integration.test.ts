@@ -60,7 +60,17 @@ import { adminRoutes } from '../src/routes/admin.js';
 import { serverRoutes } from '../src/routes/server.js';
 import { machinesRoutes } from '../src/routes/machines.js';
 import { remoteDesktopGuestAccessRoutes } from '../src/routes/remote-desktop-guest-access.js';
-import { cleanupExpiredAnonymousServers } from '../src/services/anonymous-enroll.js';
+import {
+  cleanupExpiredAnonymousServers,
+  enrollAnonymousNode,
+} from '../src/services/anonymous-enroll.js';
+import {
+  confirmQrAuthSession,
+  createQrAuthSession,
+  exchangeQrAuthSession,
+  inspectQrAuthSession,
+  pollQrAuthSession,
+} from '../src/services/qr-auth.js';
 import {
   redeemBootstrapForRoute,
 } from '../src/services/remote-desktop-guest-bootstrap.js';
@@ -787,5 +797,211 @@ describe('Anonymous self-enrollment & QR auth PG integration', () => {
     expect(await getServerById(db, sOnline.serverId)).not.toBeNull();
     expect(await getServerById(db, sClaimed.serverId)).not.toBeNull();
     expect(ANONYMOUS_ENROLL_GLOBAL_ACTIVE_CAP).toBeGreaterThan(0);
+  });
+
+  it('enforces per-IP and global anonymous quotas atomically under two concurrent connections', async () => {
+    const db2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    try {
+      const dummyEnv = {} as Env;
+      const raceIp = '198.51.100.77';
+
+      // Fill 4 of 5 hourly IP slots
+      for (let i = 0; i < ANONYMOUS_ENROLL_PER_IP_HOURLY - 1; i += 1) {
+        const seeded = await enrollAnonymousNode(db, dummyEnv, {
+          os: 'linux',
+          arch: 'x64',
+          nodeRole: NODE_ROLE.CONTROLLED,
+          clientIp: raceIp,
+          serverUrl: 'https://app.im.codes',
+          skipMemoryRateLimit: true,
+        });
+        expect(seeded.ok).toBe(true);
+      }
+
+      // Two concurrent requests on separate PG connections race for the 5th (final) hourly slot
+      const [rA, rB] = await Promise.all([
+        enrollAnonymousNode(db, dummyEnv, {
+          os: 'linux',
+          arch: 'x64',
+          nodeRole: NODE_ROLE.CONTROLLED,
+          clientIp: raceIp,
+          serverUrl: 'https://app.im.codes',
+          skipMemoryRateLimit: true,
+        }),
+        enrollAnonymousNode(db2, dummyEnv, {
+          os: 'linux',
+          arch: 'x64',
+          nodeRole: NODE_ROLE.CONTROLLED,
+          clientIp: raceIp,
+          serverUrl: 'https://app.im.codes',
+          skipMemoryRateLimit: true,
+        }),
+      ]);
+      expect([rA.ok, rB.ok].filter(Boolean)).toHaveLength(1);
+      const deniedIp = rA.ok ? rB : rA;
+      expect(deniedIp).toMatchObject({ ok: false, status: 429, error: 'rate_limited' });
+
+      const countIp = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM servers WHERE claim_state = 'unclaimed'`,
+      );
+      expect(countIp?.cnt).toBe(ANONYMOUS_ENROLL_PER_IP_HOURLY);
+
+      // Now 5 unclaimed nodes exist globally; race two different IPs against globalActiveCap = 6 (1 slot left)
+      const [gA, gB] = await Promise.all([
+        enrollAnonymousNode(db, dummyEnv, {
+          os: 'linux',
+          arch: 'x64',
+          nodeRole: NODE_ROLE.FULL,
+          clientIp: '198.51.100.201',
+          serverUrl: 'https://app.im.codes',
+          skipMemoryRateLimit: true,
+          quotaOverrides: { globalActiveCap: ANONYMOUS_ENROLL_PER_IP_HOURLY + 1 },
+        }),
+        enrollAnonymousNode(db2, dummyEnv, {
+          os: 'linux',
+          arch: 'x64',
+          nodeRole: NODE_ROLE.FULL,
+          clientIp: '198.51.100.202',
+          serverUrl: 'https://app.im.codes',
+          skipMemoryRateLimit: true,
+          quotaOverrides: { globalActiveCap: ANONYMOUS_ENROLL_PER_IP_HOURLY + 1 },
+        }),
+      ]);
+      expect([gA.ok, gB.ok].filter(Boolean)).toHaveLength(1);
+      const deniedGlobal = gA.ok ? gB : gA;
+      expect(deniedGlobal).toMatchObject({ ok: false, status: 503, error: 'anonymous_capacity_exceeded' });
+
+      const countGlobal = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM servers WHERE claim_state = 'unclaimed'`,
+      );
+      expect(countGlobal?.cnt).toBe(ANONYMOUS_ENROLL_PER_IP_HOURLY + 1);
+    } finally {
+      await db2.close();
+    }
+  });
+
+  it('rejects login_and_claim across all QR boundaries for controlled nodes while permitting full & standalone desktop login', async () => {
+    const app = makeApp();
+    const userId = `u_${randomUUID()}`;
+    await createUser(db, userId);
+    const userCookie = await createAccountSessionCookie(userId);
+
+    // 1. Controlled node cannot create login_and_claim via HTTP
+    const ctrlEnroll = await app.request('/api/enroll/anonymous', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-ip': '203.0.113.55' },
+      body: JSON.stringify({ os: 'win', arch: 'x64', nodeRole: NODE_ROLE.CONTROLLED }),
+    }).then((r) => r.json() as Promise<{ serverId: string; token: string }>);
+
+    const ctrlLoginCreate = await app.request('/api/qr-auth/create', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ctrlEnroll.token}`,
+        [SERVER_ID_HEADER]: ctrlEnroll.serverId,
+      },
+      body: JSON.stringify({ mode: QR_AUTH_MODE.LOGIN_AND_CLAIM }),
+    });
+    expect(ctrlLoginCreate.status).toBe(403);
+    expect(await ctrlLoginCreate.json()).toEqual({ error: 'controlled_node_claim_only' });
+
+    // 2. Service-level defense-in-depth: even if a QR row targets a controlled node with login_and_claim,
+    // inspect, confirm, poll, and exchange all refuse login token issuance.
+    const forcedSession = await createQrAuthSession(db, {
+      mode: QR_AUTH_MODE.LOGIN_AND_CLAIM,
+      targetServerId: ctrlEnroll.serverId,
+      expectedClaimState: SERVER_CLAIM_STATE.UNCLAIMED,
+      origin: 'http://localhost',
+      ip: '127.0.0.1',
+    });
+    const inspectForced = await inspectQrAuthSession(db, {
+      sessionId: forcedSession.sessionId,
+      qrSecret: forcedSession.qrSecret,
+      userId,
+    });
+    expect(inspectForced).toEqual({ ok: false, status: 403, error: 'controlled_node_claim_only' });
+
+    const confirmForced = await confirmQrAuthSession(db, {
+      sessionId: forcedSession.sessionId,
+      qrSecret: forcedSession.qrSecret,
+      userId,
+      ip: '127.0.0.1',
+    });
+    expect(confirmForced).toEqual({ ok: false, status: 403, error: 'controlled_node_claim_only' });
+
+    // Even a manually confirmed row cannot mint loginExchangeCode on poll or API key on exchange
+    await db.execute(
+      `UPDATE qr_auth_sessions SET status = 'confirmed', claimed_by_user_id = $2, confirmed_at = $3 WHERE id = $1`,
+      [forcedSession.sessionId, userId, Date.now()],
+    );
+    const pollForced = await pollQrAuthSession(db, {
+      sessionId: forcedSession.sessionId,
+      pollSecret: forcedSession.pollSecret,
+    });
+    expect(pollForced).toMatchObject({ ok: true, status: QR_AUTH_STATUS.CONFIRMED });
+    if (pollForced.ok && pollForced.status === QR_AUTH_STATUS.CONFIRMED) {
+      expect(pollForced.loginExchangeCode).toBeUndefined();
+    }
+
+    const fakeCode = 'AbCdEfGhIjKlMnOpQrStUvWxYz012345';
+    await db.execute(
+      `UPDATE qr_auth_sessions SET status = 'consumed', consumed_at = $2, login_exchange_hash = $3 WHERE id = $1`,
+      [forcedSession.sessionId, Date.now(), sha256Hex(fakeCode)],
+    );
+    const exchangeForced = await exchangeQrAuthSession(db, {
+      sessionId: forcedSession.sessionId,
+      pollSecret: forcedSession.pollSecret,
+      loginExchangeCode: fakeCode,
+      ip: '127.0.0.1',
+    });
+    expect(exchangeForced).toEqual({ ok: false, status: 403, error: 'controlled_node_claim_only' });
+
+    // 3. Standalone desktop UI (`targetServerId = null`) cleanly completes login_and_claim
+    const standaloneCreate = await app.request('/api/qr-auth/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-ip': '203.0.113.56' },
+      body: JSON.stringify({ mode: QR_AUTH_MODE.LOGIN_AND_CLAIM }),
+    });
+    expect(standaloneCreate.status).toBe(201);
+    const standalone = await standaloneCreate.json() as { sessionId: string; pollSecret: string; qrUrl: string };
+    const sParsed = parseQrAuthPayload(standalone.qrUrl)!;
+
+    const standaloneInspect = await app.request(
+      `/api/qr-auth/inspect?s=${encodeURIComponent(sParsed.sessionId)}&t=${encodeURIComponent(sParsed.qrSecret)}`,
+      { headers: { cookie: userCookie } },
+    );
+    expect(standaloneInspect.status).toBe(200);
+    expect((await standaloneInspect.json() as { device: unknown }).device).toBeNull();
+
+    const standaloneConfirm = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: userCookie },
+      body: JSON.stringify({ sessionId: sParsed.sessionId, qrSecret: sParsed.qrSecret }),
+    });
+    expect(standaloneConfirm.status).toBe(200);
+
+    const standalonePoll = await app.request('/api/qr-auth/poll', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: standalone.sessionId, pollSecret: standalone.pollSecret }),
+    });
+    expect(standalonePoll.status).toBe(200);
+    const sPollBody = await standalonePoll.json() as { status: string; loginExchangeCode: string };
+    expect(sPollBody.status).toBe(QR_AUTH_STATUS.CONFIRMED);
+
+    const standaloneExchange = await app.request('/api/qr-auth/exchange', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: standalone.sessionId,
+        pollSecret: standalone.pollSecret,
+        loginExchangeCode: sPollBody.loginExchangeCode,
+      }),
+    });
+    expect(standaloneExchange.status).toBe(200);
+    const sExchanged = await standaloneExchange.json() as { apiKey: string; serverId: string | null; userId: string };
+    expect(sExchanged.userId).toBe(userId);
+    expect(sExchanged.serverId).toBeNull();
+    expect(sExchanged.apiKey.startsWith('deck_')).toBe(true);
   });
 });

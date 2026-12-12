@@ -208,6 +208,9 @@ export async function inspectQrAuthSession(
     if (!server || server.revoked_at != null) {
       return { ok: false, status: 404, error: 'target_device_not_found' };
     }
+    if (server.node_role === NODE_ROLE.CONTROLLED && row.mode !== QR_AUTH_MODE.CLAIM_ONLY) {
+      return { ok: false, status: 403, error: 'controlled_node_claim_only' };
+    }
     const claimState = server.claim_state === SERVER_CLAIM_STATE.UNCLAIMED
       ? SERVER_CLAIM_STATE.UNCLAIMED
       : SERVER_CLAIM_STATE.CLAIMED;
@@ -369,11 +372,12 @@ export async function confirmQrAuthSession(
           team_id: string | null;
           name: string;
           display_name: string | null;
+          node_role: string | null;
           node_id: string | null;
           claim_state: string | null;
           revoked_at: number | null;
         }>(
-          `SELECT id, user_id, team_id, name, display_name, node_id, claim_state, revoked_at
+          `SELECT id, user_id, team_id, name, display_name, node_role, node_id, claim_state, revoked_at
              FROM servers
             WHERE id = $1
             FOR UPDATE`,
@@ -381,6 +385,9 @@ export async function confirmQrAuthSession(
         );
         if (!server || server.revoked_at != null) {
           throw new QrConfirmAbortError(404, 'target_device_not_found');
+        }
+        if (server.node_role === NODE_ROLE.CONTROLLED && qrRow.mode !== QR_AUTH_MODE.CLAIM_ONLY) {
+          throw new QrConfirmAbortError(403, 'controlled_node_claim_only');
         }
 
         const isUnclaimed = server.claim_state === SERVER_CLAIM_STATE.UNCLAIMED;
@@ -583,7 +590,20 @@ export async function pollQrAuthSession(
       return { ok: false, status: 404, error: 'invalid_qr_session' };
     }
 
-    const rawExchangeCode = row.mode === QR_AUTH_MODE.LOGIN_AND_CLAIM
+    let nodeId: string | null = null;
+    let targetNodeRole: string | null = null;
+    if (row.target_server_id) {
+      const server = await tx.queryOne<{ node_id: string | null; node_role: string | null }>(
+        'SELECT node_id, node_role FROM servers WHERE id = $1',
+        [row.target_server_id],
+      );
+      targetNodeRole = server?.node_role ?? null;
+      nodeId = await resolvePublicNodeIdForServer(tx, row.target_server_id, server?.node_id ?? null);
+    }
+
+    const canIssueExchange = row.mode === QR_AUTH_MODE.LOGIN_AND_CLAIM
+      && targetNodeRole !== NODE_ROLE.CONTROLLED;
+    const rawExchangeCode = canIssueExchange
       ? randomBytes(32).toString('base64url')
       : null;
     const exchangeHash = rawExchangeCode ? sha256Hex(rawExchangeCode) : null;
@@ -598,15 +618,6 @@ export async function pollQrAuthSession(
     );
     if (updated.changes !== 1) {
       return { ok: true, status: QR_AUTH_STATUS.CONSUMED };
-    }
-
-    let nodeId: string | null = null;
-    if (row.target_server_id) {
-      const server = await tx.queryOne<{ node_id: string | null }>(
-        'SELECT node_id FROM servers WHERE id = $1',
-        [row.target_server_id],
-      );
-      nodeId = await resolvePublicNodeIdForServer(tx, row.target_server_id, server?.node_id ?? null);
     }
 
     return {
@@ -661,6 +672,15 @@ export async function exchangeQrAuthSession(
     }
     if (row.mode !== QR_AUTH_MODE.LOGIN_AND_CLAIM || !row.claimed_by_user_id) {
       return { ok: false as const, status: 400 as const, error: 'login_exchange_unsupported' };
+    }
+    if (row.target_server_id) {
+      const targetServer = await tx.queryOne<{ node_role: string | null }>(
+        'SELECT node_role FROM servers WHERE id = $1 FOR KEY SHARE',
+        [row.target_server_id],
+      );
+      if (targetServer?.node_role === NODE_ROLE.CONTROLLED) {
+        return { ok: false as const, status: 403 as const, error: 'controlled_node_claim_only' };
+      }
     }
     if (row.exchanged_at != null || row.status !== QR_AUTH_STATUS.CONSUMED || !row.login_exchange_hash) {
       return { ok: false as const, status: 409 as const, error: 'exchange_already_used' };

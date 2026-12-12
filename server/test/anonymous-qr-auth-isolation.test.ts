@@ -294,4 +294,185 @@ describe('Shared QR payload helpers & WsBridge unclaimed isolation', () => {
     bridge.handleBrowserConnection(postClaimBrowser as never, 'claimed-owner-user', db);
     expect(postClaimBrowser.closed).toBe(false);
   });
+
+  it('reconciles mid-handshake claim transitions deterministically without stale unclaimed snapshot overwrite', async () => {
+    const token = 'mid-handshake-secret';
+    const tokenHash = sha256Hex(token);
+    const serverId = `srv-handshake-race-${Math.random().toString(36).slice(2)}`;
+    createdServers.push(serverId);
+
+    // Gate the initial auth DB snapshot so applyClaimTransition lands BEFORE auth resumes
+    let releaseAuthSnapshot!: () => void;
+    const authSnapshotGate = new Promise<void>((resolve) => {
+      releaseAuthSnapshot = resolve;
+    });
+    let snapshotEntered!: () => void;
+    const snapshotEnteredPromise = new Promise<void>((resolve) => {
+      snapshotEntered = resolve;
+    });
+
+    const db = {
+      queryOne: async (sql?: string) => {
+        if (sql?.includes('token_hash')) {
+          snapshotEntered();
+          await authSnapshotGate;
+          // Stale snapshot taken before claim committed: still says unclaimed + sentinel!
+          return {
+            token_hash: tokenHash,
+            user_id: ANONYMOUS_USER_ID,
+            name: 'Unclaimed Pre-Claim',
+            node_role: NODE_ROLE.FULL,
+            revoked_at: null,
+            os: 'linux',
+            arch: 'x64',
+            node_id: null,
+            abi_profile: 'modern',
+            claim_state: SERVER_CLAIM_STATE.UNCLAIMED,
+            owner_status: 'disabled',
+          };
+        }
+        return null;
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
+      close: () => {},
+    } as unknown as Database;
+
+    const bridge = WsBridge.get(serverId);
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db, {} as never);
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: '0.3.1',
+    }));
+
+    // Wait until auth is paused inside DB snapshot lookup
+    await snapshotEnteredPromise;
+    expect(bridge.isAuthenticated).toBe(false);
+
+    // QR claim arrives while handshake is paused! (returns false while queued for handshake completion)
+    const immediateResult = bridge.applyClaimTransition({
+      userId: 'claimed-user-race',
+      teamId: 'team-race',
+      nodeId: '7123456789',
+      serverName: 'Race Winner Station',
+    });
+    expect(immediateResult).toBe(false);
+
+    // Resume auth with the stale `unclaimed` DB snapshot — must NOT revert claim state!
+    releaseAuthSnapshot();
+    await flushAsync();
+
+    expect(daemonWs.closed).toBe(false);
+    expect(bridge.isAuthenticated).toBe(true);
+    const claimedFrames = daemonWs.parsedMessages().filter((m) => m.type === QR_AUTH_MSG.CLAIMED);
+    expect(claimedFrames).toHaveLength(1);
+    expect(claimedFrames[0]).toMatchObject({
+      type: QR_AUTH_MSG.CLAIMED,
+      claimState: SERVER_CLAIM_STATE.CLAIMED,
+      serverId,
+      userId: 'claimed-user-race',
+      teamId: 'team-race',
+      nodeId: '7123456789',
+      serverName: 'Race Winner Station',
+    });
+
+    // Live connection is immediately in `claimed` state: browser WS & session_list work with no reconnect
+    const browserWs = new MockWs();
+    bridge.handleBrowserConnection(browserWs as never, 'claimed-user-race', db);
+    expect(browserWs.closed).toBe(false);
+
+    const dropBefore = WsBridge.unclaimedInboundDropped;
+    daemonWs.emit('message', JSON.stringify({ type: 'session_list', sessions: [] }));
+    await flushAsync();
+    expect(WsBridge.unclaimedInboundDropped).toBe(dropBefore);
+
+    // Variant 2: handshake sees unclaimed snapshot AND post-auth DB re-check observes committed claim
+    // even if applyClaimTransition notification was delayed.
+    const serverId2 = `srv-handshake-dbrecheck-${Math.random().toString(36).slice(2)}`;
+    createdServers.push(serverId2);
+    let postAuthClaimCommitted = false;
+    let releaseAuth2!: () => void;
+    const authGate2 = new Promise<void>((resolve) => { releaseAuth2 = resolve; });
+    let entered2!: () => void;
+    const enteredPromise2 = new Promise<void>((resolve) => { entered2 = resolve; });
+
+    const db2 = {
+      queryOne: async (sql?: string) => {
+        if (sql?.includes('token_hash')) {
+          entered2();
+          await authGate2;
+          return {
+            token_hash: tokenHash,
+            user_id: ANONYMOUS_USER_ID,
+            name: 'Unclaimed Node 2',
+            node_role: NODE_ROLE.CONTROLLED,
+            revoked_at: null,
+            os: 'win',
+            arch: 'x64',
+            node_id: '8123456789',
+            abi_profile: 'modern',
+            claim_state: SERVER_CLAIM_STATE.UNCLAIMED,
+            owner_status: 'disabled',
+          };
+        }
+        if (sql?.includes('SELECT user_id, team_id, name, node_id, claim_state FROM servers')) {
+          return postAuthClaimCommitted
+            ? {
+              user_id: 'claimed-via-db-recheck',
+              team_id: null,
+              name: 'Claimed Node 2',
+              node_id: '8123456789',
+              claim_state: SERVER_CLAIM_STATE.CLAIMED,
+            }
+            : {
+              user_id: ANONYMOUS_USER_ID,
+              team_id: null,
+              name: 'Unclaimed Node 2',
+              node_id: '8123456789',
+              claim_state: SERVER_CLAIM_STATE.UNCLAIMED,
+            };
+        }
+        return null;
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db2 as unknown as Database),
+      close: () => {},
+    } as unknown as Database;
+
+    const bridge2 = WsBridge.get(serverId2);
+    const daemonWs2 = new MockWs();
+    bridge2.handleDaemonConnection(daemonWs2 as never, db2, {} as never);
+    daemonWs2.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId: serverId2,
+      token,
+      daemonVersion: '0.3.1',
+      capabilities: [],
+    }));
+    await enteredPromise2;
+    postAuthClaimCommitted = true;
+    releaseAuth2();
+    await flushAsync();
+
+    expect(daemonWs2.closed).toBe(false);
+    expect(bridge2.isAuthenticated).toBe(true);
+    expect(daemonWs2.parsedMessages().find((m) => m.type === QR_AUTH_MSG.CLAIMED)).toMatchObject({
+      type: QR_AUTH_MSG.CLAIMED,
+      claimState: SERVER_CLAIM_STATE.CLAIMED,
+      serverId: serverId2,
+      userId: 'claimed-via-db-recheck',
+      nodeId: '8123456789',
+    });
+    const browserWs2 = new MockWs();
+    bridge2.handleBrowserConnection(browserWs2 as never, 'claimed-via-db-recheck', db2);
+    expect(browserWs2.closed).toBe(false);
+  });
 });

@@ -6,6 +6,7 @@ import { sha256Hex } from '../security/crypto.js';
 import { rateLimiter } from '../security/lockout.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   ANONYMOUS_USER_ID,
   QR_AUTH_CREATE_PER_IP_MINUTELY,
@@ -65,6 +66,7 @@ qrAuthRoutes.post('/create', async (c) => {
   const authHeader = c.req.header('Authorization');
   const daemonServerId = c.req.header(SERVER_ID_HEADER);
   let targetServerId: string | null = null;
+  let targetNodeRole: string | null = null;
   let expectedClaimState: typeof SERVER_CLAIM_STATE.UNCLAIMED | typeof SERVER_CLAIM_STATE.CLAIMED | null = null;
 
   if (authHeader !== undefined || daemonServerId !== undefined) {
@@ -76,11 +78,12 @@ qrAuthRoutes.post('/create', async (c) => {
       id: string;
       token_hash: string;
       user_id: string;
+      node_role: string | null;
       claim_state: string | null;
       revoked_at: number | null;
       owner_status: string | null;
     }>(
-      `SELECT id, token_hash, user_id, claim_state, revoked_at,
+      `SELECT id, token_hash, user_id, node_role, claim_state, revoked_at,
               (SELECT u.status FROM users u WHERE u.id = servers.user_id) AS owner_status
          FROM servers
         WHERE id = $1`,
@@ -98,12 +101,16 @@ qrAuthRoutes.post('/create', async (c) => {
       return c.json({ error: 'rate_limited', retryAfter: 60 }, 429);
     }
     targetServerId = server.id;
+    targetNodeRole = server.node_role;
     expectedClaimState = isUnclaimed ? SERVER_CLAIM_STATE.UNCLAIMED : SERVER_CLAIM_STATE.CLAIMED;
   }
 
   const mode = parsed.data.mode ?? (targetServerId ? QR_AUTH_MODE.CLAIM_ONLY : QR_AUTH_MODE.LOGIN_AND_CLAIM);
   if (!targetServerId && mode !== QR_AUTH_MODE.LOGIN_AND_CLAIM) {
     return c.json({ error: 'device_credential_required' }, 401);
+  }
+  if (targetServerId && targetNodeRole === NODE_ROLE.CONTROLLED && mode !== QR_AUTH_MODE.CLAIM_ONLY) {
+    return c.json({ error: 'controlled_node_claim_only' }, 403);
   }
   if (expectedClaimState === SERVER_CLAIM_STATE.CLAIMED && mode === QR_AUTH_MODE.CLAIM_ONLY) {
     return c.json({ error: 'device_already_claimed' }, 409);

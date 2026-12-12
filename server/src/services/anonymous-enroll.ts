@@ -43,6 +43,11 @@ export interface AnonymousEnrollInput {
   serverUrl: string;
   now?: number;
   skipMemoryRateLimit?: boolean;
+  quotaOverrides?: {
+    hourly?: number;
+    daily?: number;
+    globalActiveCap?: number;
+  };
 }
 
 export type AnonymousEnrollResult =
@@ -116,11 +121,15 @@ export async function enrollAnonymousNode(
   const ipKey = input.clientIp.trim() || 'unknown';
   const ipHash = sha256Hex(`imcodes.anonymous-enroll.ip.v1:${ipKey}`);
 
+  const hourlyLimit = input.quotaOverrides?.hourly ?? ANONYMOUS_ENROLL_PER_IP_HOURLY;
+  const dailyLimit = input.quotaOverrides?.daily ?? ANONYMOUS_ENROLL_PER_IP_DAILY;
+  const globalActiveCap = input.quotaOverrides?.globalActiveCap ?? ANONYMOUS_ENROLL_GLOBAL_ACTIVE_CAP;
+
   if (!input.skipMemoryRateLimit) {
-    if (!rateLimiter.check(`anon-enroll:1h:${ipKey}`, ANONYMOUS_ENROLL_PER_IP_HOURLY, 3_600_000)) {
+    if (!rateLimiter.check(`anon-enroll:1h:${ipKey}`, hourlyLimit, 3_600_000)) {
       return { ok: false, status: 429, error: 'rate_limited', retryAfter: 3600 };
     }
-    if (!rateLimiter.check(`anon-enroll:24h:${ipKey}`, ANONYMOUS_ENROLL_PER_IP_DAILY, 86_400_000)) {
+    if (!rateLimiter.check(`anon-enroll:24h:${ipKey}`, dailyLimit, 86_400_000)) {
       return { ok: false, status: 429, error: 'rate_limited', retryAfter: 86_400 };
     }
   }
@@ -129,8 +138,15 @@ export async function enrollAnonymousNode(
   const rawToken = randomHex(32);
   const tokenHash = sha256Hex(rawToken);
   const anonymousExpiresAt = now + ANONYMOUS_NODE_TTL_MS;
+  const ipLockKey = Buffer.from(ipHash.slice(0, 8), 'hex').readInt32BE(0);
 
   const outcome = await db.transaction(async (tx) => {
+    // Acquire global then per-IP transaction advisory locks in canonical order
+    // so concurrent requests across replicas serialize cleanly without deadlocks
+    // and can never over-admit hourly, daily, or global active quotas.
+    await tx.execute('SELECT pg_advisory_xact_lock($1, $2)', [71042001, 0]);
+    await tx.execute('SELECT pg_advisory_xact_lock($1, $2)', [71042002, ipLockKey]);
+
     const hourlyRow = await tx.queryOne<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt
          FROM servers
@@ -138,7 +154,7 @@ export async function enrollAnonymousNode(
           AND created_at > $2`,
       [ipHash, now - 3_600_000],
     );
-    if ((hourlyRow?.cnt ?? 0) >= ANONYMOUS_ENROLL_PER_IP_HOURLY) {
+    if ((hourlyRow?.cnt ?? 0) >= hourlyLimit) {
       return { kind: 'rate_limited' as const, retryAfter: 3600 };
     }
 
@@ -149,7 +165,7 @@ export async function enrollAnonymousNode(
           AND created_at > $2`,
       [ipHash, now - 86_400_000],
     );
-    if ((dailyRow?.cnt ?? 0) >= ANONYMOUS_ENROLL_PER_IP_DAILY) {
+    if ((dailyRow?.cnt ?? 0) >= dailyLimit) {
       return { kind: 'rate_limited' as const, retryAfter: 86_400 };
     }
 
@@ -159,7 +175,7 @@ export async function enrollAnonymousNode(
         WHERE claim_state = $1`,
       [SERVER_CLAIM_STATE.UNCLAIMED],
     );
-    if ((globalRow?.cnt ?? 0) >= ANONYMOUS_ENROLL_GLOBAL_ACTIVE_CAP) {
+    if ((globalRow?.cnt ?? 0) >= globalActiveCap) {
       return { kind: 'cap_exceeded' as const };
     }
 
