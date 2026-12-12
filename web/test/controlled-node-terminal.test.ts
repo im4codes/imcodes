@@ -178,6 +178,15 @@ describe('controlled-node-terminal helpers', () => {
 
 describe('WsClient machine terminal transport', () => {
   let lastWs: MockWebSocket | null = null;
+  const cleanups: Array<() => void> = [];
+  const trackClient = (client: WsClient): WsClient => {
+    cleanups.push(() => client.disconnect());
+    return client;
+  };
+  const trackUnsub = (unsub: () => void): (() => void) => {
+    cleanups.push(unsub);
+    return unsub;
+  };
 
   beforeEach(() => {
     lastWs = null;
@@ -194,11 +203,15 @@ describe('WsClient machine terminal transport', () => {
   });
 
   afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
   it('opens, chunks input, dedupes resize, closes, and routes daemon events', async () => {
-    const client = new WsClient('http://localhost:8787', 'srv-1');
+    const client = trackClient(new WsClient('http://localhost:8787', 'srv-1'));
     expect(client.openMachineTerminal({ terminalId: 'mt_1', cols: 80, rows: 24 })).toBe(false);
 
     client.connect();
@@ -206,7 +219,7 @@ describe('WsClient machine terminal transport', () => {
     lastWs!.emit('open');
 
     const events: MachineTerminalDaemonMessage[] = [];
-    const unsub = client.onMachineTerminalEvent('mt_1', (msg) => events.push(msg));
+    const unsub = trackUnsub(client.onMachineTerminalEvent('mt_1', (msg) => events.push(msg)));
 
     expect(client.openMachineTerminal({
       terminalId: 'mt_1',
@@ -277,41 +290,47 @@ describe('WsClient machine terminal transport', () => {
         JSON.stringify({ error: 'unauthorized' }),
         { status: 401, headers: { 'content-type': 'application/json' } },
       )));
-      const client = new WsClient('http://localhost:8787', 'srv-1');
+      const client = trackClient(new WsClient('http://localhost:8787', 'srv-1'));
       const events: Array<{ type: string; event?: string; reason?: string }> = [];
-      const unsub = client.onSessionMessage('*', (msg) => {
+      const unsub = trackUnsub(client.onSessionMessage('*', (msg) => {
         if (msg.type === 'session.event') events.push(msg);
-      });
-      client.connect();
-      for (let i = 0; i < 20; i++) {
-        if (events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
-        await vi.advanceTimersByTimeAsync(200);
+      }));
+      try {
+        client.connect();
+        for (let i = 0; i < 20; i++) {
+          if (events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
+          await vi.advanceTimersByTimeAsync(200);
+        }
+        expect(events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
+      } finally {
+        unsub();
+        client.disconnect();
       }
-      expect(events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
-      unsub();
-      client.disconnect();
 
       vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
         JSON.stringify({ error: 'forbidden' }),
         { status: 403, headers: { 'content-type': 'application/json' } },
       )));
-      const client403 = new WsClient('http://localhost:8787', 'srv-2');
+      const client403 = trackClient(new WsClient('http://localhost:8787', 'srv-2'));
       const events403: Array<{ type: string; event?: string; reason?: string }> = [];
-      const unsub403 = client403.onSessionMessage('*', (msg) => {
+      const unsub403 = trackUnsub(client403.onSessionMessage('*', (msg) => {
         if (msg.type === 'session.event') events403.push(msg);
-      });
-      client403.connect();
-      await vi.advanceTimersByTimeAsync(10);
-      expect(events403.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_403')).toBe(true);
-      unsub403();
-      client403.disconnect();
+      }));
+      try {
+        client403.connect();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(events403.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_403')).toBe(true);
+      } finally {
+        unsub403();
+        client403.disconnect();
+      }
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('queues offline closeMachineTerminal intents and flushes on WS open, and forwards resumable flag when requested', async () => {
-    const client = new WsClient('http://localhost:8787', 'srv-q');
+    const client = trackClient(new WsClient('http://localhost:8787', 'srv-q'));
     // Offline close is queued (returns false) and flushed when WS connects
     expect(client.closeMachineTerminal('trm_off_1', 'panel_closed')).toBe(false);
 
@@ -387,7 +406,7 @@ describe('WsClient machine terminal transport', () => {
     clearPendingMachineTerminalCloseDeliverers();
 
     // 1. Disconnected/dropped WS (CONNECTING before 'open') must queue offline and avoid duplicate CLOSE on open
-    const client = new WsClient('http://localhost:8787', 'srv-probe');
+    const client = trackClient(new WsClient('http://localhost:8787', 'srv-probe'));
     client.connect();
     await flushAsync();
     // WebSocket is now in CONNECTING/pre-open state (_connected === false)

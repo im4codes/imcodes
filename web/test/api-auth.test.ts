@@ -105,6 +105,73 @@ describe('auth nonce exchange API', () => {
     expect(headers.get('X-Bundle-Version')).toBe('2026.4.937');
   });
 
+  it('fast-paths web telemetry under fake timers without Capacitor imports, 2s timeout, or cache poisoning', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(async () => jsonResponse({ id: 'user-1' }));
+
+    // 1. Both explicit 'web' and missing globalThis.Capacitor must fast-path without Capacitor imports or timers.
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'web' });
+    const { configure, apiFetch } = await import('../src/api.js');
+    configure('');
+
+    const req1 = apiFetch('/api/auth/user/me');
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(req1).resolves.toEqual({ id: 'user-1' });
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.stubGlobal('Capacitor', undefined);
+    const req2 = apiFetch('/api/auth/user/me');
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(req2).resolves.toEqual({ id: 'user-1' });
+    expect(vi.getTimerCount()).toBe(0);
+
+    expect(appGetInfoMock).not.toHaveBeenCalled();
+    expect(updaterCurrentMock).not.toHaveBeenCalled();
+    for (const callIdx of [0, 1]) {
+      const [, init] = fetchMock.mock.calls[callIdx] as [string, RequestInit];
+      const headers = new Headers(init.headers);
+      expect(headers.get('X-Platform')).toBe('web');
+      expect(headers.get('X-App-Version')).toBe('web');
+      expect(headers.get('X-Bundle-Version')).toBe('none');
+    }
+
+    // 2. Switching to native in the SAME module instance still collects native headers and clears the 2s timeout timer.
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'android' });
+    await expect(apiFetch('/api/auth/user/me')).resolves.toEqual({ id: 'user-1' });
+    expect(appGetInfoMock).toHaveBeenCalledOnce();
+    expect(updaterCurrentMock).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    const [, nativeInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    const nativeHeaders = new Headers(nativeInit.headers);
+    expect(nativeHeaders.get('X-Platform')).toBe('android');
+    expect(nativeHeaders.get('X-App-Version')).toBe('1.2.3');
+    expect(nativeHeaders.get('X-Bundle-Version')).toBe('2026.4.937');
+  });
+
+  it('falls back to TELEMETRY_FALLBACK after 2s timeout when native plugin stalls without caching fallback', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'ios' });
+    appGetInfoMock.mockImplementation(() => new Promise(() => {}));
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(async () => jsonResponse({ id: 'user-ios' }));
+
+    const { configure, apiFetch } = await import('../src/api.js');
+    configure('');
+    const pending = apiFetch('/api/auth/user/me');
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(pending).resolves.toEqual({ id: 'user-ios' });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const headers = new Headers(init.headers);
+    expect(headers.get('X-Platform')).toBe('unknown');
+    expect(headers.get('X-App-Version')).toBe('unknown');
+    expect(headers.get('X-Bundle-Version')).toBe('none');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('drops a stale browser API key so web login can store cookies', async () => {
     vi.resetModules();
     vi.stubGlobal('Capacitor', {

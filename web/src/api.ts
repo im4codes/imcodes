@@ -526,16 +526,30 @@ export function getExpectedUserId(): string | null {
 }
 
 const TELEMETRY_FALLBACK: AuthTelemetryHeaders = { 'X-Platform': 'unknown', 'X-App-Version': 'unknown', 'X-Bundle-Version': 'none' };
+const WEB_TELEMETRY_HEADERS: AuthTelemetryHeaders = { 'X-Platform': 'web', 'X-App-Version': 'web', 'X-Bundle-Version': 'none' };
+
+function getAuthTelemetryPlatform(): string {
+  try {
+    const cap = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+    const raw = typeof cap?.getPlatform === 'function' ? cap.getPlatform() : '';
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    return trimmed || 'web';
+  } catch {
+    return 'web';
+  }
+}
 
 async function getAuthTelemetryHeaders(): Promise<AuthTelemetryHeaders> {
+  const platform = getAuthTelemetryPlatform();
+  if (platform === 'web') {
+    // Web has no native Capacitor App/Updater runtime; fast-path without dynamic
+    // imports, stderr spam, or a 2s timeout race, and do not cache so native stubs remain observable.
+    return WEB_TELEMETRY_HEADERS;
+  }
   if (_authTelemetryHeadersCache) return _authTelemetryHeadersCache;
   if (!_authTelemetryHeadersPromise) {
     // Race against a 2s timeout — telemetry must never block auth requests
     const collect = (async () => {
-      const platform = typeof (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor?.getPlatform === 'function'
-        ? (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor!.getPlatform!()
-        : 'web';
-
       let appVersion = 'web';
       try {
         const { App } = await import('@capacitor/app');
@@ -561,8 +575,12 @@ async function getAuthTelemetryHeaders(): Promise<AuthTelemetryHeaders> {
       _authTelemetryHeadersCache = headers;
       return headers;
     })();
-    const timeout = new Promise<AuthTelemetryHeaders>((resolve) => setTimeout(() => resolve(TELEMETRY_FALLBACK), 2000));
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<AuthTelemetryHeaders>((resolve) => {
+      timeoutId = setTimeout(() => resolve(TELEMETRY_FALLBACK), 2000);
+    });
     _authTelemetryHeadersPromise = Promise.race([collect, timeout]).finally(() => {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
       _authTelemetryHeadersPromise = null;
     });
   }
