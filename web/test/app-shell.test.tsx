@@ -8952,13 +8952,14 @@ describe('App shell', () => {
       localStorage.setItem('rcc_session', 'deck_beta_sub');
       localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_beta_sub: 'terminal' }));
       const { App } = await importApp();
-      const view = render(<App />);
+      let view = render(<App />);
       try {
         expect(await screen.findByText('session-tabs')).toBeTruthy();
         const ws = await getActiveWsClient();
         const t0 = Date.now();
 
-        // 1a. Pre-idle unrelated user.message dismisses blocking modal UI without persisting 'answered' closure
+        // 1a. Pre-idle unrelated user.message suppresses only the blocking UI (never writes to persistent closure table),
+        //     so after idle + same-ID promotion to nonBlocking: true it remains interactive both live and after remount
         await act(async () => {
           ws.emit({
             type: 'timeline.event',
@@ -8979,12 +8980,146 @@ describe('App shell', () => {
           });
         });
         await waitFor(() => expect(screen.queryByText('Pre-idle block?')).toBeNull());
-        const closedAfterPreIdle = JSON.parse(localStorage.getItem('imcodes_ask_question_closed_v1') ?? '[]');
-        expect(closedAfterPreIdle).toEqual([['user-1\u0000srv-1', 'deck_alpha_brain\u0000tool:tu-p0-preidle', 'd']]);
+        expect(localStorage.getItem('imcodes_ask_question_closed_v1')).toBeNull();
+
+        // Advance to early idle and promote the SAME evt-p0-preidle / tu-p0-preidle to nonBlocking: true
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: { id: 'evt-p0-preidle-idle', ts: t0 - 5, sessionId: 'deck_alpha_brain', type: 'session.state', payload: { state: 'idle' } },
+          });
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-p0-preidle',
+              ts: t0 - 50,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'tu-p0-preidle', nonBlocking: true, questions: [{ question: 'Pre-idle block?', options: [{ label: 'Ok' }] }] },
+            },
+          });
+        });
+        expect(await screen.findByText('Pre-idle block?')).toBeTruthy();
+
+        // Also verify a live-answered promoted prompt after pre-idle unrelated user.message calls ws.askAnswer directly
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-p0-preidle-live',
+              ts: t0 - 40,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'tu-p0-preidle-live', waitMs: 60_000, questions: [{ question: 'Pre-idle live submit?', options: [{ label: 'Go' }] }] },
+            },
+          });
+        });
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: { id: 'evt-p0-preidle-live-u', ts: t0 - 30, sessionId: 'deck_alpha_brain', type: 'user.message', payload: { text: 'Unrelated 2' } },
+          });
+          ws.emit({
+            type: 'timeline.event',
+            event: { id: 'evt-p0-preidle-live-idle', ts: t0 - 20, sessionId: 'deck_alpha_brain', type: 'session.state', payload: { state: 'idle' } },
+          });
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-p0-preidle-live',
+              ts: t0 - 40,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'tu-p0-preidle-live', nonBlocking: true, questions: [{ question: 'Pre-idle live submit?', options: [{ label: 'Go' }] }] },
+            },
+          });
+        });
+        expect(await screen.findByText('Pre-idle live submit?')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-p0-preidle-live' });
+        const preIdleLiveCard = document.querySelector('[data-tool-use-id="tu-p0-preidle-live"]');
+        expect(preIdleLiveCard).toBeTruthy();
+        fireEvent.click([...preIdleLiveCard!.querySelectorAll('button')].find((b) => b.textContent === 'ask-submit')!);
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { toolUseId: 'tu-p0-preidle-live' });
+
+        // Genuine explicit Cancel (ask-dismiss) on tu-p0-cancel MUST persist 'd' and stay closed across promotion & remount
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-p0-cancel',
+              ts: t0 + 100,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'tu-p0-cancel', nonBlocking: true, questions: [{ question: 'Explicitly cancelled?', options: [{ label: 'No' }] }] },
+            },
+          });
+        });
+        expect(await screen.findByText('Explicitly cancelled?')).toBeTruthy();
+        const cancelCard = document.querySelector('[data-tool-use-id="tu-p0-cancel"]');
+        expect(cancelCard).toBeTruthy();
+        fireEvent.click([...cancelCard!.querySelectorAll('button')].find((b) => b.textContent === 'ask-dismiss')!);
+        await waitFor(() => expect(screen.queryByText('Explicitly cancelled?')).toBeNull());
+        expect(localStorage.getItem('imcodes_ask_question_closed_v1') ?? '').toContain('tu-p0-cancel');
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-p0-cancel',
+              ts: t0 + 100,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'tu-p0-cancel', nonBlocking: true, questions: [{ question: 'Explicitly cancelled?', options: [{ label: 'No' }] }] },
+            },
+          });
+        });
+        expect(screen.queryByText('Explicitly cancelled?')).toBeNull();
+
+        // Remount right after pre-idle unrelated user.message + early idle + same-ID promotion -> tu-p0-preidle remains answerable, tu-p0-cancel stays closed
+        view.unmount();
+        mockReconcileHistoryEvents = [
+          {
+            eventId: 'evt-p0-preidle',
+            ts: t0 - 50,
+            type: 'ask.question',
+            sessionId: 'deck_alpha_brain',
+            payload: { toolUseId: 'tu-p0-preidle', nonBlocking: true, questions: [{ question: 'Pre-idle block?', options: [{ label: 'Ok' }] }] },
+          },
+          { eventId: 'evt-p0-preidle-u', ts: t0 - 10, type: 'user.message', payload: { text: 'Unrelated pre-idle' } },
+          {
+            eventId: 'evt-p0-cancel',
+            ts: t0 + 100,
+            type: 'ask.question',
+            sessionId: 'deck_alpha_brain',
+            payload: { toolUseId: 'tu-p0-cancel', nonBlocking: true, questions: [{ question: 'Explicitly cancelled?', options: [{ label: 'No' }] }] },
+          },
+        ];
+        const viewPreIdleRemount = render(<App />);
+        try {
+          expect(await screen.findByText('session-tabs')).toBeTruthy();
+          await act(async () => {
+            fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+          });
+          expect(await screen.findByText('Pre-idle block?')).toBeTruthy();
+          expect(screen.queryByText('Explicitly cancelled?')).toBeNull();
+          const wsRemountPre = await getActiveWsClient();
+          wsRemountPre.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-p0-preidle-remount' });
+          const preIdleCard2 = document.querySelector('[data-tool-use-id="tu-p0-preidle"]');
+          expect(preIdleCard2).toBeTruthy();
+          fireEvent.click([...preIdleCard2!.querySelectorAll('button')].find((b) => b.textContent === 'ask-submit')!);
+          expect(wsRemountPre.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { toolUseId: 'tu-p0-preidle' });
+        } finally {
+          mockReconcileHistoryEvents = [];
+          viewPreIdleRemount.unmount();
+        }
+
+        // Remount cleanly for post-idle unrelated message + failed native tool.result + MCP guards
+        view = render(<App />);
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const wsPost = await getActiveWsClient();
 
         // 1b. Live blocking ask.question -> pre-ask flush text -> idle -> unrelated user.message must NOT dismiss or persist closure
         await act(async () => {
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: {
               id: 'evt-p0-block',
@@ -8997,15 +9132,15 @@ describe('App shell', () => {
         });
         expect(await screen.findByText('Post-idle protect?')).toBeTruthy();
         await act(async () => {
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: { id: 'evt-p0-text', ts: t0 + 4, sessionId: 'deck_alpha_brain', type: 'assistant.text', payload: { text: 'Flushed', streaming: false } },
           });
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: { id: 'evt-p0-idle', ts: t0 + 8, sessionId: 'deck_alpha_brain', type: 'session.state', payload: { state: 'idle' } },
           });
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: { id: 'evt-p0-unrelated', ts: t0 + 5_000, sessionId: 'deck_alpha_brain', type: 'user.message', payload: { text: 'Check status' } },
           });
@@ -9015,7 +9150,7 @@ describe('App shell', () => {
 
         // 2. Promote same ID to nonBlocking: true + verify failed native tool.result (is_error / status=error) keeps card open & submittable
         await act(async () => {
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: {
               id: 'evt-p0-block',
@@ -9025,11 +9160,11 @@ describe('App shell', () => {
               payload: { toolUseId: 'tu-p0-promo', nonBlocking: true, questions: [{ question: 'Post-idle protect?', options: [{ label: 'Keep' }] }] },
             },
           });
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: { id: 'evt-p0-nat-err-1', ts: t0 + 6_000, sessionId: 'deck_alpha_brain', type: 'tool.result', payload: { toolCallId: 'tu-p0-promo', is_error: true, output: 'aborted' } },
           });
-          ws.emit({
+          wsPost.emit({
             type: 'timeline.event',
             event: { id: 'evt-p0-nat-err-2', ts: t0 + 6_100, sessionId: 'deck_alpha_brain', type: 'tool.result', payload: { toolCallId: 'tu-p0-promo', status: 'error', output: 'aborted' } },
           });
@@ -9057,7 +9192,9 @@ describe('App shell', () => {
           expect(await screen.findByText('Post-idle protect?')).toBeTruthy();
           const ws2 = await getActiveWsClient();
           ws2.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-p0-remount' });
-          fireEvent.click(screen.getByText('ask-submit'));
+          const promoCard2 = document.querySelector('[data-tool-use-id="tu-p0-promo"]');
+          expect(promoCard2).toBeTruthy();
+          fireEvent.click([...promoCard2!.querySelectorAll('button')].find((b) => b.textContent === 'ask-submit')!);
           expect(ws2.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { toolUseId: 'tu-p0-promo' });
 
           // 3. MCP ask_user + tool.result { surfaced: true } stays open; MCP fallback stays open on non-error, closes on error as dismissed

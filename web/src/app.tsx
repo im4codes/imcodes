@@ -297,7 +297,10 @@ import {
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
   loadPersistedAskDismissals,
+  loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
+  persistBlockingAskSuppression,
+  removePersistedBlockingAskSuppression,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
   type AskQuestionDisposition,
@@ -6501,6 +6504,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Questions the user already answered/dismissed (persisted per account+server) —
   // so re-hydrating from history or reopening after reload never re-pops them.
   const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
+  // Inferred blocking-only suppressions caused by plain unattributed user.message before idle.
+  // Never blocks promoted (nonBlocking: true) prompts or explicit inline answerability.
+  const blockingSuppressedQuestionsRef = useRef(new Map<string, Set<string>>());
   const activeAskAccountUserIdRef = useRef<string | null>(auth?.userId ?? null);
   const historyPendingKeysRef = useRef(new Set<string>());
   const [dismissedQuestionsRev, setDismissedQuestionsRev] = useState(0);
@@ -6519,6 +6525,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       dismissedQuestionsRef.current.set(scope, map);
     }
     return map;
+  }, []);
+  const getBlockingSuppressedForServer = useCallback((
+    serverId: string | null | undefined,
+    accountUserId?: string | null,
+  ): ReadonlySet<string> | undefined => {
+    const scope = buildAskQuestionDismissScope(
+      accountUserId !== undefined ? accountUserId : activeAskAccountUserIdRef.current,
+      serverId,
+    );
+    if (!scope) return undefined;
+    let set = blockingSuppressedQuestionsRef.current.get(scope);
+    if (!set) {
+      set = loadPersistedBlockingAskSuppressions(scope);
+      blockingSuppressedQuestionsRef.current.set(scope, set);
+    }
+    return set;
   }, []);
   const getSuppressedLiveAskKey = useCallback((
     serverId: string | null | undefined,
@@ -8622,6 +8644,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     askAnswerTrackerRef.current?.dispose();
     if (!preservePendingNavForServerId) {
       dismissedQuestionsRef.current.clear();
+      blockingSuppressedQuestionsRef.current.clear();
       historyPendingKeysRef.current.clear();
       setDismissedQuestionsRev((rev) => rev + 1);
       notifiedAsyncQuestionsRef.current.clear();
@@ -9729,6 +9752,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return { map: workingMap, changed };
   }, [getDismissedQuestionsForServer]);
 
+  const recordBlockingSuppressions = useCallback((
+    sessionName: string,
+    keys: ReadonlyArray<string>,
+  ): void => {
+    const serverId = selectedServerIdRef.current ?? '';
+    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    if (!scope) return;
+    const isIncognito = Boolean(serverId && isIncognitoTimelineSession(serverId, sessionName))
+      || subSessionsRef.current.some((s) => s.sessionName === sessionName && s.incognito === true)
+      || sessionsRef.current.some((s) => s.name === sessionName && s.incognito === true);
+    let set = blockingSuppressedQuestionsRef.current.get(scope);
+    if (!set) {
+      set = loadPersistedBlockingAskSuppressions(scope);
+      blockingSuppressedQuestionsRef.current.set(scope, set);
+    }
+    for (const key of keys) {
+      if (!key || set.has(key)) continue;
+      set.add(key);
+      if (!isIncognito) {
+        persistBlockingAskSuppression(scope, key);
+      }
+    }
+  }, []);
+
+  const clearBlockingSuppression = useCallback((
+    serverId: string | null | undefined,
+    cardKey: string,
+  ): void => {
+    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    if (!scope || !cardKey) return;
+    const set = blockingSuppressedQuestionsRef.current.get(scope);
+    set?.delete(cardKey);
+    removePersistedBlockingAskSuppression(scope, cardKey);
+  }, []);
+
   const dismissPendingQuestionCard = useCallback((
     sessionName: string,
     toolUseId: string,
@@ -9954,6 +10012,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
     }
+    const blockingSuppressedSet = getBlockingSuppressedForServer(selectedServerIdRef.current);
     const asyncToolIds = new Set(
       snapshot.asyncQuestions.map((q) => q.toolUseId.trim()).filter(Boolean),
     );
@@ -9961,6 +10020,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const latestIdleTs = snapshot.latestIdleTs ?? null;
     for (const [cardKey, q] of desiredByKey) {
       if (dismissedMap?.has(cardKey)) continue;
+      if (q.nonBlocking) {
+        clearBlockingSuppression(selectedServerIdRef.current, cardKey);
+      } else if (blockingSuppressedSet?.has(cardKey)) {
+        continue;
+      }
       const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
       if (isLiveSuppressedAskKey(selectedServerIdRef.current, sessionName, q.toolUseId, eventId)) continue;
       const histTs = resolveSnapshotAskEventTs(snapshot, q.toolUseId, eventId);
@@ -9977,10 +10041,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const tid = identity.slice('tool:'.length).trim();
       if (!tid) continue;
       const key = getPendingQuestionKey(sessionName, tid);
-      if (dismissedMap?.has(key) || completedToolIds?.has(tid)) continue;
+      const isAsync = asyncToolIds.has(tid);
+      if (dismissedMap?.has(key) || completedToolIds?.has(tid) || (!isAsync && blockingSuppressedSet?.has(key))) continue;
       if (!askQuestionMetaByKeyRef.current.has(key)) {
         const histTs = snapshot.askEventTsByIdentity?.get(identity);
-        const isAsync = asyncToolIds.has(tid);
         if (isAsync || desiredByKey.has(key)) {
           const askKind = resolveSnapshotAskKind(snapshot, tid) ?? 'native';
           upsertAskQuestionMeta(sessionName, tid, undefined, isAsync, histTs, nowReconcile, { askKind });
@@ -10062,7 +10126,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       if (!sessionVisible) {
         for (const [cardKey, q] of desiredByKey) {
-          if (dismissedMap?.has(cardKey)) continue;
+          if (dismissedMap?.has(cardKey) || (!q.nonBlocking && blockingSuppressedSet?.has(cardKey))) continue;
           const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
           if (isLiveSuppressedAskKey(activeServerId, sessionName, q.toolUseId, eventId)) continue;
           if (keptKeys.has(cardKey)) continue;
@@ -10095,7 +10159,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       return changed ? next : prev;
     });
-  }, [getDismissedQuestionsForServer, recordQuestionClosures, upsertAskQuestionMeta]);
+  }, [clearBlockingSuppression, getBlockingSuppressedForServer, getDismissedQuestionsForServer, recordQuestionClosures, upsertAskQuestionMeta]);
 
   const visibleSubSessionStackKey = useMemo(
     () => visibleSubSessions
@@ -10737,10 +10801,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   if (tid) preservedToolUseIds.add(tid);
                 }
               }
-              // Never record unattributed human user.message as 'answered' — only pre-idle
-              // blocking dismissals record 'dismissed' so stale cache cannot resurrect the modal.
+              // Never write unattributed human user.message into the persistent closure table:
+              // restrict inferred dismissal strictly to blocking presentation so same-ID
+              // async promotion and remount recovery stay interactive.
               if (keysToClose.size > 0) {
-                recordQuestionClosures(sessionName, [...keysToClose], 'dismissed', true);
+                recordBlockingSuppressions(sessionName, [...keysToClose]);
               }
               if (dismissedToolUseIds.size > 0 || userEventTs !== undefined) {
                 void clearDeliveredAskQuestionNotifications({
@@ -11274,7 +11339,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ? event.eventId.trim()
             : undefined;
           const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, eventId);
-          const isDismissed = getDismissedQuestionsForServer(targetServerId)?.has(cardKey);
+          if (nonBlockingAsk) {
+            clearBlockingSuppression(targetServerId, cardKey);
+          }
+          const isDismissed = Boolean(
+            getDismissedQuestionsForServer(targetServerId)?.has(cardKey)
+            || (!nonBlockingAsk && getBlockingSuppressedForServer(targetServerId)?.has(cardKey)),
+          );
           const suppressAskPopup = isStaleLiveAskQuestionEvent(event);
           const liveEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
           if (!suppressAskPopup && !isDismissed) {

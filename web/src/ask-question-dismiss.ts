@@ -3,6 +3,7 @@ import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
 import { safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
 
 export const ASK_QUESTION_DISMISS_STORAGE_KEY = 'imcodes_ask_question_closed_v1';
+export const ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY = 'imcodes_ask_question_blocking_suppressed_v1';
 export const MAX_PERSISTED_ASK_DISMISSALS = 512;
 
 // Decides whether a shown AskUserQuestion card has gone stale and should be
@@ -192,6 +193,7 @@ export function persistAskQuestionDismissal(
 export function clearPersistedAskDismissals(accountUserId?: string | null): void {
   if (accountUserId === undefined) {
     safeLocalStorageRemoveItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    safeLocalStorageRemoveItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY);
     return;
   }
   const aid = typeof accountUserId === 'string' && accountUserId.trim() ? accountUserId.trim() : 'default';
@@ -199,7 +201,83 @@ export function clearPersistedAskDismissals(accountUserId?: string | null): void
   const remaining = readPersistedAskEntries().filter(([entryScope]) => !entryScope.startsWith(prefix));
   if (remaining.length === 0) {
     safeLocalStorageRemoveItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+  } else {
+    safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(remaining));
+  }
+  const remainingBlocking = readPersistedBlockingEntries().filter(([entryScope]) => !entryScope.startsWith(prefix));
+  if (remainingBlocking.length === 0) {
+    safeLocalStorageRemoveItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY);
+  } else {
+    safeLocalStorageSetItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY, JSON.stringify(remainingBlocking));
+  }
+}
+
+type PersistedBlockingSuppressEntry = [scope: string, cardKey: string];
+
+function readPersistedBlockingEntries(): PersistedBlockingSuppressEntry[] {
+  const storage = readStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: PersistedBlockingSuppressEntry[] = [];
+    for (const item of parsed) {
+      if (
+        Array.isArray(item)
+        && item.length >= 2
+        && typeof item[0] === 'string'
+        && item[0].length > 0
+        && typeof item[1] === 'string'
+        && item[1].length > 0
+      ) {
+        out.push([item[0], item[1]]);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function loadPersistedBlockingAskSuppressions(scope: string | null | undefined): Set<string> {
+  const result = new Set<string>();
+  if (!scope) return result;
+  for (const [entryScope, cardKey] of readPersistedBlockingEntries()) {
+    if (entryScope === scope) result.add(cardKey);
+  }
+  return result;
+}
+
+export function persistBlockingAskSuppression(
+  scope: string | null | undefined,
+  cardKey: string,
+  maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
+): boolean {
+  if (!scope || !cardKey) return false;
+  const remaining = readPersistedBlockingEntries().filter(
+    ([entryScope, entryKey]) => !(entryScope === scope && entryKey === cardKey),
+  );
+  remaining.push([scope, cardKey]);
+  const cap = Math.max(1, Math.floor(maxEntries));
+  const bounded = remaining.length > cap ? remaining.slice(-cap) : remaining;
+  return safeLocalStorageSetItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY, JSON.stringify(bounded));
+}
+
+export function removePersistedBlockingAskSuppression(
+  scope: string | null | undefined,
+  cardKey: string,
+): void {
+  if (!scope || !cardKey) return;
+  const entries = readPersistedBlockingEntries();
+  const remaining = entries.filter(
+    ([entryScope, entryKey]) => !(entryScope === scope && entryKey === cardKey),
+  );
+  if (remaining.length === entries.length) return;
+  if (remaining.length === 0) {
+    safeLocalStorageRemoveItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY);
     return;
   }
-  safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(remaining));
+  safeLocalStorageSetItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY, JSON.stringify(remaining));
 }

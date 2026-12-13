@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
 import {
+  ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY,
   ASK_QUESTION_DISMISS_STORAGE_KEY,
   MAX_PERSISTED_ASK_DISMISSALS,
   buildAskQuestionDismissScope,
@@ -10,7 +11,10 @@ import {
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
   loadPersistedAskDismissals,
+  loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
+  persistBlockingAskSuppression,
+  removePersistedBlockingAskSuppression,
   ASK_QUESTION_STALE_GRACE_MS,
 } from '../src/ask-question-dismiss.js';
 
@@ -203,6 +207,29 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
         1_000,
         1_000,
       )).toBe(false);
+    });
+
+    it('keeps blocking-only suppressions separate from explicit closure persistence', () => {
+      localStorage.clear();
+      const scopeA = buildAskQuestionDismissScope('u1', 'srv-1');
+      const scopeB = buildAskQuestionDismissScope('u2', 'srv-1');
+      const key = getPendingQuestionKey('deck_alpha_brain', 'toolu_preidle');
+
+      expect(persistBlockingAskSuppression(scopeA, key)).toBe(true);
+      expect(loadPersistedBlockingAskSuppressions(scopeA).has(key)).toBe(true);
+      expect(loadPersistedBlockingAskSuppressions(scopeB).size).toBe(0);
+      expect(loadPersistedAskDismissals(scopeA).size).toBe(0);
+      expect(localStorage.getItem(ASK_QUESTION_DISMISS_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(ASK_QUESTION_BLOCKING_SUPPRESS_STORAGE_KEY)).toContain('toolu_preidle');
+
+      removePersistedBlockingAskSuppression(scopeA, key);
+      expect(loadPersistedBlockingAskSuppressions(scopeA).size).toBe(0);
+
+      persistBlockingAskSuppression(scopeA, key);
+      persistBlockingAskSuppression(scopeB, key);
+      clearPersistedAskDismissals('u1');
+      expect(loadPersistedBlockingAskSuppressions(scopeA).size).toBe(0);
+      expect(loadPersistedBlockingAskSuppressions(scopeB).has(key)).toBe(true);
     });
   });
 });
