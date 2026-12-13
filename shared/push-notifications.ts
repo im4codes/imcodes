@@ -210,7 +210,7 @@ export function isSubSessionPushEvent(payload: {
   const sessionName = typeof payload.session === 'string' && payload.session.trim()
     ? payload.session
     : payload.data?.session;
-  if (!isSubSessionName(sessionName)) return false;
+  if (!isSubSessionName(sessionName) && payload.data?.isSubSession !== '1') return false;
 
   const rawEventType = payload.eventType ?? payload.data?.type;
   if (rawEventType === 'task_pair.event') return false;

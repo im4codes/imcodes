@@ -626,6 +626,30 @@ async function buildContentStateForUser(
     visibleMainSessions.push(session);
   }
 
+  const includeSubSessionsInLiveActivity = isPushTypeAllowedForUserAndTokens(
+    userNotificationTypes,
+    tokenNotificationTypeLists,
+    { type: PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION },
+  );
+  const waitingInputAllowed = isPushTypeAllowedForUserAndTokens(
+    userNotificationTypes,
+    tokenNotificationTypeLists,
+    { type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT },
+  );
+  const isKnownOrPrefixedSub = (serverId: string | null | undefined, sessionName: string): boolean => {
+    const sid = serverId?.trim() || '';
+    const key = `${sid}\u0000${sessionName}`;
+    return isSubSessionName(sessionName)
+      || (!mainByServerAndName.has(key) && subParentByKey.has(key));
+  };
+  const pushEventSession = pushEvent?.data?.session?.trim() || '';
+  const isTaskOrSecurityPushEvent =
+    pushEvent?.data?.type === 'task_pair.event'
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+
   // Merge unresolved persistent waiting prompts for enabled & authorized sessions.
   for (const [key, entry] of unresolvedWaitByServerSession.entries()) {
     if (nowMs - entry.updatedAt > PENDING_WAIT_TTL_MS) {
@@ -637,6 +661,7 @@ async function buildContentStateForUser(
     if (!access) continue;
     const parent = subParentByKey.get(key) ?? null;
     if (!isSessionAllowedByAccess(access, entry.sessionName, parent)) continue;
+    if (!includeSubSessionsInLiveActivity && isKnownOrPrefixedSub(entry.serverId, entry.sessionName)) continue;
     if (!rawPendingQuestionMap.has(key)) {
       const suppressedAuto = Boolean(
         entry.suppressedAuto
@@ -672,14 +697,41 @@ async function buildContentStateForUser(
       pushEventMatchesAccess = isSessionAllowedByAccess(pushAccess, pushEvent.data.session, parent);
     }
   }
-  if (
+  const pushEventExcludedBySubFilter =
+    !includeSubSessionsInLiveActivity
+    && (
+      isSubSessionPushEvent({
+        type: pushEvent?.type,
+        data: pushEvent?.data,
+        eventType: pushEvent?.data?.type,
+      })
+      || (Boolean(pushEventSession) && !isTaskOrSecurityPushEvent && isKnownOrPrefixedSub(pushEvent?.serverId, pushEventSession))
+    );
+  const pushEventWaitAutoSuppressed = Boolean(
+    pushEventSession
+    && (
+      isAutoCreatedSubSessionName(pushEventSession)
+      || suppressedAutoSubKeys.has(`${pushEvent?.serverId?.trim() || ''}\u0000${pushEventSession}`)
+    ),
+  );
+  const pushEventAllowedInContentState =
     pushEventMatchesAccess
+    && !pushEventExcludedBySubFilter
+    && !pushEventWaitAutoSuppressed;
+  if (
+    pushEventAllowedInContentState
+    && waitingInputAllowed
     && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     && pushEvent.data?.session
   ) {
     const qServerId = pushEvent.serverId?.trim() || '';
     const key = `${qServerId}\u0000${pushEvent.data.session}`;
     if (qServerId && enabledServerSet.has(qServerId)) {
+      recordPendingLiveActivityWait(qServerId, pushEvent.data.session, {
+        header: pushEvent.title,
+        question: pushEvent.body,
+        nowMs,
+      });
       rawPendingQuestionMap.set(key, {
         serverId: qServerId,
         sessionName: pushEvent.data.session,
@@ -721,36 +773,6 @@ async function buildContentStateForUser(
     const access = accessByServerId.get(t.serverId);
     return access ? isSessionAllowedByAccess(access, t.brainSession ?? '') : false;
   });
-
-  const includeSubSessionsInLiveActivity = isPushTypeAllowedForUserAndTokens(
-    userNotificationTypes,
-    tokenNotificationTypeLists,
-    { type: PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION },
-  );
-  const isKnownOrPrefixedSub = (serverId: string | null | undefined, sessionName: string): boolean => {
-    const sid = serverId?.trim() || '';
-    const key = `${sid}\u0000${sessionName}`;
-    return isSubSessionName(sessionName)
-      || (!mainByServerAndName.has(key) && subParentByKey.has(key));
-  };
-  const pushEventSession = pushEvent?.data?.session?.trim() || '';
-  const isTaskOrSecurityPushEvent =
-    pushEvent?.data?.type === 'task_pair.event'
-    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
-    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
-    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
-    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
-  const pushEventExcludedBySubFilter =
-    !includeSubSessionsInLiveActivity
-    && (
-      isSubSessionPushEvent({
-        type: pushEvent?.type,
-        data: pushEvent?.data,
-        eventType: pushEvent?.data?.type,
-      })
-      || (Boolean(pushEventSession) && !isTaskOrSecurityPushEvent && isKnownOrPrefixedSub(pushEvent?.serverId, pushEventSession))
-    );
-  const pushEventAllowedInContentState = pushEventMatchesAccess && !pushEventExcludedBySubFilter;
 
   const serverNamesById = new Map<string, string>();
   for (const srv of snapshot?.servers ?? []) {
@@ -959,20 +981,15 @@ export async function dispatchLiveActivityForUser(
       handoffSeed = true;
     }
     rotationTicksByUser.delete(userId);
-    const eventNowMs = input.nowMs ?? Date.now();
-    if (input.pushEvent.serverId && input.pushEvent.data?.session) {
-      if (input.pushEvent.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT) {
-        recordPendingLiveActivityWait(input.pushEvent.serverId, input.pushEvent.data.session, {
-          header: input.pushEvent.title,
-          question: input.pushEvent.body,
-          nowMs: eventNowMs,
-        });
-      } else if (
+    if (
+      input.pushEvent.serverId
+      && input.pushEvent.data?.session
+      && (
         input.pushEvent.type === PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
         || input.pushEvent.type === PUSH_NOTIFICATION_TYPE_SESSION_ERROR
-      ) {
-        clearPendingLiveActivityWait(input.pushEvent.serverId, input.pushEvent.data.session);
-      }
+      )
+    ) {
+      clearPendingLiveActivityWait(input.pushEvent.serverId, input.pushEvent.data.session);
     }
   }
 

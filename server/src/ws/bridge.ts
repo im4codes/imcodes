@@ -537,6 +537,7 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   classifyTaskPairNotificationType,
+  isSubSessionName,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
 import {
@@ -21550,6 +21551,10 @@ export class WsBridge {
       const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
       if (subRow && isExecutionCloneRow(subRow)) return;
     }
+    const isNonPrefixedSubSession =
+      !isSubSessionName(sessionName)
+      && this.activeSubSessions.has(sessionName)
+      && !this.activeMainSessions.has(sessionName);
     const daemonLabel = msg.label ? String(msg.label) : undefined;
     const daemonParentLabel = msg.parentLabel ? String(msg.parentLabel) : undefined;
     const daemonProject = msg.project ? String(msg.project) : undefined;
@@ -21564,7 +21569,9 @@ export class WsBridge {
     let body: string;
     let assistantEventId: string | undefined;
     let pushType: PushNotificationType;
-    const extraPushData: Record<string, string> = {};
+    const extraPushData: Record<string, string> = {
+      ...(isNonPrefixedSubSession ? { isSubSession: '1' } : {}),
+    };
     switch (eventType) {
       case 'session.idle': {
         title = titleParts.join(' · ');
@@ -21750,6 +21757,30 @@ export class WsBridge {
     const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
     const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
 
+    // Never route task-pair notifications into an executor/auditor `deck_sub_*` sub-session
+    // window: prefer Brain session, fall back to parent_session, or omit `data.session`.
+    const payloadBrain = typeof payload.brain === 'string' ? payload.brain.trim() : '';
+    const payloadBrainAlt = typeof payload.brainSession === 'string' ? payload.brainSession.trim() : '';
+    let targetSession: string | undefined =
+      [payloadBrain, payloadBrainAlt].find((candidate) => candidate && !isSubSessionName(candidate));
+    if (!targetSession && sessionName) {
+      if (!isSubSessionName(sessionName)) {
+        targetSession = sessionName;
+      } else {
+        const activeParent = this.activeSubSessions.get(sessionName)?.parentSession?.trim();
+        if (activeParent && !isSubSessionName(activeParent)) {
+          targetSession = activeParent;
+        } else {
+          const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
+          const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
+          const dbParent = typeof subRow?.parent_session === 'string' ? subRow.parent_session.trim() : '';
+          if (dbParent && !isSubSessionName(dbParent)) {
+            targetSession = dbParent;
+          }
+        }
+      }
+    }
+
     this.inFlightPushKeys.add(pushKey);
     try {
       await dispatchPush({
@@ -21763,7 +21794,7 @@ export class WsBridge {
         data: {
           serverId: this.serverId,
           ...(boundedServerName ? { serverName: boundedServerName } : {}),
-          ...(sessionName ? { session: sessionName } : {}),
+          ...(targetSession ? { session: targetSession } : {}),
           taskId,
           type: notifType,
         },

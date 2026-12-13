@@ -6114,4 +6114,151 @@ describe('Live Activity remote push & registration', () => {
     const mixedState = sentPayloads[4]!.aps['content-state'] as Record<string, unknown>;
     expect(mixedState.urgentPrompt).toBe('正在处理「Approve production push?」');
   });
+
+  it('never leaks disabled or auto-created sub-session waiting_input push events into unresolvedWaitByServerSession or Live Activity alerts', async () => {
+    const sentPayloads: Array<{ aps: Record<string, unknown> }> = [];
+    const transport = {
+      sendApnsLiveActivity: async (_tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        sentPayloads.push(payload);
+      },
+      relayLiveActivityPush: async (_url: string, _tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        sentPayloads.push(payload);
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const http2Calls = makeFakeHttp2Client([{ status: 200 }]);
+    const localMockDb = { query: vi.fn(), queryOne: vi.fn(), execute: vi.fn().mockResolvedValue({ changes: 1 }) };
+    const env = {
+      DB: localMockDb,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      JPUSH_APP_KEY: 'jpush-app-key',
+      JPUSH_MASTER_SECRET: 'jpush-master-secret',
+    } as any;
+
+    try {
+      resetLiveActivityPushForTesting();
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [{
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_cd_brain', label: 'Main Brain', agentType: 'codex-sdk', state: 'idle' }],
+          subSessions: [],
+        }],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      const idleSnapshot = {
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      };
+      listGlobalTaskSnapshotForUserMock.mockResolvedValue(idleSnapshot);
+
+      // 1. Sub-session WAITING_INPUT arrives via dispatchPush while subsession=OFF and live_activity_subsession=OFF:
+      //    no regular mobile push, no Live Activity alert, and NO persistent entry recorded in unresolvedWaitByServerSession.
+      localMockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'tok-disabled-sub',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_token_notification_type_lists: [],
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+      await dispatchPush({
+        userId: 'user-no-wait-leak',
+        serverId: 'srv-1',
+        title: 'Mac · Sub Worker',
+        body: 'Leaked question?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: { serverId: 'srv-1', session: 'deck_sub_disabled', type: 'ask.question' },
+      }, env);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(http2Calls).toHaveLength(1);
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>)['content-state']).toMatchObject({
+        waitingCount: 0,
+        activeItems: [],
+      });
+
+      // 2. Also ensure auto-created pair sub-session WAITING_INPUT via direct dispatchLiveActivityForPushEvent
+      //    does not record unresolvedWaitByServerSession even when live_activity_subsession IS enabled.
+      localMockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      await dispatchLiveActivityForPushEvent(
+        localMockDb as unknown as Database,
+        env,
+        {
+          userId: 'user-no-wait-leak',
+          serverId: 'srv-1',
+          type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+          title: 'Mac · Auto Pair',
+          body: 'Auto internal question?',
+          data: { serverId: 'srv-1', session: 'deck_sub_pair_auto_leak' },
+          attachAlert: false,
+        },
+        transport,
+      );
+
+      // 3. Subsequent state refresh with live_activity_subsession=ON (with running Main Brain so digest differs from 'end')
+      //    proves unresolvedWaitByServerSession remained clean (waitingCount=0, no leaked sub-session urgentPrompt).
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [{
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_cd_brain', label: 'Main Brain', agentType: 'codex-sdk', state: 'running' }],
+          subSessions: [],
+        }],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        ...idleSnapshot,
+        brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'running', agentType: 'codex-sdk' }],
+      });
+      localMockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      const refreshRes = await dispatchLiveActivityForUser(localMockDb as unknown as Database, env, {
+        userId: 'user-no-wait-leak',
+        transport,
+      });
+      expect(refreshRes).toEqual({ dispatched: 1, alertDelivered: false });
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0]!.aps.alert).toBeUndefined();
+      expect(sentPayloads[0]!.aps['content-state']).toMatchObject({
+        runningCount: 1,
+        waitingCount: 0,
+      });
+      expect((sentPayloads[0]!.aps['content-state'] as Record<string, unknown>).urgentPrompt).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

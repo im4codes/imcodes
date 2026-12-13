@@ -1455,6 +1455,148 @@ describe('push preferences and registration routes', () => {
         fetchSpy.mockRestore();
       }
     });
+
+    it('routes task_pair.event data.session to Brain (or parent_session / omitted) when deck_sub_* executor/auditor arrives first', async () => {
+      const { WsBridge } = await import('../src/ws/bridge.js');
+      const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+      const bridge = WsBridge.get('test-server-id-pair-routing');
+
+      mockDb.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM servers')) {
+          return { id: 'test-server-id-pair-routing', name: 'test-machine', user_id: 'user-123' };
+        }
+        if (sql.includes('FROM sub_sessions') && params?.[0] === 'exec_legacy_parent') {
+          return { id: 'exec_legacy_parent', server_id: 'test-server-id-pair-routing', parent_session: 'deck_proj_brain_parent' };
+        }
+        if (sql.includes('FROM sub_sessions') && params?.[0] === 'exec_sub_parent') {
+          return { id: 'exec_sub_parent', server_id: 'test-server-id-pair-routing', parent_session: 'deck_sub_nested_parent' };
+        }
+        if (sql.includes('FROM sub_sessions')) {
+          return null;
+        }
+        return null;
+      });
+      mockDb.query.mockResolvedValue([
+        {
+          token: 'dev-token',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          push_enabled_server_ids: ['test-server-id-pair-routing'],
+        },
+      ]);
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ sendno: '1', msg_id: '789' }), { status: 200 }),
+      );
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+
+      const mockEnv = {
+        DB: mockDb,
+        JPUSH_APP_KEY: 'mock-key',
+        JPUSH_MASTER_SECRET: 'mock-secret',
+      } as any;
+
+      try {
+        // 1. Modern daemon payload includes brain: deck_sub_* arrives FIRST, followed by Brain copy
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_sub_exec_1', {
+          taskId: 'tsk_route_1',
+          verb: 'READY_FOR_AUDIT',
+          fromStatus: 'working',
+          toStatus: 'in_audit',
+          title: 'Route To Brain',
+          brain: 'deck_proj_brain',
+          round: 1,
+        });
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_proj_brain', {
+          taskId: 'tsk_route_1',
+          verb: 'READY_FOR_AUDIT',
+          fromStatus: 'working',
+          toStatus: 'in_audit',
+          title: 'Route To Brain',
+          brain: 'deck_proj_brain',
+          round: 1,
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const call1Body = JSON.parse(String(fetchSpy.mock.calls[0]![1]?.body ?? '{}'));
+        expect(call1Body.notification.android.extras).toMatchObject({
+          serverId: 'test-server-id-pair-routing',
+          session: 'deck_proj_brain',
+          taskId: 'tsk_route_1',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+        });
+        expect(notifySpy.mock.calls[0]![1]).toMatchObject({
+          session: 'deck_proj_brain',
+          taskId: 'tsk_route_1',
+        });
+
+        // 2. Auditor deck_sub_* arrives first for PASS -> still routes to Brain
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_sub_aud_1', {
+          taskId: 'tsk_route_1',
+          verb: 'PASS',
+          fromStatus: 'in_audit',
+          toStatus: 'passed',
+          title: 'Route To Brain',
+          brain: 'deck_proj_brain',
+          round: 1,
+        });
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        const call2Body = JSON.parse(String(fetchSpy.mock.calls[1]![1]?.body ?? '{}'));
+        expect(call2Body.notification.android.extras.session).toBe('deck_proj_brain');
+
+        // 3. Legacy daemon without payload.brain falls back to sub_sessions.parent_session for DONE
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_sub_exec_legacy_parent', {
+          taskId: 'tsk_route_legacy',
+          verb: 'DONE',
+          fromStatus: 'passed',
+          toStatus: 'done',
+          title: 'Legacy Fallback',
+          round: 1,
+        });
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+        const call3Body = JSON.parse(String(fetchSpy.mock.calls[2]![1]?.body ?? '{}'));
+        expect(call3Body.notification.android.extras).toMatchObject({
+          serverId: 'test-server-id-pair-routing',
+          session: 'deck_proj_brain_parent',
+          taskId: 'tsk_route_legacy',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+        });
+
+        // 4. Orphan deck_sub_* (no payload.brain and no non-sub parent_session) omits data.session rather than leaking deck_sub_*
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_sub_exec_sub_parent', {
+          taskId: 'tsk_route_orphan',
+          verb: 'PAUSE',
+          effect: 'scheduled',
+          scheduling: { manual: true, epoch: 1 },
+          title: 'Orphan Omit',
+          round: 1,
+        });
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'deck_sub_missing_row', {
+          taskId: 'tsk_route_missing',
+          verb: 'DONE',
+          fromStatus: 'passed',
+          toStatus: 'done',
+          title: 'Missing Omit',
+          round: 1,
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(5);
+        const call4Extras = JSON.parse(String(fetchSpy.mock.calls[3]![1]?.body ?? '{}')).notification.android.extras;
+        expect(call4Extras.session).toBeUndefined();
+        expect(call4Extras).toMatchObject({
+          serverId: 'test-server-id-pair-routing',
+          taskId: 'tsk_route_orphan',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
+        });
+        const call5Extras = JSON.parse(String(fetchSpy.mock.calls[4]![1]?.body ?? '{}')).notification.android.extras;
+        expect(call5Extras.session).toBeUndefined();
+        expect(call5Extras.taskId).toBe('tsk_route_missing');
+      } finally {
+        mockDb.queryOne.mockReset();
+        notifySpy.mockRestore();
+        fetchSpy.mockRestore();
+      }
+    });
   });
 
   describe('PC-only / desktop notification sync and dispatchPush fallback', () => {
@@ -1853,6 +1995,66 @@ describe('push preferences and registration routes', () => {
               data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
             }, mockEnv);
           }
+        }
+
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(notifyStreamSpy).not.toHaveBeenCalled();
+        expect(sseFrames).toHaveLength(0);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        unsub();
+        notifySpy.mockRestore();
+        notifyStreamSpy.mockRestore();
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('blocks non-prefixed active sub-sessions across APNs/FCM/JPush, pushStream, and desktop hub when subsession is disabled', async () => {
+      const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+      const { pushStreamHub } = await import('../src/services/push-stream-hub.js');
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+      const notifyStreamSpy = vi.spyOn(globalTaskHub, 'notifyPushStream').mockImplementation(async (_db, evt) => {
+        pushStreamHub.publish(evt.userId, {
+          id: evt.eventId,
+          title: evt.title,
+          body: evt.body,
+          ...(evt.notificationType ? { type: evt.notificationType } : {}),
+          ...(evt.data ? { data: evt.data } : {}),
+        });
+      });
+      const sseFrames: unknown[] = [];
+      const unsub = pushStreamHub.subscribe('user-nonprefix-sub', (chunk) => sseFrames.push(chunk));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ sendno: '1', msg_id: '456' }), { status: 200 }),
+      );
+      const mockEnv = {
+        DB: mockDb,
+        JPUSH_APP_KEY: 'mock-key',
+        JPUSH_MASTER_SECRET: 'mock-secret',
+      } as any;
+
+      try {
+        for (const type of [
+          PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+          PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+        ]) {
+          mockDb.query.mockResolvedValueOnce([{
+            user_status: 'active',
+            token: 'jpush-default',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          }]);
+          await dispatchPush({
+            userId: 'user-nonprefix-sub',
+            serverId: 'srv-1',
+            title: 'Non-prefixed sub',
+            body: 'Must stay silent',
+            type,
+            data: { serverId: 'srv-1', session: 'custom_worker_sub', isSubSession: '1', type: 'ask.question' },
+          }, mockEnv);
         }
 
         expect(notifySpy).not.toHaveBeenCalled();

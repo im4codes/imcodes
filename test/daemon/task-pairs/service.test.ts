@@ -130,7 +130,7 @@ describe('task-pair marker ingestion', () => {
     // DISPATCH is capacity-gated like QUEUE: the Brain's own marker queues the
     // pair first (this is that event), then the daemon's own queue-drain
     // starts it (a second, separately-recorded event) once a slot is free.
-    expect(seen[0]?.payload).toMatchObject({ taskId: 'T1', verb: 'DISPATCH', toStatus: 'queued', role: 'brain', source: 'marker' });
+    expect(seen[0]?.payload).toMatchObject({ taskId: 'T1', verb: 'DISPATCH', toStatus: 'queued', role: 'brain', source: 'marker', brain: BRAIN });
   });
 
   it('snapshots configured session thinking into the durable pair state and timeline payload', async () => {

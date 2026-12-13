@@ -3074,6 +3074,8 @@ export interface TaskPairEventPayload {
   /** Existing claim that blocked a CLAIM marker, including holder and expiry. */
   resourceConflict?: TaskPairResourceClaim;
   title?: string;
+  /** Brain session ID for navigation routing when event originates from a sub-session timeline. */
+  brain?: string;
   executor?: string;
   executorLabel?: string;
   executorModel?: string;

@@ -3424,6 +3424,7 @@ export function emitTaskPairTimelineEvent(
     ...(pair ? {
       ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, dependencyTitles, completedDepIds) } : {}),
       ...(pair.title ? { title: pair.title } : {}),
+      ...(pair.brain ? { brain: pair.brain } : {}),
       ...(pair.titleAccess ? { titleAccess: taskPairTitleWireAccess(pair.titleAccess) } : {}),
       ...(pair.executor ? { executor: pair.executor } : {}),
       ...(pair.auditor ? { auditor: pair.auditor } : {}),
