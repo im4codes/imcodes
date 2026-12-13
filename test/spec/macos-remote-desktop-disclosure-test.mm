@@ -433,6 +433,48 @@ int main() {
                     static_cast<int>(panel.frame.size.height) == 38,
                 "coalesced drag >= 5px keeps compact state instead of expanding");
 
+        // 1b. Intermediate mouseDragged followed by a distinct final release coordinate lands at release coordinate.
+        const NSRect beforeMoved = panel.frame;
+        NSEvent *stepDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:NSMakePoint(20.0, 15.0)
+                                          modifierFlags:0
+                                              timestamp:1.2
+                                           windowNumber:panel.windowNumber
+                                                context:nil
+                                            eventNumber:9
+                                             clickCount:1
+                                               pressure:1.0];
+        NSEvent *stepDrag = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                               location:NSMakePoint(10.0, 15.0)
+                                          modifierFlags:0
+                                              timestamp:1.3
+                                           windowNumber:panel.windowNumber
+                                                context:nil
+                                            eventNumber:10
+                                             clickCount:1
+                                               pressure:1.0];
+        NSEvent *stepUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                             location:NSMakePoint(-10.0, 15.0)
+                                        modifierFlags:0
+                                            timestamp:1.4
+                                         windowNumber:panel.windowNumber
+                                              context:nil
+                                          eventNumber:11
+                                           clickCount:1
+                                             pressure:0.0];
+        [view mouseDown:stepDown];
+        [view mouseDragged:stepDrag];
+        Require(static_cast<int>(panel.frame.origin.x) ==
+                    static_cast<int>(beforeMoved.origin.x) - 10,
+                "intermediate mouseDragged moves macOS panel by -10px");
+        [view mouseUp:stepUp];
+        Require(static_cast<int>(panel.frame.origin.x) ==
+                    static_cast<int>(beforeMoved.origin.x) - 40,
+                "release applies distinct final release delta (-40px total) rather than stopping at intermediate motion");
+        Require(static_cast<int>(panel.frame.size.width) == 76 &&
+                    static_cast<int>(panel.frame.size.height) == 38,
+                "multi-step drag with distinct release suppresses click expand");
+
         // 2. Click compact -> expands to 368x148, click tuckRect -> shrinks flush to edge (10x40 or 40x10).
         NSEvent *clickDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
                                                 location:NSMakePoint(20.0, 15.0)

@@ -2412,7 +2412,6 @@ void X11DisclosureAdapter::RedrawLoop() {
           }
         } else if (event.type == ButtonRelease &&
                    event.xbutton.button == Button1) {
-          const bool had_drag = gesture_.dragging;
           const auto outcome = gesture_.EndLeft(event.xbutton.x_root,
                                                 event.xbutton.y_root);
           if (outcome == common::LocalIndicatorGestureTracker::
@@ -2421,10 +2420,8 @@ void X11DisclosureAdapter::RedrawLoop() {
           }
           if (outcome == common::LocalIndicatorGestureTracker::
                              LeftReleaseOutcome::kDrag) {
-            if (!had_drag) {
-              UpdateDragPositionLocked(event.xbutton.x_root,
-                                       event.xbutton.y_root);
-            }
+            UpdateDragPositionLocked(event.xbutton.x_root,
+                                     event.xbutton.y_root);
             if (tucked_.load()) {
               ResizeDisclosureLocked();
             }

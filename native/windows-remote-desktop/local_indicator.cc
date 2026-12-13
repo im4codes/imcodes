@@ -614,7 +614,6 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
     }
     case WM_LBUTTONUP: {
       const POINT screen_pt = EventScreenPoint(window, lparam);
-      const bool had_drag = gesture_.dragging;
       const auto outcome = gesture_.EndLeft(screen_pt.x, screen_pt.y);
       if (GetCapture() == window) {
         ReleaseCapture();
@@ -625,9 +624,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       }
       if (outcome ==
           common::LocalIndicatorGestureTracker::LeftReleaseOutcome::kDrag) {
-        if (!had_drag) {
-          UpdateDragPosition(window, screen_pt.x, screen_pt.y);
-        }
+        UpdateDragPosition(window, screen_pt.x, screen_pt.y);
         if (tucked_) {
           AnchorToCorner(window);
         }

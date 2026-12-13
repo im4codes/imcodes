@@ -800,7 +800,6 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
 - (void)mouseUp:(NSEvent *)event {
   IMCodesLocalDisclosureController *owner = self.owner;
   const NSPoint releasePt = IMCodesEventScreenPoint(self.window, event);
-  const bool hadDrag = _gesture.dragging;
   const auto outcome =
       _gesture.EndLeft(static_cast<int>(std::lround(releasePt.x)),
                        static_cast<int>(std::lround(releasePt.y)));
@@ -811,9 +810,7 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   }
   if (outcome == imcodes::remote_desktop::common::LocalIndicatorGestureTracker::
                      LeftReleaseOutcome::kDrag) {
-    if (!hadDrag) {
-      [self applyDragOriginForScreenPoint:releasePt];
-    }
+    [self applyDragOriginForScreenPoint:releasePt];
     if (self.tucked) {
       [owner anchorToCorner];
     }
